@@ -271,8 +271,8 @@ const KEPT_SELECT = {
  */
 export async function recordReportNote(input: NoteInput, now: Date = new Date()): Promise<NoteOutcome> {
   // Only a Brick sends notes: a room bot has no owner, and a deleted Brick is off
-  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { id: true, ownerId: true, deletedAt: true } });
-  if (!bot || !bot.ownerId || bot.deletedAt) return { sent: false, reason: 'unknown_brick' };
+  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { id: true, ownerId: true, deletedAt: true, visitOfBotId: true } });
+  if (!bot || !bot.ownerId || !!bot.visitOfBotId || bot.deletedAt) return { sent: false, reason: 'unknown_brick' };
   const { operation, appNames } = await checkedOperation(input.operation, input.appConnectionId);
   const note: SentNote = {
     kind: input.kind,

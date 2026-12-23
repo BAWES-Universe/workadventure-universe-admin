@@ -26,8 +26,8 @@ const HOUR = 60 * 60 * 1000;
 /** Which limit stopped a reply: a signed-in person's Universe AI replies, a guest's, the bot's guest pool, or the bot's own. */
 export type LimitKind = 'universe-ai' | 'guest' | 'guests' | 'bot';
 
-/** Who is asking, so the bot server can show the card's one button that fits them (Ask the maker, Sign in, Use my AI key). */
-export type Asker = 'guest' | 'member' | 'maker';
+/** Who is asking, so the bot server can show the card's one button that fits them (Ask the maker, Sign in, Use my AI key; none for a visiting room Brick). */
+export type Asker = 'guest' | 'member' | 'maker' | 'visitor';
 
 export type ReplyAllowance =
   | { allowed: true }
@@ -110,7 +110,7 @@ export async function checkReplyAllowance(
   if (source !== 'universe-ai' && source !== 'provider' && source !== 'own-key') {
     throw new ReplyAllowanceError('source must be universe-ai, provider or own-key', 400);
   }
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, dailyReplyCap: true, createdById: true } });
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, dailyReplyCap: true, createdById: true, visitOfBotId: true } });
   if (!bot) throw new ReplyAllowanceError('Brick not found', 404);
 
   const userId = typeof input.userId === 'string' && input.userId ? input.userId.slice(0, 255) : null;
@@ -118,7 +118,8 @@ export async function checkReplyAllowance(
 
   const person = await resolveUsagePerson(userId, input.isGuest);
   const guest = !person.personId;
-  const who: Asker = guest ? 'guest' : person.personId === bot.createdById ? 'maker' : 'member';
+  // A room's Brick on a visit has no maker to ask and runs on Universe AI only, so the card offers neither
+  const who: Asker = guest ? 'guest' : bot.visitOfBotId ? 'visitor' : person.personId === bot.createdById ? 'maker' : 'member';
   // A signed-in person is counted by their account, so it is the same pool on every device; a guest by their id
   const personKey = person.personId ? `person:${person.personId}` : `guest:${userId}`;
   const personRows: Prisma.BotsAiUsageWhereInput = person.personId

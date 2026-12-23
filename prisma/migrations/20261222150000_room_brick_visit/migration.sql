@@ -25,7 +25,7 @@ CREATE TABLE "room_visit_permits" (
   "answered_by_id" TEXT,
   "answered_at" TIMESTAMP(3),
   CONSTRAINT "room_visit_permits_pkey" PRIMARY KEY ("bot_id", "world_id"),
-  CONSTRAINT "room_visit_permits_state" CHECK ("state" IN ('asked', 'yes', 'no', 'home'))
+  CONSTRAINT "room_visit_permits_state" CHECK ("state" IN ('asked', 'yes', 'no', 'home', 'gone'))
 );
 CREATE INDEX "room_visit_permits_world_id_state_idx" ON "room_visit_permits"("world_id", "state");
 ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_bot_id_fkey" FOREIGN KEY ("bot_id") REFERENCES "bots"("id") ON DELETE CASCADE ON UPDATE CASCADE;
@@ -37,6 +37,22 @@ ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_answered_by_
 -- same transaction as that delete: take the lock a purge takes (lib/brick-purge-lock.ts, so a save that is under way finishes
 -- first), leave the marker a purged Brick leaves (nothing a bot server holds for it is written back), and remove what was kept
 -- under its id. A trigger, so no delete path can miss one, a record made during the delete included.
+-- Files sent to it are listed for the bot server to take out of the uploader before their rows cascade away (a BEFORE
+-- trigger), unless another Brick's row still holds the same file.
+CREATE FUNCTION "room_brick_visit_files"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
+    SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" FROM "bot_files" f
+     WHERE f."bot_id" = OLD."id" AND f."source" = 'person' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM "bot_files" other WHERE other."bot_id" <> OLD."id" AND other."bucket" = f."bucket" AND other."file_id" = f."file_id")
+  ON CONFLICT ("bucket", "file_id") DO NOTHING;
+  RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER "bots_visit_record_files" BEFORE DELETE ON "bots"
+  FOR EACH ROW WHEN (OLD."visit_of_bot_id" IS NOT NULL) EXECUTE FUNCTION "room_brick_visit_files"();
+
 CREATE FUNCTION "room_brick_visit_gone"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('brick_purge:' || OLD."id"));
@@ -47,6 +63,9 @@ BEGIN
   DELETE FROM "bot_memory_item_forgets" WHERE "bot_id" = OLD."id";
   DELETE FROM "bots_metrics" WHERE "bot_id" = OLD."id";
   DELETE FROM "bots_test_results" WHERE "bot_id" = OLD."id";
+  DELETE FROM "spend_rules" WHERE "bot_id" = OLD."id";
+  -- A voice note keeps its seconds and cost; the words held for the device go (as a purge does)
+  UPDATE "voice_note_turns" SET "buffer" = NULL, "buffer_until" = NULL, "provider_refs" = NULL WHERE "bot_id" = OLD."id";
   RETURN NULL;
 END;
 $$;

@@ -17,7 +17,8 @@ const bodySchema = z.object({ roomUrl: z.string().trim().min(1).max(2000) }).str
  * POST /api/room-bricks/:id/visit  { roomUrl }
  * Take a room's Brick along to the room the person is in. It keeps working at home. Where the world there has not said yes
  * yet, this asks it and answers `{ state: 'asked' }`. 404 when they may not take it out;
- * 409 with `reason`: `off`, `not_taken`, `at_home`, or `out` (someone else has it: `by` names them).
+ * 409 with `reason`: `off`, `not_taken`, `at_home`, or `out` (someone else has it: `by` names them); 429 with `reason`:
+ * `wait` (this world said no; `retryAt`) or `too_many` (the day's asks are sent).
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -27,7 +28,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const parsed = bodySchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return brickJson(request, { error: 'Invalid input data', details: parsed.error.issues }, 400);
     const answer = await startRoomBrickVisit(id, person.userId, parsed.data.roomUrl);
-    return answer.ok ? brickJson(request, { state: answer.state, place: answer.place }) : roomBrickRefusal(request, answer);
+    return answer.ok ? brickJson(request, { state: answer.state, place: answer.place, recordId: answer.recordId }) : roomBrickRefusal(request, answer);
   } catch (error) {
     return roomBrickFailure(request, error);
   }

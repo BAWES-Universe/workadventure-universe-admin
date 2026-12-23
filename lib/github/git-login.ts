@@ -53,8 +53,8 @@ const live = (status: string) => status === 'running' || status === 'waiting';
 export async function jobGitAccess(jobId: string): Promise<GitAccess | null> {
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { botId: true, personId: true, status: true, writes: true } });
   if (!job || !live(job.status)) return null;
-  const bot = await prisma.bot.findUnique({ where: { id: job.botId }, select: { ownerId: true, roomId: true, deletedAt: true, name: true } });
-  if (!bot || !bot.ownerId || bot.roomId !== null || bot.deletedAt !== null) return null;
+  const bot = await prisma.bot.findUnique({ where: { id: job.botId }, select: { ownerId: true, roomId: true, deletedAt: true, name: true, visitOfBotId: true } });
+  if (!bot || !bot.ownerId || bot.roomId !== null || !!bot.visitOfBotId || bot.deletedAt !== null) return null;
   // Only the owner's own jobs work as the owner
   if (job.personId !== bot.ownerId) return null;
   const grant = await prisma.botMcpServer.findFirst({

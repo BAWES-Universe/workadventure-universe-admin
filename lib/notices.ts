@@ -67,6 +67,14 @@ export async function clearNotices(userId: string, kind: string, dedupePrefix: s
   });
 }
 
+/** The same, for everyone who was told: a question that has been answered or withdrawn waits for nobody. */
+export async function clearNoticesEverywhere(kind: string, dedupePrefix: string): Promise<void> {
+  await prisma.userNotice.updateMany({
+    where: { kind, dedupeKey: { startsWith: dedupePrefix }, dismissedAt: null },
+    data: { dismissedAt: new Date() },
+  });
+}
+
 /**
  * Hides the open "moved / now replies" notices that name this one bot, once a save has changed what it runs on: they said
  * where it was, and that is no longer true. A notice naming several bots has no single bot to match and stays until dismissed.

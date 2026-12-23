@@ -2,8 +2,8 @@ import { prisma } from '@/lib/db';
 import { canManageBots } from '@/lib/bot-permissions';
 import { mayReadRoomBots } from '@/lib/bot-room-access';
 import { placeOfRoomUrl, visitEndsAfterMs, type Place } from '@/lib/brick-visit';
-import { addNotice, clearNotices } from '@/lib/notices';
-import { visitSettings, type VisitSettings } from '@/lib/room-brick-stands';
+import { addNotice, clearNoticesEverywhere } from '@/lib/notices';
+import { holdHome, mayTakeOut, ROOM_BRICK_SELECT, visitSettings, visitVersion, type VisitSettings } from '@/lib/room-brick-stands';
 
 /**
  * The visited side of a room's Brick visiting another place (lib/room-brick-visit.ts). A world says yes before such a
@@ -12,33 +12,56 @@ import { visitSettings, type VisitSettings } from '@/lib/room-brick-stands';
  */
 
 const NOTICE_KIND = 'room-visit';
-/** Members with a role in one world who are looked at when telling its hosts: far more than a world's managers. */
+/** Members with a role who are looked at when telling a world's hosts: far more than a world's managers. */
 const HOST_CANDIDATES = 200;
 
-async function hostsOf(roomId: string): Promise<{ worldId: string; ids: string[] } | null> {
-  const room = await prisma.room.findUnique({ where: { id: roomId }, select: { worldId: true, world: { select: { universe: { select: { ownerId: true } } } } } });
-  if (!room) return null;
-  const members = await prisma.worldMember.findMany({ where: { worldId: room.worldId, NOT: { tags: { isEmpty: true } } }, select: { userId: true }, take: HOST_CANDIDATES });
-  const ids = [...new Set([room.world.universe.ownerId, ...members.map((member) => member.userId)])];
+/** Where one Brick's asks to one world are kept among a person's notices. */
+const asksOf = (recordId: string, worldId: string) => `ask:${recordId}:${worldId}:`;
+
+/** The people who may be told: the universe's owner and those with a role there, who manage Bricks in this room. */
+async function hostsOf(roomId: string): Promise<string[]> {
+  const room = await prisma.room.findUnique({ where: { id: roomId }, select: { worldId: true, world: { select: { universeId: true, universe: { select: { ownerId: true } } } } } });
+  if (!room) return [];
+  const [tagged, roled] = await Promise.all([
+    prisma.worldMember.findMany({ where: { worldId: room.worldId, NOT: { tags: { isEmpty: true } } }, select: { userId: true }, orderBy: { userId: 'asc' }, take: HOST_CANDIDATES }),
+    prisma.universeMember.findMany({ where: { universeId: room.world.universeId, roles: { some: {} } }, select: { userId: true }, orderBy: { userId: 'asc' }, take: HOST_CANDIDATES }),
+  ]);
+  const ids = [...new Set([room.world.universe.ownerId, ...tagged.map((member) => member.userId), ...roled.map((member) => member.userId)])];
   const hosts = await Promise.all(ids.map((id) => canManageBots(id, roomId)));
-  return { worldId: room.worldId, ids: ids.filter((_, at) => hosts[at]) };
+  return ids.filter((_, at) => hosts[at]);
+}
+
+/** How a place is named in asks and notices: the world, since the yes is the world's, with its universe. */
+export async function worldLabel(worldId: string): Promise<string> {
+  const world = await prisma.world.findUnique({ where: { id: worldId }, select: { name: true, universe: { select: { name: true } } } });
+  if (!world) return '';
+  return world.name === world.universe.name ? world.name : `${world.name} (${world.universe.name})`;
 }
 
 /** Tell the hosts that a Brick asks to visit. Best effort: the question is also in their Bricks list. */
-export async function askToVisit(ask: { recordId: string; roomId: string; askedById: string; name: string; askedAt: Date }): Promise<void> {
-  const [asker, room] = await Promise.all([prisma.user.findUnique({ where: { id: ask.askedById }, select: { name: true } }), hostsOf(ask.roomId)]);
-  if (!room) return;
+export async function askToVisit(ask: { recordId: string; worldId: string; roomId: string; askedById: string; name: string; askedAt: Date }): Promise<void> {
+  const [asker, ids, label] = await Promise.all([prisma.user.findUnique({ where: { id: ask.askedById }, select: { name: true } }), hostsOf(ask.roomId), worldLabel(ask.worldId)]);
   await Promise.all(
-    room.ids.map((userId) =>
+    ids.map((userId) =>
       addNotice({
         userId,
         kind: NOTICE_KIND,
-        dedupeKey: `ask:${ask.recordId}:${room.worldId}:${ask.askedAt.getTime()}`,
-        title: `${ask.name} asks to visit`,
-        body: `${asker?.name?.trim() || 'Someone'} would like to bring ${ask.name}. Open Bricks in that room to say yes or no.`,
+        dedupeKey: `${asksOf(ask.recordId, ask.worldId)}${ask.askedAt.getTime()}`,
+        title: `${ask.name} asks to visit ${label}`,
+        body: `${asker?.name?.trim() || 'Someone'} would like to bring ${ask.name}. Open Bricks in that world to say yes or no.`,
       }).catch(() => false),
     ),
   );
+}
+
+/** The ask to this world is settled: it stops waiting for everyone who was told, hosts who have since left included. */
+export async function clearAsks(recordId: string, worldId: string): Promise<void> {
+  await clearNoticesEverywhere(NOTICE_KIND, asksOf(recordId, worldId)).catch(() => undefined);
+}
+
+/** Tell the one who asked how it ended. Best effort: their Bricks list says it too. */
+export async function tellAsker(to: string, recordId: string, worldId: string, at: Date, title: string, body: string): Promise<void> {
+  await addNotice({ userId: to, kind: NOTICE_KIND, dedupeKey: `answer:${recordId}:${worldId}:${at.getTime()}`, title, body }).catch(() => false);
 }
 
 async function hostedPlace(userId: string, roomUrl: string | null): Promise<Place | null> {
@@ -59,12 +82,16 @@ export interface HostedBrick {
   /** What it was given to tell people here, and what else its manager let it bring. */
   text: string;
   settings: VisitSettings;
+  /** Which version of the two this is: sent back with a yes. */
+  version: string;
 }
 
 export interface Hosting {
   asks: HostedBrick[];
   /** Room Bricks of other places that are here now. */
   visitors: HostedBrick[];
+  /** Those this world said yes to that are not here now: they can come again until the yes is taken back. */
+  allowed: HostedBrick[];
 }
 
 const HOSTED_SELECT = {
@@ -73,67 +100,100 @@ const HOSTED_SELECT = {
   characterTextureId: true,
   chatInstructions: true,
   behaviorConfig: true,
-  visitOf: { select: { room: { select: { world: { select: { universe: { select: { name: true } } } } } } } },
+  visitOf: { select: { ...ROOM_BRICK_SELECT, room: { select: { world: { select: { universe: { select: { name: true } } } } } } } },
 } as const;
 
 type HostedRow = { id: string; name: string; characterTextureId: string | null; chatInstructions: string | null; behaviorConfig: unknown; visitOf: { room: { world: { universe: { name: string } } } | null } | null };
 
-const hosted = (bot: HostedRow, by: string | null): HostedBrick => ({
-  id: bot.id,
-  name: bot.name,
-  look: bot.characterTextureId,
-  from: bot.visitOf?.room?.world.universe.name ?? '',
-  by,
-  text: bot.chatInstructions ?? '',
-  settings: visitSettings(bot.behaviorConfig),
-});
+const hosted = (bot: HostedRow, by: string | null): HostedBrick => {
+  const text = bot.chatInstructions ?? '';
+  const settings = visitSettings(bot.behaviorConfig);
+  return {
+    id: bot.id,
+    name: bot.name,
+    look: bot.characterTextureId,
+    from: bot.visitOf?.room?.world.universe.name ?? '',
+    by,
+    text,
+    settings,
+    version: visitVersion({ text, ...settings }),
+  };
+};
 
-/** What waits for this person's answer in the world they are in, and who is visiting it. Null for anyone who is not a host there. */
+/** What waits for this person's answer in the world they are in, and who may visit it or is. Null for anyone who is not a host there. */
 export async function listHosting(userId: string, roomUrl: string | null, now: Date = new Date()): Promise<Hosting | null> {
   const place = await hostedPlace(userId, roomUrl);
   if (!place) return null;
   const worldId = place.room.world.id;
   const since = new Date(now.getTime() - (await visitEndsAfterMs()));
-  const [asks, visits] = await Promise.all([
-    prisma.roomVisitPermit.findMany({ where: { worldId, state: 'asked' }, orderBy: { askedAt: 'asc' }, select: { askedBy: { select: { name: true } }, bot: { select: HOSTED_SELECT } } }),
+  const [permits, visits] = await Promise.all([
+    prisma.roomVisitPermit.findMany({ where: { worldId, state: { in: ['asked', 'yes'] } }, orderBy: [{ askedAt: 'asc' }, { botId: 'asc' }], select: { state: true, askedById: true, askedBy: { select: { name: true } }, bot: { select: HOSTED_SELECT } } }),
     prisma.brickVisit.findMany({
       where: { seenAt: { gte: since }, roomId: { not: null }, room: { worldId }, bot: { visitOfBotId: { not: null }, visitPermits: { some: { worldId, state: 'yes' } } } },
       select: { user: { select: { name: true } }, bot: { select: HOSTED_SELECT } },
     }),
   ]);
-  return { asks: asks.map((ask) => hosted(ask.bot, ask.askedBy?.name ?? null)), visitors: visits.map((visit) => hosted(visit.bot, visit.user.name)) };
+  // An ask does not outlive the asker's say over the Brick, or the Brick being on
+  const asks: typeof permits = [];
+  for (const permit of permits) {
+    const home = permit.bot.visitOf;
+    if (permit.state === 'asked' && permit.askedById && home?.enabled && (await mayTakeOut(permit.askedById, home))) asks.push(permit);
+  }
+  const here = new Set(visits.map((visit) => visit.bot.id));
+  return {
+    asks: asks.map((ask) => hosted(ask.bot, ask.askedBy?.name ?? null)),
+    visitors: visits.map((visit) => hosted(visit.bot, visit.user.name)),
+    allowed: permits.filter((permit) => permit.state === 'yes' && !here.has(permit.bot.id)).map((permit) => hosted(permit.bot, permit.askedBy?.name ?? null)),
+  };
 }
 
+/** `changed`: what is being answered is not what the host was shown (new words or settings, withdrawn, or already answered the other way). */
+export type AnswerOutcome = 'ok' | 'not_found' | 'changed';
+
 /**
- * A host's answer for the world they are in: yes lets it in; no turns an ask down, or sends a visitor home and takes the
- * yes back, so it has to ask again. False when the person is not a host there or nothing was asked of that world (the
- * route says "not found" for both). Asked twice, the same.
+ * A host's answer for the world they are in: yes lets it in, and only for the version they were shown; no turns an ask down,
+ * or sends a visitor home and takes the yes back, so it has to ask again. A yes answers only a waiting ask: it never undoes
+ * another host's no. `not_found` when the person is not a host there or nothing was asked of that world. Asked twice, the same.
  */
-export async function answerVisit(userId: string, recordId: string, roomUrl: string, yes: boolean, now: Date = new Date()): Promise<boolean> {
+export async function answerVisit(userId: string, recordId: string, roomUrl: string, yes: boolean, version: string | null = null, now: Date = new Date()): Promise<AnswerOutcome> {
   const place = await hostedPlace(userId, roomUrl);
-  if (!place) return false;
+  if (!place) return 'not_found';
   const worldId = place.room.world.id;
-  const permit = await prisma.roomVisitPermit.findUnique({ where: { botId_worldId: { botId: recordId, worldId } }, select: { state: true, askedById: true, bot: { select: { name: true } } } });
-  if (!permit) return false;
-  if (yes ? permit.state === 'yes' : permit.state === 'no' || permit.state === 'home') return true;
-  // Turned down, or sent home after a yes: the one who asked is told which
-  const sentHome = !yes && permit.state === 'yes';
-  const state = yes ? 'yes' : sentHome ? 'home' : 'no';
-  await prisma.$transaction([
-    prisma.roomVisitPermit.update({ where: { botId_worldId: { botId: recordId, worldId } }, data: { state, answeredById: userId, answeredAt: now } }),
-    ...(yes ? [] : [prisma.brickVisit.deleteMany({ where: { botId: recordId, room: { worldId } } })]),
-  ]);
-  if (permit.askedById && permit.askedById !== userId) {
-    const title = yes ? `${permit.bot.name} can visit ${place.name}` : sentHome ? `${permit.bot.name} was sent home from ${place.name}` : `${place.name} said no to ${permit.bot.name}`;
-    await addNotice({
-      userId: permit.askedById,
-      kind: NOTICE_KIND,
-      dedupeKey: `answer:${recordId}:${worldId}:${now.getTime()}`,
-      title,
-      body: yes ? 'Open Bricks there to bring it.' : 'You can ask again from there.',
-    }).catch(() => false);
-  }
+  const key = { botId_worldId: { botId: recordId, worldId } };
+  const before = await prisma.roomVisitPermit.findUnique({ where: key, select: { state: true, askedById: true, bot: { select: { visitOfBotId: true, visitOf: { select: ROOM_BRICK_SELECT } } } } });
+  const home = before?.bot.visitOf;
+  if (!before || !home) return 'not_found';
+  // Asked by someone who has since lost their say over it: there is no ask any more
+  if (yes && before.state === 'asked' && !(before.askedById && home.enabled && (await mayTakeOut(before.askedById, home)))) return 'changed';
+  const done = await prisma.$transaction(async (tx) => {
+    if (!(await holdHome(tx, home.id))) return 'not_found' as const;
+    const permit = await tx.roomVisitPermit.findUnique({ where: key, select: { state: true, askedById: true, bot: { select: { name: true, chatInstructions: true, behaviorConfig: true } } } });
+    if (!permit) return 'not_found' as const;
+    if (yes) {
+      if (permit.state === 'yes') return 'ok' as const;
+      if (permit.state !== 'asked' || version !== visitVersion({ text: permit.bot.chatInstructions ?? '', ...visitSettings(permit.bot.behaviorConfig) })) return 'changed' as const;
+      await tx.roomVisitPermit.update({ where: key, data: { state: 'yes', answeredById: userId, answeredAt: now } });
+      return { was: 'asked', gone: false, askedById: permit.askedById, name: permit.bot.name };
+    }
+    if (permit.state === 'no' || permit.state === 'home') return 'ok' as const;
+    if (permit.state === 'gone') return 'changed' as const;
+    await tx.roomVisitPermit.update({ where: key, data: { state: permit.state === 'yes' ? 'home' : 'no', answeredById: userId, answeredAt: now } });
+    const removed = await tx.brickVisit.deleteMany({ where: { botId: recordId, room: { worldId } } });
+    return { was: permit.state, gone: removed.count > 0, askedById: permit.askedById, name: permit.bot.name };
+  });
+  if (typeof done === 'string') return done;
   // The question is answered: it stops waiting for every other host
-  await Promise.all(((await hostsOf(place.roomId))?.ids ?? []).map((id) => clearNotices(id, NOTICE_KIND, `ask:${recordId}:${worldId}:`).catch(() => undefined)));
-  return true;
+  await clearAsks(recordId, worldId);
+  if (done.askedById && done.askedById !== userId) {
+    const label = await worldLabel(worldId);
+    const title = yes
+      ? `${done.name} can visit ${label}`
+      : done.was !== 'yes'
+        ? `${label} said no to ${done.name}`
+        : done.gone
+          ? `${done.name} was sent home from ${label}`
+          : `${done.name} can no longer visit ${label}`;
+    await tellAsker(done.askedById, recordId, worldId, now, title, yes ? 'Open Bricks there to bring it.' : 'You can ask again later, from there.');
+  }
+  return 'ok';
 }

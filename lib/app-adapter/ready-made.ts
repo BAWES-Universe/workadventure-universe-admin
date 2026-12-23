@@ -409,8 +409,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   // App's actions. Everything else on it, a run of any action included, still needs it connected, and is refused below as before.
   const lookupOnly = method === 'tools/call' && !connection.providerAccountId && isObject(input.message.params) && typeof input.message.params.name === 'string' && LINK_LOOKUPS.has(input.message.params.name);
   if (!lookupOnly && !(await confirmReadyMade(connection))) return { status: 'unavailable' };
-  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true } });
-  if (!bot || bot.roomId !== null || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
+  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true, visitOfBotId: true } });
+  if (!bot || bot.roomId !== null || !!bot.visitOfBotId || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
   // What this Brick may do with each of the App's actions (lib/app-actions): read for a run and for what the App lists or looks up, so an
   // action that is Off never runs and is never shown. Opening a session needs none of it.
   const judge = method === 'tools/call' || method === 'tools/list' ? await actionJudgeFor(input.botId, input.connectionId) : null;
@@ -595,8 +595,8 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   if (!(await appIsOn(connection.providerToolkit))) return { status: 'off' };
   // Not signed in at the provider yet: nothing to use, and nothing is counted
   if (!(await confirmReadyMade(connection))) return { status: 'unavailable' };
-  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true } });
-  if (!bot || bot.roomId !== null || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
+  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true, visitOfBotId: true } });
+  if (!bot || bot.roomId !== null || !!bot.visitOfBotId || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
   // The provider's own sandbox is never reached, here as on the link (alone or inside a batch): nothing is counted
   if (touchesSandbox(input.tool, input.arguments)) return { status: 'done', ok: false, data: { error: 'This App does not run code itself.' } };
   // An action that is Off for this Brick never runs, and nothing is counted

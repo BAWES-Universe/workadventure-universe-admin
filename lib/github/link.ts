@@ -194,8 +194,8 @@ export async function linkGitHub(
   if (!METHODS.has(method)) return { status: 'refused' };
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: GITHUB_SOURCE }, select: { id: true } });
   if (!connection) return { status: 'gone' };
-  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true } });
-  if (!bot || bot.roomId !== null || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
+  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true, visitOfBotId: true } });
+  if (!bot || bot.roomId !== null || !!bot.visitOfBotId || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
   // What this Brick may do with each GitHub action (lib/github/judge.ts): the second guard after the bot server's gate. An action that is
   // Off is never listed and never runs; Asks first is the gate's to ask (its card), so it runs once the call comes here
   const judge = method === 'tools/list' || method === 'tools/call' ? await gitHubJudgeFor(input.botId, input.connectionId) : null;

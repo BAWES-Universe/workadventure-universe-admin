@@ -10,12 +10,15 @@ const SAID: Record<RoomBrickRefusal['reason'], [number, string]> = {
   not_taken: [409, 'This place does not take visiting Bricks'],
   at_home: [409, 'This is its own room: it is already here'],
   out: [409, 'Someone else has it out'],
+  wait: [429, 'This place said no. Ask again later'],
+  too_many: [429, 'Too many asks today'],
 };
 
 /** A refusal about a room's Brick as an answer: `reason`, and the place or the person where there is one to name. */
 export function roomBrickRefusal(request: NextRequest, refused: RoomBrickRefusal) {
   const [status, error] = SAID[refused.reason];
-  return brickJson(request, status === 404 ? { error } : { error, reason: refused.reason, place: refused.place ?? null, by: refused.by ?? null }, status);
+  if (status === 404) return brickJson(request, { error }, status);
+  return brickJson(request, { error, reason: refused.reason, place: refused.place ?? null, by: refused.by ?? null, ...(refused.retryAt ? { retryAt: refused.retryAt.toISOString() } : {}) }, status);
 }
 
 export function roomBrickFailure(request: NextRequest, error: unknown) {

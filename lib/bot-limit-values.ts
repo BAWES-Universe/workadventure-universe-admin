@@ -142,6 +142,10 @@ export interface BrickLimits {
   coldStorageDays: number;
   /** New Bricks one person can make in an hour, all ways together: New Brick, a template, and asking a Brick in chat. The agreed default is 30; it only stops a script from flooding the system. */
   newPerHour: number;
+  /** Visiting a room Brick (game #2005): asks one person can send to places in 24 hours. It only stops someone flooding hosts with asks. */
+  visitAsksPerDay: number;
+  /** Hours before the same room Brick can ask the same place again after it said no or sent it home. 0: at once. */
+  visitAskWaitHours: number;
   /** Files a finished computer job hands over to the person's chat as cards, newest first; the others are only named. */
   computerFiles: number;
   /** Megabytes the largest file may be that a finished computer job hands over; a bigger one is only named. */
@@ -167,7 +171,7 @@ export const REPLY_LIMITS_RECOMMENDED: ReplyLimits = { reply: 32000, steps: 30, 
 export const ARTIFACT_LIMITS_RECOMMENDED: ArtifactLimits = { size: 2, versions: 0, save: 30, media: 50, mediaFiles: 50 };
 export const FILE_LIMITS_RECOMMENDED: FileLimits = { text: 2_000_000, findable: 0, guestDays: 1 };
 export const FAIR_USAGE_RECOMMENDED: FairUsage = { signedIn: 30, guest: 10, guestPool: 200 };
-export const BRICK_LIMITS_RECOMMENDED: BrickLimits = { undoDays: 7, offerAfter: 3, guestReplies: 10, universePool: 200, visitEndsMinutes: 10, metExpiresDays: 30, itemsPerPerson: 20, shortestRepeat: 30, runsPerDay: 24, longestRun: 10, computerWait: 60, scheduledCardWait: 1_440, snooze: 60, failuresBeforeTelling: 3, goalsShare: 30, appsPerBot: 5, keyFormMinutes: 30, keyTries: 5, keyCallSeconds: 20, keyAnswerKb: 256, keyCallsPlatform: 20_000, checkoutsPerVisitor: 10, checkoutsPerPage: 100, checkoutsPerOwner: 300, checkoutOpenHours: 24, latePaymentHours: 72, paymentCheckSeconds: 5, paymentLooksPerOwner: 2_000, sharedUsesEveryone: 20, sharedUsesPerPerson: 3, sharedTriesPerHour: 60, sharedRetries: 2, sharedJobsAtOnce: 3, sharedJobMinutes: 10, templateList: 10, computerFiles: 5, computerFileMb: 25, coldStorageDays: 14, pausedSignInsHours: 24, computerSteps: 200, newPerHour: 30 };
+export const BRICK_LIMITS_RECOMMENDED: BrickLimits = { undoDays: 7, offerAfter: 3, guestReplies: 10, universePool: 200, visitEndsMinutes: 10, metExpiresDays: 30, itemsPerPerson: 20, shortestRepeat: 30, runsPerDay: 24, longestRun: 10, computerWait: 60, scheduledCardWait: 1_440, snooze: 60, failuresBeforeTelling: 3, goalsShare: 30, appsPerBot: 5, keyFormMinutes: 30, keyTries: 5, keyCallSeconds: 20, keyAnswerKb: 256, keyCallsPlatform: 20_000, checkoutsPerVisitor: 10, checkoutsPerPage: 100, checkoutsPerOwner: 300, checkoutOpenHours: 24, latePaymentHours: 72, paymentCheckSeconds: 5, paymentLooksPerOwner: 2_000, sharedUsesEveryone: 20, sharedUsesPerPerson: 3, sharedTriesPerHour: 60, sharedRetries: 2, sharedJobsAtOnce: 3, sharedJobMinutes: 10, templateList: 10, computerFiles: 5, computerFileMb: 25, coldStorageDays: 14, pausedSignInsHours: 24, computerSteps: 200, newPerHour: 30, visitAsksPerDay: 50, visitAskWaitHours: 24 };
 /** The fair usage window. Shown on the rows ("every 5 hours"), not a row of its own. */
 export const FAIR_USAGE_WINDOW_HOURS = 5;
 
@@ -264,6 +268,8 @@ const BRICK_RANGES: Record<keyof BrickLimits, Range> = {
   coldStorageDays: { min: 1, max: 3_650, whole: true },
   computerSteps: { min: 10, max: 5_000, whole: true },
   newPerHour: { min: 1, max: 100_000, whole: true },
+  visitAsksPerDay: { min: 1, max: 100_000, whole: true },
+  visitAskWaitHours: { min: 0, max: 720, whole: true },
   computerFiles: { min: 0, max: 50, whole: true },
   // Never more than the chat server takes in one upload (the bot server's upload cap)
   computerFileMb: { min: 1, max: 50, whole: true },

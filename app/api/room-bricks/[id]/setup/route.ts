@@ -41,7 +41,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 }
 
-/** PUT /api/room-bricks/:id/setup  { roomUrl, text, homeInstructions?, orders? } — write what it may tell people there ("Use this") and the visit's settings. */
+/**
+ * PUT /api/room-bricks/:id/setup  { roomUrl, text, homeInstructions?, orders? } — write what it may tell people there
+ * ("Use this") and the visit's settings. `asked` when a world that had said yes is asked again because of this.
+ */
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params;
@@ -51,7 +54,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if (!parsed.success) return brickJson(request, { error: 'Invalid input data', details: parsed.error.issues }, 400);
     const { roomUrl, text, ...settings } = parsed.data;
     const answer = await saveVisitText(id, person.userId, roomUrl, text, settings);
-    return answer.ok ? brickJson(request, { place: answer.place, text: answer.text, homeInstructions: answer.homeInstructions, orders: answer.orders }) : roomBrickRefusal(request, answer);
+    return answer.ok ? brickJson(request, { place: answer.place, text: answer.text, homeInstructions: answer.homeInstructions, orders: answer.orders, recordId: answer.recordId, asked: answer.asked }) : roomBrickRefusal(request, answer);
   } catch (error) {
     return roomBrickFailure(request, error);
   }

@@ -367,7 +367,7 @@ export async function bricksForRoom(roomUrl: string, peopleUuids: string[], now:
     if (row.bot.visitOfBotId === null) return { ...who, bot: row.bot, roomBrick: null };
     const home = homeOf.get(row.bot.visitOfBotId);
     const settings = visitSettings(row.bot.behaviorConfig);
-    // Read from the home Brick as it is now, never copied: switching the setting off leaves nothing of it behind
+    // Read from the home Brick as it is now, never copied: switching the setting off stops them being sent (what was already said stays said)
     const words = [row.bot.chatInstructions, settings.homeInstructions ? home?.chatInstructions : null].filter(Boolean).join('\n\n');
     return { ...who, bot: { ...row.bot, chatInstructions: words || null }, roomBrick: { from: home?.room?.world.universe.name ?? '', orders: settings.orders } };
   });

@@ -135,8 +135,8 @@ export const ownCopyWorks = (connected: boolean, ...seen: (SeenByBotServer | nul
  * whose sign-in or key stopped working or whose server stopped answering. `connected` is the caller's `connectedState(...).connected`.
  */
 export async function ownGrantsOf(botId: string, connected: (connection: AppConnection) => boolean): Promise<OwnGrant[]> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true } });
-  if (!bot?.ownerId || bot.roomId !== null || bot.deletedAt !== null) return [];
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true, visitOfBotId: true } });
+  if (!bot?.ownerId || bot.roomId !== null || !!bot.visitOfBotId || bot.deletedAt !== null) return [];
   const rows = await prisma.botMcpServer.findMany({
     where: { botId, enabled: true, connection: { ownerId: bot.ownerId } },
     include: { connection: true },
@@ -154,8 +154,8 @@ export async function ownGrantsOf(botId: string, connected: (connection: AppConn
  * for a room bot or a deleted Brick.
  */
 export async function brickOwnRowsOf(botId: string): Promise<OwnGrant[]> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true } });
-  if (!bot?.ownerId || bot.roomId !== null || bot.deletedAt !== null) return [];
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true, visitOfBotId: true } });
+  if (!bot?.ownerId || bot.roomId !== null || !!bot.visitOfBotId || bot.deletedAt !== null) return [];
   const rows = await prisma.botMcpServer.findMany({
     where: { botId, enabled: true, connectionId: null },
     select: { id: true, name: true, serverUrl: true, authType: true, authConfig: true, signInLostAt: true, noAnswerAt: true },

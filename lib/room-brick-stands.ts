@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { canManageThisBot, type ManageMemo } from '@/lib/bot-permissions';
 
@@ -41,6 +43,31 @@ export interface VisitSettings {
 export function visitSettings(behaviorConfig: unknown): VisitSettings {
   const stored = (behaviorConfig as { visit?: { homeInstructions?: unknown; orders?: unknown } } | null)?.visit;
   return { homeInstructions: stored?.homeInstructions === true, orders: stored?.orders === 'walker' ? 'walker' : 'nobody' };
+}
+
+/** What a host is shown and says yes to: the words written for the place and the two settings. */
+export interface VisitContent extends VisitSettings {
+  text: string;
+}
+
+/** A short name for one version of that content, sent with a host's yes so it is never given to words they have not read. */
+export function visitVersion(content: VisitContent): string {
+  return createHash('sha256').update(JSON.stringify([content.text, content.homeInstructions, content.orders])).digest('base64url').slice(0, 16);
+}
+
+/** Whether a change brings something a yes did not cover: new words, home instructions too, or someone to take orders from. */
+export function widensVisit(before: VisitContent, after: VisitContent): boolean {
+  return (
+    (after.text !== '' && after.text !== before.text) ||
+    (after.homeInstructions && !before.homeInstructions) ||
+    (after.orders === 'walker' && before.orders !== 'walker')
+  );
+}
+
+/** Holds the home bot's row, so two things about its visits (a start, a save, a host's answer) take turns. False when it is gone. */
+export async function holdHome(tx: Prisma.TransactionClient, homeId: string): Promise<boolean> {
+  const held = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${homeId} FOR UPDATE`);
+  return held.length > 0;
 }
 
 /** The place as this question needs it (lib/brick-visit.ts `Place`). */
