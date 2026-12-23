@@ -1,3 +1,4 @@
+import { MAX_TEXT_CHARS } from '@/lib/decisions/engine';
 import { htmlBringsUnreadWords, markdownBringsUnreadWords } from '@/lib/decisions/page-words';
 
 it.each([
@@ -20,6 +21,19 @@ it.each([
   ['a redirect', '<meta http-equiv="refresh" content="0;url=https://example.com">'],
   ['a script for readers without scripts', '<noscript><iframe src="x"></iframe></noscript>'],
   ['a script inside a template', '<template><script src=x></script></template>'],
+  ['a redirect that only a browser with scripts sees', `<noscript><p title="</noscript><meta http-equiv=refresh content='0;url=https://example.com'>"></p></noscript>`],
+  ['a redirect written beside picture data', '<meta data:image/gif;base64,R0lGODlhAAAA/http-equiv=refresh content="0;url=https://example.com">'],
+  ['an address written with entities', '<img src=x onerror="location&#46;href=\'https://example.com\'">'],
+  ['a library written with entities', '<svg><script>import("https://unpkg&#46;com/x")</script></svg>'],
+  ['a library an attribute hands to the code', '<div data-lib="https://cdn.jsdelivr.net/x"></div>'],
+  ['the address set to something worked out', '<script>const u = "https://example.com"; location = u</script>'],
+  ['the address set in brackets', '<script>window["location"] = u</script>'],
+  ['a window opened over the page', '<script>open("https://example.com", "_self")</script>'],
+  ['a navigation', '<script>navigation.navigate(u)</script>'],
+  ['a redirect the code writes', '<script>document.head.innerHTML += `<meta http-equiv="refresh" content="0;url=x">`</script>'],
+  ['a link the code presses', '<a id="a" href="https://example.com">x</a><script>a.click()</script>'],
+  ['words written as escape codes after a brace', '<style>p::after{content:"{\\62\\61\\64"}</style>'],
+  ['words written as escape codes in a variable', '<style>p{--x:"\\62\\61\\64"}p::after{content:var(--x)}</style>'],
 ])('holds %s', (_name, html) => {
   expect(htmlBringsUnreadWords(html)).toBe(true);
 });
@@ -31,6 +45,9 @@ it.each([
   ['pictures of every kind', '<img src="https://example.com/a.png"><picture><source srcset="b.webp"></picture><svg><image href="c.png"/><text>Hi</text></svg><input type="image" src="d.png">'],
   ['drawings in CSS', '<style>i{clip-path:circle(5px);background:url(a.png)}/* art */</style><table><tr><td bgcolor="red">.</td></tr></table>'],
   ['an icon and a preconnect', '<link rel="icon" href="a.png"><link rel="preconnect" href="https://example.com">'],
+  ['a game with a place it calls location', '<div data-location="kitchen"></div><script>let location = "forest"; location = "cave"; player.location = "hut"</script>'],
+  ['a link nothing presses', '<a href="https://unpkg.com/">a library</a><script>button.onclick = go</script>'],
+  ['bullets, ticks and icons', '<style>li::before{content:"\\2022 "}b::after{content:"\\2713"}i::before{content:"\\f101"}.sm\\:w-1\\/2{width:50%}</style>'],
   ['ordinary words and links', '<h1>Notes</h1><p style="content:\'x\'">See <a href="https://example.com">this</a>.</p><form><input type="text"></form>'],
 ])('reads %s', (_name, html) => {
   expect(htmlBringsUnreadWords(html)).toBe(false);
@@ -43,14 +60,22 @@ it('judges a document as what it is shown as', () => {
   expect(markdownBringsUnreadWords('Hello <iframe src=x></iframe> there')).toBe(true);
 });
 
+it('does not count pictures left out of what is sent', () => {
+  const picture = '<img src="data:image/png;base64,' + 'A'.repeat(MAX_TEXT_CHARS * 2) + '">';
+  expect(htmlBringsUnreadWords(picture)).toBe(true);
+  expect(htmlBringsUnreadWords(picture, 100)).toBe(false);
+});
+
 it.each([
-  ['a source longer than what is sent', '<p>x</p>'.repeat(3_000)],
-  ['tags that make the parser build millions of elements', '<p>' + Array.from({ length: 600 }, (_, n) => `<b a=${n}>`).join('') + '</p>' + '<p>x'.repeat(2_500)],
-  ['templates nested past what can be walked', '<template>'.repeat(1_900)],
+  ['a source longer than what is sent', '<p>x</p>'.repeat(MAX_TEXT_CHARS / 8 + 1)],
+  ['tags that make the parser build millions of elements', '<p>' + Array.from({ length: 600 }, (_, n) => `<b a=${n}>`).join('') + '</p>' + '<p>x'.repeat(20_000)],
+  ['one long style copied onto every element', '<p><b style="' + 'content:'.repeat(8_000) + '"></p>' + '<p>x'.repeat(7_000)],
+  ['templates nested past what can be walked', '<template>'.repeat(9_000)],
+  ['elements nested very deep', '<div>'.repeat(19_000)],
 ])('reads nothing for long: %s', (_name, html) => {
   const started = Date.now();
   htmlBringsUnreadWords(html);
-  expect(Date.now() - started).toBeLessThan(2_000);
+  expect(Date.now() - started).toBeLessThan(3_000);
 });
 
 it.each([

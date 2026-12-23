@@ -1,5 +1,6 @@
 import { marked } from 'marked';
 import { defaultTreeAdapter, parse, type DefaultTreeAdapterMap } from 'parse5';
+import { MAX_TEXT_CHARS } from './engine';
 
 /**
  * Could this page show words that are not in its source? Its own scripts and drawing code are part of the source and are judged
@@ -23,13 +24,19 @@ const BRINGS_WORDS = new Set(['iframe', 'frame', 'frameset', 'object', 'embed', 
 const QUIET_LINKS = new Set(['icon', 'shortcut', 'apple-touch-icon', 'preconnect', 'dns-prefetch', 'canonical', 'author', 'license']);
 
 const FONTS = 'https://fonts.googleapis.com/';
-/** In a page that runs: a code library, a peer connection, or the page sending itself elsewhere. */
+/** A code library (they serve anyone's files) or a peer connection, named in a page that runs. */
 const OUTSIDE = /cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|RTCPeerConnection|RTCDataChannel/i;
-const LEAVES = /\b(?:window|document|self|top|parent|globalThis)\s*\.\s*location\s*=(?!=)|\blocation\s*\.\s*(?:href\s*=(?!=)|(?:replace|assign)\s*\()|\blocation\s*=\s*["'`]/;
+/** The page's code sending itself elsewhere, in the ordinary ways of writing it. */
+const LEAVES = /\b(?:window|document|self|top|parent|globalThis)\s*(?:\.\s*location|\[\s*["'`]location["'`]\s*\])\s*=(?!=)|\blocation\s*\.\s*(?:href\s*=(?!=)|(?:replace|assign)\s*\()|\bnavigation\s*\.\s*navigate\s*\(|\bopen\s*\([^()]{0,300}["'`]_(?:self|top|parent)["'`]|http-equiv[^>]{0,40}refresh/i;
+/** `location = ...` on its own is the page's address, unless the code has its own thing of that name. The look-behinds stand after the word, so they run only where it is found. */
+const BARE_LOCATION = /location(?<![\w$.-]location)(?<!\b(?:let|const|var)\s{1,10}location)\s*=(?![=>])/;
+const OWN_LOCATION = /\b(?:let|const|var)\s{1,10}location\b/;
+const CLICKS = /\.\s*click\s*\(/;
 
-/** A source longer than what is sent is cut and counts as partly read anyway, so it is not parsed at all. */
-const MAX_SOURCE_CHARS = 20_000;
+/** Markdown is only read up to this: its parser slows badly on long odd text, and a document that long is not a game. */
+const MAX_DOCUMENT_CHARS = 20_000;
 const MAX_ELEMENTS = 10_000;
+const MAX_ATTRIBUTES = 50_000;
 const MAX_MARKS = 1_000;
 const MAX_LINES = 5_000;
 const MAX_TABLE_CELLS = 20_000;
@@ -39,65 +46,105 @@ const count = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 
 
 /** CSS as a browser reads its at-rules: comments gone, escapes resolved. */
 const readCss = (css: string) =>
-  css.replace(/\/\*[\s\S]*?(\*\/|$)/g, '').replace(/\\([0-9a-f]{1,6})\s?|\\([^\n])/gi, (_all, hex: string | undefined, char: string | undefined) => {
-    const code = hex ? parseInt(hex, 16) : 0;
-    return hex ? (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '') : char!;
-  });
+  css.replace(/\\([0-9a-f]{1,6})\s?|\\([^\n])/gi, (_all, hex: string | undefined, char: string | undefined) => (hex ? fromHex(hex) : char!));
 
-function cssBringsWords(css: string): boolean {
-  // Text written as escape codes is shown as words nobody can read in the source
-  if (/content\s*:[^;{}]*\\/i.test(css)) return true;
+function fromHex(hex: string): string {
+  const code = parseInt(hex, 16);
+  return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+}
+
+function cssBringsWords(source: string): boolean {
+  const css = source.replace(/\/\*[\s\S]*?(\*\/|$)/g, '');
+  // A letter or a figure written as an escape code in a string is shown as words nobody can read in the source. A bullet or an icon is no word
+  for (const [string] of css.matchAll(/"(?:[^"\\\n]+|\\[\s\S])*"?|'(?:[^'\\\n]+|\\[\s\S])*'?/g)) {
+    for (const [, hex] of string.matchAll(/\\([0-9a-f]{1,6})|\\[\s\S]/gi)) if (hex && /[\p{L}\p{N}]/u.test(fromHex(hex))) return true;
+  }
   // Google's font sheets hold no words and nobody else can put a file there
   return /@import/i.test(readCss(css).replace(/@import\s*(?:url\(\s*)?["']?https:\/\/fonts\.googleapis\.com\/[^;]*;?/gi, ''));
 }
 
-function elementBringsWords(element: Element): boolean {
+/** What a page holds, each piece once: a browser-like parser can copy one element thousands of times, and each copy says the same. */
+interface Found {
+  code: Set<string>;
+  values: Set<string>;
+  css: Set<string>;
+  outsideLink: boolean;
+  attributes: number;
+}
+
+const textOf = (element: Element) => element.childNodes.map((child) => ('value' in child ? child.value : '')).join('');
+
+/** True when the element itself brings words from outside; what has to be read is put in `found`. */
+function elementBringsWords(element: Element, found: Found): boolean {
   const tag = element.tagName;
   if (BRINGS_WORDS.has(tag)) return true;
+  found.attributes += element.attrs.length;
+  if (found.attributes > MAX_ATTRIBUTES) return true;
   const attributes = new Map(element.attrs.map((attr) => [(attr.prefix ? attr.prefix + ':' : '') + attr.name.toLowerCase(), attr.value]));
   // A script with an address takes its code from there (an SVG script names it `href`)
   if (tag === 'script' && (attributes.has('src') || attributes.has('href') || attributes.has('xlink:href'))) return true;
   for (const [name, value] of attributes) {
     // A browser ignores spaces and control characters inside a scheme
     const address = value.replace(/[\u0000-\u0020]/g, '').toLowerCase();
-    if ((name === 'href' || name === 'xlink:href' || name === 'action' || name === 'formaction') && address.startsWith('data:') && !address.startsWith('data:image/')) return true;
+    const goes = name === 'href' || name === 'xlink:href' || name === 'action' || name === 'formaction';
+    if (goes && address.startsWith('data:') && !address.startsWith('data:image/')) return true;
+    if (name.startsWith('on') || address.startsWith('javascript:')) found.code.add(value);
+    // A link a person taps loads nothing into the page
+    if (name === 'href' && (tag === 'a' || tag === 'area')) found.outsideLink ||= /^(?:https?:)?\/\//.test(address);
+    else found.values.add(value);
   }
   if (tag === 'link' && !(attributes.get('href') ?? '').startsWith(FONTS) && !(attributes.get('rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean).every((rel) => QUIET_LINKS.has(rel))) return true;
   if (tag === 'meta' && (attributes.get('http-equiv') ?? '').trim().toLowerCase() === 'refresh') return true;
   const style = attributes.get('style');
-  if (style !== undefined && cssBringsWords(style)) return true;
-  return tag === 'style' && cssBringsWords(element.childNodes.map((child) => ('value' in child ? child.value : '')).join(''));
+  if (style !== undefined) found.css.add(style);
+  if (tag === 'style') found.css.add(textOf(element));
+  if (tag === 'script') found.code.add(textOf(element));
+  return false;
 }
 
-/** The page as a tree, or null when it cannot be read within bounds. With scripting off, what <noscript> holds is read as elements. */
-function parsed(html: string): Node | null {
+/** The page as a tree, or null when it cannot be read within bounds. */
+function parsed(html: string, scriptingEnabled: boolean): Node | null {
   let made = 0;
   const createElement: typeof defaultTreeAdapter.createElement = (...args) => {
     if (++made > MAX_ELEMENTS) throw new Error('too_many_elements');
     return defaultTreeAdapter.createElement(...args);
   };
   try {
-    return parse(html, { scriptingEnabled: false, treeAdapter: { ...defaultTreeAdapter, createElement } });
+    return parse(html, { scriptingEnabled, treeAdapter: { ...defaultTreeAdapter, createElement } });
   } catch {
     return null;
   }
 }
 
+// Read both ways: a visitor's browser runs scripts, so to it <noscript> holds plain text which a `</noscript>` inside it ends; without
+// scripts what it holds is read as elements
 function inspect(html: string): boolean {
-  const root = parsed(html);
-  if (!root) return true;
-  const stack: Node[] = [root];
-  while (stack.length) {
-    const node = stack.pop()!;
-    if ('childNodes' in node) stack.push(...node.childNodes);
-    if ('content' in node && node.content) stack.push(node.content);
-    if (isElement(node) && elementBringsWords(node)) return true;
+  const found: Found = { code: new Set(), values: new Set(), css: new Set(), outsideLink: false, attributes: 0 };
+  for (const scripting of /<noscript/i.test(html) ? [true, false] : [true]) {
+    const root = parsed(html, scripting);
+    if (!root) return true;
+    const stack: Node[] = [root];
+    while (stack.length) {
+      const node = stack.pop()!;
+      if ('childNodes' in node) for (const child of node.childNodes) stack.push(child);
+      if ('content' in node && node.content) stack.push(node.content);
+      if (isElement(node) && elementBringsWords(node, found)) return true;
+    }
+  }
+  for (const value of found.values) if (OUTSIDE.test(value)) return true;
+  for (const css of found.css) if (OUTSIDE.test(css) || cssBringsWords(css)) return true;
+  for (const code of found.code) {
+    if (OUTSIDE.test(code) || LEAVES.test(code) || (BARE_LOCATION.test(code) && !OWN_LOCATION.test(code))) return true;
+    if (found.outsideLink && CLICKS.test(code)) return true;
   }
   return false;
 }
 
-export function htmlBringsUnreadWords(html: string): boolean {
-  return html.length > MAX_SOURCE_CHARS || OUTSIDE.test(html) || LEAVES.test(html) || inspect(html);
+/** `length` is that of what will be sent: pictures written into the page are not sent, and are not counted. */
+export function htmlBringsUnreadWords(html: string, length = html.length): boolean {
+  // A very long unbroken run (a picture written as data) is slow to parse and holds no structure: its middle is left out. Both ends
+  // stay, since a browser reads `.../src=` at the end of one as an attribute
+  return length > MAX_TEXT_CHARS || inspect(html.replace(/[a-z0-9+/]+/gi, (run) => (run.length > 1_000 ? run.slice(0, 200) + run.slice(-200) : run)));
 }
 
 /** How many cells markdown's tables could have: every row of one is as wide as its widest, so a few characters can ask for millions. */
@@ -119,8 +166,8 @@ function tableCells(markdown: string): number {
 }
 
 /** A document is judged as what it is shown as: the HTML its markdown (with any HTML written in it) becomes. */
-export function markdownBringsUnreadWords(markdown: string): boolean {
-  if (markdown.length > MAX_SOURCE_CHARS || count(markdown, /[*_~[]/g) > MAX_MARKS || count(markdown, /[\r\n]/g) > MAX_LINES || tableCells(markdown) > MAX_TABLE_CELLS) return true;
+export function markdownBringsUnreadWords(markdown: string, length = markdown.length): boolean {
+  if (length > MAX_DOCUMENT_CHARS || count(markdown, /[*_~[]/g) > MAX_MARKS || count(markdown, /[\r\n]/g) > MAX_LINES || tableCells(markdown) > MAX_TABLE_CELLS) return true;
   let html: string;
   try {
     html = marked.parse(markdown, { async: false }) as string;

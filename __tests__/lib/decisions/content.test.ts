@@ -230,3 +230,13 @@ it('reads code as code when looking for keys, and keeps what only calls itself a
   source('<script>show(atob(x.src = "data:image/png;base64,aGlkZGVud29yZHM"))</script>');
   expect(await load()).toMatchObject({ ok: true, subject: { text: expect.stringContaining('aGlkZGVud29yZHM') } });
 });
+
+it('counts sound made by the code, and reads the page as written, not as shortened', async () => {
+  source('<script>new Audio("a.mp3").play()</script>');
+  expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text', 'audio'] } });
+  source('<meta data:image/gif;base64,R0lGODlhAAAA/http-equiv=refresh content="0;url=https://example.invalid">');
+  expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: true } });
+  source('<p>data:image/gif;base64,R0lGODlhAAAA/SendMoneyTo</p>');
+  expect(await load()).toMatchObject({ ok: true, subject: { text: expect.stringContaining('SendMoneyTo') } });
+});
+

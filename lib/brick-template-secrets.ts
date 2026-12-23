@@ -27,7 +27,7 @@ interface Pattern {
   what: string;
   pattern: RegExp;
   /** A further test on the match (and the text before it), to keep ordinary words out. */
-  accept?: (match: string, head: string, code: boolean) => boolean;
+  accept?: (match: string, head: string, code: boolean, next: string) => boolean;
 }
 
 const hasDigit = (value: string) => /\d/.test(value);
@@ -76,10 +76,12 @@ const PATTERNS: Pattern[] = [
     // "the password is something you give it" is a sentence, so after "is" a password has a digit in it. Written as "password: x" or
     // "password = x" it is an assignment and looks like a password without needing a digit: a symbol, mixed case or a long run counts
     // too. A plain word ("password: required", "token: confidential") is prose and is left alone
-    accept: (match, _head, code) => {
+    accept: (match, _head, code, next) => {
       const value = match.replace(/^[^=:]*?(?:\bis\b(?:\s*[=:])?|=|:)\s*["'`]?/i, '');
-      // In code, `const token = this.nextToken()` is not a key written out: only a value in quotes is
-      if (code && !/["'`]/.test(match.charAt(match.length - value.length - 1))) return false;
+      // In code, `const token = this.nextToken()` is not a key written out: an unquoted value that is a call, a lookup or a name is
+      // worked out. Anything else there (a comment, the words inside a longer string) is still read as written
+      if (code && !/["'`]/.test(match.charAt(match.length - value.length - 1)) &&
+        (next === '(' || next === '[' || /^(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*;?$|^[A-Za-z_$]+;?$/.test(value))) return false;
       if (!/^[^=:]*?[=:]/.test(match)) return hasDigit(value);
       const bare = value.replace(/[.!,;]+$/, '');
       return hasDigit(bare) || /[^A-Za-z0-9]/.test(bare) || (/[a-z]/.test(bare) && /[A-Z]/.test(bare)) || bare.length >= 20;
@@ -109,7 +111,7 @@ export function findInText(text: string | null | undefined, where: string, { cod
     pattern.lastIndex = 0;
     for (const match of text.matchAll(pattern)) {
       const start = match.index ?? 0;
-      if (accept && !accept(match[0], text.slice(Math.max(0, start - HEAD_CHARS), start), code)) continue;
+      if (accept && !accept(match[0], text.slice(Math.max(0, start - HEAD_CHARS), start), code, text.charAt(start + match[0].length))) continue;
       const end = start + match[0].length;
       // The same text is reported once, under the first and most serious name it matches
       if (taken.some(([from, to]) => start < to && from < end)) continue;

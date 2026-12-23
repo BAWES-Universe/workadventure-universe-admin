@@ -117,7 +117,7 @@ function words(text: string, runs = false): Evidence {
   const truncated = text.length > MAX_TEXT_CHARS;
   const bounded = text.slice(0, MAX_TEXT_CHARS);
   const code: string[] = [];
-  const prose = runs ? bounded.replace(/(<script\b[^>]*>)([\s\S]*?)(?=<\/script\b|$)/gi, (_all, open: string, body: string) => (code.push(body), open)) : bounded;
+  const prose = runs ? bounded.replace(/(<script\b[^<>]*>)([\s\S]*?)(?=<\/script\b|$)/gi, (_all, open: string, body: string) => (code.push(body), open)) : bounded;
   // A potential credential is never sent. The normalizer forbids a pass over incomplete text.
   if (blocksSharing(findInText(prose, 'published')) || blocksSharing(findInText(code.join('\n'), 'published', { code: true }))) {
     return { text: '', textTruncated: true, contains: ['text'], media: [] };
@@ -183,11 +183,12 @@ function pageEvidence(title: string, kind: ArtifactKind, body: string, file: str
 
   // A picture written into the page as data is not words, and it would push the words and code past what is read. Only what the bytes
   // say is a picture is left out: anything else written that way is part of the code.
-  const text = body.replace(/data:image\/[a-z0-9.+-]+;base64,([a-z0-9+/]+={0,2})/gi, (all: string, payload: string) =>
+  // Only a whole quoted or bracketed value is shortened, and the page's structure is always read from the source as it was written
+  const text = body.replace(/(?<=["'(])data:image\/[a-z0-9.+-]{1,40};base64,([a-z0-9+/]+={0,2})(?=["')])/gi, (all: string, payload: string) =>
     isPicture(Buffer.from(payload.slice(0, 16), 'base64')) ? all.slice(0, all.length - payload.length) + '…' : all);
-  if (/<audio\b|data:audio/i.test(text)) contains.add('audio');
-  if (/<video\b|data:video/i.test(text)) contains.add('video');
+  if (/<audio\b|data:audio|\bnew\s+Audio\s*\(|createElement\s*\(\s*["'`]audio["'`]/i.test(text)) contains.add('audio');
+  if (/<video\b|data:video|createElement\s*\(\s*["'`]video["'`]/i.test(text)) contains.add('video');
   const read = words(title + '\n' + text, kind === 'app' || kind === 'page');
-  const unread = kind === 'markdown' ? markdownBringsUnreadWords(text) : htmlBringsUnreadWords(text);
+  const unread = kind === 'markdown' ? markdownBringsUnreadWords(body, text.length) : htmlBringsUnreadWords(body, text.length);
   return { ...read, textTruncated: read.textTruncated || unread, contains: [...contains] };
 }

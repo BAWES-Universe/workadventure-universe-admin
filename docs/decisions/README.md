@@ -137,7 +137,7 @@ admin then lists it or keeps it off on the cases page. Listing it moves the list
 **Pictures are not checked, and games and apps are judged by their code** (both decided 23 Dec 2026). No picture is read or sent, and a page
 does not wait because it has them, so a nude or violent picture with harmless words is listed until a person reports it. What is checked is
 the whole source: words and code. A page that hides its words in its code can get through. A page counts as partly read, and is never passed
-by itself, when its source is longer than what can be sent (20,000 characters) or it can show what is not in its source: a script with an
+by itself, when its source is longer than what can be sent (100,000 characters, set in `lib/decisions/engine.ts` with its sources) or it can show what is not in its source: a script with an
 address, a code library or peer connection named anywhere in it, a frame, an embedded object, an outside stylesheet (Google's fonts apart),
 or a redirect (`lib/decisions/page-words.ts`). A finding in what was read still keeps it off. Audio and video still make a page wait. The
 engine's Picture check is left in place and given nothing: no version is marked as holding a picture.

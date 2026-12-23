@@ -26,7 +26,9 @@ export const LEASE_MS = 5 * 60_000;
 /** The listing side (load, re-check, hand-over) is given this long for each call; a slower one is a failure that is retried. */
 export const GATE_TIMEOUT_MS = 30_000;
 /** What is read of a version at once. More text is cut and counts as partly read; more media is left out and counts as partly read. */
-export const MAX_TEXT_CHARS = 20_000;
+// The decision models document a context of 256,000 tokens (https://docs.perplexity.ai/docs/decisions/decisions) and 262,144 for Jev
+// (https://openrouter.ai/docs/guides/community/jev), which slows down past about 32,000 bytes. 100,000 characters holds a one-file game
+export const MAX_TEXT_CHARS = 100_000;
 export const MAX_MEDIA_ITEMS = 10;
 export const MAX_REF_CHARS = 120;
 
