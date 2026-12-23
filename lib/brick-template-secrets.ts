@@ -149,7 +149,7 @@ const unbrokenKey = (run: string) =>
 /** The 12 hex characters an article's address ends in after its words or a year ("...-your-own-server-1a2b3c4d5e6f"). */
 const ARTICLE_ID = /(?<=(?:^|-)(?:[A-Za-z]+|(?:19|20)\d{2}))-[0-9a-f]{12}$/;
 /** Words joined with "-" with a real word among them ("getting-started-2026"): a page's name. */
-const namesAPage = (part: string) => part.includes('-') && part.split(/[-_]/).some((piece) => /^[A-Za-z]{4,}$/.test(piece));
+const namesAPage = (part: string) => part.includes('-') && part.split(/[-_]/).some((piece) => /^\p{L}[\p{L}\p{M}]{3,}$/u.test(piece));
 
 /** Whether one part of a link, between its separators, looks like a key and not like the name of a page. */
 function looksLikeKey(part: string, before: string | undefined): boolean {

@@ -253,6 +253,7 @@ describe('example links measured against many made-up keys', () => {
       'https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf',
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf&index=2',
       'https://example.com/token/getting-started-2026',
+      'https://example.com/key/وصفات-الطبخ-2026',
       `https://medium.com/@someone/how-to-run-ai-in-2026-${hash.slice(0, 12)}`,
       'https://مدرسة-الطبخ-الكويتية.com/',
       'https://وزارة-الأتصالات.مصر/',
