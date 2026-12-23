@@ -59,6 +59,7 @@ import { POST as withdrawRoute } from '@/app/api/library/items/[id]/withdraw/rou
 import { POST as listRoute } from '@/app/api/library/list/route';
 import { POST as createShelfRoute } from '@/app/api/library/shelves/route';
 import { DELETE as deleteUniverseRoute } from '@/app/api/admin/universes/[id]/route';
+import { getWokaList } from '@/lib/wokas';
 import { db as store, fakeFiles } from '../helpers/artifacts-db';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
@@ -2583,6 +2584,17 @@ run('the team Library (real database)', () => {
         await prisma.ban.delete({ where: { id: ban.id } });
       }
       expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).toContain(id);
+    });
+
+    test('a thing in the Library comes with the avatar its author wears now, and without one where they have none', async () => {
+      const seen = async () => (await listTeamLibrary({ universeId: id, person: personOf('member') }, ctx())).items.find((row) => row.id === itemId);
+      expect(await seen()).toMatchObject({ addedByName: 'maker' });
+      expect(await seen()).not.toHaveProperty('addedByWoka');
+      const own = getWokaList('http://play.test').woka?.collections?.[0]?.textures?.[0];
+      if (!own) throw new Error('The game has no default avatars');
+      await prisma.userOutfit.create({ data: { userId: people.maker.id, textureIds: [own.id], outfitKey: own.id } });
+      expect((await seen())?.addedByWoka).toEqual([expect.stringMatching(/^https?:\/\//)]);
+      await prisma.userOutfit.deleteMany({ where: { userId: people.maker.id } });
     });
 
     test('a member reports once however often they say it; only arrangers see the count, and they can clear it', async () => {

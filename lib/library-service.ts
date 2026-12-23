@@ -61,6 +61,7 @@ import {
   type LibraryAccess,
   type LibraryRights,
 } from '@/lib/library';
+import { wokaTexturesForMany } from '@/lib/woka-avatar';
 
 /**
  * The team Library (rules in lib/library.ts). A team copy is an independent copy of ONE exact version of an artifact, owned by
@@ -294,6 +295,8 @@ export interface LibraryItemView {
   /** The Brick that made it, and the person who added it, by the names they had then. Credit stays when they leave. */
   makerName: string;
   addedByName: string;
+  /** Their avatar as it is now, bottom layer first; left out where there is none. */
+  addedByWoka?: string[];
   latestVersion: number;
   createdAt: string;
   updatedAt: string;
@@ -329,7 +332,18 @@ async function viewsFor(rows: ItemRow[], access: LibraryAccess): Promise<Library
       ? await prisma.libraryReport.groupBy({ by: ['itemId'], where: { itemId: { in: rows.map((row) => row.id) } }, _count: { _all: true } })
       : [];
   const counted = new Map(reports.map((row) => [row.itemId, row._count._all]));
-  return rows.map((row) => ({ ...viewOf(row), mine: row.addedById === access.userId, ...(counted.has(row.id) ? { reports: counted.get(row.id) } : {}) }));
+  const adders = [...new Set(rows.flatMap((row) => row.addedById ?? []))];
+  // A Library is never missing for want of an avatar.
+  const wokas = adders.length > 0 ? await wokaTexturesForMany(adders).catch(() => new Map<string, { url: string }[]>()) : new Map<string, { url: string }[]>();
+  return rows.map((row) => {
+    const woka = row.addedById ? wokas.get(row.addedById) : undefined;
+    return {
+      ...viewOf(row),
+      mine: row.addedById === access.userId,
+      ...(woka?.length ? { addedByWoka: woka.map((layer) => layer.url) } : {}),
+      ...(counted.has(row.id) ? { reports: counted.get(row.id) } : {}),
+    };
+  });
 }
 
 type VersionRow = Prisma.LibraryItemVersionGetPayload<object>;
