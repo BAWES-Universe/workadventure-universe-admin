@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { artifactRoute, personSchema } from '@/lib/artifact-http';
+import { publicMakerCredit } from '@/lib/discover-credit';
 import { localDay, validZone } from './record';
 import { notFound, personalView, publicPins, saveNote, savePin, teamView } from './read';
 
@@ -67,4 +68,14 @@ export const pin = artifactRoute('daily-publishing/pin', 'game', who.extend({
   artifactId: z.string().min(1), version: z.int32().positive(), why: z.string().max(WHY_MAX).transform(cleanWhy).nullable(),
 }), input => withViewer(input, (tx, id) => savePin(tx, id, input.artifactId, input.version, input.why), true), { bodyBytes: BODY_BYTES });
 export const profile = artifactRoute('daily-publishing/profile', 'game', z.object({ userId: z.string().min(1) }).strict(),
-  ({ userId }) => prisma.$transaction(tx => publicPins(tx, userId)), { bodyBytes: BODY_BYTES });
+  ({ userId }) => prisma.$transaction(tx => profilePins(tx, userId)), { bodyBytes: BODY_BYTES });
+
+// Anyone may read a profile, so its pins carry the public credit, never the name of the Brick that made them.
+async function profilePins(tx: Prisma.TransactionClient, userId: string) {
+  const { pins } = await publicPins(tx, userId);
+  const made = await tx.artifact.findMany({ where: { id: { in: pins.map(pin => pin.artifactId) } }, select: { id: true, makerBotId: true } });
+  const botOf = new Map(made.map(artifact => [artifact.id, artifact.makerBotId]));
+  const credited = [];
+  for (const pin of pins) credited.push({ ...pin, makerName: (await publicMakerCredit(userId, botOf.get(pin.artifactId) ?? null, tx)).brickName });
+  return { pins: credited };
+}

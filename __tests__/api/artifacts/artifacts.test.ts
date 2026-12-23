@@ -949,7 +949,8 @@ describe('artifacts', () => {
       legacyLink(made.artifact.id);
       const res = await call(copy, { viewer: viewer(person('stranger'), false) }, { id: made.artifact.id, ...asGame });
       expect(res.status).toBe(200);
-      expect(res.body.artifact).toMatchObject({ title: 'Quests board', owner: { name: 'Stranger' }, version: 1, makerName: 'Scout', chatKind: null, copiedFromId: made.artifact.id, openScope: 'chat', changeScope: 'owner' });
+      // Someone outside takes the public credit, never the Brick's name
+      expect(res.body.artifact).toMatchObject({ title: 'Quests board', owner: { name: 'Stranger' }, version: 1, makerName: 'A Universe member', chatKind: null, copiedFromId: made.artifact.id, openScope: 'chat', changeScope: 'owner' });
       expect(res.body.you.owner).toBe(true);
       const copyId = res.body.artifact.id;
       expect(copyId).not.toBe(made.artifact.id);
@@ -1109,7 +1110,7 @@ describe('artifacts', () => {
       await call(change, { botId: 'bot1', person: person('owner'), chat: NEARBY, content: '<p>2</p>' }, { id });
       await sharing(id, { openScope: 'link' });
       const view = await page(id);
-      expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'Scout', version: 2, content: null });
+      expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'A Universe member', version: 2, content: null });
       expect(view.url).toContain(db.versions.find((v) => v.artifactId === id && v.number === 2)!.fileKey);
       expect(Object.keys(view).sort()).toEqual(['content', 'kind', 'makerName', 'title', 'url', 'version']);
     });

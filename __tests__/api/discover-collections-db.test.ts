@@ -9,7 +9,8 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { acceptCheckResult, reconcileDiscover, setOnDiscover, type ItemRef } from '@/lib/discover';
 import { createBrick } from '@/lib/brick-create';
-import { deleteArtifact, openByLink } from '@/lib/artifact-service';
+import { deleteArtifact, openArtifact, openByLink } from '@/lib/artifact-service';
+import { POST as profileRoute } from '@/app/api/daily-publishing/profile/route';
 import { acceptCollectionCheck, collectionCheckSubject, COLLECTION_SIZE, MAX_COLLECTIONS } from '@/lib/discover-collections';
 import { handle, MAX_RESERVED_HANDLES } from '@/lib/discover-makers';
 import { POST as collectionRoute } from '@/app/api/collections/route';
@@ -152,6 +153,7 @@ async function choosePin(owner: Person, artifactId: string, why = 'An example') 
     update: { version: page.publishedVersion!, why, publishedAt: page.publishedAt },
   });
 }
+const profilePins = async (userId: string) => (await (await profileRoute(request({ userId }))).json()).pins;
 async function publish(id: string, publishedVersion: number) {
   await prisma.$transaction(async tx => {
     await tx.artifact.update({ where: { id }, data: { publishedVersion, publishedTitle: 'Game ' + publishedVersion } });
@@ -314,9 +316,9 @@ run('Discover collections and makers', () => {
     const shown = (await mine(id)).entries.find((e: { subjectId: string }) => e.subjectId === first);
     const same = { listingId: shown.listingId, epoch: shown.epoch };
     expect(same).toEqual({ listingId: old.listingId, epoch: expect.any(Number) });
-    await answer(collection({ action: 'replace', id, ...ref(first), version: 2, ...same }), 409);
+    expect(await answer(collection({ action: 'replace', id, ...ref(first), version: 2, ...same }), 409)).toMatchObject({ error: 'changed' });
     // The curator confirmed one exact listing: the listing as it stood before (same version, an older epoch), another listing, or no listing at all is refused
-    await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: old.listingId, epoch: shown.epoch + 1 }), 409);
+    expect(await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: old.listingId, epoch: shown.epoch + 1 }), 409)).toMatchObject({ error: 'changed' });
     await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: 'another-listing', epoch: shown.epoch }), 409);
     await answer(collection({ action: 'replace', id, ...ref(first), version: 1 }), 409);
     expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).epoch).toBe(old.epoch);
@@ -324,6 +326,79 @@ run('Discover collections and makers', () => {
     expect(result.collection.state).toBe('checking');
     expect(await pass(id, await revision(id))).toBe(true);
     expect((await live(id)).entries.map((e: { title: string }) => e.title)).toEqual(['Game 1', 'Pixel Quiz']);
+  });
+
+  it('takes the game’s replace request as the game builds it: the listing and epoch of the entry it was shown', async () => {
+    const id = await create(), first = await page(sara);
+    await add(id, first);
+    await answer(collection({ action: 'publish', id }));
+    expect(await pass(id, await revision(id))).toBe(true);
+    await publish(first, 2);
+    await list({ kind: 'artifact', id: first }, sara);
+    const [shown] = (await mine(id)).entries;
+    expect(shown).toMatchObject({ reviewReplacement: true, version: 2, listingId: expect.any(String), epoch: expect.any(Number) });
+    // Game #2293 `collectionRequest({ action: "replace", ... })`: these fields and no others
+    const sent = { action: 'replace', id, kind: shown.kind, subjectId: shown.subjectId, version: shown.version, listingId: shown.listingId, epoch: shown.epoch };
+    expect((await answer(collection(sent))).collection.state).toBe('checking');
+  });
+
+  it('sends a signed-in viewer their own stars with curated and maker lists, and a guest none', async () => {
+    const author = await makePerson('Stella');
+    const starred = await page(author), plain = await page(author);
+    await prisma.artifactStar.create({ data: { userId: omar.id, artifactId: starred } });
+    const name = 'stella-' + tag;
+    await answer(maker({ action: 'save', handle: name, name: 'Stella', enabled: true }, author));
+    const items = async (person: Person | null) => Object.fromEntries(
+      (await answer(maker({ action: 'get', handle: name }, person))).maker.items.map((e: { subjectId: string; starred?: boolean }) => [e.subjectId, e.starred]));
+    expect(await items(omar)).toEqual({ [starred]: true, [plain]: false });
+    expect(await items(null)).toEqual({ [starred]: undefined, [plain]: undefined });
+
+    jest.mocked(getSessionUser).mockResolvedValue({ ...sara, isSuperAdmin: true, tags: [] });
+    const { id } = (await answer(admin({ action: 'create', title: 'Starred shelf' }))).collection;
+    await answer(admin({ action: 'add', id, ...ref(starred) }));
+    await answer(admin({ action: 'publish', id }));
+    expect(await pass(id, await revision(id))).toBe(true);
+    await answer(admin({ action: 'pin', id, pinned: true }));
+    const shelf = async (person: Person | null) => (await answer(collection({ action: 'curated' }, person))).collections
+      .find((row: { id: string }) => row.id === id).entries[0];
+    expect((await shelf(omar)).starred).toBe(true);
+    expect(await shelf(null)).not.toHaveProperty('starred');
+    await answer(admin({ action: 'delete', id }));
+  });
+
+  it('tells someone outside only the public credit when a shared page is opened, read by its link or pinned', async () => {
+    // Opening a page signs an address for its file: settings that name a store are enough, nothing is fetched
+    Object.assign(process.env, { ARTIFACTS_S3_BUCKET: 'test', ARTIFACTS_S3_ENDPOINT: 'https://store.example.test',
+      ARTIFACTS_S3_ACCESS_KEY_ID: 'test', ARTIFACTS_S3_SECRET_ACCESS_KEY: 'test', ARTIFACTS_PUBLIC_URL: 'https://pages.example.test' });
+    const author = await makePerson('Nadia Account');
+    const artifactId = await page(author);
+    const nobody = { person: { signedIn: false as const }, inChat: false };
+    const stranger = { person: { signedIn: true as const, identifier: omar.uuid }, inChat: false };
+    const outside = async () => [(await openArtifact(artifactId, nobody)).artifact, (await openArtifact(artifactId, stranger)).artifact,
+      await openByLink(artifactId)];
+    for (const seen of await outside()) {
+      expect(seen.makerName).toBe('A Universe member');
+      expect(JSON.stringify(seen)).not.toMatch(/Nadia Account|Private Brick/);
+    }
+    expect((await openArtifact(artifactId, nobody)).artifact).toMatchObject({ owner: { name: 'A Universe member' }, anonymousMaker: true });
+    // The owner still reads their own names
+    const own = (await openArtifact(artifactId, { person: { signedIn: true, identifier: author.uuid }, inChat: false })).artifact;
+    expect(own).toMatchObject({ makerName: 'Private Brick', owner: { name: 'Nadia Account' } });
+    expect(own).not.toHaveProperty('anonymousMaker');
+    // So do the people in the chat the page was made in
+    await prisma.artifact.update({ where: { id: artifactId }, data: { chatKind: 'dm', chatRef: 'ourChat' } });
+    const inChat = (await openArtifact(artifactId, { person: { signedIn: true, identifier: omar.uuid }, inChat: true, chat: { kind: 'dm', ref: 'ourChat' } })).artifact;
+    expect(inChat).toMatchObject({ makerName: 'Private Brick', owner: { name: 'Nadia Account' } });
+
+    await choosePin(author, artifactId);
+    expect(await profilePins(author.id)).toMatchObject([{ artifactId, makerName: 'A Universe member' }]);
+
+    await answer(maker({ action: 'save', handle: 'nadia-' + tag, name: 'N. Builds', enabled: true }, author));
+    for (const seen of await outside()) expect(seen.makerName).toBe('N. Builds');
+    const named = (await openArtifact(artifactId, nobody)).artifact;
+    expect(named.owner).toEqual({ name: 'N. Builds' });
+    expect(named).not.toHaveProperty('anonymousMaker');
+    expect(await profilePins(author.id)).toMatchObject([{ makerName: 'N. Builds' }]);
   });
 
   it('allows only the super admin to curate several makers, with the same gate, replacement and unpin rules', async () => {
@@ -583,7 +658,8 @@ run('Discover collections and makers', () => {
       await reconcileDiscover(tx, { kind: 'artifact', id: first }, { now: new Date() });
     }, replace);
     expect(waited).toBe(true);
-    await answer(Promise.resolve(response), 409);
+    // The page moved on between her review and "Use this version": the reason says so, not the public-collection rule
+    expect(await answer(Promise.resolve(response), 409)).toMatchObject({ error: 'changed' });
     expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).version).toBe(1);
   });
 
