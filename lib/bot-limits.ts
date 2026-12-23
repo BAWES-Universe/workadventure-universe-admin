@@ -67,6 +67,7 @@ export async function saveServerLimits(change: ServerChange, userId: string): Pr
     const universeAi = { ...savedAi, ...change.universeAi };
     const kept = {
       universeAi,
+      universeAiThinking: change.universeAiThinking ?? now.universeAiThinking,
       artifacts: { ...now.artifacts, ...change.artifacts },
       guard: change.guard ?? now.guard,
       fairUsage: { ...now.fairUsage, ...change.fairUsage },

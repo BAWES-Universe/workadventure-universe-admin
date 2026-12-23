@@ -12,6 +12,8 @@ import { autoVision, keyVisionModels, readVisionPick, usableVisionKey, type Visi
 import { resolveVisionSupport } from '@/lib/vision-models';
 import { lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
 import { getServerLimits, keyReplyLimits, servedLimits, type ServedLimits } from '@/lib/bot-limits';
+import { readWork, servedWork, withLevelFacts, type ServedWork, type WorkKind } from '@/lib/brick-work';
+import type { ThinkingWire } from '@/lib/thinking-levels';
 
 /**
  * What the bot server gets when it asks how a bot talks to its AI, by bot id (#374). The bot's own `aiProviderRef` decides:
@@ -51,6 +53,10 @@ type ServedProvider = ReturnType<typeof providerPayload> & {
   forOthers?: boolean;
   vision?: VisionPlan;
   limits?: ServedLimits;
+  /** How hard the model thinks in chat; null or absent: the model's own level. */
+  thinking?: ThinkingWire | null;
+  /** The kinds of work its owner gave another model or level (lib/brick-work.ts); a kind not named here is the same as chat. */
+  work?: Partial<Record<WorkKind, ServedWork<Prisma.JsonValue>>>;
   /** Own key only: the number of the bot's choice of key and model this answer is for (`bots.ai_assignment_rev`); a report of the reply names it back. */
   assignment?: number;
 } & Partial<OwnKeyFacts>;
@@ -105,6 +111,7 @@ const loadBot = (botId: string) =>
       aiProviderRef: true,
       aiModel: true,
       aiAssignmentRev: true,
+      aiWork: true,
       behaviorConfig: true,
       createdById: true,
       roomId: true,
@@ -150,6 +157,26 @@ export async function credentialsForBot(botId: string, options: { asker?: string
   }
   const main = await mainCredentials(bot, others);
   if (main.status !== 200 || main.body.source === 'resting') return main;
+  // A level picked for Universe AI counts only when the bot itself is on it, not while it stands in for a key
+  if (main.body.source === 'universe-ai' && bot.aiProviderRef === UNIVERSE_AI_REF && !main.body.standingInFor) {
+    const provider = main.body;
+    const choices = readWork(bot.aiWork, UNIVERSE_AI_REF);
+    if (Object.keys(choices).length > 0) {
+      Object.assign(
+        main.body,
+        servedWork({
+          choices,
+          ref: UNIVERSE_AI_REF,
+          provider: await withLevelFacts(provider),
+          chatModel: provider.model,
+          lend: null,
+          cap: (await getServerLimits()).universeAiThinking,
+          // Universe AI has one model: only the level differs between kinds of work
+          describe: () => ({ supportsVision: provider.supportsVision, settings: provider.settings as Prisma.JsonValue }),
+        }),
+      );
+    }
+  }
   const answer = { status: 200 as const, body: { ...(await withLimits(bot, main.body)), ...(others ? { forOthers: true } : {}) } };
   // Only a bot on Universe AI or a person's own key has its images decided here; a pinned server provider stays as it was
   if (answer.body.source === 'provider') return answer;
@@ -279,7 +306,21 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
     const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
     // The bot's own model on this key; the bot server reads `model` and `supportsVision`, so it needs nothing new
     // For other people the lend to this universe decides which of the key's models may run (#575), as for any bot
-    const model = servedModel(chosen, key, lent?.ok ? lent.lendModels : verdict.lendModels) ?? key.model;
+    const lend = lent?.ok ? lent.lendModels : verdict.lendModels;
+    const model = servedModel(chosen, key, lend) ?? key.model;
+    const work = servedWork({
+      choices: readWork(bot.aiWork, ref),
+      ref,
+      provider: key,
+      chatModel: model,
+      lend,
+      // Not read for a person's own key
+      cap: 'own',
+      describe: (other) => ({
+        supportsVision: modelSupportsVision(key, other),
+        settings: providerPayload({ ...key, settings: other !== key.model ? settingsForModel(key, other) : key.settings }).settings as Prisma.JsonValue,
+      }),
+    });
     return {
       status: 200,
       body: {
@@ -290,6 +331,7 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
           settings: model && model !== key.model ? settingsForModel(key, model) : key.settings,
         }),
         source: 'own-key',
+        ...work,
         // The number of the bot's choice of key and model this answer is for: a report of how the reply went names it back (POST /api/bots/:id/ai-health)
         assignment: chosen.aiAssignmentRev,
         keyOwnerId: provider.ownerId,

@@ -22,7 +22,7 @@ export async function GET(request: NextRequest) {
 }
 
 /**
- * PATCH /api/admin/bot-limits { universeAi?, artifacts?, guard?, fairUsage?, files?, bricks? } - changes only the values it names,
+ * PATCH /api/admin/bot-limits { universeAi?, universeAiThinking?, artifacts?, guard?, fairUsage?, files?, bricks? } - changes only the values it names,
  * e.g. { universeAi: { reply: 16000 } }. Answers with all of them as saved, or 400 with the line that says why not.
  */
 export async function PATCH(request: NextRequest) {

@@ -26,6 +26,7 @@ import {
   type ReplyLimits,
   type ServerLimits,
 } from '@/lib/bot-limit-values';
+import { THINKING_LEVELS, type ThinkingLevel } from '@/lib/thinking-levels';
 import { VOICE_LIMITS_RECOMMENDED, VOICE_RANGES, textReserve, type VoiceKeyLimitName, type VoiceKeyLimitValues, type VoiceLimits } from '@/lib/voice-limit-values';
 
 /** One limit that shapes bot replies or artifacts (#666): what it is, its value, and the recommended one. */
@@ -257,6 +258,27 @@ export function LimitGroup({ title, note, limits, onChange }: { title: string; n
       </FormSheet>
     </section>
   );
+}
+
+/** The highest thinking level on Universe AI: a choice of four, sent and saved by name. */
+export function universeThinkingLimit(level: ThinkingLevel): Limit {
+  const words: Record<ThinkingLevel, { label: string; meaning: string }> = {
+    own: { label: 'Model’s own', meaning: 'Each model thinks as much as it does by itself. Quick can be picked too where it costs no more.' },
+    quick: { label: 'Quick', meaning: 'Quick can be picked on every model that has it.' },
+    normal: { label: 'Normal', meaning: 'Quick or Normal can be picked.' },
+    deep: { label: 'Deep', meaning: 'Every level can be picked. Deep takes the longest and costs the most.' },
+  };
+  return {
+    id: 'universeAiThinking',
+    label: 'Highest thinking level',
+    hint: 'The most a Brick on Universe AI can be set to. Universe pays, and a higher level costs more.',
+    unit: '',
+    value: THINKING_LEVELS.indexOf(level),
+    // No level is marked: what Universe pays for is the super admin's call
+    recommended: -1,
+    options: THINKING_LEVELS.map((name, value) => ({ value, ...words[name] })),
+    fixedSteps: true,
+  };
 }
 
 const TOKENS = 'tokens';
@@ -1865,6 +1887,11 @@ export function UniverseAiLimits() {
             note="People with their own key set these on their key. A Brick’s editors can lower them for one Brick."
             limits={replyLimits(limits.universeAi)}
             onChange={(id, value) => save({ universeAi: { [id]: value } })}
+          />
+          <LimitGroup
+            title="Thinking on Universe AI"
+            limits={[universeThinkingLimit(limits.universeAiThinking)]}
+            onChange={(_, value) => save({ universeAiThinking: THINKING_LEVELS[value] })}
           />
           <LimitGroup title="Artifacts, for all Bricks" limits={artifactLimits(limits.artifacts)} onChange={(id, value) => save({ artifacts: { [id]: value } })} />
           <Settings label="Saving artifacts">

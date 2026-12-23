@@ -72,6 +72,7 @@ describe('GET /api/me/bot-ai', () => {
       keys: [{ id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', logo: 'deepseek', plainIcon: null, group: 'hosted', addressTyped: false, universeName: 'Sandbox Universe', status: 'working', refusedReplies: 0, ifDown: 'universe-ai', model: 'deepseek-v4-flash', output: null, supportsVision: false, visionModels: ['deepseek-v4-flash-vision-exp'], models: DEEPSEEK_MODELS, modelsProblem: null, limited: false, limits: { reply: 32000, steps: 30 } }],
       currentKey: null,
       vision: { saved: null, savedKey: null },
+      work: null,
       providers: null,
     });
     expect(db.botsAiProvider.findMany.mock.calls[0][0].where).toEqual({ ownerId: 'mishari', lends: { some: { universeId: 'sandbox' } } });

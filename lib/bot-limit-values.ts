@@ -1,3 +1,5 @@
+import { isThinkingLevel, type ThinkingLevel } from '@/lib/thinking-levels';
+
 /**
  * Bot limits (#666): what each limit is called, its recommended value, and which values can be saved. No database here,
  * so the Orbit pages read the same values the server does. Saving and reading them is lib/bot-limits.ts.
@@ -155,6 +157,8 @@ export interface BrickLimits {
 /** What a super admin sets, all in one place. */
 export interface ServerLimits {
   universeAi: ReplyLimits;
+  /** The highest thinking level a Brick on Universe AI can be set to (Universe pays). "own" until changed: each model's own level. */
+  universeAiThinking: ThinkingLevel;
   artifacts: ArtifactLimits;
   /** "Say when nothing was saved": a bot that claims an artifact it never saved tries once more, then the chat says so. */
   guard: boolean;
@@ -173,6 +177,7 @@ export const FAIR_USAGE_WINDOW_HOURS = 5;
 
 export const SERVER_LIMITS_RECOMMENDED: ServerLimits = {
   universeAi: REPLY_LIMITS_RECOMMENDED,
+  universeAiThinking: 'own',
   artifacts: ARTIFACT_LIMITS_RECOMMENDED,
   guard: true,
   fairUsage: FAIR_USAGE_RECOMMENDED,
@@ -315,6 +320,7 @@ export function readServerLimits(saved: unknown): ServerLimits {
   const all = isRecord(saved) ? saved : {};
   return {
     universeAi: readReplyLimits(all.universeAi),
+    universeAiThinking: isThinkingLevel(all.universeAiThinking) ? all.universeAiThinking : SERVER_LIMITS_RECOMMENDED.universeAiThinking,
     artifacts: readGroup(all.artifacts, ARTIFACT_RANGES, ARTIFACT_LIMITS_RECOMMENDED),
     guard: typeof all.guard === 'boolean' ? all.guard : SERVER_LIMITS_RECOMMENDED.guard,
     fairUsage: readGroup(all.fairUsage, FAIR_USAGE_RANGES, FAIR_USAGE_RECOMMENDED),
@@ -351,6 +357,7 @@ export const checkReplyLimits = (input: unknown, group = 'limits'): Checked<Part
 /** A super admin's change, as it can be sent: any of the parts, each with only the values that change. */
 export type ServerLimitsChange = Partial<{
   universeAi: Partial<ReplyLimits>;
+  universeAiThinking: ThinkingLevel;
   artifacts: Partial<ArtifactLimits>;
   guard: boolean;
   fairUsage: Partial<FairUsage>;
@@ -358,7 +365,7 @@ export type ServerLimitsChange = Partial<{
   bricks: Partial<BrickLimits>;
 }>;
 
-/** A super admin's change: any of the six parts, each checked. */
+/** A super admin's change: any of the parts, each checked. */
 export function checkServerLimits(input: unknown): Checked<ServerLimitsChange> {
   if (!isRecord(input)) return { ok: false, error: 'Expected an object' };
   const out: ServerLimitsChange = {};
@@ -366,6 +373,11 @@ export function checkServerLimits(input: unknown): Checked<ServerLimitsChange> {
     if (key === 'guard') {
       if (typeof value !== 'boolean') return { ok: false, error: 'guard must be true or false' };
       out.guard = value;
+      continue;
+    }
+    if (key === 'universeAiThinking') {
+      if (!isThinkingLevel(value)) return { ok: false, error: 'universeAiThinking must be own, quick, normal or deep' };
+      out.universeAiThinking = value;
       continue;
     }
     const ranges =

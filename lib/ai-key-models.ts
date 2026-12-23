@@ -89,6 +89,10 @@ export type ModelFacts = {
   vision?: boolean;
   context?: number;
   output?: number;
+  /** The thinking efforts the provider says the model takes (OpenRouter's `reasoning.supported_efforts`). */
+  efforts?: string[];
+  /** The provider says it thinks, at some effort, when a request does not say (OpenRouter's `reasoning.default_effort`). */
+  thinks?: boolean;
 };
 export type ModelFactsById = Record<string, ModelFacts>;
 export type ProbeModelsResult = { ok: true; models: string[]; facts: ModelFactsById } | { ok: false; message: string; reason: ProbeFailure; noList?: true };
@@ -166,6 +170,14 @@ export function factsOf(entry: unknown): ModelFacts {
   if (vision !== undefined) facts.vision = vision;
   if (context !== undefined) facts.context = context;
   if (output !== undefined) facts.output = output;
+  // OpenRouter: a `reasoning` object on a model that thinks. A list of efforts, null for all of them, or no list for none to pick
+  const reasoning = isRecord(entry.reasoning) ? entry.reasoning : null;
+  if (reasoning && 'supported_efforts' in reasoning) {
+    const efforts = reasoning.supported_efforts === null ? ['low', 'medium', 'high'] : Array.isArray(reasoning.supported_efforts) ? reasoning.supported_efforts.filter((word): word is string => typeof word === 'string') : [];
+    if (efforts.length > 0) facts.efforts = efforts;
+    const byDefault = reasoning.default_effort;
+    if (reasoning.default_enabled !== false && typeof byDefault === 'string' && !['none', 'minimal'].includes(byDefault)) facts.thinks = true;
+  }
   return facts;
 }
 

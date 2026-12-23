@@ -48,6 +48,7 @@ describe('the values', () => {
     expect(readServerLimits(null)).toEqual(SERVER_LIMITS_RECOMMENDED);
     expect(SERVER_LIMITS_RECOMMENDED).toEqual({
       universeAi: { reply: 32000, steps: 30, continue: 2, memory: 20, read: 50000, wait: 60, recentFiles: 5, results: 10, part: 8000, room: 80000 },
+      universeAiThinking: 'own',
       artifacts: { size: 2, versions: 0, save: 30, media: 50, mediaFiles: 50 },
       guard: true,
       fairUsage: { signedIn: 30, guest: 10, guestPool: 200 },

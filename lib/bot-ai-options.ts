@@ -8,6 +8,8 @@ import { getServerLimits, keyReplyLimits } from '@/lib/bot-limits';
 import { brickHasNoRoomText, isBrick, ownsBrick } from '@/lib/brick';
 import type { ReplyLimits } from '@/lib/bot-limit-values';
 import { keyVisionModels, readVisionPick, usableVisionKey, type AnotherProblem, type VisionPick } from '@/lib/bot-vision';
+import { levelsOf, readWork, runLevel, withLevelFacts, workKindsFor, type UniverseCap, type WorkKind } from '@/lib/brick-work';
+import type { ThinkingLevel, ThinkingProvider } from '@/lib/thinking-levels';
 
 /**
  * What the game's bot page offers under "Runs on" for one bot (#374). Nobody is shown the server's provider list: the
@@ -41,6 +43,18 @@ export interface KeyModelOption {
   output?: number;
 }
 
+/** The page's "For each kind of work": a model and a thinking level for each (lib/brick-work.ts). */
+export interface BotWorkOptions {
+  /** Chat's model, as it runs now. */
+  chatModel: string | null;
+  /** Whether a kind may run on another model than chat: on the viewer's own key, never on Universe AI. */
+  pickModel: boolean;
+  /** Each kind this bot has, as it runs. `same`: nothing is saved for it, so it follows chat. `model` null: chat's model. */
+  kinds: { kind: WorkKind; model: string | null; level: ThinkingLevel; same: boolean }[];
+  /** The levels each model offers here, by model id. */
+  levels: Record<string, ThinkingLevel[]>;
+}
+
 export interface BotAiOptions {
   /** The bot's current ref ("universe-ai", a provider id, a key id, or null). */
   current: string | null;
@@ -56,6 +70,8 @@ export interface BotAiOptions {
   currentKey: { id: string; name: string; ownerName: string | null; mine: boolean; status: 'working' | 'down'; /** Replies in a row its provider turned down as a request it will not take; 3 or more is "refusing" (still Working, nothing moves). */ refusedReplies: number; ifDown: 'universe-ai' | 'stop'; logo: string | null; plainIcon: 'plug' | 'chip' | null; group: 'own-computer' | 'hosted' | null; addressTyped: boolean; model: string | null; /** The longest reply the bot's model can write, when known (#673). */ output: number | null; supportsVision: boolean | null; visionModels: string[]; limits: BotLimitCeiling } | null;
   /** What the owner picked for the bot's images (null = nothing picked), and, for "Another model", the key picked and whether it can be used now. */
   vision: { saved: VisionPick | null; savedKey: { name: string; problem: AnotherProblem | null } | null };
+  /** Null when the viewer may not choose here: a bot not made yet, someone else's key, or a pinned provider. */
+  work: BotWorkOptions | null;
   /** Always null now. The field stays so a game build that still reads it shows no pin choice. */
   providers: null;
 }
@@ -79,7 +95,7 @@ export async function botAiOptions(input: {
   const bot = input.botId
     ? await prisma.bot.findUnique({
         where: { id: input.botId },
-        select: { id: true, roomId: true, ownerId: true, deletedAt: true, aiProviderRef: true, aiModel: true, behaviorConfig: true, createdById: true, createdBy: { select: { id: true, name: true } } },
+        select: { id: true, roomId: true, ownerId: true, deletedAt: true, aiProviderRef: true, aiModel: true, aiWork: true, behaviorConfig: true, createdById: true, createdBy: { select: { id: true, name: true } } },
       })
     : null;
   if (input.botId && !bot) return { ok: false, status: 404, error: 'Brick not found' };
@@ -120,7 +136,7 @@ export async function botAiOptions(input: {
     prisma.botsAiProvider.findMany({
       where: { ownerId: input.viewer.id, ...(universe ? { lends: { some: { universeId: universe.id } } } : {}) },
       orderBy: { createdAt: 'asc' },
-      select: { providerId: true, name: true, endpoint: true, apiKeyEncrypted: true, settings: true, model: true, supportsVision: true, downSince: true, refusedBricks: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } },
+      select: { providerId: true, name: true, type: true, endpoint: true, apiKeyEncrypted: true, settings: true, model: true, supportsVision: true, downSince: true, refusedBricks: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } },
     }),
     bot?.aiProviderRef && bot.aiProviderRef !== UNIVERSE_AI_REF
       ? prisma.botsAiProvider.findUnique({ where: { providerId: bot.aiProviderRef }, select: { providerId: true, name: true, ownerId: true, owner: { select: { name: true } }, endpoint: true, settings: true, model: true, supportsVision: true, downSince: true, refusedBricks: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } } })
@@ -144,9 +160,19 @@ export async function botAiOptions(input: {
   const saved = readVisionPick(bot?.behaviorConfig);
   const savedKey = saved?.choice === 'another' && bot ? await savedVisionKey(saved, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, current?.ownerId ?? null, input.viewer.id) : null;
 
+  let work: BotWorkOptions | null = null;
+  if (bot?.aiProviderRef === UNIVERSE_AI_REF && universeAi) {
+    work = workOptions(bot, UNIVERSE_AI_REF, await withLevelFacts(universeAi), universeAi.model, [], serverLimits.universeAiThinking);
+  } else if (bot?.aiProviderRef) {
+    // The key's owner, for their key: the same rule as picking its model
+    const index = ownKeys.findIndex((key) => key.providerId === bot.aiProviderRef);
+    if (index >= 0) work = workOptions(bot, bot.aiProviderRef, ownKeys[index], currentModel ?? ownKeys[index].model, (keyLists[index].models ?? []).map((model) => model.id), 'own');
+  }
+
   return {
     ok: true,
     options: {
+      work,
       current: bot?.aiProviderRef ?? null,
       currentModel: bot?.aiModel ?? null,
       universeAi: { available: !!universeAi, model: universeAi?.model ?? null, supportsVision: universeAi?.supportsVision ?? null, limits: ceilingOf(serverLimits.universeAi) },
@@ -166,6 +192,27 @@ export async function botAiOptions(input: {
       providers: null,
     },
   };
+}
+
+function workOptions(
+  bot: { roomId: string | null; aiWork: unknown },
+  ref: string,
+  provider: ThinkingProvider & { model: string | null },
+  chatModel: string | null,
+  /** The models a kind may be given (none on Universe AI). */
+  models: string[],
+  cap: UniverseCap,
+): BotWorkOptions {
+  const choices = readWork(bot.aiWork, ref);
+  const chatLevel = choices.chat?.level ?? 'own';
+  const kinds = workKindsFor(bot.roomId === null).map((kind) => {
+    const choice = choices[kind];
+    // A saved model the key no longer offers here runs on chat's, and is shown that way
+    const model = kind !== 'chat' && choice?.model && models.includes(choice.model) ? choice.model : null;
+    return { kind, model, level: runLevel(ref, provider, model ?? chatModel, choice?.level ?? chatLevel, cap), same: kind !== 'chat' && !choice };
+  });
+  const offered = [...new Set([...models, ...(chatModel ? [chatModel] : [])])];
+  return { chatModel, pickModel: ref !== UNIVERSE_AI_REF, kinds, levels: Object.fromEntries(offered.map((model) => [model, levelsOf(ref, provider, model, cap)])) };
 }
 
 /** The key picked for "Another model", by name, and why it can't be used now (null when it can). */
