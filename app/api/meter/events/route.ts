@@ -19,7 +19,7 @@ async function write(raw: unknown): Promise<EventResult> {
   // Who it was for and which Brick did it are worked out here, never taken from the request: a person's key, their account and whether the bot is a Brick are ours to say
   const botId = typeof body.botId === 'string' && body.botId ? body.botId : null;
   const bot = botId ? await describeBot(botId) : null;
-  if (botId && !bot) return { eventId, status: 'unknown_bot', error: 'Bot not found' };
+  if (botId && !bot) return { eventId, status: 'unknown_bot', error: 'Brick not found' };
   let personId: string | null = null;
   let guestId: string | null = null;
   if (typeof body.userId === 'string' && body.userId) {

@@ -79,7 +79,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     provider.findFirst.mockResolvedValue(deepseek);
     const response = await ask();
     expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({ error: 'Bot not found' });
+    expect(await response.json()).toEqual({ error: 'Brick not found' });
     expect(provider.findFirst).not.toHaveBeenCalled();
     expect(provider.findUnique).not.toHaveBeenCalled();
     // Taken back with Undo, it runs again as it did
@@ -234,7 +234,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     ['not-lent', /no longer lent to this universe/],
     ['no-access', /key’s owner can no longer manage it here/],
     ['no-owner', /isn’t anyone’s/],
-  ])('when the key may no longer run the bot (%s): moves it to Universe AI, tells the universe owner once, serves Universe AI', async (reason, text) => {
+  ])('when the key may no longer run the Brick (%s): moves it to Universe AI, tells the universe owner once, serves Universe AI', async (reason, text) => {
     bot.findUnique.mockResolvedValue(botOn('key-1'));
     provider.findUnique.mockResolvedValue(ownKey);
     provider.findFirst.mockResolvedValue(deepseek);

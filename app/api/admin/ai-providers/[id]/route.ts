@@ -300,7 +300,7 @@ export async function DELETE(
     const current = await resolveUniverseAiProvider();
     if (current?.providerId === id && (await prisma.bot.count({ where: { aiProviderRef: UNIVERSE_AI_REF } })) > 0) {
       return NextResponse.json(
-        { error: 'Bots run on Universe AI through this provider. Make another provider the default first.' },
+        { error: 'Bricks run on Universe AI through this provider. Make another provider the default first.' },
         { status: 400 }
       );
     }

@@ -26,7 +26,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const lent = await lendApp(user.id, connectionId, parsed.data);
     if (lent === 'not_found') return respond({ error: NOT_FOUND }, 404);
     if (lent === 'not_lendable') return respond({ error: 'This app is signed in as you, so it stays yours' }, 409);
-    if (lent === 'no_access') return respond({ error: 'You cannot manage bots in that universe' }, 403);
+    if (lent === 'no_access') return respond({ error: 'You cannot manage Bricks in that universe' }, 403);
     return respond({ universeId: lent.universeId, things: lent.things, usesPerDay: lent.usesPerDay }, 201);
   });
 }

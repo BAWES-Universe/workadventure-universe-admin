@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { reportFailure } from '@/lib/report-failure';
 
@@ -12,7 +13,7 @@ export async function GET(request: NextRequest) {
     const search = searchParams.get('search') || '';
 
     // Build where clause
-    const where: any = {
+    const where: Prisma.RoomTemplateWhereInput = {
       isActive: true,
       visibility: 'public',
     };

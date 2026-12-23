@@ -56,7 +56,7 @@ async function openEdit() {
   render(<UniverseDetailPage />);
   fireEvent.click(await screen.findByRole('button', { name: /Edit/ }));
   fireEvent.click(await screen.findByRole('button', { name: 'Advanced settings' }));
-  return screen.findByRole('switch', { name: 'Bot chat telemetry' });
+  return screen.findByRole('switch', { name: 'Brick chat telemetry' });
 }
 
 test('Advanced settings is collapsed when Edit opens, and holds the one row, which is not a Bots group', async () => {
@@ -65,11 +65,11 @@ test('Advanced settings is collapsed when Edit opens, and holds the one row, whi
   fireEvent.click(await screen.findByRole('button', { name: /Edit/ }));
   const head = await screen.findByRole('button', { name: 'Advanced settings' });
   expect(head).toHaveAttribute('aria-expanded', 'false');
-  expect(screen.queryByRole('switch', { name: 'Bot chat telemetry' })).not.toBeInTheDocument();
-  expect(screen.queryByText(/Hide bot conversations/)).not.toBeInTheDocument();
+  expect(screen.queryByRole('switch', { name: 'Brick chat telemetry' })).not.toBeInTheDocument();
+  expect(screen.queryByText(/Hide Brick conversations/)).not.toBeInTheDocument();
   fireEvent.click(head);
-  expect(await screen.findByRole('switch', { name: 'Bot chat telemetry' })).toBeChecked();
-  expect(screen.getByText(/Helps us find and fix bots that misbehave/)).toBeInTheDocument();
+  expect(await screen.findByRole('switch', { name: 'Brick chat telemetry' })).toBeChecked();
+  expect(screen.getByText(/Helps us find and fix Bricks that misbehave/)).toBeInTheDocument();
 });
 
 test('turning it off asks nothing and is saved by Save', async () => {
@@ -77,7 +77,7 @@ test('turning it off asks nothing and is saved by Save', async () => {
   const toggle = await openEdit();
   expect(toggle).toBeChecked();
   fireEvent.click(toggle);
-  expect(screen.queryByText('Turn bot chat telemetry on?')).not.toBeInTheDocument();
+  expect(screen.queryByText('Turn Brick chat telemetry on?')).not.toBeInTheDocument();
   expect(patches).toHaveLength(0);
   fireEvent.click(screen.getByRole('button', { name: /Save/ }));
   await waitFor(() => expect(patches).toHaveLength(1));
@@ -89,13 +89,13 @@ test('turning it back on asks once, with the exact words, and only Turn on chang
   const toggle = await openEdit();
   expect(toggle).not.toBeChecked();
   fireEvent.click(toggle);
-  expect(await screen.findByText('Turn bot chat telemetry on?')).toBeInTheDocument();
-  expect(screen.getByText(/Chats with every bot in Test universe go to analytics and error reports again\. The Universe team can read saved chats on the admin pages, including ones from while it was off\./)).toBeInTheDocument();
+  expect(await screen.findByText('Turn Brick chat telemetry on?')).toBeInTheDocument();
+  expect(screen.getByText(/Chats with every Brick in Test universe go to analytics and error reports again\. The Universe team can read saved chats on the admin pages, including ones from while it was off\./)).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-  expect(screen.getByRole('switch', { name: 'Bot chat telemetry' })).not.toBeChecked();
-  fireEvent.click(screen.getByRole('switch', { name: 'Bot chat telemetry' }));
+  expect(screen.getByRole('switch', { name: 'Brick chat telemetry' })).not.toBeChecked();
+  fireEvent.click(screen.getByRole('switch', { name: 'Brick chat telemetry' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
-  await waitFor(() => expect(screen.getByRole('switch', { name: 'Bot chat telemetry' })).toBeChecked());
+  await waitFor(() => expect(screen.getByRole('switch', { name: 'Brick chat telemetry' })).toBeChecked());
   expect(patches).toHaveLength(0);
   fireEvent.click(screen.getByRole('button', { name: /Save/ }));
   await waitFor(() => expect(patches).toHaveLength(1));
@@ -108,7 +108,7 @@ test('saving other changes with the setting left alone sends it unchanged and as
   fireEvent.click(await screen.findByRole('button', { name: /Edit/ }));
   fireEvent.click(await screen.findByRole('button', { name: /Save/ }));
   await waitFor(() => expect(patches).toHaveLength(1));
-  expect(screen.queryByText('Turn bot chat telemetry on?')).not.toBeInTheDocument();
+  expect(screen.queryByText('Turn Brick chat telemetry on?')).not.toBeInTheDocument();
   expect(patches[0].hideBotConversations).toBe(true);
 });
 
@@ -116,8 +116,8 @@ test('"What\'s sent" opens the popup with the approved words and Close', async (
   stored = false;
   await openEdit();
   fireEvent.click(screen.getByRole('button', { name: 'What’s sent' }));
-  expect(await screen.findByText('Bots always save their chats and remember people the same way. This only decides where the chat text goes.')).toBeInTheDocument();
-  expect(screen.getByText('Bot chats go to our analytics and error reports, so we can find and fix bots that misbehave.')).toBeInTheDocument();
+  expect(await screen.findByText('Bricks always save their chats and remember people the same way. This only decides where the chat text goes.')).toBeInTheDocument();
+  expect(screen.getByText('Brick chats go to our analytics and error reports, so we can find and fix Bricks that misbehave.')).toBeInTheDocument();
   expect(screen.getByText('Chats stay saved in our database, which only the Universe team can open.')).toBeInTheDocument();
   expect(screen.getByText('Chats between people are never part of this.')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Close' }));

@@ -129,7 +129,7 @@ describe('editSavedKey', () => {
   it('refuses a picked model the provider says calls no tools, without asking it (#706)', async () => {
     db.botsAiProvider.findFirst.mockResolvedValue(openai);
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'tiny-chat'], facts: { 'tiny-chat': { tools: false } } });
-    expect(await editSavedKey('maker', 'key-2', { model: 'tiny-chat' })).toEqual({ ok: false, status: 400, message: 'tiny-chat can’t use tools, which bots need.' });
+    expect(await editSavedKey('maker', 'key-2', { model: 'tiny-chat' })).toEqual({ ok: false, status: 400, message: 'tiny-chat can’t use tools, which Bricks need.' });
     expect(probeChat).not.toHaveBeenCalled();
     expect(db.botsAiProvider.updateMany).not.toHaveBeenCalled();
   });
@@ -138,7 +138,7 @@ describe('editSavedKey', () => {
     db.botsAiProvider.findFirst.mockResolvedValue(openai);
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'llama-no-tools'], facts: {} });
     (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'request', message: 'does not support tools (400).' }).mockResolvedValueOnce({ ok: true });
-    expect(await editSavedKey('maker', 'key-2', { model: 'llama-no-tools' })).toEqual({ ok: false, status: 400, message: 'llama-no-tools can’t use tools, which bots need.' });
+    expect(await editSavedKey('maker', 'key-2', { model: 'llama-no-tools' })).toEqual({ ok: false, status: 400, message: 'llama-no-tools can’t use tools, which Bricks need.' });
     expect((probeChat as jest.Mock).mock.calls[1][0]).not.toHaveProperty('withTool');
     expect(db.botsAiProvider.updateMany).not.toHaveBeenCalled();
   });
@@ -488,7 +488,7 @@ describe('POST /api/me/ai-keys/:id/models', () => {
 
   it('says why when none of the models can call tools (#706)', async () => {
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['tiny-chat'], facts: { 'tiny-chat': { tools: false } } });
-    expect(await (await models('key-1', { address: 'https://new.trycloudflare.com' })).json()).toEqual({ ok: false, message: 'None of LM Studio’s models here can use tools, which bots need.' });
+    expect(await (await models('key-1', { address: 'https://new.trycloudflare.com' })).json()).toEqual({ ok: false, message: 'None of LM Studio’s models here can use tools, which Bricks need.' });
   });
 
   it('tries a new address when one is given', async () => {

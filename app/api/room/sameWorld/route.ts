@@ -49,7 +49,7 @@ export async function GET(request: NextRequest) {
     }
     
     // Filter rooms by tags if needed
-    let filteredRooms = worldData.rooms;
+    const filteredRooms = worldData.rooms;
     if (!bypassTagFilter && tags.length > 0) {
       // TODO: Implement tag-based filtering if you add tags to rooms
       // For now, return all rooms

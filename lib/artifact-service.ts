@@ -411,13 +411,13 @@ async function passBotGate(call: BotCall): Promise<{ botName: string; hidden: bo
     action: call.chat.kind === 'dm' ? 'dm' : 'chat',
     person: { signedIn: call.person.signedIn, identifier: call.person.identifier },
   });
-  if (!access) throw new ArtifactError('bot_not_found', 404, 'No such bot.');
-  if (!access.allowed) throw new ArtifactError('not_allowed', 403, access.reason ?? 'This person cannot use this bot.');
+  if (!access) throw new ArtifactError('bot_not_found', 404, 'No such Brick.');
+  if (!access.allowed) throw new ArtifactError('not_allowed', 403, access.reason ?? 'This person cannot use this Brick.');
   const [bot, privacy] = await Promise.all([
     prisma.bot.findUnique({ where: { id: call.botId }, select: { name: true } }),
     loadBotPrivacy(call.botId),
   ]);
-  if (!bot) throw new ArtifactError('bot_not_found', 404, 'No such bot.');
+  if (!bot) throw new ArtifactError('bot_not_found', 404, 'No such Brick.');
   return { botName: bot.name, hidden: privacy?.hidden === true };
 }
 

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { BotsAiProvider } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
@@ -99,7 +100,7 @@ function botChatUrl(type: string, endpoint: string | null | undefined): string |
  * Test provider connection based on type
  */
 async function testProviderConnection(
-  provider: any,
+  provider: Pick<BotsAiProvider, 'type' | 'endpoint' | 'model'>,
   apiKey: string | null
 ): Promise<{ success: boolean; error?: string; details?: string }> {
   const { type, endpoint } = provider;
@@ -229,20 +230,20 @@ async function testProviderConnection(
             signal: AbortSignal.timeout(5000),
           });
           return { success: genericResponse.ok };
-        } catch (error: any) {
+        } catch (error) {
           return {
             success: false,
             error: 'Connection failed',
-            details: error.message,
+            details: (error as Error).message,
           };
         }
       }
     }
-  } catch (error: any) {
+  } catch (error) {
     return {
       success: false,
       error: 'Connection test failed',
-      details: error.message || 'Unknown error',
+      details: (error as Error).message || 'Unknown error',
     };
   }
 }
