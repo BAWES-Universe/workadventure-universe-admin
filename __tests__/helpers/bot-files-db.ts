@@ -11,6 +11,9 @@ export const db = {
   files: [] as Row[],
   parts: [] as Row[],
   counters: new Map<string, number>(),
+  /** Stored files queued for the bot server to take out of the uploader, and stored files on a nearby chat's shared list. */
+  removals: [] as Row[],
+  shared: [] as string[],
   /** Artifacts, for the search that also finds them (only read). */
   artifacts: [] as Row[],
   /** The super admin's saved limits ("bot-limits"), or null for the recommended ones. */
@@ -22,6 +25,8 @@ export const db = {
     this.files.length = 0;
     this.parts.length = 0;
     this.counters.clear();
+    this.removals.length = 0;
+    this.shared.length = 0;
   },
 };
 
@@ -88,7 +93,8 @@ const client: Row = {
       const row = db.files.find((file) => file.botId === key.botId && file.number === key.number);
       return row ? { ...row } : null;
     },
-    findMany: async ({ where, take }: Row) => db.files.filter((file) => matches(file, where)).slice(0, take ?? undefined).map((file) => ({ id: file.id })),
+    findMany: async ({ where, take }: Row) => db.files.filter((file) => matches(file, where)).slice(0, take ?? undefined).map((file) => ({ ...file })),
+    count: async ({ where }: Row) => db.files.filter((file) => matches(file, where)).length,
     update: async ({ where, data }: Row) => {
       const row = db.files.find((file) => file.id === where.id);
       if (!row) throw new Error('not found');
@@ -122,7 +128,17 @@ const client: Row = {
       return { count: data.length };
     },
   },
-  $transaction: async (steps: Promise<unknown>[]) => Promise.all(steps),
+  nearbySharedItem: {
+    count: async ({ where }: Row) => db.shared.filter((fileId) => fileId === where.fileId).length,
+  },
+  botFileRemoval: {
+    upsert: async ({ create }: Row) => {
+      if (!db.removals.some((row) => row.bucket === create.bucket && row.fileId === create.fileId)) db.removals.push({ ...create });
+      return create;
+    },
+  },
+  $executeRaw: async () => 0,
+  $transaction: async (steps: Promise<unknown>[] | ((tx: Row) => Promise<unknown>)) => (typeof steps === 'function' ? steps(client) : Promise.all(steps)),
 };
 
 export const fakePrisma = client;

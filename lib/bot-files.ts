@@ -510,14 +510,39 @@ export function resetFilePruneClock(): void {
   lastPruneAt = 0;
 }
 
-/** Removes guests' files past their day and, when the super admin keeps files for a number of days, older ones. */
+/**
+ * A guest's file past its day: the row goes, and the stored file too, through the list the bot server empties the uploader from.
+ * Not while somebody else may still open it: another row names it, or it is kept among what was shared in a nearby chat.
+ */
+async function pruneWithStored(row: { id: string; botId: string; bucket: string; fileId: string }): Promise<number> {
+  const { id, botId, bucket, fileId } = row;
+  return prisma.$transaction(async (tx) => {
+    // The same lock as deleteSentFile: of two rows of one stored file going at once, the second sees the first one gone
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`bot-file:${bucket}:${fileId}`}, 0))`;
+    const { count } = await tx.botFile.deleteMany({ where: { id } });
+    if (count === 0) return 0;
+    const stillUsed = (await tx.botFile.count({ where: { bucket, fileId } })) + (await tx.nearbySharedItem.count({ where: { fileId: `${bucket}/${fileId}` } }));
+    if (stillUsed === 0) await tx.botFileRemoval.upsert({ where: { bucket_fileId: { bucket, fileId } }, update: {}, create: { botId, bucket, fileId } });
+    return count;
+  });
+}
+
+/**
+ * Removes guests' files past their day and, when the super admin keeps files for a number of days, older ones. A guest's stored
+ * file goes with it when it came in a direct message; one sent in a nearby chat stays for the others who were there.
+ */
 export async function pruneGoneFiles(ctx: Context = defaultContext()): Promise<number> {
   const { findable } = limitsOf(ctx);
   const gone: object[] = [{ expiresAt: { lte: ctx.now } }];
-  if (findable > 0) gone.push({ createdAt: { lte: new Date(ctx.now.getTime() - findable * DAY_MS) } });
-  const rows = await prisma.botFile.findMany({ where: { OR: gone }, select: { id: true }, take: PRUNE_BATCH });
+  // A guest's row has a day of its own and stays until then: removed sooner, nothing would be left to name its stored file
+  if (findable > 0) gone.push({ expiresAt: null, createdAt: { lte: new Date(ctx.now.getTime() - findable * DAY_MS) } });
+  const rows = await prisma.botFile.findMany({ where: { OR: gone }, select: { id: true, botId: true, bucket: true, fileId: true, chatKind: true, expiresAt: true }, take: PRUNE_BATCH });
   if (rows.length === 0) return 0;
-  const { count } = await prisma.botFile.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });
+  const stored = rows.flatMap(({ id, botId, bucket, fileId, chatKind, expiresAt }) => (expiresAt && bucket && fileId && chatKind === 'dm' ? [{ id, botId, bucket, fileId }] : []));
+  const withStored = new Set(stored.map((row) => row.id));
+  const rest = rows.filter((row) => !withStored.has(row.id)).map((row) => row.id);
+  let count = rest.length > 0 ? (await prisma.botFile.deleteMany({ where: { id: { in: rest } } })).count : 0;
+  for (const row of stored) count += await pruneWithStored(row);
   return count;
 }
 

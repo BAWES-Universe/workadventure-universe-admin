@@ -20,6 +20,7 @@ import { DELETE as deleteFile } from '@/app/api/bricks/[id]/files/[fileId]/route
 import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/route';
 import { FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
+import { pruneGoneFiles } from '@/lib/bot-files';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const session = getSessionUser as jest.Mock;
@@ -421,5 +422,13 @@ run('a Brick’s files (real database)', () => {
       // A place in one Brick's list is only a place in time: it shows nothing of another Brick
       expect((await page(`section=sent&cursor=${cursor}`, 'sara', otherBrickId)).body.files).toEqual([]);
     });
+  });
+
+  it('queues the stored file of a guest’s direct message once its day is over', async () => {
+    const row = await file(brickId, null, { expiresAt: new Date(Date.now() - DAY) });
+    await pruneGoneFiles();
+    expect(await prisma.botFile.count({ where: { id: row.id } })).toBe(0);
+    expect(await prisma.botFileRemoval.count({ where: { bucket: row.bucket!, fileId: row.fileId! } })).toBe(1);
+    await prisma.botFileRemoval.deleteMany({ where: { bucket: row.bucket!, fileId: row.fileId! } });
   });
 });

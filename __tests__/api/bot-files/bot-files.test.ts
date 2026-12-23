@@ -382,6 +382,33 @@ describe('files in bot chats (game #1508)', () => {
       expect(db.files.map((file) => file.ownerId)).toEqual(['owner']);
       expect(db.parts).toHaveLength(0);
     });
+
+    it('takes the stored file of a guest\'s direct message with it, unless someone else may still open it', async () => {
+      const now = new Date('2026-10-28T10:00:00Z');
+      const later = new Date('2026-10-29T10:00:01Z');
+      const stored = async (who: unknown, fileId: string) => {
+        await addFile(song(who as typeof guest, DM) as Parameters<typeof addFile>[0], { now });
+        Object.assign(db.files[db.files.length - 1], { bucket: 'chat', fileId, url: null });
+      };
+      await stored(guest, 'alone');
+      await stored(guest, 'also-mine');
+      await stored(person('owner'), 'also-mine');
+      await stored(guest, 'on-a-shared-list');
+      db.shared.push('chat/on-a-shared-list');
+      await stored(guest, 'sent-nearby');
+      db.files[db.files.length - 1].chatKind = 'nearby';
+      expect(await pruneGoneFiles({ now: later })).toBe(4);
+      expect(db.removals.map((row) => row.fileId)).toEqual(['alone']);
+    });
+
+    it('keeps a guest\'s row until its own day, so its stored file is not lost track of', async () => {
+      const limits = { text: 2_000_000, findable: 30, guestDays: 60 };
+      await addFile(song(guest, DM) as Parameters<typeof addFile>[0], { now: new Date('2026-09-01T00:00:00Z'), limits });
+      Object.assign(db.files[0], { bucket: 'chat', fileId: 'held', url: null });
+      expect(await pruneGoneFiles({ now: new Date('2026-10-05T00:00:00Z'), limits })).toBe(0);
+      expect(await pruneGoneFiles({ now: new Date('2026-11-01T00:00:01Z'), limits })).toBe(1);
+      expect(db.removals.map((row) => row.fileId)).toEqual(['held']);
+    });
   });
 
   describe('how long files can be found', () => {
