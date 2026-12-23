@@ -1,0 +1,325 @@
+import { Prisma } from '@prisma/client';
+import { memberWorldIdsOf } from '@/lib/access-scope';
+import type { SessionUser } from '@/lib/auth-session';
+import { prisma } from '@/lib/db';
+import { canSeeRoom, canSeeUniverse } from '@/lib/room-visibility';
+import { hiddenSystemOwnerId, notSystemRoom, notSystemUniverse, NOT_SYSTEM_USER } from '@/lib/system-user';
+import { wokaLayersForMany } from '@/lib/woka-avatar';
+
+/**
+ * Your places, for the game's Space tab: the universes you belong to with your role in each, the rooms you starred, the
+ * rooms you were in lately, one universe's rooms by world, and one search over all of it. Every room here is one you could
+ * enter (canSeeRoom): a room, world or universe that was made private meanwhile leaves the lists.
+ */
+
+export interface PlaceRoom {
+  id: string;
+  name: string;
+  description: string | null;
+  world: { id: string; name: string };
+  universe: { id: string; name: string };
+  /** Where the game goes: `/@/universe/world/room`. */
+  playPath: string;
+  stars: number;
+  starred: boolean;
+}
+
+export interface PlaceUniverse {
+  id: string;
+  name: string;
+  /** Highest role first. The owner's is Owner; empty for a universe you don't belong to (search). */
+  roles: string[];
+  owner: boolean;
+  /** How many of its rooms you can enter. */
+  rooms: number;
+}
+
+export interface PlacePerson {
+  id: string;
+  uuid: string;
+  name: string;
+  woka: string[];
+}
+
+export interface PlaceWorld {
+  id: string;
+  name: string;
+  rooms: PlaceRoom[];
+}
+
+/** How many rooms you were in lately are shown, and how many of the newest visits are read to find them. */
+export const RECENT_ROOMS = 6;
+const RECENT_VISITS_READ = 200;
+/** The most of each kind a search answers with. */
+export const FOUND_LIMIT = 20;
+/** Rooms are filtered by who may see them after they are read: enough are read that a page is still full. */
+const FOUND_READ = 100;
+
+const roomSelect = {
+  id: true,
+  name: true,
+  description: true,
+  slug: true,
+  isPublic: true,
+  world: {
+    select: {
+      id: true,
+      name: true,
+      slug: true,
+      isPublic: true,
+      universe: { select: { id: true, name: true, slug: true, isPublic: true, ownerId: true } },
+    },
+  },
+} satisfies Prisma.RoomSelect;
+type RoomRow = Prisma.RoomGetPayload<{ select: typeof roomSelect }>;
+
+/** The rows this person may see, in the order given, with their stars. */
+async function toRooms(rows: RoomRow[], viewer: SessionUser): Promise<PlaceRoom[]> {
+  const memberWorldIds = await memberWorldIdsOf(viewer.id, [...new Set(rows.map((room) => room.world.id))]);
+  const visible = rows.filter((room) => canSeeRoom(room, viewer, memberWorldIds));
+  if (visible.length === 0) return [];
+  const ids = visible.map((room) => room.id);
+  const [counts, mine] = await Promise.all([
+    prisma.favorite.groupBy({ by: ['roomId'], where: { roomId: { in: ids } }, _count: { _all: true } }),
+    prisma.favorite.findMany({ where: { userId: viewer.id, roomId: { in: ids } }, select: { roomId: true } }),
+  ]);
+  const stars = new Map(counts.map((row) => [row.roomId, row._count._all]));
+  const starred = new Set(mine.map((row) => row.roomId));
+  return visible.map((room) => ({
+    id: room.id,
+    name: room.name,
+    description: room.description,
+    world: { id: room.world.id, name: room.world.name },
+    universe: { id: room.world.universe.id, name: room.world.universe.name },
+    // Each slug encoded, so the game reads back the same three, whatever characters they hold.
+    playPath: `/@/${[room.world.universe.slug, room.world.slug, room.slug].map(encodeURIComponent).join('/')}`,
+    stars: stars.get(room.id) ?? 0,
+    starred: starred.has(room.id),
+  }));
+}
+
+const universeSelect = {
+  id: true,
+  name: true,
+  ownerId: true,
+  isPublic: true,
+  worlds: { select: { id: true, isPublic: true, rooms: { select: { id: true, isPublic: true } } } },
+} satisfies Prisma.UniverseSelect;
+type UniverseRow = Prisma.UniverseGetPayload<{ select: typeof universeSelect }>;
+
+/** How many rooms of this universe the viewer can enter. */
+function roomsIn(universe: UniverseRow, viewer: SessionUser, memberWorldIds: Set<string>): number {
+  const { isPublic, ownerId } = universe;
+  return universe.worlds.reduce(
+    (sum, world) =>
+      sum +
+      world.rooms.filter((room) =>
+        canSeeRoom({ isPublic: room.isPublic, world: { id: world.id, isPublic: world.isPublic, universe: { isPublic, ownerId } } }, viewer, memberWorldIds),
+      ).length,
+    0,
+  );
+}
+
+/** The universes you own or joined, yours first, then the ones joined last. */
+async function myUniverses(viewer: SessionUser, hidden: string | null): Promise<PlaceUniverse[]> {
+  const [owned, joined] = await Promise.all([
+    prisma.universe.findMany({
+      where: { AND: [{ ownerId: viewer.id }, notSystemUniverse(hidden)] },
+      select: universeSelect,
+      orderBy: { createdAt: 'desc' },
+    }),
+    prisma.universeMember.findMany({
+      where: { userId: viewer.id, universe: notSystemUniverse(hidden) },
+      select: { universe: { select: universeSelect }, roles: { select: { role: { select: { name: true, position: true } } } } },
+      orderBy: { joinedAt: 'desc' },
+    }),
+  ]);
+  const given = new Map(
+    joined.map((member) => [
+      member.universe.id,
+      [...member.roles].sort((a, b) => b.role.position - a.role.position).map(({ role }) => role.name),
+    ]),
+  );
+  const ownedIds = new Set(owned.map((universe) => universe.id));
+  const all = [...owned, ...joined.map((member) => member.universe).filter((universe) => !ownedIds.has(universe.id))];
+  const memberWorldIds = await memberWorldIdsOf(viewer.id, all.flatMap((universe) => universe.worlds.map((world) => world.id)));
+  return all.map((universe) => {
+    const owner = universe.ownerId === viewer.id;
+    const roles = given.get(universe.id) ?? [];
+    return {
+      id: universe.id,
+      name: universe.name,
+      roles: owner ? ['Owner', ...roles] : roles.length > 0 ? roles : ['Member'],
+      owner,
+      rooms: roomsIn(universe, viewer, memberWorldIds),
+    };
+  });
+}
+
+async function starredRooms(viewer: SessionUser, hidden: string | null): Promise<PlaceRoom[]> {
+  const favorites = await prisma.favorite.findMany({
+    where: { userId: viewer.id, roomId: { not: null }, room: notSystemRoom(hidden) },
+    select: { room: { select: roomSelect } },
+    orderBy: { favoritedAt: 'desc' },
+  });
+  return toRooms(favorites.flatMap(({ room }) => (room ? [room] : [])), viewer);
+}
+
+/** The rooms you were in last, each once, newest first. */
+async function recentRooms(viewer: SessionUser, hidden: string | null): Promise<PlaceRoom[]> {
+  const visits = await prisma.roomAccess.findMany({
+    where: { userId: viewer.id },
+    select: { roomId: true },
+    orderBy: { accessedAt: 'desc' },
+    take: RECENT_VISITS_READ,
+  });
+  const ids = [...new Set(visits.map((visit) => visit.roomId))];
+  if (ids.length === 0) return [];
+  const rows = await prisma.room.findMany({ where: { AND: [{ id: { in: ids } }, notSystemRoom(hidden)] }, select: roomSelect });
+  const byId = new Map(rows.map((room) => [room.id, room]));
+  const rooms = await toRooms(ids.flatMap((id) => byId.get(id) ?? []), viewer);
+  return rooms.slice(0, RECENT_ROOMS);
+}
+
+export async function myPlaces(viewer: SessionUser) {
+  const hidden = await hiddenSystemOwnerId();
+  const [universes, starred, recent] = await Promise.all([myUniverses(viewer, hidden), starredRooms(viewer, hidden), recentRooms(viewer, hidden)]);
+  return { universes, starred, recent };
+}
+
+/** One universe's rooms by world, oldest world and room first. Null when there is none this person may see. */
+export async function placesOfUniverse(viewer: SessionUser, universeId: string) {
+  const hidden = await hiddenSystemOwnerId();
+  const universe = await prisma.universe.findFirst({
+    where: { AND: [{ id: universeId }, notSystemUniverse(hidden)] },
+    select: { id: true, name: true, isPublic: true, ownerId: true, worlds: { select: { id: true } } },
+  });
+  if (!universe) return null;
+  const memberWorldIds = await memberWorldIdsOf(viewer.id, universe.worlds.map((world) => world.id));
+  const joined =
+    memberWorldIds.size > 0 ||
+    (await prisma.universeMember.count({ where: { userId: viewer.id, universeId: universe.id } })) > 0;
+  if (!canSeeUniverse(universe, viewer, joined)) return null;
+  const rows = await prisma.room.findMany({
+    where: { world: { universeId: universe.id } },
+    select: roomSelect,
+    orderBy: [{ world: { createdAt: 'asc' } }, { createdAt: 'asc' }],
+  });
+  const worlds = new Map<string, PlaceWorld>();
+  for (const room of await toRooms(rows, viewer)) {
+    const world = worlds.get(room.world.id) ?? { ...room.world, rooms: [] };
+    world.rooms.push(room);
+    worlds.set(world.id, world);
+  }
+  return { universe: { id: universe.id, name: universe.name }, worlds: [...worlds.values()] };
+}
+
+const contains = (text: string) => ({ contains: text, mode: 'insensitive' as const });
+
+/** Universes, rooms and people by name. A world's name finds its rooms, and so does a universe's. */
+export async function searchPlaces(viewer: SessionUser, query: string) {
+  const text = query.trim();
+  if (text === '') return { universes: [], rooms: [], people: [] };
+  const hidden = await hiddenSystemOwnerId();
+  const [universeRows, roomRows, people] = await Promise.all([
+    prisma.universe.findMany({
+      where: { AND: [{ OR: [{ name: contains(text) }, { description: contains(text) }] }, notSystemUniverse(hidden)] },
+      select: universeSelect,
+      orderBy: { name: 'asc' },
+      take: FOUND_READ,
+    }),
+    prisma.room.findMany({
+      where: {
+        AND: [
+          {
+            OR: [
+              { name: contains(text) },
+              { description: contains(text) },
+              { world: { name: contains(text) } },
+              { world: { universe: { name: contains(text) } } },
+            ],
+          },
+          // Read only what may be shown, so a page is not used up by rooms that are then left out.
+          ...(viewer.isSuperAdmin
+            ? []
+            : [
+                {
+                  OR: [
+                    { isPublic: true, world: { isPublic: true, universe: { isPublic: true } } },
+                    { world: { universe: { ownerId: viewer.id } } },
+                    { world: { members: { some: { userId: viewer.id } } } },
+                  ],
+                },
+              ]),
+          notSystemRoom(hidden),
+        ],
+      },
+      select: roomSelect,
+      orderBy: { name: 'asc' },
+      take: FOUND_READ,
+    }),
+    prisma.user.findMany({
+      // By name only: an email address or an account id finds nobody here.
+      where: { AND: [{ isGuest: false, name: contains(text) }, NOT_SYSTEM_USER] },
+      select: { id: true, uuid: true, name: true },
+      orderBy: { name: 'asc' },
+      take: FOUND_LIMIT,
+    }),
+  ]);
+  const [memberWorldIds, joined, rooms, wokas] = await Promise.all([
+    memberWorldIdsOf(viewer.id, universeRows.flatMap((universe) => universe.worlds.map((world) => world.id))),
+    prisma.universeMember.findMany({
+      where: { userId: viewer.id, universeId: { in: universeRows.map((universe) => universe.id) } },
+      select: { universeId: true },
+    }),
+    toRooms(roomRows, viewer),
+    // Decoration: never costs the search.
+    wokaLayersForMany(people.map((person) => person.id)).catch(() => new Map<string, string[]>()),
+  ]);
+  const joinedIds = new Set(joined.map((row) => row.universeId));
+  return {
+    universes: universeRows
+      .filter((universe) =>
+        canSeeUniverse(universe, viewer, joinedIds.has(universe.id) || universe.worlds.some((world) => memberWorldIds.has(world.id))),
+      )
+      .slice(0, FOUND_LIMIT)
+      .map((universe) => ({
+        id: universe.id,
+        name: universe.name,
+        roles: [],
+        owner: universe.ownerId === viewer.id,
+        rooms: roomsIn(universe, viewer, memberWorldIds),
+      })),
+    rooms: byWhatMatched(rooms, text).slice(0, FOUND_LIMIT),
+    people: people.map((person) => ({ id: person.id, uuid: person.uuid, name: person.name ?? '', woka: wokas.get(person.id) ?? [] })),
+  };
+}
+
+/** A room called what was typed comes before one whose world or universe is. */
+function byWhatMatched(rooms: PlaceRoom[], text: string): PlaceRoom[] {
+  const word = text.toLocaleLowerCase();
+  const rank = (room: PlaceRoom) => (room.name.toLocaleLowerCase().startsWith(word) ? 0 : room.name.toLocaleLowerCase().includes(word) ? 1 : 2);
+  return [...rooms].sort((a, b) => rank(a) - rank(b));
+}
+
+/**
+ * Stars a room, or takes the star back. Saying it twice changes nothing, so a tap whose answer got lost can be sent
+ * again. Null when there is no such room for this person.
+ */
+export async function starRoom(viewer: SessionUser, roomId: string, starred: boolean): Promise<{ starred: boolean; stars: number } | null> {
+  const room = await prisma.room.findUnique({ where: { id: roomId }, select: roomSelect });
+  if (!room) return null;
+  if (!starred) {
+    // A star can always be taken back, also from a room you can't enter any more.
+    await prisma.favorite.deleteMany({ where: { userId: viewer.id, roomId } });
+  } else {
+    if (!canSeeRoom(room, viewer, await memberWorldIdsOf(viewer.id, [room.world.id]))) return null;
+    await prisma.$transaction(async (tx) => {
+      // Two taps at once would give two stars: the second one waits here, and then finds the first one's.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`star:${viewer.id}:${roomId}`}, 0))`;
+      if (await tx.favorite.findFirst({ where: { userId: viewer.id, roomId }, select: { id: true } })) return;
+      await tx.favorite.create({ data: { userId: viewer.id, roomId, worldId: room.world.id, universeId: room.world.universe.id } });
+    });
+  }
+  return { starred, stars: await prisma.favorite.count({ where: { roomId } }) };
+}

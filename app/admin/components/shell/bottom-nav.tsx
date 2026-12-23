@@ -6,29 +6,32 @@ import { useRouter } from 'next/navigation';
 import { cn } from '@/lib/utils';
 import { DESTINATIONS } from '../../config/navigation';
 import { useOrbitFrame } from '../../orbit-frame-context';
+import { useGameHasTabs } from '../orbit-bridge';
 import { AttentionBadge, useAttentionCount } from './attention-badge';
 import { useDockSwipe } from './use-dock-swipe';
 
 /**
  * You, Orbit and Space on the three root pages, within a thumb's reach on a phone and as a strip under the bar on
  * a desktop panel. Inner pages hide it: Back in the bar is the one way out, so it is clear where you are. The Menu
- * is at the top-left, beside the game's own buttons. Hidden on the wide layout, where the sidebar takes over.
+ * is at the top-left, beside the game's own buttons. Hidden on the wide layout, where the sidebar takes over, and in a
+ * game that has its own You and Space tabs: two bars with the same names, one above the other, say nothing.
  */
 export function BottomNav() {
   const { route, section: root } = useOrbitFrame();
+  const gameHasTabs = useGameHasTabs();
   const attention = useAttentionCount();
   const router = useRouter();
   const activeIndex = DESTINATIONS.findIndex((item) => item.href === root);
   const slots = DESTINATIONS.length;
   const [selectedIndex, selectIndex] = useOptimistic(activeIndex);
-  const swipe = useDockSwipe(route.parent === null ? selectedIndex : -1, slots, (index) => {
+  const swipe = useDockSwipe(route.parent === null && !gameHasTabs ? selectedIndex : -1, slots, (index) => {
     // Snap immediately, keeping the pill there while Next loads the destination.
     startTransition(() => {
       selectIndex(index);
       router.push(DESTINATIONS[index].href);
     });
   });
-  if (route.parent !== null) return null;
+  if (route.parent !== null || gameHasTabs) return null;
 
   return (
     <nav aria-label="Orbit" className="orbit-dock fixed z-40 lg:hidden">

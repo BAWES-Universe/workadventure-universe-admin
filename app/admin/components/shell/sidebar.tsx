@@ -5,6 +5,7 @@ import { Search } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { DESTINATIONS } from '../../config/navigation';
 import { useOrbitFrame } from '../../orbit-frame-context';
+import { useGameHasTabs } from '../orbit-bridge';
 import { OrbitMark } from './orbit-mark';
 import { ShortcutHint } from './shortcut-hint';
 import { AttentionBadge, useAttentionCount } from './attention-badge';
@@ -12,10 +13,11 @@ import { AttentionBadge, useAttentionCount } from './attention-badge';
 /**
  * The wide layout's rail: You, Orbit and Space, and the Orbit Menu at the foot for every other page and tool. Shown
  * from the `lg` breakpoint, which inside the game's frame means the full-screen view on a desktop; the page keeps the
- * rest of the width.
+ * rest of the width. In a game that has its own You and Space tabs the rail holds Orbit's home and the menu only.
  */
 export function Sidebar() {
   const { section: root, menuOpen, setMenuOpen } = useOrbitFrame();
+  const gameHasTabs = useGameHasTabs();
   const attention = useAttentionCount();
 
   return (
@@ -31,33 +33,35 @@ export function Sidebar() {
       >
         <OrbitMark className="h-8 w-8" />
       </Link>
-      <nav aria-label="Orbit sections">
-        <ul className="flex flex-col items-center gap-1.5">
-          {DESTINATIONS.map((item) => {
-            const Icon = item.icon;
-            const active = item.href === root;
-            return (
-              <li key={item.href}>
-                <Link
-                  href={item.href}
-                  aria-current={active ? 'page' : undefined}
-                  className={cn(
-                    'orbit-press relative flex h-[62px] w-[66px] flex-col items-center justify-center gap-1 rounded-2xl text-[11px] font-semibold transition-colors',
-                    active
-                      ? 'text-white shadow-[0_6px_18px_-6px_rgb(134_41_252_/_.9)]'
-                      : 'text-muted-foreground hover:bg-muted hover:text-foreground',
-                  )}
-                  style={active ? { backgroundImage: 'var(--brand-gradient)' } : undefined}
-                >
-                  {item.href === '/admin' && <AttentionBadge count={attention} className="left-0.5 top-1" />}
-                  <Icon className="h-[22px] w-[22px]" strokeWidth={active ? 2.4 : 2} aria-hidden="true" />
-                  {item.label}
-                </Link>
-              </li>
-            );
-          })}
-        </ul>
-      </nav>
+      {!gameHasTabs && (
+        <nav aria-label="Orbit sections">
+          <ul className="flex flex-col items-center gap-1.5">
+            {DESTINATIONS.map((item) => {
+              const Icon = item.icon;
+              const active = item.href === root;
+              return (
+                <li key={item.href}>
+                  <Link
+                    href={item.href}
+                    aria-current={active ? 'page' : undefined}
+                    className={cn(
+                      'orbit-press relative flex h-[62px] w-[66px] flex-col items-center justify-center gap-1 rounded-2xl text-[11px] font-semibold transition-colors',
+                      active
+                        ? 'text-white shadow-[0_6px_18px_-6px_rgb(134_41_252_/_.9)]'
+                        : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                    )}
+                    style={active ? { backgroundImage: 'var(--brand-gradient)' } : undefined}
+                  >
+                    {item.href === '/admin' && <AttentionBadge count={attention} className="left-0.5 top-1" />}
+                    <Icon className="h-[22px] w-[22px]" strokeWidth={active ? 2.4 : 2} aria-hidden="true" />
+                    {item.label}
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </nav>
+      )}
       <div className="flex-1" />
       {/* Every other page and tool, admin ones too, is one step away in the menu; its shortcut sits under it. */}
       <button
