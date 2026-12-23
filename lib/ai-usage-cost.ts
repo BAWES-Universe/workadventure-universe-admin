@@ -4,10 +4,12 @@
  * the routes and the pages agree.
  *
  * A row is one of: priced / provider / override (a number of millionths of a dollar), own_computer (a real zero),
- * unknown (no number: nobody knows the price), or an old estimate (made before this, kept in the old `cost` column).
+ * unknown (no number: nobody knows the price), estimated (a call stopped before the provider said what it used, priced
+ * from the length of its text and always shown as an estimate), or an old estimate (made before this, kept in the old
+ * `cost` column).
  */
 
-export const COST_BASES = ['priced', 'provider', 'override', 'own_computer', 'unknown'] as const;
+export const COST_BASES = ['priced', 'provider', 'override', 'own_computer', 'unknown', 'estimated'] as const;
 export type CostBasis = (typeof COST_BASES)[number];
 
 /** Millionths of a dollar a single row may hold (the column is a 32-bit integer): about $2,000, far above any one reply. */

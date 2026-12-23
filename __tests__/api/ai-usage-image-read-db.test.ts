@@ -168,4 +168,18 @@ run('a look Universe AI takes at an image, in a real database', () => {
     const page = await botUsageReport({ id: mira.brickId, createdById: mira.id }, { range: '7d', timeZone: 'UTC' });
     expect(page.totals.replies).toBe(1);
   });
+
+  it('keeps a stopped reply’s estimated cost as an estimate, counts the reply once, and counts a failed one not at all', async () => {
+    const omar = await person('omar');
+    // What the bot server sends for a reply the person stopped, and for one that failed after it had cost something
+    await report(omar, { costMicros: 250, costBasis: 'estimated', inputTokens: 100, outputTokens: 20 });
+    await report(omar, { costMicros: 90, costBasis: 'priced', inputTokens: 40, outputTokens: 5, error: true });
+    await settle();
+    const rows = await prisma.botsAiUsage.findMany({ where: { botId: omar.brickId }, orderBy: { costMicros: 'desc' } });
+    expect(rows.map((row) => [row.costBasis, row.costMicros, row.error])).toEqual([['estimated', 250, false], ['priced', 90, true]]);
+    const stopped = await prisma.meterEvent.findFirst({ where: { sourceRef: `bots_ai_usage:${rows[0].id}` } });
+    expect(stopped).toMatchObject({ basis: 'estimated' });
+    const page = await botUsageReport({ id: omar.brickId, createdById: omar.id }, { range: '7d', timeZone: 'UTC' });
+    expect(page.totals.replies).toBe(1);
+  });
 });

@@ -18,7 +18,7 @@ export type UsageRange = keyof typeof USAGE_RANGES;
 export const PEOPLE_LISTED = 500;
 
 /** Cost bases that come with a real amount (see the usage route); anything else is an old estimate or not known. */
-const PRICED = ['priced', 'provider', 'override', 'own_computer'];
+const PRICED = ['priced', 'provider', 'override', 'own_computer', 'estimated'];
 
 type Group = {
   day: string;

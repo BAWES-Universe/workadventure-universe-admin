@@ -520,9 +520,9 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
     return new Intl.NumberFormat().format(num);
   }
 
-  /** One reply's cost: its price, "No price" when nobody knows it, or the old flat-rate guess marked as one. */
+  /** One reply's cost: its price, marked when it is an estimate, "No price" when nobody knows it, or the old flat-rate guess marked as one. */
   function entryCost(entry: UsageEntry): string {
-    if (entry.costMicros !== null) return formatUsd(entry.costMicros / 1e6);
+    if (entry.costMicros !== null) return `${formatUsd(entry.costMicros / 1e6)}${entry.costBasis === 'estimated' ? ' estimate' : ''}`;
     if (entry.costBasis === 'unknown') return 'No price';
     return entry.cost ? `${formatUsd(entry.cost)} old estimate` : 'N/A';
   }
