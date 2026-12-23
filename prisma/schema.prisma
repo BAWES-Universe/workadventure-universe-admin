@@ -5455,6 +5455,10 @@ model PageAiJob {
   sends           Json
   returns         String    @db.VarChar(80)
   askedHash       String    @map("asked_hash") @db.VarChar(64)
+  // The page's latest version when this job was written: an older published page keeps the job the maker allowed before
+  askedVersion    Int       @map("asked_version")
+  // The jobs the maker allowed, one per page version they were written for: [{ version, hash, instruction, sends, returns }]
+  allowed         Json      @default("[]")
   // The hash of the job the maker allowed; anything else waits for a new yes. Null: never allowed, or stopped.
   approvedHash    String?   @map("approved_hash") @db.VarChar(64)
   // "universe-ai", or the id of one of the maker's own keys. Set with the approval.
@@ -5462,6 +5466,10 @@ model PageAiJob {
   // The maker's own numbers, chosen at approval: there is no number in code
   usesPerDay      Int?      @map("uses_per_day")
   usesPerVisitor  Int?      @map("uses_per_visitor")
+  // How often one visitor may try in a day, tries that gave nothing included
+  triesPerVisitor Int?      @map("tries_per_visitor")
+  // The longest answer in tokens the maker chose; null follows the reply limit of what it runs on
+  answerTokens    Int?      @map("answer_tokens")
   stoppedAt       DateTime? @map("stopped_at")
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
@@ -5474,16 +5482,20 @@ model PageAiJob {
   @@map("page_ai_jobs")
 }
 
-/// One use of a page's AI job: who (a hash, never a name or address) and on which day. Never what was typed or answered.
+/// One try at a page's AI job: who (an account id or a hash, never a name or address) and on which day. Never what was typed or answered.
+/// Deleted once its day has passed (lib/page-ai/sweep.ts).
 model PageAiUse {
   id         String   @id @default(uuid())
   jobId      String   @map("job_id")
   visitorKey String   @map("visitor_key") @db.VarChar(80)
   day        DateTime @db.Date
+  // A use against the maker's numbers. False: the provider clearly refused it or it never went out, so it only counts as a try
+  counted    Boolean  @default(true)
   createdAt  DateTime @default(now()) @map("created_at")
 
   job PageAiJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
 
   @@index([jobId, day, visitorKey])
+  @@index([day])
   @@map("page_ai_uses")
 }

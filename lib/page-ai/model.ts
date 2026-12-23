@@ -9,10 +9,12 @@ import { checkPublicHttpsUrl, safeRequest } from '@/lib/ai-key-fetch';
  * `{base}/messages` for Claude.
  */
 
+type Spent = { tokens: number; input: number | null; output: number | null };
+
 export type ModelAnswer =
-  | { ok: true; text: string; tokens: number; input: number | null; output: number | null }
-  /** `maybeSpent`: the provider may have done the work (no answer came in time), so the use still counts. */
-  | { ok: false; status?: number; maybeSpent?: true };
+  | ({ ok: true; text: string } & Spent)
+  /** `sent`: the request went out, so the provider may bill it. `status` is the provider's, `spent` what an unfinished answer says it used. */
+  | { ok: false; sent: boolean; status?: number; spent?: Spent };
 
 const ANSWER_BYTES = 1_000_000;
 
@@ -58,10 +60,10 @@ export function chatRequestOf(provider: ModelProvider, info: AiKeyKindInfo | nul
 
 const whole = (value: unknown): number | null => (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null);
 
-/** The words and the token counts of an answer; null when it holds no words. */
-export function readAnswer(format: 'openai' | 'anthropic', raw: string): { text: string; tokens: number; input: number | null; output: number | null } | null {
+/** The words and the token counts of an answer; `cut` when the model stopped at a length limit. Null when it is no answer at all. */
+export function readAnswer(format: 'openai' | 'anthropic', raw: string): ({ text: string; cut: boolean } & Spent) | null {
   type Usage = Partial<Record<'input_tokens' | 'output_tokens' | 'prompt_tokens' | 'completion_tokens' | 'total_tokens', unknown>>;
-  let data: { content?: { type?: unknown; text?: unknown }[]; choices?: { message?: { content?: unknown } }[]; usage?: Usage } | null;
+  let data: { content?: { type?: unknown; text?: unknown }[]; choices?: { message?: { content?: unknown }; finish_reason?: unknown }[]; stop_reason?: unknown; usage?: Usage } | null;
   try {
     data = JSON.parse(raw);
   } catch {
@@ -73,13 +75,16 @@ export function readAnswer(format: 'openai' | 'anthropic', raw: string): { text:
         ? data.content.map((part) => (part?.type === 'text' && typeof part.text === 'string' ? part.text : '')).join('')
         : ''
       : data?.choices?.[0]?.message?.content;
-  if (typeof text !== 'string') return null;
+  const why = format === 'anthropic' ? data?.stop_reason : data?.choices?.[0]?.finish_reason;
+  const cut = why === 'length' || why === 'max_tokens' || why === 'model_context_window_exceeded';
+  // A cut answer may hold no words at all (a model that used its whole length thinking): still read, for what it used
+  if (typeof text !== 'string' && !cut) return null;
   // A model that writes its thinking into the answer: only what comes after it is the answer
-  const said = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-  if (!said) return null;
+  const said = typeof text === 'string' ? text.replace(/<think>[\s\S]*?<\/think>/g, '').trim() : '';
+  if (!said && !cut) return null;
   const input = whole(format === 'anthropic' ? data?.usage?.input_tokens : data?.usage?.prompt_tokens);
   const output = whole(format === 'anthropic' ? data?.usage?.output_tokens : data?.usage?.completion_tokens);
-  return { text: said, tokens: whole(data?.usage?.total_tokens) ?? (input ?? 0) + (output ?? 0), input, output };
+  return { text: said, cut, tokens: whole(data?.usage?.total_tokens) ?? (input ?? 0) + (output ?? 0), input, output };
 }
 
 export async function askModel(provider: ModelProvider, ask: Ask, waitMs: number): Promise<ModelAnswer> {
@@ -88,10 +93,10 @@ export async function askModel(provider: ModelProvider, ask: Ask, waitMs: number
   try {
     apiKey = provider.apiKeyEncrypted ? decryptApiKey(provider.apiKeyEncrypted) : '';
   } catch {
-    return { ok: false, status: 401 };
+    return { ok: false, sent: false, status: 401 };
   }
   const request = chatRequestOf(provider, info, apiKey, ask);
-  if (!request) return { ok: false };
+  if (!request) return { ok: false, sent: false };
   let status: number;
   let body: string;
   if (provider.ownerId) {
@@ -100,10 +105,11 @@ export async function askModel(provider: ModelProvider, ask: Ask, waitMs: number
     try {
       checked = await checkPublicHttpsUrl(request.url);
     } catch {
-      return { ok: false };
+      return { ok: false, sent: false };
     }
     const answer = await safeRequest(checked, { method: 'POST', headers: request.headers, body: request.body, timeoutMs: waitMs, maxBytes: ANSWER_BYTES });
-    if (!answer.ok) return answer.reason === 'timeout' ? { ok: false, maybeSpent: true } : { ok: false };
+    // No answer, one dropped half way or one too large to read: the provider may have done the work all the same
+    if (!answer.ok) return { ok: false, sent: true };
     ({ status, body } = answer);
   } else {
     // A provider the super admin runs for the whole server may sit on a private network, as the bot server calls it
@@ -117,11 +123,14 @@ export async function askModel(provider: ModelProvider, ask: Ask, waitMs: number
       });
       status = response.status;
       body = (await response.text()).slice(0, ANSWER_BYTES);
-    } catch (error) {
-      return (error as Error)?.name === 'TimeoutError' ? { ok: false, maybeSpent: true } : { ok: false };
+    } catch {
+      return { ok: false, sent: true };
     }
   }
-  if (status < 200 || status >= 300) return { ok: false, status };
+  if (status < 200 || status >= 300) return { ok: false, sent: true, status };
   const read = readAnswer(request.format, body);
-  return read ? { ok: true, ...read } : { ok: false, maybeSpent: true };
+  if (!read) return { ok: false, sent: true };
+  const { text, cut, ...spent } = read;
+  // Half an answer is never shown as a whole one
+  return cut ? { ok: false, sent: true, spent } : { ok: true, text, ...spent };
 }

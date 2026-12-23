@@ -5,14 +5,14 @@ import { kindInfo } from '@/lib/ai-key-kinds';
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-function setup(answers: Record<string, unknown>[]) {
+function setup(answers: Record<string, unknown>[], makersServer = false) {
   const posted: { request: string; status: string; text?: string }[] = [];
   const frame = { postMessage: (message: (typeof posted)[number]) => posted.push(message) } as unknown as Window;
   const states: AiState[] = [];
   const calls: { method: string; body?: string }[] = [];
   const fetcher = jest.fn(async (_input: unknown, init?: RequestInit) => {
     calls.push({ method: init?.method ?? 'GET', body: init?.body as string | undefined });
-    const body = init?.method === 'POST' ? answers.shift() : { state: 'on', usedUp: false, makersServer: false };
+    const body = init?.method === 'POST' ? answers.shift() : { state: 'on', usedUp: false, makerOut: false, makersServer };
     return { ok: true, json: async () => body } as Response;
   });
   const host = createPageAiHost({ artifactId: 'a1', frame: () => frame, onState: (state) => states.push(state), fetch: fetcher as never });
@@ -27,7 +27,15 @@ describe('the public page’s AI bridge', () => {
     await flush();
     await flush();
     expect(posted).toContainEqual({ universe: 'ai-result', status: 'ok', request: 'r1', session: 's1', text: 'A story' });
-    expect(calls.find((call) => call.method === 'POST')?.body).toBe(JSON.stringify({ inputs: { name: 'Maya' } }));
+    expect(calls.find((call) => call.method === 'POST')?.body).toBe(JSON.stringify({ inputs: { name: 'Maya' }, toldMakersServer: false }));
+  });
+
+  it('says which line the person was shown, also for a tap before it loaded', async () => {
+    const { send, calls } = setup([{ status: 'ok', text: 'A story' }], true);
+    send({ universe: 'use-ai', request: 'r1', session: 's1', inputs: { name: 'Maya' } });
+    await flush();
+    await flush();
+    expect(calls.find((call) => call.method === 'POST')?.body).toBe(JSON.stringify({ inputs: { name: 'Maya' }, toldMakersServer: true }));
   });
 
   it('listens only to its own frame and only to whole messages, one use at a time', async () => {
@@ -51,10 +59,13 @@ describe('the public page’s AI bridge', () => {
   });
 
   it('says one honest line: who gets what is typed, run out, or off', () => {
-    const on = { state: 'on', usedUp: false, makersServer: false } as const;
+    const on = { state: 'on', usedUp: false, makerOut: false, makersServer: false } as const;
     expect(aiLine(on, 'en')).toBe(AI_WORDS.en.on);
     expect(aiLine({ ...on, makersServer: true }, 'en')).toBe(AI_WORDS.en.makersServer);
     expect(aiLine({ ...on, usedUp: true }, 'ar')).toBe(AI_WORDS.ar.usedUp);
+    // The maker's usage comes back with their window, not tomorrow
+    expect(aiLine({ ...on, usedUp: true, makerOut: true }, 'en')).toBe(AI_WORDS.en.makerOut);
+    expect(AI_WORDS.en.makerOut).not.toContain('tomorrow');
     expect(aiLine({ ...on, state: 'waiting' }, 'en')).toBe(AI_WORDS.en.off);
     expect(aiLine({ ...on, state: 'none' }, 'en')).toBeNull();
   });
@@ -74,5 +85,7 @@ describe('asking a model once', () => {
     expect(readAnswer('openai', JSON.stringify({ choices: [{ message: { content: '<think>hm</think> Hello' } }] }))).toMatchObject({ text: 'Hello' });
     expect(readAnswer('anthropic', JSON.stringify({ content: [{ type: 'text', text: 'Hi' }], usage: { input_tokens: 2, output_tokens: 1 } }))).toMatchObject({ text: 'Hi', tokens: 3 });
     expect(readAnswer('openai', '{"choices":[]}')).toBeNull();
+    expect(readAnswer('anthropic', JSON.stringify({ content: [{ type: 'text', text: 'Half' }], stop_reason: 'max_tokens' }))).toMatchObject({ cut: true });
+    expect(readAnswer('openai', JSON.stringify({ choices: [{ message: { content: null }, finish_reason: 'length' }] }))).toMatchObject({ cut: true, text: '' });
   });
 });

@@ -9,12 +9,14 @@ export const AI_WORDS = {
     on: 'Written by AI. What you type is sent to an AI service to make the answer. Universe doesn’t keep it.',
     makersServer: 'Written by AI. What you type is sent to the page maker’s own AI server to make the answer, and it may keep it. Universe doesn’t keep it.',
     usedUp: 'No more AI answers today. Come back tomorrow. The rest of the page still works.',
+    makerOut: 'No more AI answers for now. Try again later. The rest of the page still works.',
     off: 'The AI in this page is off right now. The rest of the page still works.',
   },
   ar: {
     on: 'كتبه الذكاء الاصطناعي. ما تكتبه يُرسل إلى خدمة ذكاء اصطناعي لإعداد الإجابة. لا يحتفظ Universe به.',
     makersServer: 'كتبه الذكاء الاصطناعي. ما تكتبه يُرسل إلى خادم الذكاء الاصطناعي الخاص بصانع الصفحة لإعداد الإجابة، وقد يحتفظ به. لا يحتفظ Universe به.',
     usedUp: 'انتهت إجابات الذكاء الاصطناعي لهذا اليوم. عُد غدًا. باقي الصفحة يعمل كالمعتاد.',
+    makerOut: 'لا مزيد من إجابات الذكاء الاصطناعي الآن. حاول مرة أخرى لاحقًا. باقي الصفحة يعمل كالمعتاد.',
     off: 'الذكاء الاصطناعي في هذه الصفحة متوقف الآن. باقي الصفحة يعمل كالمعتاد.',
   },
 } as const;
@@ -23,7 +25,7 @@ export function aiLine(state: AiState, language: 'en' | 'ar'): string | null {
   const words = AI_WORDS[language];
   if (state.state === 'none') return null;
   if (state.state !== 'on') return words.off;
-  if (state.usedUp) return words.usedUp;
+  if (state.usedUp) return state.makerOut ? words.makerOut : words.usedUp;
   return state.makersServer ? words.makersServer : words.on;
 }
 
@@ -32,7 +34,7 @@ const unchanging = () => () => {};
 
 /** Listens to the page's frame and draws the one line under it. A page with no AI job draws nothing. */
 export function PageAiBridge({ artifactId }: { artifactId: string }) {
-  const [state, setState] = useState<AiState>({ state: 'none', usedUp: false, makersServer: false });
+  const [state, setState] = useState<AiState>({ state: 'none', usedUp: false, makerOut: false, makersServer: false });
   // English on the server, the reader's own on their screen
   const language = useSyncExternalStore(unchanging, readerLanguage, () => 'en' as const);
 

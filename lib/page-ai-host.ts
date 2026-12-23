@@ -16,6 +16,8 @@ const ID = /^[A-Za-z0-9_-]{1,64}$/;
 export interface AiState {
   state: 'none' | 'waiting' | 'stopped' | 'on';
   usedUp: boolean;
+  /** Used up because the maker's own usage is, which is not until tomorrow. */
+  makerOut: boolean;
   makersServer: boolean;
 }
 
@@ -29,7 +31,7 @@ export interface PageAiHostOptions {
 export function createPageAiHost(options: PageAiHostOptions) {
   const call = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   const address = `/api/page-ai/${encodeURIComponent(options.artifactId)}`;
-  let state: AiState = { state: 'none', usedUp: false, makersServer: false };
+  let state: AiState = { state: 'none', usedUp: false, makerOut: false, makersServer: false };
   let busy = false;
   let destroyed = false;
 
@@ -67,12 +69,14 @@ export function createPageAiHost(options: PageAiHostOptions) {
     busy = true;
     void (async () => {
       try {
+        // The line they were shown goes with what they typed
+        await loaded;
         const response = await call(address, {
           method: 'POST',
           credentials: 'same-origin',
           cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ inputs: data.inputs }),
+          body: JSON.stringify({ inputs: data.inputs, toldMakersServer: state.makersServer }),
         });
         const answer = response.ok ? ((await response.json()) as { status?: string; text?: string }) : {};
         if (answer.status === 'ok' && typeof answer.text === 'string') tell('ok', request, session, answer.text);

@@ -4,12 +4,13 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { addNotice } from '@/lib/notices';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { getServerLimits, keyReplyLimits } from '@/lib/bot-limits';
+import { getServerLimits, keyReplyLimits, maxReplyTokensSchema } from '@/lib/bot-limits';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
-import { universeAiRoom } from '@/lib/reply-limits';
+import { PAGE_CHANNEL, universeAiAllowance, universeAiLeft, universeAiRoom } from '@/lib/reply-limits';
 import { recheckIfDue, recordReply } from '@/lib/ai-key-health';
+import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { recordModelCall } from '@/lib/meter';
-import { visitorHash } from '@/lib/app-direct/pay';
+import { shownVersionFor, visitorHash } from '@/lib/app-direct/pay';
 import { askModel } from '@/lib/page-ai/model';
 
 /**
@@ -24,6 +25,10 @@ export const PAGE_AI_UNIVERSE = 'universe-ai';
 export const FIELD_CHARS = 2_000;
 /** The database column is a 32-bit number; far above any real day. */
 const MOST_USES = 1_000_000_000;
+/** The provider clearly did not do the work: such a try is not a use. Anything else that was sent may be billed, so it counts. */
+const REFUSED_UNBILLED = [400, 401, 402, 403, 429];
+/** What says something about the maker's key itself. A visitor's traffic (a busy provider, a slow or empty answer) never marks it down. */
+const KEY_FAULTS = [401, 402, 403];
 
 const oneLine = (max: number) => z.string().transform((value) => value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()).pipe(z.string().min(1).max(max));
 
@@ -34,7 +39,9 @@ export const askSchema = z
       .array(z.object({ name: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,30}$/), label: oneLine(40) }).strict())
       .min(1)
       .max(8)
-      .refine((fields) => new Set(fields.map((field) => field.name)).size === fields.length, 'Each field needs its own name'),
+      .refine((fields) => new Set(fields.map((field) => field.name)).size === fields.length, 'Each field needs its own name')
+      // The model reads each value under its label, so two fields cannot share one
+      .refine((fields) => new Set(fields.map((field) => field.label.toLowerCase())).size === fields.length, 'Each field needs its own label'),
     returns: oneLine(80),
   })
   .strict();
@@ -49,6 +56,29 @@ export type JobState = 'waiting' | 'on' | 'stopped';
 
 export const stateOfJob = (job: Pick<PageAiJob, 'askedHash' | 'approvedHash' | 'stoppedAt'>): JobState => (job.stoppedAt ? 'stopped' : job.approvedHash === job.askedHash ? 'on' : 'waiting');
 
+/** A job the maker allowed, and the first page version it was written for. */
+export interface AllowedJob {
+  version: number;
+  hash: string;
+  instruction: string;
+  sends: Field[];
+  returns: string;
+}
+
+const allowedOf = (job: Pick<PageAiJob, 'allowed'>): AllowedJob[] => (Array.isArray(job.allowed) ? (job.allowed as unknown as AllowedJob[]) : []).slice().sort((a, b) => a.version - b.version);
+
+/**
+ * The allowed job that runs on this version of the page, or null. A newer job that still waits for a yes does not switch off the one
+ * the published page runs on; a version written together with that newer job gets nothing until it is allowed.
+ */
+export function jobFor(job: Pick<PageAiJob, 'allowed' | 'askedHash' | 'askedVersion' | 'stoppedAt'>, version: number): AllowedJob | null {
+  if (job.stoppedAt) return null;
+  const made = allowedOf(job).filter((one) => one.version <= version).pop();
+  if (!made) return null;
+  if (job.askedHash !== made.hash && job.askedVersion > made.version && job.askedVersion <= version) return null;
+  return made;
+}
+
 /** The day uses are counted in (UTC). */
 export const dayOf = (now: Date): Date => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 
@@ -56,7 +86,7 @@ export const dayOf = (now: Date): Date => new Date(Date.UTC(now.getUTCFullYear()
 export const visitorKeyOf = (input: { accountId?: string | null; address?: string | null }): string => (input.accountId ? `acct:${input.accountId}` : `guest:${visitorHash(input.address || 'unknown')}`);
 
 function liveArtifact(artifactId: string, now: Date) {
-  return prisma.artifact.findFirst({ where: { id: artifactId, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }, select: { id: true, ownerId: true, kind: true, title: true, makerBotId: true } });
+  return prisma.artifact.findFirst({ where: { id: artifactId, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }, select: { id: true, ownerId: true, kind: true, title: true, makerBotId: true, latestVersion: true, publishedVersion: true } });
 }
 
 // ---- The Brick writes the job down ------------------------------------------------------------------------------
@@ -76,10 +106,21 @@ export async function setPageAiJob(input: { botId: string; requesterKey?: string
   if (!userId || !artifact || artifact.ownerId !== userId) return { status: 'not_found' };
   if (artifact.kind !== 'app' && artifact.kind !== 'page') return { status: 'bad', message: 'Only a page that runs can have an AI job' };
   const hash = hashAsk(input.ask);
-  const data = { ownerId: userId, instruction: input.ask.job, sends: input.ask.sends as Prisma.InputJsonValue, returns: input.ask.returns, askedHash: hash };
-  const before = await prisma.pageAiJob.findUnique({ where: { artifactId: artifact.id }, select: { askedHash: true } });
+  const data = { ownerId: userId, instruction: input.ask.job, sends: input.ask.sends as Prisma.InputJsonValue, returns: input.ask.returns, askedHash: hash, askedVersion: artifact.latestVersion };
+  const before = await prisma.pageAiJob.findUnique({ where: { artifactId: artifact.id } });
+  // The job the published page runs on now keeps running on it while the new one waits
+  let allowed: AllowedJob[] | null = null;
+  if (before && before.askedHash !== hash && artifact.publishedVersion !== null) {
+    const live = jobFor(before, artifact.publishedVersion);
+    const published = artifact.publishedVersion;
+    if (live && live.version < published) allowed = [...allowedOf(before).filter((one) => one.version !== published), { ...live, version: published }];
+  }
   // A new job clears a stop: the maker is asked about it as about any new job
-  const job = await prisma.pageAiJob.upsert({ where: { artifactId: artifact.id }, create: { artifactId: artifact.id, ...data }, update: before?.askedHash === hash ? {} : { ...data, stoppedAt: null } });
+  const job = await prisma.pageAiJob.upsert({
+    where: { artifactId: artifact.id },
+    create: { artifactId: artifact.id, ...data },
+    update: before?.askedHash === hash ? {} : { ...data, stoppedAt: null, ...(allowed ? { allowed: allowed as unknown as Prisma.InputJsonValue } : {}) },
+  });
   return { status: 'ok', state: stateOfJob(job), hash };
 }
 
@@ -92,33 +133,59 @@ export interface OwnerView {
   runsOn: string | null;
   usesPerDay: number | null;
   usesPerVisitor: number | null;
+  triesPerVisitor: number | null;
+  /** The longest answer they chose, in tokens; null follows `answerMax`. */
+  answerTokens: number | null;
+  /** The longest answer Universe AI allows. */
+  answerMax: number;
   usedToday: number;
-  /** The maker's own keys they can pick. Never a key itself. */
-  keys: { id: string; name: string; model: string | null; working: boolean }[];
+  /** The maker's own keys they can pick, each with the longest answer it allows. Never a key itself. */
+  keys: { id: string; name: string; model: string | null; working: boolean; answerMax: number }[];
+  /** While it runs on their Universe AI: the replies left in their usage window (null: no limit), and when that window ends. */
+  universeLeft: number | null;
+  universeResetsAt: string | null;
+  /** A new job waits, and the one allowed before still runs for visitors. */
+  liveStillRuns: boolean;
+  /** Allowed, and visitors get it once this version of the page is published. */
+  waitsForPublish: boolean;
 }
 
 async function ownedJob(artifactId: string, userId: string, now: Date) {
   const artifact = await liveArtifact(artifactId, now);
   if (!artifact || artifact.ownerId !== userId) return null;
   const job = await prisma.pageAiJob.findUnique({ where: { artifactId } });
-  return job && job.ownerId === userId ? job : null;
+  return job && job.ownerId === userId ? { job, artifact } : null;
 }
 
 export async function ownerView(artifactId: string, userId: string, now: Date = new Date()): Promise<OwnerView | null> {
-  const job = await ownedJob(artifactId, userId, now);
-  if (!job) return null;
-  const [keys, usedToday] = await Promise.all([
-    prisma.botsAiProvider.findMany({ where: { ownerId: userId }, orderBy: { createdAt: 'asc' }, select: { providerId: true, name: true, model: true, downSince: true } }),
-    prisma.pageAiUse.count({ where: { jobId: job.id, day: dayOf(now) } }),
+  const owned = await ownedJob(artifactId, userId, now);
+  if (!owned) return null;
+  const { job, artifact } = owned;
+  const [keys, usedToday, on, limits] = await Promise.all([
+    prisma.botsAiProvider.findMany({ where: { ownerId: userId }, orderBy: { createdAt: 'asc' }, select: { providerId: true, name: true, model: true, downSince: true, replyLimits: true } }),
+    prisma.pageAiUse.count({ where: { jobId: job.id, day: dayOf(now), counted: true } }),
+    providerNow(job),
+    getServerLimits(),
   ]);
+  const universe = on.universe ? await universeAiLeft(userId, now) : null;
+  const state = stateOfJob(job);
+  const visitorsGet = jobFor(job, shownVersionFor(artifact, false));
   return {
     job: { instruction: job.instruction, sends: job.sends as unknown as Field[], returns: job.returns, hash: job.askedHash },
-    state: stateOfJob(job),
+    state,
     runsOn: job.runsOn,
     usesPerDay: job.usesPerDay,
     usesPerVisitor: job.usesPerVisitor,
+    triesPerVisitor: job.triesPerVisitor,
+    answerTokens: job.answerTokens,
+    answerMax: limits.universeAi.reply,
     usedToday,
-    keys: keys.map((key) => ({ id: key.providerId, name: key.name, model: key.model, working: !key.downSince })),
+    // A key with no model of its own cannot be asked
+    keys: keys.map((key) => ({ id: key.providerId, name: key.name, model: key.model, working: !key.downSince && !!key.model, answerMax: keyReplyLimits(key).reply })),
+    universeLeft: universe && Number.isFinite(universe.left) ? universe.left : null,
+    universeResetsAt: universe?.resetsAt?.toISOString() ?? null,
+    liveStillRuns: state === 'waiting' && visitorsGet !== null,
+    waitsForPublish: state === 'on' && visitorsGet === null,
   };
 }
 
@@ -129,29 +196,44 @@ export const approvalSchema = z
     runsOn: z.string().min(1).max(50),
     usesPerDay: z.number().int().min(1).max(MOST_USES),
     usesPerVisitor: z.number().int().min(1).max(MOST_USES),
+    triesPerVisitor: z.number().int().min(1).max(MOST_USES),
+    /** The longest answer in tokens; left out or null follows the reply limit of what it runs on. */
+    answerTokens: maxReplyTokensSchema,
   })
   .strict();
 
 export type ApproveOutcome = 'ok' | 'not_found' | 'changed' | 'no_key';
 
 export async function approveJob(artifactId: string, userId: string, approval: z.infer<typeof approvalSchema>, now: Date = new Date()): Promise<ApproveOutcome> {
-  const job = await ownedJob(artifactId, userId, now);
-  if (!job) return 'not_found';
+  const owned = await ownedJob(artifactId, userId, now);
+  if (!owned) return 'not_found';
+  const { job } = owned;
   if (job.askedHash !== approval.hash) return 'changed';
   if (approval.runsOn !== PAGE_AI_UNIVERSE && !(await prisma.botsAiProvider.count({ where: { providerId: approval.runsOn, ownerId: userId } }))) return 'no_key';
-  // Guarded by the hash again: a job that changes between the read and this write is not allowed
+  const entry: AllowedJob = { version: job.askedVersion, hash: job.askedHash, instruction: job.instruction, sends: job.sends as unknown as Field[], returns: job.returns };
+  const allowed = [...allowedOf(job).filter((one) => one.version < entry.version), entry];
+  // Guarded by what was read: a job that changes or is stopped between the read and this write is not allowed
   const saved = await prisma.pageAiJob.updateMany({
-    where: { id: job.id, askedHash: approval.hash },
-    data: { approvedHash: approval.hash, runsOn: approval.runsOn, usesPerDay: approval.usesPerDay, usesPerVisitor: approval.usesPerVisitor, stoppedAt: null },
+    where: { id: job.id, askedHash: approval.hash, updatedAt: job.updatedAt },
+    data: {
+      approvedHash: approval.hash,
+      allowed: allowed as unknown as Prisma.InputJsonValue,
+      runsOn: approval.runsOn,
+      usesPerDay: approval.usesPerDay,
+      usesPerVisitor: approval.usesPerVisitor,
+      triesPerVisitor: approval.triesPerVisitor,
+      answerTokens: approval.answerTokens ?? null,
+      stoppedAt: null,
+    },
   });
   return saved.count ? 'ok' : 'changed';
 }
 
 /** Stops the AI in a page at once. The page itself keeps working. */
 export async function stopJob(artifactId: string, userId: string, now: Date = new Date()): Promise<boolean> {
-  const job = await ownedJob(artifactId, userId, now);
-  if (!job) return false;
-  await prisma.pageAiJob.update({ where: { id: job.id }, data: { approvedHash: null, stoppedAt: now } });
+  const owned = await ownedJob(artifactId, userId, now);
+  if (!owned) return false;
+  await prisma.pageAiJob.update({ where: { id: owned.job.id }, data: { approvedHash: null, allowed: [], stoppedAt: now } });
   return true;
 }
 
@@ -160,23 +242,35 @@ export async function stopJob(artifactId: string, userId: string, now: Date = ne
 export interface VisitorView {
   /** none: the page has no AI job · waiting and stopped: it has one that is not running · on */
   state: 'none' | JobState;
-  /** No use is left today, for this visitor or for everyone. */
+  /** No use is left now: for this visitor, for everyone, or in the maker's Universe AI. */
   usedUp: boolean;
+  /** It is the maker's Universe AI that is used up, which comes back when their usage window ends and not tomorrow. */
+  makerOut: boolean;
   /** It runs on a server the maker runs themselves, which may keep what is typed: the privacy line says so. */
   makersServer: boolean;
 }
 
 async function usedUpFor(job: PageAiJob, visitorKey: string, now: Date, db: Pick<typeof prisma, 'pageAiUse'> = prisma): Promise<'page' | 'visitor' | null> {
   const day = dayOf(now);
-  if ((await db.pageAiUse.count({ where: { jobId: job.id, day } })) >= (job.usesPerDay ?? 0)) return 'page';
-  if ((await db.pageAiUse.count({ where: { jobId: job.id, day, visitorKey } })) >= (job.usesPerVisitor ?? 0)) return 'visitor';
+  if ((await db.pageAiUse.count({ where: { jobId: job.id, day, counted: true } })) >= (job.usesPerDay ?? 0)) return 'page';
+  if ((await db.pageAiUse.count({ where: { jobId: job.id, day, visitorKey, counted: true } })) >= (job.usesPerVisitor ?? 0)) return 'visitor';
+  if ((await db.pageAiUse.count({ where: { jobId: job.id, day, visitorKey } })) >= (job.triesPerVisitor ?? 0)) return 'visitor';
   return null;
 }
 
-/** A key the maker runs on their own computer or server, as against a company's hosted service. */
-function isMakersServer(key: Pick<BotsAiProvider, 'type' | 'settings'> | null): boolean {
-  const kind = (key?.settings as { kind?: unknown } | null)?.kind;
-  return key?.type === 'lmstudio' || (typeof kind === 'string' && ['lmstudio', 'ollama', 'vllm', 'custom'].includes(kind));
+/** A key whose address the maker typed (their own computer or server, their own NIM), as against a company's hosted service. */
+function isMakersServer(key: Pick<BotsAiProvider, 'type' | 'settings' | 'endpoint'>): boolean {
+  const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
+  return key.type === 'lmstudio' || info?.group === 'own-computer' || (!!key.endpoint && isTypedEndpoint(info, key.endpoint));
+}
+
+/** What a use would run on right now, for saying it: a key that is down and falls back runs on Universe AI, not on the maker's server. */
+async function providerNow(job: PageAiJob): Promise<{ universe: boolean; makersServer: boolean }> {
+  if (job.runsOn === PAGE_AI_UNIVERSE) return { universe: true, makersServer: false };
+  const key = job.runsOn ? await prisma.botsAiProvider.findFirst({ where: { providerId: job.runsOn, ownerId: job.ownerId }, select: { type: true, settings: true, endpoint: true, downSince: true, ifDown: true } }) : null;
+  if (!key) return { universe: false, makersServer: false };
+  if (key.downSince && key.ifDown !== 'stop') return { universe: true, makersServer: false };
+  return { universe: false, makersServer: isMakersServer(key) };
 }
 
 /** Whether a page has an AI job at all: nothing of AI is drawn for one that has none. A failed read draws the page without it. */
@@ -189,17 +283,29 @@ export async function hasPageAi(artifactId: string): Promise<boolean> {
   }
 }
 
-export async function visitorView(artifactId: string, visitorKey: string, now: Date = new Date()): Promise<VisitorView> {
+/** `seesLatest`: this viewer is shown the page's latest version (its owner, its chat), not only what was published. */
+export async function visitorView(artifactId: string, visitorKey: string, now: Date = new Date(), seesLatest = false): Promise<VisitorView> {
+  const none: VisitorView = { state: 'none', usedUp: false, makerOut: false, makersServer: false };
   const job = await prisma.pageAiJob.findUnique({ where: { artifactId } });
-  if (!job) return { state: 'none', usedUp: false, makersServer: false };
-  const state = stateOfJob(job);
-  const key = job.runsOn && job.runsOn !== PAGE_AI_UNIVERSE ? await prisma.botsAiProvider.findFirst({ where: { providerId: job.runsOn, ownerId: job.ownerId }, select: { type: true, settings: true } }) : null;
-  return { state, usedUp: state === 'on' && (await usedUpFor(job, visitorKey, now)) !== null, makersServer: isMakersServer(key) };
+  const artifact = job ? await liveArtifact(artifactId, now) : null;
+  if (!job || !artifact) return none;
+  const state = job.stoppedAt ? 'stopped' : jobFor(job, shownVersionFor(artifact, seesLatest)) ? 'on' : 'waiting';
+  const on = await providerNow(job);
+  if (state !== 'on') return { ...none, state, makersServer: on.makersServer };
+  const full = (await usedUpFor(job, visitorKey, now)) !== null;
+  let makerOut = false;
+  if (!full && on.universe) {
+    const room = await universeAiLeft(job.ownerId, now);
+    makerOut = room.left <= 0;
+    // The page's button goes off, so no use will come to tell them
+    if (makerOut) await tellMakerUsageOut(job, artifact.title, room.resetsAt, now);
+  }
+  return { state, usedUp: full || makerOut, makerOut, makersServer: on.makersServer };
 }
 
 export type UseOutcome =
   | { status: 'ok'; text: string }
-  /** No use left today: for this visitor, for the page, or in the maker's own Universe AI allowance. */
+  /** No use left now: for this visitor, for the page, or in the maker's own Universe AI allowance. */
   | { status: 'used_up' }
   | { status: 'off' }
   | { status: 'failed' }
@@ -216,7 +322,7 @@ async function providerFor(job: PageAiJob, now: Date): Promise<BotsAiProvider | 
   return prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId } });
 }
 
-export function promptFor(job: Pick<PageAiJob, 'instruction' | 'returns' | 'sends'>, values: Record<string, string>): { system: string; user: string } {
+export function promptFor(job: { instruction: string; returns: string; sends: unknown }, values: Record<string, string>): { system: string; user: string } {
   const fields = job.sends as unknown as Field[];
   return {
     system:
@@ -242,53 +348,76 @@ export function valuesFor(sends: Field[], inputs: unknown): Record<string, strin
 
 const makerLock = (ownerId: string) => `page-ai:${ownerId}`;
 
+export interface UseInput {
+  artifactId: string;
+  visitorKey: string;
+  inputs: unknown;
+  seesLatest?: boolean;
+  /** The line this person was shown says what they type goes to the maker's own server. */
+  toldMakersServer?: boolean;
+}
+
 /** One use: counted first (under a lock per maker, so two visitors never share the last one), then asked. */
-export async function runPageAi(input: { artifactId: string; visitorKey: string; inputs: unknown }, now: Date = new Date()): Promise<UseOutcome> {
+export async function runPageAi(input: UseInput, now: Date = new Date()): Promise<UseOutcome> {
   const job = await prisma.pageAiJob.findUnique({ where: { artifactId: input.artifactId } });
   const artifact = job ? await liveArtifact(input.artifactId, now) : null;
-  if (!job || !artifact || artifact.ownerId !== job.ownerId || stateOfJob(job) !== 'on') return { status: 'off' };
-  const values = valuesFor(job.sends as unknown as Field[], input.inputs);
+  if (!job || !artifact || artifact.ownerId !== job.ownerId) return { status: 'off' };
+  const version = shownVersionFor(artifact, input.seesLatest === true);
+  const serving = jobFor(job, version);
+  if (!serving) return { status: 'off' };
+  const values = valuesFor(serving.sends, input.inputs);
   if (!values) return { status: 'bad_input' };
   const provider = await providerFor(job, now);
   if (!provider) return { status: 'off' };
   const onOwnKey = provider.ownerId !== null;
+  // What they typed never goes to the maker's own server under a line that did not say so: nothing is sent, and the line is read again
+  if (onOwnKey && isMakersServer(provider) && !input.toldMakersServer) return { status: 'failed' };
+  // Everything that reads through the shared client is read before the transaction, which holds one of the pool's connections
+  const limits = await getServerLimits();
+  const allowance = onOwnKey ? null : await universeAiAllowance(job.ownerId, now);
 
   const reserved = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${makerLock(job.ownerId)}, 0))`;
     // What holds NOW: the maker may have stopped it, or changed their numbers, a moment ago
     const current = await tx.pageAiJob.findUnique({ where: { id: job.id } });
-    if (!current || stateOfJob(current) !== 'on' || current.askedHash !== job.askedHash || current.runsOn !== job.runsOn) return 'off' as const;
+    if (!current || current.runsOn !== job.runsOn || jobFor(current, version)?.hash !== serving.hash) return 'off' as const;
     const full = await usedUpFor(current, input.visitorKey, now, tx);
     if (full) return full;
-    if (!onOwnKey && (await universeAiRoom(job.ownerId, now, tx)) <= 0) return 'maker' as const;
+    if (allowance && (await universeAiRoom(job.ownerId, allowance, now, tx)) <= 0) return 'maker' as const;
     const use = await tx.pageAiUse.create({ data: { jobId: job.id, visitorKey: input.visitorKey, day: dayOf(now) } });
     // The maker's usage, counted like a reply they paid for: it uses their Universe AI window, or shows on their key
     const row = await tx.botsAiUsage.create({
-      data: { botId: artifact.makerBotId, providerId: provider.providerId, talkedPersonId: job.ownerId, talkedGuest: false, keyOwnerId: provider.ownerId, reportKey: randomUUID().slice(0, 36), timestamp: now },
+      data: { botId: artifact.makerBotId, providerId: provider.providerId, talkedPersonId: job.ownerId, talkedGuest: false, keyOwnerId: provider.ownerId, channel: PAGE_CHANNEL, reportKey: randomUUID().slice(0, 36), timestamp: now },
     });
-    return { useId: use.id, rowId: row.id };
+    return { useId: use.id, rowId: row.id, answerTokens: current.answerTokens };
   });
   if (reserved === 'off') return { status: 'off' };
   if (reserved === 'page' || reserved === 'visitor' || reserved === 'maker') {
     if (reserved === 'page') await tellMakerOnce(job, artifact.title, now);
+    if (reserved === 'maker') await tellMakerUsageOut(job, artifact.title, (await universeAiLeft(job.ownerId, now)).resetsAt, now);
     return { status: 'used_up' };
   }
 
-  const limits = await getServerLimits();
-  // The longest answer and the longest wait are the ones set for replies: the key's own on the maker's key, Universe AI's otherwise
+  // The longest answer and the longest wait are the ones set for replies (the key's own on the maker's key, Universe AI's otherwise),
+  // or the maker's shorter answer length for this page
   const reply = onOwnKey ? keyReplyLimits(provider) : limits.universeAi;
-  const answer = await askModel(provider, { ...promptFor(job, values), maxTokens: reply.reply }, reply.wait * 1000);
-  if (onOwnKey) await recordReply(provider.providerId, answer.ok ? { ok: true } : { ok: false, status: answer.status }).catch(() => undefined);
-  if (!answer.ok) {
-    // A use that gave nothing is not counted, unless the provider may still have done the work
+  const maxTokens = Math.min(reserved.answerTokens ?? reply.reply, reply.reply);
+  const answer = await askModel(provider, { ...promptFor(serving, values), maxTokens }, reply.wait * 1000);
+  const status = answer.ok ? undefined : answer.status;
+  if (onOwnKey && (answer.ok || (status !== undefined && KEY_FAULTS.includes(status)))) {
+    await recordReply(provider.providerId, answer.ok ? { ok: true } : { ok: false, status }).catch(() => undefined);
+  }
+  // Whatever was sent is a use, unless the provider clearly refused it
+  if (!answer.ok && (!answer.sent || (status !== undefined && REFUSED_UNBILLED.includes(status)))) {
     await prisma.botsAiUsage.update({ where: { id: reserved.rowId }, data: { error: true } }).catch(() => undefined);
-    if (!answer.maybeSpent) await prisma.pageAiUse.delete({ where: { id: reserved.useId } }).catch(() => undefined);
+    await prisma.pageAiUse.update({ where: { id: reserved.useId }, data: { counted: false } }).catch(() => undefined);
     return { status: 'failed' };
   }
-  const costBasis = isMakersServer(provider) && onOwnKey ? 'own_computer' : 'unknown';
+  const spent = answer.ok ? answer : (answer.spent ?? { tokens: 0, input: null, output: null });
+  const costBasis = onOwnKey && isMakersServer(provider) ? 'own_computer' : 'unknown';
   const costMicros = costBasis === 'own_computer' ? 0 : null;
   await prisma.botsAiUsage
-    .update({ where: { id: reserved.rowId }, data: { tokensUsed: answer.tokens, inputTokens: answer.input, outputTokens: answer.output, costBasis, costMicros } })
+    .update({ where: { id: reserved.rowId }, data: { tokensUsed: spent.tokens, inputTokens: spent.input, outputTokens: spent.output, costBasis, costMicros } })
     .catch((error) => console.error('[PageAi] Could not record the usage:', error instanceof Error ? error.message : 'unknown'));
   await recordModelCall({
     usageRowId: reserved.rowId,
@@ -299,18 +428,22 @@ export async function runPageAi(input: { artifactId: string; visitorKey: string;
     talkedUserId: null,
     talkedPersonId: job.ownerId,
     talkedGuest: false,
-    channel: null,
-    tokensUsed: answer.tokens,
+    channel: PAGE_CHANNEL,
+    tokensUsed: spent.tokens,
     apiCalls: 1,
     error: false,
     greeting: false,
     costBasis,
     costMicros,
-    tokens: { input: answer.input, output: answer.output },
+    tokens: { input: spent.input, output: spent.output },
     occurredAt: now,
   });
   if ((await usedUpFor(job, input.visitorKey, now)) === 'page') await tellMakerOnce(job, artifact.title, now);
-  return { status: 'ok', text: answer.text.slice(0, 20_000) };
+  if (allowance) {
+    const room = await universeAiLeft(job.ownerId, now);
+    if (room.left <= 0) await tellMakerUsageOut(job, artifact.title, room.resetsAt, now);
+  }
+  return answer.ok ? { status: 'ok', text: answer.text } : { status: 'failed' };
 }
 
 /** "No surprise for the maker": told once a day when the page's uses run out. */
@@ -322,6 +455,22 @@ async function tellMakerOnce(job: PageAiJob, title: string, now: Date): Promise<
       dedupeKey: `page-ai-out:${job.id}:${dayOf(now).toISOString().slice(0, 10)}`,
       title: `Today’s AI uses are finished on ${title}`,
       body: 'Visitors are told to come back tomorrow, and the rest of the page still works. Open the page to change the number or stop the AI.',
+      badge: 'Page',
+    });
+  } catch (error) {
+    console.error('[PageAi] Could not tell the maker:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+/** The maker's own Universe AI usage is used up, so their pages' AI waits for it: told once for each usage window. */
+async function tellMakerUsageOut(job: PageAiJob, title: string, resetsAt: Date | null, now: Date): Promise<void> {
+  try {
+    await addNotice({
+      userId: job.ownerId,
+      kind: 'page_ai',
+      dedupeKey: `page-ai-usage-out:${job.ownerId}:${(resetsAt ?? dayOf(now)).toISOString()}`,
+      title: 'Your Universe AI is used up for now',
+      body: `The AI on ${title} waits until your usage is back. Visitors are told to try again later, and the rest of the page still works.`,
       badge: 'Page',
     });
   } catch (error) {
