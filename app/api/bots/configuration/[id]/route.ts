@@ -159,7 +159,7 @@ export async function GET(
 
     if (!bot) {
       const response = NextResponse.json(
-        { error: 'Bot not found' },
+        { error: 'Brick not found' },
         { status: 404 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -191,7 +191,7 @@ export async function GET(
       if (!hasPermission) {
         // The same answer as for a bot that does not exist, so a stranger learns nothing about it
         const response = NextResponse.json(
-          { error: 'Bot not found' },
+          { error: 'Brick not found' },
           { status: 404 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -264,7 +264,7 @@ export async function DELETE(
 
     if (!bot) {
       const response = NextResponse.json(
-        { error: 'Bot not found' },
+        { error: 'Brick not found' },
         { status: 404 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -290,7 +290,7 @@ export async function DELETE(
       const hasPermission = await canManageThisBot(userId, null, bot, { creatorPasses: false });
       if (!hasPermission) {
         const response = NextResponse.json(
-          { error: 'You do not have permission to delete bots in this room' },
+          { error: 'You do not have permission to delete Bricks in this room' },
           { status: 403 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {

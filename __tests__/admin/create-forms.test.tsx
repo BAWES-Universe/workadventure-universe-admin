@@ -182,9 +182,9 @@ describe('New universe on the way to a world', () => {
     route({});
     render(<NewUniversePage />);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/auth/me'));
-    expect(screen.queryByRole('switch', { name: 'Bot chat telemetry' })).toBeNull();
+    expect(screen.queryByRole('switch', { name: 'Brick chat telemetry' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Advanced settings' }));
-    const toggle = screen.getByRole('switch', { name: 'Bot chat telemetry' });
+    const toggle = screen.getByRole('switch', { name: 'Brick chat telemetry' });
     expect(toggle).toBeChecked();
     fireEvent.click(toggle);
     expect(toggle).not.toBeChecked();

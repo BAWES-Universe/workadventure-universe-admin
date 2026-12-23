@@ -31,7 +31,7 @@ export function BotConversationsPrivate({ replies }: { replies: number }) {
   return (
     <EmptyCard
       kind="bot"
-      title="Telemetry is off for this bot"
+      title="Telemetry is off for this Brick"
       text={`Its chats are saved, but not shown here. ${replies.toLocaleString()} ${replies === 1 ? 'reply' : 'replies'} so far (see Usage).`}
     />
   );
@@ -65,8 +65,8 @@ export function BotMemoryPrivate({ botId, details, onForgotten }: { botId: strin
       }
       setDone(
         target.kind === 'everyone'
-          ? 'Forgotten. The bot drops everyone from its memory within a few minutes.'
-          : `Forgotten. The bot drops ${target.name} from its memory within a few minutes.`,
+          ? 'Forgotten. The Brick drops everyone from its memory within a few minutes.'
+          : `Forgotten. The Brick drops ${target.name} from its memory within a few minutes.`,
       );
       setTarget(null);
       onForgotten();
@@ -82,7 +82,7 @@ export function BotMemoryPrivate({ botId, details, onForgotten }: { botId: strin
   return (
     <div className="grid min-w-0 gap-4">
       <section aria-labelledby="bot-memory-private" className="min-w-0">
-        <SectionHeader id="bot-memory-private" title="Telemetry is off for this bot" />
+        <SectionHeader id="bot-memory-private" title="Telemetry is off for this Brick" />
         <div className="grid gap-3 rounded-2xl border bg-card p-4 sm:p-5">
           <p className="text-sm">
             {details.people === 0
@@ -90,7 +90,7 @@ export function BotMemoryPrivate({ botId, details, onForgotten }: { botId: strin
               : `Remembers ${details.people.toLocaleString()} ${details.people === 1 ? 'person' : 'people'}${details.lastUpdated ? `, last updated ${new Date(details.lastUpdated).toLocaleString()}` : ''}.`}
           </p>
           <p className="text-xs text-muted-foreground">
-            What the bot remembers is not shown here. The bot still uses it, and it is still stored.
+            What the Brick remembers is not shown here. The Brick still uses it, and it is still stored.
           </p>
           {details.people > 0 && (
             <div>
@@ -141,8 +141,8 @@ export function BotMemoryPrivate({ botId, details, onForgotten }: { botId: strin
             <AlertDialogTitle>{target?.kind === 'person' ? `Forget ${target.name}?` : 'Forget everyone?'}</AlertDialogTitle>
             <AlertDialogDescription>
               {target?.kind === 'person'
-                ? `The bot will forget everything it remembers about ${target.name}: their name, facts and feelings. This can’t be undone.`
-                : 'The bot will forget everything it remembers about everyone: names, facts and feelings. This can’t be undone.'}
+                ? `The Brick will forget everything it remembers about ${target.name}: their name, facts and feelings. This can’t be undone.`
+                : 'The Brick will forget everything it remembers about everyone: names, facts and feelings. This can’t be undone.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

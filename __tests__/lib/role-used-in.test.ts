@@ -16,6 +16,7 @@ jest.mock('@/lib/db', () => ({
 
 import { areasLockedTo, computeUsedIn, MAX_MAPS_READ } from '@/lib/role-used-in';
 import { fromKeys } from '@/lib/permissions';
+import { findRoomWam, roomWamAddresses } from '@/lib/room-wam';
 
 const wam = (properties: unknown[], name: string | null = 'Finance desk') => ({ areas: [{ name, properties }] });
 const locked = (readTags: string[], writeTags: string[], extra: object = {}) => ({ type: 'restrictedRightsPropertyData', readTags, writeTags, ...extra });
@@ -142,6 +143,90 @@ describe('computeUsedIn', () => {
     await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
     expect(fetcher.mock.calls[0][0]).toBe('https://maps.example.test/play.example.test/u/hq/lobby/map.wam');
     delete process.env.PLAY_URL;
+  });
+
+  it('follows direct 404s to the legacy key under one timeout, never to a stored origin', async () => {
+    jest.replaceProperty(process, 'env', { ...process.env, PLAY_URL: 'https://play.example.test' });
+    try {
+      roomFindMany.mockResolvedValue([room('lobby', 'Lobby', 'hq', true, 'https://old.test/alias/u/hq/lobby/map.wam')]);
+      const fetcher = jest.fn(async (url: string, init: { signal: AbortSignal; redirect: 'error' }) => {
+        expect(init.redirect).toBe('error');
+        return url.includes('/d/') ? Response.json(wam([locked(['accountant'], [])])) : new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 });
+      });
+      const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
+      expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [{ areaName: 'Finance desk' }] });
+      expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['alias', 'play.example.test', 'd'].map(
+        domain => 'https://maps.example.test/' + domain + '/u/hq/lobby/map.wam'
+      ));
+      expect(new Set(fetcher.mock.calls.map(([, init]) => init.signal)).size).toBe(1);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('reports the same file a visitor opens when the list still names a missing preferred key', async () => {
+    const storage = 'https://maps.example.test';
+    const preferred = 'alias/u/hq/lobby/map.wam';
+    const alternate = storage + '/d/u/hq/lobby/map.wam';
+    const stored = storage + '/' + preferred;
+    roomFindMany.mockResolvedValue([room('lobby', 'Lobby', 'hq', true, stored)]);
+    jest.replaceProperty(process, 'env', { ...process.env, PLAY_URL: 'https://d' });
+    jest.spyOn(global, 'fetch').mockImplementation(async url => {
+      if (url === storage + '/maps') return Response.json({ maps: { [preferred]: {} } });
+      if (url === alternate) return Response.json(wam([locked(['accountant'], [])]));
+      return new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 });
+    });
+    try {
+      const addresses = roomWamAddresses(storage, 'd', 'u', 'hq', 'lobby', stored);
+      const opened = await findRoomWam(storage, 'test', addresses);
+      const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER });
+      expect(opened?.url).toBe(alternate);
+      expect(fetch).toHaveBeenCalledWith(stored, expect.objectContaining({ method: 'HEAD' }));
+      expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [{ areaName: 'Finance desk' }] });
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('reads the furnished copy when the stored key holds a blank one', async () => {
+    jest.replaceProperty(process, 'env', { ...process.env, PLAY_URL: 'https://play.example.test' });
+    try {
+      roomFindMany.mockResolvedValue([room('lobby', 'Lobby', 'hq', true, 'https://maps.example.test/alias/u/hq/lobby/map.wam')]);
+      const fetcher = jest.fn(async (url: string) =>
+        Response.json(url.includes('/alias/') ? { areas: [] } : wam([locked(['accountant'], [])])));
+      const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
+      expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [{ areaName: 'Finance desk' }] });
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('keeps to the blank first copy when one of the other hosts cannot be checked, as a visit does', async () => {
+    jest.replaceProperty(process, 'env', {
+      ...process.env, PLAY_URL: 'https://play.example.test', DEFAULT_DOMAIN: 'third.example.test',
+    });
+    try {
+      roomFindMany.mockResolvedValue([room('lobby', 'Lobby', 'hq', true, 'https://maps.example.test/alias/u/hq/lobby/map.wam')]);
+      const fetcher = jest.fn(async (url: string) => url.includes('/third.')
+        ? new Response(null, { status: 503 })
+        : Response.json(url.includes('/alias/') ? { areas: [] } : wam([locked(['accountant'], [])])));
+      const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
+      expect(used.reach.mapAreas).toMatchObject({ status: 'read', read: 1, areas: [] });
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('retains other rooms’ results and stops at an uncertain response on the first key', async () => {
+    roomFindMany.mockResolvedValue([
+      room('lobby', 'Lobby', 'hq', true, 'https://maps.example.test/alias/u/hq/lobby/map.wam'),
+      room('finance', 'Finance', 'hq', true, 'https://maps.example.test/d/u/hq/finance/map.wam'),
+    ]);
+    const fetcher = jest.fn(async (url: string) =>
+      url.includes('/alias/') ? new Response(null, { status: 503 }) : Response.json(wam([locked(['accountant'], [])])));
+    const used = await computeUsedIn({ universeId: 'u', role: ROLE, viewer: VIEWER, fetcher });
+    expect(used.reach.mapAreas).toMatchObject({ status: 'partial', read: 1, unread: 1, areas: [{ roomId: 'finance' }] });
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
   it('treats a map that fails to download as unread', async () => {
