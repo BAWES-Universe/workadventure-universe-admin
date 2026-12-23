@@ -6,6 +6,7 @@ import { CONNECTION_BODY, ConnectionError, addConnection, routeFor, targetOf, te
 import { decisionConfig } from './index';
 import { JOBS, type JobId } from './jobs';
 import { parseLimit } from './spending-limit';
+import { prismaDecisionStore } from './store-prisma';
 import { TEST_SETS } from './validation';
 import type { DecisionSlotId, TestScore } from './types';
 import { voiceAsk } from './voice-routes';
@@ -116,7 +117,8 @@ export async function tryConnection(body: z.infer<typeof TRY_BODY>, actorId: str
   return run(main, second, jobs, amount, actorId);
 }
 
-export const ADD_BODY = CONNECTION_BODY.extend({ spendingLimit: z.string().max(30) });
+/** `termsSeen`: the date of the terms the sheet showed. Terms read again since are shown again before anything is added. */
+export const ADD_BODY = CONNECTION_BODY.extend({ spendingLimit: z.string().max(30), termsSeen: z.string().max(20) });
 
 export type Added = { added: false; test: KeyTest } | { added: true; connectionId: string; tests: SlotTest[] };
 
@@ -154,5 +156,9 @@ export const USE_BODY = z.object({
 
 /** "Use": the models just tried become the ones that decide. Each is the exact one the screen showed. */
 export async function promoteTried(body: z.infer<typeof USE_BODY>, actorId: string): Promise<void> {
-  for (const { slot, revisionId } of body.revisions) await decisionConfig.promote(slot, '', actorId, revisionId);
+  for (const { slot, revisionId } of body.revisions) {
+    // Pressed again after the second of two checks failed: the first is already in use, which is what was asked
+    if ((await prismaDecisionStore.getSlot(slot)).liveRevisionId === revisionId) continue;
+    await decisionConfig.promote(slot, '', actorId, revisionId);
+  }
 }

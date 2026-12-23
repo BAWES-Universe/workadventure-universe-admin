@@ -53,7 +53,7 @@ describe('/api/admin/decisions', () => {
     expect((await connect({ action: 'remove', id: 'conn-1' })).status).toBe(403);
     (getSessionUser as jest.Mock).mockResolvedValue(null);
     expect((await post('discover-check', { action: 'rollback', revisionId: 'r' })).status).toBe(403);
-    expect((await change({ action: 'add', ...connection, spendingLimit: '1' })).status).toBe(403);
+    expect((await change({ action: 'add', ...connection, spendingLimit: '1', termsSeen: '2026-12-23' })).status).toBe(403);
     expect(config.rollback).not.toHaveBeenCalled();
     expect(removeConnection).not.toHaveBeenCalled();
     expect(addAndTry).not.toHaveBeenCalled();
@@ -96,7 +96,7 @@ describe('/api/admin/decisions', () => {
   });
 
   it('adds and tests, tries, uses and saves the monthly amount as the signed-in super admin', async () => {
-    const added = await change({ action: 'add', ...connection, spendingLimit: '0.02' });
+    const added = await change({ action: 'add', ...connection, spendingLimit: '0.02', termsSeen: '2026-12-23' });
     expect(await added.json()).toEqual({ added: true, connectionId: 'conn-1', tests: [] });
     expect(addAndTry).toHaveBeenCalledWith(connection, '0.02', 'admin-1');
     expect(added.headers.get('Cache-Control')).toContain('no-store');
@@ -110,6 +110,12 @@ describe('/api/admin/decisions', () => {
     }
   });
 
+  it('adds nothing when the terms were read again after the sheet showed them', async () => {
+    const stale = await change({ action: 'add', ...connection, spendingLimit: '1', termsSeen: '2026-10-01' });
+    expect(stale.status).toBe(409);
+    expect(addAndTry).not.toHaveBeenCalled();
+  });
+
   it('says what a test can cost when the typed amount is too little', async () => {
     (tryConnection as jest.Mock).mockRejectedValueOnce(new TestTooDear(4200));
     const refused = await change({ action: 'try', connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '0.000001' });
@@ -120,11 +126,11 @@ describe('/api/admin/decisions', () => {
   it('never lets a key into a reply or a log when something unexpected happens', async () => {
     const spy = jest.spyOn(console, 'error').mockImplementation();
     (addAndTry as jest.Mock).mockRejectedValueOnce(new ConnectionError('key_refused', 400));
-    const refused = await change({ action: 'add', ...connection, spendingLimit: '1' });
+    const refused = await change({ action: 'add', ...connection, spendingLimit: '1', termsSeen: '2026-12-23' });
     expect(refused.status).toBe(400);
     expect((await refused.json()).code).toBe('key_refused');
     (addAndTry as jest.Mock).mockRejectedValueOnce(new Error(`401 for Bearer ${connection.key}`));
-    const broken = await change({ action: 'add', ...connection, spendingLimit: '1' });
+    const broken = await change({ action: 'add', ...connection, spendingLimit: '1', termsSeen: '2026-12-23' });
     expect(broken.status).toBe(500);
     expect(await broken.text()).not.toContain(connection.key);
     expect(JSON.stringify(spy.mock.calls)).not.toContain(connection.key);

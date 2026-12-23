@@ -85,6 +85,10 @@ export class MemoryDecisionStore implements DecisionStore {
   async addEvent(event: ChangeEvent) {
     this.events.push({ ...event, id: `ev-${this.events.length + 1}`, createdAt: this.now() });
   }
+  async wasOvercharged(slot: DecisionSlotId, revisionId: string) {
+    return this.events.some((event) => event.slot === slot && event.revisionId === revisionId && event.action === 'overcharged');
+  }
+
   async listEvents(slot: DecisionSlotId, limit: number) {
     return this.events.filter((event) => event.slot === slot).slice(-limit).reverse();
   }

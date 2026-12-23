@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { RevisionRecord } from './types';
+import { boundedText, sendToTypedAddress } from './send';
 import type { VoiceInput } from './voice';
 import { noulOf, readReply, requestBody, upperMicros, type Ask, type WireRoute } from './wire';
 
@@ -26,7 +27,7 @@ export type AskVoice = (revision: RevisionRecord, input: VoiceInput, signal: Abo
 export type VoiceTarget = WireRoute & { key: string };
 
 /** No vendor text, error body, exception, or provider-selected reason leaves this boundary. */
-export function createVoiceAdapter(target: (connectionId: string) => Promise<VoiceTarget | null>, request: typeof fetch): AskVoice {
+export function createVoiceAdapter(target: (connectionId: string) => Promise<VoiceTarget | null>, request: typeof fetch, typed: typeof fetch = sendToTypedAddress): AskVoice {
   return async (revision, input, signal, beforeSend, used) => {
     const ask = voiceAsk(input);
     let response: Response;
@@ -40,7 +41,7 @@ export function createVoiceAdapter(target: (connectionId: string) => Promise<Voi
       const stop = await beforeSend(upperMicros(route, ask));
       if (signal.aborted) return 'timeout';
       if (stop) return stop;
-      response = await request(route.url, {
+      response = await (route.company === 'own' ? typed : request)(route.url, {
         method: 'POST', signal, redirect: 'error', cache: 'no-store',
         headers: { Authorization: 'Bearer ' + route.key, 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody(route, ask)),
@@ -53,7 +54,7 @@ export function createVoiceAdapter(target: (connectionId: string) => Promise<Voi
       return response.status === 503 && !response.headers.has('retry-after') ? 'transient' : 'unavailable';
     }
     try {
-      const reply = readReply(route, await response.json());
+      const reply = readReply(route, JSON.parse(await boundedText(response, 256 * 1024)));
       if (!reply.ok) return 'invalid_result';
       used?.(reply.usage.costMicros);
       if (!reply.same) return 'invalid_result';

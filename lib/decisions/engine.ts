@@ -31,7 +31,9 @@ export const MAX_MEDIA_ITEMS = 10;
 export const MAX_REF_CHARS = 120;
 
 /** Why a paid call was not made. Such a job only waits: it is never failed, never counted as an attempt and never a pass. */
-const SPEND_REFUSALS: ReadonlySet<string> = new Set<SpendRefusal>(['spending_limit_required', 'spending_limit_reached', 'unknown_ceiling', 'spending_unavailable']);
+const SPEND_REFUSALS: ReadonlySet<string> = new Set<SpendRefusal>(['spending_limit_required', 'spending_limit_reached', 'unknown_ceiling', 'spending_unavailable', 'overcharged']);
+/** Failures that happen before anything leaves: nothing can be charged, so nothing stays reserved. */
+const NEVER_SENT: ReadonlySet<string> = new Set(['route_changed', 'route_unavailable', 'provider_unavailable', 'no_image_support', 'missing_image', 'invalid_image', 'probe_not_reserved']);
 const refusedForSpend = (result: NormalizedResult | null): boolean => !!result && result.status === 'failed' && SPEND_REFUSALS.has(result.error?.code ?? '');
 /** A job that waits for budget is looked at again this often. It makes no call to a route, so it costs nothing but a read. */
 const BUDGET_WAIT_MS = BACKOFF_BASE_MS;
@@ -199,7 +201,7 @@ export function createEngine(deps: EngineDeps) {
    * replaced by the measured charge afterwards. No amount, an amount that would be passed, a route that states no maximum or an amount that cannot be read
    * all refuse the call before it is made (and the job waits). Only a synthetic adapter, which no server registers, makes calls with no reservation.
    */
-  async function callRoute(slot: DecisionSlotId, revision: RouteOf, input: DecisionInput, fallback = false): Promise<NormalizedResult> {
+  async function callRoute(slot: DecisionSlotId, revision: RouteOf, input: DecisionInput, fallback = false, revisionId: string | null = null): Promise<NormalizedResult> {
     const provider: ProviderRef | null = await store.getConnection(revision.providerId);
     const route = { provider: provider?.name ?? 'unknown', model: revision.model };
     if (!provider) return failureResult(new AdapterError('provider_unavailable', true), route, 0);
@@ -224,21 +226,58 @@ export function createEngine(deps: EngineDeps) {
     if ('refusal' in reserved) return refuse(reserved.refusal);
     const result = await runAdapter(adapter, input, route, timeoutMs, maximum);
     try {
-      await store.settleSpend(slot, reserved.period, maximum, result.usage.costMicros);
+      await store.settleSpend(slot, reserved.period, maximum, result.error && NEVER_SENT.has(result.error.code) ? 0 : result.usage.costMicros);
     } catch {
       // The reservation stays counted at its maximum, which is the safe side
       logger.warn('spend_settle_failed', { slot });
     }
+    // A company that charged more than its own price allows is not asked again under this setting: the amount typed could not hold it
+    if (revisionId && result.error?.code === 'charge_outside_ceiling') {
+      try {
+        await store.addEvent({ slot, revisionId, action: 'overcharged', actorId: null, evidence: { reservedMicros: maximum, chargedMicros: result.usage.costMicros } });
+      } catch {
+        logger.warn('overcharge_not_recorded', { slot });
+      }
+    }
     return result;
   }
 
+  /** The most one call with this item can cost. Null where nothing is charged or nothing can be told (the call itself then says why). */
+  async function maximumOf(revision: RouteOf, input: DecisionInput, fallback: boolean): Promise<number | null> {
+    const provider = await store.getConnection(revision.providerId);
+    const adapter = provider && buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, fallback });
+    if (!adapter || isFixture(adapter)) return null;
+    try {
+      const { isProviderAdapter } = await import('@/lib/decisions/provider');
+      return isProviderAdapter(adapter) ? (await adapter.prepare()).maxCostMicros(input) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * With a second model, both calls have to fit before the first is made: otherwise an unsure page would pay the first model, wait for
+   * room, and pay it again, over and over.
+   */
+  async function roomForBoth(revision: RevisionRecord, second: RouteOf, input: DecisionInput): Promise<boolean> {
+    const [first, then] = [await maximumOf(revision, input, false), await maximumOf(second, input, true)];
+    if (first === null || then === null) return true;
+    try {
+      const { limitMicros, spentMicros } = await store.getMonth();
+      return limitMicros === null || spentMicros + first + then <= limitMicros;
+    } catch {
+      return false;
+    }
+  }
+
   /** The reason a real route cannot be called at all right now, before anything is read; null when it can (or when the route is a synthetic one). */
-  async function spendBlock(slot: DecisionSlotId, revision: RouteOf): Promise<SpendRefusal | null> {
+  async function spendBlock(slot: DecisionSlotId, revision: RouteOf & { id: string }): Promise<SpendRefusal | null> {
     const provider = await store.getConnection(revision.providerId);
     if (!provider) return null; // the call itself will say so
     const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, fallback: false });
     if (!adapter || isFixture(adapter)) return null;
     try {
+      if (await store.wasOvercharged(slot, revision.id)) return 'overcharged';
       const { limitMicros, spentMicros } = await store.getMonth();
       if (limitMicros === null) return 'spending_limit_required';
       return spentMicros >= limitMicros ? 'spending_limit_reached' : null;
@@ -396,14 +435,20 @@ export function createEngine(deps: EngineDeps) {
         if (fresh.fingerprint !== job.fingerprint) return dropAsStale(revision.id, 'subject_changed', paid);
         return { held: fresh.held };
       };
+      const second: RouteOf | null = revision.fallback
+        ? { providerId: revision.fallback.providerId, protocol: revision.fallback.protocol, model: revision.fallback.model, validation: revision.validation,
+            // Its own tested threshold, never the first model's where it has one
+            calibration: revision.calibration && 'passAt' in revision.calibration ? { ...revision.calibration, passAt: revision.calibration.secondPassAt ?? revision.calibration.passAt } : null }
+        : null;
+      if (second && !subject.held && !(await roomForBoth(revision, second, input))) return waitForBudget('spending_limit_reached');
       const before = await stillAllowed(null);
       if ('kind' in before) return before;
-      primary = await callRoute(job.slot, revision, input);
+      primary = await callRoute(job.slot, revision, input, false, revision.id);
       if (refusedForSpend(primary)) return waitForBudget(primary?.error?.code ?? 'spending_unavailable');
-      const beforeFallback = primary.status === 'unsure' && revision.fallback ? await stillAllowed(primary) : null;
+      const beforeFallback = primary.status === 'unsure' && second ? await stillAllowed(primary) : null;
       if (beforeFallback && 'kind' in beforeFallback) return beforeFallback;
-      if (primary.status === 'unsure' && revision.fallback && !subject.held && !before.held && !beforeFallback?.held) {
-        fallback = await callRoute(job.slot, { providerId: revision.fallback.providerId, protocol: revision.fallback.protocol, model: revision.fallback.model, validation: revision.validation }, input, true);
+      if (primary.status === 'unsure' && second && !subject.held && !before.held && !beforeFallback?.held) {
+        fallback = await callRoute(job.slot, second, input, true, revision.id);
         if (refusedForSpend(fallback)) return waitForBudget(fallback?.error?.code ?? 'spending_unavailable');
       }
     }

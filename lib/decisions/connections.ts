@@ -1,8 +1,11 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
+import { AddressError, checkPublicHttpsUrl, parsePublicHttpsUrl } from '@/lib/ai-key-fetch';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, derivedKey, encryptApiKey } from '@/lib/encryption';
-import { COMPANY_IDS, OPENROUTER_VENDORS, TERMS_CHECKED, companyOf, vendorOfModel, type CompanyId, type ModelInfo } from './companies';
+import { COMPANIES, COMPANY_IDS, OPENROUTER_VENDORS, TERMS_CHECKED, companyOf, vendorOfModel, type CompanyId, type ModelInfo } from './companies';
+import { boundedText } from './send';
 import { DECISION_SLOTS, type DecisionSlotId, type Protocol } from './types';
 import { createVoiceAdapter, voiceAsk, type VoiceTarget } from './voice-routes';
 import { upperMicros } from './wire';
@@ -27,6 +30,8 @@ export const CONNECTION_BODY = z.object({
   address: z.string().trim().max(500).optional(),
   /** TypeSafe only: keep processing in the United States. */
   us: z.boolean().optional(),
+  /** Your own server only: US dollars per million tokens, typed. 0 says its calls cost nothing. */
+  price: z.string().trim().max(20).regex(/^\d{1,6}(\.\d{1,6})?$/).optional(),
 }).strict();
 export type ConnectionBody = z.infer<typeof CONNECTION_BODY>;
 
@@ -45,8 +50,10 @@ export interface ConnectionView {
 const slotsUsing = async (connectionIds: string[]) => {
   const slots = await prisma.decisionSlot.findMany({ where: { slot: { in: [...DECISION_SLOTS] } } });
   const revisionIds = slots.flatMap((slot) => [slot.liveRevisionId, slot.candidateRevisionId]).filter((id): id is string => !!id);
-  const revisions = await prisma.decisionRevision.findMany({ where: { id: { in: revisionIds }, providerId: { in: connectionIds } }, select: { slot: true, providerId: true } });
-  return (id: string) => DECISION_SLOTS.filter((slot) => revisions.some((revision) => revision.slot === slot && revision.providerId === id));
+  const revisions = await prisma.decisionRevision.findMany({ where: { id: { in: revisionIds } }, select: { slot: true, providerId: true, fallback: true } });
+  const uses = (revision: { providerId: string; fallback?: unknown }, id: string) =>
+    connectionIds.includes(id) && (revision.providerId === id || (revision.fallback as { providerId?: string } | null)?.providerId === id);
+  return (id: string) => DECISION_SLOTS.filter((slot) => revisions.some((revision) => revision.slot === slot && uses(revision, id)));
 };
 
 export async function listConnections(): Promise<ConnectionView[]> {
@@ -73,12 +80,11 @@ export async function targetOf(id: string): Promise<Target | null> {
     inPerM: row.priceIn,
     outPerM: row.priceOut,
   };
-  const fingerprint = createHash('sha256').update(JSON.stringify([row.id, route, row.image])).digest('base64url');
+  // Which model is reached, not what it costs: adding it again at a new price keeps the tests it passed
+  const fingerprint = createHash('sha256').update(JSON.stringify([row.id, route.company, route.protocol, route.model, route.url, row.image])).digest('base64url');
   return { ...route, id: row.id, name: company.name || 'own', image: row.image, fingerprint, key: decryptApiKey(row.apiKeyEncrypted) };
 }
 
-/** A response no longer than this is read: a model list or two yes/no answers are far smaller. */
-const MAX_BYTES = 2 * 1024 * 1024;
 const LIST_TIMEOUT_MS = 10_000;
 
 async function getJson(url: string, key: string | null, request: typeof fetch): Promise<unknown> {
@@ -87,9 +93,11 @@ async function getJson(url: string, key: string | null, request: typeof fetch): 
     headers: key ? { Authorization: 'Bearer ' + key } : {},
   });
   if (!response.ok) throw new ConnectionError(response.status === 401 || response.status === 403 ? 'key_refused' : 'list_unavailable');
-  const text = await response.text();
-  if (text.length > MAX_BYTES) throw new ConnectionError('list_unavailable');
-  return JSON.parse(text);
+  try {
+    return JSON.parse(await boundedText(response));
+  } catch {
+    throw new ConnectionError('list_unavailable');
+  }
 }
 
 const typesafeList = z.object({ data: z.array(z.object({ id: z.string() })).optional(), models: z.array(z.object({ id: z.string() })).optional() });
@@ -124,12 +132,10 @@ export async function listModels(company: CompanyId, key: string | null, request
   if (info.list === 'typesafe' && key) {
     try {
       const reply = typesafeList.parse(await getJson('https://api.typesafe.ai/v1/models', key, request));
-      // Only pinned versions: an alias would answer as another model name, and a test would not be of what runs later
-      const price = info.models[0];
-      const listed = (reply.data ?? reply.models ?? []).filter((model) => /^jev-\d+(\.\d+)*$/.test(model.id))
-        .map((model) => ({ ...price, id: model.id, name: 'Jev ' + model.id.slice(4).replace(/\.0$/, '') }));
-      const known = info.models.filter((model) => !listed.some((other) => other.id === model.id));
-      return [...known, ...listed].sort((a, b) => b.id.localeCompare(a.id, 'en', { numeric: true }));
+      // Only versions whose price was read from the company's pages: a guessed price could not bound what is spent
+      const listed = new Set((reply.data ?? reply.models ?? []).map((model) => model.id));
+      const usable = info.models.filter((model) => listed.has(model.id));
+      return usable.length ? usable : info.models;
     } catch (error) {
       if (error instanceof ConnectionError && error.code === 'key_refused') throw error;
       return info.models;
@@ -150,6 +156,15 @@ export function addressOf(body: Pick<ConnectionBody, 'company' | 'address' | 'us
     throw new ConnectionError('bad_address');
   }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new ConnectionError('bad_address');
+  try {
+    parsePublicHttpsUrl(url.href);
+  } catch {
+    throw new ConnectionError('private_address');
+  }
+  // A company in the list is added as that company, so its terms are shown and its price is counted
+  const theirs = COMPANIES.flatMap((item) => [item.url, item.usUrl]).filter((known): known is string => !!known).map((known) => new URL(known).hostname.split('.').slice(-2).join('.'));
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (theirs.some((domain) => host === domain || host.endsWith('.' + domain))) throw new ConnectionError('listed_company');
   if (url.pathname === '/' || url.pathname === '') url.pathname = '/v1/decisions';
   return url.href;
 }
@@ -157,7 +172,16 @@ export function addressOf(body: Pick<ConnectionBody, 'company' | 'address' | 'us
 async function described(body: ConnectionBody, request: typeof fetch) {
   const url = addressOf(body);
   const company = companyOf(body.company)!;
-  if (company.id === 'own') return { url, company, info: { id: body.model, name: body.model, inPerM: 0, outPerM: 0, image: true } };
+  if (company.id === 'own') {
+    if (body.price === undefined) throw new ConnectionError('price_required');
+    try {
+      await checkPublicHttpsUrl(url);
+    } catch (error) {
+      throw new ConnectionError(error instanceof AddressError && error.problem === 'private' ? 'private_address' : 'bad_address');
+    }
+    const price = Number(body.price);
+    return { url, company, info: { id: body.model, name: body.model, inPerM: price, outPerM: price, image: true } };
+  }
   const info = (await listModels(company.id, body.key, request)).find((model) => model.id === body.model);
   if (!info) throw new ConnectionError('unknown_model');
   const times = body.us && company.usPriceTimes ? company.usPriceTimes : 1;
@@ -254,10 +278,13 @@ export async function addConnection(body: ConnectionBody, proof: string, actorId
 
 /**
  * Takes a connected model out. A job using it is left with no model: the voice check stops asking anyone, and Discover pages wait.
- * Its old settings stay in the history but can no longer be restored.
+ * A job that only asked it when unsure carries on without a second model. Its old settings stay in the history but can no longer be
+ * restored.
  */
 export async function removeConnection(id: string, actorId: string): Promise<void> {
   await prisma.$transaction(async (tx) => {
+    // As a second model it is simply no longer asked: what the first is unsure of then stays off
+    await tx.decisionRevision.updateMany({ where: { fallback: { path: ['providerId'], equals: id } }, data: { fallback: Prisma.DbNull } });
     const revisions = await tx.decisionRevision.findMany({ where: { providerId: id }, select: { id: true } });
     const ids = revisions.map((revision) => revision.id);
     if (ids.length) {

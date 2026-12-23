@@ -118,6 +118,10 @@ function build(db: Db): DecisionStore {
     async addEvent(event) {
       await db.decisionEvent.create({ data: { slot: event.slot, revisionId: event.revisionId, action: event.action, actorId: event.actorId, evidence: json(event.evidence) } });
     },
+    async wasOvercharged(slot, revisionId) {
+      return !!(await db.decisionEvent.findFirst({ where: { slot, revisionId, action: 'overcharged' }, select: { id: true } }));
+    },
+
     async listEvents(slot, limit) {
       const rows = await db.decisionEvent.findMany({ where: { slot }, orderBy: { createdAt: 'desc' }, take: limit });
       return rows.map((row) => ({ id: row.id, slot: row.slot as DecisionSlotId, revisionId: row.revisionId, action: row.action, actorId: row.actorId, evidence: row.evidence, createdAt: row.createdAt }) satisfies ChangeEvent & { id: string; createdAt: Date });

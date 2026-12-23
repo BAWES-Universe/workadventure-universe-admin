@@ -60,7 +60,7 @@ describe('the Decision models section', () => {
     render(<DecisionsSection />);
     const pages = await screen.findByTestId('decision-job-community');
     expect(pages.getAttribute('href')).toBe('/admin/ai-providers/decisions/community');
-    for (const text of ['Is this page fine to show everyone?', 'Decider v1.3', '38', 'Pictures can’t be sent', 'Pages with pictures or scripts wait', 'Nothing is checked until']) {
+    for (const text of ['Is this page fine to show everyone?', 'Decider v1.3', '38', 'Pages with pictures or scripts wait', 'Add a model that reads pictures', 'Nothing is checked until']) {
       expect(pages.textContent).toContain(text);
     }
     const voice = screen.getByTestId('decision-job-voice');
@@ -101,7 +101,7 @@ describe('Add a decision model', () => {
     fireEvent.click(go);
 
     const pages = await screen.findByTestId('ready-community');
-    expect(posted()[1]).toEqual(['/api/admin/decisions', 'POST', { action: 'add', company: 'perplexity', key: 'pplx-made-up-key', model: 'pplx-decider-v1.3', spendingLimit: '0.02' }]);
+    expect(posted()[1]).toEqual(['/api/admin/decisions', 'POST', { action: 'add', company: 'perplexity', key: 'pplx-made-up-key', model: 'pplx-decider-v1.3', spendingLimit: '0.02', termsSeen: '2026-12-23' }]);
     expect(pages.textContent).toContain('25 of 26');
     const voice = screen.getByTestId('ready-voice');
     expect(within(voice).queryByRole('button', { name: 'Use' })).toBeNull();

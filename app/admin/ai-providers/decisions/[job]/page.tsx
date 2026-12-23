@@ -183,7 +183,9 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
   const tried = views.filter((view) => view.candidate);
   const candidate = tried[0]?.candidate ?? null;
   const back = views.filter((view) => view.rollbackTo);
-  const sentRows = job === 'voice' ? w.voiceSent : [...w.pageSent, ...w.pictureSent];
+  // Pictures are listed only when a model is checking or trying them (or nothing is chosen yet: what would be sent)
+  const sendsPictures = !live && !candidate ? true : Boolean(pictures?.live || pictures?.candidate);
+  const sentRows = job === 'voice' ? w.voiceSent : [...w.pageSent, ...(sendsPictures ? w.pictureSent : [])];
 
   const change: Change = async (calls) => {
     setBusy(true);
@@ -211,7 +213,19 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
     const { connection } = modelOf(screen.connections, revision);
     return connection ? companyName(w, connection.company) : '';
   };
-  const receiver = candidate ?? live;
+  const companyOfProvider = (id: string) => {
+    const connection = screen.connections.find((item) => item.id === id);
+    return connection ? companyName(w, connection.company) : '';
+  };
+  // Everyone who is sent real content today: each model in use, its second model, and one tried on real pages
+  const receivers = [...new Set(views.flatMap((view) => [
+    view.live && companyOfRevision(view.live),
+    view.live?.fallback && companyOfProvider(view.live.fallback.providerId),
+    view.watching && view.candidate && companyOfRevision(view.candidate),
+    view.watching && view.candidate?.fallback && companyOfProvider(view.candidate.fallback.providerId),
+  ]).filter((name): name is string => !!name))];
+  const second = live?.fallback ? screen.connections.find((item) => item.id === live.fallback!.providerId) : undefined;
+  const secondAt = live?.calibration && 'passAt' in live.calibration ? Math.round((live.calibration.secondPassAt ?? live.calibration.passAt) * 100) : null;
 
   return (
     <div className="grid min-w-0 gap-4" dir={dir} lang={lang}>
@@ -231,11 +245,9 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
         ) : (
           <p className="text-sm text-muted-foreground">{words.none}</p>
         )}
+        {views.some((view) => view.overcharged) && <p role="alert" className="text-sm text-destructive">{w.overcharged}</p>}
         {job === 'community' && live && (
-          <p className="text-xs text-muted-foreground">
-            {!pictures?.live && <>{w.picturesWait} </>}
-            {pictures?.live ? w.outsideWait : w.scriptsWait}
-          </p>
+          <p className="text-xs text-muted-foreground">{pictures?.live ? w.outsideWait : `${w.picturesWait} ${w.addPicturesHint}`}</p>
         )}
       </section>
 
@@ -273,7 +285,7 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
         <SectionHeader id="decision-sees" title={w.sees} />
         <div className={card}>
           <h3 className="text-xs font-semibold uppercase text-muted-foreground">
-            {receiver && companyOfRevision(receiver) ? w.sent(companyOfRevision(receiver)) : w.sentGeneric}
+            {receivers.length ? w.sent(receivers.join(' · ')) : w.sentGeneric}
           </h3>
           <ul className="grid gap-2">
             {sentRows.map((row) => (
@@ -296,6 +308,7 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
           {job === 'community' && <PageOpening />}
           {main?.live && <Sure slot={main.slot} live={main.live} label={job === 'voice' ? w.sure : w.sureText} change={change} busy={busy} />}
           {pictures?.live && <Sure slot={pictures.slot} live={pictures.live} label={w.surePictures} change={change} busy={busy} />}
+          {second && secondAt !== null && <p className="text-xs text-muted-foreground">{w.secondSure(second.name, secondAt)}</p>}
           {job === 'voice' ? <PerMinute screen={screen} change={change} busy={busy} /> : main && <Retries view={main} change={change} busy={busy} />}
           {back.length > 0 && (
             <Button variant="outline" className="h-11 justify-self-start px-5" disabled={busy} onClick={() => setAsking('back')}>{w.goBack}</Button>

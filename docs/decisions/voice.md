@@ -10,14 +10,17 @@ These references document the implementation targets. They do not authorize a pu
 | Perplexity Decider v1.3 and Flash | [API](https://docs.perplexity.ai/docs/decisions/quickstart), [API terms](https://www.perplexity.ai/en-GB/hub/legal/perplexity-api-terms-of-service) | [DPA](https://www.perplexity.ai/en-GB/hub/legal/dpa). API terms §2.3.3 restrict model training. Verify scope and retention for Decisions specifically. |
 | Celeris 1.1 Decision | [API](https://docs.celeris.ai/decisions), [terms](https://celeris.ai/terms) | [Security and handling](https://docs.celeris.ai/security). Prompt and response samples can be saved after detected personal information is removed. Require a verified organization opt-out and confirm retention and processing location. |
 | DeepSeek Flash control | [Model](https://api-docs.deepseek.com/quick_start/pricing), [JSON mode](https://api-docs.deepseek.com/guides/json_mode/), [commercial terms](https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html) | [Privacy policy](https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html). Open Platform §3.3 requires an appropriate basis for end-user processing. Obtain service-specific retention and transfer assurances, and revalidate on changes to the Flash alias. |
-| In-house Decider | [Published weights and Apache 2.0 license](https://huggingface.co/perplexity-ai/pplx-decider-v1.3) | Operate the Decisions-compatible service inside the private network, with no remote inference, external telemetry or body logging. Check its deployment and license obligations separately. |
+| In-house Decider | [Published weights and Apache 2.0 license](https://huggingface.co/perplexity-ai/pplx-decider-v1.3) | Operate the Decisions-compatible service yourself, with no remote inference, external telemetry or body logging. Orbit reaches it only at a public https name (see below). Check its deployment and license obligations separately. |
 
 A super admin adds the model on the Universe AI page under **Decision models** (see `README.md`), and tries it on made-up lines before "Use". No
-live line is ever sent to a model being tried. Your own server takes the https address and key typed there; this change deploys no service. No
-redirects, personal keys, content logging, second route or cross-route retries.
+live line is ever sent to a model being tried. Your own server takes the https address, key and price per million tokens typed there; this change
+deploys no service. The address is held to the rules for any address a person typed (`lib/ai-key-fetch.ts`): a name that only gives public
+addresses, the connection going to the address that was checked, never a private network or a company in the list. No redirects, personal keys,
+content logging, second route or cross-route retries.
 
 Each Brick has one choice (`PUT /api/bots/:id/voice { sideTalkCheck }`): answer everything, as before, or check who the speaker is talking to. The
-bot server reads it as `sideTalkCheck` from `GET /api/bots/:id/voice/active` and only then calls `POST /api/voice/addressed`.
+bot server reads it as `sideTalkCheck` from `GET /api/bots/:id/voice/active` and only then calls `POST /api/voice/addressed`. It reads false, whatever
+was chosen, while there is no model in use or no monthly amount.
 
 ## Calibration and timing
 
@@ -37,7 +40,7 @@ transcript is created.
 Every call to a voice-check provider is paid. Before a spoken line is sent, under one lock (`lib/voice-spend.ts`), its most possible cost is
 reserved against the one monthly amount (see `README.md`), it is counted against the calls a minute, and it is written to the books (a `model_call`
 on the route `voice-check`, paid by Universe, no person, no Brick, no line). The amount is settled to the company's charge afterwards. No monthly
-amount typed: nothing is sent.
+amount typed: nothing is sent. A company that charges more than its own price allows is not asked again under that setting.
 
 Calls a minute (`voiceCallsPerMinute`, a UTC clock minute) is 600 unless another number is saved: 10 requests a second, Perplexity's documented
 limit for this endpoint (https://docs.perplexity.ai/docs/decisions/decisions). 0 stops every call. A burst across a minute change can use two

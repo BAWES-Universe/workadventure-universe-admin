@@ -189,7 +189,7 @@ describe('H1: no real call without a typed budget', () => {
     expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed' });
   });
 
-  it('the fallback is reserved like the first route: with room for one call only, the second is never made', async () => {
+  it('with a second model and room for one call only, neither is made: the first is never paid again and again', async () => {
     const m = meter({ max: 10, body: 'unsure' });
     const world = makeWorld();
     world.gate.put(subjectOf('v1', TEXT));
@@ -198,7 +198,14 @@ describe('H1: no real call without a typed budget', () => {
     await budget(world, 15);
     await ask(world);
     expect(await world.engine.runNext(SLOT)).toMatchObject({ verdict: { reasonCode: 'spending_limit_reached' } });
-    expect(m.calls.map((call) => call.model)).toEqual(['model-a']);
+    expect(m.calls).toEqual([]);
+    later(world, 60 * 60_000);
+    await world.engine.runNext(SLOT);
+    expect(m.calls).toEqual([]);
+    await budget(world, 100);
+    later(world, 60 * 60_000);
+    await world.engine.runNext(SLOT);
+    expect(m.calls.map((call) => call.model)).toEqual(['model-a', 'model-b']);
   });
 
   it('a synthetic adapter is not metered', async () => {

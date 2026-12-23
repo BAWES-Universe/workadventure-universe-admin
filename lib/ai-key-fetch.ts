@@ -106,10 +106,12 @@ export interface SafeRequestOptions extends SafeGetOptions {
   method?: 'GET' | 'POST';
   /** A JSON body for a POST. */
   body?: unknown;
+  /** Ends the call early, as its own deadline does. */
+  signal?: AbortSignal;
 }
 
 export type SafeGetResult =
-  | { ok: true; status: number; body: string }
+  | { ok: true; status: number; body: string; retryAfter?: boolean }
   | { ok: false; reason: 'timeout' | 'unreachable' | 'too-large' };
 
 /** GET a checked address (see `safeRequest`). */
@@ -123,7 +125,7 @@ export function safeGet(checked: CheckedAddress, options: SafeGetOptions = {}): 
  * route falls back to IPv4), with the name still used for the certificate.
  */
 export function safeRequest(checked: CheckedAddress, options: SafeRequestOptions = {}): Promise<SafeGetResult> {
-  const { timeoutMs = 10_000, maxBytes = 1_000_000, headers = {}, method = 'GET', body } = options;
+  const { timeoutMs = 10_000, maxBytes = 1_000_000, headers = {}, method = 'GET', body, signal } = options;
   const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
   const { url, addresses } = checked;
   return new Promise<SafeGetResult>((resolve) => {
@@ -132,6 +134,7 @@ export function safeRequest(checked: CheckedAddress, options: SafeRequestOptions
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
+      signal?.removeEventListener('abort', cancel);
       resolve(result);
     };
     const request = https.request(
@@ -161,7 +164,7 @@ export function safeRequest(checked: CheckedAddress, options: SafeRequestOptions
           }
           chunks.push(chunk);
         });
-        response.on('end', () => finish({ ok: true, status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+        response.on('end', () => finish({ ok: true, status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8'), ...(response.headers?.['retry-after'] !== undefined && { retryAfter: true }) }));
         response.on('error', () => finish({ ok: false, reason: 'unreachable' }));
       },
     );
@@ -170,6 +173,12 @@ export function safeRequest(checked: CheckedAddress, options: SafeRequestOptions
       request.destroy();
     }, timeoutMs);
     request.on('error', () => finish({ ok: false, reason: 'unreachable' }));
+    function cancel() {
+      finish({ ok: false, reason: 'timeout' });
+      request.destroy();
+    }
+    if (signal?.aborted) return cancel();
+    signal?.addEventListener('abort', cancel, { once: true });
     request.end(payload ?? undefined);
   }).catch(() => ({ ok: false as const, reason: 'unreachable' as const }));
 }

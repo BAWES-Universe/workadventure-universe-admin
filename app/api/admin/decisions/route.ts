@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { PRIVATE, decisionChange } from '@/lib/decisions/admin-request';
+import { TERMS_CHECKED } from '@/lib/decisions/companies';
 import { DecisionConfigError } from '@/lib/decisions/config';
 import { ConnectionError } from '@/lib/decisions/connections';
 import { decisionConfig } from '@/lib/decisions';
@@ -51,7 +52,8 @@ export async function POST(request: NextRequest) {
   const actor = change.actorId;
   try {
     if (body.action === 'add') {
-      const { action: _action, spendingLimit, ...connection } = body;
+      const { action: _action, spendingLimit, termsSeen, ...connection } = body;
+      if (termsSeen !== TERMS_CHECKED) return NextResponse.json({ code: 'terms_changed', error: 'terms_changed' }, { status: 409 });
       return NextResponse.json(await addAndTry(connection, spendingLimit, actor), { headers: PRIVATE });
     }
     if (body.action === 'try') {
