@@ -1,4 +1,4 @@
-import { addressOf, blocksSharing, exampleRefusal, findInText } from '@/lib/brick-template-secrets';
+import { addressOf, blocksSharing, exampleRefusal, findInText, sameWayIn } from '@/lib/brick-template-secrets';
 
 const kinds = (text: string) => findInText(text, 'instructions').map((finding) => `${finding.kind}:${finding.what}`);
 
@@ -102,7 +102,7 @@ describe('an example link a maker adds', () => {
       'https://github.com/ace-step/ACE-Step',
       'https://github.com/ace-step/ACE-Step/blob/1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d/README.md#run-it',
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30s',
-      'https://example.com/guides/HowToRunACEStep15OnYourOwnGPUServer',
+      'https://example.com/guides/ChickenAndVegetableSoup2026',
       'https://example.com/search?keyword=songs',
     ]) {
       expect([link, exampleRefusal(link)]).toEqual([link, null]);
@@ -173,5 +173,79 @@ describe('an example link that carries its key in its address', () => {
     expect(addressOf('https://Songs.example.test/mcp/?x=1#y')).toBe('songs.example.test/mcp');
     expect(addressOf('http://songs.example.test/mcp')).toBe('songs.example.test/mcp');
     expect(addressOf('not a link')).toBeNull();
+  });
+});
+
+describe('example links measured against many made-up keys', () => {
+  // A fixed seed: the same keys every run, made here so nothing in this file reads as a real one
+  let seed = 7;
+  const next = (below: number) => {
+    seed = (seed * 48271) % 2147483647;
+    return Math.floor((seed / 2147483647) * below);
+  };
+  const SMALL = 'abcdefghijklmnopqrstuvwxyz';
+  const DIGITS = '0123456789';
+  const MIXED = SMALL + SMALL.toUpperCase() + DIGITS;
+  const make = (alphabet: string, length: number) => Array.from({ length }, () => alphabet[next(alphabet.length)]).join('');
+  const passing = (link: () => string) => Array.from({ length: 1000 }, link).filter((one) => exampleRefusal(one) === null).length / 1000;
+
+  it.each([
+    ['22 mixed characters', MIXED, 22, 0.04],
+    ['24 mixed characters', MIXED, 24, 0.015],
+    ['32 mixed characters', MIXED, 32, 0.005],
+    ['24 hex characters', `${DIGITS}abcdef`, 24, 0.005],
+    ['24 small letters and digits', SMALL + DIGITS, 24, 0.03],
+    ['32 small letters and digits', SMALL + DIGITS, 32, 0.005],
+  ])('refuses nearly every private address of %s', (_shape, alphabet, length, most) => {
+    expect(passing(() => `https://example.com/s/${make(alphabet, length)}/mcp`)).toBeLessThanOrEqual(most);
+  });
+
+  it('refuses every address that is itself the key, whatever its parts look like', () => {
+    for (const link of [
+      `https://hooks.slack.com/services/T${make(DIGITS, 8)}/B${make(DIGITS, 8)}/${make(SMALL, 24)}`,
+      'https://hooks.zapier.com/hooks/catch/123456/abcdefg/',
+      'https://maker.ifttt.com/trigger/ring/with/key/abc',
+      'https://api.telegram.org/bot123:abc/getMe',
+      'https://discord.com/api/webhooks/1/abc',
+      'https://ptb.discordapp.com./api/v10/webhooks/1/abc',
+    ]) {
+      expect([link, exampleRefusal(link)]).toEqual([link, 'a link with a key in it']);
+    }
+  });
+
+  it('refuses a short value named or placed as a credential', () => {
+    const names = ['authkey', 'apitoken', 'secretkey', 'clientsecret', 'refreshtoken', 'sessiontoken', 'privatekey', 'licensekey', 'rlkey', 'passphrase', 'bearer', 'sid', 'PHPSESSID', 'keys', 'secrets', 'otp', 'creds'];
+    for (const link of [...names.map((name) => `https://example.com/?${name}=x9`), 'https://example.com/token/abc12345', 'https://example.com/api-key/abc12345', `https://example.com/raw/${make(`${DIGITS}abcdef`, 64)}`, `https://github.com/a/b?tree=${make(`${DIGITS}abcdef`, 64)}`]) {
+      expect([link, exampleRefusal(link)]).toEqual([link, 'a link with a key in it']);
+    }
+  });
+
+  it('leaves model pages, articles and code pages alone', () => {
+    const hash = '9f8e7d6c5b4a3f2e1d0c9f8e7d6c5b4a3f2e1d0c';
+    for (const link of [
+      'https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct-GGUF',
+      'https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1',
+      'https://huggingface.co/unsloth/DeepSeek-R1-0528-Qwen3-8B',
+      'https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507',
+      'https://en.wikipedia.org/wiki/2024_Summer_Olympics_opening_ceremony',
+      'https://blog.example.com/How-To-Run-ACE-Step-In-2026',
+      'https://example.com/MyApp-Windows-x64-Installer-2026.exe',
+      `https://github.com/a/b/commits/${hash}`,
+      `https://github.com/a/b/blame/${hash}/README.md`,
+      `https://github.com/a/b/pull/1/files#diff-${hash}${hash.slice(0, 24)}R10`,
+      'https://example.com/keys/getting-started',
+      'https://x.com/someone/status/1840000000000000000',
+    ]) {
+      expect([link, exampleRefusal(link)]).toEqual([link, null]);
+    }
+  });
+
+  it('takes a place inside an app’s address as that address', () => {
+    expect(sameWayIn('h.test/s/ab', 'h.test/s/ab/mcp')).toBe(true);
+    expect(sameWayIn('h.test/s/ab/mcp/x', 'h.test/s/ab/mcp')).toBe(true);
+    expect(sameWayIn('h.test/mcp-guide', 'h.test/mcp')).toBe(false);
+    expect(sameWayIn('h.test/how-to', 'h.test')).toBe(false);
+    expect(sameWayIn('h.test', 'h.test')).toBe(true);
+    expect(addressOf('https://h.test./S/ab')).toBe('h.test/s/ab');
   });
 });

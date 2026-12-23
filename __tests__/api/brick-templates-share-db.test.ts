@@ -171,7 +171,7 @@ run('sharing a Brick as a template, in a real database', () => {
     it('refuses the address of an app itself as an example, its own or another of the maker’s', async () => {
       await prisma.botMcpServer.create({ data: { botId: brickId, name: 'ACE-Step', serverUrl: 'https://songs.example.test/mcp?k=1' } });
       await prisma.appConnection.create({ data: { ownerId: sara.id, name: 'Notes', serverUrl: 'https://notes.example.test/private', authType: 'none', source: 'link' } });
-      for (const link of ['https://songs.example.test/mcp', 'https://SONGS.example.test/mcp/', 'https://notes.example.test/private']) {
+      for (const link of ['https://songs.example.test/mcp', 'https://SONGS.example.test./mcp/', 'https://songs.example.test/mcp/sse', 'https://notes.example.test/private']) {
         const { look: read } = await (await look(brickId, { examples: { 'link:ace-step': link } })).json();
         expect(read.findings).toEqual([{ kind: 'secret', where: 'example link:ace-step', what: 'the address of the app itself', sample: '' }]);
         expect(read.needs).toEqual([{ kind: 'app', key: 'link:ace-step', label: 'ACE-Step', required: true }]);
