@@ -22,6 +22,7 @@ const NAMED: [RegExp, BackupProblemCode][] = [
   [/stepped aside/i, 'stepped_aside'],
   [/server version mismatch/i, 'version'],
   [/locked by another run/i, 'busy'],
+  [/on the system's own disk/i, 'no_work_disk'],
   [/timed out|lock timeout/i, 'timed_out'],
 ];
 /** The restore test starts after the copy is stored. */
@@ -53,7 +54,7 @@ function causeOf(item: BackupItem): BackupProblemCode {
   if (item.kind === 'postgres' && RESTORE.test(error)) return 'restore_test';
   const named = namedCause(error);
   if (item.kind === 'check') return named && OF_THE_STORE.includes(named) ? named : 'copies_check';
-  if (item.kind === 'run') return named && (OF_THE_STORE.includes(named) || named === 'no_room') ? named : 'stopped';
+  if (item.kind === 'run') return named && (OF_THE_STORE.includes(named) || named === 'no_room' || named === 'no_work_disk') ? named : 'stopped';
   return named ?? 'not_copied';
 }
 

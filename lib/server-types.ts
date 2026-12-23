@@ -25,6 +25,8 @@ export type BackupProblemCode =
   /** Far less than before: the older copies are kept until it recovers or is accepted. */
   | 'held'
   | 'stopped'
+  /** The job will not run until its working space has a disk of its own. */
+  | 'no_work_disk'
   /** Late: nothing good for two days, nothing good ever, or the hourly list went quiet. */
   | 'quiet'
   | 'never'

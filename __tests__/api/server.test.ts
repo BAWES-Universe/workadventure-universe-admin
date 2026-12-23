@@ -201,3 +201,10 @@ describe('GET /api/admin/server', () => {
     expect(view.backups.map((card: { source: string }) => card.source)).toEqual(['orbit', 'game']);
   });
 });
+
+describe('a backup job with no disk of its own to work on', () => {
+  it('says so instead of "stopped"', () => {
+    const said = backupSentence({ code: 'no_work_disk', item: null });
+    expect(said).toContain('needs a disk of its own');
+  });
+});

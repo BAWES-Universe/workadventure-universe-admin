@@ -47,6 +47,8 @@ export function backupSentence({ code, item, days = 0, hours = 0, before, now, u
       return say('The new copy was made, but old copies could not be removed.', 'أُنشئت النسخة الجديدة، لكن تعذر حذف النسخ القديمة.');
     case 'deletion_list':
       return say('The hourly list of deleted items was not saved.', 'لم تُحفظ قائمة المحذوفات لكل ساعة.');
+    case 'no_work_disk':
+      return say('The backup did not run: its working space needs a disk of its own.', 'لم يعمل النسخ الاحتياطي: مساحة عمله تحتاج إلى قرص خاص بها.');
     case 'stopped':
       return say('The backup stopped before it finished. No known cause was sent.', 'توقف النسخ الاحتياطي قبل أن يكتمل. لم يُرسل سبب معروف.');
     case 'sign_in':
