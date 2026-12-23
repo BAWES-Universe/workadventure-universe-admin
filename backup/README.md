@@ -4,6 +4,10 @@ One small service that runs next to the data. Every night it copies databases, R
 place, encrypted, and proves each database copy restores. Every hour it also lists what exists, so that what people
 deleted stays deleted after a restore. It reports each run to Orbit and to Sentry's cron monitor.
 
+**These copies add to the server host's own backups (Hetzner's). They do not replace them, so leave those on.** The
+host's server backups hold the server's disk, not attached volumes or object storage, go when the server is deleted,
+and bring deleted things back when restored.
+
 Deploy one per server, each with the sources that server can reach.
 
 ## Settings
@@ -28,6 +32,30 @@ The rest is where things are, set on the service:
 | `SENTRY_CRONS_URL` | `https://<host>/api/<project>/cron/<monitor>/<public key>/`. Sentry then alerts on a failure and on a night with no word at all |
 
 Keep the destination somewhere else than the server and storage being copied. Mount a volume at `/state`.
+
+## Where it goes: a private Cloudflare R2 bucket
+
+1. Make a new bucket used for nothing else. Under Location choose the **EU jurisdiction**: it cannot be changed later.
+2. Leave public access off.
+3. Make an API token with Object Read & Write on that bucket only.
+4. Set, on the service (`<endpoint>` is `https://<account id>.eu.r2.cloudflarestorage.com`):
+
+```sh
+RESTIC_REPOSITORY=s3:<endpoint>/<bucket>/restic
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+AWS_DEFAULT_REGION=auto
+BACKUP_FILES_DEST=r2:<bucket>/files
+RCLONE_CONFIG_R2_TYPE=s3
+RCLONE_CONFIG_R2_PROVIDER=Cloudflare
+RCLONE_CONFIG_R2_ENDPOINT=<endpoint>
+RCLONE_CONFIG_R2_ACCESS_KEY_ID=...
+RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=...
+RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
+```
+
+The job's token can delete, because it removes old copies. Someone who takes over the server could use it, which is one
+more reason to keep the host's backups on.
 
 `node main.mjs once` runs one full backup now.
 

@@ -5,6 +5,7 @@ import { GET as list, PATCH } from '@/app/api/admin/backups/route';
 import { GET as config } from '@/app/api/backups/config/route';
 import { POST } from '@/app/api/backups/report/route';
 import { getSessionUser } from '@/lib/auth-session';
+import { listBackups } from '@/lib/backup-status';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), captureException: jest.fn() }));
@@ -88,13 +89,15 @@ describe('reports', () => {
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
   });
 
-  it('keeps the last good time through a failure, says why, and alerts', async () => {
+  it('keeps the last good time through a failure, keeps why without showing the raw text, and alerts', async () => {
     const good = report();
     await send(good);
     await send(report({ items: [{ kind: 'postgres', name: 'app', ok: false, error: 'connection refused' }] }));
     const [source] = (await read()).sources;
     expect(source.lastGoodFullAt).toBe(good.finishedAt);
-    expect(source.full).toMatchObject({ ok: false, items: [{ error: 'connection refused' }] });
+    expect(source.full).toMatchObject({ ok: false, items: [{ name: 'app', ok: false }] });
+    expect(JSON.stringify(source)).not.toContain('connection refused');
+    expect((await listBackups())[0].full?.items[0].error).toBe('connection refused');
     expect(Sentry.captureMessage).toHaveBeenCalledWith('A backup failed', expect.objectContaining({ tags: { area: 'backup', source: 'orbit', type: 'full' } }));
   });
 
