@@ -2,7 +2,7 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { deleteStoredRows, dropRefusedCopy } from '@/lib/brick-files';
+import { deleteFileRows, dropRefusedCopy } from '@/lib/brick-files';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
 
@@ -392,8 +392,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   });
   // A Forget pressed between the check and the write: take the file out again
   if (await isForgotten(input.botId, who)) {
-    await deleteStoredRows({ id: row.id });
-    await prisma.botFile.deleteMany({ where: { id: row.id } });
+    await deleteFileRows({ id: row.id });
     throw forgotten();
   }
   pruneSometimes(ctx);
@@ -525,11 +524,7 @@ export async function pruneGoneFiles(ctx: Context = defaultContext()): Promise<n
   if (findable > 0) gone.push({ createdAt: { lte: new Date(ctx.now.getTime() - findable * DAY_MS) } });
   const rows = await prisma.botFile.findMany({ where: { OR: gone }, select: { id: true }, take: PRUNE_BATCH });
   if (rows.length === 0) return 0;
-  const batch = { id: { in: rows.map((row) => row.id) } };
-  // Those with a stored copy first, while what else names it is still there
-  const stored = await deleteStoredRows(batch);
-  const { count } = await prisma.botFile.deleteMany({ where: batch });
-  return stored + count;
+  return deleteFileRows({ id: { in: rows.map((row) => row.id) } });
 }
 
 /** The tidy-up from the add and read paths, once a minute at most, never in the way of the answer. */

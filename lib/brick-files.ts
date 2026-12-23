@@ -261,7 +261,7 @@ export async function deleteSentFile(botId: string, userId: string, fileId: stri
 
 /** Deletes that can queue a stored file take turns, so of two that take the last two rows naming it, the second queues it. */
 async function lockStoredDeletes(tx: Prisma.TransactionClient): Promise<void> {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('bot-files:delete', 0))`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0))`;
 }
 
 interface StoredFile {
@@ -286,23 +286,36 @@ async function queueUnnamed(tx: Prisma.TransactionClient, files: StoredFile[]): 
   if (data.length > 0) await tx.botFileRemoval.createMany({ data, skipDuplicates: true });
 }
 
+/** A row made for a direct chat with a Brick that has a stored copy: the chat keeps its own, so this one goes with the row. */
+const STORED_IN_DM = { chatKind: 'dm', bucket: { not: null }, fileId: { not: null } } satisfies Prisma.BotFileWhereInput;
+/** Rows taken in one step: one statement takes only so many ids. */
+const STORED_PART = 1000;
+
 /**
- * Of the rows that match, deletes those from a direct chat with a Brick that have a stored file, and lists each such file to
- * leave the uploader unless somebody else may still open it. The chat keeps its own copy. A nearby chat's file stays for the
- * others who were there, so the caller deletes the other rows itself, after this.
+ * Deletes the file rows that match. A stored copy made for a direct chat is listed to leave the uploader unless somebody else
+ * may still open it; a nearby chat's file stays for the others who were there. Those with such a copy go first, while what
+ * else names the file is still there, in parts that each hold or do not.
  */
-export async function deleteStoredRows(where: Prisma.BotFileWhereInput): Promise<number> {
-  return prisma.$transaction(
-    async (tx) => {
-      await lockStoredDeletes(tx);
-      const rows = await tx.botFile.findMany({ where: { AND: [where, { chatKind: 'dm', bucket: { not: null }, fileId: { not: null } }] }, select: { id: true, botId: true, bucket: true, fileId: true } });
-      if (rows.length === 0) return 0;
-      const { count } = await tx.botFile.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });
-      await queueUnnamed(tx, rows as StoredFile[]);
-      return count;
-    },
-    { timeout: 60_000 },
-  );
+export async function deleteFileRows(where: Prisma.BotFileWhereInput): Promise<number> {
+  let count = 0;
+  let part: number;
+  do {
+    part = await prisma.$transaction(
+      async (tx) => {
+        await lockStoredDeletes(tx);
+        const rows = await tx.botFile.findMany({ where: { AND: [where, STORED_IN_DM] }, select: { id: true, botId: true, bucket: true, fileId: true }, take: STORED_PART });
+        if (rows.length === 0) return 0;
+        await tx.botFile.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });
+        await queueUnnamed(tx, rows as StoredFile[]);
+        return rows.length;
+      },
+      { timeout: 60_000 },
+    );
+    count += part;
+  } while (part === STORED_PART);
+  // Never one with a stored copy, also one that arrived meanwhile: it would go without being listed
+  const rest = await prisma.botFile.deleteMany({ where: { AND: [where, { NOT: STORED_IN_DM }] } });
+  return count + rest.count;
 }
 
 /** A stored copy made for a direct chat that was refused a row: listed to leave the uploader unless somebody else may open it. */

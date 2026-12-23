@@ -42,6 +42,7 @@ function matches(row: Row, where: Row): boolean {
   return Object.entries(where).every(([key, expected]) => {
     if (key === 'OR') return (expected as Row[]).some((cond) => matches(row, cond));
     if (key === 'AND') return (expected as Row[]).every((cond) => matches(row, cond));
+    if (key === 'NOT') return !matches(row, expected as Row);
     if (expected !== null && typeof expected === 'object' && !(expected instanceof Date)) {
       const value = row[key];
       const checks: Record<string, (operand: any) => boolean> = {

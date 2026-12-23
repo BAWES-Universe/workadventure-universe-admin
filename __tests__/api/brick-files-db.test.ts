@@ -18,7 +18,7 @@ import { createBrick } from '@/lib/brick-create';
 import { GET as listFiles } from '@/app/api/bricks/[id]/files/route';
 import { DELETE as deleteFile } from '@/app/api/bricks/[id]/files/[fileId]/route';
 import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/route';
-import { deleteStoredRows, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
+import { deleteFileRows, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
 import { pruneGoneFiles } from '@/lib/bot-files';
 
@@ -432,6 +432,12 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { bucket: row.bucket!, fileId: row.fileId! } });
   });
 
+  it('takes more stored copies than one statement holds, each listed once', async () => {
+    await many(2100);
+    expect(await deleteFileRows({ botId: brickId })).toBe(2100);
+    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(2100);
+  });
+
   it('takes the stored copy of a direct message file with its row, and leaves one a nearby chat or another row still names', async () => {
     const alone = await file(brickId, people.sara.id);
     const twice = await file(brickId, people.sara.id);
@@ -440,8 +446,10 @@ run('a Brick’s files (real database)', () => {
     const both = await file(brickId, people.sara.id);
     await file(brickId, people.sara.id, { bucket: both.bucket, fileId: both.fileId, chatKind: 'nearby' });
     const link = await file(brickId, people.sara.id, { bucket: null, fileId: null, url: 'https://files.test/a.pdf' });
-    expect(await deleteStoredRows({ botId: brickId })).toBe(3);
+    expect(await deleteFileRows({ botId: brickId, id: { notIn: [nearby.id, link.id] } })).toBe(4);
     expect((await prisma.botFileRemoval.findMany({ where: { botId: brickId } })).map((row) => row.fileId)).toEqual([alone.fileId]);
-    expect((await prisma.botFile.findMany({ where: { botId: brickId, id: { in: [nearby.id, link.id] } } })).length).toBe(2);
+    // A nearby file and a link go with no listing
+    expect(await deleteFileRows({ botId: brickId })).toBe(2);
+    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(1);
   });
 });
