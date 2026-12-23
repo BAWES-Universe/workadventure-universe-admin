@@ -33,7 +33,7 @@ jest.mock('@/lib/db', () => ({
     universe: { findUnique: jest.fn(), update: jest.fn() },
     user: { findUnique: jest.fn() },
     botsConversation: { findMany: jest.fn(), count: jest.fn(), findFirst: jest.fn(), aggregate: jest.fn(), deleteMany: jest.fn(), create: jest.fn(), update: jest.fn() },
-    botsMemory: { findMany: jest.fn(), findFirst: jest.fn(), count: jest.fn(), aggregate: jest.fn(), upsert: jest.fn(), delete: jest.fn(), deleteMany: jest.fn() },
+    botsMemory: { findMany: jest.fn(), findFirst: jest.fn(), count: jest.fn(), aggregate: jest.fn(), upsert: jest.fn(), delete: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botsAiUsage: { count: jest.fn() },
     botMemoryForget: { findMany: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
@@ -405,6 +405,8 @@ describe('Forget', () => {
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { botId: 'bot-1' } });
     // The files it kept for them go too (game #1508); artifacts are not touched
     expect(db.botFile.deleteMany).toHaveBeenCalledWith({ where: { AND: [{ botId: 'bot-1' }, expect.anything()] } });
+    // A bot server that loads the Brick again meanwhile is handed nothing: the memory went with the mark
+    expect(db.botsMemory.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(db.botFile.deleteMany.mock.invocationCallOrder[0]);
   });
 
   it('forgets one person by the id the list gave, never by a player id from the caller', async () => {
@@ -419,6 +421,13 @@ describe('Forget', () => {
       where: { AND: [{ botId: 'bot-1', OR: [{ personRef: 'bob@example.com' }, { ownerId: 'user-bob' }] }, expect.anything()] },
     });
     expect(db.botMemoryForget.create).toHaveBeenCalledWith({ data: { botId: 'bot-1', userUuid: 'bob@example.com' } });
+    // Their memory is emptied with the mark, before the files; the emptied row goes last, so Forget can be pressed again
+    expect(db.botsMemory.updateMany).toHaveBeenCalledWith({
+      where: { id: 5 },
+      data: { memories: expect.anything(), userName: null, emotions: expect.anything(), lastEmotionUpdate: null },
+    });
+    expect(db.botsMemory.updateMany.mock.invocationCallOrder[0]).toBeLessThan(db.botFile.deleteMany.mock.invocationCallOrder[0]);
+    expect(db.botFile.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(db.botsMemory.deleteMany.mock.invocationCallOrder[0]);
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { id: 5 } });
     // And that they were there when someone else's file was put in a chat (game #1993), for this bot's files alone
     // (the first raw call is the per-person lock a Forget takes; this is the seen-by one)

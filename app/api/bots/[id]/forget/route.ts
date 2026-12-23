@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
@@ -51,18 +52,24 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return json(request, { error: 'Forget is for Bricks whose chat telemetry is off.' }, 409);
     }
 
-    // In each case the mark is written first: a file added from then on is refused, or takes itself out again. What the manager
-    // picked goes last, so pressing Forget again finishes a step that failed
+    // In each case the mark is written first, together with the memory going: a bot server that reports the mark and loads the
+    // Brick again is handed nothing, and a file added from then on is refused, or takes itself out again. The files follow
     if ('everyone' in parsed.data) {
-      await prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } });
+      const [, deleted] = await prisma.$transaction([
+        prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
+        prisma.botsMemory.deleteMany({ where: { botId: id } }),
+      ]);
       await deleteFileRows(forgetFilesWhere(id, 'everyone'));
-      const deleted = await prisma.botsMemory.deleteMany({ where: { botId: id } });
       return json(request, { forgotten: deleted.count, everyone: true });
     }
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
-    await prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } });
+    // The emptied row is what the manager picked: it goes last, so pressing Forget again finishes a step that failed
+    await prisma.$transaction([
+      prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),
+      prisma.botsMemory.updateMany({ where: { id: person.id }, data: { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null } }),
+    ]);
     await deleteFileRows(forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId }));
     // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
     // people still named on it
