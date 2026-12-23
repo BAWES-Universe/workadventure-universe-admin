@@ -57,11 +57,16 @@ function build(db: Db): DecisionStore {
       return prisma.$transaction(async (tx) => work(build(tx)));
     },
     async getSlot(slot) {
-      const row = await db.decisionSlot.upsert({ where: { slot }, create: { slot }, update: {} });
+      // The row is made on first read with ON CONFLICT DO NOTHING: two first reads at once must not fail either of them
+      let row = await db.decisionSlot.findUnique({ where: { slot } });
+      if (!row) {
+        await db.decisionSlot.createMany({ data: [{ slot }], skipDuplicates: true });
+        row = await db.decisionSlot.findUniqueOrThrow({ where: { slot } });
+      }
       return { slot, liveRevisionId: row.liveRevisionId, candidateRevisionId: row.candidateRevisionId, previousLiveRevisionId: row.previousLiveRevisionId, watchRevisionId: row.watchRevisionId, generation: row.generation } satisfies SlotRecord;
     },
     async setSlot(slot, patch, expected) {
-      await db.decisionSlot.upsert({ where: { slot }, create: { slot }, update: {} });
+      await db.decisionSlot.createMany({ data: [{ slot }], skipDuplicates: true });
       const where: Prisma.DecisionSlotWhereInput = { slot };
       if (expected) {
         if ('liveRevisionId' in expected) where.liveRevisionId = expected.liveRevisionId ?? null;
