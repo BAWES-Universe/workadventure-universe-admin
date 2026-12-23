@@ -99,6 +99,9 @@ async function computerGroups(now: Date): Promise<Group[]> {
 
 // --- AI replies: bots_ai_usage rows marked as failed --------------------------------------------------------------------------------
 
+/** A failed reply, or a counted one whose follow-up call failed: that one has a cause and no error flag. */
+const AI_FAILED = Prisma.sql`("error" OR "error_reason" IS NOT NULL)`;
+
 const AI_CODE = Prisma.sql`CASE WHEN "error_reason" IS NULL THEN 'unsaved' WHEN "error_reason" IN (${Prisma.join([...AI_FAILURE_REASONS])}) THEN "error_reason" ELSE 'other' END`;
 
 /** One card for each cause on Universe's own providers, and one for each cause on people's own keys. */
@@ -108,7 +111,7 @@ async function aiGroups(now: Date): Promise<Group[]> {
   const rows = await prisma.$queryRaw<Counted[]>(Prisma.sql`
     SELECT ${AI_CODE} AS code, ${AI_SCOPE} AS scope, COUNT(*)::int AS times, COUNT(DISTINCT "talked_user_id")::int AS people,
       COUNT(DISTINCT "bot_id")::int AS bricks, MAX("timestamp") AS last_at
-    FROM "bots_ai_usage" WHERE "error" AND "timestamp" >= ${since(now)} GROUP BY 1, 2`);
+    FROM "bots_ai_usage" WHERE ${AI_FAILED} AND "timestamp" >= ${since(now)} GROUP BY 1, 2`);
   return grouped(rows, 'ai', 'stopped');
 }
 
@@ -382,7 +385,7 @@ async function partsOf(group: Group, now: Date): Promise<Parts> {
   if (group.source === 'ai') {
     const rows = await prisma.$queryRaw<{ timestamp: Date; model: string | null; provider_id: string }[]>(Prisma.sql`
       SELECT "timestamp", "model", "provider_id" FROM "bots_ai_usage"
-      WHERE "error" AND "timestamp" >= ${since(now)} AND ${AI_SCOPE} = ${group.scope} AND ${AI_CODE} = ${group.code}
+      WHERE ${AI_FAILED} AND "timestamp" >= ${since(now)} AND ${AI_SCOPE} = ${group.scope} AND ${AI_CODE} = ${group.code}
       ORDER BY "timestamp" DESC LIMIT ${EACH}`);
     const universe = group.scope === 'universe';
     // A server provider is named as the super admin named it. A personal key's name is its owner's words, so it is never read

@@ -106,6 +106,10 @@ run('the Issues page', () => {
     expect(list.issues.filter((issue) => issue.source === 'ai').map((issue) => issue.key).sort()).toEqual(['ai.busy.own', 'ai.busy.universe']);
     const universe = await issueDetail('ai.busy.universe');
     expect(universe?.people).toBe(1);
+    // A counted reply whose follow-up call failed is a failure too; one that worked is not
+    await prisma.botsAiUsage.create({ data: { ...used, error: false, providerId: ours.providerId } as never });
+    await prisma.botsAiUsage.create({ data: { ...used, error: false, errorReason: null, providerId: ours.providerId } as never });
+    expect((await issueDetail('ai.busy.universe'))?.each).toHaveLength(2);
     expect(universe?.models).toEqual(['Main provider · small-model']);
     expect(universe?.fix?.kind).toBe('ai');
     expect(universe?.draft?.body).toContain('issue: ai.busy.universe');
