@@ -16,6 +16,7 @@ import {
   readSettings,
   removePerson,
   removeTeam,
+  setMyKey,
   sharedWithMe,
   standingOf,
   type BrickStanding,
@@ -62,6 +63,8 @@ export interface TeamRead {
     characterTextureId: string | null;
     people: { uuid: string; name: string; part: 'runs' | 'uses'; holder: boolean; you: boolean; invited: boolean; askedToHold: boolean }[];
     teams: { universeId: string; name: string }[];
+    /** For someone it is shared with: what their own chats with it use, and the AI keys they have. */
+    myKey: { chosen: string | null; gone: boolean; options: { id: string; name: string }[] } | null;
   };
   /** Who could be added whose name holds `find`, and the universes "everyone in" can name. */
   found?: { people: { uuid: string; name: string; friend: boolean; universe: string | null }[]; universes: { universeId: string; name: string }[]; more: boolean };
@@ -98,6 +101,7 @@ export async function readTeam(viaBotId: string, userId: string, brickId: string
       characterTextureId: view.brick.characterTextureId,
       people: view.people.map(({ uuid, name, part, holder, you, invited, askedToHold }) => ({ uuid, name: name ?? '', part, holder, you, invited, askedToHold })),
       teams: view.teams,
+      myKey: view.myKey,
     };
   }
   // A new Brick has nobody in it; an existing one is only searched by someone who runs it
@@ -137,6 +141,8 @@ export const teamChangeSchema = z
     takeOver: z.boolean().optional(),
     /** The holder stays after all. */
     stay: z.literal(true).optional(),
+    /** What the person's own chats with it use: an AI key of theirs, or null for the usual. */
+    myKey: z.object({ keyId: z.string().min(1).max(50).nullable() }).strict().optional(),
   })
   .strict()
   .refine((value) => !!value.brickId !== !!value.newBrick, { message: 'Name the Brick to change, or the one to make' });
@@ -144,7 +150,7 @@ export const teamChangeSchema = z
 export type TeamChange = z.infer<typeof teamChangeSchema>;
 
 export interface TeamStep {
-  step: 'make' | 'settings' | 'invite' | 'part' | 'remove' | 'stopUniverse' | 'leave' | 'takeOver' | 'stay';
+  step: 'make' | 'settings' | 'invite' | 'part' | 'remove' | 'stopUniverse' | 'leave' | 'takeOver' | 'stay' | 'myKey';
   /** A hand-over that waits for this person to say yes; the holder has not left. */
   asked?: string;
   uuid?: string;
@@ -199,6 +205,7 @@ export async function changeTeam(viaBotId: string, change: TeamChange): Promise<
   for (const universeId of change.stopUniverses ?? []) await attempt({ step: 'stopUniverse', universeId }, () => removeTeam(botId, asker, universeId));
   if (change.takeOver !== undefined) await attempt({ step: 'takeOver' }, () => answerHandOver(botId, asker, change.takeOver!));
   if (change.stay) await attempt({ step: 'stay' }, () => keepHolding(botId, asker));
+  if (change.myKey) await attempt({ step: 'myKey' }, () => setMyKey(botId, asker, change.myKey!.keyId));
   if (change.leave) {
     const step: TeamStep = { step: 'leave' };
     await attempt(step, async () => {

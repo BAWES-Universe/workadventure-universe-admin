@@ -12,6 +12,7 @@ import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { reconcileDiscover } from '@/lib/discover';
 import { dropOthersVisionKey } from '@/lib/bot-vision';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { memberKeyChoice, type MemberKeyChoice } from '@/lib/brick-own-key';
 
 /**
  * A Brick a team shares, step 1: the people and their two parts.
@@ -50,9 +51,11 @@ export type BrickPeopleCode =
   /** What the person said yes to is not how it is any more. */
   | 'changed'
   /** Instructions longer than a Brick takes. */
-  | 'too_long';
+  | 'too_long'
+  /** Not an AI key of the person asking, or removed since. */
+  | 'unknown_key';
 
-const STATUS: Record<BrickPeopleCode, number> = { not_found: 404, not_allowed: 403, holder: 403, needs_successor: 409, has_computer: 409, unknown_person: 400, taken_off: 403, changed: 409, too_long: 400 };
+const STATUS: Record<BrickPeopleCode, number> = { not_found: 404, not_allowed: 403, holder: 403, needs_successor: 409, has_computer: 409, unknown_person: 400, taken_off: 403, changed: 409, too_long: 400, unknown_key: 400 };
 const WORDS: Record<BrickPeopleCode, string> = {
   not_found: 'Brick not found',
   not_allowed: 'Only someone who runs this Brick can do that',
@@ -63,6 +66,7 @@ const WORDS: Record<BrickPeopleCode, string> = {
   taken_off: 'They were taken off this Brick. Only whoever holds it can add them back',
   changed: 'This changed since you were asked. Look again',
   too_long: 'Instructions can be at most 4,000 characters',
+  unknown_key: 'That AI key is not one of yours any more',
 };
 
 export class BrickPeopleError extends Error {
@@ -230,7 +234,7 @@ export async function invite(botId: string, actorId: string, invitation: Invitat
       // Someone taken off is asked again, with the part picked now: their old place does not simply come back
       if (!wasTakenOff && (await activeMember(botId, target.id, tx))) continue;
       // `joinedAt` stays: someone asked back was in it before, and their old chat is still theirs
-      const fresh = { part: person.part, state: 'invited', universeId: null, invitedById: actorId, invitedAt: now, endedAt: null, handOverAt: null };
+      const fresh = { part: person.part, state: 'invited', universeId: null, invitedById: actorId, invitedAt: now, endedAt: null, handOverAt: null, aiKeyId: null };
       await tx.brickMember.upsert({ where: { botId_userId: { botId, userId: target.id } }, create: { botId, userId: target.id, ...fresh }, update: fresh });
     }
   });
@@ -266,7 +270,7 @@ export async function answerInvite(botId: string, userId: string, join: boolean,
     const offer = await teamOffer(tx, botId, userId, row);
     if (!offer) throw new BrickPeopleError('not_found');
     if (join && shown && shown !== 'uses') throw new BrickPeopleError('changed');
-    const through = { part: 'uses', universeId: offer.universeId, invitedById: offer.addedById, invitedAt: offer.createdAt, ...answer };
+    const through = { part: 'uses', universeId: offer.universeId, invitedById: offer.addedById, invitedAt: offer.createdAt, aiKeyId: null, ...answer };
     await tx.brickMember.upsert({ where: { botId_userId: { botId, userId } }, create: { botId, userId, ...through }, update: through });
     await markShared();
   });
@@ -520,6 +524,8 @@ export interface PeopleView {
   needsSuccessor: boolean;
   /** The AI key it runs on is lent somewhere: there, everyone it talks to is answered on it (lib/brick-lend.ts). */
   keyLent: boolean;
+  /** What the viewer's own chats with it use, for someone it is shared with; null for its holder and for an invitation. */
+  myKey: MemberKeyChoice | null;
 }
 
 /**
@@ -574,7 +580,23 @@ export async function peopleView(botId: string, viewerId: string): Promise<Peopl
     teams: bot.teams.map((team) => ({ universeId: team.universeId, name: team.universe.name })),
     needsSuccessor: !people.some((person) => !person.holder && !person.invited && person.part === 'runs'),
     keyLent: await isKeyLent(bot.aiProviderRef),
+    myKey: you === 'runs' || you === 'uses' ? await memberKeyChoice(botId, viewerId) : null,
   };
+}
+
+/**
+ * Someone it is shared with picks what their own chats with it use: an AI key of theirs, or (null) the usual. Never the
+ * holder, whose choice is the Brick's own AI setting, and never a key that is not theirs.
+ */
+export async function setMyKey(botId: string, userId: string, keyId: string | null): Promise<PeopleView> {
+  const standing = await standingOf(botId, userId);
+  if (standing === 'holder') throw new BrickPeopleError('holder');
+  if (!standing) throw new BrickPeopleError('not_found');
+  if (keyId !== null && !(await prisma.botsAiProvider.findFirst({ where: { providerId: keyId, ownerId: userId }, select: { providerId: true } }))) {
+    throw new BrickPeopleError('unknown_key');
+  }
+  await prisma.brickMember.update({ where: { botId_userId: { botId, userId } }, data: { aiKeyId: keyId } });
+  return peopleView(botId, userId);
 }
 
 /** Whether what runs a Brick is a person's own key that is lent to a universe. */

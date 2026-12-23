@@ -1173,6 +1173,8 @@ model BrickMember {
   handOverAt  DateTime? @map("hand_over_at")
   // The last change of instructions this person was told about, in their own chat with the Brick
   instructionsToldAt DateTime? @map("instructions_told_at")
+  // An AI key of their own that their chats with the Brick run on (lib/brick-own-key.ts); null is the usual
+  aiKeyId     String?   @map("ai_key_id") @db.VarChar(50)
 
   // `universeId` has no relation on purpose: a deleted universe must not erase that the person was in the Brick
   bot       Bot   @relation(fields: [botId], references: [id], onDelete: Cascade)

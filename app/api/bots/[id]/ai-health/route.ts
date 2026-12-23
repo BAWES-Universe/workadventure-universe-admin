@@ -39,8 +39,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
     const bot = await prisma.bot.findUnique({ where: { id }, select: { aiProviderRef: true } });
     if (!bot?.aiProviderRef) return new NextResponse(null, { status: 204 });
-    // Sent on another key than the bot is on now: it moved while the reply was on its way, and the report says nothing about the new key
-    if (providerId !== undefined && providerId !== bot.aiProviderRef) return new NextResponse(null, { status: 204 });
+    // Sent on another key than the bot is on now. Either a member's own key, which they chose for their chats with it
+    // (lib/brick-own-key.ts) and whose health the report counts for, or the bot moved while the reply was on its way,
+    // and the report says nothing about the new key
+    if (providerId !== undefined && providerId !== bot.aiProviderRef) {
+      if (await prisma.brickMember.findFirst({ where: { botId: id, state: 'joined', aiKeyId: providerId }, select: { userId: true } })) {
+        void Promise.resolve(recordReply(providerId, ok ? { ok: true } : { ok: false, rejected: rejected === true, status: httpStatus })).catch((error: unknown) => {
+          console.error('[BotAi] Health report failed:', error instanceof Error ? error.message : 'unknown');
+        });
+      }
+      return new NextResponse(null, { status: 204 });
+    }
     // A model with no key named is a model on whatever key the Brick is on now, which may not be the key the reply went out on: it places
     // nothing, so the report counts for the key's health only (a report that names the key was matched to the Brick's key above)
     const sentOn = typeof model === 'string' && typeof providerId === 'string' ? model : undefined;
