@@ -28,6 +28,7 @@ interface Template {
     icon?: string;
   };
   mapCount: number;
+  previewImageUrl?: string | null;
   isFeatured: boolean;
 }
 
@@ -133,6 +134,20 @@ export function TemplateLibrary({ onSelectTemplate, selectedCategory }: Template
               key={template.id}
               className="group relative grid min-w-0 gap-3 rounded-[18px] border bg-card p-4 transition-[border-color,transform] hover:-translate-y-px hover:border-foreground/20 motion-reduce:transform-none"
             >
+              {template.previewImageUrl && (
+                // A picture that fails to load is left out, so the card never shows a broken image
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  key={template.previewImageUrl}
+                  src={template.previewImageUrl}
+                  alt=""
+                  loading="lazy"
+                  className="-mx-4 -mt-4 aspect-[16/10] w-[calc(100%+2rem)] max-w-none rounded-t-[17px] bg-muted object-cover"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                />
+              )}
               <div className="flex items-start gap-3">
                 <KindIcon kind="template" />
                 <div className="grid min-w-0 flex-1 gap-1">

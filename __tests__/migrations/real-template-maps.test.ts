@@ -1,0 +1,71 @@
+/**
+ * The room templates of a database that already has them, after 20261223120000_real_template_maps: production does not run
+ * the seed, so this migration is what puts the real maps in its list. Rooms are not touched, and a placeholder a super
+ * admin pointed at another map stays listed. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL whose user may create
+ * databases:
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/migrations/real-template-maps.test.ts --runInBand
+ */
+import { createThrowaway, deploy, dropThrowaway, manifest, stage, type Throwaway } from '../helpers/migration-upgrade';
+
+const run = process.env.ROLES_DB_TEST === 'yes' && process.env.DATABASE_URL ? describe : describe.skip;
+
+const MIGRATION = '20261223120000_real_template_maps';
+const MAPS = 'https://bawes-universe.github.io/universe-maps/';
+
+jest.setTimeout(600_000);
+
+run('the template maps after the upgrade', () => {
+  let db: Throwaway | undefined;
+  const rows = async (sql: string) => (await (db as Throwaway).client.query(sql)).rows;
+  const map = async (id: string) => (await rows(`SELECT * FROM room_template_maps WHERE id = '${id}'`))[0];
+  const listed = async (template: string) =>
+    (await rows(`SELECT slug FROM room_template_maps WHERE template_id = '${template}' AND is_active ORDER BY "order", slug`)).map((row) => row.slug);
+
+  beforeAll(async () => {
+    db = await createThrowaway('real_template_maps');
+    expect(deploy(db, stage(manifest.shipping.migrations.filter((name) => name < MIGRATION))).status).toBe(0);
+    const row = (id: string, template: string, slug: string, url = 'universe-empty.tmj', picture = 'universe-empty.png') =>
+      `('${id}', '${template}', '${slug}', '${slug}', '${MAPS}${url}', '${MAPS}${picture}', now())`;
+    await db.client.query(`
+      INSERT INTO room_template_categories (id, slug, name, updated_at) VALUES ('c', 'c', 'C', now());
+      INSERT INTO room_templates (id, category_id, slug, name, updated_at) VALUES
+        ('empty', 'c', 'empty-room', 'Empty', now()), ('work', 'c', 'work-room', 'Work', now()),
+        ('social', 'c', 'social-room', 'Social', now()), ('knowledge', 'c', 'knowledge-room', 'Knowledge', now());
+      INSERT INTO room_template_maps (id, template_id, slug, name, map_url, preview_image_url, updated_at) VALUES
+        ${row('e', 'empty', 'default')},
+        ${row('w1', 'work', 'standard')},
+        ${row('w2', 'work', 'support-desk', 'my-own.tmj', 'my-own.png')},
+        ${row('s', 'social', 'lounge')},
+        ${row('k', 'knowledge', 'classroom')};
+    `);
+    const all = deploy(db);
+    expect({ status: all.status, tail: all.out.slice(-200) }).toEqual({ status: 0, tail: expect.stringContaining('All migrations have been successfully applied') });
+  });
+  afterAll(() => dropThrowaway(db));
+
+  it('lists the real maps in place of the placeholders', async () => {
+    expect(await listed('work')).toEqual(['maker-workshop', 'support-desk', 'mission-control']);
+    expect(await listed('social')).toEqual(['lantern-souk', 'tea-garden']);
+    expect(await listed('knowledge')).toEqual(['olive-academy', 'quiet-observatory']);
+    expect(await listed('empty')).toEqual(['default']);
+  });
+
+  it('keeps the retired rows, with the map they had and a picture of it', async () => {
+    for (const id of ['w1', 's', 'k']) {
+      expect(await map(id)).toMatchObject({
+        is_active: false,
+        map_url: `${MAPS}universe-empty.tmj`,
+        preview_image_url: `${MAPS}templates/previews/empty-island.jpg`,
+      });
+    }
+  });
+
+  it('leaves a map a super admin changed as it was', async () => {
+    expect(await map('w2')).toMatchObject({ is_active: true, map_url: `${MAPS}my-own.tmj`, preview_image_url: `${MAPS}my-own.png` });
+  });
+
+  it('adds nothing for a template that is not there', async () => {
+    expect(await rows(`SELECT id FROM room_template_maps WHERE slug = 'auditorium'`)).toEqual([]);
+  });
+});
