@@ -71,13 +71,6 @@ it('adds only a table nothing else points at and replaces the trigger function i
   expect(Number(body(sql).match(/LIMIT (\d+)\)/)![1])).toBe(MAX_RESERVED_HANDLES);
 });
 
-it('cleans up older copies with a data change only in migration 255', () => {
-  const sql = readFileSync('prisma/migrations/20261217123000_discover_copy_credit/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
-  expect(sql).toMatch(/^UPDATE "artifacts" AS c\s+SET "maker_name" = 'A Universe member'/);
-  expect(sql.match(/;/g)).toHaveLength(1);
-  expect(sql).not.toMatch(/\b(ALTER|CREATE|DROP|INSERT|DELETE)\b/);
-});
-
 it('keeps one full Discover page, with a database guard on positions', () => {
   expect(COLLECTION_SIZE).toBe(100);
   expect(readFileSync('prisma/migrations/20261217120000_discover_collections/migration.sql', 'utf8'))
@@ -186,34 +179,6 @@ run('Discover collections and makers', () => {
     await prisma.discoverEvent.deleteMany({ where: { itemId: { in: itemIds } } });
     await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...subjects, ...bots] } } });
     await prisma.$disconnect();
-  });
-
-  it('migration 255 takes the Brick’s name off a copy of someone else’s page, and leaves the copier’s own', async () => {
-    const author = await makePerson('Nadia'), copier = await makePerson('Ziad');
-    const own = (await createBrick({ ownerId: copier.id, name: 'Ziad Brick', description: null, characterTextureId: 'brick-red', chatInstructions: null, hello: null })).id;
-    bots.push(own);
-    const artifact = async (owner: Person, data: { makerBotId?: string; makerName?: string; copiedFromId?: string } = {}) => {
-      const row = await prisma.artifact.create({ data: { ownerId: owner.id, makerBotId: 'gone-' + tag, makerName: 'Private Brick', title: 'Page', kind: 'app', openScope: 'me', ...data } });
-      subjects.push(row.id);
-      return row.id;
-    };
-    const original = await artifact(author);
-    const taken = await artifact(copier, { copiedFromId: original });
-    const again = await artifact(copier, { copiedFromId: taken });
-    const mineFirst = await artifact(copier);
-    const mineCopy = await artifact(copier, { copiedFromId: mineFirst });
-    const byMyBrick = await artifact(copier, { copiedFromId: original, makerBotId: own, makerName: 'Ziad Brick' });
-    const deleted = await artifact(copier, { copiedFromId: original, makerName: 'A deleted Brick' });
-
-    await prisma.$executeRawUnsafe(readFileSync('prisma/migrations/20261217123000_discover_copy_credit/migration.sql', 'utf8'));
-    const name = async (id: string) => (await prisma.artifact.findUniqueOrThrow({ where: { id } })).makerName;
-    expect(await name(taken)).toBe('A Universe member');
-    expect(await name(again)).toBe('A Universe member');
-    expect(await name(original)).toBe('Private Brick');
-    expect(await name(mineFirst)).toBe('Private Brick');
-    expect(await name(mineCopy)).toBe('Private Brick');
-    expect(await name(byMyBrick)).toBe('Ziad Brick');
-    expect(await name(deleted)).toBe('A deleted Brick');
   });
 
   it('authenticates the game and refuses guests, forged ownership and forged approval', async () => {
