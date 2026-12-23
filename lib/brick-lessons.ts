@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { LESSONS, SCHOOL, lessonById, type Lesson, type LessonUse, type Words } from '@/lib/brick-lessons/catalogue';
 import { goalsRoom } from '@/lib/brick-items';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { answersOnItsOwnAi } from '@/lib/bot-ai-credentials';
 import { windowStart } from '@/lib/reply-limits';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 
@@ -158,17 +159,18 @@ export interface LessonWork {
 
 export type Round = 'before' | 'after';
 
-/** What `results` holds while a test is unfinished: the answers so far, and the AI that gave them. */
+/** What `results` holds while a test is unfinished: the answers so far, the AI that gave them and the number of that choice of AI and model. */
 interface SoFar {
   ai: string;
+  rev: number;
   before: { id: number; answer: string }[];
   after: { id: number; answer: string }[];
 }
 
-/** The answers saved so far. Answers from another AI are not carried over: both rounds are compared on the same one. */
-function soFar(results: unknown, ai: string): SoFar {
+/** The answers saved so far. Answers from another AI or model are not carried over: both rounds are compared on the same one. */
+function soFar(results: unknown, ai: string, rev: number): SoFar {
   const saved = results as Partial<SoFar> | null;
-  return saved && saved.ai === ai && Array.isArray(saved.before) && Array.isArray(saved.after) ? (saved as SoFar) : { ai, before: [], after: [] };
+  return saved && saved.ai === ai && saved.rev === rev && Array.isArray(saved.before) && Array.isArray(saved.after) ? (saved as SoFar) : { ai, rev, before: [], after: [] };
 }
 
 export interface LessonTell {
@@ -223,7 +225,7 @@ async function claimTest(now: Date): Promise<LessonWork | null> {
     },
     orderBy: { updatedAt: 'asc' },
     take: 10,
-    include: { bot: { select: { ownerId: true, aiProviderRef: true, lessonsBy: true, owner: { select: { uuid: true } } } } },
+    include: { bot: { select: { ownerId: true, aiProviderRef: true, aiAssignmentRev: true, lessonsBy: true, owner: { select: { uuid: true } } } } },
   });
   for (const row of due) {
     // Every write here finds the row as it was read, so a Forget or a switch to "Ask me first" made meanwhile stands
@@ -238,12 +240,13 @@ async function claimTest(now: Date): Promise<LessonWork | null> {
       await prisma.brickLesson.updateMany({ where: asRead, data: { status: 'failed', lease: null, claimedUntil: null, toldAt: null } });
       continue;
     }
-    if (!(await mayUse(row.bot, now))) {
+    // Nor while its own AI is not what would answer: the test waits for it
+    if (!(await mayUse(row.bot, now)) || !(await answersOnItsOwnAi(row.botId))) {
       await prisma.brickLesson.updateMany({ where: asRead, data: { status: 'wanted', claimedUntil: new Date(now.getTime() + WAIT_MS) } });
       continue;
     }
     const lease = randomUUID();
-    const saved = soFar(row.results, row.bot.aiProviderRef!);
+    const saved = soFar(row.results, row.bot.aiProviderRef!, row.bot.aiAssignmentRev);
     // Two servers asking at once: only one takes it
     const { count } = await prisma.brickLesson.updateMany({
       where: asRead,
@@ -301,17 +304,20 @@ export async function claimLessonWork(now: Date = new Date()): Promise<{ work: L
 const held = (botId: string, lessonId: string, lease: string) => ({ botId, lessonId, status: 'testing', lease });
 
 /**
- * Asked before each model call: a test whose lesson was forgotten, whose Brick was switched off or given another AI, or whose usage
- * ran out stops (both rounds are asked on one AI, so it starts again on the new one). A yes
+ * Asked before each model call: a test whose lesson was forgotten, whose Brick was switched off or given another AI or model, whose
+ * AI is being stood in for (its key is down, say) or whose usage ran out stops. Both rounds are asked on one AI and model: another
+ * one starts the test again, and a key that is down is waited for. A yes
  * holds the test for this server a while longer. A question already `begun` is finished without asking about usage again: stopping
  * in its middle would pay for calls and keep no answer (a question takes three calls at most).
  */
 export async function mayGoOn(botId: string, lessonId: string, lease: string, begun = false, now: Date = new Date()): Promise<boolean> {
   const row = await prisma.brickLesson.findFirst({
     where: { ...held(botId, lessonId, lease), bot: LIVE_BRICK },
-    select: { results: true, bot: { select: { ownerId: true, aiProviderRef: true } } },
+    select: { results: true, bot: { select: { ownerId: true, aiProviderRef: true, aiAssignmentRev: true } } },
   });
-  if (!row || (row.results as unknown as SoFar).ai !== row.bot.aiProviderRef || !(begun || (await mayUse(row.bot, now)))) return false;
+  const saved = row?.results as unknown as SoFar | undefined;
+  if (!row || !saved || saved.ai !== row.bot.aiProviderRef || saved.rev !== row.bot.aiAssignmentRev) return false;
+  if (!(await answersOnItsOwnAi(botId)) || !(begun || (await mayUse(row.bot, now)))) return false;
   const { count } = await prisma.brickLesson.updateMany({ where: held(botId, lessonId, lease), data: { claimedUntil: new Date(now.getTime() + LEASE_MS) } });
   if (count) await countFrom(row.bot, now);
   return count > 0;
@@ -338,10 +344,12 @@ export async function takeAnswer(
 ): Promise<boolean> {
   const lesson = lessonById(lessonId);
   const row = lesson?.questions.some((question) => question.id === id)
-    ? await prisma.brickLesson.findFirst({ where: held(botId, lessonId, lease), select: { results: true, bot: { select: { aiProviderRef: true } } } })
+    ? await prisma.brickLesson.findFirst({ where: held(botId, lessonId, lease), select: { results: true } })
     : null;
   if (!lesson || !row) return false;
-  const saved = soFar(row.results, (row.results as unknown as SoFar).ai ?? row.bot.aiProviderRef);
+  // Kept under the AI and choice the test was handed out on, which `mayGoOn` holds every call to
+  const { ai, rev } = row.results as unknown as SoFar;
+  const saved = soFar(row.results, ai, rev);
   saved[round] = [...saved[round].filter((one) => one.id !== id), { id, answer: answer.slice(0, ANSWER_CHARS) }];
   const complete = lesson.questions.every((question) => (['before', 'after'] as const).every((name) => saved[name].some((one) => one.id === question.id)));
   if (!complete) {

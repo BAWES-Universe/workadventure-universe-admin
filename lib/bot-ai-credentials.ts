@@ -157,6 +157,23 @@ export async function credentialsForBot(botId: string, options: { asker?: string
   return vision ? { status: 200, body: { ...answer.body, vision } } : answer;
 }
 
+/**
+ * Whether a call for this Brick that names nobody (a lesson's test) is answered now by the AI and model the Brick is set to. Not while
+ * Universe AI stands in for its key (the key is down, or the Brick walks where the key is not lent), while it rests, or while the lend
+ * where it walks keeps it to another model. A Down key is checked again here, as for a reply.
+ */
+export async function answersOnItsOwnAi(botId: string): Promise<boolean> {
+  const bot = await loadBot(botId);
+  if (!bot?.aiProviderRef) return false;
+  if (bot.aiProviderRef === UNIVERSE_AI_REF) return true;
+  const here = bot.roomId === null ? await whereIsBrick(bot.id, null) : null;
+  const answer = await mainCredentials(bot, here ? { universeId: here.universeId } : null);
+  if (answer.status !== 200 || answer.body.source === 'resting' || answer.body.source === 'universe-ai') return false;
+  if (!here) return true;
+  const atHome = await mainCredentials(bot);
+  return atHome.status === 200 && atHome.body.source !== 'resting' && atHome.body.model === answer.body.model;
+}
+
 /** The bot's limits (#666) on the provider it was given: the key's own on a person's key, Universe AI's on anything else. */
 async function withLimits(bot: BotForCredentials, body: ServedProvider): Promise<ServedProvider> {
   const [server, key] = await Promise.all([
