@@ -49,7 +49,9 @@ run('bot rows without email ids', () => {
         ('f3', 'b1', 'ana@example.com', 'k2', 'name', '2026-11-03'),
         ('f4', 'b15', '${ANA}', 'k3', 'fact', '2026-08-01'),
         ('f5', 'b15', 'ana@example.com', 'k4', 'fact', '2026-08-02'),
-        ('f6', 'b14', 'ana@example.com', 'k9', 'fact', '2026-08-02');
+        ('f6', 'b14', 'ana@example.com', 'k9', 'fact', '2026-08-02'),
+        ('f7', 'b16', 'ana@example.com', 'k5', 'fact', '2026-08-02'),
+        ('f8', 'b16', '${ANA}', 'k6', 'fact', '2026-08-02');
       INSERT INTO bot_memory_forgets (id, bot_id, user_uuid) VALUES ('w1', 'b9', 'ana@example.com'), ('w2', 'b9', NULL), ('w3', 'b10', 'ana@example.com'), ('w4', 'b11', NULL), ('w5', 'b13', 'ana@example.com'), ('w6', 'b14', 'ana@example.com');
       -- One person under each id where only one row holds memories: the newer is a mood alone (b7 by email, b8 by id)
       INSERT INTO bots_memory (bot_id, user_uuid, user_id, user_name, memories, emotions, updated_at) VALUES
@@ -68,7 +70,10 @@ run('bot rows without email ids', () => {
         ('b14', '${ANA}', 'u-bo', NULL, '{"n":"theirs"}', NULL, '2026-09-01'),
         ('b14', 'ana@example.com', 'u-ana', NULL, '{"n":"forgotten"}', NULL, '2026-10-01'),
         ('b15', '${ANA}', 'u-bo', NULL, '{"n":"theirs"}', NULL, '2026-09-01'),
-        ('b15', 'ana@example.com', 'u-ana', NULL, '{"n":"mine"}', NULL, '2026-10-01');
+        ('b15', 'ana@example.com', 'u-ana', NULL, '{"n":"mine"}', NULL, '2026-10-01'),
+        -- Two accounts again, the row under the email the older one
+        ('b16', '${ANA}', 'u-bo', NULL, '{"n":"theirs"}', NULL, '2026-10-01'),
+        ('b16', 'ana@example.com', 'u-ana', NULL, '{"n":"mine"}', NULL, '2026-09-01');
     `);
     // A file needs its Brick
     await db.client.query(`INSERT INTO bots (id, name, owner_id, updated_at) VALUES ('b1', 'Nora', 'u-ana', now())`);
@@ -85,7 +90,7 @@ run('bot rows without email ids', () => {
     await dropThrowaway(db);
   });
 
-  it('leaves no email as an id on anything a Brick keeps (a whole Forget still on its way waits under both)', async () => {
+  it('leaves no email as an id on anything a Brick keeps (but a whole Forget still on its way, until it is reported)', async () => {
     const left = await rows(`
       SELECT id FROM (
         SELECT user_uuid AS id FROM bots_memory UNION ALL SELECT user_uuid FROM bots_conversations_recent
@@ -145,6 +150,17 @@ run('bot rows without email ids', () => {
     ]);
   });
 
+  it('sets the older row aside with its own Forgets where it is the one under the email', async () => {
+    expect(await rows(`SELECT user_uuid, user_id, memories->>'n' AS n FROM bots_memory WHERE bot_id = 'b16' ORDER BY user_id`)).toEqual([
+      { user_uuid: `apart-${hex('ana@example.com')}-u-ana`, user_id: 'u-ana', n: 'mine' },
+      { user_uuid: ANA, user_id: 'u-bo', n: 'theirs' },
+    ]);
+    expect(await rows(`SELECT user_uuid, item_key, dropped_at IS NOT NULL AS dropped FROM bot_memory_item_forgets WHERE bot_id = 'b16' ORDER BY item_key`)).toEqual([
+      { user_uuid: `apart-${hex('ana@example.com')}-u-ana`, item_key: 'k5', dropped: true },
+      { user_uuid: ANA, item_key: 'k6', dropped: false },
+    ]);
+  });
+
   it('keeps one person’s single Forget away from another account’s row when their own was removed', async () => {
     expect(await rows(`SELECT user_uuid, item_key, dropped_at IS NOT NULL AS dropped FROM bot_memory_item_forgets WHERE bot_id = 'b14'`)).toEqual([
       { user_uuid: `apart-${hex('ana@example.com')}-u-ana`, item_key: 'k9', dropped: true },
@@ -170,11 +186,12 @@ run('bot rows without email ids', () => {
   });
 
   it('keeps every Forget, the newer where both ids had one', async () => {
-    expect(await rows(`SELECT user_uuid, item_key, to_char(created_at, 'MM-DD') AS day FROM bot_memory_item_forgets WHERE bot_id NOT IN ('b14', 'b15') ORDER BY item_key`)).toEqual([
+    expect(await rows(`SELECT user_uuid, item_key, to_char(created_at, 'MM-DD') AS day FROM bot_memory_item_forgets WHERE bot_id NOT IN ('b14', 'b15', 'b16') ORDER BY item_key`)).toEqual([
       { user_uuid: ANA, item_key: 'k1', day: '11-02' },
       { user_uuid: ANA, item_key: 'k2', day: '11-03' },
     ]);
-    expect(await rows(`SELECT user_uuid FROM bot_memory_forgets WHERE bot_id = 'b9' ORDER BY user_uuid NULLS LAST`)).toEqual([{ user_uuid: 'ana@example.com' }, { user_uuid: ANA }, { user_uuid: null }]);
+    // One row each, as before the move: a report of them all stays within what the bot server may send
+    expect(await rows(`SELECT user_uuid FROM bot_memory_forgets WHERE bot_id = 'b9' ORDER BY user_uuid NULLS LAST`)).toEqual([{ user_uuid: 'ana@example.com' }, { user_uuid: null }]);
   });
 
   it('moves who a file is from and who saw it, in the same order', async () => {

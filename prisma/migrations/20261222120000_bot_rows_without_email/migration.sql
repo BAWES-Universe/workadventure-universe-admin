@@ -167,11 +167,8 @@ SET "created_at" = GREATEST(t."created_at", EXCLUDED."created_at"), "dropped_at"
 
 DELETE FROM "bot_memory_item_forgets" f USING "bot_email_ids" e WHERE f."user_uuid" = e."email";
 
--- A whole Forget still on its way to the bot server is kept under both ids: an older bot server knows the person by the email
--- only, and would report one under the new id as done without dropping anybody. The email one goes once a bot server reports it.
-INSERT INTO "bot_memory_forgets" ("id", "bot_id", "user_uuid", "created_at", "reported_at")
-SELECT gen_random_uuid()::text, f."bot_id", e."id", f."created_at", f."reported_at"
-FROM "bot_memory_forgets" f JOIN "bot_email_ids" e ON f."user_uuid" = e."email";
+-- A whole Forget still on its way to the bot server stays as it is, under the email: an older bot server knows the person by
+-- that only, Orbit tells a newer one the id made from it, and it goes once a bot server reports it
 
 UPDATE "bot_files" f SET "person_ref" = e."id" FROM "bot_email_ids" e WHERE f."person_ref" = e."email";
 

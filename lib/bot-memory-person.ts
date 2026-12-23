@@ -120,9 +120,10 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     await lockPeople(tx, botId, people);
     // Taken once the lock is held: a Forget that waited for another one is not older than it
     const now = at ?? new Date();
-    // Rows kept as history lose the thing too
-    const history = people.flatMap((userUuid) => earlierIdOf(userUuid) ?? []);
-    const theirs = history.length === 0 ? { userUuid: { in: people } } : { OR: [{ userUuid: { in: people } }, ...history.map((id) => ({ userUuid: { startsWith: id } }))] };
+    // Rows kept as history lose the thing too: those of the account this Forget is for
+    const history: Prisma.BotsMemoryWhereInput[] = [];
+    for (const userUuid of people) history.push(...(await historyRows(tx, botId, userUuid, owner)));
+    const theirs: Prisma.BotsMemoryWhereInput = history.length === 0 ? { userUuid: { in: people } } : { OR: [{ userUuid: { in: people } }, ...history] };
     // A person's own Forget never rewrites a row that names another account
     const mine: Prisma.BotsMemoryWhereInput = owner ? { AND: [{ OR: [{ userId: null }, { userId: owner }] }] } : {};
     const fresh = await tx.botsMemory.findMany({ where: { botId, ...theirs, ...mine }, select: { id: true, userUuid: true, memories: true } });
@@ -251,9 +252,9 @@ export async function takeItemForgets(botId: string, asker: BotServerAsker): Pro
 }
 
 /** The accounts whose address stands for one of these saved ids: saved id to address. */
-async function accountAddressesFor(savedIds: string[]): Promise<Map<string, string>> {
+async function accountAddressesFor(savedIds: string[], db: Pick<MemoryTx, '$queryRaw'> = prisma): Promise<Map<string, string>> {
   if (savedIds.length === 0) return new Map();
-  const found = await prisma.$queryRaw<{ address: string }[]>`
+  const found = await db.$queryRaw<{ address: string }[]>`
     SELECT a."address" FROM (SELECT "email" AS "address" FROM "users" UNION SELECT "uuid" FROM "users") a
     WHERE a."address" ~ '^[^@[:space:]]+@[^@[:space:]]+$'
       AND 'unverified-' || left(encode(sha256(convert_to(a."address", 'UTF8')), 'hex'), 32) IN (${Prisma.join(savedIds)})`;
@@ -354,6 +355,26 @@ async function mayNameAccount(userId: string, savedId: string): Promise<boolean>
 async function freeAsideId(tx: MemoryTx, botId: string, history: string, rowId: number): Promise<string> {
   const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
   return taken ? `${history}-${rowId}` : history;
+}
+
+/**
+ * The rows kept as history under a saved id that a Forget under it may take a thing out of: never another account's. Where
+ * the caller does not say whose Forget it is, it is that of the account whose row is under the id, or else of the one with
+ * the address, or else of the only account the history names.
+ */
+async function historyRows(tx: MemoryTx, botId: string, userUuid: string, account?: string): Promise<Prisma.BotsMemoryWhereInput[]> {
+  const prefix = earlierIdOf(userUuid);
+  if (!prefix) return [];
+  const rows = (owner: string | null): Prisma.BotsMemoryWhereInput[] => [{ userUuid: { startsWith: prefix }, OR: [{ userId: null }, ...(owner ? [{ userId: owner }] : [])] }];
+  if (account) return rows(account);
+  // Looked up only where there is an account's history to protect
+  const named = await tx.botsMemory.findMany({ where: { botId, userUuid: { startsWith: prefix }, userId: { not: null } }, select: { userId: true }, distinct: ['userId'] });
+  if (!named?.length) return rows(null);
+  const inUse = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { userId: true } });
+  if (inUse?.userId) return rows(inUse.userId);
+  const address = (await accountAddressesFor([userUuid], tx)).get(userUuid);
+  const found = address ? ((await tx.user.findUnique({ where: { email: address }, select: { id: true } })) ?? (await tx.user.findUnique({ where: { uuid: address }, select: { id: true } }))) : null;
+  return rows(found?.id ?? (named.length === 1 ? named[0].userId : null));
 }
 
 /** The row under a saved id whose account has another address by now, unless that account is `except`. */
@@ -549,7 +570,7 @@ export async function adoptEmailRows(botId: string): Promise<Map<number, number>
         }
       }
       // What is forgotten is taken out of what was moved in, not only hidden when it is read
-      await stripForgotten(tx, botId, userUuid, { OR: [{ userUuid }, { userUuid: { startsWith: earlierIdOf(userUuid)! } }] });
+      await stripForgotten(tx, botId, userUuid, { OR: [{ userUuid }, ...(await historyRows(tx, botId, userUuid))] });
       if (aside) await stripForgotten(tx, botId, aside.to, { id: aside.rowId });
     }
   });

@@ -81,6 +81,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // Their address too, where the release before #505 may know them by it: what it wrote under it since the move above
       // goes as well, and a save it finishes after this checks for that name
       const addresses = [...(await addressesStillKept(tx, id, [who])), ...[account?.email, account?.uuid].filter((ref): ref is string => !!ref && ref !== who && storedPlayerId(ref) === who)];
+      // Taken before anything is read: a save waits, so the picked row is not set aside for a successor between here and the delete
+      await lockPeople(tx, id, [pickedAs, person.userUuid, who, ...addresses]);
+      // It may have been, a moment ago: it is the row they are kept in now that is forgotten, never whoever took its place
+      const nowAs = (await tx.botsMemory.findFirst({ where: { id: still ? person.id : (into ?? person.id) }, select: { userUuid: true } }))?.userUuid ?? pickedAs;
       // Their row under the saved id or an address, and any kept as history
       const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid }))];
       // Two accounts that had one address share these ids, and picking one person is never a Forget of the other
@@ -93,8 +97,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const ownFiles = { OR: [{ ownerId: null }, ...(pickedUserId ? [{ ownerId: pickedUserId }] : [])] };
       // The id the row carried, their saved id and those addresses
       // A row set aside from another account's is held by no bot server: naming its address would drop the other account
-      const names = shared || pickedAs.startsWith('apart-') ? [pickedAs] : [...new Set([pickedAs, person.userUuid, who, ...addresses])];
-      await lockPeople(tx, id, names);
+      const names = shared || nowAs.startsWith('apart-') ? [nowAs].filter((name) => !shared || name !== who) : [...new Set([nowAs, person.userUuid, who, ...addresses])];
       for (const userUuid of names) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
