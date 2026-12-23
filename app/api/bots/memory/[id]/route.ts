@@ -362,7 +362,7 @@ export async function POST(
               },
             });
             return row;
-          }, userId);
+          }, finalUserId);
           // Purged while this save was running: nothing was written, and nothing more is
           if (saved === null) break;
           if (saved !== false) written.push(userUuid);
@@ -490,7 +490,7 @@ export async function POST(
               },
             });
             return row;
-          }, body.userId);
+          }, finalUserId);
           if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         }
       } catch (err) {

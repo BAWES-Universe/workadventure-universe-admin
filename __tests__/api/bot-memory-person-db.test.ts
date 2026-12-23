@@ -460,6 +460,38 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await saveMemoryRow(melodyId, storedPlayerId(`omar-${tag}@example.test`), null, write, people.omar.id)).toBe('written');
   });
 
+  it('writes nothing for an account found by an address it lost while the save waited its turn', async () => {
+    const email = `moving-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const user = await prisma.user.create({ data: { uuid: `moving-${tag}`, email, name: 'Moving', isGuest: false } });
+    for (const immediate of [false, true]) {
+      await prisma.user.update({ where: { id: user.id }, data: { email } });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const holding = prisma.$transaction(async (tx) => {
+        await lockPeople(tx, melodyId, [saved]);
+        await gate;
+      });
+      await settle();
+      const entry = { userUuid: email, isGuest: false, memories: memoryOf() };
+      // The sender names no account: it is looked up by the address, before the save gets its turn
+      const after = `after-${immediate}-${tag}`;
+      const body = immediate ? { saveType: 'immediate', userUuid: email, emotions: { mood: 1 }, memoryData: memoryOf() } : { memories: [entry, { userUuid: after, isGuest: true, memories: memoryOf() }] };
+      const answered = save(asBotServer(`/api/bots/memory/${melodyId}`, body), params(melodyId));
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await prisma.user.update({ where: { id: user.id }, data: { email: `address-changed-${tag}@example.test` } });
+      release();
+      await holding;
+      await answered;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      if (!immediate) expect(await rows(melodyId, after)).not.toBeNull();
+      expect(await rows(melodyId, saved)).toBeNull();
+    }
+    await prisma.user.delete({ where: { id: user.id } });
+  });
+
   it('two Forgets that reach one moved-off row under different locks both hold', async () => {
     const saved = storedPlayerId(`both-${tag}@example.test`);
     const aside = `${saved.replace('unverified-', 'apart-')}-${people.omar.id}`;
