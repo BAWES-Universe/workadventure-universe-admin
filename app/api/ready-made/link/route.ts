@@ -7,6 +7,7 @@ import { adapterIsOn } from '@/lib/app-adapter';
 import { linkReadyMade } from '@/lib/app-adapter/ready-made';
 import { linkGitHub } from '@/lib/github/link';
 import { linkAddedApp } from '@/lib/added-apps/link';
+import { MAX_PRICE_MICROS } from '@/lib/added-apps/values';
 
 export const runtime = 'nodejs';
 
@@ -33,6 +34,10 @@ const bodySchema = z
     check: z.literal(true).optional(),
     /** An App Universe pays for only: how long the bot server waits for this answer, in milliseconds. A call is not left running past it. */
     waitMs: z.number().int().min(1_000).max(600_000).optional(),
+    /** An App Universe pays for only: the price the call was shown at. A paid call runs only when this covers the price now. */
+    priceMicros: z.number().int().min(0).max(MAX_PRICE_MICROS).optional(),
+    /** An App Universe pays for only: the bot server's id for the task, so a rule about one task counts all of its uses. */
+    taskKey: z.string().trim().min(1).max(255).optional(),
   })
   .strict();
 
@@ -49,7 +54,7 @@ export async function POST(request: NextRequest) {
   return serviceRoute(request, 'sending to an app link', async () => {
     const body = await readBody(request, bodySchema);
     if (body.response) return body.response;
-    const { botId, serverId, requesterKey, forOwner, message, sessionId, callId, check, waitMs } = body.data;
+    const { botId, serverId, requesterKey, forOwner, message, sessionId, callId, check, waitMs, priceMicros, taskKey } = body.data;
     const verdict = await checkAppUse(botId, serverId, { requesterKey, forOwner });
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
     if (!verdict.allowed) return json(request, { allowed: false, reason: verdict.reason }, 403);
@@ -69,7 +74,7 @@ export async function POST(request: NextRequest) {
     const outcome = github
       ? await linkGitHub({ ...linkInput, serverId, ...(check ? { check: true } : {}) })
       : added
-        ? await linkAddedApp({ ...linkInput, ...(waitMs ? { waitMs } : {}), signal: request.signal })
+        ? await linkAddedApp({ ...linkInput, ...(waitMs ? { waitMs } : {}), ...(priceMicros === undefined ? {} : { priceMicros }), ...(taskKey ? { taskKey } : {}), signal: request.signal })
         : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {
       case 'done':

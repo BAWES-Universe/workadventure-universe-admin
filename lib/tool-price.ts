@@ -34,7 +34,7 @@ export async function toolPrice(action: PricedAction): Promise<ToolPrice | null>
       version: `${admitted.priceVersion}:${markupBps ?? 0}`,
     };
   }
-  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: action.entryKey, access: 'universe' }, select: { name: true, company: true, actions: true } });
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: action.entryKey, access: 'universe', enabled: true }, select: { name: true, company: true, actions: true } });
   const found = readActions(entry?.actions).find((one) => offeredName(action.entryKey, one.name) === action.tool);
   if (!entry || !found || found.priceMicros === 0) return null;
   // The price is its own version: any change of it is a new one

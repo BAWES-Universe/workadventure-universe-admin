@@ -151,6 +151,8 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   if (input.callId && (connection.source === 'ready_made' || connection.source === 'universe' || ownSignInApp) && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
   // An App Universe pays for that a super admin removed (lib/added-apps): its entry is gone, and so is the way to it
   if (connection.source === 'universe' && !connection.catalogKey) return refuse('gone');
+  // Turned off by a super admin, it takes no use and no charge
+  if (connection.source === 'universe' && !(await prisma.appCatalogEntry.findFirst({ where: { key: connection.catalogKey!, access: 'universe', enabled: true }, select: { id: true } }))) return refuse('off');
   if (ownSignInApp && !(await resolveOnApp(ownSignInApp))) return refuse('off');
 
   // A room bot: through a lend of a person's app, or through its universe's own app

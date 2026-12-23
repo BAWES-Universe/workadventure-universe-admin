@@ -15,6 +15,7 @@ CREATE TABLE "added_app_uses" (
     "call_id" VARCHAR(200) NOT NULL,
     "tool" VARCHAR(255) NOT NULL,
     "price_micros" INTEGER NOT NULL,
+    "task_key" VARCHAR(255) NOT NULL,
     "state" VARCHAR(12) NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMP(3) NOT NULL,
@@ -24,6 +25,7 @@ CREATE TABLE "added_app_uses" (
 
 CREATE UNIQUE INDEX "added_app_uses_bot_id_call_id_key" ON "added_app_uses"("bot_id", "call_id");
 CREATE INDEX "added_app_uses_state_updated_at_idx" ON "added_app_uses"("state", "updated_at");
+CREATE INDEX "added_app_uses_bot_id_task_key_idx" ON "added_app_uses"("bot_id", "task_key");
 
 -- A Brick that was given an App with Universe's key. It is given once: taking it away is never undone by Universe.
 CREATE TABLE "added_app_given" (

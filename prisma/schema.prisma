@@ -2238,6 +2238,8 @@ model AddedAppUse {
   callId       String    @map("call_id") @db.VarChar(200)
   tool         String    @db.VarChar(255)
   priceMicros  Int       @map("price_micros")
+  // The task the use belongs to: the bot server's, or one of its own. Its receipt and a "for each task" rule are by this
+  taskKey      String    @map("task_key") @db.VarChar(255)
   // holding: the credit is being held. held: the call is out. worked: it worked and the charge is not yet in the books. charged, released, free: done
   state        String    @db.VarChar(12)
   createdAt    DateTime  @default(now()) @map("created_at")
@@ -2245,6 +2247,7 @@ model AddedAppUse {
 
   @@unique([botId, callId])
   @@index([state, updatedAt])
+  @@index([botId, taskKey])
   @@map("added_app_uses")
 }
 

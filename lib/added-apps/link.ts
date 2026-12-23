@@ -1,8 +1,14 @@
+import { randomUUID } from 'crypto';
 import { Prisma } from '@prisma/client';
+import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { getInstantFunds, type Hold } from '@/lib/instant/funds';
+import { getInstantPause } from '@/lib/instant/state';
+import { recordMeterEvent } from '@/lib/meter';
+import { personKeyOf } from '@/lib/meter-values';
+import { closeReceipt, openReceipt, settleReceipt } from '@/lib/task-receipts';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import { McpCallError, withAppServer, type AppServer, type ServerAuth } from '@/lib/added-apps/mcp';
 import { dollars, offeredName, pricedDescription, pricedTitle, readActions, type AddedAction } from '@/lib/added-apps/values';
@@ -13,6 +19,7 @@ import { dollars, offeredName, pricedDescription, pricedTitle, readActions, type
  *
  * Money: a paid use holds its price from the person's Instant Apps credit before anything is sent, is charged only when the App answered
  * that it worked, and is given back otherwise. A call id runs once. A rule the person said in chat is checked inside the hold.
+ * Never more than was shown: a paid call carries the price its card showed, and a higher price now sends and holds nothing.
  */
 
 export type AddedLinkOutcome = { status: 'done'; answer: LinkAnswer } | { status: 'gone' | 'not_owner' | 'already_asked' | 'refused' | 'paused' };
@@ -26,6 +33,8 @@ const MAX_CALL_MS = 10 * 60_000;
 const RETURN_MARGIN_MS = 5_000;
 /** A use still open after the longest call has ended was cut off (a restart, a crash): it is finished by the sweep. */
 const STALE_AFTER_MS = MAX_CALL_MS + 5 * 60_000;
+/** A use nobody could finish for this long is reported, so someone looks. */
+const REPORT_AFTER_MS = 24 * 60 * 60_000;
 
 const rpc = (id: unknown, result: unknown, status = 200): LinkAnswer => ({
   status,
@@ -42,22 +51,66 @@ const holdKeyOf = (useId: string) => `added:${useId}`;
 function refusalWords(held: Extract<Hold, { ok: false }>, price: number, app: string): string {
   if (held.reason === 'rule') return held.words;
   const cost = `${app} costs ${dollars(price)} a use`;
-  if (held.reason === 'credit_used_up') return `${cost} and their Instant Apps credit doesn't cover it, so nothing was done. Tell them in one short line: they can ask for more on their Usage page, or use another App with their own account.`;
+  // Some credit may be left, only not enough: asking for more is offered when it is all used up, so it is not promised here
+  if (held.reason === 'credit_used_up') return `${cost} and their Instant Apps credit doesn't cover it, so nothing was done. Tell them in one short line: what they have left is on their Usage page, or they can use another App with their own account.`;
   if (held.reason === 'credit_not_given') return `${cost}, and they have no Instant Apps credit this month, so nothing was done. Tell them in one short line: they can use another App with their own account.`;
   return `${app} can't be paid for right now, so nothing was done and nothing was charged. It can be tried again later.`;
 }
 
-/** Charges a use that worked. When the books don't take it, it stays `worked` and the sweep asks again. */
-async function charge(use: { id: string; priceMicros: number }): Promise<void> {
+const useFields = { id: true, state: true, entryKey: true, personId: true, botId: true, tool: true, priceMicros: true, taskKey: true, createdAt: true } as const;
+type Use = Prisma.AddedAppUseGetPayload<{ select: typeof useFields }>;
+
+/** Writes a charged use where charges are read: the books of uses (the cost page) and the person's receipt. Safe to say again. */
+async function writeDown(use: Use): Promise<void> {
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: use.entryKey, access: 'universe' }, select: { name: true, actions: true } });
+  const app = entry?.name ?? use.entryKey;
+  const action = readActions(entry?.actions).find((one) => one.name === use.tool);
+  await recordMeterEvent({
+    eventId: holdKeyOf(use.id),
+    kind: 'app_use',
+    pool: 'chat',
+    occurredAt: use.createdAt,
+    personKey: personKeyOf({ personId: use.personId }),
+    personId: use.personId,
+    botId: use.botId,
+    brick: true,
+    payerKind: 'universe',
+    payerPersonId: null,
+    route: 'added_app',
+    jobId: null,
+    quantity: 1,
+    unit: 'use',
+    // What the App bills Universe for a use is not something Universe is told
+    costMicros: null,
+    basis: 'unknown',
+    sourceRef: `added_app_uses:${use.id}`,
+    detail: { app, entryKey: use.entryKey, tool: use.tool, customerMicros: use.priceMicros, runId: use.id, taskKey: use.taskKey },
+  });
+  const task = { botId: use.botId, personId: use.personId, taskKey: use.taskKey };
+  const opened = await openReceipt({ ...task, title: action?.title ?? app, category: 'apps' });
+  // A receipt made here ends here. One the task already had is its owner's to end, and one that had ended is put right
+  if (opened.created) await closeReceipt({ ...task, state: 'done' });
+  else await settleReceipt(task);
+}
+
+/** Charges a use that worked and writes it down. It stays `worked` until all of that is done, and the sweep says it again. */
+async function charge(use: Use): Promise<boolean> {
   const settled = await getInstantFunds().settle({ key: holdKeyOf(use.id), chargeMicros: use.priceMicros });
-  if (settled.ok) await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: 'charged' } });
+  if (!settled.ok) return false;
+  await writeDown(use);
+  await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: 'charged' } });
+  return true;
 }
 
 /** Gives back a use that did not happen or did not work. When the books don't answer, it stays held and the sweep asks again. */
-async function giveBack(useId: string): Promise<void> {
+async function giveBack(useId: string): Promise<boolean> {
   const released = await getInstantFunds().release({ key: holdKeyOf(useId) });
-  if (released.ok || released.none) await prisma.addedAppUse.update({ where: { id: useId }, data: { state: 'released' } });
+  if (!released.ok && !released.none) return false;
+  await prisma.addedAppUse.update({ where: { id: useId }, data: { state: 'released' } });
+  return true;
 }
+
+const whyNot = (error: unknown) => (error instanceof Error ? error.name : 'unknown');
 
 /** Finishes uses that were cut off before they were charged or given back. Safe to run any number of times. */
 export async function sweepAddedUses(now: Date = new Date(), take = 50): Promise<{ charged: number; released: number }> {
@@ -66,18 +119,25 @@ export async function sweepAddedUses(now: Date = new Date(), take = 50): Promise
     where: { OR: [{ state: 'worked' }, { state: { in: ['holding', 'held'] }, updatedAt: { lt: new Date(now.getTime() - STALE_AFTER_MS) } }] },
     orderBy: { updatedAt: 'asc' },
     take,
-    select: { id: true, state: true, priceMicros: true },
+    select: useFields,
   });
   let charged = 0;
   let released = 0;
   for (const use of open) {
-    if (use.priceMicros === 0) continue;
-    if (use.state === 'worked') {
-      await charge(use);
-      charged++;
-    } else {
-      await giveBack(use.id);
-      released++;
+    const worked = use.state === 'worked';
+    const done = await (worked ? charge(use) : giveBack(use.id)).catch((error) => {
+      console.error('[AddedApps] Could not finish a use:', whyNot(error));
+      return false;
+    });
+    if (done) {
+      if (worked) charged++;
+      else released++;
+      continue;
+    }
+    // To the back of the line, so uses that cannot be finished never hold up the ones that can
+    await prisma.addedAppUse.updateMany({ where: { id: use.id, state: use.state }, data: { updatedAt: new Date() } });
+    if (now.getTime() - use.createdAt.getTime() > REPORT_AFTER_MS) {
+      Sentry.captureMessage('An App use added in Orbit has not been finished for a day', { level: 'warning', tags: { area: 'added-apps', state: use.state }, extra: { useId: use.id } });
     }
   }
   return { charged, released };
@@ -86,7 +146,8 @@ export async function sweepAddedUses(now: Date = new Date(), take = 50): Promise
 /** What a person's connection reaches: the entry as it is now. Null when the App was removed. */
 async function addedEntry(catalogKey: string | null) {
   if (!catalogKey) return null;
-  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: catalogKey, access: 'universe' } });
+  // Turned off, it takes no new use; what already ran is still finished by the sweep
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: catalogKey, access: 'universe', enabled: true } });
   if (!entry) return null;
   const server: AppServer = { url: entry.serverUrl, authType: entry.authType as ServerAuth, key: entry.universeKey ? decryptApiKey(entry.universeKey) : null };
   return { entry, server, actions: readActions(entry.actions) };
@@ -99,6 +160,8 @@ export const listedActions = (key: string, actions: AddedAction[]) =>
     title: pricedTitle(action),
     ...(pricedDescription(action) ? { description: pricedDescription(action) } : {}),
     inputSchema: action.inputSchema,
+    // The bot server sends this back with the call: what the card showed
+    _meta: { priceMicros: action.priceMicros },
     ...(action.annotations ? { annotations: { ...action.annotations, title: pricedTitle(action) } } : {}),
   }));
 
@@ -110,6 +173,10 @@ export interface AddedLinkInput {
   callId: string | null;
   /** How long the bot server will wait for this answer. */
   waitMs?: number;
+  /** The price the call was shown or approved at, from the list the bot server read. */
+  priceMicros?: number;
+  /** The bot server's id for the task this call belongs to, so a rule about one task counts it with the rest. */
+  taskKey?: string;
   signal?: AbortSignal;
 }
 
@@ -146,19 +213,28 @@ async function callAction(input: AddedLinkInput, found: NonNullable<Awaited<Retu
   const action = found.actions.find((one) => offeredName(found.entry.key, one.name) === params.name);
   if (!action) return said(id, `${app} no longer offers this, so nothing was done.`);
   if (!input.callId) return { status: 'refused' };
-  if (await appCallIsPaused(input.botId, input.callId)) return { status: 'paused' };
-  const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
+  // A call that already ran is said to be that, paused or not: "not done" would have it asked, and charged, again
+  if (await prisma.addedAppUse.findUnique({ where: { botId_callId: { botId: input.botId, callId: input.callId } }, select: { id: true } })) return { status: 'already_asked' };
   const price = action.priceMicros;
+  if (await appCallIsPaused(input.botId, input.callId)) return { status: 'paused' };
+  // A paid action spends Instant Apps credit, so Instant's own pause stops it too
+  if (price > 0 && (await getInstantPause()).paused) return { status: 'paused' };
+  if (price > 0 && (input.priceMicros === undefined || input.priceMicros < price)) {
+    return said(id, `${app} costs ${dollars(price)} a use now, which is not the price this was asked at, so nothing was done and nothing was charged. Tell them the price in one short line; it can be asked again.`);
+  }
+  const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
 
   // Anything cut off earlier is finished first, so it never counts against this use
-  await sweepAddedUses(new Date(), 5).catch((error) => console.error('[AddedApps] Could not finish earlier uses:', error instanceof Error ? error.message : 'unknown'));
+  await sweepAddedUses(new Date(), 5).catch((error) => console.error('[AddedApps] Could not finish earlier uses:', whyNot(error)));
 
   // The record comes first: a call id runs once, here or on any other Orbit server, and after a restart
-  let use: { id: string; priceMicros: number };
+  const useId = randomUUID();
+  let use: Use;
   try {
     use = await prisma.addedAppUse.create({
-      data: { entryKey: found.entry.key, personId: input.ownerId, botId: input.botId, callId: input.callId, tool: action.name, priceMicros: price, state: price > 0 ? 'holding' : 'free' },
-      select: { id: true, priceMicros: true },
+      // With no task from the bot server, the use is a task of its own
+      data: { id: useId, entryKey: found.entry.key, personId: input.ownerId, botId: input.botId, callId: input.callId, tool: action.name, priceMicros: price, taskKey: input.taskKey ?? holdKeyOf(useId), state: price > 0 ? 'holding' : 'free' },
+      select: useFields,
     });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return { status: 'already_asked' };
@@ -172,12 +248,14 @@ async function callAction(input: AddedLinkInput, found: NonNullable<Awaited<Retu
       personId: input.ownerId,
       amountMicros: price,
       botId: input.botId,
+      taskKey: use.taskKey,
       charge: { class: 'instant', route: 'added_app', provider: found.entry.key, priceVersion: String(price) },
     });
     if (!held.ok) {
-      // Nothing was sent. A hold that may have landed is closed, and the call may be asked again
-      if (held.reason === 'unavailable') await funds.release({ key: holdKeyOf(use.id) });
-      await prisma.addedAppUse.delete({ where: { id: use.id } });
+      // Nothing was sent. A hold may have landed all the same: the record goes only when the books say nothing is held, and
+      // otherwise the sweep finds it and gives the hold back
+      const released = held.reason === 'unavailable' ? await funds.release({ key: holdKeyOf(use.id) }) : null;
+      if (!released || released.ok || released.none) await prisma.addedAppUse.delete({ where: { id: use.id } });
       return said(id, refusalWords(held, price, app));
     }
     await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: 'held' } });
@@ -188,18 +266,24 @@ async function callAction(input: AddedLinkInput, found: NonNullable<Awaited<Retu
   try {
     result = await withAppServer(found.server, { timeoutMs, signal: input.signal }, (session) => session.request('tools/call', { name: action.name, arguments: args }));
   } catch (error) {
-    if (!(error instanceof McpCallError)) console.error('[AddedApps] A call could not be made:', error instanceof Error ? error.name : 'unknown');
+    if (!(error instanceof McpCallError)) console.error('[AddedApps] A call could not be made:', whyNot(error));
   }
 
   // Given up on while it ran: the bot server never gets the answer, so nothing is charged
   if (input.signal?.aborted) result = null;
   const worked = !!result && result.isError !== true;
   if (price > 0) {
-    if (worked) {
-      await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: 'worked' } });
-      await charge(use);
-    } else {
-      await giveBack(use.id);
+    // Nothing from here may lose the answer: the person may be charged, and with no answer they would ask, and pay, again.
+    // What is left undone, the sweep finishes
+    try {
+      if (worked) {
+        await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: 'worked' } });
+        await charge({ ...use, state: 'worked' });
+      } else {
+        await giveBack(use.id);
+      }
+    } catch (error) {
+      console.error('[AddedApps] A use is left for the sweep to finish:', whyNot(error));
     }
   }
   const nothing = price > 0 ? ' Nothing was charged.' : '';
