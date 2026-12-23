@@ -26,7 +26,10 @@ export async function GET(request: NextRequest) {
   }
 }
 
-/** PATCH /api/admin/backups { hourUtc?, keepDaily?, keepWeekly?, keepMonthly? } - changes only the values it names. */
+/**
+ * PATCH /api/admin/backups { hourUtc?, keepDaily?, keepWeekly?, keepMonthly?, dropPercent?, minimumDays?, commandMinutes?,
+ * acceptDrops? } - changes only the values it names. `acceptDrops: true` says that what is held now really is that small.
+ */
 export async function PATCH(request: NextRequest) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return refused();

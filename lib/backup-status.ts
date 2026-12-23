@@ -11,10 +11,27 @@ export interface BackupSettings {
   keepDaily: number;
   keepWeekly: number;
   keepMonthly: number;
+  /** A source that has this much less than at its last good copy, in percent, is held. */
+  dropPercent: number;
+  /** No copy is removed before it is this old. */
+  minimumDays: number;
+  /** The longest any one step of a run may take. */
+  commandMinutes: number;
 }
 
-export const BACKUP_DEFAULTS: BackupSettings = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6 };
-export const BACKUP_RANGES: Record<keyof BackupSettings, [number, number]> = { hourUtc: [0, 23], keepDaily: [1, 365], keepWeekly: [0, 520], keepMonthly: [0, 120] };
+/** When an admin last accepted that what was held really is that small now. */
+export type SavedBackupSettings = BackupSettings & { dropsAcceptedAt?: string };
+
+export const BACKUP_DEFAULTS: BackupSettings = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, commandMinutes: 180 };
+export const BACKUP_RANGES: Record<keyof BackupSettings, [number, number]> = {
+  hourUtc: [0, 23],
+  keepDaily: [1, 365],
+  keepWeekly: [0, 520],
+  keepMonthly: [0, 120],
+  dropPercent: [10, 99],
+  minimumDays: [0, 90],
+  commandMinutes: [10, 1440],
+};
 
 const SETTINGS_KEY = 'backup-settings';
 const STATUS_PREFIX = 'backup-status:';
@@ -32,6 +49,10 @@ export interface BackupItem {
   files?: number;
   rows?: number;
   tablesRestored?: number;
+  /** For a list: what it is a list of. */
+  of?: string;
+  /** The source suddenly has far less than before. Its older copies are kept until it recovers or is accepted. */
+  held?: boolean;
   error?: string;
 }
 
@@ -65,13 +86,14 @@ const isTime = (value: unknown): value is string => typeof value === 'string' &&
 const within = (key: keyof BackupSettings, value: unknown): value is number =>
   Number.isInteger(value) && (value as number) >= BACKUP_RANGES[key][0] && (value as number) <= BACKUP_RANGES[key][1];
 
-function readSettings(value: unknown): BackupSettings {
+function readSettings(value: unknown): SavedBackupSettings {
   const saved = isRecord(value) ? value : {};
-  const settings = { ...BACKUP_DEFAULTS };
-  for (const key of Object.keys(settings) as (keyof BackupSettings)[]) {
+  const settings: SavedBackupSettings = { ...BACKUP_DEFAULTS };
+  for (const key of Object.keys(BACKUP_RANGES) as (keyof BackupSettings)[]) {
     const own = saved[key];
     if (within(key, own)) settings[key] = own;
   }
+  if (isTime(saved.dropsAcceptedAt)) settings.dropsAcceptedAt = saved.dropsAcceptedAt;
   return settings;
 }
 
@@ -79,15 +101,20 @@ function readSettings(value: unknown): BackupSettings {
  * The saved values. A read that fails is thrown, never answered with the recommended values: the job then keeps the last
  * answer it had, so a database hiccup cannot shorten how long copies are kept.
  */
-export async function getBackupSettings(): Promise<BackupSettings> {
+export async function getBackupSettings(): Promise<SavedBackupSettings> {
   const row = await prisma.appSetting.findUnique({ where: { key: SETTINGS_KEY } });
   return readSettings(row?.value);
 }
 
-export function checkBackupSettings(body: unknown): { ok: true; value: Partial<BackupSettings> } | { ok: false; error: string } {
+export function checkBackupSettings(body: unknown, now = new Date()): { ok: true; value: Partial<SavedBackupSettings> } | { ok: false; error: string } {
   if (!isRecord(body) || Object.keys(body).length === 0) return { ok: false, error: 'Nothing to change' };
-  const value: Partial<BackupSettings> = {};
+  const value: Partial<SavedBackupSettings> = {};
   for (const [name, own] of Object.entries(body)) {
+    if (name === 'acceptDrops') {
+      if (own !== true) return { ok: false, error: 'acceptDrops can only be true' };
+      value.dropsAcceptedAt = now.toISOString();
+      continue;
+    }
     if (!Object.hasOwn(BACKUP_RANGES, name)) return { ok: false, error: `Unknown value: ${name}` };
     const key = name as keyof BackupSettings;
     if (!within(key, own)) return { ok: false, error: `${key} must be a whole number from ${BACKUP_RANGES[key][0]} to ${BACKUP_RANGES[key][1]}` };
@@ -96,7 +123,7 @@ export function checkBackupSettings(body: unknown): { ok: true; value: Partial<B
   return { ok: true, value };
 }
 
-export async function saveBackupSettings(change: Partial<BackupSettings>, userId: string): Promise<BackupSettings> {
+export async function saveBackupSettings(change: Partial<SavedBackupSettings>, userId: string): Promise<SavedBackupSettings> {
   return prisma.$transaction(async (tx) => {
     const row = await tx.appSetting.findUnique({ where: { key: SETTINGS_KEY } });
     const next = { ...readSettings(row?.value), ...change };
@@ -113,6 +140,8 @@ function readItem(value: unknown): BackupItem | null {
     const number = value[key];
     if (typeof number === 'number' && Number.isFinite(number) && number >= 0) item[key] = number;
   }
+  if (typeof value.of === 'string') item.of = value.of.slice(0, 20);
+  if (value.held === true) item.held = true;
   if (typeof value.error === 'string') item.error = value.error.slice(0, 500);
   return item;
 }

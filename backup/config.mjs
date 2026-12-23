@@ -1,28 +1,21 @@
 // Everything the job backs up and where to, read from the environment. Nothing here is optional-by-default:
-// a source that is named is backed up, and a missing destination is an error rather than a quiet skip.
+// a source that is named is backed up, and a missing destination or alert is an error rather than a quiet skip.
 
 const SOURCE = /^BACKUP_(POSTGRES|REDIS|DIR|BUCKET)_([A-Z0-9_]+)$/;
 
-export const DEFAULT_SETTINGS = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6 };
-
-/** An app's DATABASE_URL may carry its own library's settings, which psql and pg_dump refuse. */
-function forPsql(value) {
-  const [base, query] = value.split(/\?(.*)/s);
-  const kept = (query ?? '').split('&').filter((part) => part && !/^(schema|connection_limit|pool_timeout|pgbouncer)=/.test(part));
-  return kept.length ? `${base}?${kept.join('&')}` : base;
-}
+/** What Orbit answers until an admin changes it. */
+export const DEFAULT_SETTINGS = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, commandMinutes: 180 };
 
 export function readConfig(env = process.env) {
   const sources = [];
   for (const [key, value] of Object.entries(env)) {
     const match = SOURCE.exec(key);
     if (!match || !value) continue;
-    const kind = match[1].toLowerCase();
-    sources.push({ kind, name: match[2].toLowerCase().replaceAll('_', '-'), value: kind === 'postgres' ? forPsql(value) : value });
+    sources.push({ kind: match[1].toLowerCase(), name: match[2].toLowerCase().replaceAll('_', '-'), value });
   }
   sources.sort((a, b) => `${a.kind}:${a.name}`.localeCompare(`${b.kind}:${b.name}`));
 
-  const missing = ['BACKUP_NAME', 'RESTIC_REPOSITORY', 'RESTIC_PASSWORD'].filter((key) => !env[key]);
+  const missing = ['BACKUP_NAME', 'RESTIC_REPOSITORY', 'RESTIC_PASSWORD', 'ORBIT_URL', 'BACKUP_REPORT_TOKEN', 'SENTRY_CRONS_URL'].filter((key) => !env[key]);
   if (sources.length === 0) missing.push('at least one BACKUP_POSTGRES_*, BACKUP_REDIS_*, BACKUP_DIR_* or BACKUP_BUCKET_*');
   if (sources.some((s) => s.kind === 'bucket') && !env.BACKUP_FILES_DEST) missing.push('BACKUP_FILES_DEST');
   if (missing.length) throw new Error(`Backup is not configured. Missing: ${missing.join(', ')}`);
@@ -32,9 +25,10 @@ export function readConfig(env = process.env) {
     name: env.BACKUP_NAME,
     sources,
     filesDest: env.BACKUP_FILES_DEST,
-    orbitUrl: env.ORBIT_URL?.replace(/\/$/, ''),
+    orbitUrl: env.ORBIT_URL.replace(/\/$/, ''),
     reportToken: env.BACKUP_REPORT_TOKEN,
     cronUrl: env.SENTRY_CRONS_URL,
+    stateDir: env.BACKUP_STATE_DIR || '/state',
   };
 }
 

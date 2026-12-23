@@ -123,13 +123,29 @@ describe('reports', () => {
 describe('settings', () => {
   it('starts at 2 AM Kuwait with 7 daily, 4 weekly and 6 monthly copies, and changes what is named', async () => {
     const ask = async () => (await config(request('/api/backups/config', 'GET', undefined, 'backup-token'))).json();
-    expect(await ask()).toEqual({ hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6 });
+    const start = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, commandMinutes: 180 };
+    expect(await ask()).toEqual(start);
     expect((await PATCH(request('/api/admin/backups', 'PATCH', { keepDaily: 30, hourUtc: 1 }))).status).toBe(200);
-    expect(await ask()).toEqual({ hourUtc: 1, keepDaily: 30, keepWeekly: 4, keepMonthly: 6 });
+    expect(await ask()).toEqual({ ...start, hourUtc: 1, keepDaily: 30 });
+  });
+
+  it('records when an admin accepts what was held, and keeps that through later changes', async () => {
+    const before = Date.now();
+    expect((await PATCH(request('/api/admin/backups', 'PATCH', { acceptDrops: true }))).status).toBe(200);
+    await PATCH(request('/api/admin/backups', 'PATCH', { dropPercent: 80 }));
+    const answer = await (await config(request('/api/backups/config', 'GET', undefined, 'backup-token'))).json();
+    expect(answer.dropPercent).toBe(80);
+    expect(Date.parse(answer.dropsAcceptedAt)).toBeGreaterThanOrEqual(before);
+  });
+
+  it('keeps that a copy was held, so a page can say so without the raw text', async () => {
+    await send(report({ ok: false, items: [{ kind: 'deletions', of: 'postgres', name: 'app', ok: false, held: true, error: 'held, far less than before' }] }));
+    const [source] = (await read()).sources;
+    expect(source.full.items).toEqual([{ kind: 'deletions', of: 'postgres', name: 'app', ok: false, held: true }]);
   });
 
   it('refuses values that would keep nothing or make no sense', async () => {
-    for (const body of [{}, { keepDaily: 0 }, { hourUtc: 24 }, { keepWeekly: 1.5 }, { constructor: 1 }, { other: 1 }]) {
+    for (const body of [{}, { keepDaily: 0 }, { hourUtc: 24 }, { keepWeekly: 1.5 }, { dropPercent: 100 }, { acceptDrops: false }, { dropsAcceptedAt: '2030-01-01' }, { constructor: 1 }, { other: 1 }]) {
       expect((await PATCH(request('/api/admin/backups', 'PATCH', body))).status).toBe(400);
     }
     expect(mockRows.size).toBe(0);

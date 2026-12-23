@@ -12,36 +12,62 @@ Deploy one per server, each with the sources that server can reach.
 
 ## Settings
 
-The hour of the nightly run and how many daily, weekly and monthly copies are kept live in Orbit
-(`/api/admin/backups`). The job reads them before each run. It starts at 23:00 UTC with 7, 4 and 6.
+The values live in Orbit (`/api/admin/backups`) and the job reads them before each run:
 
-The rest is where things are, set on the service:
+| Value | Starts at | What it is |
+| --- | --- | --- |
+| `hourUtc` | 23 | The hour of the nightly run |
+| `keepDaily`, `keepWeekly`, `keepMonthly` | 7, 4, 6 | How many copies are kept |
+| `dropPercent` | 50 | A source that has this much less than at its last good copy is held |
+| `minimumDays` | 7 | No copy is removed before it is this old |
+| `commandMinutes` | 180 | The longest one step may take |
+
+The rest is where things are, set on the service. All of the first six are required:
 
 | Variable | What it is |
 | --- | --- |
-| `BACKUP_NAME` | This server's name in Orbit: small letters, digits, dashes |
-| `BACKUP_POSTGRES_<NAME>` | A database address (version 16, 17 or 18) |
-| `BACKUP_REDIS_<NAME>` | A Redis address |
-| `BACKUP_DIR_<NAME>` | A folder mounted into the container |
-| `BACKUP_BUCKET_<NAME>` | A bucket as `remote:bucket`, the remote set with `RCLONE_CONFIG_<REMOTE>_*` |
-| `RESTIC_REPOSITORY` | Where database, Redis and folder copies go ([restic's forms](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html)) |
+| `BACKUP_NAME` | This server's name in Orbit: small letters, digits, dashes. Its own for every server |
+| `RESTIC_REPOSITORY` | Where database, Redis and folder copies go. **One path for each server** ([restic's forms](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html)) |
 | `RESTIC_PASSWORD` | Encrypts every copy. **Lose it and the copies cannot be read.** Keep it somewhere else too |
-| `BACKUP_FILES_DEST` | Where bucket copies go, as `remote:path`. Needed with any bucket |
 | `ORBIT_URL` | Orbit's address |
 | `BACKUP_REPORT_TOKEN` | The same value as on Orbit. It opens nothing else |
 | `SENTRY_CRONS_URL` | `https://<host>/api/<project>/cron/<monitor>/<public key>/`. Sentry then alerts on a failure and on a night with no word at all |
+| `BACKUP_POSTGRES_<NAME>` | A database address (version 16, 17 or 18), special characters percent-encoded |
+| `BACKUP_REDIS_<NAME>` | A Redis address |
+| `BACKUP_DIR_<NAME>` | A folder mounted into the container |
+| `BACKUP_BUCKET_<NAME>` | A bucket as `remote:bucket`, the remote set with `RCLONE_CONFIG_<REMOTE>_*` |
+| `BACKUP_FILES_DEST` | Where bucket copies go, as `remote:path`. Needed with any bucket |
 
-Keep the destination somewhere else than the server and storage being copied. Mount a volume at `/state`.
+Keep the destination somewhere else than the server and storage being copied.
+
+Two volumes:
+
+- `/state` must last: it remembers the last run and that the copies exist.
+- `/work` holds readable copies while a run is going. Give it a volume of its own that does **not** outlive the
+  container, with a size limit, and room for three times the largest database. A full server disk stops the live
+  databases, so this must not be their disk without a limit.
+
+`node main.mjs once` runs one full backup now.
+
+## What it does when something is wrong
+
+- **A copy is good only once proven.** A database copy counts after it has been restored and every table counted.
+- **Held copies.** A source that suddenly has nothing, or far less, is reported and held. Its older good copies and
+  lists stay, nothing is removed for it, and a bucket's copy only gains files. It clears when the source recovers, or
+  when an admin accepts it (`PATCH /api/admin/backups {"acceptDrops": true}`).
+- **Retention.** Old copies are removed only for sources with nothing wrong that night, never the newest good one.
+- **Schema changes.** The job gives way as soon as anything waits for a lock it holds, and tries again later.
+- **Retries.** What failed is tried again after 1, 2, 4, 8 and then every 12 hours.
 
 ## Where it goes: a private Cloudflare R2 bucket
 
 1. Make a new bucket used for nothing else. Under Location choose the **EU jurisdiction**: it cannot be changed later.
 2. Leave public access off.
 3. Make an API token with Object Read & Write on that bucket only.
-4. Set, on the service (`<endpoint>` is `https://<account id>.eu.r2.cloudflarestorage.com`):
+4. Set, on the service (`<endpoint>` is `https://<account id>.eu.r2.cloudflarestorage.com`, `<server>` is `BACKUP_NAME`):
 
 ```sh
-RESTIC_REPOSITORY=s3:<endpoint>/<bucket>/restic
+RESTIC_REPOSITORY=s3:<endpoint>/<bucket>/<server>/restic
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
 AWS_DEFAULT_REGION=auto
@@ -54,26 +80,32 @@ RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=...
 RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
 ```
 
-The job's token can delete, because it removes old copies. Someone who takes over the server could use it, which is one
-more reason to keep the host's backups on.
-
-`node main.mjs once` runs one full backup now.
+5. Add [bucket lock rules](https://developers.cloudflare.com/r2/buckets/bucket-locks/) on the prefixes
+   `<server>/restic/data/` and `<server>/restic/snapshots/`, for no longer than `minimumDays`. The job's key can
+   delete, because it removes old copies; with the lock, someone who takes over the server cannot erase recent history
+   with it. A night after an interrupted upload may report that removing old copies was refused; it passes once the
+   lock does. Bucket file copies cannot be locked this way, one more reason to keep the host's backups on.
 
 ## Restoring
 
-Run these in the container. Stop the app first, restore into a **new, empty** database or folder, then point the app at
-it. `--until <time>` gives things as they were before that time, for a mistake rather than a lost disk.
+Run these in the container, or in a new one from the same image with the same variables. Restore into a **new, empty**
+database or folder, then point the app at it.
+
+- **Lost disk or lost database:** stop the backup job first, and use `--until` with the time of the loss.
+- **A mistake** (something deleted or changed by accident): `--until` with the time before it.
 
 ```sh
 node restore.mjs list
-node restore.mjs database <name> <empty-database-url> [--until 2026-12-23T14:00:00Z]
-node restore.mjs bucket <name> <destination>
+node restore.mjs database <name> env:TARGET_DATABASE_URL --until 2026-12-23T14:00:00Z
+node restore.mjs bucket <name> <empty-destination>
 node restore.mjs dir <name> <empty-folder>
 node restore.mjs redis <name> <file.rdb>
 ```
 
-`database`, `bucket` and `dir` apply deletions by themselves. A deleted Brick is left marked as gone for Orbit's own
-cleanup, which finishes it the next time the bot server sweeps.
+`database`, `bucket` and `dir` apply deletions by themselves. If that would remove a large share of what was just
+restored, they stop, show the counts and change nothing more; `--apply-deletions` goes ahead. `--held` uses the newest
+copy even if it was held. A deleted Brick is left marked as gone for Orbit's own cleanup, which finishes it the next
+time the bot server sweeps.
 
 What does **not** come back right:
 
@@ -81,7 +113,13 @@ What does **not** come back right:
 - A value that was blanked or changed, with its row still there, comes back as it was in the copy.
 - Redis comes back as it was copied.
 - Tables with no unique key are not checked for deletions; the restore names them.
+- Database roles and permissions are not copied.
 - Files added since the last nightly run are not in the copy.
+
+## Before the first real run
+
+Restore one real copy into a scratch database by hand, start Orbit on it, and check that `RESTIC_PASSWORD` and
+`ENCRYPTION_KEY` are stored somewhere other than the server.
 
 ## Not covered
 
