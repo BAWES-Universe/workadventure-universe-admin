@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
+import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(request: NextRequest) {
   try {
@@ -59,6 +60,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error in /api/room/tags:', error);
+    reportFailure('api/room/tags', 'Error in /api/room/tags', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

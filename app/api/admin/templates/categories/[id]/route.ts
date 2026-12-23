@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { z } from 'zod';
+import { reportFailure } from '@/lib/report-failure';
 
 const updateCategorySchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -44,6 +45,7 @@ export async function GET(
     return NextResponse.json({ category });
   } catch (error) {
     console.error('Error fetching category:', error);
+    reportFailure('api/admin/templates/categories/[id]', 'Error fetching category', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -112,6 +114,7 @@ export async function PUT(
       );
     }
     console.error('Error updating category:', error);
+    reportFailure('api/admin/templates/categories/[id]', 'Error updating category', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -198,6 +201,7 @@ export async function DELETE(
     });
   } catch (error) {
     console.error('Error deleting category:', error);
+    reportFailure('api/admin/templates/categories/[id]', 'Error deleting category', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

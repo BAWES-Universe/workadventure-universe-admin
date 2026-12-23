@@ -12,6 +12,7 @@ import { checkpointsOf, historyOf, hiddenCheckResult, grantedEntries, raisedSche
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
 import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, type Cadence } from '@/lib/brick-item-time';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Goals and tasks (game #2002, Brick 11): Universe's own scheduler.
@@ -836,6 +837,8 @@ export interface ClaimedRun {
   history: CheckHistory | null;
   /** An extra delivery at the time picked for an item. No App reads or model work. */
   itemReminder: boolean;
+  /** Steps this check may take (the super admin's limit); a bot server from before it takes its own 8. */
+  maxRounds?: number;
 }
 
 const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } }>): ClaimedRun => {
@@ -918,6 +921,7 @@ async function claimItemReminders(out: ClaimedRun[], now: Date, lease: Date, lim
     } catch {
       // Unspent references remain due. A failed extra occurrence cannot strand a regular run the caller already claimed.
       console.error('[BrickItems] Could not claim an item reminder');
+      reportFailure('lib/brick-items', '[BrickItems] Could not claim an item reminder');
     }
   }
 }
@@ -1012,6 +1016,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       // One run that could not be taken (a deadlock Postgres broke, a dropped connection) never discards what is already claimed:
       // it stays claimed and is looked at again by the next ask
       console.error('[BrickItems] Could not hand a run out again:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/brick-items', '[BrickItems] Could not hand a run out again', error);
     }
   }
 
@@ -1062,6 +1067,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
     } catch (error) {
       // One that could not be taken (a deadlock Postgres broke, a dropped connection) stays queued and is looked at again by the next ask
       console.error('[BrickItems] Could not hand out a run that was asked for:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/brick-items', '[BrickItems] Could not hand out a run that was asked for', error);
     }
   }
 
@@ -1091,6 +1097,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (ok) await prisma.brickItem.updateMany({ where: { id: one.id, state: 'on', heldSince: { not: null }, nextDueAt: { gt: now } }, data: { nextDueAt: now } });
       } catch (error) {
         console.error('[BrickItems] Could not look again at a waiting item:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/brick-items', '[BrickItems] Could not look again at a waiting item', error);
       }
     }
     if (waiting.length < waitingPage) break;
@@ -1207,6 +1214,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       // What was decided inside the transaction did not commit, so nothing is handed out for it: the notice is owed still and comes with a later ask
       notice = null;
       console.error('[BrickItems] Could not claim a due item:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/brick-items', '[BrickItems] Could not claim a due item', error);
     }
     if (claimed) out.push(claimedOf(claimed));
     if (notice) held.push(notice);
@@ -1218,6 +1226,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   } catch {
     // The due list itself can be unreadable. The regular claims still have to reach their worker.
     console.error('[BrickItems] Could not load item reminders');
+    reportFailure('lib/brick-items', '[BrickItems] Could not load item reminders');
   }
 
   // A held notice handed out and never confirmed is handed out again once the retry interval is over: the item itself is not due until its
@@ -1250,6 +1259,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       if (notice) held.push(notice);
     } catch (error) {
       console.error('[BrickItems] Could not hand a held notice out again:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/brick-items', '[BrickItems] Could not hand a held notice out again', error);
     }
   }
 
@@ -1279,6 +1289,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       if (notice) failed.push(notice);
     } catch (error) {
       console.error('[BrickItems] Could not hand a failure notice out again:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/brick-items', '[BrickItems] Could not hand a failure notice out again', error);
     }
   }
   // A check is handed what it already raised (never a reminder: it says its fixed words)
@@ -1291,6 +1302,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       for (const run of checks) run.checkpoint = points.get(run.itemId) ?? null;
     } catch (error) {
       console.error('[BrickItems] Could not read what the checks already raised:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/brick-items', '[BrickItems] Could not read what the checks already raised', error);
       for (const run of checks) run.checkpoint = null;
     }
     for (const run of checks) {
@@ -1302,7 +1314,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       }
     }
   }
-  return { runs: out, held, failed };
+  return { runs: out.map((run) => ({ ...run, maxRounds: limits.checkRounds })), held, failed };
 }
 
 export const runReportSchema = z
@@ -1507,6 +1519,7 @@ export async function markDelivered(runId: string, eventId: string, now: Date = 
     } catch (error) {
       // The committed delivery mark is authoritative. finishRun and recovery replay what it carried.
       console.error('[BrickItems] Could not keep what a delivered message carried:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/brick-items', '[BrickItems] Could not keep what a delivered message carried', error);
     }
   }
   if (first) return { ok: true, eventId, first: true };
@@ -1598,6 +1611,7 @@ export async function runOfBrick(botId: string, runId: string | null | undefined
     return run?.id ?? null;
   } catch (error) {
     console.error('[Meter] Could not check a run:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/brick-items', '[Meter] Could not check a run', error);
     return null;
   }
 }

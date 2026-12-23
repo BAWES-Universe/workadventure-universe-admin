@@ -1,0 +1,27 @@
+import { prisma } from '@/lib/db';
+
+/** Why a use was turned away: the person's own monthly limit, everyone's, or a limit nobody has set. */
+export type LimitStopReason = 'person' | 'month' | 'not_set';
+
+/**
+ * Keeps that a monthly limit turned a use away, so an admin can see it without reading logs or the database. Counted by day, person,
+ * Brick, product, item and reason: a Brick that keeps trying adds to one row. Never a reason the answer to the Brick fails: if it
+ * cannot be written, the use is still turned away and the log line below is what is left.
+ */
+export async function recordLimitStop(
+  input: { product: 'apps' | 'speech'; item?: string | null; personId: string | null; botId: string | null; reason: LimitStopReason },
+  now: Date = new Date(),
+): Promise<void> {
+  const item = (input.item ?? '').slice(0, 60);
+  // No ids of the person or their Brick in the logs: the page has them
+  console.warn(`[LimitStop] A monthly limit turned a use away: product=${input.product} item=${item || 'none'} reason=${input.reason}`);
+  try {
+    await prisma.$executeRaw`
+      INSERT INTO "limit_stops" ("day", "person_id", "bot_id", "product", "item", "reason", "times", "last_at")
+      VALUES (${now.toISOString().slice(0, 10)}::date, ${input.personId ?? ''}, ${input.botId ?? ''}, ${input.product}, ${item}, ${input.reason}, 1, ${now})
+      ON CONFLICT ("day", "person_id", "bot_id", "product", "item", "reason")
+      DO UPDATE SET "times" = "limit_stops"."times" + 1, "last_at" = EXCLUDED."last_at"`;
+  } catch (error) {
+    console.error('[LimitStop] Could not keep that a use was turned away:', error instanceof Error ? error.message : 'unknown');
+  }
+}

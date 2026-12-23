@@ -6,6 +6,7 @@ import { universeColour } from '@/lib/universe-colour';
 import { stampNameLength } from '@/lib/stamps';
 import { PLAY_ORIGIN } from '@/lib/play-origin';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
+import { reportFailure } from '@/lib/report-failure';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,6 +29,7 @@ async function getProfileData(request: NextRequest, uuid: string, limit: number)
   const viewer = await getSessionUser(request).catch(() => null);
   const stamps = await visibleStamps(viewer?.id ?? null, user.id, limit).catch((error) => {
     console.error('[Profile] Passport failed:', error);
+    reportFailure('api/profile/[uuid]', '[Profile] Passport failed', error);
     return [] as Stamp[];
   });
   

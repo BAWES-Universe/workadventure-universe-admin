@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getViewer, isPrivileged, unauthorizedResponse, forbiddenResponse } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -196,6 +197,7 @@ export async function GET(request: NextRequest) {
     }
 
     console.error('Error previewing metrics cleanup:', error);
+    reportFailure('api/bots/metrics/cleanup/preview', 'Error previewing metrics cleanup', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

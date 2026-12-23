@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { corsHeaders } from '@/lib/cors';
 import { whileNotPurged } from '@/lib/brick-purge-lock';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -76,6 +77,7 @@ export async function POST(request: NextRequest) {
     }
 
     console.error('Error storing test result:', error);
+    reportFailure('api/bots/test/results', 'Error storing test result', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

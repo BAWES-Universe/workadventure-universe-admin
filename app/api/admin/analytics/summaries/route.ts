@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, unauthorizedResponse } from '@/lib/access-scope';
 import { activitySummaries, isSummaryKind, MAX_SUMMARY_IDS } from '@/lib/activity-summaries';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/admin/analytics/summaries?kind=rooms&ids=a,b,c
@@ -29,6 +30,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ summaries: await activitySummaries(kind, ids, viewer) });
   } catch (error) {
     console.error('Error fetching activity summaries:', error);
+    reportFailure('api/admin/analytics/summaries', 'Error fetching activity summaries', error);
     return NextResponse.json({ error: 'Failed to fetch activity summaries' }, { status: 500 });
   }
 }

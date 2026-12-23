@@ -5,6 +5,7 @@ import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { countOpenNotices } from '@/lib/notices';
 import { dropOrphanedToolSignInNotices } from '@/lib/tool-signin';
 import { INVITATIONS_DISMISSED_KEY } from '@/lib/user-preferences';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -42,6 +43,7 @@ export async function GET(request: NextRequest) {
     return respond(request, { count: invitations + notices, invitations });
   } catch (error) {
     console.error('[Attention] Count failed:', error);
+    reportFailure('api/me/attention', '[Attention] Count failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

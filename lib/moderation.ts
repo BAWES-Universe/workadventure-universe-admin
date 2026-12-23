@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { buildPlayUri } from '@/lib/utils';
 import { canManageWorldMembers } from '@/lib/access-scope';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Self-moderation: each world's admins and its universe's owner handle reports and bans for that world.
@@ -82,6 +83,7 @@ export async function sendOutOfWorld(userUuid: string, worldId: string): Promise
     return response.ok;
   } catch (error) {
     console.error('Could not send a banned player out of their world:', error);
+    reportFailure('lib/moderation', 'Could not send a banned player out of their world', error);
     return false;
   }
 }

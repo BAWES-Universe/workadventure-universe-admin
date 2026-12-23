@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/templates
 // Public endpoint - no authentication required
@@ -100,6 +101,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error fetching templates:', error);
+    reportFailure('api/templates', 'Error fetching templates', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

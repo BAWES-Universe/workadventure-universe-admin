@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/db';
 import { currentRules, personFacts } from '@/lib/credit-store';
 import { pickBase, reaches } from '@/lib/credit-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Universe AI replies are an entitlement with a window, not credit (paying spec v3, section 2): there are no lots, and the window stays
@@ -29,6 +30,7 @@ export async function repliesPerWindowFor(personId: string, base: number, now: D
     return picked.winner.schedule === 'none' ? 0 : picked.winner.amount;
   } catch (error) {
     console.error('[Funding] Could not read reply exceptions:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/credit-replies', '[Funding] Could not read reply exceptions', error);
     return base;
   }
 }

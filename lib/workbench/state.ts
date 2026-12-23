@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { readCodeJobLimits, type CodeJobLimits } from '@/lib/workbench/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What a super admin set for code jobs, and whether they are paused. Both live in the app's own settings table, never in code, so
@@ -24,6 +25,7 @@ export async function getCodeJobLimits(db: SettingsDb = prisma): Promise<CodeJob
     return readCodeJobLimits(row?.value);
   } catch (error) {
     console.error('[CodeJob] Could not read the limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/workbench/state', '[CodeJob] Could not read the limits', error);
     return readCodeJobLimits(null);
   }
 }
@@ -58,6 +60,7 @@ export async function getCodeJobPause(db: SettingsDb = prisma): Promise<CodeJobP
   } catch (error) {
     // A pause that cannot be read is a pause: nothing starts on a guess
     console.error('[CodeJob] Could not read the pause:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/workbench/state', '[CodeJob] Could not read the pause', error);
     return { paused: true, reason: 'unreadable', at: null };
   }
 }
@@ -81,6 +84,7 @@ export async function pauseCodeJobs(reason: string, userId: string | null = null
     const value = state as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     console.error(`[CodeJob] Paused: ${reason}`);
+    reportFailure('lib/workbench/state', 'Code jobs paused');
     return state;
   });
 }

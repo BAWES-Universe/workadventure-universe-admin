@@ -1,0 +1,12 @@
+/* The Issues page: what it adds to the Brick reports styles it is built on. */
+.cardTitle { margin: 4px 0 0; font-size: 14.5px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.cause { margin: 0; font-size: 13.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.heading { margin: 2px 0 6px; font-size: 14px; font-weight: 600; }
+.bar { height: 6px; border-radius: 999px; background: hsl(var(--border)); overflow: hidden; }
+.bar i { display: block; height: 100%; border-radius: 999px; background: #f59e0b; }
+.line { display: grid; grid-template-columns: 8.75rem minmax(0, 1fr); gap: 2px 12px; margin: 0; }
+.line span + span { color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
+.code { color: hsl(var(--muted-foreground)); font-size: 12px; }
+.code code { color: var(--brand-purple); }
+/* A link drawn as a button, inside a block that underlines its other links */
+a.action.action { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }

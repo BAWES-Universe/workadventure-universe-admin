@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { NOT_SYSTEM_USER, NOT_SYSTEM_USER_SQL } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -157,6 +158,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching users:', error);
+    reportFailure('api/admin/users', 'Error fetching users', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

@@ -3,6 +3,8 @@
  * Sends notifications to Discord webhook when configured
  */
 
+import { reportFailure } from '@/lib/report-failure';
+
 interface DiscordWebhookEmbed {
   title?: string;
   description?: string;
@@ -51,12 +53,14 @@ export async function sendDiscordWebhook(
 
     if (!response.ok) {
       console.error('Discord webhook failed:', response.status, response.statusText);
+      reportFailure('lib/discord', 'Discord webhook failed', { status: response.status });
       return false;
     }
 
     return true;
   } catch (error) {
     console.error('Error sending Discord webhook:', error);
+    reportFailure('lib/discord', 'Error sending Discord webhook', error);
     return false;
   }
 }

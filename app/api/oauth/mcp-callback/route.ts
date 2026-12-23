@@ -7,6 +7,7 @@ import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -177,6 +178,7 @@ export async function GET(request: NextRequest) {
       oauthConfig = JSON.parse(decrypted) as OAuthConfig;
     } catch {
       console.error('[OAuthCallback] Failed to decrypt OAuth config');
+      reportFailure('api/oauth/mcp-callback', '[OAuthCallback] Failed to decrypt OAuth config');
       if (redirectUrl) {
         return popupRedirect(openerBase, { oauth: 'error', message: 'config_decrypt_failed' });
       }
@@ -185,6 +187,7 @@ export async function GET(request: NextRequest) {
 
     if (!oauthConfig.clientId || !oauthConfig.tokenUrl) {
       console.error('[OAuthCallback] Missing required OAuth config fields');
+      reportFailure('api/oauth/mcp-callback', 'Missing required OAuth config fields');
       if (redirectUrl) {
         return popupRedirect(openerBase, { oauth: 'error', message: 'missing_oauth_config' });
       }
@@ -197,6 +200,7 @@ export async function GET(request: NextRequest) {
       parsedTokenUrl = new URL(oauthConfig.tokenUrl);
     } catch {
       console.error('[OAuthCallback] Invalid tokenUrl in authConfig:', oauthConfig.tokenUrl);
+      reportFailure('api/oauth/mcp-callback', '[OAuthCallback] Invalid tokenUrl in authConfig');
       if (redirectUrl) {
         return popupRedirect(openerBase, { oauth: 'error', message: 'invalid_token_url' });
       }
@@ -241,6 +245,7 @@ export async function GET(request: NextRequest) {
 
     if (!tokenResponse) {
       console.error('[OAuthCallback] Token exchange failed');
+      reportFailure('api/oauth/mcp-callback', 'Token exchange failed');
       if (redirectUrl) {
         return popupRedirect(openerBase, { oauth: 'error', message: 'token_exchange_failed' });
       }
@@ -315,6 +320,7 @@ export async function GET(request: NextRequest) {
     return popupRedirect(openerBase, { oauth: 'success' });
   } catch (error) {
     console.error('[OAuthCallback] Error:', error);
+    reportFailure('api/oauth/mcp-callback', '[OAuthCallback] Error', error);
     return new NextResponse('Internal server error', { status: 500 });
   }
 }
@@ -471,6 +477,7 @@ async function exchangeCodeForTokens(
     };
   } catch (error) {
     console.error('[OAuthCallback] Token exchange fetch failed:', error);
+    reportFailure('api/oauth/mcp-callback', '[OAuthCallback] Token exchange fetch failed', error);
     return null;
   }
 }

@@ -9,6 +9,7 @@ import { GuardError, guardedRequest, type GuardDeps } from '@/lib/app-direct/gua
 import { buildRequest, RequestError } from '@/lib/app-direct/request';
 import { lastFour, scrubSecret } from '@/lib/app-direct/scrub';
 import { grantKeyAppToBricks } from '@/lib/app-direct/grants';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Connecting a key app (game #2044): the safe form's two halves. A request is opened for ONE person, ONE service definition and
@@ -274,6 +275,7 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
       } catch (error) {
         // Nothing is kept in memory: the reservation stays in the row and counts as used once it lapses
         console.error('[AppDirect] Could not release a form try:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/app-direct/connect', '[AppDirect] Could not release a form try', error);
       }
     };
     let status: number;

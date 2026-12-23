@@ -12,6 +12,7 @@ import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
+import { reportFailure } from '@/lib/report-failure';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -159,6 +160,7 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching universe:', error);
+    reportFailure('api/admin/universes/[id]', 'Error fetching universe', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -319,6 +321,7 @@ export async function PATCH(
       );
     }
     console.error('Error updating universe:', error);
+    reportFailure('api/admin/universes/[id]', 'Error updating universe', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -399,6 +402,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error deleting universe:', error);
+    reportFailure('api/admin/universes/[id]', 'Error deleting universe', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

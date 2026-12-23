@@ -3,6 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { AppConnectionError } from '@/lib/app-connections';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The shell every `/api/me/apps/*` route shares (game #2001): an allowed origin, a signed-in person who is not a guest, and the
@@ -27,6 +28,7 @@ export async function appsRoute(
   } catch (error) {
     if (error instanceof AppConnectionError) return respond({ error: error.message }, error.status);
     console.error(`[Apps] ${what} failed:`, error);
+    reportFailure('lib/me-apps-route', '[Apps] … failed', error);
     return respond({ error: 'Internal server error' }, 500);
   }
 }

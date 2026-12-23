@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { providerPayload } from '@/lib/ai-provider-payload';
 import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/bots/ai-providers/:providerId/credentials
@@ -65,6 +66,7 @@ export async function GET(
     }
 
     console.error('Error getting provider credentials:', error);
+    reportFailure('api/bots/ai-providers/[providerId]/credentials', 'Error getting provider credentials', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

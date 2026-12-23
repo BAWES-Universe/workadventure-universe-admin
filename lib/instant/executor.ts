@@ -23,6 +23,7 @@ import {
   type InstantOutcome,
   type InstantReason,
 } from '@/lib/instant/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The bounded Instant executor (spec O2). It is the ONLY way an Instant tool runs.
@@ -121,6 +122,7 @@ export async function runInstant(input: RunInput, deps: Deps = {}): Promise<Inst
     await hooks.afterRun?.(input, outcome);
   } catch (error) {
     console.error('[Instant] A receipt hook failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] A receipt hook failed', error);
   }
   return outcome;
 }
@@ -158,6 +160,7 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
     if (ruled) return refuse('rule', { words: ruled.words });
   } catch (error) {
     console.error('[Instant] A rule check failed, so nothing ran:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] A rule check failed, so nothing ran', error);
     return refuse('credit_unavailable');
   }
 
@@ -274,6 +277,7 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
     call = await instant.run({ runUserId: run.providerUserId, tool: run.toolSlug, arguments: input.arguments });
   } catch (error) {
     console.error('[Instant] The run could not be sent cleanly:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] The run could not be sent cleanly', error);
     call = { kind: 'unclear', why: 'network', status: null };
   }
   return finishCall(run.id, call, { funds, adapter, now: new Date() });
@@ -290,6 +294,7 @@ async function moveRun(runId: string, from: string, data: Prisma.InstantRunUnche
   } catch (error) {
     // Not moved is the safe answer: the run is not sent, and the clean-up closes it
     console.error('[Instant] Could not move a run on:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] Could not move a run on', error);
     return null;
   }
 }
@@ -300,6 +305,7 @@ async function keepHolding(runId: string): Promise<void> {
     await prisma.instantRun.updateMany({ where: { id: runId, state: 'refused', customerState: 'none' }, data: { customerState: 'held' } });
   } catch (error) {
     console.error('[Instant] Could not mark the run as holding:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] Could not mark the run as holding', error);
   }
 }
 
@@ -314,6 +320,7 @@ async function standDown(runId: string, ctx: Ctx): Promise<InstantOutcome> {
     gone = holdIsGone(await ctx.funds.release({ key: fundsKey(runId) }));
   } catch (error) {
     console.error('[Instant] The credit books could not release:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] The credit books could not release', error);
   }
   if (!gone) await keepHolding(runId);
   const row = await prisma.instantRun.findUnique({ where: { id: runId } });
@@ -337,6 +344,7 @@ async function holdCustomer(run: Row, funds: InstantFunds, taskKey: string | nul
     });
   } catch (error) {
     console.error('[Instant] The credit books could not hold:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] The credit books could not hold', error);
     return { ok: false, reason: 'unavailable', unsure: true };
   }
 }
@@ -455,7 +463,7 @@ async function finishCall(runId: string, call: InstantCall, ctx: Ctx): Promise<I
   });
   // The person's side, said to the books now that the transaction is over
   const settled = outcome ? await finishCustomer(runId, ctx) : null;
-  await evaluatePause(ctx.now).catch((error) => console.error('[Instant] The pause check failed:', error instanceof Error ? error.message : 'unknown'));
+  await evaluatePause(ctx.now).catch((error) => { console.error('[Instant] The pause check failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] The pause check failed', error); });
   if (outcome && outcome.status === 'done' && outcome.ok && settled) {
     // What the books confirmed is what is answered; until they do, the answer says the charge is still pending
     return settled.customerState === 'charged' ? { ...outcome, chargedMicros: asNumber(settled.customerMicros), pending: false } : { ...outcome, pending: true };
@@ -470,6 +478,7 @@ async function chargeFromLog(adapter: ReadyMadeAdapter | null, logId: string): P
     return found?.log.chargeMicros ?? null;
   } catch (error) {
     console.error('[Instant] Could not read the log:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] Could not read the log', error);
     return null;
   }
 }
@@ -500,6 +509,7 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
       if (answer.ok && typeof amount === 'number' && Number.isSafeInteger(amount) && amount >= 0) confirmed = amount;
     } catch (error) {
       console.error('[Instant] The credit books could not settle:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/instant/executor', '[Instant] The credit books could not settle', error);
     }
     if (confirmed === null) return run;
     // The run is marked charged and the meter event says so in one step: when the event cannot be updated, the run stays held, and the next
@@ -520,6 +530,7 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
       gone = holdIsGone(await ctx.funds.release({ key: fundsKey(run.id) }));
     } catch (error) {
       console.error('[Instant] The credit books could not release:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/instant/executor', '[Instant] The credit books could not release', error);
     }
     if (!gone) return run;
     await prisma.$transaction(async (tx) => {
@@ -556,6 +567,7 @@ async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: nu
   } catch (error) {
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT instant_meter_event`;
     console.error('[Instant] Could not write the meter event:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] Could not write the meter event', error);
   }
   if (owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx);
 }
@@ -577,7 +589,7 @@ async function settleSuccess(run: Row, tx: Prisma.TransactionClient, providerMic
 async function describeKnown(run: Row, ctx: Ctx): Promise<InstantOutcome> {
   let current = run;
   if (['ambiguous', 'sent', 'held', 'reserving'].includes(run.state) || (run.providerState === 'pending' && (run.state === 'succeeded' || run.state === 'failed'))) {
-    await reconcileRun(run.id, ctx).catch((error) => console.error('[Instant] Could not look the run up:', error instanceof Error ? error.message : 'unknown'));
+    await reconcileRun(run.id, ctx).catch((error) => { console.error('[Instant] Could not look the run up:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] Could not look the run up', error); });
     current = (await prisma.instantRun.findUnique({ where: { id: run.id } })) ?? run;
   }
   // A worked run whose answer is asked for again is handed back from Composio's own log, never run (and paid) again
@@ -618,6 +630,7 @@ async function recoverOutput(adapter: ReadyMadeAdapter | null, logId: string): P
     if (found?.log.status === 'success' && isObject(body) && body.data !== undefined) return { found: true, data: body.data };
   } catch (error) {
     console.error('[Instant] Could not read the saved answer:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] Could not read the saved answer', error);
   }
   return { found: false };
 }
@@ -649,6 +662,7 @@ async function lookUp(run: Row, instant: InstantAdapter, now: Date): Promise<{ l
     return { line };
   } catch (error) {
     console.error('[Instant] Could not look the run up:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/executor', '[Instant] Could not look the run up', error);
     return null;
   }
 }
@@ -829,6 +843,7 @@ export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
         await tx.instantRun.update({ where: { id: run.id }, data: { state: 'failed', reason: 'unclear', finishedAt: now, detail: { releasedUnconfirmed: true, unreachableWaitMinutes: limits.unreachableWaitMinutes } } });
         await settleProvider({ ...run, state: 'failed' }, tx, asNumber(run.topMicros), 'estimated', now);
         console.error('[Instant] Released a run unconfirmed: the log could not be reached for', limits.unreachableWaitMinutes, 'minutes. Run', run.id);
+        reportFailure('lib/instant/executor', 'Released a run unconfirmed: the log could not be reached');
       }
       return;
     }
@@ -881,10 +896,10 @@ export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
   });
   // The person's side of whatever is over, said to the books now that the transaction is done (never inside it)
   await finishCustomer(runId, ctx);
-  await evaluatePause(ctx.now).catch((error) => console.error('[Instant] The pause check failed:', error instanceof Error ? error.message : 'unknown'));
+  await evaluatePause(ctx.now).catch((error) => { console.error('[Instant] The pause check failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] The pause check failed', error); });
   // The task's receipt follows what the run came to. Never throws into the sweep: a receipt that could not be moved now is moved by the
   // sweep's own pass over receipts still in checking.
-  await hooks.afterSettle?.(runId).catch((error) => console.error('[Instant] A receipt hook failed:', error instanceof Error ? error.message : 'unknown'));
+  await hooks.afterSettle?.(runId).catch((error) => { console.error('[Instant] A receipt hook failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] A receipt hook failed', error); });
 }
 
 // ---------- Stopping by itself ----------
@@ -1001,6 +1016,7 @@ export async function giveBack(input: { personId: string; runId: string }, deps:
       return await funds.refundLookup({ key: fundsKey(runId), refundKey });
     } catch (error) {
       console.error('[Instant] The credit books could not be asked about a give-back:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/instant/executor', '[Instant] The credit books could not be asked about a give-back', error);
       return { status: 'unavailable' };
     }
   };
@@ -1048,6 +1064,7 @@ export async function giveBack(input: { personId: string; runId: string }, deps:
       answer = await funds.refund({ key: fundsKey(go.runId), refundKey, amountMicros: go.amount, reason: 'goodwill', limits: { giveBackMaxMicros: limits.goodwillMaxMicros, goodwillBudgetMicros: limits.goodwillBudgetMicros } });
     } catch (error) {
       console.error('[Instant] The credit books could not give back:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/instant/executor', '[Instant] The credit books could not give back', error);
       // Not known whether they gave it: the intent stays, and asking again finishes it
       return { status: 'refused', reason: 'unavailable' };
     }
@@ -1135,6 +1152,7 @@ export async function sweepGoodwill(deps: Deps & { batch?: number } = {}): Promi
     await prisma.instantRefund.updateMany({ where: { id: intent.id, confirmedAt: null }, data: { lastTriedAt: now } });
     const outcome = await giveBack({ personId: intent.personId, runId: intent.runId }, { ...deps, now }).catch((error): GiveBackOutcome => {
       console.error('[Instant] Could not finish a give-back:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/instant/executor', '[Instant] Could not finish a give-back', error);
       return { status: 'refused', reason: 'unavailable' };
     });
     // The row looked at, not whichever row has its key by now: a row that was dropped and made again under the same key is not this one
@@ -1154,6 +1172,7 @@ export async function sweepGoodwill(deps: Deps & { batch?: number } = {}): Promi
       if (count > 0) {
         result.released += 1;
         console.error('[Instant] Let go of a give-back the books never confirmed (kept to finish it when they answer):', intent.refundKey);
+        reportFailure('lib/instant/executor', 'Let go of a give-back the books never confirmed');
       }
     }
   }

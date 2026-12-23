@@ -3,6 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
+import { reportFailure } from '@/lib/report-failure';
 import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
@@ -209,6 +210,7 @@ export async function GET(request: NextRequest) {
       if (![universeSlug, worldSlug, roomSlug].every(validWamSegment)) {
         // Older parent slugs can be valid room names but invalid storage keys.
         console.warn('Opening the base map because the room address is unsupported by map-storage', roomData.id);
+        reportFailure('api/map', 'Opening the base map because the room address is unsupported by map-storage');
       } else if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
         const addresses = roomWamAddresses(
           publicMapStorageUrl, new URL(playUrl).hostname, universeSlug, worldSlug, roomSlug, roomData.wamUrl
@@ -399,6 +401,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error in /api/map:', error);
+    reportFailure('api/map', 'Error in /api/map', error);
     
     // On unexpected errors, return base start map as fallback
     const { searchParams } = new URL(request.url);

@@ -5,6 +5,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { lendAccess, moveBotsToAllowedModel, parseLendModels } from '@/lib/ai-key-lend';
 import { allowedModels, canCallTools, firstForBots, keyModels, lendModels, modelFactsOf, noToolsWords } from '@/lib/ai-key-model-list';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -80,6 +81,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return respond(request, { error: 'This key isn’t lent to that universe any more. Reload the page to see where it’s lent.' }, 409);
     }
     console.error('[AiKeys] Lend failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/ai-keys/[id]/lend', '[AiKeys] Lend failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

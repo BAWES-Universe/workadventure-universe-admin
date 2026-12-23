@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 const createUniverseSchema = z.object({
   slug: z.string().min(1).max(100).refine(validWamSegment, 'Invalid address.'),
@@ -321,6 +322,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching universes:', error);
+    reportFailure('api/admin/universes', 'Error fetching universes', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -435,6 +437,7 @@ export async function POST(request: NextRequest) {
     }
     if (error instanceof z.ZodError) {
       console.error('Validation error:', error.issues);
+      reportFailure('api/admin/universes', 'Validation error', error);
       const errorMessages = error.issues.map(issue => 
         `${issue.path.join('.')}: ${issue.message}`
       ).join(', ');

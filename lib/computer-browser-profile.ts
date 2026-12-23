@@ -5,6 +5,7 @@ import { refreshMarkParts } from '@/lib/computer-mark';
 import { getComputerProvider, type ComputerProvider } from '@/lib/computer-provider';
 import { isSafeJobId, readSignInsAnswer, signInsCommand, type SignInsAction, type SignInsAnswer } from '@/lib/computer-browser-profile-script';
 import { CLEAN_CLAIM_STALE_MS, MACHINE_COMMAND_MS } from '@/lib/computer-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A paused job's own browser sign-ins (piece 4 of the computers plan; decisions 23 Nov, 3f). When a running job is paused, the browser it
@@ -69,6 +70,7 @@ async function recordKept(jobId: string, kept: boolean, pause?: number): Promise
     return true;
   } catch (error) {
     console.error('[Computer] Could not keep what a pause put away:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not keep what a pause put away', error);
     return false;
   }
 }
@@ -170,12 +172,16 @@ async function onMachine(machine: Machine, action: SignInsAction, jobId: string,
     return answer;
   } catch (error) {
     console.error(`[Computer] Could not ${action} a job’s browser sign-ins:`, error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not … a job’s browser sign-ins', error);
     return { done: 'failed', reason: 'unreachable', cookies: 0, pages: 0 };
   }
 }
 
 function logged(what: string, outcome: SignInsResult): SignInsResult {
-  if (outcome.state === 'failed') console.error(`[Computer] A job’s browser sign-ins could not be ${what} (${outcome.reason ?? 'unknown'}); the job will sign in again`);
+  if (outcome.state === 'failed') {
+    console.error(`[Computer] A job’s browser sign-ins could not be ${what} (${outcome.reason ?? 'unknown'}); the job will sign in again`);
+    reportFailure('lib/computer-browser-profile', 'A job’s browser sign-ins could not be kept or restored');
+  }
   return outcome;
 }
 
@@ -231,6 +237,7 @@ export async function parkProfile(botId: string, jobId: string, now: Date = new 
     return answer;
   } catch (error) {
     console.error('[Computer] Could not put a job’s browser sign-ins away:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not put a job’s browser sign-ins away', error);
     return result('failed', 'error');
   }
 }
@@ -287,6 +294,7 @@ export async function restoreProfile(botId: string, jobId: string, now: Date = n
     return logged('brought back', outcome ?? result('left', 'not_awake'));
   } catch (error) {
     console.error('[Computer] Could not bring a job’s browser sign-ins back:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not bring a job’s browser sign-ins back', error);
     return result('failed', 'error');
   }
 }
@@ -341,6 +349,7 @@ export async function parkWorthWaitingFor(botId: string, jobId: string, now: Dat
     return !!bot && ownsBrick(bot, job.personId);
   } catch (error) {
     console.error('[Computer] Could not tell whether a job has a browser of its own to wait for:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not tell whether a job has a browser of its own to wait for', error);
     return false;
   }
 }
@@ -359,6 +368,7 @@ export async function wipeLiveProfile(botId: string, jobId: string, now: Date = 
     return logged('emptied', outcome ?? result('left', 'not_awake'));
   } catch (error) {
     console.error('[Computer] Could not empty the live browser:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not empty the live browser', error);
     return result('failed', 'error');
   }
 }
@@ -392,6 +402,7 @@ export async function settleResumedBrowser(jobId: string, botId: string, back: S
       if (settled) return settled;
     } catch (error) {
       console.error('[Computer] Could not empty the live browser for a resumed job:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer-browser-profile', '[Computer] Could not empty the live browser for a resumed job', error);
     }
     await writePrep(jobId, false, fence, now);
     return 'recover';
@@ -418,6 +429,7 @@ async function commitRestore(botId: string, jobId: string, generation: number): 
     if (machine) await withClaim(botId, async (renew) => ((await renew()) ? onMachine(machine, 'commit', jobId, [], hours, generation) : null), 20);
   } catch (error) {
     console.error('[Computer] Could not let go of the note of a restored browser:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not let go of the note of a restored browser', error);
   }
 }
 
@@ -449,6 +461,7 @@ async function writePrep(jobId: string, ready: boolean, fence: ResumeFence, at: 
     return done.count === 1;
   } catch (error) {
     console.error('[Computer] Could not write whether a resumed job is ready:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not write whether a resumed job is ready', error);
     return false;
   }
 }
@@ -496,7 +509,7 @@ export async function recoverResumedBrowsers(now: Date = new Date(), batch = 5):
       if (job.prepState === 'restoring') {
         await prisma.computerJob
           .updateMany({ where: { id: job.id, prepState: 'restoring', ...(job.reservationKey ? { reservationKey: job.reservationKey } : {}) }, data: { prepState: 'recover' } })
-          .catch((error) => console.error('[Computer] Could not take over a start that died while bringing a browser back:', error instanceof Error ? error.message : 'unknown'));
+          .catch((error) => { console.error('[Computer] Could not take over a start that died while bringing a browser back:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer-browser-profile', '[Computer] Could not take over a start that died while bringing a browser back', error); });
         continue;
       }
       const paused = await lastPausedFromRunning(job.id);
@@ -514,6 +527,7 @@ export async function recoverResumedBrowsers(now: Date = new Date(), batch = 5):
     }
   } catch (error) {
     console.error('[Computer] Could not put a resumed job’s browser right:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not put a resumed job’s browser right', error);
   }
   return { looked, ready };
 }
@@ -560,6 +574,7 @@ export async function finishPendingParks(now: Date = new Date(), batch = 5): Pro
     }
   } catch (error) {
     console.error('[Computer] Could not finish putting a paused job’s browser away:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not finish putting a paused job’s browser away', error);
   }
   return { looked, parked, wiped };
 }
@@ -654,6 +669,7 @@ export async function dropProfile(botId: string, jobId: string, now: Date = new 
     return logged('dropped', answer.done === 'dropped' ? result('dropped') : result('failed', answer.reason));
   } catch (error) {
     console.error('[Computer] Could not drop a job’s browser sign-ins:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not drop a job’s browser sign-ins', error);
     return result('failed', 'error');
   }
 }
@@ -721,6 +737,7 @@ export async function sweepPausedSignIns(now: Date = new Date()): Promise<{ look
     }
   } catch (error) {
     console.error('[Computer] Could not look for paused sign-ins kept too long:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browser-profile', '[Computer] Could not look for paused sign-ins kept too long', error);
   }
   return { looked, pruned };
 }

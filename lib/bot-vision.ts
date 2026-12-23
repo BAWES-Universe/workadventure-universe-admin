@@ -5,6 +5,7 @@ import { checkKeyForBot, KEY_FOR_BOT_TEXT, type BotForKey } from '@/lib/ai-key-p
 import { recheckIfDue } from '@/lib/ai-key-health';
 import { resolveVisionSupport } from '@/lib/vision-models';
 import { UNIVERSE_AI_MISSING, resolveUniverseAiProvider } from '@/lib/universe-ai';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Where a bot's images go (#374, the Vision row on the bot page). The bot's own model still writes every reply; this only
@@ -95,6 +96,7 @@ export async function usableVisionKey(
     if (options.recheck) {
       recheckIfDue({ ...key, ifDown: 'universe-ai' }).catch((error) => {
         console.error('[AiKeys] Recheck of a vision key failed:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/bot-vision', '[AiKeys] Recheck of a vision key failed', error);
       });
     }
     return { ok: false, problem: 'down', key };

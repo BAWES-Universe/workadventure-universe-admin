@@ -7,6 +7,7 @@ import { botContentReadDenied, getViewer, isPrivileged } from '@/lib/access-scop
 import { corsHeaders } from '@/lib/cors';
 import { visibleUserUuid } from '@/lib/visible-identity';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -106,6 +107,7 @@ export async function POST(
       } catch (err) {
         // Database error during lookup - log but continue as guest
         console.error(`Error looking up user (email/uuid: ${userUuid}):`, err);
+        reportFailure('api/bots/[id]/conversations', 'Error looking up user (email/uuid: …)', err);
         finalIsGuest = true;
       }
     } else {
@@ -248,6 +250,7 @@ export async function POST(
         } catch (updateError: any) {
           const msg = updateError?.message || 'Unknown error';
           console.error(`Error updating existing conversation: ${msg}`);
+          reportFailure('api/bots/[id]/conversations', 'Error updating existing conversation: …', updateError);
         }
       }
       
@@ -263,6 +266,7 @@ export async function POST(
     }
 
     console.error('Error in conversation storage endpoint:', error?.message || 'Unknown error');
+    reportFailure('api/bots/[id]/conversations', 'Error in conversation storage endpoint', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }
@@ -374,6 +378,7 @@ export async function GET(
     }
 
     console.error('Error querying conversations:', error);
+    reportFailure('api/bots/[id]/conversations', 'Error querying conversations', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

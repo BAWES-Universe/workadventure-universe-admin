@@ -1,4 +1,5 @@
 import { S3Client, PutObjectCommand, DeleteObjectCommand, CopyObjectCommand, GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
+import { reportFailure } from '@/lib/report-failure';
 
 // Initialize S3 client
 const s3Client = new S3Client({
@@ -111,6 +112,7 @@ export async function deleteImageFromS3(key: string): Promise<boolean> {
     return true;
   } catch (error) {
     console.error('Error deleting image from S3:', error);
+    reportFailure('lib/s3-upload', 'Error deleting image from S3', error);
     return false;
   }
 }
@@ -182,6 +184,7 @@ export async function listTempFilesForTemplate(templateId: string): Promise<stri
     return (response.Contents || []).map(obj => obj.Key || '').filter(Boolean);
   } catch (error) {
     console.error('Error listing temp files:', error);
+    reportFailure('lib/s3-upload', 'Error listing temp files', error);
     return [];
   }
 }
@@ -216,6 +219,7 @@ export async function listPreviewImagesForMap(mapId: string): Promise<string[]> 
       });
   } catch (error) {
     console.error('Error listing preview images for map:', error);
+    reportFailure('lib/s3-upload', 'Error listing preview images for map', error);
     return [];
   }
 }
@@ -257,6 +261,7 @@ export async function moveTempPreviewImage(tempUrl: string, mapId: string): Prom
     await deleteImageFromS3(tempKey);
     } catch (deleteError) {
       console.error('Error deleting temp file after move:', deleteError);
+      reportFailure('lib/s3-upload', 'Error deleting temp file after move', deleteError);
       // Continue anyway - the file is moved
     }
 
@@ -274,6 +279,7 @@ export async function moveTempPreviewImage(tempUrl: string, mapId: string): Prom
       console.log('Deleted temp file after failed move');
     } catch (deleteError) {
       console.error('Error deleting temp file after failed move:', deleteError);
+      reportFailure('lib/s3-upload', 'Error deleting temp file after failed move', deleteError);
     }
     
     // Re-throw with better error message
@@ -316,6 +322,7 @@ export async function cleanupOrphanedTempFiles(olderThanDays: number = 7): Promi
           deletedCount++;
         } catch (error) {
           console.error(`Error deleting orphaned temp file ${obj.Key}:`, error);
+          reportFailure('lib/s3-upload', 'Error deleting orphaned temp file …', error);
         }
       }
     }
@@ -323,6 +330,7 @@ export async function cleanupOrphanedTempFiles(olderThanDays: number = 7): Promi
     return deletedCount;
   } catch (error) {
     console.error('Error cleaning up orphaned temp files:', error);
+    reportFailure('lib/s3-upload', 'Error cleaning up orphaned temp files', error);
     return 0;
   }
 }

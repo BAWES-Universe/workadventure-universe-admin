@@ -14,6 +14,7 @@ import { cleanStepLabel } from '@/lib/computer-redact';
 import { getComputerProvider } from '@/lib/computer-provider';
 import { BRICK_SHAPE } from '@/lib/agent37/rates';
 import { HOME_STATUS_FILE, HOME_STATUS_FOLDER } from '@/lib/agent37/home-page';
+import { reportFailure } from '@/lib/report-failure';
 
 export type HomeState = 'ready' | 'working' | 'waiting' | 'done';
 
@@ -238,6 +239,7 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
       // A write that fails is logged here, not thrown past the ask that queued meanwhile: that one still gets its own try below
       wrote = await writeOnce(botId, options.final === true).catch((error: unknown) => {
         console.error('[Computer] Could not update the Home page on a computer:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer-screen-home', '[Computer] Could not update the Home page on a computer', error);
         return false;
       });
     } finally {
@@ -264,6 +266,7 @@ export async function showOnScreen(botId: string, options: ShowOptions = {}): Pr
     return wrote;
   } catch (error) {
     console.error('[Computer] Could not update the Home page on a computer:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-screen-home', '[Computer] Could not update the Home page on a computer', error);
     return false;
   }
 }
@@ -284,6 +287,7 @@ export async function showJobOnScreen(jobId: string, options: ShowOptions = {}):
     return job ? await showOnScreen(job.botId, options) : false;
   } catch (error) {
     console.error('[Computer] Could not find the computer to update its Home page:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-screen-home', '[Computer] Could not find the computer to update its Home page', error);
     return false;
   }
 }
@@ -310,6 +314,7 @@ async function writeOnce(botId: string, final: boolean): Promise<boolean> {
   const done = await provider.exec(row.providerRef, homeWriteCommand(status), { timeoutMs: WRITE_TIMEOUT_MS });
   if (done.exitCode !== 0) {
     console.error('[Computer] The Home page status was not written on a computer');
+    reportFailure('lib/computer-screen-home', 'The Home page status was not written on a computer');
     return false;
   }
   return true;

@@ -8,6 +8,7 @@ import { addNotice, clearNotices } from '@/lib/notices';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { firstAnswering } from '@/lib/ai-key-answering';
 import { cleanFacts, forgetKeyModels } from '@/lib/ai-key-model-list';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Is a personal key working, and what do its bots do while it isn't (#374). A key is Down after two replies in a row
@@ -117,6 +118,7 @@ async function tellOwner(key: KeyRow, since: Date, reason: DownReason) {
     });
   } catch (error) {
     console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/ai-key-health', '[AiKeys] Could not tell the key owner', error);
   }
 }
 
@@ -205,6 +207,7 @@ export async function markWorking(key: Pick<KeyRow, 'providerId' | 'ownerId'> & 
       await clearNotices(key.ownerId, KIND_NOTICE, noticePrefix(key.providerId));
     } catch (error) {
       console.error('[AiKeys] Could not clear the notice:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/ai-key-health', '[AiKeys] Could not clear the notice', error);
     }
   }
   return true;
@@ -417,6 +420,7 @@ export async function recheckIfDue(key: KeyRow, now = new Date()): Promise<KeyRo
     if (claimed.count === 0) return key;
     const running = checkAndRecord(key).catch((error) => {
       console.error('[AiKeys] Recheck failed:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/ai-key-health', '[AiKeys] Recheck failed', error);
     });
     if (key.ifDown !== 'stop') {
       void running;
@@ -436,6 +440,7 @@ export async function recheckIfDue(key: KeyRow, now = new Date()): Promise<KeyRo
     return (await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: KEY_SELECT })) ?? key;
   } catch (error) {
     console.error('[AiKeys] Recheck failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/ai-key-health', '[AiKeys] Recheck failed', error);
     return key;
   }
 }

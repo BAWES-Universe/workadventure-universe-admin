@@ -5,6 +5,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { z } from 'zod';
 import { deleteImageFromS3, extractS3KeyFromUrl } from '@/lib/s3-upload';
+import { reportFailure } from '@/lib/report-failure';
 
 const updateMapSchema = z.object({
   templateId: z.string().uuid().optional(),
@@ -69,6 +70,7 @@ export async function GET(
     return NextResponse.json({ map });
   } catch (error) {
     console.error('Error fetching map:', error);
+    reportFailure('api/admin/templates/maps/[id]', 'Error fetching map', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -179,6 +181,7 @@ export async function PUT(
       } catch (error) {
         // Log error but don't fail the request
         console.error('Error deleting old preview image:', error);
+        reportFailure('api/admin/templates/maps/[id]', 'Error deleting old preview image', error);
       }
     }
 
@@ -191,6 +194,7 @@ export async function PUT(
       );
     }
     console.error('Error updating map:', error);
+    reportFailure('api/admin/templates/maps/[id]', 'Error updating map', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -254,6 +258,7 @@ export async function DELETE(
       } catch (error) {
         // Log error but don't fail the request
         console.error('Error deleting preview image:', error);
+        reportFailure('api/admin/templates/maps/[id]', 'Error deleting preview image', error);
       }
     }
 
@@ -267,6 +272,7 @@ export async function DELETE(
     });
   } catch (error) {
     console.error('Error deleting map:', error);
+    reportFailure('api/admin/templates/maps/[id]', 'Error deleting map', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

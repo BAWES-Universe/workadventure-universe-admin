@@ -17,6 +17,7 @@ import {
   tierOf,
   type RateTier,
 } from '@/lib/composio-rates';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What Composio actually bills us for the ready-made apps, worked out from the meter's own events (shadow mode: it only reads
@@ -63,6 +64,7 @@ export async function readComposioBilling(): Promise<ComposioBillingSettings> {
   } catch (error) {
     // The books are never a reason a call fails: the defaults stand in
     console.error('[Composio billing] Could not read the settings:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/composio-billing', '[Composio billing] Could not read the settings', error);
     return COMPOSIO_BILLING_DEFAULTS;
   }
 }
@@ -324,6 +326,7 @@ async function composioUsage(adapter: ReadyMadeAdapter | null, month: { start: D
     return await adapter.usage({ fromMs: month.start.getTime(), toMs: month.end.getTime() });
   } catch (error) {
     console.error('[Composio billing] Could not read Composio’s usage:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/composio-billing', '[Composio billing] Could not read Composio’s usage', error);
     return null;
   }
 }

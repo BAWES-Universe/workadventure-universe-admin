@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { NOT_SYSTEM_USER } from '@/lib/system-user';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import type { WorldChatMembersData } from '@/types/workadventure';
+import { reportFailure } from '@/lib/report-failure';
 
 // Wokas are looked up in slices so a world with a very long member list never sends one huge query.
 const WOKA_BATCH = 500;
@@ -108,6 +109,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error in /api/chat/members:', error);
+    reportFailure('api/chat/members', 'Error in /api/chat/members', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

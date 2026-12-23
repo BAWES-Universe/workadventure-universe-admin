@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/test/get-token
@@ -40,6 +41,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error:', error);
+    reportFailure('api/test/get-token', 'Error', error);
     return NextResponse.json(
       { error: 'Failed to get token info' },
       { status: 500 }

@@ -4,6 +4,7 @@ import { orderedPair, sharesMemberWorld } from '@/lib/friends';
 import { sendPush } from '@/lib/push';
 import { getActivity, messageDecision, isFront } from '@/lib/push-activity';
 import { getPushSettings, type DmSource } from '@/lib/push-settings';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Orbit as the Matrix push gateway for direct messages (game #863). Each device's game registers a standard HTTP
@@ -259,7 +260,7 @@ export async function handleGatewayNotification(body: unknown): Promise<{ reject
       const settings = await getPushSettings(row.userId);
       if (!settings.directMessages || !(await senderAllowed(row.userId, row.user.matrixChatId, sender, settings.dmFrom))) return;
       await notifyDevice(row.userId, row.id, notification, sender, isOurBot(sender, row.user.matrixChatId));
-    })().catch((error) => console.error('[Push] Direct message failed:', error instanceof Error ? error.message : 'unknown'));
+    })().catch((error) => { console.error('[Push] Direct message failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/push-gateway', '[Push] Direct message failed', error); });
   }
   return { rejected };
 }

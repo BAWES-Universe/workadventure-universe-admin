@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { hiddenBotIds } from '@/lib/bot-privacy';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/admin/bots/conversations
@@ -99,6 +100,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error listing conversations:', error);
+    reportFailure('api/admin/bots/conversations', 'Error listing conversations', error);
     return NextResponse.json(
       { error: (error as Error)?.message || 'Internal server error', details: (error as Error)?.stack },
       { status: 500 }

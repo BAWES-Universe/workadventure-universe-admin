@@ -13,6 +13,7 @@ import { createMcpServerSchema, unsendableIssueMessage } from '@/lib/mcp/server-
 import { WITH_CONNECTION, connectedState, effectiveServer } from '@/lib/app-connections';
 import { sharedJobsOf } from '@/lib/app-share';
 import { isReadyMade, ownCopyOf, ownGrantsOf } from '@/lib/app-same';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -210,6 +211,7 @@ export async function GET(
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
     console.error('Error listing MCP servers:', error);
+    reportFailure('api/bots/[id]/mcp-servers', 'Error listing MCP servers', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });
   }
 }
@@ -281,6 +283,7 @@ export async function POST(
         encryptedAuthConfig = encryptApiKey(validatedData.authConfig);
       } catch (encError) {
         console.error('Failed to encrypt authConfig:', encError);
+        reportFailure('api/bots/[id]/mcp-servers', 'Failed to encrypt authConfig', encError);
         return NextResponse.json(
           { error: 'Failed to encrypt auth configuration' },
           { status: 500, headers: corsHeaders(request) }
@@ -348,6 +351,7 @@ export async function POST(
       );
     }
     console.error('Error creating MCP server:', error);
+    reportFailure('api/bots/[id]/mcp-servers', 'Error creating MCP server', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });
   }
 }

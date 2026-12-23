@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { computerMoneyScreenOn, readComputerMoney } from '@/lib/computer-money';
+import { readComputerMoney } from '@/lib/computer-money';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -12,7 +13,6 @@ export const dynamic = 'force-dynamic';
  * reserves, notifies or starts anything, and no admission rule reads it.
  */
 export async function GET(request: NextRequest) {
-  if (!computerMoneyScreenOn()) return NextResponse.json({ error: 'Not found' }, { status: 404 });
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
   try {
@@ -20,6 +20,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(money, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('[ComputerMoney] Could not read the month:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/computer-money', '[ComputerMoney] Could not read the month', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

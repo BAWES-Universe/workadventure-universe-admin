@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { credentialsForBot } from '@/lib/bot-ai-credentials';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/bots/:id/ai-credentials
@@ -25,6 +26,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('[BotAi] Credentials failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/bots/[id]/ai-credentials', '[BotAi] Credentials failed', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { addReportWords } from '@/lib/brick-reports';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -33,6 +34,7 @@ export async function POST(request: NextRequest) {
     return respond(request, await addReportWords(body.data.id, body.data.key, body.data.words));
   } catch (error) {
     console.error('[Brick reports] Could not add words to a note:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/brick-reports/words', '[Brick reports] Could not add words to a note', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/world/tags
@@ -43,6 +44,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error in /api/world/tags:', error);
+    reportFailure('api/world/tags', 'Error in /api/world/tags', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

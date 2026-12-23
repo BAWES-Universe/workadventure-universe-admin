@@ -3,6 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { decisionConfig } from '@/lib/decisions';
 import { DecisionConfigError } from '@/lib/decisions/config';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -19,6 +20,7 @@ export async function GET(request: NextRequest) {
   } catch (error) {
     if (error instanceof DecisionConfigError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     console.error('[Decisions] Could not list the slots:', error instanceof Error ? error.name : 'unknown');
+    reportFailure('api/admin/decisions', '[Decisions] Could not list the slots', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

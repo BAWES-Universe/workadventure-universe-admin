@@ -4,6 +4,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { composioMonth, readComposioBilling, readMonth, reconcileMonth, saveComposioBilling, saveInvoice } from '@/lib/composio-billing';
 import { COMPOSIO_RATES_READ_ON, DIRECT_EXECUTION_MICROS, COMPOSIO_RATES_SOURCE, FREE_MANAGED_CALLS_PER_MONTH, FREE_TOOL_CALLS_PER_MONTH, PRO_PLAN_CREDIT_MICROS, PRO_PLAN_FEE_MICROS, RATE_MICROS, SANDBOX_RUN_MICROS, ZDR_ADD_ON_MICROS } from '@/lib/composio-rates';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -46,6 +47,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('[Composio billing] Could not build the report:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/composio-billing', '[Composio billing] Could not build the report', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -72,6 +74,7 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ settings: Object.keys(change).length > 0 ? await saveComposioBilling(change, user.id) : await readComposioBilling() });
   } catch (error) {
     console.error('[Composio billing] Could not save:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/composio-billing', '[Composio billing] Could not save', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

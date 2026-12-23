@@ -5,6 +5,7 @@ import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
 import { accessForMany, allows, invitationReach, worldsAllowing } from '@/lib/role-access';
 import { memberCan } from '@/lib/member-can';
 import { orderedPair } from '@/lib/friends';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/users/[id]/worlds - Get list of worlds current user can invite this user to, and the universes they can
 // invite this user to (the invite sheet's): Invite and remove people somewhere in it, and the person is not in it yet
@@ -73,6 +74,7 @@ export async function GET(
     return NextResponse.json({ worlds: availableWorlds, universes, taken, friend });
   } catch (error) {
     console.error('Error fetching worlds:', error);
+    reportFailure('api/admin/users/[id]/worlds', 'Error fetching worlds', error);
     return NextResponse.json(
       { error: 'Failed to fetch worlds' },
       { status: 500 }

@@ -9,7 +9,7 @@ import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { getMeterSettings } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
-import { personKeyOf } from '@/lib/meter-values';
+import { monthOf, personKeyOf } from '@/lib/meter-values';
 import { priceCall } from '@/lib/composio-rates';
 import { readComposioBilling } from '@/lib/composio-billing';
 import { truncateDetail, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
@@ -26,6 +26,7 @@ import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
 import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Ready-made apps through the adapter (game #2001, step 8). Everything here answers "not there" while the adapter is off (no
@@ -219,6 +220,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           const status = error instanceof AdapterError ? error.status : undefined;
           if (status !== undefined && status >= 400 && status < 500 && status !== 429 && status !== 402 && status !== 401 && status !== 403) return { status: 'refused' as const };
           console.error('[ReadyMade] Could not connect with a key:', error instanceof AdapterError ? `provider answered ${status ?? 'nothing'}` : 'failed');
+          reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Could not connect with a key', error);
           return { status: 'unavailable' as const };
         }
         madeAccount = made.providerAccountId;
@@ -363,6 +365,7 @@ async function recordOutcome(eventId: string, appKey: string, provider: 'composi
     await prisma.appUseOutcome.createMany({ data: [{ eventId, appKey, provider, outcome: ok ? 'ok' : 'failed' }], skipDuplicates: true });
   } catch (error) {
     console.error('[ReadyMade] Could not write how a run ended:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Could not write how a run ended', error);
   }
 }
 
@@ -371,14 +374,27 @@ async function appIsOn(toolkit: string): Promise<boolean> {
   return (await resolveOnApp(toolkit)) !== null;
 }
 
-/** What a person is told when the month's spending stop holds a use back: plain words, and nothing was asked of the App. */
-export const APP_STOPPED_WORDS = 'Apps are resting right now: the month’s limit for using them has been reached. Nothing was done. Try again later.';
+/** Why the month's spending stop held a use back (lib/app-use-cap.ts). */
+export type AppStop = 'person' | 'month' | 'not_set';
+
+/**
+ * What a person is told when the month's spending stop holds a use back: which limit it was (their own share, the one everyone shares,
+ * or one nobody has set), when it comes back, that nothing was asked of the App, and what still works.
+ */
+export function appStoppedWords(why: AppStop, now: Date = new Date()): string {
+  const still = 'Still working: Apps you connected with your own key, and chat with me.';
+  if (why === 'not_set') return `Apps that Universe pays for aren’t set up yet, so nothing was done. ${still}`;
+  const name = (date: Date, options: Intl.DateTimeFormatOptions) => date.toLocaleDateString('en-GB', { ...options, timeZone: 'UTC' });
+  const month = name(now, { month: 'long' });
+  const used = why === 'person' ? `Your App allowance for ${month} is used up.` : `The App allowance everyone shares is used up for ${month}.`;
+  return `${used} It comes back on ${name(monthOf(now).end, { day: 'numeric', month: 'long' })}. Nothing was done. ${still}`;
+}
 
 /** What a person is told when the check of the limits could not be made (the books did not answer): not the limit's words, since no limit was reached. Nothing was done; asking again works. */
 export const APP_BUSY_WORDS = 'Apps are busy right now. Nothing was done. Try again in a moment.';
 
 /** The words for a use that was held back, by why: the limit's own, or "busy" when the check itself failed. */
-const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : APP_STOPPED_WORDS);
+const heldWords = (stopped: AppStop | 'busy'): string => (stopped === 'busy' ? APP_BUSY_WORDS : appStoppedWords(stopped));
 
 export type ReadyMadeLinkOutcome =
   | { status: 'done'; answer: LinkAnswer }
@@ -483,13 +499,14 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     return { status: 'done', answer: callParams ? await boundAppAnswer(answer, input.message.id, callParams.name, callParams.arguments) : answer };
   } catch (error) {
     console.error('[ReadyMade] Link failed:', error instanceof AdapterError ? error.message : error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Link failed', error);
     if (written) await recordOutcome(written.eventId, toolkit, written.provider, false);
     return { status: 'unavailable' };
   }
 }
 
 /** The answer of a link to a call that was held back: a tool result that says so (an error the Brick reads and tells the person), as the link itself would send one. */
-function stoppedAnswer(id: unknown, why: string): LinkAnswer {
+function stoppedAnswer(id: unknown, why: AppStop | 'busy'): LinkAnswer {
   const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: heldWords(why) }], isError: true } };
   return { status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify(body) };
 }
@@ -632,7 +649,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   }
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
-  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
+  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: appStoppedWords(written.stopped), stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {
@@ -641,7 +658,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     await recordOutcome(written.eventId, toolkit, written.provider, result.ok);
     return { status: 'done', ok: result.ok, data: result.data };
   } catch (error) {
-    if (error instanceof AdapterError) console.error('[ReadyMade] Provider failed:', error.message);
+    if (error instanceof AdapterError) { console.error('[ReadyMade] Provider failed:', error.message); reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Provider failed', error); }
     else console.error('[ReadyMade] Could not use:', error instanceof Error ? error.message : 'unknown');
     await recordOutcome(written.eventId, toolkit, written.provider, false);
     return { status: 'unavailable' };
@@ -736,6 +753,7 @@ export async function testReadyMade(connection: { id: string; source: string; se
     return { success: true, toolCount: names.length, toolNames: names, ...(incomplete ? { incomplete: true } : {}), status: lastStatus };
   } catch (error) {
     console.error('[ReadyMade] Test failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Test failed', error);
     return failed('The app could not be reached.');
   }
 }

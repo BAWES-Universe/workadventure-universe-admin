@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { isAppKey } from '@/lib/provider-apps/key';
 import { LOGO_HOST } from '@/lib/provider-apps/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * An App's logo, fetched by Orbit and given to the game from Orbit's own address, so the game never names or reaches the provider's host.
@@ -113,6 +114,7 @@ export async function logoResult(key: string, doFetch: Fetch = fetch): Promise<{
     if (url) logo = await download(url, doFetch);
   } catch (error) {
     console.error('[ProviderApps] Could not read a logo:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/provider-apps/logo', '[ProviderApps] Could not read a logo', error);
     return { logo: null, transient: true };
   }
   if (logo === TRANSIENT) return { logo: null, transient: true };

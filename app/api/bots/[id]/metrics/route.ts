@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { validateServiceToken } from '@/lib/service-tokens';
 import { botReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -157,6 +158,7 @@ export async function GET(
     }
 
     console.error('Error querying metrics:', error);
+    reportFailure('api/bots/[id]/metrics', 'Error querying metrics', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { corsHeaders } from '@/lib/cors';
 import { groupByBrick, whileNotPurged } from '@/lib/brick-purge-lock';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -201,6 +202,7 @@ export async function POST(request: NextRequest) {
           } catch (err) {
             // Log error but don't block response; one Brick's failure does not stop the others
             console.error('Error storing metrics:', err);
+            reportFailure('api/bots/metrics', 'Error storing metrics', err);
           }
         }
       })();
@@ -222,6 +224,7 @@ export async function POST(request: NextRequest) {
     // For other errors, still return success (fire-and-forget)
     // Log the error but don't fail the request
     console.error('Error in metrics endpoint:', error);
+    reportFailure('api/bots/metrics', 'Error in metrics endpoint', error);
     return NextResponse.json(
       { saved: 0 }, // Return success even on error (fire-and-forget)
       { headers: corsHeaders(request) }

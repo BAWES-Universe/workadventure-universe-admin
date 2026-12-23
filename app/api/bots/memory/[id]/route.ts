@@ -6,6 +6,7 @@ import { corsHeaders } from '@/lib/cors';
 import { saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -95,6 +96,7 @@ export async function GET(
       );
     }
     console.error('Error in GET /api/bots/memory/:botId:', error);
+    reportFailure('api/bots/memory/[id]', 'Error in GET /api/bots/memory/:botId', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }
@@ -256,6 +258,7 @@ export async function POST(
             } catch (err) {
               // Database error during lookup - log but continue as guest
               console.error(`Error looking up user (email/uuid: ${userUuid}):`, err);
+              reportFailure('api/bots/memory/[id]', 'Error looking up user (email/uuid: …)', err);
               finalIsGuest = true;
             }
           } else {
@@ -360,6 +363,7 @@ export async function POST(
             } catch (err) {
               // Database error during lookup - log but continue as guest
               console.error(`Error looking up user (email/uuid: ${body.userUuid}):`, err);
+              reportFailure('api/bots/memory/[id]', 'Error looking up user (email/uuid: …)', err);
               finalIsGuest = true;
             }
           } else {
@@ -438,6 +442,7 @@ export async function POST(
       } catch (err) {
         // Log error but don't block response (fire-and-forget)
         console.error('Error processing memory entries:', err);
+        reportFailure('api/bots/memory/[id]', 'Error processing memory entries', err);
       }
 
       // A Forget pressed while this save was running (#495): the check above was made before the first person was
@@ -447,6 +452,7 @@ export async function POST(
         await dropForgottenFrom(botId, written);
       } catch (err) {
         console.error('Error checking for a Forget after a memory save:', err instanceof Error ? err.message : 'unknown');
+        reportFailure('api/bots/memory/[id]', 'Error checking for a Forget after a memory save', err);
       }
     })();
 
@@ -471,6 +477,7 @@ export async function POST(
     }
 
     console.error('Error saving memory:', error);
+    reportFailure('api/bots/memory/[id]', 'Error saving memory', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

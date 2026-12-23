@@ -9,6 +9,7 @@ import { ensureFreshOAuthConfig } from '@/lib/mcp/oauth-refresh';
 import { testMcpConnection } from '@/lib/mcp/test-connection';
 import { corsHeaders } from '@/lib/cors';
 import { WITH_CONNECTION, effectiveServer } from '@/lib/app-connections';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -173,6 +174,7 @@ export async function POST(
       });
     } catch (dbError) {
       console.error('Failed to persist MCP test result:', dbError);
+      reportFailure('api/bots/[id]/mcp-servers/[serverId]/test', 'Failed to persist MCP test result', dbError);
       // Don't fail the request — the test already completed
     }
 
@@ -189,6 +191,7 @@ export async function POST(
       return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
     console.error('Error testing MCP server connection:', error);
+    reportFailure('api/bots/[id]/mcp-servers/[serverId]/test', 'Error testing MCP server connection', error);
     return NextResponse.json(
       { success: false, toolCount: 0, toolNames: [], error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

@@ -4,6 +4,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { allowKeyAttempt } from '@/lib/ai-key-models';
 import { checkAndRecord } from '@/lib/ai-key-health';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -35,6 +36,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return respond(request, result.ok ? { status: 'working' } : { status: 'down', message: result.message });
   } catch (error) {
     console.error('[AiKeys] Check failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/ai-keys/[id]/check', '[AiKeys] Check failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

@@ -4,6 +4,7 @@ import { getOAuthCallbackUrl, validateOAuthCallbackUrl } from '@/lib/oauth-callb
 import { resolve4, resolve6 } from 'dns/promises';
 import { corsHeaders } from '@/lib/cors';
 import { nameFromAddress } from '@/lib/mcp/app-names';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -605,6 +606,7 @@ export async function GET(request: NextRequest) {
     }, { headers: corsHeaders(request) });
   } catch (error) {
     console.error('[OAuthDiscover] Error:', error);
+    reportFailure('api/mcp/oauth-discover', '[OAuthDiscover] Error', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });
   }
 }

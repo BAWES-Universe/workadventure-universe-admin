@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import type { ComputerProvider } from '@/lib/computer-provider';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Where a job's computer browsed, kept for the owner to look at later (R06; build handoff v2 section 4: "every navigation and form post is
@@ -292,6 +293,7 @@ export async function noteHands(botId: string, by: 'brick' | 'person', now: Date
     await prisma.computerJobVisit.createMany({ data: jobs.map((job) => ({ jobId: job.id, kind: 'hands', at: now, by })) });
   } catch (error) {
     console.error('[Computer] Could not note who had the computer:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-visits', '[Computer] Could not note who had the computer', error);
   }
 }
 
@@ -327,6 +329,7 @@ export async function recordVisits(job: { id: string; startedAt: Date | null }, 
     return shaped.state;
   } catch (error) {
     console.error('[Computer] Could not read where a job’s computer browsed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-visits', '[Computer] Could not read where a job’s computer browsed', error);
     // Said whatever the state was: a job whose first stretch was kept `complete` and whose next read failed is no longer a complete record, and no row is deleted for saying so
     await prisma.computerJob.updateMany({ where: { id: job.id, OR: [{ visitsState: null }, { visitsState: { not: 'unread' } }] }, data: { visitsState: 'unread' } }).catch(() => undefined);
     return 'unread';

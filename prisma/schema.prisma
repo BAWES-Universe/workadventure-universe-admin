@@ -2054,7 +2054,13 @@ model BrickReportProblem {
   lastSeenAt  DateTime          @default(now()) @map("last_seen_at")
   notes       BrickReportNote[]
 
-  @@unique([kind, area, operation, failure])
+  // Empty on historical groups without a reason.
+  code        String @default("")
+  issue       String?
+  release     String?
+  liveAt      DateTime? @map("live_at")
+
+  @@unique([kind, area, operation, failure, code])
   @@index([state])
   @@map("brick_report_problems")
 }
@@ -2102,6 +2108,12 @@ model BrickReportNote {
   // The day (UTC) it was sent: a Brick sends at most so many a day
   day          DateTime            @db.Date
   createdAt    DateTime            @default(now()) @map("created_at")
+
+  code          String?
+  eventKey      String? @unique @map("event_key")
+  eventLease    DateTime? @map("event_lease")
+  sentryEventId String? @unique @map("sentry_event_id")
+  ownerHash     String? @map("owner_hash")
 
   @@unique([botId, ref])
   @@index([problemId, createdAt])
@@ -2385,6 +2397,10 @@ model BotsAiUsage {
   cost            Decimal? @db.Decimal(10, 4)
   latency         Int?
   error           Boolean  @default(false)
+  // Why a failed call failed, one word of lib/ai-failure.ts, and the model it was made on. Also on a counted reply whose follow-up call
+  // failed. Empty on calls that worked and on rows from before the bot server said, which have no cause saved.
+  errorReason     String?  @map("error_reason") @db.VarChar(24)
+  model           String?  @db.VarChar(100)
   timestamp       DateTime @default(now())
   // What a reply cost and how that was worked out (game #1173). Empty on rows from before it, which are the "old estimates".
   // Token counts never overlap: inputTokens is input that was neither read from nor written to a cache, outputTokens is
@@ -5400,6 +5416,15 @@ model ArtifactRender {
   @@map("artifact_renders")
 }
 
+// The transaction key is specific to one problem, release and owner. No address or message is persisted.
+model BrickReportNotice {
+  key String @id
+  lease DateTime
+  sentAt DateTime? @map("sent_at")
+
+  @@map("brick_report_notices")
+}
+
 // One private save. Delete triggers in the migration clean up both ends without
 // changing the shared User or Artifact model. Losing access alone keeps the row.
 model ArtifactStar {
@@ -5440,4 +5465,34 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// Uses a monthly limit turned away (lib/limit-stops.ts): one row a day for each person, Brick, product, item and reason, counted up.
+model LimitStop {
+  day      DateTime @db.Date
+  personId String   @map("person_id")
+  botId    String   @map("bot_id")
+  // apps (connected ready-made Apps) | speech (audio heard and voice spoken on Universe AI)
+  product  String   @db.VarChar(10)
+  // The App for apps; empty for speech
+  item     String   @db.VarChar(60)
+  // person (their own limit) | month (everyone's) | not_set (a limit is empty)
+  reason   String   @db.VarChar(10)
+  times    Int      @default(1)
+  lastAt   DateTime @map("last_at")
+
+  @@id([day, personId, botId, product, item, reason])
+  @@map("limit_stops")
+}
+
+// Where a person has moved an issue of the Issues page (lib/issues.ts). An issue with no row is New.
+model IssueCase {
+  key     String   @id @db.VarChar(160)
+  // working, fixed or not_a_problem
+  state   String   @db.VarChar(16)
+  // The GitHub issue opened for it
+  issue   String?  @db.VarChar(200)
+  stateAt DateTime @map("state_at")
+
+  @@map("issue_cases")
 }

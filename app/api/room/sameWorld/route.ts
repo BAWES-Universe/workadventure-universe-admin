@@ -3,6 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { parsePlayUri, buildPlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
 import type { ShortMapDescriptionList } from '@/types/workadventure';
+import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(request: NextRequest) {
   try {
@@ -70,6 +71,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error in /api/room/sameWorld:', error);
+    reportFailure('api/room/sameWorld', 'Error in /api/room/sameWorld', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
