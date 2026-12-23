@@ -11,7 +11,8 @@ import { claimFixNotice, acknowledgeFix } from '@/lib/report-delivery';
 import { forgetMySuggestion, mySuggestions, previewSuggestion, sendSuggestion, suggestionStatus, takeBackSuggestion } from '@/lib/brick-suggestions';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
-const tag = randomUUID().slice(0, 8);
+// Letters only: the tag is part of each title, and a run of digits is taken out of a suggestion as a number would be
+const tag = randomUUID().slice(0, 8).replace(/\d/g, (digit) => 'ghijklmnop'[Number(digit)]);
 const keyBefore = process.env.ENCRYPTION_KEY;
 let ownerId = '';
 let visitorId = '';
