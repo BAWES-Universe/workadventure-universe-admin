@@ -104,12 +104,13 @@ async function showToAccount(invitation: EmailInvitation): Promise<void> {
   // An address that reported an invitation hears nothing more, in the app either
   const opted = await prisma.emailOptOut.findUnique({ where: { emailHash: emailHash(invitation.email) } });
   if (opted && opted.source !== 'link') return;
-  const accounts = await prisma.user.findMany({
-    // The sign-in service's own spelling is kept on the account
-    where: { signInEmail: { equals: invitation.email, mode: 'insensitive' }, signInEmailVerified: true },
-    select: { id: true },
-    take: 2,
+  const found = await prisma.user.findMany({
+    // The sign-in service's own spelling is kept on the account. A case-blind match reads _ and % as wildcards, so
+    // they are escaped, and the address is compared again below.
+    where: { signInEmail: { equals: invitation.email.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' }, signInEmailVerified: true },
+    select: { id: true, signInEmail: true },
   });
+  const accounts = found.filter((user) => normalizeEmail(user.signInEmail ?? '') === invitation.email);
   // Two accounts with one checked address: neither is guessed at, and the link decides
   if (accounts.length !== 1) return;
   const taken = await prisma.emailInvitation.updateMany({

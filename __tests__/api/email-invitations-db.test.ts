@@ -255,6 +255,21 @@ run('invitations by email (real database)', () => {
     expect((await prisma.emailInvitation.findUniqueOrThrow({ where: { id: again.body.invitation.id } })).claimedByUserId).toBeNull();
   });
 
+  it('takes _ in an address as itself, never as any character', async () => {
+    const stranger = await prisma.user.create({
+      data: { uuid: `axb-${tag}`, email: address('axb'), name: 'axb', signInEmail: address('axb'), signInEmailVerified: true },
+    });
+    people.axb = stranger.id;
+    const other = await invited(address('a_b'));
+    expect((await prisma.emailInvitation.findUniqueOrThrow({ where: { id: other.id } })).claimedByUserId).toBeNull();
+    const owner = await prisma.user.create({
+      data: { uuid: `c_d-${tag}`, email: address('c_d'), name: 'c_d', signInEmail: address('C_D'), signInEmailVerified: true },
+    });
+    people.cd = owner.id;
+    const theirs = await invited(address('c_d'));
+    expect((await prisma.emailInvitation.findUniqueOrThrow({ where: { id: theirs.id } })).claimedByUserId).toBe(owner.id);
+  });
+
   it('writes on the row when something stops the email after the answer', async () => {
     mail.mockImplementation(async () => {
       throw new Error('no network');
