@@ -9,6 +9,7 @@ import { createBrick } from '@/lib/brick-create';
 import { LESSONS, tableIn } from '@/lib/brick-lessons/catalogue';
 import { claimLessonWork, forget, keptLessons, learn, lessonsOf, mayGoOn, offerFor, putBack, setLessonsBy, takeAnswer, testOf, told } from '@/lib/brick-lessons';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { credentialsForBot } from '@/lib/bot-ai-credentials';
 import { goalsRoom } from '@/lib/brick-items';
 import { whereIsBrick } from '@/lib/brick-visit';
 
@@ -346,25 +347,57 @@ run('Brick lessons', () => {
       expect((await claimLessonWork(later(2))).work!.done).toEqual({ before: [1], after: [] });
     });
 
-    it('waits while the Brick walks where its key is not lent', async () => {
+    // The test is its owner's: the bot server names them, so it runs on their own key and model wherever the Brick walks or lives
+    it.each([
+      ['its key is not lent', null],
+      ['the lend keeps it to another model', ['model-b']],
+    ])('carries on, on the owner’s key, where %s', async (_where, models) => {
       const work = await startOnOwnKey();
-      const there = { universeId: randomUUID() } as NonNullable<Awaited<ReturnType<typeof whereIsBrick>>>;
-      jest.mocked(whereIsBrick).mockResolvedValueOnce(there);
-      expect(await mayGoOn(brick, work.lessonId, work.lease)).toBe(false);
-      expect(await mayGoOn(brick, work.lessonId, work.lease)).toBe(true);
+      const universe = await prisma.universe.create({ data: { slug: `lesson-${tag}-${models ? 'kept' : 'unlent'}`, name: 'Elsewhere', ownerId } });
+      const there = { universeId: universe.id } as NonNullable<Awaited<ReturnType<typeof whereIsBrick>>>;
+      if (models) await prisma.aiKeyLend.create({ data: { providerId: ownKey, universeId: universe.id, models } });
+      jest.mocked(whereIsBrick).mockResolvedValue(there);
+      try {
+        expect(await mayGoOn(brick, work.lessonId, work.lease)).toBe(true);
+        expect(await credentialsForBot(brick, { asker: ownerUuid })).toMatchObject({ status: 200, body: { source: 'own-key', model: 'model-a' } });
+        await putBack(brick, work.lessonId, work.lease, false);
+        expect((await claimLessonWork(later(1))).work!.done).toEqual({ before: [1], after: [] });
+      } finally {
+        jest.mocked(whereIsBrick).mockImplementation(jest.requireActual('@/lib/brick-visit').whereIsBrick);
+        await prisma.universe.delete({ where: { id: universe.id } });
+      }
     });
 
-    it('waits while the lend where the Brick walks keeps it to another model', async () => {
-      const work = await startOnOwnKey();
-      const universe = await prisma.universe.create({ data: { slug: `lesson-${tag}`, name: 'Elsewhere', ownerId } });
-      const there = { universeId: universe.id } as NonNullable<Awaited<ReturnType<typeof whereIsBrick>>>;
-      await prisma.aiKeyLend.create({ data: { providerId: ownKey, universeId: universe.id, models: ['model-b'] } });
-      jest.mocked(whereIsBrick).mockResolvedValueOnce(there);
-      expect(await mayGoOn(brick, work.lessonId, work.lease)).toBe(false);
-      await prisma.aiKeyLend.updateMany({ where: { providerId: ownKey }, data: { models: ['model-a'] } });
-      jest.mocked(whereIsBrick).mockResolvedValueOnce(there);
-      expect(await mayGoOn(brick, work.lessonId, work.lease)).toBe(true);
-      await prisma.universe.delete({ where: { id: universe.id } });
+    it.each(['universe-ai', 'stop'])('does not say it is testing while the key is down (%s)', async (ifDown) => {
+      expect((await lessonsOf(brick)).lessons[0].aiWaiting).toBeUndefined();
+      await setKey({ downSince: new Date(), ifDown });
+      expect((await lessonsOf(brick)).lessons[0]).toMatchObject({ status: 'wanted', aiWaiting: true });
+      expect((await lessonsOf(brick)).lessons[0].waiting).toBeUndefined();
     });
+  });
+
+  describe('a server provider switched off', () => {
+    const serverRef = `server-lesson-${tag}`;
+    beforeAll(async () => {
+      await prisma.botsAiProvider.create({ data: { providerId: serverRef, name: 'Server AI', type: 'openai', enabled: false, model: 'model-s' } });
+    });
+    afterAll(async () => {
+      await prisma.botsAiProvider.delete({ where: { providerId: serverRef } });
+    });
+
+    it('fails after the usual tries, and the owner is told', async () => {
+      await prisma.brickLesson.deleteMany({ where: { botId: brick } });
+      await prisma.bot.update({ where: { id: brick }, data: { aiProviderRef: serverRef } });
+      await learn(brick, 'look_things_up');
+      expect((await lessonsOf(brick)).lessons[0]).toMatchObject({ status: 'wanted', aiWaiting: true });
+      for (let tries = 1; tries <= 3; tries += 1) {
+        const { work, tell } = await claimLessonWork(later(tries));
+        expect([work, tell]).toEqual([null, []]);
+        expect(await prisma.brickLesson.findFirst({ where: { botId: brick } })).toMatchObject({ status: 'wanted', attempts: tries });
+      }
+      expect((await claimLessonWork(later(4))).tell).toMatchObject([{ botId: brick, status: 'failed' }]);
+      expect((await lessonsOf(brick)).lessons[0]).toMatchObject({ status: 'failed' });
+    });
+
   });
 });

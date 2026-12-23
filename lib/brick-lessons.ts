@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { LESSONS, SCHOOL, lessonById, type Lesson, type LessonUse, type Words } from '@/lib/brick-lessons/catalogue';
 import { goalsRoom } from '@/lib/brick-items';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { answersOnItsOwnAi } from '@/lib/bot-ai-credentials';
+import { ownAiState } from '@/lib/bot-ai-credentials';
 import { windowStart } from '@/lib/reply-limits';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 
@@ -38,6 +38,8 @@ export interface LessonCard {
   total: number;
   /** A lesson that was asked for and waits for its owner's usage for goals and tasks to be back. */
   waiting?: boolean;
+  /** A lesson that was asked for and waits for the Brick's AI (its key is down, say): no test is being taken. */
+  aiWaiting?: boolean;
 }
 
 const cardOf = (lesson: Lesson, row?: { status: string; before: number | null; after: number | null }): LessonCard => ({
@@ -58,12 +60,15 @@ export async function lessonsOf(botId: string, now: Date = new Date()): Promise<
     prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: { lessonsBy: true, ownerId: true, aiProviderRef: true } }),
     prisma.brickLesson.findMany({ where: { botId } }),
   ]);
-  const waiting = rows.some((row) => open(row.status)) && !!bot.ownerId && !!bot.aiProviderRef && !(await mayUse(bot, now));
+  const pending = rows.some((row) => open(row.status)) && !!bot.ownerId;
+  const aiWaiting = pending && (await ownAiState(botId)) !== 'ready';
+  const waiting = pending && !aiWaiting && !(await mayUse(bot, now));
   return {
     by: bot.lessonsBy === 'itself' ? 'itself' : 'ask',
     lessons: LESSONS.map((lesson) => {
       const card = cardOf(lesson, rows.find((row) => row.lessonId === lesson.id));
-      return waiting && open(card.status) ? { ...card, waiting } : card;
+      if (!open(card.status)) return card;
+      return { ...card, ...(waiting ? { waiting } : {}), ...(aiWaiting ? { aiWaiting } : {}) };
     }),
   };
 }
@@ -240,9 +245,11 @@ async function claimTest(now: Date): Promise<LessonWork | null> {
       await prisma.brickLesson.updateMany({ where: asRead, data: { status: 'failed', lease: null, claimedUntil: null, toldAt: null } });
       continue;
     }
-    // Nor while its own AI is not what would answer: the test waits for it
-    if (!(await mayUse(row.bot, now)) || !(await answersOnItsOwnAi(row.botId))) {
-      await prisma.brickLesson.updateMany({ where: asRead, data: { status: 'wanted', claimedUntil: new Date(now.getTime() + WAIT_MS) } });
+    // Nor while its own AI is not what would answer, or its usage has no room: the test waits. An AI that waiting does not
+    // bring back counts as a try each time, so after the usual ones the test fails and its owner is told
+    const ai = await ownAiState(row.botId);
+    if (ai !== 'ready' || !(await mayUse(row.bot, now))) {
+      await prisma.brickLesson.updateMany({ where: asRead, data: { status: 'wanted', claimedUntil: new Date(now.getTime() + WAIT_MS), ...(ai === 'gone' ? { attempts: { increment: 1 } } : {}) } });
       continue;
     }
     const lease = randomUUID();
@@ -305,7 +312,7 @@ const held = (botId: string, lessonId: string, lease: string) => ({ botId, lesso
 
 /**
  * Asked before each model call: a test whose lesson was forgotten, whose Brick was switched off or given another AI or model, whose
- * AI is being stood in for (its key is down, say) or whose usage ran out stops. Both rounds are asked on one AI and model: another
+ * AI cannot answer its owner (its key is down, say) or whose usage ran out stops. Both rounds are asked on one AI and model: another
  * one starts the test again, and a key that is down is waited for. A yes
  * holds the test for this server a while longer. A question already `begun` is finished without asking about usage again: stopping
  * in its middle would pay for calls and keep no answer (a question takes three calls at most).
@@ -317,7 +324,7 @@ export async function mayGoOn(botId: string, lessonId: string, lease: string, be
   });
   const saved = row?.results as unknown as SoFar | undefined;
   if (!row || !saved || saved.ai !== row.bot.aiProviderRef || saved.rev !== row.bot.aiAssignmentRev) return false;
-  if (!(await answersOnItsOwnAi(botId)) || !(begun || (await mayUse(row.bot, now)))) return false;
+  if ((await ownAiState(botId)) !== 'ready' || !(begun || (await mayUse(row.bot, now)))) return false;
   const { count } = await prisma.brickLesson.updateMany({ where: held(botId, lessonId, lease), data: { claimedUntil: new Date(now.getTime() + LEASE_MS) } });
   if (count) await countFrom(row.bot, now);
   return count > 0;

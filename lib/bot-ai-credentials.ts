@@ -158,20 +158,18 @@ export async function credentialsForBot(botId: string, options: { asker?: string
 }
 
 /**
- * Whether a call for this Brick that names nobody (a lesson's test) is answered now by the AI and model the Brick is set to. Not while
- * Universe AI stands in for its key (the key is down, or the Brick walks where the key is not lent), while it rests, or while the lend
- * where it walks keeps it to another model. A Down key is checked again here, as for a reply.
+ * Whether the AI and model the Brick is set to answer its owner now, for a test that is the owner's own (a lesson's). The bot server names
+ * the owner when it asks for it (`asker`), so where the Brick walks or lives changes nothing: the lend of a key is about other people.
+ * `waits`: not now (the key is down, say) and it can come back; a Down key is checked again here, as for a reply. `gone`: waiting mends
+ * nothing (Orbit answers 400 or 404: no AI, a server provider switched off or removed).
  */
-export async function answersOnItsOwnAi(botId: string): Promise<boolean> {
+export async function ownAiState(botId: string): Promise<'ready' | 'waits' | 'gone'> {
   const bot = await loadBot(botId);
-  if (!bot?.aiProviderRef) return false;
-  if (bot.aiProviderRef === UNIVERSE_AI_REF) return true;
-  const here = bot.roomId === null ? await whereIsBrick(bot.id, null) : null;
-  const answer = await mainCredentials(bot, here ? { universeId: here.universeId } : null);
-  if (answer.status !== 200 || answer.body.source === 'resting' || answer.body.source === 'universe-ai') return false;
-  if (!here) return true;
-  const atHome = await mainCredentials(bot);
-  return atHome.status === 200 && atHome.body.source !== 'resting' && atHome.body.model === answer.body.model;
+  if (!bot?.aiProviderRef) return 'gone';
+  if (bot.aiProviderRef === UNIVERSE_AI_REF) return 'ready';
+  const answer = await mainCredentials(bot);
+  if (answer.status !== 200) return answer.status === 400 || answer.status === 404 ? 'gone' : 'waits';
+  return answer.body.source === 'resting' || answer.body.source === 'universe-ai' ? 'waits' : 'ready';
 }
 
 /** The bot's limits (#666) on the provider it was given: the key's own on a person's key, Universe AI's on anything else. */
