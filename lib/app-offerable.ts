@@ -169,7 +169,8 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     const theirs = theirConnection(ownWays.get(app.key), byToolkit.get(app.key), byCatalogKey.get(app.key));
     if (!theirs && alreadyAdded(app, true)) continue;
     const state = view(theirs);
-    const ownSignIn = state.connected ? undefined : ownSignInWords(ownWays.get(app.key));
+    // A ready-made sign-in they finished and lost is made again the ready-made way, so nothing is said of the App's own sign-in
+    const ownSignIn = state.connected || byToolkit.get(app.key)?.providerConfirmedAt ? undefined : ownSignInWords(ownWays.get(app.key));
     out.push({ key: app.key, name: app.name, blurb: '', kind: 'readyMade', ...state, ...(ownSignIn ? { ownSignIn } : {}) });
   }
   return out;

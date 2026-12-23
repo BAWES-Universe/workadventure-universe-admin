@@ -91,6 +91,8 @@ export async function mineFor(ownerId: string, keys: readonly string[]): Promise
   for (const key of keys) {
     const theirs = theirConnection(own.get(key), byToolkit.get(key), byKey.get(key));
     if (theirs) connections.set(key, theirs.id);
+    // A ready-made sign-in they finished stays theirs, lost or not: connecting goes that way again, so nothing is said of the App's own
+    if (byToolkit.get(key)?.providerConfirmedAt) own.delete(key);
   }
   return { connections, asked: new Set(asks.map((row) => row.appKey)), own };
 }
@@ -233,14 +235,15 @@ export async function directoryGroups(ownerId: string): Promise<{ total: number;
  * The short list older game clients ask for: Apps that connect with one tap or with nothing (and ones a super admin gave a sign-in setup of
  * their own), plus every App the person has connected themselves whatever its way in. Apps a super admin turned off are left out, and an
  * App a super admin added by hand (the provider does not list it) is there under the name given.
- * An App with its own sign-in on is left out until they have a ready-made connection of it: this list connects with one tap, and where
- * that sign-in goes is said on the App's own page first.
+ * An App with its own sign-in on is left out until they have finished a ready-made sign-in of it: this list connects with one tap, and where
+ * the App's own sign-in goes is said on the App's own page first.
  */
 export async function connectableForPerson(ownerId: string): Promise<{ key: string; name: string; connectionId: string | null }[]> {
   await ensureProviderApps(25_000);
   const overrides = await readOverrides();
   const withSetup = [...overrides].filter(([, override]) => override.authConfigId && override.enabled !== false).map(([key]) => key);
-  const mineRows = await prisma.appConnection.findMany({ where: { ownerId, providerToolkit: { not: null } }, select: { id: true, providerToolkit: true } });
+  const mineRows = await prisma.appConnection.findMany({ where: { ownerId, providerToolkit: { not: null } }, select: { id: true, providerToolkit: true, providerConfirmedAt: true } });
+  const signedInReadyMade = new Set(mineRows.flatMap((row) => (row.providerToolkit && row.providerConfirmedAt ? [row.providerToolkit] : [])));
   const connections = new Map(mineRows.flatMap((row) => (row.providerToolkit ? [[row.providerToolkit, row.id] as const] : [])));
   const own = [...connections.keys()];
   const rows = await prisma.providerApp.findMany({
@@ -257,7 +260,7 @@ export async function connectableForPerson(ownerId: string): Promise<{ key: stri
   for (const [key, listedName] of found) {
     const override = overrides.get(key);
     if (override?.enabled === false) continue;
-    if (ownOn.has(key) && !connections.has(key)) continue;
+    if (ownOn.has(key) && !signedInReadyMade.has(key)) continue;
     apps.push({ key, name: override?.name ?? listedName, connectionId: connections.get(key) ?? null });
   }
   return apps.sort((a, b) => a.name.localeCompare(b.name));

@@ -28,6 +28,7 @@ import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
 import { pauseCapability, resumeCapability } from '@/lib/capability-pause';
 import { listReadyMadeForPerson } from '@/lib/app-adapter/ready-made';
 import { GET as startSignIn } from '@/app/api/me/apps/[connectionId]/sign-in/route';
+import { GET as startBrickSignIn } from '@/app/api/bots/[id]/mcp-servers/[serverId]/oauth/start/route';
 import { createBrick } from '@/lib/brick-create';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -308,6 +309,34 @@ run('an App with its own sign-in, in a real database', () => {
     const started = await (await startSignIn(request(`/api/me/apps/${made}/sign-in`), params({ connectionId: made }))).json();
     expect(new URL(started.authorizeUrl).searchParams.get('resource')).toBe(moved);
     expect(await prisma.appConnection.findUnique({ where: { id: made } })).toMatchObject({ serverUrl: moved });
+  });
+
+  it('signs in again from a Brick’s own page at the address as it is now', async () => {
+    setAdapterForTests(adapter());
+    await turnOn();
+    const made = (await connect()).body.id!;
+    await signedIn(made);
+    const grant = (await grantToBrick(sara, made, brick))!;
+    await prisma.appConnection.update({ where: { id: made }, data: { signInLostAt: new Date() } });
+    const moved = `https://mcp2.${tag}.example/mcp`;
+    expect((await save({ on: true, serverUrl: moved })).status).toBe(200);
+    asSara();
+    const started = await (await startBrickSignIn(request(`/api/bots/${brick}/mcp-servers/${grant.id}/oauth/start`), params({ id: brick, serverId: grant.id }))).json();
+    expect(new URL(started.authorizeUrl).searchParams.get('resource')).toBe(moved);
+    expect(await prisma.appConnection.findUnique({ where: { id: made } })).toMatchObject({ serverUrl: moved });
+  });
+
+  it('says nothing of its own sign-in to a person whose ready-made one was lost, since that is made again the ready-made way', async () => {
+    setAdapterForTests(adapter());
+    const old = await createConnection(sara, { name: 'Attio', serverUrl: 'https://ready.example/mcp', authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: KEY, providerAccountId: `ca_${tag}`, connectKind: 'key' });
+    await prisma.appConnection.update({ where: { id: old.id }, data: { providerConfirmedAt: new Date(), signInLostAt: new Date() } });
+    await turnOn();
+    const shown = await page();
+    expect(shown).toMatchObject({ connect: 'key', connectionId: old.id });
+    expect(shown.ownSignIn).toBeUndefined();
+    const offer = (await offerableForBrick(brick, `sara-${tag}`, `attio ${tag}`))!.find((app) => app.key === KEY);
+    expect(offer).toMatchObject({ connectionId: old.id, connected: false });
+    expect(offer?.ownSignIn).toBeUndefined();
   });
 
   it('counts an older ready-made sign-in finished late before offering its own', async () => {
