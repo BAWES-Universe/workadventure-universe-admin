@@ -12,6 +12,7 @@ import { claimVoiceKeyTry, healthOf, tryIsDue } from '@/lib/voice-key-health';
 import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits, servedVoiceLimits } from '@/lib/voice-limits';
 import { isBrick } from '@/lib/brick';
+import { companyOf } from '@/lib/decisions/companies';
 import { LISTENING_KEY_LIMITS, SPEAKING_KEY_LIMITS, readVoiceKeyLimits, savedVoiceKeyLimits } from '@/lib/voice-limit-values';
 
 /**
@@ -275,6 +276,17 @@ const revisionView = (row: { number: number; profile: Prisma.JsonValue; note: st
   publishedAt: row.publishedAt,
 });
 
+/** The name of the company whose model checks who a spoken line is for, or null when no voice check is in use. */
+async function voiceCheckCompany(): Promise<string | null> {
+  const slot = await prisma.decisionSlot.findUnique({ where: { slot: 'voice-check' }, select: { liveRevisionId: true } });
+  if (!slot?.liveRevisionId) return null;
+  const revision = await prisma.decisionRevision.findUnique({ where: { id: slot.liveRevisionId }, select: { providerId: true } });
+  const connection = revision && (await prisma.decisionConnection.findUnique({ where: { id: revision.providerId }, select: { company: true, url: true } }));
+  if (!connection) return null;
+  // Your own server has no brand name: its host is what the words go to
+  return companyOf(connection.company)?.name || new URL(connection.url).host;
+}
+
 /** Everything a person managing the bot sees of its voice. */
 export async function readBotVoice(botId: string) {
   const bot = await prisma.bot.findUnique({
@@ -282,6 +294,7 @@ export async function readBotVoice(botId: string) {
     select: {
       voiceEnabled: true,
       voiceRevision: true,
+      voiceSideTalkCheck: true,
       createdById: true,
       ownerId: true,
       roomId: true,
@@ -309,6 +322,8 @@ export async function readBotVoice(botId: string) {
   const parsed = speaking ? voiceProfileSchema.safeParse(speaking.profile) : null;
   return {
     enabled: bot.voiceEnabled,
+    // "Check who I'm talking to", and who the words would go to: the company of the voice check in use now (null: none is in use)
+    sideTalk: { check: bot.voiceSideTalkCheck, company: await voiceCheckCompany() },
     universeAllows: room ? room.world.universe.allowVoiceBots : true,
     ...(await payersOf(parsed?.success ? parsed.data : null)),
     serverProviderIds: await serverProvidersIn(parsed?.success ? parsed.data : null),
@@ -419,6 +434,17 @@ export async function setBotVoiceEnabled(botId: string, enabled: boolean) {
   return readBotVoice(botId);
 }
 
+/**
+ * The Brick's one choice about side talk: answer everything, or check who the speaker is talking to. Choosing the check needs a voice
+ * check in use (nothing to choose otherwise); answering everything always works.
+ */
+export async function setBotVoiceSideTalk(botId: string, check: boolean) {
+  await homeOf(botId);
+  if (check && !(await voiceCheckCompany())) throw new BotSettingsError(409, 'There is no voice check to use yet');
+  await prisma.bot.update({ where: { id: botId }, data: { voiceSideTalkCheck: check }, select: { id: true } });
+  return readBotVoice(botId);
+}
+
 export type VoiceOffReason = 'off' | 'universe' | 'no-profile' | 'provider' | 'key-down';
 
 // "key-down" has no line: it never stops voice being turned on, it only keeps the bot in text for now
@@ -448,6 +474,7 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
     select: {
       voiceEnabled: true,
       voiceRevision: true,
+      voiceSideTalkCheck: true,
       createdById: true,
       ownerId: true,
       roomId: true,
@@ -465,6 +492,8 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
   ) => ({
     speaks: reason === null,
     reason,
+    // Whether the bot server asks Orbit (POST /api/voice/addressed) before sending a line spoken in a group
+    sideTalkCheck: bot.voiceSideTalkCheck,
     ...(await payersOf(profile)),
     revision,
     profile,
