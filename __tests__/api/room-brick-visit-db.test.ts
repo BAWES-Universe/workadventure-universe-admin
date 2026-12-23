@@ -428,6 +428,27 @@ run('a room’s Brick visits another place, in a real database', () => {
       }
     });
 
+    it('tells another world it is asked again even when the ask here is refused', async () => {
+      const second = await prisma.world.create({ data: { universeId: away.universeId, slug: `annex-${tag}`, name: 'Annex' } });
+      await prisma.room.create({ data: { worldId: second.id, slug: 'lobby', name: 'Lobby' } });
+      try {
+        // It has a yes here, and a no that is still fresh in the other world of the same universe
+        await take(away.roomUrl);
+        const made = await record(away.universeId);
+        await prisma.roomVisitPermit.create({ data: { botId: made.id, worldId: second.id, state: 'no', askedAt: new Date(), answeredAt: new Date() } });
+        await prisma.userNotice.deleteMany({ where: { userId: host.id } });
+        await prisma.bot.update({ where: { id: halaId }, data: { name: 'Hala Official' } });
+        as(sara);
+        const refused = await tap(`${BASE}/@/away-${tag}/annex-${tag}/lobby`);
+        expect(refused.status).toBe(429);
+        expect(await refused.json()).toMatchObject({ reason: 'wait' });
+        expect(await notices(host)).toEqual(['Hala Official asks to visit HQ (away place)']);
+      } finally {
+        await prisma.bot.update({ where: { id: halaId }, data: { name: 'Hala' } });
+        await prisma.world.delete({ where: { id: second.id } });
+      }
+    });
+
     it('takes it off the map while a change of its words waits, and says the world here was asked only when it was', async () => {
       await take(away.roomUrl);
       as(sara);

@@ -313,8 +313,8 @@ export async function startRoomBrickVisit(homeId: string, userId: string, roomUr
     | { kind: 'visiting'; recordId: string; answered: string | null; again: string[] }
     | { kind: 'asked'; recordId: string; tellAt: Date | null; again: string[] }
     | { kind: 'out' | 'not_found' }
-    | { kind: 'wait'; retryAt: Date }
-    | { kind: 'too_many' };
+    | { kind: 'wait'; recordId: string; retryAt: Date; again: string[] }
+    | { kind: 'too_many'; recordId: string; again: string[] };
   // The same person taking two Bricks at the same moment: one loses the race to add their one visit, and tries once more
   let done: Done;
   for (let attempt = 0; ; attempt++) {
@@ -336,12 +336,12 @@ export async function startRoomBrickVisit(homeId: string, userId: string, roomUr
             // One question at a time: asked again while it waits, the host is not told twice
             if (permit?.state === 'asked' && !(stale && permit.askedById === waiting!.askedById)) return { kind: 'asked', recordId: record.id, tellAt: null, again };
             if ((permit?.state === 'no' || permit?.state === 'home') && permit.answeredAt && now.getTime() - permit.answeredAt.getTime() < waitMs) {
-              return { kind: 'wait', retryAt: new Date(permit.answeredAt.getTime() + waitMs) };
+              return { kind: 'wait', recordId: record.id, retryAt: new Date(permit.answeredAt.getTime() + waitMs), again };
             }
             // Taken back and asked again the same day: the question the hosts already have waits again, and counts once
             const reopened = permit?.state === 'gone' && now.getTime() - permit.askedAt.getTime() < DAY_MS;
             const askedAt = reopened ? permit!.askedAt : now;
-            if (!reopened && !(await countAsk(tx, userId, limits.visitAsksPerDay, now))) return { kind: 'too_many' };
+            if (!reopened && !(await countAsk(tx, userId, limits.visitAsksPerDay, now))) return { kind: 'too_many', recordId: record.id, again };
             const asked = { state: 'asked', askedById: userId, askedAt, answeredById: null, answeredAt: null };
             await tx.roomVisitPermit.upsert({ where: key, create: { botId: record.id, worldId, ...asked }, update: asked });
             return { kind: 'asked', recordId: record.id, tellAt: askedAt, again };
@@ -359,7 +359,8 @@ export async function startRoomBrickVisit(homeId: string, userId: string, roomUr
       if (attempt >= 2 || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
     }
   }
-  if (done.kind === 'asked' || done.kind === 'visiting') await tellAskedAgain(done.again.filter((id) => id !== worldId), done.recordId, userId, home.name, now);
+  // A new name or look asks the other worlds again even when this one refuses the ask: they are told either way
+  if ('again' in done) await tellAskedAgain(done.again.filter((id) => id !== worldId), done.recordId, userId, home.name, now);
   if (done.kind === 'asked') {
     // Asked again just now because of its name or look: its hosts are told of that too
     const tellAt = done.again.includes(worldId) ? now : done.tellAt;
