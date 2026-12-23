@@ -5,7 +5,6 @@ import { computerTimeInBooks, providerFor } from '@/lib/computer';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { coldHoldKey, coldProofPendingKey, deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
-import { BOT_FILES_DELETE_LOCK } from '@/lib/bot-privacy';
 import { clearBrickRefusals, KeyMoved, lockKeysOfRun, whileKeyMoves } from '@/lib/ai-key-refusals';
 import { sentCopiesOf } from '@/lib/brick-files';
 
@@ -69,8 +68,6 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       // Alone against every save a bot server makes for this Brick: one that began first is finished before this goes on (and its rows are
       // deleted below), one that comes after waits for the marker written below and then finds it
       await lockPurgeAlone(tx, id);
-      // Alone against a bot delete that shares a stored file with this Brick
-      await tx.$executeRaw(BOT_FILES_DELETE_LOCK);
       // A key edit takes its key's row and then its Bricks' rows: the keys holding this Brick's run are taken first, before the Brick's row goes below,
       // in the same order, so a purge and an edit of its key never wait on each other
       const owner = (await tx.bot.findFirst({ where, select: { ownerId: true } }))?.ownerId ?? undefined;
