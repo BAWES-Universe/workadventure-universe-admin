@@ -263,12 +263,14 @@ export async function resolveWorkAction(tx: Tx, id: string, now: Date, outcome: 
 const isOutcome = (s: string): s is WorkNotice['status'] => s === 'answered' || s === 'stopped' || s === 'ended';
 
 async function noticeFor(tx: Tx, row: Card): Promise<WorkNotice | null> {
-  const { id, claim, fromId, matrixUserId, roomId, status, answer, reason, effects } = row;
+  const { id, claim, fromId, matrixUserId, roomId, status, answer, reason, effects, toName, ask } = row;
   if (!claim || row.deliveredAt || !isOutcome(status)) return null;
   const available = await privatePeers(tx, row.ownerId, fromId, { id: row.toId });
   if (!available && !await privateStarter(tx, row.ownerId, fromId)) return null;
-  if (!await currentOwner(tx, row)) return null;
-  const destination = { id, claim, fromId, matrixUserId, roomId, effects };
+  const owner = await currentOwner(tx, row);
+  if (!owner) return null;
+  // The name and the request word the end line; the owner's own id is what the chat's memory is kept under.
+  const destination = { id, claim, fromId, matrixUserId, roomId, effects, userId: owner.uuid, toName, ask };
   if (!available && status === 'answered') return { ...destination, status: 'ended', reason: 'access', answer: null };
   return { ...destination, status, answer, reason };
 }

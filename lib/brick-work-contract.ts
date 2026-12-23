@@ -37,6 +37,7 @@ export type WorkRun = {
 };
 export type WorkNotice = {
   id: string; claim: string; fromId: string; roomId: string; matrixUserId: string;
+  userId: string; toName: string; ask: string;
   status: 'answered' | 'ended' | 'stopped'; answer: string | null; reason: string | null; effects: string[];
 };
 export { route as workRouteSchema };
