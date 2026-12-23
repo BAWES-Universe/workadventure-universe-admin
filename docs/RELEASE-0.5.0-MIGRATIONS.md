@@ -431,7 +431,8 @@ Five new tables and two nullable columns (`users.sessions_ended_at`, `bans.sign_
 Before the release:
 
 - Add the redirect address `<Orbit's address>/api/me/account/confirm/callback` to Orbit's application at the identity provider. Without it, signing in again fails and neither step can be taken.
-- Set `POSTHOG_PERSONAL_API_KEY` and `POSTHOG_PROJECT_ID` on Orbit. Without them an erased account's PostHog record stays listed as failing (GET `/api/admin/account-deletions`) until they are set.
+- Required, not optional: set `POSTHOG_PERSONAL_API_KEY` and `POSTHOG_PROJECT_ID` on Orbit. Without both, an erased account is never erased at PostHog, and the ids still to erase (which include the person's sign-in email) stay in `account_cleanups`, listed as failing (GET `/api/admin/account-deletions`), until they are set.
+- Try one real sign-in on dev first: with `prompt=login` the provider must ask again, the ID token must carry `auth_time`, and its `sub` must be the account's `uuid`; the same once through each outside sign-in. Without `auth_time` nobody can download or delete.
 
 After restoring a database backup, run `sh scripts/reapply-erasures.sh`: accounts erased since the backup are erased again.
 

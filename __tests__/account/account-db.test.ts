@@ -6,8 +6,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
+import { NextRequest } from 'next/server';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn(), captureMessage: jest.fn() }));
+jest.mock('@/lib/oidc', () => ({ authenticateRequest: jest.fn(), getOidcConfig: jest.fn() }));
 jest.mock('@/lib/artifact-storage', () => {
   const stored = new Map<string, Uint8Array>();
   return {
@@ -43,6 +45,13 @@ import { claimBans } from '@/lib/account/bans';
 import { ACCOUNT_DATA } from '@/lib/account/registry';
 import { seal } from '@/lib/workbench/store';
 import * as storage from '@/lib/artifact-storage';
+import { authenticateRequest } from '@/lib/oidc';
+import { sessionStore } from '@/lib/session-store';
+import { reserveRoom } from '@/lib/meter-allowance';
+import { GET as roomAccess } from '@/app/api/room/access/route';
+import { GET as bootstrap } from '@/app/api/admin/bootstrap/route';
+import { GET as myAccount } from '@/app/api/me/account/route';
+import { GET as stuck } from '@/app/api/admin/account-deletions/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const stored = (storage as unknown as { stored: Map<string, Uint8Array> }).stored;
@@ -160,6 +169,10 @@ async function seed() {
 
   await prisma.botFile.create({ data: { botId: roomBot.id, number: 1, ownerId: leaver.id, personRef: leaver.uuid, source: 'person', kind: 'image', name: 'cat.png', chatKind: 'dm', chatRef: chat, bucket: 'chat', fileId: `cat-${tag}`, seenBy: [leaver.uuid] } });
   await prisma.botFile.create({ data: { botId: roomBot.id, number: 2, ownerId: other.id, personRef: other.uuid, source: 'person', kind: 'image', name: 'dog.png', chatKind: 'nearby', chatRef: 'bubble', bucket: 'chat', fileId: `dog-${tag}`, seenBy: [other.uuid, leaver.uuid] } });
+
+  // Sent where others saw it, and one a Brick made for them in their own chat with it
+  await prisma.botFile.create({ data: { botId: roomBot.id, number: 3, ownerId: leaver.id, personRef: leaver.uuid, source: 'person', kind: 'image', name: 'tree.png', chatKind: 'nearby', chatRef: 'bubble', bucket: 'chat', fileId: `tree-${tag}`, seenBy: [leaver.uuid, other.uuid] } });
+  await prisma.botFile.create({ data: { botId: roomBot.id, number: 4, ownerId: leaver.id, personRef: leaver.uuid, source: 'bot', kind: 'document', name: 'plan.pdf', chatKind: 'dm', chatRef: chat, bucket: 'chat', fileId: `plan-${tag}`, seenBy: [leaver.uuid] } });
 
   const artifact = await prisma.artifact.create({ data: { ownerId: leaver.id, makerBotId: brick.id, makerName: 'My Brick', title: 'My page', kind: 'page' } });
   const fileKey = `artifacts/${artifact.id}/1/index-${tag}.html`;
@@ -317,5 +330,92 @@ run('a person’s data file and account deletion', () => {
     expect(await keepAccount(s.leaver.id)).toBe(false);
     expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 1000))).toBe('erased');
     expect(await prisma.user.findUnique({ where: { id: s.leaver.id } })).toBeNull();
+  });
+
+  const removed = async (tag: string) =>
+    (await prisma.botFileRemoval.findMany({ where: { fileId: { endsWith: tag } }, select: { fileId: true } })).map((row) => row.fileId.split('-')[0]).sort();
+  const longAgo = () => new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+  const signedIn = async (user: { id: string; uuid: string; email: string | null }, path: string) => {
+    const { sessionId } = await sessionStore.createSession({ userId: user.id, uuid: user.uuid, email: user.email, name: null, tags: [] });
+    return new NextRequest(`http://localhost:3333${path}`, { headers: { authorization: `Bearer ${sessionId}` } });
+  };
+
+  it('takes private files always, and files others saw only when they chose erase', async () => {
+    for (const [messages, gone] of [['keep', ['cat', 'plan']], ['erase', ['cat', 'plan', 'tree']]] as const) {
+      const s = await seed();
+      await requestDeletion(s.leaver.id, messages, longAgo());
+      expect(await eraseAccount(s.leaver.id)).toBe('erased');
+      expect([messages, await removed(s.tag)]).toEqual([messages, [...gone]]);
+      // Only the other person's own file keeps its row
+      expect(await prisma.botFile.count({ where: { botId: s.roomBot.id } })).toBe(1);
+    }
+  });
+
+  it('asks PostHog to erase them under every name it may have, in the region the events go to', async () => {
+    const s = await seed();
+    const calls = global.fetch as unknown as jest.Mock;
+    calls.mockClear();
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    await eraseAccount(s.leaver.id);
+    await runCleanups();
+    const asked = calls.mock.calls.filter(([url]) => String(url).includes('bulk_delete')).map(([url, init]) => ({ url: String(url), ids: JSON.parse((init as RequestInit).body as string).distinct_ids as string[] }));
+    const mine = asked.find((call) => call.ids.includes(s.leaver.id))!;
+    expect(mine.url.startsWith('https://eu.posthog.com/api/projects/1/')).toBe(true);
+    expect(mine.ids).toEqual(expect.arrayContaining([s.email, s.leaver.uuid]));
+  });
+
+  it('closes the game and the shell to an account that is leaving, also to a session made before', async () => {
+    const s = await seed();
+    process.env.ADMIN_API_TOKEN = 'admin-token';
+    (authenticateRequest as jest.Mock).mockResolvedValue({ isAuthenticated: true, identifier: s.leaver.uuid, email: s.email, name: s.name });
+    const playUri = encodeURIComponent(`https://play.test/@/u-theirs-${s.tag}/w/r`);
+    const enter = () => roomAccess(new NextRequest(`http://localhost:3333/api/room/access?userIdentifier=${s.leaver.uuid}&playUri=${playUri}&accessToken=t`, { headers: { authorization: 'Bearer admin-token' } }));
+    // The seed bans them from that world, which is answered first
+    await prisma.ban.delete({ where: { id: s.ban.id } });
+    const before = await signedIn(s.leaver, '/api/admin/bootstrap');
+    expect((await bootstrap(before)).status).toBe(200);
+    await requestDeletion(s.leaver.id, 'keep');
+    const refused = await (await enter()).json();
+    expect(refused).toEqual({ status: 'error', type: 'redirect', urlToRedirect: expect.stringMatching(/\/admin\/you$/) });
+    expect((await bootstrap(before)).status).toBe(401);
+    expect((await bootstrap(await signedIn(s.leaver, '/api/admin/bootstrap'))).status).toBe(401);
+    await keepAccount(s.leaver.id);
+    expect((await (await enter()).json()).type).not.toBe('redirect');
+    expect((await bootstrap(before)).status).toBe(401);
+  });
+
+  it('says why a held deletion waits, to the person and to an admin', async () => {
+    const s = await seed();
+    process.env.ADMIN_API_TOKEN = 'admin-token';
+    erasedList.set(accountCode(s.leaver.id), 'erase');
+    await reapplyErasures();
+    await prisma.worldMember.create({ data: { userId: s.other.id, worldId: s.solo.world.id } });
+    expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 1000))).toBe('held');
+    const mine = await (await myAccount(await signedIn(s.leaver, '/api/me/account'))).json();
+    expect(mine).toMatchObject({ held: true, blocked: [{ id: s.solo.universe.id, kind: 'universe' }] });
+    const listed = await (await stuck(new NextRequest('http://localhost:3333/api/admin/account-deletions', { headers: { authorization: 'Bearer admin-token' } }))).json();
+    expect(listed.deletions.find((row: { userId: string }) => row.userId === s.leaver.id)).toMatchObject({ reapply: true, inTheWay: [{ kind: 'universe', id: s.solo.universe.id, people: 1 }] });
+    erasedList.delete(accountCode(s.leaver.id));
+    await prisma.accountDeletion.delete({ where: { userId: s.leaver.id } });
+  });
+
+  it('lists the earlier data file to be removed when a new one is asked for', async () => {
+    const s = await seed();
+    await requestFile(s.leaver.id);
+    await makeFile(s.leaver.id);
+    const earlier = (await prisma.accountFile.findUniqueOrThrow({ where: { userId: s.leaver.id } })).storageKey!;
+    await requestFile(s.leaver.id);
+    expect(await prisma.accountFile.findUniqueOrThrow({ where: { userId: s.leaver.id } })).toMatchObject({ status: 'making', storageKey: null, bytes: null });
+    expect(await prisma.artifactRetiredFile.count({ where: { key: earlier } })).toBe(1);
+  });
+
+  it('still finds room already taken for a step, and takes no new one', async () => {
+    const s = await seed();
+    const key = `step-${s.tag}`;
+    await prisma.meterReservation.create({ data: { reservationKey: key, personKey: `person:${s.leaver.id}`, personId: s.leaver.id, amountMicros: BigInt(5), state: 'held', expiresAt: new Date(Date.now() + 60_000), terms: [] } });
+    await requestDeletion(s.leaver.id, 'keep');
+    expect(await reserveRoom({ key, personId: s.leaver.id, amountMicros: 5 })).toMatchObject({ ok: true, created: false });
+    expect(await reserveRoom({ key: `new-${s.tag}`, personId: s.leaver.id, amountMicros: 5 })).toMatchObject({ ok: false });
+    await keepAccount(s.leaver.id);
   });
 });

@@ -15,13 +15,15 @@ export async function GET(request: NextRequest) {
   if (!fromOrbit(request)) return reply({ error: 'Origin not allowed' }, 403);
   const user = await getAccountSession(request);
   if (!user) return reply({ error: 'Unauthorized' }, 401);
-  const [file, blocked, limits] = await Promise.all([fileState(user.id), user.leaving ? [] : sharedThings(user.id), getBrickLimits()]);
+  const [file, blocked, limits] = await Promise.all([fileState(user.id), sharedThings(user.id), getBrickLimits()]);
   return reply({
     file: file.status,
     fileSize: file.bytes,
     fileUntil: file.until,
     goneOn: user.leaving?.dueAt ?? null,
     blocked,
+    // Asked for, but not erased while others use what is in `blocked`: the day moves on until that is handed on or deleted
+    held: !!user.leaving && blocked.length > 0,
     undoDays: limits.accountUndoDays,
     fileDays: limits.accountFileDays,
   });

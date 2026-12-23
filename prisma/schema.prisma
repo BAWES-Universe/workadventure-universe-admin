@@ -5561,7 +5561,7 @@ model AccountFile {
   /// "making", "ready" or "failed".
   status      String    @db.VarChar(7)
   storageKey  String?   @map("storage_key") @db.VarChar(255)
-  bytes       Int?
+  bytes       BigInt?
   requestedAt DateTime  @default(now()) @map("requested_at")
   madeAt      DateTime? @map("made_at")
   expiresAt   DateTime? @map("expires_at")

@@ -16,7 +16,6 @@ import { zip, type ZipEntry } from '@/lib/account/zip';
  */
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const PAGE = 1000;
 
 type Row = Record<string, unknown>;
 type Delegate = { findMany: (args: Record<string, unknown>) => Promise<Row[]> };
@@ -29,12 +28,9 @@ async function rowsOf(model: string, entry: Entry, person: Person): Promise<Row[
   if (parts.length === 0) return [];
   const where = parts.length === 1 ? parts[0].mine(person) : { OR: parts.map((part) => part.mine(person)) };
   const hidden = new Set([...SECRETS, ...(entry.omit ?? [])]);
-  const rows: Row[] = [];
-  for (let skip = 0; ; skip += PAGE) {
-    const page = await delegate(model).findMany({ where, skip, take: PAGE });
-    rows.push(...page.map((row) => Object.fromEntries(Object.entries(row).filter(([column]) => !hidden.has(column)))));
-    if (page.length < PAGE) return rows;
-  }
+  // One query for the lot: pages with no order could give a row twice and leave another out, and all of it is held here anyway
+  const rows = await delegate(model).findMany({ where });
+  return rows.map((row) => Object.fromEntries(Object.entries(row).filter(([column]) => !hidden.has(column))));
 }
 
 export async function personRows(person: Person): Promise<Record<string, Row[]>> {
@@ -115,18 +111,22 @@ export interface FileState {
 export async function fileState(userId: string, now: Date = new Date()): Promise<FileState> {
   const row = await prisma.accountFile.findUnique({ where: { userId } });
   if (!row || (row.expiresAt && row.expiresAt <= now)) return { status: 'none', bytes: null, until: null };
-  return { status: row.status as FileState['status'], bytes: row.bytes, until: row.expiresAt };
+  return { status: row.status as FileState['status'], bytes: row.bytes === null ? null : Number(row.bytes), until: row.expiresAt };
 }
 
 /** "Make my file". Asked while one is being made: that one. A ready one is made again. The sweep does the making. */
 export async function requestFile(userId: string, now: Date = new Date()): Promise<void> {
   const row = await prisma.accountFile.findUnique({ where: { userId } });
   if (row?.status === 'making') return;
-  await prisma.accountFile.upsert({
-    where: { userId },
-    create: { userId, status: 'making', requestedAt: now },
-    update: { status: 'making', requestedAt: now, expiresAt: null, attempts: 0, nextTryAt: null },
-  });
+  // The earlier file is listed to be removed with the same write that forgets it, so it cannot be left behind
+  await prisma.$transaction([
+    ...(row?.storageKey ? [prisma.artifactRetiredFile.createMany({ data: [{ key: row.storageKey }], skipDuplicates: true })] : []),
+    prisma.accountFile.upsert({
+      where: { userId },
+      create: { userId, status: 'making', requestedAt: now },
+      update: { status: 'making', requestedAt: now, storageKey: null, bytes: null, madeAt: null, expiresAt: null, attempts: 0, nextTryAt: null },
+    }),
+  ]);
 }
 
 /** After this many failed tries the person is told it did not work, and can ask again. */
@@ -159,7 +159,6 @@ export async function makeFile(userId: string, now: Date = new Date()): Promise<
       await accountStore().remove(key);
       return 'skipped';
     }
-    if (row.storageKey) await accountStore().remove(row.storageKey);
     await addNotice({ userId, kind: 'account_file', dedupeKey: `account-file:${key.slice(-24)}`, title: 'Your data file is ready', body: `You can download it for ${accountFileDays} days.`, href: '/admin/you' });
     return 'ready';
   } catch (error) {
@@ -175,7 +174,7 @@ export async function makeFile(userId: string, now: Date = new Date()): Promise<
 export async function openFile(userId: string, now: Date = new Date()): Promise<{ body: AsyncIterable<Uint8Array>; bytes: number } | null> {
   const row = await prisma.accountFile.findUnique({ where: { userId } });
   if (!row || row.status !== 'ready' || !row.storageKey || !row.expiresAt || row.expiresAt <= now) return null;
-  return { body: await accountStore().get(row.storageKey), bytes: row.bytes ?? 0 };
+  return { body: await accountStore().get(row.storageKey), bytes: Number(row.bytes ?? 0) };
 }
 
 /** Takes files whose days are over out of storage. A file that will not go stays listed and is tried again. */

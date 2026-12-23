@@ -7,6 +7,7 @@ import { NextRequest } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('@/lib/account/leaving-check', () => ({ isLeaving: jest.fn(async () => false) }));
 jest.mock('@/lib/db', () => ({ prisma: require('../helpers/fake-db').fakeDb }));
 jest.mock('@/lib/oidc', () => ({ authenticateRequest: jest.fn() }));
 jest.mock('@/lib/discord', () => ({ notifyRoomAccess: jest.fn().mockResolvedValue(undefined) }));

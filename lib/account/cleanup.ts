@@ -7,6 +7,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
 import { revokeAtApp } from '@/lib/mcp/revoke';
 import { accountStore } from '@/lib/account/file-store';
+import { postHogIngestHost } from '@/lib/artifact-analytics/events';
 
 /**
  * What an erased account leaves outside Orbit's database: sign-ins to take back at Apps, the person at PostHog, the list of
@@ -34,7 +35,8 @@ export function queueCleanups(tx: Prisma.TransactionClient, code: string, tasks:
 async function erasePostHog(distinctIds: string[]): Promise<void> {
   const key = process.env.POSTHOG_PERSONAL_API_KEY?.trim();
   const project = process.env.POSTHOG_PROJECT_ID?.trim();
-  const host = (process.env.POSTHOG_HOST || process.env.POSTHOG_URL || 'https://us.i.posthog.com').replace(/\/+$/, '').replace('.i.posthog.com', '.posthog.com');
+  // The same region the events go to; its API is at the address without the `i.`
+  const host = postHogIngestHost().replace('.i.posthog.com', '.posthog.com');
   if (!key || !project) throw new Error('posthog_not_set_up: POSTHOG_PERSONAL_API_KEY and POSTHOG_PROJECT_ID are needed to erase a person there');
   const response = await fetch(`${host}/api/projects/${encodeURIComponent(project)}/persons/bulk_delete/`, {
     method: 'POST',

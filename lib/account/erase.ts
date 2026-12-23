@@ -92,7 +92,7 @@ async function run(userId: string, now: Date): Promise<Erased> {
   await eraseUniverses(userId);
   await eraseChatsAndMemory(person);
   await eraseSharedNames(person, request.messages);
-  await eraseSentFiles(person);
+  await eraseSentFiles(person, request.messages);
   await eraseArtifacts(userId, now);
   await eraseResults(userId);
   await anonymiseJobs(person, now, waiting);
@@ -144,7 +144,10 @@ async function queueOutside(userId: string, progress: Progress, now: Date): Prom
     if (row.source === 'github') tasks.push({ kind: 'github-signin', payload: { authConfig: row.authConfig } });
     else if (row.authType === 'oauth') tasks.push({ kind: 'app-signin', payload: { authType: row.authType, authConfig: row.authConfig } });
   }
-  tasks.push({ kind: 'posthog', payload: { distinctIds: [userId, personHash(userId)] } });
+  // The game named people by their sign-in email until November 2026, so those are asked about too. Never one another account answers to
+  const person = progress.person as Person;
+  const emails = [person.uuid, ...(person.email ? [person.email, person.email.toLowerCase()] : [])].filter((ref) => person.refs.includes(ref));
+  tasks.push({ kind: 'posthog', payload: { distinctIds: [...new Set([userId, personHash(userId), ...emails])] } });
   progress.queued = true;
   await prisma.$transaction(async (tx) => {
     await queueCleanups(tx, accountCode(userId), tasks, now);
@@ -219,15 +222,24 @@ async function eraseSharedNames(person: Person, messages: string): Promise<void>
   await prisma.$executeRaw`UPDATE "nearby_shared_items" SET "with_chat_ids" = array_remove("with_chat_ids", ${chat}) WHERE ${chat} = ANY("with_chat_ids")`;
 }
 
-/** Files they sent Bricks: the rows go, and a stored file nobody else has is listed for the bot server to remove. */
-async function eraseSentFiles(person: Person): Promise<void> {
+/**
+ * Files they sent Bricks, and files Bricks made for them: the rows go, and a stored file that goes too is listed for the bot
+ * server to remove. Never one somebody else still has. "Erase" takes what they sent, wherever they sent it. "Keep" leaves
+ * what others saw (a nearby chat) and takes only what nobody but them ever saw: files in direct chats with a Brick. A file
+ * a Brick made is theirs alone only in a direct chat, whichever they chose.
+ */
+async function eraseSentFiles(person: Person, messages: string): Promise<void> {
   const refs = Prisma.join(person.refs);
   const theirs = Prisma.sql`(f."owner_id" = ${person.userId} OR (f."owner_id" IS NULL AND f."person_ref" IN (${refs})))`;
+  const privateChat = Prisma.sql`f."chat_kind" = 'dm'
+        AND NOT EXISTS (SELECT 1 FROM "nearby_shared_items" n WHERE n."file_id" = f."bucket" || '/' || f."file_id")
+        AND NOT EXISTS (SELECT 1 FROM "bot_files" d WHERE d."bucket" = f."bucket" AND d."file_id" = f."file_id" AND d."chat_kind" <> 'dm')`;
+  const goes = messages === 'erase' ? Prisma.sql`(f."source" = 'person' OR (${privateChat}))` : Prisma.sql`(${privateChat})`;
   await prisma.$transaction([
     prisma.$executeRaw(BOT_FILES_DELETE_LOCK),
     prisma.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
       SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" FROM "bot_files" f
-      WHERE ${theirs} AND f."source" = 'person' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
+      WHERE ${theirs} AND ${goes} AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM "nearby_shared_items" n WHERE n."file_id" = f."bucket" || '/' || f."file_id" AND n."user_id" <> ${person.userId})
         AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id"
           AND NOT (o."owner_id" IS NOT DISTINCT FROM ${person.userId} OR (o."owner_id" IS NULL AND o."person_ref" IN (${refs}))))
@@ -294,7 +306,7 @@ async function anonymiseJobs(person: Person, now: Date, waiting: string[]): Prom
 }
 
 async function keepBans(person: Person): Promise<void> {
-  await prisma.ban.updateMany({ where: { userId: person.userId }, data: { userId: null, signInCode: signInCode(person.uuid) } });
+  await prisma.ban.updateMany({ where: { userId: person.userId }, data: { userId: null, signInCode: signInCode(person.uuid), appealText: null } });
 }
 
 /** Every table lib/account/registry.ts says to delete or to cut the person out of. */

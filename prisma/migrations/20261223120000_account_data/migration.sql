@@ -48,7 +48,7 @@ CREATE TABLE "account_files" (
     "user_id" TEXT NOT NULL,
     "status" VARCHAR(7) NOT NULL,
     "storage_key" VARCHAR(255),
-    "bytes" INTEGER,
+    "bytes" BIGINT,
     "requested_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "made_at" TIMESTAMP(3),
     "expires_at" TIMESTAMP(3),
