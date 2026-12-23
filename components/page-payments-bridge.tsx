@@ -124,7 +124,6 @@ export function PagePaymentsBridge({ artifactId, version }: { artifactId: string
           <input readOnly value={line.receipt} aria-label="Private receipt link" onFocus={(event) => event.currentTarget.select()} className="h-11 w-full min-w-0 rounded-full border border-white/[.12] bg-white/[.06] px-4 text-[13px] text-[#f3f1fa]" />
         </>
       ) : null}
-      {line.paid ? <BuyerContactForm send={(contact, note) => host.current?.leaveContact(contact, note) ?? Promise.resolve(false)} /> : null}
       {view.actions.length ? (
         <div className="mt-1 flex flex-wrap justify-center gap-2">
           {view.actions.map((action) =>
@@ -140,6 +139,7 @@ export function PagePaymentsBridge({ artifactId, version }: { artifactId: string
           )}
         </div>
       ) : null}
+      {line.paid && (!line.restored || line.restored.own) ? <BuyerContactForm send={(contact, note) => host.current?.leaveContact(contact, note) ?? Promise.resolve(false)} /> : null}
     </div>
   );
 }

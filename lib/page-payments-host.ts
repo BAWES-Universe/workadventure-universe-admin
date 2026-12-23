@@ -58,7 +58,8 @@ export interface PayLine {
   /** Who the buyer is as far as Orbit has said: signed in, or a guest of this browser (or its receipt link). */
   buyer: 'account' | 'guest' | null;
   /** The payment was found again (a reload, a new device, a receipt link) and was not made just now; `paidAt` says when, when known. */
-  restored: { paidAt: string | null } | null;
+  /** `own`: the service found it as this buyer's own (not only through a receipt link), so they may write on it. */
+  restored: { paidAt: string | null; own?: true } | null;
   /** The page asked for its purchase back and nothing was found by itself: Restore purchase is offered, quietly (it can be closed). */
   offerRestore: boolean;
 }
@@ -386,7 +387,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     return url ? { url, app: '', popup: null } : null;
   };
 
-  const restoredOf = (body: Record<string, unknown> | null): { paidAt: string | null } => ({ paidAt: typeof body?.paidAt === 'string' ? body.paidAt : null });
+  const restoredOf = (body: Record<string, unknown> | null): { paidAt: string | null; own?: true } => ({ paidAt: typeof body?.paidAt === 'string' ? body.paidAt : null, ...(body?.via === 'own' ? { own: true as const } : {}) });
 
   // Only a code already settled (under the lock, or claimed) is ever put in a receipt: making one here could write it outside the lock
   const receiptFor = (): string | null => (buyer === 'guest' && options.pageUrl && memoryCode ? `${options.pageUrl.split('#')[0]}#receipt=${memoryCode}` : null);
