@@ -14,7 +14,13 @@ jest.mock('@/lib/computer-token', () => {
   return { ...actual, revokeJobTokens: jest.fn(actual.revokeJobTokens) };
 });
 
+jest.mock('@/lib/meter', () => {
+  const actual = jest.requireActual('@/lib/meter');
+  return { ...actual, recordMeterEvent: jest.fn(actual.recordMeterEvent) };
+});
+
 import { prisma } from '@/lib/db';
+import * as meter from '@/lib/meter';
 import { revokeJobTokens } from '@/lib/computer-token';
 import { costOfSeconds } from '@/lib/computer-values';
 import { createBrick } from '@/lib/brick-create';
@@ -32,6 +38,8 @@ import { saveCodeJobLimits } from '@/lib/workbench/state';
 import { resultsOfSource } from '@/lib/owned-results';
 import { listBrickFiles } from '@/lib/brick-files';
 import { FILES_LIST_COMMAND } from '@/lib/computer-files';
+
+const actualRecord = jest.requireActual('@/lib/meter').recordMeterEvent as typeof meter.recordMeterEvent;
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -449,6 +457,48 @@ run('The files a finished computer job made reach the chat as cards, in a real d
       expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: next } })).status).toBe('running');
       expect(await machineOf(sara.brickId)).toBe('working');
       expect(calls('rest')).toBe(0);
+    });
+
+    it('is not told while the job’s time could not be written, and is told once the sweep has written it, billed once', async () => {
+      const sara = await person('sara');
+      const id = await started(sara);
+      out(id, 'answer.pdf', 'the answer', 5);
+      const books = meter.recordMeterEvent as jest.Mock;
+      books.mockRejectedValue(new Error('books down'));
+      try {
+        await finishJob(id, 'done', minutes(9));
+      } finally {
+        books.mockImplementation(actualRecord);
+      }
+      expect(await bills(id)).toBe(0);
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id } })).endClosedAt).toBeNull();
+      // Asked a minute after the ending: well inside the time after which an unfinished ending is told anyway
+      expect(await mine([id], minutes(10))).toEqual([]);
+      // The computer is still copied and put to sleep
+      expect(calls('rest')).toBe(1);
+      await sweepComputers(minutes(16));
+      expect(await bills(id)).toBe(1);
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id } })).endClosedAt).not.toBeNull();
+      expect((await mine([id])).map((report) => report.handed.length)).toEqual([1]);
+    });
+
+    it('does not take a copy that is still being saved for one a stopped server left, however long it runs within the archive’s limit', async () => {
+      const sara = await person('sara');
+      const id = await started(sara);
+      const copy = holdCopy();
+      const finishing = finishJob(id, 'done', minutes(9));
+      await copy.began;
+      // As the real save does: a row says a copy of this Brick is under way
+      const write = await prisma.savedCopyWrite.create({ data: { botId: sara.brickId, startedAt: minutes(9), expiresAt: minutes(129) } });
+      try {
+        await sweepComputers(minutes(20));
+        expect(await machineOf(sara.brickId)).toBe('resting');
+        copy.release();
+        await finishing;
+        expect(calls('rest')).toBe(1);
+      } finally {
+        await prisma.savedCopyWrite.deleteMany({ where: { id: write.id } });
+      }
     });
   });
 

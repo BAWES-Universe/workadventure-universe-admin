@@ -11,12 +11,17 @@ export const runtime = 'nodejs';
 // Finishing a job hands its files over before it answers (limited by time: a few minutes), so a host that limits how long a request may run is told how long this one may
 export const maxDuration = 300;
 
-/** What follows the end of a job (the copy and the rest of its machine) runs after the runner has its answer. Where there is no request to run after (a call from a test), it is waited for. */
+/**
+ * What follows the end of a job (the copy and the rest of its machine) is started now and not waited for, so the runner has its answer first. `after` is handed the work
+ * already running, only so the server does not let the request go before it is done: handed a function, it would wait for the answer to be sent, and a runner that has
+ * hung up by then would leave the work never started. Where there is no request to run after (a call from a test), it is waited for.
+ */
 function afterAnswer(work: () => Promise<void>): void | Promise<void> {
+  const running = work();
   try {
-    after(work);
+    after(running);
   } catch {
-    return work();
+    return running;
   }
 }
 

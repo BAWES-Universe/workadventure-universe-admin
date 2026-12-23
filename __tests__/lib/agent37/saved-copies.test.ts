@@ -21,6 +21,12 @@ let failGet: false | 'unavailable' | 'bucket' = false;
 jest.mock('@/lib/db', () => ({
   prisma: {
     brickPurge: { count: async () => (purged ? 1 : 0) },
+    // The order of publishing is tried against a real database (saved-copy-order-db.test.ts): here nothing newer was ever published
+    brickComputer: { count: async () => 0, updateMany: async () => ({ count: 0 }) },
+    $executeRaw: async () => 0,
+    async $transaction(work: (tx: unknown) => Promise<unknown>) {
+      return work(this);
+    },
     savedCopyWrite: {
       create: async ({ data }: { data: { botId: string; expiresAt: Date } }) => {
         const id = `w${writes.size + 1}-${data.botId}`;

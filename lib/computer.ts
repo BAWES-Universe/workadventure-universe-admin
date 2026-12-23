@@ -99,7 +99,7 @@ import type { MachineMark } from '@/lib/computer-fence-script';
 import { carryOnFrom, type FreshBecause, type NamedJob } from '@/lib/computer-continue';
 import { CONSENT_WINDOW_MS, ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { WakeReplaced } from '@/lib/computer-wake-replaced';
-import { LONGEST_ACCOUNT_CALL_MS } from '@/lib/agent37/client';
+import { ARCHIVE_TIMEOUT_MS, LONGEST_ACCOUNT_CALL_MS } from '@/lib/agent37/client';
 import { endPowerOp, openPowerOpOf, pauseWhenRowFree, powerTiming, PROVIDER_MARGIN_MS, prunePowerOps, recordPowerOp, recordPowerOpIn, rowLockWait, setRowLockWaitForTests, underPowerOp, waitForPowerOps, type OpenPowerOp } from '@/lib/computer-power';
 export { CONSENT_WINDOW_MS, ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { claimCommandIn, commandRow, keepOutcome, recordResumeDecision, seenCommand, settlePendingResumesIn, type Command } from '@/lib/computer-commands';
@@ -416,7 +416,9 @@ async function saveCopy(botId: string, ref: string, provider: Provider): Promise
     // A copy the provider handed back instead of saving (a stopped machine answers with its last one) can be older than this save began: nothing newer than IT exists, so it is the cutoff
     // (the earlier of the two). A fresh save keeps `began`, as the copy's own time is after it.
     const cutoff = copy.savedAt.getTime() < began.getTime() ? copy.savedAt : began;
-    await prisma.brickComputer.updateMany({ where: { botId }, data: { filesBytes: BigInt(Math.max(0, Math.trunc(copy.bytes))), filesSavedAt: copy.savedAt, filesSaveBeganAt: cutoff } });
+    await prisma.brickComputer.updateMany({ where: { botId }, data: { filesBytes: BigInt(Math.max(0, Math.trunc(copy.bytes))), filesSavedAt: copy.savedAt } });
+    // Only ever forward: it is also what a slower, older save is refused by when it comes to publish (lib/agent37/saved-copies)
+    await prisma.brickComputer.updateMany({ where: { botId, OR: [{ filesSaveBeganAt: null }, { filesSaveBeganAt: { lt: cutoff } }] }, data: { filesSaveBeganAt: cutoff } });
     // The copy is kept in our own storage, beside the machine's disk: what is kept is written when its size changes
     await recordKeptBytes({ botId, reason: 'saved', machineBytes: provider.diskBytes?.() ?? null, copyBytes: Math.max(0, Math.trunc(copy.bytes)) });
     // A plain copy newer than the cold-storage ones now exists, so those are not kept (they cost bucket space and say nothing newer)
@@ -3261,6 +3263,10 @@ export type Later = (work: () => Promise<void>) => void | Promise<void>;
 /** An ending that takes longer than this before the person can be told is reported, with the time of each step. */
 const SLOW_ENDING_MS = 30_000;
 
+/** How many times a job's ending writes its time to the books before it is left to the sweep, and how long the first wait between tries is. */
+const BILL_TRIES = 3;
+const BILL_RETRY_MS = 200;
+
 /** Times the steps of one ending, for the one line that says where an end's time went. */
 function stepClock(): { time: <T>(step: string, work: () => Promise<T>) => Promise<T>; took: Record<string, number>; total: () => number } {
   const took: Record<string, number> = {};
@@ -3559,11 +3565,14 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   if (outside && (held || pauses > 0)) await clock.time('inputs', () => removeJobInputs(jobId, botId));
 
   const billedAt = Date.now();
+  // Whether the job's time is in the books (a job with nothing to bill has nothing to wait for): the person is not told of an ending before it is
+  let billed = !(job.reservationKey && held);
   try {
     if (job.reservationKey) {
       if (held) {
         // What ran is written to the books first, and a write that fails is written again by the next sweep (same event id, so never twice)
-        const cost = await recordComputerTime({ id: job.id, botId: job.botId, personId: job.personId, runId: job.runId, startedAt: job.startedAt, reservationKey: job.reservationKey }, seconds, now, { endedBy, status }, undefined, pricedUntil);
+        const { cost, recorded } = await recordComputerTime({ id: job.id, botId: job.botId, personId: job.personId, runId: job.runId, startedAt: job.startedAt, reservationKey: job.reservationKey }, seconds, now, { endedBy, status }, undefined, pricedUntil, BILL_TRIES);
+        billed = recorded;
         await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now);
       } else {
         await releaseRoom({ key: job.reservationKey }, now);
@@ -3601,15 +3610,18 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     }
     if (outside) endFiles = await clock.time('list', () => closeOutIfUnheld(botId));
   }
-  // The person is told from here: the job's time is in the books and its files are handed over and listed. What is left (saving a copy of the computer's files and putting it to sleep) is housekeeping they need not wait for
-  await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
-  noteEnding(jobId, status, clock);
+  // The person is told from here: the job's time is in the books and its files are handed over and listed. What is left (saving a copy of the computer's files and putting it to sleep) is housekeeping they need not wait for.
+  // A time that could not be written leaves the ending open: the sweep writes it and closes the ending then (the report has its own time limit, so it is never held for ever)
+  const closing: Prisma.ComputerJobUpdateManyMutationInput = { ...(billed ? { endClosedAt: new Date() } : {}), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) };
+  if (Object.keys(closing).length > 0) await prisma.computerJob.updateMany({ where: { id: jobId }, data: closing }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
+  noteEnding(jobId, status, clock, billed);
 
   const afterwards = async (): Promise<void> => {
     if (held && outside) {
       // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
       if (await underTurnHold(botId)) await settleTurnHold(botId);
-      else await restIfUnheld(botId, now, jobId);
+      // The rest is claimed at the time it is made, not at the time the job ended: the sweep takes an old claim for one a stopped server left
+      else await restIfUnheld(botId, new Date(now.getTime() + clock.total()), jobId);
     }
     // The turn passes to the next job in line, except while a Stop is ending everything
     if (moves) await startNext(botId, guard.startNextAt ?? now);
@@ -3625,9 +3637,9 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
 }
 
 /** One line per ending that says where its time went before the person could be told; a slow one goes to Sentry too. */
-function noteEnding(jobId: string, status: string, clock: ReturnType<typeof stepClock>): void {
+function noteEnding(jobId: string, status: string, clock: ReturnType<typeof stepClock>, billed: boolean): void {
   const total = clock.total();
-  console.log(`[Computer] Job ${jobId} ${status}: ready to tell after ${total} ms ${JSON.stringify(clock.took)}`);
+  console.log(`[Computer] Job ${jobId} ${status}: ${billed ? 'ready to tell' : 'left open, its time is not in the books yet,'} after ${total} ms ${JSON.stringify(clock.took)}`);
   if (total > SLOW_ENDING_MS) Sentry.captureMessage('A computer job took long to close', { level: 'warning', tags: { area: 'computer', step: 'slow_ending' }, extra: { jobId, totalMs: total, steps: clock.took } });
 }
 
@@ -3742,9 +3754,10 @@ async function handOver(job: { id: string; botId: string; personId: string; titl
 
 /**
  * Writes what a job ran into the meter's books as one event under the job's id; asked twice it is the same event. Returns the cost
- * it worked out (null when the provider has no price). The write never throws: a failure is logged and the sweep writes it again.
+ * it worked out (null when the provider has no price) and whether the event is in the books. The write never throws: it is tried
+ * `tries` times, a failure is logged and the sweep writes it again.
  */
-async function recordComputerTime(job: { id: string; botId: string; personId: string; runId?: string | null; startedAt?: Date | null; reservationKey?: string | null }, seconds: number, at: Date, why: { endedBy: EndedBy | null; status: string }, /** A pause writes its own stretch under its own id (lib/computer-job-controls); the job's ending writes the stretch since it last started under the job's. */ eventId: string = `computer:${job.id}:time`, /** Only the seconds a machine was proved awake were priced: the price window ends at that proof (`pricedUntil`), not at `at`, which stays the event's own time. */ pricedUntil: Date | null = null): Promise<number | null> {
+async function recordComputerTime(job: { id: string; botId: string; personId: string; runId?: string | null; startedAt?: Date | null; reservationKey?: string | null }, seconds: number, at: Date, why: { endedBy: EndedBy | null; status: string }, /** A pause writes its own stretch under its own id (lib/computer-job-controls); the job's ending writes the stretch since it last started under the job's. */ eventId: string = `computer:${job.id}:time`, /** Only the seconds a machine was proved awake were priced: the price window ends at that proof (`pricedUntil`), not at `at`, which stays the event's own time. */ pricedUntil: Date | null = null, /** A job's ending tries again at once, as the person is not told until it is written; the others leave it to the next sweep. */ tries = 1): Promise<{ cost: number | null; recorded: boolean }> {
   const row = await prisma.brickComputer.findUnique({ where: { botId: job.botId } });
   const provider = providerFor(row);
   // The job is priced at what its lease was priced at as each stretch was taken (the rates the room was held by), never at the provider's rate at the moment it
@@ -3790,8 +3803,16 @@ async function recordComputerTime(job: { id: string; botId: string; personId: st
         await lockPool(tx);
         return recordMeterEvent(timeEvent, tx);
       }, { timeout: 15_000, maxWait: 15_000 });
-  await publish().catch((error) => console.error('[Computer] Could not record computer time:', error instanceof Error ? error.message : 'unknown'));
-  return cost;
+  for (let attempt = 1; attempt <= tries; attempt++) {
+    try {
+      await publish();
+      return { cost, recorded: true };
+    } catch (error) {
+      console.error('[Computer] Could not record computer time:', error instanceof Error ? error.message : 'unknown');
+      if (attempt < tries) await new Promise((resolve) => setTimeout(resolve, BILL_RETRY_MS * attempt));
+    }
+  }
+  return { cost, recorded: false };
 }
 
 /** The next job in line for this Brick's computer gets its turn: the highest rank ("Do this next", a resume), then the oldest. A paused job is skipped. */
@@ -3830,7 +3851,9 @@ async function recordMissingComputerTime(now: Date, batch: number, botId?: strin
     ORDER BY j."ended_at" ASC
     LIMIT ${batch}`);
   for (const job of ended) {
-    const cost = await recordComputerTime(job, job.secondsRun, job.endedAt ?? now, { endedBy: job.endedBy as EndedBy | null, status: job.status }, undefined, job.pricedUntil);
+    const { cost, recorded } = await recordComputerTime(job, job.secondsRun, job.endedAt ?? now, { endedBy: job.endedBy as EndedBy | null, status: job.status }, undefined, job.pricedUntil);
+    // An ending that was left open for want of this write is closed now, so the person is told
+    if (recorded) await prisma.computerJob.updateMany({ where: { id: job.id, endClosedAt: null }, data: { endClosedAt: new Date() } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
     // Its room is closed at what it ran too, when the end that wrote the time did not get to (a room already closed stays as it closed): so the time is in the
     // books and the room is settled, never one of them only
     await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now).catch((error) => console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown'));
@@ -4075,6 +4098,8 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   for (const machine of stuck) {
     // A sleep of ours that can still land (live, or a dead sender's inside its life, longer than these 5 minutes) keeps the claim: the machine is not called working under it
     if (machine.providerRef && (await openPowerOpOf(prisma, machine.providerRef))) continue;
+    // A rest whose copy of the files is still being saved is not a stopped server's: a copy may take longer than these 5 minutes, up to the longest the archive may take
+    if ((await prisma.savedCopyWrite.count({ where: { botId: machine.botId, startedAt: { gt: new Date(now.getTime() - ARCHIVE_TIMEOUT_MS) } } })) > 0) continue;
     if ((await prisma.computerJob.count({ where: { botId: machine.botId, status: { in: ['running', 'waiting'] } } })) === 0) {
       // Only the claim that was seen to be stale: a rest that finished since, or a newer claim, is left as it is
       await prisma.brickComputer.updateMany({ where: { botId: machine.botId, machine: 'resting', restClaimedAt: machine.restClaimedAt }, data: { machine: 'working', restClaimedAt: null } });

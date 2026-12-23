@@ -3,7 +3,7 @@
  * and their own Brick only; the bot server's calls are for its token only and never take a person's word for who is the owner. Who
  * may do what and when is tested against a real database in computer-db.test.ts.
  */
-import { NextRequest } from 'next/server';
+import { NextRequest, after } from 'next/server';
 import { GET as view, POST as give, DELETE as turnOff } from '@/app/api/bricks/[id]/computer/route';
 import { POST as stop } from '@/app/api/bricks/[id]/computer/stop/route';
 import { POST as takeOverRoute } from '@/app/api/bricks/[id]/computer/take-over/route';
@@ -26,6 +26,7 @@ import * as spend from '@/lib/spend-rules';
 import * as profiles from '@/lib/computer-browser-profile';
 import { START_REFUSALS, startStateOf } from '@/lib/computer-values';
 
+jest.mock('next/server', () => ({ ...jest.requireActual('next/server'), after: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn() } } }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/usage-person', () => ({ resolveUsagePerson: jest.fn() }));
@@ -782,6 +783,20 @@ describe('the bot server’s calls', () => {
     expect((await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'done' } }), jobParams)).status).toBe(404);
     expect(lib.finishJobUnder).not.toHaveBeenCalled();
     expect(lib.recordFinishIntent).not.toHaveBeenCalled();
+  });
+
+  it('starts what follows the end of a job at once and hands `after` the running work, so a runner that has hung up does not stop it', async () => {
+    lib.getJob.mockResolvedValue(job as never);
+    lib.finishJobUnder.mockResolvedValue({ job: { id: JOB } } as never);
+    await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'done', run: 'r1' } }), jobParams);
+    const later = lib.finishJobUnder.mock.calls[0][9]!;
+    let ran = false;
+    const waited = later(async () => {
+      ran = true;
+    });
+    expect(ran).toBe(true);
+    expect(after).toHaveBeenCalledWith(expect.any(Promise));
+    expect(waited).toBeUndefined();
   });
 
   it('names the run on every renew, finish and stop (R2b-2): the run is passed on whole, a renewal from a replaced run is answered as the library answers it, and a run that is not a run is refused', async () => {
