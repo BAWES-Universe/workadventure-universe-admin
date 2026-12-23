@@ -3,15 +3,13 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { corsHeaders } from '@/lib/cors';
-import { acknowledgeForgets } from '@/lib/bot-privacy';
+import { FORGET_BATCH, acknowledgeForgets } from '@/lib/bot-privacy';
 import { ITEM_FORGET_BATCH, acknowledgeItemForgets } from '@/lib/bot-memory-person';
 
 export const runtime = 'nodejs';
 
-/** More than a bot is ever asked to forget at once; the bot server sends what it was told, in one go. */
-const MAX_IDS = 500;
-
-const ids = z.array(z.string().min(1).max(100)).max(MAX_IDS);
+// A notice carries at most FORGET_BATCH Forgets of a whole person, and the bot server reports what it was told in one go
+const ids = z.array(z.string().min(1).max(100)).max(FORGET_BATCH);
 // Things forgotten come in batches of up to ITEM_FORGET_BATCH, and a whole batch is acknowledged in one report
 const itemIds = z.array(z.string().min(1).max(100)).max(ITEM_FORGET_BATCH);
 // `ids` are Forgets of a whole person (#435), `itemIds` things one person forgot (game #2003): either, or both
