@@ -27,7 +27,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   try {
     requireServiceToken(request);
     const { id } = await params;
-    return NextResponse.json(await effectiveBotVoice(id, { recheck: true }), { headers: { 'Cache-Control': 'no-store' } });
+    // `?recheck=0` asks about the settings only (no turn will speak on this answer), so it does not use up a Down key's try
+    return NextResponse.json(await effectiveBotVoice(id, { recheck: request.nextUrl.searchParams.get('recheck') !== '0' }), { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

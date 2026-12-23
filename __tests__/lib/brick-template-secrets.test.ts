@@ -131,10 +131,12 @@ describe('the secret check on code, and on very large text', () => {
 
 it('in code, still finds what is written in a comment or inside a longer string', () => {
   const found = (text: string) => findInText(text, 'published', { code: true }).some((finding) => finding.kind === 'secret');
-  for (const text of ['const note = "Admin password: Sunshine2024!";', 'el.innerHTML = `<p>Password: Hunter2pass9</p>`', '// api key: 9f8a7b6c5d4e3f2a', 'password: Hunter2pass9']) {
+  for (const text of ['// token: MTk4NjIyNDgzNDcx.Cl2FMQ.ZnCjmQkWqPdTyLx', '// password: CorrectHorseBattery', '/* the\n password: CorrectHorseBattery */', 'const n = "Admin password: SunshineForever"', 'const q = "secret=qwertyuiopasdfghjklzxcv"', 'const h = `\n  Password: SunshineForever\n`',
+    'const note = "Admin password: Sunshine2024!";', 'el.innerHTML = `<p>Password: Hunter2pass9</p>`', '// api key: 9f8a7b6c5d4e3f2a', 'password: Hunter2pass9']) {
     expect(found(text)).toBe(true);
   }
-  for (const text of ['const secret = Math.random();', 'const token = this.nextToken();', 'token = tokens[index]', 'password = passwordInput.value', 'const token = currentToken;', 'secret = makeSecret2(1)']) {
+  for (const text of ['const u = "http://x"; const token = this.next();', '{"password": input.value}', 'const a = \'it\\\'s\'; secret = this.secret2',
+    'const secret = Math.random();', 'const token = this.nextToken();', 'token = tokens[index]', 'password = passwordInput.value', 'const token = currentToken;', 'secret = makeSecret2(1)']) {
     expect(found(text)).toBe(false);
   }
 });

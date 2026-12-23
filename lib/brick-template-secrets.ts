@@ -43,6 +43,30 @@ const insideLink = (head: string) => {
   while (at > 0 && !/\s/.test(head[at - 1])) at -= 1;
   return /(?:^|[^a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\//i.test(head.slice(at));
 };
+/**
+ * Whether a match in a program stands in a comment or inside a string, where it is words a person wrote and not code. Read from
+ * what comes before it, a character at a time: a pattern over quotes would slow badly on a long line.
+ */
+function inWords(head: string, match: string): boolean {
+  if (head.lastIndexOf('/*') > head.lastIndexOf('*/')) return true;
+  const start = head.lastIndexOf('\n') + 1;
+  let line = head.slice(start);
+  // In `"password": x` the quote before the name opens the name, not a string around it
+  if (/["'`]$/.test(line) && /^[A-Za-z][A-Za-z _-]*["'`]/.test(match)) line = line.slice(0, -1);
+  let quote = '';
+  // A string in backticks can have started on an earlier line
+  for (let at = 0; at < start; at++) if (head[at] === '`' && head[at - 1] !== '\\') quote = quote ? '' : '`';
+  for (let at = 0; at < line.length; at++) {
+    const char = line[at];
+    if (quote) {
+      if (char === '\\') at += 1;
+      else if (char === quote) quote = '';
+    } else if (char === '"' || char === "'" || char === '`') quote = char;
+    else if (char === '/' && line[at + 1] === '/') return true;
+    else if (char === '<' && line.startsWith('<!--', at)) return true;
+  }
+  return !!quote;
+}
 /** The words a query parameter is named with when it carries a credential ("key", "access_token", "X-Amz-Signature", "apiKey"). Whole words only: "keyword" is not "key". */
 const CREDENTIAL_WORDS = new Set(['key', 'apikey', 'accesskey', 'accesstoken', 'authtoken', 'token', 'secret', 'password', 'passwd', 'pwd', 'auth', 'authorization', 'sig', 'signature', 'credential', 'credentials']);
 /** The value of a link's query parameter that is named like a credential ("?key=", "&access_token=", "&sig="): that one is a key, not an address. */
@@ -76,12 +100,12 @@ const PATTERNS: Pattern[] = [
     // "the password is something you give it" is a sentence, so after "is" a password has a digit in it. Written as "password: x" or
     // "password = x" it is an assignment and looks like a password without needing a digit: a symbol, mixed case or a long run counts
     // too. A plain word ("password: required", "token: confidential") is prose and is left alone
-    accept: (match, _head, code, next) => {
+    accept: (match, head, code, next) => {
       const value = match.replace(/^[^=:]*?(?:\bis\b(?:\s*[=:])?|=|:)\s*["'`]?/i, '');
       // In code, `const token = this.nextToken()` is not a key written out: an unquoted value that is a call, a lookup or a name is
-      // worked out. Anything else there (a comment, the words inside a longer string) is still read as written
+      // worked out. In a comment or inside a longer string it is words, read as written
       if (code && !/["'`]/.test(match.charAt(match.length - value.length - 1)) &&
-        (next === '(' || next === '[' || /^(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*;?$|^[A-Za-z_$]+;?$/.test(value))) return false;
+        (next === '(' || next === '[' || /^(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*;?$|^[A-Za-z_$]+;?$/.test(value)) && !inWords(head, match)) return false;
       if (!/^[^=:]*?[=:]/.test(match)) return hasDigit(value);
       const bare = value.replace(/[.!,;]+$/, '');
       return hasDigit(bare) || /[^A-Za-z0-9]/.test(bare) || (/[a-z]/.test(bare) && /[A-Z]/.test(bare)) || bare.length >= 20;
