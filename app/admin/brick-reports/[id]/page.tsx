@@ -51,6 +51,8 @@ export default function BrickReportPage() {
   const [preview, setPreview] = useState(false);
   const [issue, setIssue] = useState('');
   const [release, setRelease] = useState('');
+  const [nowWords, setNowWords] = useState('');
+  const [tryLink, setTryLink] = useState('');
   const [copied, setCopied] = useState(false);
   // Their GitHub connection couldn't open it: offer the draft on GitHub and the link box instead
   const [byHand, setByHand] = useState(false);
@@ -100,7 +102,10 @@ export default function BrickReportPage() {
       const response = await authenticatedFetch(`/api/admin/brick-reports/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: to, ...(problem?.code === null ? {} : to === 'working' ? { issue } : to === 'fixed' ? { release, ...(problem?.stateAt ? { since: problem.stateAt } : {}) } : {}) }),
+        body: JSON.stringify({
+          state: to,
+          ...(problem?.code === null && !problem.suggestion ? {} : to === 'working' && !problem?.suggestion ? { issue } : to === 'fixed' ? { release, ...(problem?.stateAt ? { since: problem.stateAt } : {}), ...(nowWords.trim() ? { nowWords: nowWords.trim() } : {}), ...(tryLink.trim() ? { tryLink: tryLink.trim() } : {}) } : {}),
+        }),
       });
       if (!response.ok) throw new Error('move');
       setPreview(false);
@@ -118,7 +123,8 @@ export default function BrickReportPage() {
   if (state === 'loading' || !problem) return <LoadingRows label={title} rows={3} />;
   const draft = issuePreview(problem);
   // An earlier report (no code) moves as it always did: Working on it, Mark fixed, Back to New, with no issue or release
-  const earlier = problem.code === null;
+  const earlier = problem.code === null && !problem.suggestion;
+  const suggestion = problem.suggestion;
   return (
     <div lang={ar ? 'ar-SA' : 'en-US'} dir={ar ? 'rtl' : 'ltr'} className="grid min-w-0 gap-1" data-testid="brick-report-page">
       <section className={styles.block}>
@@ -129,14 +135,24 @@ export default function BrickReportPage() {
           {problem.issue && <a href={problem.issue} target="_blank" rel="noreferrer">{ar ? 'المهمة' : 'Linked issue'}</a>}
         </div>
         <CaseSummary p={problem} ar={ar} explain />
+        {suggestion && <div data-testid="brick-suggestion-detail">
+          <strong>{ar ? 'ما الذي سيتغير' : 'What would change'}</strong>
+          <p dir="auto">{problem.change}</p>
+          {problem.words && <>
+            <strong>{ar ? 'كلمات المرسل كما هي' : 'Their exact words'}</strong>
+            <p dir="auto">{problem.words}</p>
+          </>}
+          <p className={styles.note}>{problem.wantsToHear ? ar ? 'المرسل ينتظر أن يعرف عندما يصبح متاحًا.' : 'The sender asked to hear when it is live.' : ar ? 'المرسل لم يطلب أن يعرف.' : 'The sender did not ask to hear back.'}</p>
+        </div>}
         {problem.state === 'fixed' && !earlier && <p><bdi>{problem.release}</bdi> · {problem.live ? ar ? 'الإصلاح متاح' : 'Fix live' : ar ? 'بانتظار تأكيد الإصدار' : 'Waiting for live verification'}</p>}
       </section>
       <section className={styles.block}>
         <div className={styles.btns}>
-          {problem.state === 'new' && !earlier && <button type="button" className={`${styles.tab} ${styles.go}`} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => togglePreview(!preview)}>{ar ? 'فتح مهمة' : 'Open an issue'}</button>}
-          <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => setCopied(true)).catch(() => setMoveFailed(true))}>
+          {problem.state === 'new' && suggestion && <button type="button" disabled={moving} className={`${styles.tab} ${styles.go}`} data-testid="brick-suggestion-working" onClick={() => void move('working')}>{ar ? 'قيد العمل' : 'Working on it'}</button>}
+          {problem.state === 'new' && !earlier && !suggestion && <button type="button" className={`${styles.tab} ${styles.go}`} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => togglePreview(!preview)}>{ar ? 'فتح مهمة' : 'Open an issue'}</button>}
+          {!suggestion && <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => setCopied(true)).catch(() => setMoveFailed(true))}>
             {copied ? ar ? 'تم النسخ' : 'Copied' : ar ? 'نسخ للمساعد' : 'Copy for an agent'}
-          </button>
+          </button>}
           {earlier && problem.state === 'new' && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-earlier-working" onClick={() => void move('working')}>{ar ? 'قيد العمل' : 'Working on it'}</button>}
           {earlier && problem.state !== 'fixed' && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-earlier-fixed" onClick={() => void move('fixed')}>{ar ? 'تم الإصلاح' : 'Mark fixed'}</button>}
           {(problem.state === 'new' || problem.state === 'working') && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-not-a-problem" onClick={() => void move('not_a_problem')}>{states(ar).not_a_problem}</button>}
@@ -163,10 +179,16 @@ export default function BrickReportPage() {
           </>}
         </div>}
         {problem.state === 'working' && !earlier && <>
-          <p>{ar ? 'يُرسل إشعار واحد إلى كل مالك بعد التأكد من توفر الإصلاح، وقد يُعاد إرساله إذا ضاع تأكيد التسليم.' : 'Each reporting owner is sent one message once the fix is live. It is sent again if its confirmation is lost.'}</p>
+          <p>{suggestion ? ar ? 'تُرسل رسالة واحدة إلى المرسل بعد التأكد من توفره، فقط إن طلب ذلك.' : 'The sender is sent one message once it is live, only if they asked to hear.' : ar ? 'يُرسل إشعار واحد إلى كل مالك بعد التأكد من توفر الإصلاح، وقد يُعاد إرساله إذا ضاع تأكيد التسليم.' : 'Each reporting owner is sent one message once the fix is live. It is sent again if its confirmation is lost.'}</p>
           <form className={styles.editor} onSubmit={(e) => { e.preventDefault(); void move('fixed'); }}>
             <label htmlFor="release">{ar ? 'إصدار الإصلاح' : 'Fix release'}</label>
             <input id="release" dir="ltr" required value={release} placeholder="v1.44.3" onChange={(e) => setRelease(e.target.value)} />
+            {suggestion && <>
+              <label htmlFor="now-words">{ar ? 'أكمل: «يمكنك الآن …» بلغة الاقتراح' : 'Finish “You can now …” in the suggestion’s language'}</label>
+              <input id="now-words" dir="auto" maxLength={120} required={problem.wantsToHear} value={nowWords} placeholder={ar ? 'ترتيب الملفات حسب التاريخ' : 'sort files by date'} onChange={(e) => setNowWords(e.target.value)} />
+              <label htmlFor="try-link">{ar ? 'رابط «جرّبه» (اختياري، وإلا تُفتح صفحة Brick)' : '“Try it” link (optional, else the Brick’s page)'}</label>
+              <input id="try-link" type="url" pattern="https://.*" dir="ltr" maxLength={300} value={tryLink} onChange={(e) => setTryLink(e.target.value)} />
+            </>}
             <button className={styles.tab} disabled={moving}>{ar ? 'تم الإصلاح' : 'Mark fixed'}</button>
           </form>
         </>}

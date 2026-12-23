@@ -105,7 +105,42 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
     )
     SELECT key, bot_id AS "botId", matrix_chat_id AS address, release, idea
     FROM candidate JOIN claimed USING (key)`;
-  return rows[0] ?? null;
+  return rows[0] ?? claimSuggestionNotice(held, heldRelease, lease, now);
+}
+
+/**
+ * The one message a sender hears when their suggestion is live: only to whoever ticked "Remember this as mine", in their chat with the
+ * Brick that passed it on. The same lease and sent mark as an owner's notice, under a key with no release in it, so it is said once.
+ */
+async function claimSuggestionNotice(held: string[], heldRelease: string[], lease: Date, now: Date) {
+  const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string; title: string; nowWords: string | null; tryLink: string | null }>>`
+    WITH eligible AS (
+      SELECT n.created_at, n.bot_id, u.matrix_chat_id, p.release, p.title, p.now_words, p.try_link,
+             -- no release in it: a suggestion moved back and Fixed again in a later release is not said a second time
+             encode(sha256(convert_to('suggestion|' || p.id || '|' || u.id,'UTF8')), 'hex') AS key
+      FROM brick_report_notes n
+      JOIN brick_report_problems p ON p.id = n.problem_id
+      JOIN bots b ON b.id = n.bot_id
+      JOIN users u ON u.uuid = n.suggester
+      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND p.release IS NOT NULL AND (p.id, p.release) IN (SELECT * FROM unnest(${held}::text[], ${heldRelease}::text[]))
+        AND n.delivered_at IS NOT NULL AND n.taken_back_at IS NULL
+        AND b.deleted_at IS NULL AND b.gone_at IS NULL AND u.matrix_chat_id IS NOT NULL
+    ), candidate AS (
+      SELECT e.* FROM eligible e LEFT JOIN brick_report_notices h USING (key)
+      WHERE h.key IS NULL OR (h.sent_at IS NULL AND h.lease <= ${now})
+      ORDER BY e.created_at, e.bot_id LIMIT 1
+    ), claimed AS (
+      INSERT INTO brick_report_notices (key, lease) SELECT key, ${lease} FROM candidate
+      ON CONFLICT (key) DO UPDATE SET lease = EXCLUDED.lease
+      WHERE brick_report_notices.sent_at IS NULL AND brick_report_notices.lease <= ${now}
+      RETURNING key
+    )
+    SELECT key, bot_id AS "botId", matrix_chat_id AS address, release, title, now_words AS "nowWords", try_link AS "tryLink"
+    FROM candidate JOIN claimed USING (key)`;
+  const row = rows[0];
+  if (!row) return null;
+  const { key, botId, address, release, title, nowWords, tryLink } = row;
+  return { key, botId, address, release, idea: true, suggestion: { title, now: nowWords ?? '', link: tryLink ?? '' } };
 }
 
 export async function acknowledgeFix(key: string) {

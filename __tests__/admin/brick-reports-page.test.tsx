@@ -18,6 +18,7 @@ import type { Inbox, ProblemDetail, ProblemRow } from '@/lib/brick-reports';
 
 const row = (over: Partial<ProblemRow> = {}): ProblemRow => ({
   id: 'p1',
+  suggestion: false,
   code: 'page_read_failed',
   failure: 'failed',
   events: 17,
@@ -113,6 +114,9 @@ describe('one problem', () => {
     ],
     occurrences: [{ hour: '2026-11-26T08', code: 'page_read_failed', eventId: '0'.repeat(32), eventUrl: 'https://bawes-co.sentry.io/issues/?query=' + '0'.repeat(32), version: 'v1.44.3', retried: true }],
     withWords: 6,
+    change: '',
+    words: '',
+    wantsToHear: false,
     retried: 4,
     ...over,
   });
@@ -130,6 +134,28 @@ describe('one problem', () => {
     expect(preview.textContent).toContain('page_read_failed');
     expect(preview.textContent).not.toMatch(/private|Links inside|08:00|00000000/);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a suggestion shows what its sender saw, has no issue step, and asks what people can now do when they wait to hear', async () => {
+    const sent: unknown[] = [];
+    fetchMock.mockImplementation((_url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'PATCH') {
+        sent.push(JSON.parse(init.body ?? '{}'));
+        return ok({ state: 'fixed' });
+      }
+      return ok(detail({ suggestion: true, code: null, state: 'working', title: 'Sort files by date', change: 'Files get a “Newest first” order.', words: 'I wish I could sort my files by date.', wantsToHear: true }));
+    });
+    render(<BrickReportPage />);
+    expect(await screen.findByText('Files get a “Newest first” order.')).toBeTruthy();
+    expect(screen.getByText('I wish I could sort my files by date.')).toBeTruthy();
+    expect(screen.queryByTestId('brick-report-preview-trigger')).toBeNull();
+    expect(screen.queryByText('Copy for an agent')).toBeNull();
+    const now = screen.getByLabelText('Finish “You can now …” in the suggestion’s language') as HTMLInputElement;
+    expect(now.required).toBe(true);
+    fireEvent.change(now, { target: { value: 'sort files by date' } });
+    fireEvent.change(screen.getByLabelText('Fix release'), { target: { value: 'v1.45.0' } });
+    fireEvent.click(screen.getByText('Mark fixed'));
+    await waitFor(() => expect(sent).toEqual([{ state: 'fixed', release: 'v1.45.0', since: '2026-11-26T09:00:00.000Z', nowWords: 'sort files by date' }]));
   });
 
   it('shows no words section when nobody added words', async () => {

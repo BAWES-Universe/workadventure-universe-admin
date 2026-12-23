@@ -33,7 +33,14 @@ const patchSchema = z.discriminatedUnion('state', [
   z.object({ state: z.literal('new') }).strict(),
   z.object({ state: z.literal('not_a_problem') }).strict(),
   z.object({ state: z.literal('working'), issue: z.string().optional() }).strict(),
-  z.object({ state: z.literal('fixed'), release: z.string().regex(VERSION).optional(), since: z.string().datetime().optional() }).strict(),
+  z.object({
+    state: z.literal('fixed'),
+    release: z.string().regex(VERSION).optional(),
+    since: z.string().datetime().optional(),
+    // A suggestion only: "You can now <nowWords>.", and where "Try it" goes (the Brick's page when empty)
+    nowWords: z.string().trim().max(120).optional(),
+    tryLink: z.string().trim().max(300).regex(/^https:\/\/\S+$/).optional(),
+  }).strict(),
 ]);
 
 /** PATCH /api/admin/brick-reports/:id { state } - moves a problem to New, Working on or Fixed, or closes it as not a problem. Super admins only. */
@@ -55,16 +62,28 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     const patch = body.data;
     const invalid = () => NextResponse.json({ error: 'Evidence required' }, { status: 409 });
     // An earlier report (no code) moves as it always did: any tab to any tab, with no issue and no release. The issue match and the steps are for the cases this change makes.
-    const earlier = problem.code === null;
+    const earlier = problem.code === null && !problem.suggestion;
     const release = patch.state === 'fixed' && patch.release ? 'v' + patch.release.replace(/^v/, '') : undefined;
-    if (!earlier) {
+    if (problem.suggestion) {
+      // No issue: a suggestion's words are never published. Fixed still follows Working on, with the release it shipped in
+      if (patch.state === 'working' && problem.state !== 'new') return invalid();
+      if (patch.state === 'fixed' && (!release || problem.state !== 'working' || !patch.since || !problem.stateAt || new Date(patch.since).getTime() !== new Date(problem.stateAt).getTime())) return invalid();
+      if (patch.state === 'fixed' && problem.wantsToHear && !patch.nowWords) return invalid();
+    } else if (!earlier) {
       if (patch.state === 'working' && (!patch.issue || problem.state !== 'new' || !(await verifiedReportIssue(user.id, patch.issue, issuePreview(problem).mark)))) return invalid();
       // Mark fixed carries the working state the operator read: another operator's move to New and a new issue since is a different state
       if (patch.state === 'fixed' && (!release || problem.state !== 'working' || !problem.issue || !patch.since || !problem.stateAt || new Date(patch.since).getTime() !== new Date(problem.stateAt).getTime())) return invalid();
     }
     // Not a problem closes an open one: from New or Working on only
     if (patch.state === 'not_a_problem' && problem.state !== 'new' && problem.state !== 'working') return invalid();
-    const evidence = patch.state === 'fixed' ? (release ? { release, ...(patch.since ? { since: new Date(patch.since) } : {}) } : undefined) : patch.state === 'working' && !earlier ? { issue: patch.issue } : undefined;
+    const evidence =
+      patch.state === 'fixed'
+        ? release
+          ? { release, ...(patch.since ? { since: new Date(patch.since) } : {}), ...(patch.nowWords ? { nowWords: patch.nowWords } : {}), ...(patch.tryLink ? { tryLink: patch.tryLink } : {}) }
+          : undefined
+        : patch.state === 'working' && !earlier && !problem.suggestion
+          ? { issue: patch.issue }
+          : undefined;
     if (!(await setReportState(id, patch.state, new Date(), evidence, earlier))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     return NextResponse.json({ state: body.data.state });
   } catch {

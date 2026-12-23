@@ -44,12 +44,13 @@ export function CaseSummary({ p, ar, explain = false }: { p: ProblemRow; ar: boo
     <div className={styles.meta}>
       <span className={styles.chip} data-tone={p.stoppedWork ? 'back' : undefined}>{p.stoppedWork ? ar ? 'توقف العمل' : 'Stopped work' : ar ? 'لم يتوقف العمل' : 'Work continued'}</span>
       {p.state === 'not_a_problem' && <span className={styles.chip} data-tone="fixed">{states(ar).not_a_problem}</span>}
-      {p.code === null && <span className={styles.chip}>{ar ? 'بلاغ سابق' : 'Earlier report'}</span>}
+      {p.code === null && !p.suggestion && <span className={styles.chip}>{ar ? 'بلاغ سابق' : 'Earlier report'}</span>}
+      {p.suggestion && <span className={styles.chip}>{ar ? 'اقتراح' : 'Suggestion'}</span>}
       {p.cameBack && <span>{ar ? 'عادت المشكلة' : 'Came back'}</span>}
       {p.rising && <span>{ar ? 'يتزايد' : 'Rising'}</span>}
-      <bdi dir="ltr">{p.operationKey} · {p.code ?? p.failure}</bdi>
+      {!p.suggestion && <bdi dir="ltr">{p.operationKey} · {p.code ?? p.failure}</bdi>}
     </div>
-    <h2 className={styles.title}>{p.code ? reportHeadline(wordsOf(p), ar) : p.title}</h2>
+    <h2 className={styles.title} dir="auto">{p.code ? reportHeadline(wordsOf(p), ar) : p.title}</h2>
     {sentence && <p>{sentence}</p>}
     <div className={styles.summary}>
       <div className={styles.meta}>
