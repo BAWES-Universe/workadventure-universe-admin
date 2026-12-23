@@ -65,7 +65,7 @@ describe('POST /api/me/ai-keys/:id/lend', () => {
     (lendAccess as jest.Mock).mockResolvedValue(null);
     const response = await post({ universeId: 'uni-1' });
     expect(response.status).toBe(403);
-    expect((await response.json()).error).toMatch(/Manage bots/);
+    expect((await response.json()).error).toMatch(/Manage Bricks/);
     expect(lends.upsert).not.toHaveBeenCalled();
   });
 
@@ -152,7 +152,7 @@ describe('POST /api/me/ai-keys/:id/lend', () => {
       key.findFirst.mockResolvedValue({ providerId: 'key-1', model: 'claude-sonnet-5-5', settings: { kind: 'lmstudio', modelFacts: { 'claude-opus-5-5': { tools: false } } } });
       const response = await post({ universeId: 'uni-1', models: ['claude-haiku-5-5', 'claude-opus-5-5'] });
       expect(response.status).toBe(400);
-      expect((await response.json()).error).toBe('claude-opus-5-5 can’t use tools, which bots need.');
+      expect((await response.json()).error).toBe('claude-opus-5-5 can’t use tools, which Bricks need.');
       expect(lends.upsert).not.toHaveBeenCalled();
     });
 

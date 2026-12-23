@@ -123,7 +123,7 @@ const wholeOf = (value: unknown, name: string, min: number, max: number): number
 };
 
 const readAdapterList = (value: unknown): Set<string> => {
-  if (!Array.isArray(value) || value.length > 20) throw new VoiceNoteError('adapters must be a list of the providers the bot server can send a file to', 400);
+  if (!Array.isArray(value) || value.length > 20) throw new VoiceNoteError('adapters must be a list of the providers the Brick server can send a file to', 400);
   // Read the way the discovery list is (lib/voice-note-hearing.ts): trimmed and lower-case, then checked
   return new Set(value.filter((name): name is string => typeof name === 'string').map((name) => name.trim().toLowerCase()).filter((name) => /^[a-z0-9][a-z0-9-]{0,48}$/.test(name)));
 };
@@ -589,10 +589,10 @@ export async function recordVoiceNote(id: string, input: Record<string, unknown>
 
   const generation = wholeOf(input.generation, 'generation', 1, 1_000_000);
   const holding = (state: TurnState) => {
-    if (turn.generation !== generation || turn.state !== state) throw new VoiceNoteError('Another bot server has this turn now', 409);
+    if (turn.generation !== generation || turn.state !== state) throw new VoiceNoteError('Another Brick server has this turn now', 409);
   };
   const fenced = (count: number) => {
-    if (count === 0) throw new VoiceNoteError('Another bot server has this turn now', 409);
+    if (count === 0) throw new VoiceNoteError('Another Brick server has this turn now', 409);
   };
 
   switch (event) {
