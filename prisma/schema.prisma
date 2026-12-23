@@ -5474,9 +5474,13 @@ model WebsiteBrick {
   // Replies one visitor gets in a window. Starts at 20 in 240 seconds (Chatbase's default per visitor address); the owner changes it.
   perVisitorReplies  Int      @default(20) @map("per_visitor_replies")
   perVisitorSeconds  Int      @default(240) @map("per_visitor_seconds")
-  // Replies all visitors get together in a window. Empty until the owner sets it: then only their allowance or key bounds them.
+  // Replies all visitors get together in a window, and apart from them requests for a person. The owner types it when they
+  // pick who pays: without it visitors are not answered.
   totalReplies       Int?     @map("total_replies")
   totalHours         Int?     @map("total_hours")
+  // The space visitors' files may take, in MB: for one visitor and for all of them. Typed by the owner when they turn files on.
+  fileMbPerVisitor   Int?     @map("file_mb_per_visitor")
+  fileMbTotal        Int?     @map("file_mb_total")
   // Months a visitor's chat is kept (CustomGPT's default for new agents is 12)
   keepMonths         Int      @default(12) @map("keep_months")
   // The "Ask for more" the owner has open for Universe AI replies, so they are told in chat when it is answered
@@ -5534,9 +5538,11 @@ model WebsiteMessage {
   @@map("website_messages")
 }
 
-// One reply asked for by a visitor: what the limits count. No words. It outlives a deleted chat, so deleting never resets a limit.
+// One call for a visitor's reply: what the reply limits count. No words. It outlives a deleted chat, so deleting never resets a
+// limit. A try whose call was never made is given back and stops counting.
 model WebsiteReply {
-  turnId     String    @id @map("turn_id") @db.VarChar(80)
+  id         String    @id @default(uuid())
+  turnId     String    @map("turn_id") @db.VarChar(80)
   botId      String    @map("bot_id") @db.VarChar(255)
   visitorId  String    @map("visitor_id") @db.VarChar(36)
   ipHash     String    @map("ip_hash") @db.VarChar(64)
@@ -5545,12 +5551,38 @@ model WebsiteReply {
   createdAt  DateTime  @default(now()) @map("created_at")
   finishedAt DateTime? @map("finished_at")
   failed     Boolean   @default(false)
+  givenBack  Boolean   @default(false) @map("given_back")
 
+  @@index([turnId])
   @@index([botId, createdAt])
   @@index([visitorId, createdAt])
   @@index([ipHash, createdAt])
   @@index([ownerId, finishedAt])
   @@map("website_replies")
+}
+
+// The other things the limits count: a chat started, a request for a person, a file added. No words; kept like WebsiteReply.
+model WebsiteCount {
+  id        String   @id @db.VarChar(100)
+  botId     String   @map("bot_id") @db.VarChar(255)
+  // chat | person | file
+  kind      String   @db.VarChar(10)
+  visitorId String   @map("visitor_id") @db.VarChar(36)
+  ipHash    String   @map("ip_hash") @db.VarChar(64)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([botId, kind, createdAt])
+  @@index([createdAt])
+  @@map("website_counts")
+}
+
+// Stored objects of visitor files whose row is gone, waiting to leave the bucket. A database trigger on website_files fills it.
+model WebsiteFileRemoval {
+  fileId   String   @id @map("file_id")
+  queuedAt DateTime @default(now()) @map("queued_at")
+
+  @@index([queuedAt])
+  @@map("website_file_removals")
 }
 
 // "Talk to a person": what the visitor checked and sent to the team's chat in Universe
@@ -5585,10 +5617,13 @@ model WebsiteFile {
   name      String   @db.VarChar(255)
   type      String   @db.VarChar(255)
   size      Int
+  // A keyed hash of the address it was sent from, only to limit abuse
+  ipHash    String   @map("ip_hash") @db.VarChar(64)
   createdAt DateTime @default(now()) @map("created_at")
 
   visitor WebsiteVisitor @relation(fields: [visitorId], references: [id], onDelete: Cascade)
 
   @@index([visitorId])
+  @@index([ipHash])
   @@map("website_files")
 }

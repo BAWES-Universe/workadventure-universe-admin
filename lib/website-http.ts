@@ -38,6 +38,15 @@ export async function asVisitor(run: () => Promise<unknown>): Promise<NextRespon
 
 export const visitorToken = (request: NextRequest) => request.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim() ?? '';
 
+/**
+ * The address the nearest proxy saw: the last entry of X-Forwarded-For is the one it added itself, so a visitor cannot write
+ * it. The bot server reads it the same way, so one visitor counts as one on both.
+ */
+export function visitorAddress(request: NextRequest): string {
+  const chain = (request.headers.get('x-forwarded-for') ?? '').split(',');
+  return (chain[chain.length - 1].trim() || request.headers.get('x-real-ip') || 'unknown').slice(0, 100);
+}
+
 /** The bot server only. */
 export async function asWebsiteBotServer(request: NextRequest, run: () => Promise<unknown>): Promise<NextResponse> {
   try {

@@ -17,13 +17,14 @@ import { PLAY_URL } from '@/lib/play-origin';
  *  - Nothing of the owner's own is ever used for a visitor: no chat, memory, file, App, computer, key they did not pick for
  *    this, or instruction. A visitor is answered from what is written on this page and nothing else, and every field starts
  *    empty.
- *  - Nothing is spent until the owner picked who pays. Neither choice is preselected.
+ *  - Nothing is spent until the owner picked who pays and typed how many replies all visitors may get together. Neither is
+ *    preselected or prefilled.
  */
 
 export class WebsiteError extends Error {
   constructor(
     message: string,
-    readonly status: 400 | 403 | 404 | 409 | 413 | 429 | 503,
+    readonly status: 400 | 403 | 404 | 409 | 411 | 413 | 429 | 503,
     readonly code?: string,
   ) {
     super(message);
@@ -98,6 +99,8 @@ export const websiteSettingsSchema = z
     perVisitorSeconds: z.number().int().min(1).max(31 * 24 * 3600),
     totalReplies: z.number().int().min(1).max(1_000_000_000).nullable(),
     totalHours: z.number().int().min(1).max(366 * 24).nullable(),
+    fileMbPerVisitor: z.number().int().min(1).max(1_000_000).nullable(),
+    fileMbTotal: z.number().int().min(1).max(1_000_000).nullable(),
     keepMonths: z.number().int().min(1).max(120),
   })
   .partial()
@@ -228,12 +231,24 @@ export async function saveWebsite(botId: string, ownerId: string, change: Websit
   }
   if (change.perVisitorReplies !== undefined) data.perVisitorReplies = change.perVisitorReplies;
   if (change.perVisitorSeconds !== undefined) data.perVisitorSeconds = change.perVisitorSeconds;
-  if (change.totalReplies !== undefined || change.totalHours !== undefined) {
-    const replies = change.totalReplies !== undefined ? change.totalReplies : (current?.totalReplies ?? null);
-    const hours = change.totalHours !== undefined ? change.totalHours : (current?.totalHours ?? null);
+  const totalChanged = change.totalReplies !== undefined || change.totalHours !== undefined;
+  const replies = change.totalReplies !== undefined ? change.totalReplies : (current?.totalReplies ?? null);
+  const hours = change.totalHours !== undefined ? change.totalHours : (current?.totalHours ?? null);
+  if (totalChanged) {
     if ((replies === null) !== (hours === null)) throw new WebsiteError('Set both the number of replies and the hours, or neither.', 400, 'total_needs_both');
     data.totalReplies = replies;
     data.totalHours = hours;
+  }
+  if ((change.payer !== undefined || totalChanged) && (change.payer ?? current?.payer) && (replies === null || hours === null)) {
+    throw new WebsiteError('Say how many replies all visitors may get together.', 400, 'total_needed');
+  }
+  const spaceChanged = change.fileMbPerVisitor !== undefined || change.fileMbTotal !== undefined;
+  if (change.fileMbPerVisitor !== undefined) data.fileMbPerVisitor = change.fileMbPerVisitor;
+  if (change.fileMbTotal !== undefined) data.fileMbTotal = change.fileMbTotal;
+  const perVisitorMb = change.fileMbPerVisitor !== undefined ? change.fileMbPerVisitor : (current?.fileMbPerVisitor ?? null);
+  const totalMb = change.fileMbTotal !== undefined ? change.fileMbTotal : (current?.fileMbTotal ?? null);
+  if ((change.filesOn !== undefined || spaceChanged) && (change.filesOn ?? current?.filesOn) && (perVisitorMb === null || totalMb === null)) {
+    throw new WebsiteError('Say how much space visitors’ files may take.', 400, 'file_space_needed');
   }
   if (change.keepMonths !== undefined) data.keepMonths = change.keepMonths;
   if (change.pages !== undefined) data.pages = (await readPages(change.pages, sites, pagesOf(current?.pages ?? []), now, fetcher)) as unknown as Prisma.InputJsonValue;
@@ -263,12 +278,13 @@ export async function checkSite(botId: string, rawSite: string, now: Date = new 
 }
 
 /** Why visitors are not answered, or null when they are. */
-export type WebsiteProblem = 'off' | 'no-sites' | 'no-payer' | 'no-key';
+export type WebsiteProblem = 'off' | 'no-sites' | 'no-payer' | 'no-total' | 'no-key';
 
 export async function websiteProblem(website: WebsiteBrick, brick: { enabled: boolean; deletedAt: Date | null; ownerId: string | null }): Promise<WebsiteProblem | null> {
   if (!brick.enabled || brick.deletedAt || !brick.ownerId) return 'off';
   if (website.sites.length === 0) return 'no-sites';
   if (website.payer !== 'universe-ai' && website.payer !== 'own-key') return 'no-payer';
+  if (!website.totalReplies || !website.totalHours) return 'no-total';
   if (website.payer === 'own-key' && !(await ownKeys(brick.ownerId)).some((key) => key.id === website.keyId)) return 'no-key';
   return null;
 }
@@ -314,6 +330,8 @@ export async function websiteView(botId: string, ownerId: string, orbit: string,
     perVisitorSeconds: website?.perVisitorSeconds ?? WEBSITE_STARTS.perVisitorSeconds,
     totalReplies: website?.totalReplies ?? null,
     totalHours: website?.totalHours ?? null,
+    fileMbPerVisitor: website?.fileMbPerVisitor ?? null,
+    fileMbTotal: website?.fileMbTotal ?? null,
     keepMonths: website?.keepMonths ?? WEBSITE_STARTS.keepMonths,
     problem: website ? await websiteProblem(website, { enabled: bot.enabled, deletedAt: bot.deletedAt, ownerId: bot.ownerId }) : ('no-sites' as WebsiteProblem),
     allowance: { out: allowance.out, resetsAt: allowance.resetsAt, asked },
@@ -371,11 +389,13 @@ async function visitorOf(botId: string, ownerId: string, visitorId: string) {
   const visitor = await prisma.websiteVisitor.findUnique({
     where: { id: visitorId },
     include: {
-      messages: { orderBy: { createdAt: 'asc' }, take: 500 },
+      messages: { orderBy: { createdAt: 'desc' }, take: 500 },
       handoffs: { where: { state: 'received' }, orderBy: { deliveredAt: 'desc' } },
     },
   });
   if (!visitor || visitor.botId !== botId) throw new WebsiteError('That chat is gone.', 404, 'chat_gone');
+  // The newest were read, and are shown oldest first
+  visitor.messages.reverse();
   return visitor;
 }
 

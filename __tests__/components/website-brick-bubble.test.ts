@@ -175,11 +175,26 @@ describe('the panel', () => {
     await tap('Delete this chat');
     expect(text()).toContain('This deletes the chat you see in this bubble, and Universe’s copy of it.');
     expect(text()).toContain('You sent a copy to the Lumen Tutors team today. Deleting here does not remove the team’s copy. It stays with them.');
+    // What stays behind is said before they delete
+    expect(text()).toContain('Universe keeps, for up to a year, a count of what was sent from your network address (stored scrambled), with none of your words.');
     answers['/chat'] = [{ body: { deleted: true } }];
     await tap('Delete this chat');
     expect(calls.at(-1)).toMatchObject({ method: 'DELETE' });
     expect(window.localStorage.length).toBe(0);
     expect(text()).toContain('Before you start');
+  });
+});
+
+describe('a file there is no room for', () => {
+  it('says no more can be added', async () => {
+    await panel({ filesOn: true });
+    await start();
+    answers['/files'] = [{ status: 413, body: { code: 'no_room' } }];
+    const picker = document.querySelector<HTMLInputElement>('input[type=file]')!;
+    Object.defineProperty(picker, 'files', { value: [new File(['x'], 'a.txt')] });
+    picker.dispatchEvent(new Event('change'));
+    await settle();
+    expect(text()).toContain('No more files can be added here.');
   });
 });
 

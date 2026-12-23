@@ -87,6 +87,7 @@
       tryAgain: 'Try again',
       deleteTitle: 'Delete this chat?',
       deleteText: 'This deletes the chat you see in this bubble, and Universe’s copy of it.',
+      countsKept: 'So that limits still work, Universe keeps, for up to a year, a count of what was sent from your network address (stored scrambled), with none of your words.',
       sentCopy: function (when) {
         return 'You sent a copy to the ' + company + ' team ' + when + '. Deleting here does not remove the team’s copy. It stays with them. ';
       },
@@ -111,6 +112,7 @@
       tooMany: 'That’s as many files as one message can take.',
       fileLater: 'Try again later.',
       fileFailed: 'Couldn’t add that file.',
+      noRoom: 'No more files can be added here.',
     },
     ar: {
       tag: 'ذكاء اصطناعي',
@@ -173,6 +175,7 @@
       tryAgain: 'حاول مجددًا',
       deleteTitle: 'هل تحذف هذه المحادثة؟',
       deleteText: 'يحذف هذا المحادثة التي تراها في هذه الفقاعة، ونسخة Universe منها.',
+      countsKept: 'كي تبقى الحدود فعّالة، يحتفظ Universe لمدة تصل إلى سنة بعدد ما أُرسل من عنوان شبكتك (مخزّنًا بصورة مشفّرة)، دون أي من كلماتك.',
       sentCopy: function (when) {
         return 'أرسلت نسخة إلى فريق ' + company + ' ' + when + '. الحذف هنا لا يزيل نسخة الفريق، فهي تبقى لديهم. ';
       },
@@ -197,6 +200,7 @@
       tooMany: 'هذا أقصى عدد من الملفات في رسالة واحدة.',
       fileLater: 'حاول لاحقًا.',
       fileFailed: 'تعذّرت إضافة هذا الملف.',
+      noRoom: 'لا يمكن إضافة مزيد من الملفات هنا.',
     },
   };
   var t = WORDS[lang];
@@ -459,7 +463,7 @@
         .then(function (answer) {
           state.uploading -= 1;
           if (answer.ok) state.pending.push(answer.body);
-          else state.error = answer.status === 413 ? t.tooBig : answer.status === 429 ? t.fileLater : t.fileFailed;
+          else state.error = answer.body.code === 'no_room' ? t.noRoom : answer.status === 413 ? t.tooBig : answer.status === 429 ? t.fileLater : t.fileFailed;
           render();
         })
         .catch(function () {
@@ -889,6 +893,7 @@
       { class: 'card' },
       h('h2', {}, t.deleteTitle),
       h('p', {}, t.deleteText),
+      h('p', {}, t.countsKept),
       state.sentToTeam &&
         h(
           'p',

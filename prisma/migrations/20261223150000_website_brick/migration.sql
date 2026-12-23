@@ -21,6 +21,8 @@ CREATE TABLE "website_bricks" (
     "per_visitor_seconds" INTEGER NOT NULL DEFAULT 240,
     "total_replies" INTEGER,
     "total_hours" INTEGER,
+    "file_mb_per_visitor" INTEGER,
+    "file_mb_total" INTEGER,
     "keep_months" INTEGER NOT NULL DEFAULT 12,
     "asked_request_id" VARCHAR(36),
     "asked_lang" VARCHAR(5),
@@ -60,6 +62,7 @@ CREATE TABLE "website_messages" (
 
 -- CreateTable
 CREATE TABLE "website_replies" (
+    "id" TEXT NOT NULL,
     "turn_id" VARCHAR(80) NOT NULL,
     "bot_id" VARCHAR(255) NOT NULL,
     "visitor_id" VARCHAR(36) NOT NULL,
@@ -69,8 +72,29 @@ CREATE TABLE "website_replies" (
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "finished_at" TIMESTAMP(3),
     "failed" BOOLEAN NOT NULL DEFAULT false,
+    "given_back" BOOLEAN NOT NULL DEFAULT false,
 
-    CONSTRAINT "website_replies_pkey" PRIMARY KEY ("turn_id")
+    CONSTRAINT "website_replies_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "website_counts" (
+    "id" VARCHAR(100) NOT NULL,
+    "bot_id" VARCHAR(255) NOT NULL,
+    "kind" VARCHAR(10) NOT NULL,
+    "visitor_id" VARCHAR(36) NOT NULL,
+    "ip_hash" VARCHAR(64) NOT NULL,
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "website_counts_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "website_file_removals" (
+    "file_id" TEXT NOT NULL,
+    "queued_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "website_file_removals_pkey" PRIMARY KEY ("file_id")
 );
 
 -- CreateTable
@@ -97,6 +121,7 @@ CREATE TABLE "website_files" (
     "name" VARCHAR(255) NOT NULL,
     "type" VARCHAR(255) NOT NULL,
     "size" INTEGER NOT NULL,
+    "ip_hash" VARCHAR(64) NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "website_files_pkey" PRIMARY KEY ("id")
@@ -116,6 +141,21 @@ CREATE INDEX "website_visitors_ip_hash_created_at_idx" ON "website_visitors"("ip
 
 -- CreateIndex
 CREATE INDEX "website_messages_visitor_id_created_at_idx" ON "website_messages"("visitor_id", "created_at");
+
+-- CreateIndex
+CREATE INDEX "website_replies_turn_id_idx" ON "website_replies"("turn_id");
+
+-- CreateIndex
+CREATE INDEX "website_counts_bot_id_kind_created_at_idx" ON "website_counts"("bot_id", "kind", "created_at");
+
+-- CreateIndex
+CREATE INDEX "website_counts_created_at_idx" ON "website_counts"("created_at");
+
+-- CreateIndex
+CREATE INDEX "website_file_removals_queued_at_idx" ON "website_file_removals"("queued_at");
+
+-- CreateIndex
+CREATE INDEX "website_files_ip_hash_idx" ON "website_files"("ip_hash");
 
 -- CreateIndex
 CREATE INDEX "website_replies_bot_id_created_at_idx" ON "website_replies"("bot_id", "created_at");
@@ -153,3 +193,14 @@ ALTER TABLE "website_handoffs" ADD CONSTRAINT "website_handoffs_visitor_id_fkey"
 -- AddForeignKey
 ALTER TABLE "website_files" ADD CONSTRAINT "website_files_visitor_id_fkey" FOREIGN KEY ("visitor_id") REFERENCES "website_visitors"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
+-- A visitor file's row can go many ways (the chat is deleted, its months pass, the Brick is purged and everything under it
+-- cascades). Each way queues the stored object in the same transaction, and Orbit removes queued objects until it succeeds.
+CREATE FUNCTION "queue_website_file_removal"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO "website_file_removals" ("file_id") VALUES (OLD."id") ON CONFLICT ("file_id") DO NOTHING;
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER "website_files_queue_removal" AFTER DELETE ON "website_files"
+    FOR EACH ROW EXECUTE FUNCTION "queue_website_file_removal"();

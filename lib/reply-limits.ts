@@ -4,6 +4,7 @@ import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { getVoiceLimits } from '@/lib/voice-limits';
 import { textReserve } from '@/lib/voice-limit-values';
 import { resolveUsagePerson } from '@/lib/usage-person';
+import { COUNTS_AS_REPLY } from '@/lib/counted-replies';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 
@@ -16,7 +17,8 @@ import { repliesPerWindowFor } from '@/lib/credit-replies';
  *     on, in a 24-hour window. No limit when it is empty.
  * A window starts at the first reply asked for once the last one has ended, so the end time a person sees is fixed.
  * Replies are counted from usage rows (one per reply, failed ones and greetings left out: a greeting the bot makes on its own
- * is free for the person, the usage of whoever's key the bot runs on). A super admin changes the three Universe AI
+ * is free for the person, the usage of whoever's key the bot runs on). A call made for a visitor of the person's website counts
+ * in their window even when it failed (lib/counted-replies.ts). A super admin changes the three Universe AI
  * numbers on the Universe AI page (#666), read through getUniverseAiReplyLimits.
  */
 export const BOT_LIMIT_WINDOW_HOURS = 24;
@@ -150,8 +152,8 @@ export async function checkReplyAllowance(
         hours: limits.windowHours,
         // The replies kept for text grow with the window: they are taken off the window the person really has, after its multiple
         limit: room((guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1)),
-        // Every Universe AI reply this person got, from any bot: a reply no personal key paid for
-        where: (since) => ({ ...personRows, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
+        // Every Universe AI reply this person got, from any bot: a reply no personal key paid for. A guest has no website
+        where: (since) => ({ ...personRows, keyOwnerId: null, ...(guest ? { error: false } : { AND: [COUNTS_AS_REPLY] }), greeting: false, imageRead: false, timestamp: { gte: since } }),
         pending: { personKey, notOwnKey: true },
       });
     }
