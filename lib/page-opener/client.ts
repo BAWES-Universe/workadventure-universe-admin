@@ -23,12 +23,19 @@ export class OpenerError extends Error {
 export interface OpenFile { name: string; type: string; data: Buffer }
 export interface OpenRequest {
   entry: string;
+  /** The folder viewers get the version from: the box serves it under the same address. */
+  base?: string;
   files: OpenFile[];
   extra: Array<{ type: string; data: Buffer }>;
   limits: { loadSeconds: number; laterSeconds: number; maxPictures: number; maxWords: number };
 }
 
-export const VIEWS = ['load', 'later', 'after-tap', 'after-keys', 'phone', 'files'] as const;
+/** The five every page is pictured in, then what was scrolled to and the sheets of its pictures. */
+export const PAGE_VIEWS = ['load', 'later', 'after-tap', 'after-keys', 'phone'] as const;
+export const VIEWS = [...PAGE_VIEWS, 'scrolled', 'files'] as const;
+/** What the box could not look at. */
+export const GAPS = ['scroll', 'frames', '3d', 'webrtc'] as const;
+export type Gap = (typeof GAPS)[number];
 export type View = (typeof VIEWS)[number];
 export interface OpenAnswer {
   status: 'loaded' | 'blank' | 'crashed' | 'slow';
@@ -41,6 +48,7 @@ export interface OpenAnswer {
   imagesShown: number;
   refused: { popups: number; dialogs: number; downloads: number };
   errors: number;
+  gaps: Gap[];
 }
 export type OpenPage = (page: OpenRequest) => Promise<OpenAnswer>;
 
@@ -89,6 +97,8 @@ export function readAnswer(value: unknown, limits: OpenRequest['limits']): OpenA
   if (!Array.isArray(pictures) || pictures.length > limits.maxPictures) throw bad();
   if (typeof words !== 'string' || words.length > limits.maxWords) throw bad();
   const refused = body.refused as Record<string, unknown> | undefined;
+  const { gaps } = body;
+  if (!Array.isArray(gaps) || gaps.length > GAPS.length || !gaps.every((gap) => GAPS.includes(gap as Gap))) throw bad();
   return {
     status,
     pictures: pictures.map((picture: unknown) => {
@@ -100,7 +110,8 @@ export function readAnswer(value: unknown, limits: OpenRequest['limits']): OpenA
           Math.min(size.width, size.height) < MIN_SIDE || Math.max(size.width, size.height) > MAX_SIDE) throw bad();
       return { view: view as View, data: bytes };
     }),
-    words,
+    // Half of a split character, or a NUL, cannot be stored: replaced here, so no page can make the write fail
+    words: Buffer.from(words, 'utf8').toString('utf8').replaceAll(String.fromCharCode(0), ''),
     wordsCut: flag(body.wordsCut),
     outside: count(body.outside),
     left: flag(body.left),
@@ -108,6 +119,7 @@ export function readAnswer(value: unknown, limits: OpenRequest['limits']): OpenA
     imagesShown: count(body.imagesShown),
     refused: { popups: count(refused?.popups), dialogs: count(refused?.dialogs), downloads: count(refused?.downloads) },
     errors: count(body.errors),
+    gaps: gaps as Gap[],
   };
 }
 
@@ -122,7 +134,7 @@ const failureFor = (status: number, body: string): OpenerFailure => {
 export function openOverSocket(socketPath: string = openerSocket()): OpenPage {
   return (page) => new Promise((resolve, reject) => {
     const file = ({ data, ...rest }: { data: Buffer; type: string; name?: string }) => ({ ...rest, data: data.toString('base64') });
-    const payload = Buffer.from(JSON.stringify({ entry: page.entry, files: page.files.map(file), extra: page.extra.map(file), limits: page.limits }));
+    const payload = Buffer.from(JSON.stringify({ entry: page.entry, base: page.base, files: page.files.map(file), extra: page.extra.map(file), limits: page.limits }));
     let connected = false;
     let settled = false;
     const fail = (code: OpenerFailure) => {

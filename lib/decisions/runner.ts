@@ -124,6 +124,8 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
   let retry: string | undefined;
 
   return async function run(): Promise<void> {
+    // Whatever the models are doing, what opening pages kept is deleted once nothing is left to decide
+    await attempt('sweep_openings', () => pages.sweep());
     const slots = await prisma.decisionSlot.findMany({ where: { slot: { in: [...JOB_SLOTS] } } });
     const live = slots.some((s) => s.liveRevisionId);
     // A model being tried sees published items only after a super admin said so for it
@@ -151,7 +153,8 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
           const settle = !watchingOnly && !!picture?.liveRevisionId;
           const before = clock();
           try {
-            if (await withDeadline(() => pages.check(ref, current.fingerprint, settle), Math.min(GATE_TIMEOUT_MS, left)) === 'wait') return;
+            const trying = picture && watched(picture) ? picture.candidateRevisionId : null;
+            if (await withDeadline(() => pages.check(ref, current.fingerprint, settle, trying), Math.min(GATE_TIMEOUT_MS, left)) === 'wait') return;
           } finally {
             reading += clock() - before;
           }

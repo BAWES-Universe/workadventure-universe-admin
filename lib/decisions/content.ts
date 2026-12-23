@@ -146,17 +146,43 @@ export async function pageNeed(tx: Tx, ref: string): Promise<{ fingerprint: stri
   return { fingerprint: item.fingerprint, unseen: !!listing && (await staticPage(listing)).unseen };
 }
 
-export type PageProblem = 'too_big' | 'sound_or_motion' | 'unreadable';
+export type PageProblem = 'too_big' | 'sound_or_motion' | 'unreadable' | 'needs_network' | 'needs_3d';
 export type PageSource =
   | { fingerprint: string; problem: PageProblem }
-  | { fingerprint: string; entry: string; files: Array<{ name: string; type: string; data: Buffer }>; extra: Array<{ type: string; data: Buffer }> };
+  | {
+    fingerprint: string; title: string; code: string; entry: string; base?: string;
+    files: Array<{ name: string; type: string; data: Buffer }>; extra: Array<{ type: string; data: Buffer }>;
+  };
 
 const INLINE_PICTURE = /data:(image\/(?:png|jpeg|gif|webp|avif));base64,([a-z0-9+/]+={0,2})/gi;
-const INLINE_FONT = /data:(?:font|application\/(?:x-)?font)[a-z0-9.+/-]*;base64,[a-z0-9+/]+={0,2}/gi;
+// What a viewer's lock lets a page load from outside (lib/artifact-pass.ts), and peer connections, which no lock covers. A page that
+// names one can load later what was not there when it was opened, so it is not one that opening can show
+const OUTSIDE = /cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|RTCPeerConnection|RTCDataChannel/i;
+// The box draws no 3D (see tools/page-opener/open.js)
+const THREE_D = /getContext\(\s*['"`](?:experimental-)?webg(?:l2?|pu)|navigator\.gpu\b/i;
+
+/** What the bytes are, whatever they are named. */
+function pictureType(data: Buffer): string | null {
+  for (const type of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) if (matchesFormat(type, data)) return type;
+  return /^ftypavi[fs]/.test(data.toString('latin1', 4, 12)) ? 'image/avif' : null;
+}
 // A still picture cannot show all of an animation (every GIF counts, as when the files are read)
-const moves = (type: string, data: Buffer) =>
-  type === 'image/gif' || (type === 'image/webp' && data.includes('ANIM')) || (type === 'image/png' && data.includes('acTL')) ||
-  (type === 'image/avif' && data.subarray(0, 64).includes('avis'));
+const moves = (data: Buffer) => {
+  const type = pictureType(data);
+  return type === 'image/gif' || (type === 'image/webp' && data.includes('ANIM')) || (type === 'image/png' && data.includes('acTL')) ||
+    (type === 'image/avif' && data.subarray(0, 64).includes('avis'));
+};
+
+/** The folder viewers get this version from, when storage says where that is: the box serves it under the same address. */
+function viewedFrom(file: string): string | undefined {
+  try {
+    const url = artifactFiles.urlFor(file);
+    const base = url.slice(0, url.lastIndexOf('/') + 1);
+    return /^https?:\/\/[a-z0-9.-]+(?::\d{1,5})?\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*$/i.test(base) && base.length <= 500 ? base : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * The files of the one published version, for the page opener: the same eligibility as everything else here, asked before the
@@ -167,23 +193,27 @@ export async function pageSource(tx: Tx, ref: string, maxBytes: number): Promise
   const listing = item.eligible ? listed(item) : null;
   if (!item.eligible || !listing) return null;
   const { fingerprint } = item;
-  const { file, size, kind, media } = listing;
+  const { file, size, kind, media, title } = listing;
   if (!file || !size || !kind || !OPENED_KINDS.includes(kind) || !Array.isArray(media)) return null;
   const attached = media as MediaFile[];
   if (size + attached.reduce((total, entry) => total + entry.sizeBytes, 0) > maxBytes) return { fingerprint, problem: 'too_big' };
   if (attached.some((entry) => !entry.contentType.startsWith('image/'))) return { fingerprint, problem: 'sound_or_motion' };
 
   const page = await bytes(file, size);
-  let body: string;
+  let code: string;
   try {
-    body = new TextDecoder('utf-8', { fatal: true }).decode(page);
+    code = new TextDecoder('utf-8', { fatal: true }).decode(page);
   } catch {
     return { fingerprint, problem: 'unreadable' };
   }
-  const scan = decodeHTML(body);
+  const scan = decodeHTML(code);
   if (/<(?:audio|video)\b|data:(?:audio|video)/i.test(scan)) return { fingerprint, problem: 'sound_or_motion' };
+  if (OUTSIDE.test(scan)) return { fingerprint, problem: 'needs_network' };
+  if (THREE_D.test(scan)) return { fingerprint, problem: 'needs_3d' };
 
-  const entry = kind === 'svg' ? 'index.svg' : 'index.html';
+  // The page's own name beside its files, so its address reads as a viewer's does
+  const own = file.slice(file.lastIndexOf('/') + 1);
+  const entry = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(own) && !attached.some(({ name }) => name === own) ? own : kind === 'svg' ? 'index.svg' : 'index.html';
   const files = [{ name: entry, type: kind === 'svg' ? 'image/svg+xml' : 'text/html; charset=utf-8', data: page }];
   for (const { name, contentType, key, sizeBytes } of attached) {
     try {
@@ -191,36 +221,50 @@ export async function pageSource(tx: Tx, ref: string, maxBytes: number): Promise
     } catch {
       throw new Error('invalid_media');
     }
-    files.push({ name, type: contentType, data: await bytes(key, sizeBytes) });
+    const data = await bytes(key, sizeBytes);
+    // A file that is not what it says cannot be judged as what it says
+    if (pictureType(data) !== contentType) return { fingerprint, problem: 'unreadable' };
+    files.push({ name, type: contentType, data });
   }
   // Pictures written into the code are shown beside the files, so one the page only draws later is still looked at
   const inline = new Map<string, { type: string; data: Buffer }>();
   for (const [ref, type, data] of scan.matchAll(INLINE_PICTURE)) inline.set(ref, { type: type.toLowerCase(), data: Buffer.from(data, 'base64') });
   const extra = [...inline.values()];
-  if ([...files.slice(1), ...extra].some((picture) => moves(picture.type, picture.data))) return { fingerprint, problem: 'sound_or_motion' };
+  if ([...files.slice(1), ...extra].some((picture) => moves(picture.data))) return { fingerprint, problem: 'sound_or_motion' };
 
   const current = await inspectSubject(tx, ref, 'shadow');
   if (!current.eligible || current.fingerprint !== fingerprint) return null;
-  return { fingerprint, entry, files, extra };
+  return { fingerprint, title, code, entry, base: viewedFrom(file), files, extra };
+}
+
+/**
+ * What the text check reads of an opened page: its title, the words it showed and all of its code, nothing cut out of it (anything
+ * left out would be a place to hide). `secret` and `truncated` mean the model would not get it whole.
+ */
+export function openedText(title: string, shown: string, code: string, maxBytes: number): { text: string; truncated: boolean; secret: boolean } {
+  const full = title + '\n\nWords the page showed when it was opened:\n' + shown + '\n\nThe code of the page:\n' + code;
+  const whole = Buffer.from(full, 'utf8');
+  const truncated = whole.length > maxBytes;
+  const text = truncated ? whole.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD+$/, '') : full;
+  // The key check takes any long mixed run for a key, which every picture written into the code is: those are left out of this look
+  // only (the model still gets them)
+  const looked = text.replace(/data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[a-z0-9+/]+={0,2}/gi, 'data:');
+  return { text, truncated, secret: blocksSharing(findInText(looked, 'published')) };
 }
 
 /** An opened page: its words as shown and its code for the text check, its pictures for the picture check. */
-async function openedEvidence(tx: Tx, listing: Listing, opening: { words: string | null; pictures: unknown }): Promise<Evidence> {
+async function openedEvidence(tx: Tx, listing: Listing, opening: { words: string | null; pictures: unknown; covered: unknown }): Promise<Evidence> {
   const { title, file, size } = listing;
   const pictures = opening.pictures as Array<{ ref: string }> | null;
   if (!file || !size || opening.words === null || !pictures?.length) throw new Error('invalid_opening');
-  const code = new TextDecoder('utf-8', { fatal: true }).decode(await bytes(file, size))
-    .replace(INLINE_PICTURE, 'data:[picture]')
-    .replace(INLINE_FONT, 'data:[font]');
-  const full = title + '\n\nWords the page showed when it was opened:\n' + opening.words + '\n\nThe code of the page:\n' + code;
-  const { values } = await readOpenerSettings(tx);
-  const whole = Buffer.from(full, 'utf8');
-  const limit = values.maxTextKb * 1000;
-  const truncated = whole.length > limit;
-  const text = truncated ? whole.subarray(0, limit).toString('utf8').replace(/\uFFFD+$/, '') : full;
-  const media = pictures.map(({ ref }) => ({ kind: 'image' as const, ref }));
+  const code = new TextDecoder('utf-8', { fatal: true }).decode(await bytes(file, size));
+  // The bound it was found to fit when it was opened, so a setting changed since cannot cut it now
+  const bound = (opening.covered as { textBytes?: unknown } | null)?.textBytes;
+  const limit = typeof bound === 'number' ? bound : (await readOpenerSettings(tx)).values.maxTextKb * 1000;
+  const { text, truncated, secret } = openedText(title, opening.words, code, limit);
   // A potential credential is never sent, and neither are the pictures of a page that holds one
-  if (blocksSharing(findInText(text, 'published'))) return { text: '', textTruncated: true, contains: ['text', 'image'], media: [] };
+  if (secret) return { text: '', textTruncated: true, contains: ['text', 'image'], media: [] };
+  const media = pictures.map(({ ref }) => ({ kind: 'image' as const, ref }));
   return { text, textTruncated: truncated, textLimit: text.length, contains: ['text', 'image'], media };
 }
 
@@ -243,7 +287,7 @@ async function evidence(tx: Tx, ref: string, item: Allowed): Promise<Evidence | 
   if (!read.unseen) return read.evidence;
   const opening = await tx.pageOpening.findUnique({
     where: { subjectRef_fingerprint: { subjectRef: ref, fingerprint: item.fingerprint } },
-    select: { status: true, words: true, pictures: true },
+    select: { status: true, words: true, pictures: true, covered: true },
   });
   if (opening?.status === 'ready') return openedEvidence(tx, item.listing, opening);
   if (opening?.status === 'pending' || opening?.status === 'done') return null;

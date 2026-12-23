@@ -34,7 +34,7 @@ const live = { slot: 'discover-check', liveRevisionId: 'current' };
 const watching = { slot: 'discover-check', candidateRevisionId: 'observer', watchRevisionId: 'observer' };
 const due = (listingId: string) => ({ listingId, queuedAt: new Date(100), version: 1, epoch: 1, shownTitle: 'Fictional' });
 /** Pages that need no opening: what opening does to the pass is tested with the page opener. */
-const nothingToOpen = { check: async () => 'go' as const, kick: () => {}, idle: async () => {} };
+const nothingToOpen = { check: async () => 'go' as const, sweep: async () => {}, kick: () => {}, idle: async () => {} };
 const page = Array.from({ length: 25 }, (_, i) => due(String(i)));
 
 function fixtures() {

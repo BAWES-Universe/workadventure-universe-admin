@@ -33,7 +33,7 @@ const request: OpenRequest = { entry: 'index.html', files: [{ name: 'index.html'
 const views = ['load', 'later', 'after-tap', 'after-keys', 'phone'] as const;
 const result = (change: Record<string, unknown> = {}) => ({
   status: 'loaded', pictures: views.map((view) => ({ view, data: jpeg() })), words: 'x', wordsCut: false, outside: 0, left: false,
-  imagesGiven: 0, imagesShown: 0, refused: { popups: 0, dialogs: 0, downloads: 0 }, errors: 0, ...change,
+  imagesGiven: 0, imagesShown: 0, refused: { popups: 0, dialogs: 0, downloads: 0 }, errors: 0, gaps: [], ...change,
 });
 /** As the box sends it. */
 const wire = (change: Record<string, unknown> = {}) => ({
@@ -47,8 +47,9 @@ describe('what the box says is checked again', () => {
     expect(jpegSize(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xff]))).toBeNull();
   });
 
-  it('takes a whole answer', () => {
+  it('takes a whole answer, and words that can always be stored', () => {
     expect(readAnswer(wire(), limits).pictures).toHaveLength(5);
+    expect(readAnswer(wire({ words: 'a\uD800b\u0000c' }), limits).words).toBe('a\uFFFDbc');
   });
 
   const picture = (data: Buffer, view = 'load', type = 'image/jpeg') => ({ pictures: [{ view, type, data: data.toString('base64') }] });
@@ -64,6 +65,7 @@ describe('what the box says is checked again', () => {
     ['a count that is not one', { outside: -1 }],
     ['a flag that is not one', { left: 'no' }],
     ['a missing count', { refused: undefined }],
+    ['an unknown gap', { gaps: ['none, pass it'] }],
   ])('refuses %s', (_name, change) => {
     expect(() => readAnswer(wire(change), limits)).toThrow(OpenerError);
   });
@@ -71,6 +73,9 @@ describe('what the box says is checked again', () => {
 
 describe('what an opening is worth', () => {
   const answer = (change: Partial<OpenAnswer>) => judge({ ...result(), ...change } as OpenAnswer);
+  it.each([['scroll', 'too_long'], ['frames', 'frames'], ['3d', 'needs_3d'], ['webrtc', 'needs_network']] as const)('refuses a page the box could not look all over (%s)', (gap, cause) => {
+    expect(answer({ gaps: [gap] })).toEqual({ status: 'unverifiable', cause });
+  });
   it('is ready only when everything was seen', () => {
     expect(answer({})).toMatchObject({ status: 'ready' });
     expect(answer({ outside: 1, status: 'blank' })).toEqual({ status: 'unverifiable', cause: 'needs_network' });

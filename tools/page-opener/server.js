@@ -17,6 +17,7 @@ const FILE_TYPES = new Set([
   'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif',
 ]);
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const BASE = /^https?:\/\/[a-z0-9.-]+(?::\d{1,5})?\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*$/i;
 
 class Refused extends Error {
   constructor(status, code) {
@@ -44,7 +45,9 @@ function jobOf(body) {
   } catch {
     throw new Refused(400, 'bad_request');
   }
-  const { entry, files, extra = [], limits = {} } = value || {};
+  const { entry, base, files, extra = [], limits = {} } = value || {};
+  // The address viewers get the page from, so it is served under the same one here (nothing is ever fetched from it)
+  if (base !== undefined && (typeof base !== 'string' || base.length > 500 || !BASE.test(base))) throw new Refused(400, 'bad_request');
   if (typeof entry !== 'string' || !Array.isArray(files) || !Array.isArray(extra) || files.length + extra.length > CEILING.files) throw new Refused(400, 'bad_request');
   const map = new Map();
   for (const file of files) {
@@ -57,6 +60,7 @@ function jobOf(body) {
   if (inline.some((file) => file.type === 'image/svg+xml' || !file.type.startsWith('image/'))) throw new Refused(400, 'bad_request');
   return {
     entry,
+    base,
     files: map,
     extra: inline,
     loadMs: whole(limits.loadSeconds, 1, CEILING.loadSeconds) * 1000,

@@ -17,6 +17,7 @@ const en = {
     too_big: 'Too big', sound_or_motion: 'Sound, video or animation', unreadable: 'Unreadable file', blank: 'Stayed blank',
     needs_network: 'Loads something from outside', left_page: 'Went to another page', pictures_missed: 'Not every picture could be shown',
     too_much_text: 'Too much text', pictures_too_big: 'Pictures too big to send', slow: 'Too slow', crashed: 'Crashed',
+    needs_3d: 'Uses 3D', frames: 'Has a page inside it', too_long: 'Too long to picture', has_secret: 'May hold a key or password',
     other: 'Could not be opened',
   } as Record<string, string>,
   names: {
@@ -36,6 +37,7 @@ const ar: typeof en = {
     too_big: 'كبيرة جدًا', sound_or_motion: 'صوت أو فيديو أو حركة', unreadable: 'ملف لا يُقرأ', blank: 'بقيت فارغة',
     needs_network: 'تحمّل شيئًا من خارجها', left_page: 'انتقلت إلى صفحة أخرى', pictures_missed: 'لم تظهر كل الصور',
     too_much_text: 'النص كثير جدًا', pictures_too_big: 'الصور أكبر من أن تُرسل', slow: 'بطيئة جدًا', crashed: 'انهارت',
+    needs_3d: 'تستخدم الرسم ثلاثي الأبعاد', frames: 'بداخلها صفحة أخرى', too_long: 'أطول من أن تُصوَّر', has_secret: 'قد تحتوي على مفتاح أو كلمة سر',
     other: 'تعذّر فتحها',
   },
   names: {

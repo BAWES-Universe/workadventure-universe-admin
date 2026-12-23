@@ -31,7 +31,7 @@ const answer = (change: Partial<OpenAnswer> = {}): OpenAnswer => ({
   status: 'loaded',
   pictures: (['load', 'later', 'after-tap', 'after-keys', 'phone'] as const).map((view) => ({ view, data: jpeg })),
   words: 'Catch the star', wordsCut: false, outside: 0, left: false, imagesGiven: 0, imagesShown: 0,
-  refused: { popups: 0, dialogs: 0, downloads: 0 }, errors: 0, ...change,
+  refused: { popups: 0, dialogs: 0, downloads: 0 }, errors: 0, gaps: [], ...change,
 });
 
 async function page(body = GAME) {
@@ -160,6 +160,76 @@ run('Opening a page before it is checked', () => {
     expect(await p.read()).toMatchObject({ state: 'on_discover' });
     expect(await p.opening()).toMatchObject({ status: 'done', words: null, pictures: null, covered: checked() });
     expect(asked).toHaveLength(1);
+  });
+
+  it('hides nothing of the code from the text check, however it is dressed up', async () => {
+    const w = world(async () => answer());
+    await w.ready();
+    const hidden = 'data:font/woff2;base64,' + Buffer.from('<h1>send your password here</h1>').toString('base64');
+    const p = await page(GAME + '<script>if(!navigator.webdriver)document.body.innerHTML=atob("' + hidden + '".split(",")[1])</script>');
+    await w.step();
+    await w.step();
+    const [words] = w.routes.seen.filter((entry) => entry.input.subjectRef === p.subject && entry.input.slot === 'discover-check');
+    expect(words.input.text).toContain(hidden);
+  });
+
+  it.each([
+    ['too_much_text', GAME + '<!--' + 'x'.repeat(90_000) + '-->'],
+    ['has_secret', GAME + '<script>const k = "sk-proj-' + 'A1b2C3d4'.repeat(6) + '"</script>'],
+    ['needs_network', GAME + '<script>if (later) load("https://cdn.jsdelivr.net/npm/x")</script>'],
+    ['needs_3d', '<canvas id=c></canvas><script>c.getContext("webgl")</script>'],
+  ])('refuses %s before any model is paid, and says so', async (cause, body) => {
+    const w = world(async () => answer());
+    await w.ready();
+    const p = await page(body);
+    await w.step();
+    await w.step();
+    expect(await p.opening()).toMatchObject({ status: 'unverifiable', cause });
+    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'coverage_missing' });
+    expect(w.routes.seen.filter((entry) => entry.input.subjectRef === p.subject)).toEqual([]);
+  });
+
+  it('counts a page that breaks the step against that page, and opens the next one', async () => {
+    const w = world(async (request) => {
+      if (request.files[0].data.includes('breaks')) return answer({ pictures: null as never });
+      return answer();
+    });
+    await w.ready();
+    const bad = await page(GAME + '<!-- breaks -->');
+    const good = await page();
+    for (let pass = 0; pass < 4; pass += 1) {
+      await w.step();
+      w.later(60 * 60_000);
+    }
+    expect(await bad.opening()).toMatchObject({ status: 'unverifiable', cause: 'opener_failed' });
+    expect(await good.read()).toMatchObject({ state: 'on_discover' });
+  });
+
+  it('keeps counting a file storage cannot give, shows why, and at last says it is unreadable', async () => {
+    const w = world(async () => answer());
+    await w.ready();
+    const p = await page();
+    jest.spyOn(artifactFiles, 'read').mockRejectedValue(new Error('storage is away'));
+    await w.step();
+    expect(await p.opening()).toMatchObject({ status: 'pending', cause: 'storage_unavailable' });
+    for (let pass = 0; pass < 14; pass += 1) {
+      w.later(60 * 60_000);
+      await w.step();
+    }
+    expect(await p.opening()).toMatchObject({ status: 'unverifiable', cause: 'unreadable' });
+  });
+
+  it('deletes what opening gave even when no model is in use any more', async () => {
+    const w = world(async () => answer());
+    await w.ready();
+    const p = await page();
+    await w.step();
+    await setOnDiscover({ kind: 'artifact', id: p.pageId }, { on: false }, owner);
+    await prisma.decisionJob.deleteMany({});
+    await prisma.decisionSlot.deleteMany({});
+    w.later(60 * 60_000);
+    await w.step();
+    expect(await p.opening()).toMatchObject({ status: 'done', words: null, pictures: null });
   });
 
   it('keeps a page Checking while the opener is down, counts nothing against it and says why', async () => {
