@@ -1154,6 +1154,40 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
 }
 
 /**
+ * A person overrules a check's "no" for the version it refused: it is listed as a pass would list it. Only that answer: a new version, a new
+ * title, a hold or a new question since the person looked makes it another one, and nothing changes. The epoch moves on, so a late answer to
+ * the old question (the picture check, say) can never land on what a person decided.
+ */
+export async function approveRefused(listingId: string, revision: string, adminId: string, record?: RecordCaseAction, askedNow?: Date): Promise<boolean> {
+  const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
+  if (!found) return false;
+  const ref = refOf(found.item);
+  return prisma.$transaction(async (tx) => {
+    await lockPublication(tx, ref);
+    await lockSubject(tx, ref);
+    const clock = await readClock(tx);
+    await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
+    const now = askedNow ?? new Date();
+    const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
+    if (!listing || listing.state !== 'needs_changes' || !listing.heldReason || refusalRevision(listing) !== revision) return false;
+    const eligible = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT l.id FROM discover_listings l JOIN discover_items i ON i.id = l.item_id AND i.on_discover
+      LEFT JOIN artifacts a ON a.id = i.artifact_id
+      LEFT JOIN brick_templates t ON t.id = i.brick_template_id LEFT JOIN bots b ON b.id = t.bot_id
+      WHERE l.id = ${listing.id} AND ${stillEligibleSql(now)} AND ${notHeldSql()} AND NOT ${staleSql()}`);
+    if (!eligible.length) return false;
+    const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
+    const listed = await tx.discoverListing.update({
+      where: { id: listing.id },
+      data: { state: 'on_discover', reasonCode: null, heldReason: null, epoch: listing.epoch + 1, checkQueuedAt: null, askedGen: clock, listedAt: now },
+    });
+    await logListing(tx, item, listed, 'needs_changes', 'on_discover', null, adminId);
+    await record?.(tx);
+    return true;
+  });
+}
+
+/**
  * "We could not verify it yet" back to Checking: for the engine to ask again once it can (a route came back, coverage was added). Same
  * version, new epoch, so an answer to the earlier question can never land. Only a listing that cannot be verified moves, and not one that
  * is too large (asking again would end the same way; a smaller version is a new version); a listing that needs changes waits for a new
@@ -1266,7 +1300,11 @@ async function afterCommit<T>(follow: Promise<T>): Promise<T> {
   }
 }
 
-/** Serialize the maker's request with a hold/release. A failed check is not a human hold. */
+/** A check's "no" as something a person can be asked about: which listing and which answer it was (a new question is another one). */
+export const refusalRevision = (listing: { id: string; epoch: number }): string => `check:${listing.id}:${listing.epoch}`;
+export const isRefusalRevision = (revision: string | null): revision is string => !!revision?.startsWith('check:');
+
+/** Serialize the maker's request with a hold/release. A check that could not finish is not something to review; a check that said no is. */
 export async function reviewableListing(tx: Db, itemId: string, ownerId: string): Promise<{ listingId: string; revision: string | null } | null> {
   const where = { id: itemId, OR: [{ artifact: { ownerId } }, { brickTemplate: { makerId: ownerId } }] };
   const found = await tx.discoverItem.findFirst({ where });
@@ -1294,7 +1332,11 @@ export async function reviewableListing(tx: Db, itemId: string, ownerId: string)
     locked.forEach((row) => taken.add(row.source_id));
     reaching = await reachingHolds(tx, ref);
   }
-  if (!item.universeHold && !heldBy(reaching)) return null;
+  if (!item.universeHold && !heldBy(reaching)) {
+    // Nobody holds it: what is left to ask a person about is a check that said no to what is published now
+    const refused = item.onDiscover ? await tx.discoverListing.findFirst({ where: { itemId, state: 'needs_changes', heldReason: { not: null } }, select: { id: true, epoch: true } }) : null;
+    return refused ? { listingId: refused.id, revision: refusalRevision(refused) } : null;
+  }
   // A listing held back only because of how it was copied (a chain longer than the limit, no hold of anybody on it) has nothing a review could
   // lift: no case is made and nobody is paged. The maker is told why.
   if (!item.universeHold && reaching.rows.length === 0) throw new DiscoverError('not_reviewable', 409, 'This App cannot be listed because the chain of copies it comes from is too long. A review cannot change that.');
