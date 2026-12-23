@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db';
-import { SHARING_KEYS, shareRoomFromRows, type Audience } from '@/lib/people-settings';
+import { SHARING_KEYS, shareRoomFromRows, type RoomAudience } from '@/lib/people-settings';
 
 /** What the game's You says beside each line, so nobody has to open a page to know how it stands. Numbers only. */
 export interface Glance {
@@ -8,7 +8,7 @@ export interface Glance {
   apps: { connected: number; signedOut: number };
   aiKeys: { saved: number; stopped: number };
   /** Who sees which room they are in. */
-  shareRoom: Audience;
+  shareRoom: RoomAudience;
 }
 
 export async function myGlance(userId: string): Promise<Glance> {

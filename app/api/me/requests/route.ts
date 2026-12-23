@@ -11,14 +11,15 @@ const answer = chatRequestsRoute(METHODS);
 export const OPTIONS = async (request: NextRequest) => chatRequestsPreflight(request, METHODS);
 
 /**
- * GET /api/me/requests - messages that ask to chat: `{ incoming, asked, accepted }`. `incoming` wait for your answer, `asked`
- * are yours that have none yet, and `accepted` are yours that one of your devices still has to put in the chat.
+ * GET /api/me/requests - messages that ask to chat: `{ incoming, asked, accepted, longest }`. `incoming` wait for your
+ * answer, `asked` are yours that have none yet, `accepted` are yours that one of your devices still has to put in the chat,
+ * and `longest` is how many characters a first message can have.
  */
 export const GET = (request: NextRequest) => answer(request, listChatRequests);
 
 /**
  * POST /api/me/requests { to: <account uuid>, text } - the one message you may send to someone you can't write to yet.
- * A refusal says why in `code`: not_accepting_requests, too_many_open_requests, already_asked, asked_you, reachable, blocked.
+ * A refusal says why in `code`: no_links, text_too_long, not_accepting_requests, too_many_open_requests, already_asked, asked_you, reachable, blocked.
  */
 export const POST = (request: NextRequest) =>
   answer(request, async (me) => {

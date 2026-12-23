@@ -22,10 +22,26 @@ describe('Sharing dropdowns', () => {
     await ready();
     fireEvent.click(screen.getByTestId('share-room'));
     const options = screen.getAllByRole('option');
+    expect(options.map((option) => option.textContent)).toEqual(['Everyone', 'Friends and people in your universes', 'Friends', 'No one']);
+    expect(options[1].getAttribute('aria-selected')).toBe('true');
+    expect(options[1].querySelector('svg')).toBeTruthy();
+    expect(options[0].querySelector('svg')).toBeNull();
+  });
+
+  it('offers the passport three answers, Everyone first', async () => {
+    await ready();
+    fireEvent.click(screen.getByTestId('share-passport'));
+    const options = screen.getAllByRole('option');
     expect(options.map((option) => option.textContent)).toEqual(['Everyone', 'Friends', 'No one']);
     expect(options[0].getAttribute('aria-selected')).toBe('true');
-    expect(options[0].querySelector('svg')).toBeTruthy();
-    expect(options[1].querySelector('svg')).toBeNull();
+  });
+
+  it('says what a choice comes to for strangers', async () => {
+    await ready();
+    expect(screen.getByText(/Strangers only see how many people are in a room/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId('share-room'));
+    fireEvent.click(screen.getByRole('option', { name: 'Everyone' }));
+    expect(screen.getByText(/strangers too/)).toBeTruthy();
   });
 
   it('closes when you press anywhere else', async () => {
@@ -67,10 +83,10 @@ describe('Sharing dropdowns', () => {
     await ready();
     fireEvent.click(screen.getByTestId('share-room'));
     const options = screen.getAllByRole('option');
-    expect(document.activeElement).toBe(options[0]);
-    fireEvent.keyDown(options[0], { key: 'ArrowDown' });
     expect(document.activeElement).toBe(options[1]);
-    fireEvent.keyDown(options[1], { key: 'Tab' });
+    fireEvent.keyDown(options[1], { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(options[2]);
+    fireEvent.keyDown(options[2], { key: 'Tab' });
     expect(screen.queryAllByRole('listbox')).toHaveLength(0);
   });
 });

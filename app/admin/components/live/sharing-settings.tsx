@@ -4,19 +4,33 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 import { Check, ChevronDown } from 'lucide-react';
 import { authenticatedFetch } from '@/lib/client-auth';
 import {
+  AUDIENCES,
+  ROOM_AUDIENCES,
   SHARE_PASSPORT_KEY,
   SHARE_ROOM_KEY,
   SHARING_KEYS,
   shareRoomFromRows,
   sharePassportFromRows,
   type Audience,
+  type RoomAudience,
 } from '@/lib/people-settings';
 import styles from '../../sharing/sharing.module.css';
 
-const LABEL: Record<Audience, string> = { everyone: 'Everyone', friends: 'Friends', nobody: 'No one' };
-const CHOICES: Audience[] = ['everyone', 'friends', 'nobody'];
+const LABEL: Record<RoomAudience, string> = {
+  everyone: 'Everyone',
+  members: 'Friends and people in your universes',
+  friends: 'Friends',
+  nobody: 'No one',
+};
+/** What each choice comes to for the ones who are left out. */
+const ROOM_HINT: Record<RoomAudience, string> = {
+  everyone: 'Anyone who can enter the room sees your name in Live now, strangers too.',
+  members: 'Shows in Live now and your friends’ list. Strangers only see how many people are in a room.',
+  friends: 'Shows in Live now and your friends’ list, for friends only. Nobody else counts you.',
+  nobody: 'Nobody outside your room sees that you’re in it, and you’re not counted.',
+};
 
-type Choices = { room: Audience; passport: Audience };
+type Choices = { room: RoomAudience; passport: Audience };
 
 /** The caller's two sharing choices, saved the moment one changes; a failed save puts the old choice back. */
 function useSharing() {
@@ -40,7 +54,7 @@ function useSharing() {
     };
   }, []);
 
-  const change = async (field: keyof Choices, value: Audience) => {
+  const change = async <Field extends keyof Choices>(field: Field, value: Choices[Field]) => {
     const before = choices;
     if (!before) return;
     setChoices({ ...before, [field]: value });
@@ -59,12 +73,21 @@ function useSharing() {
   return { choices, failed, change };
 }
 
+interface PickProps<Choice extends RoomAudience> {
+  id: string;
+  label: string;
+  choices: readonly Choice[];
+  value: Choice | null;
+  disabled: boolean;
+  onPick: (value: Choice) => void;
+}
+
 /**
- * The dropdown that opens the three answers, behaving like the game's device list: it closes on a tap or click anywhere
+ * The dropdown that opens the answers, behaving like the game's device list: it closes on a tap or click anywhere
  * else (which also closes it when the other one is opened), on Escape and on Tab; arrow keys move, Enter picks, and the
  * list opens upward when there is no room under the field.
  */
-function AudiencePick({ id, label, value, disabled, onPick }: { id: string; label: string; value: Audience | null; disabled: boolean; onPick: (value: Audience) => void }) {
+function AudiencePick<Choice extends RoomAudience>({ id, label, choices, value, disabled, onPick }: PickProps<Choice>) {
   const [open, setOpen] = useState(false);
   const [upward, setUpward] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -108,14 +131,14 @@ function AudiencePick({ id, label, value, disabled, onPick }: { id: string; labe
   const show = () => {
     if (disabled || !head.current) return;
     const rect = head.current.getBoundingClientRect();
-    const listHeight = CHOICES.length * 46 + 12;
+    const listHeight = choices.length * 46 + 12;
     setUpward(rect.bottom + listHeight + 8 > window.innerHeight && rect.top - listHeight - 8 > 0);
     setOpen(true);
   };
 
   // Opening puts the focus on the chosen row
   useEffect(() => {
-    if (open) focusOption(Math.max(0, CHOICES.indexOf(value as Audience)));
+    if (open) focusOption(Math.max(0, value ? choices.indexOf(value) : 0));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -164,7 +187,7 @@ function AudiencePick({ id, label, value, disabled, onPick }: { id: string; labe
       </button>
       {open && (
         <ul className={styles.menu} data-upward={upward} role="listbox" aria-label={label} ref={panel} onKeyDown={onPanelKeyDown}>
-          {CHOICES.map((choice) => (
+          {choices.map((choice) => (
             <li key={choice} role="presentation">
               <button
                 type="button"
@@ -187,7 +210,7 @@ function AudiencePick({ id, label, value, disabled, onPick }: { id: string; labe
   );
 }
 
-/** Who sees which room you are in, and who sees your passport. Everyone until you choose otherwise. */
+/** Who sees which room you are in, and who sees your passport. */
 export function SharingSettings() {
   const { choices, failed, change } = useSharing();
   const loading = choices === null && !failed;
@@ -199,10 +222,10 @@ export function SharingSettings() {
             Share which room I’m in with
           </h2>
           <p className={styles.hint} id="share-room-hint">
-            Shows in Live now and your friends’ list.
+            {ROOM_HINT[choices?.room ?? 'members']}
           </p>
         </div>
-        <AudiencePick id="share-room" label="Share which room I’m in with" value={choices?.room ?? null} disabled={loading || failed} onPick={(value) => change('room', value)} />
+        <AudiencePick id="share-room" label="Share which room I’m in with" choices={ROOM_AUDIENCES} value={choices?.room ?? null} disabled={loading || failed} onPick={(value) => change('room', value)} />
       </div>
       <div className={styles.line}>
         <div>
@@ -213,7 +236,7 @@ export function SharingSettings() {
             The stamps on your profile.
           </p>
         </div>
-        <AudiencePick id="share-passport" label="Show my passport to" value={choices?.passport ?? null} disabled={loading || failed} onPick={(value) => change('passport', value)} />
+        <AudiencePick id="share-passport" label="Show my passport to" choices={AUDIENCES} value={choices?.passport ?? null} disabled={loading || failed} onPick={(value) => change('passport', value)} />
       </div>
       {failed && (
         <p className={styles.hint} role="status">

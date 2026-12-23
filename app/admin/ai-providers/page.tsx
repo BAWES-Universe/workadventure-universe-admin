@@ -10,6 +10,7 @@ import { FormSheet } from '../components/form-sheet';
 import { EnabledPill, providerTypeLabel } from './components/provider-state';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { useToast } from '@/components/ui/toast';
+import { ContactLimitsGroup } from '../components/contact-limits';
 import { UniverseAiLimits } from '../components/limits';
 import { CapabilityPauses } from '../components/pauses';
 import { VoiceSection } from './voice-section';
@@ -272,6 +273,7 @@ export default function AiProvidersPage() {
       <CapabilityPauses />
 
       <UniverseAiLimits />
+      <ContactLimitsGroup />
 
       <FormSheet
         open={makingDefault !== null}

@@ -12,12 +12,14 @@ jest.mock('@/lib/db', () => ({
     ban: { findFirst: jest.fn().mockResolvedValue(null) },
     worldMember: { findUnique: jest.fn() },
     role: { findUnique: jest.fn() },
-    universeMember: { findUnique: jest.fn() },
+    universeMember: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
     userAvatar: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) },
     visitCard: { findUnique: jest.fn().mockResolvedValue(null) },
     bot: { findFirst: jest.fn() },
     roomAccess: { create: jest.fn().mockResolvedValue({}) },
     userPreference: { findMany: jest.fn().mockResolvedValue([]) },
+    universe: { findMany: jest.fn().mockResolvedValue([]) },
+    friendship: { findMany: jest.fn().mockResolvedValue([]) },
   },
 }));
 jest.mock('@/lib/oidc', () => ({ authenticateRequest: jest.fn() }));
@@ -168,19 +170,30 @@ describe('GET /api/room/access, permissions from roles', () => {
 
   it('says who may see from outside that they are here, and nobody when that can\'t be read', async () => {
     roles([], []);
-    expect((await enter()).shareRoom).toBe('everyone');
+    db.universeMember.findMany.mockResolvedValueOnce([{ userId: PERSON.id, universeId: 'joined' }]);
+    db.universe.findMany.mockResolvedValueOnce([{ id: 'owned', ownerId: PERSON.id }]);
+    db.friendship.findMany.mockResolvedValueOnce([{ user1Id: 'someone', user1: { uuid: 'uuid-blocked' }, user2: { uuid: PERSON.uuid } }]);
+    expect((await enter()).sharing).toEqual({ shareRoom: 'members', universes: ['joined', 'owned'], hiddenFrom: ['uuid-blocked'] });
 
     db.userPreference.findMany.mockResolvedValueOnce([{ key: 'people.shareRoom', value: 'friends' }]);
-    expect((await enter()).shareRoom).toBe('friends');
+    expect((await enter()).sharing.shareRoom).toBe('friends');
     expect(db.userPreference.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: expect.objectContaining({ userId: PERSON.id }) }));
 
     // Live now's older switch still counts
     db.userPreference.findMany.mockResolvedValueOnce([{ key: 'people.hideLocation', value: true }]);
-    expect((await enter()).shareRoom).toBe('nobody');
+    expect((await enter()).sharing.shareRoom).toBe('nobody');
 
     db.userPreference.findMany.mockRejectedValueOnce(new Error('down'));
     const body = await enter();
     expect(body.status).toBe('ok');
-    expect(body.shareRoom).toBe('nobody');
+    expect(body.sharing).toEqual({ shareRoom: 'nobody', universes: [], hiddenFrom: [] });
+  });
+
+  it('only counts someone without an account for the ones outside', async () => {
+    (authenticateRequest as jest.Mock).mockResolvedValue({ isAuthenticated: false });
+    db.user.findFirst.mockResolvedValue(null);
+    const url = `http://localhost/api/room/access?userIdentifier=guest-1&playUri=${encodeURIComponent('http://play.test/@/uni/world/room')}`;
+    const body = await (await roomAccess(new NextRequest(url, { headers: { Authorization: process.env.ADMIN_API_TOKEN as string } }))).json();
+    expect(body.sharing).toEqual({ shareRoom: 'members', universes: [], hiddenFrom: [] });
   });
 });

@@ -43,6 +43,8 @@ export const db = {
     universePublic?: boolean;
   }[],
   visits: [] as { userId: string; worldId: string; worldName: string; accessedAt: Date }[],
+  /** app_settings: what a super admin saved, by its key. */
+  settings: new Map<string, unknown>(),
   rooms: [] as { universe: string; universeName: string; world: string; worldName: string; slug: string; name: string }[],
   reset() {
     this.rooms.length = 0;
@@ -53,6 +55,7 @@ export const db = {
     this.preferences.length = 0;
     this.members.length = 0;
     this.visits.length = 0;
+    this.settings.clear();
   },
 };
 
@@ -234,8 +237,16 @@ export const fakePrisma = {
   },
   universeMember: {
     findMany: jest.fn(async ({ where }: { where: Where }) => db.universeMembers.filter((member) => matches(member, where))),
+    groupBy: jest.fn(async ({ where }: { where: Where }) => {
+      const members = db.universeMembers.filter((member) => matches(member, where));
+      return [...new Set(members.map(({ universeId }) => universeId))].map((universeId) => ({
+        universeId,
+        _count: { _all: members.filter((member) => member.universeId === universeId).length },
+      }));
+    }),
   },
   universe: { findMany: jest.fn(async () => []) },
+  appSetting: { findUnique: jest.fn(async ({ where }: { where: { key: string } }) => (db.settings.has(where.key) ? { value: db.settings.get(where.key) } : null)) },
   $executeRaw: jest.fn(async () => 0),
   $transaction: jest.fn(async (work: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)): Promise<unknown> =>
     typeof work === 'function' ? work(fakePrisma) : Promise.all(work)),

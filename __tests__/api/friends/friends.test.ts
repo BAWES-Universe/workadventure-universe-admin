@@ -240,8 +240,17 @@ describe('/api/friends', () => {
     it('start at the defaults', async () => {
       const res = await get(getSettings, '/settings', { userUuid: 'uuid-a' });
       expect(await res.json()).toEqual({
-        settings: { ringFrom: 'friends_and_members', friendRequestsFrom: 'anyone', findableByName: true, friendsSeeLocation: true },
+        settings: { ringFrom: 'friends_and_members', friendRequestsFrom: 'anyone', findableByName: true, friendsSeeLocation: true, shareRoom: 'members' },
       });
+    });
+
+    it('who sees your room is one choice, whichever way it is said', async () => {
+      const save = async (settings: object) => (await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-a', settings })).json();
+      expect((await save({ shareRoom: 'everyone' })).settings).toMatchObject({ shareRoom: 'everyone', friendsSeeLocation: true });
+      expect((await save({ friendsSeeLocation: false })).settings).toMatchObject({ shareRoom: 'nobody', friendsSeeLocation: false });
+      // Off and on again is not a yes to strangers.
+      expect((await save({ friendsSeeLocation: true })).settings).toMatchObject({ shareRoom: 'members', friendsSeeLocation: true });
+      expect((await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-a', settings: { shareRoom: 'strangers' } })).status).toBe(400);
     });
 
     it('save partial changes and reject unknown fields or values', async () => {
@@ -416,10 +425,19 @@ describe('/api/friends', () => {
     await action('a', 'b', 'request');
     await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-b', settings: { ringFrom: 'friends_and_members' } });
     const res = await get(relationship, '/relationship', { userUuid: 'uuid-b', targetUuid: 'uuid-a' });
-    expect(await res.json()).toEqual({ relationship: 'request_received', sharedWorld: true, target: { ringFrom: 'friends_and_members', friendsSeeLocation: true } });
+    expect(await res.json()).toEqual({ relationship: 'request_received', mayInvite: false, sharedWorld: true, target: { ringFrom: 'friends_and_members', friendsSeeLocation: true } });
     const back = await get(relationship, '/relationship', { userUuid: 'uuid-a', targetUuid: 'uuid-b' });
-    expect(await back.json()).toEqual({ relationship: 'request_sent', sharedWorld: true, target: { ringFrom: 'friends_and_members', friendsSeeLocation: true } });
+    expect(await back.json()).toEqual({ relationship: 'request_sent', mayInvite: false, sharedWorld: true, target: { ringFrom: 'friends_and_members', friendsSeeLocation: true } });
     expect((await get(relationship, '/relationship', { userUuid: 'uuid-a', targetUuid: 'uuid-g' })).status).toBe(404);
+  });
+
+  it('relationship says who may ask whom over: friends, and people of the same universe', async () => {
+    const mayInvite = async () => (await (await get(relationship, '/relationship', { userUuid: 'uuid-a', targetUuid: 'uuid-b' })).json()).mayInvite;
+    expect(await mayInvite()).toBe(false);
+    for (const userId of ['a', 'b']) db.universeMembers.push({ userId, universeId: 'club' });
+    expect(await mayInvite()).toBe(true);
+    await action('b', 'a', 'block');
+    expect(await mayInvite()).toBe(false);
   });
 
   it('relationship says sharedWorld only when both are members of one world', async () => {

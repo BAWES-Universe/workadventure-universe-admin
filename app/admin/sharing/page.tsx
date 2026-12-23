@@ -4,7 +4,7 @@ import { Users } from 'lucide-react';
 import { SharingSettings } from '../components/live/sharing-settings';
 import styles from './sharing.module.css';
 
-/** Sharing: what people outside your room can see about you. In a room you are never hidden. */
+/** Sharing: what people outside your room can see about you. The ones in it always see you. */
 export default function SharingPage() {
   return (
     <div className={styles.page}>
@@ -15,8 +15,8 @@ export default function SharingPage() {
       <section className={styles.roomNote}>
         <Users size={20} aria-hidden="true" />
         <p>
-          <b>In a room, you’re never hidden.</b> Everyone in the same room sees your Woka and can talk to you, whatever
-          you pick here.
+          <b>People in the same room always see you</b> and can talk to you, whatever you pick here. Someone can also look in
+          from outside: you see how many do, and they see you only if you share your room with them.
         </p>
       </section>
       <SharingSettings />

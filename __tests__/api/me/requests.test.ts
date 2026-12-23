@@ -5,9 +5,10 @@
 import { NextRequest } from 'next/server';
 import { POST as answerRoute } from '@/app/api/me/requests/[id]/route';
 import { GET, OPTIONS, POST } from '@/app/api/me/requests/route';
-import { CHAT_REQUEST_MAX_LENGTH, DELIVERY_LEASE_MS, MAX_ASKS } from '@/lib/chat-requests';
+import { DELIVERY_LEASE_MS } from '@/lib/chat-requests';
 import { reachableBy } from '@/lib/contact';
-import { applyFriendAction, findAccount, MAX_OPEN_REQUESTS } from '@/lib/friends';
+import { CONTACT_LIMITS_START } from '@/lib/contact-limit-values';
+import { applyFriendAction, findAccount } from '@/lib/friends';
 import { notifyChatRequest } from '@/lib/push-messages';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import { addUser, db } from '../../helpers/friends-db';
@@ -57,6 +58,7 @@ it('sends one message, which waits for an answer and is not told where to write 
     incoming: [{ id: sent.body.id, uuid: 'uuid-tariq', name: 'Tariq', text: 'Hi, I saw your map', at: expect.any(String), woka: ['layer.png'], sharedWorld: null }],
     asked: [],
     accepted: [],
+    longest: CONTACT_LIMITS_START.requestCharacters,
   });
   const theirs = await list('tariq');
   expect(theirs.asked).toEqual([expect.objectContaining({ id: sent.body.id, uuid: 'uuid-me', name: 'Alice', text: 'Hi, I saw your map' })]);
@@ -72,7 +74,7 @@ it('is accepted: the two may write to each other, and the message goes out as th
   expect(await reachableBy('me', ['tariq'])).toEqual(new Set(['tariq']));
   expect(await reachableBy('tariq', ['me'])).toEqual(new Set(['me']));
   expect((await list('me')).incoming).toEqual([]);
-  expect(await list('tariq')).toEqual({ incoming: [], asked: [], accepted: [{ id, uuid: 'uuid-me', name: 'Alice', chatId: '@me:chat' }] });
+  expect(await list('tariq')).toMatchObject({ incoming: [], asked: [], accepted: [{ id, uuid: 'uuid-me', name: 'Alice', chatId: '@me:chat' }] });
 
   expect((await answer('tariq', id, 'deliver')).body).toEqual({ chatId: '@me:chat', text: 'Hi, I saw your map' });
   // Another of their devices, at the same moment.
@@ -113,7 +115,7 @@ it('is ignored without the sender being told, and does not come up again', async
 });
 
 it('can be taken back and written better, but not to ring the bell again and again', async () => {
-  for (let i = 0; i < MAX_ASKS; i++) {
+  for (let i = 0; i < CONTACT_LIMITS_START.asksPerPerson; i++) {
     const { status, body } = await ask('tariq', 'me', `Try ${i}`);
     expect(status).toBe(200);
     expect((await list('me')).incoming).toEqual([expect.objectContaining({ text: `Try ${i}` })]);
@@ -131,6 +133,24 @@ it('is for people you may not write to: not friends, nor people in a universe wi
   expect((await ask('me', 'omar')).body.code).toBe('reachable');
   db.universeMembers.push({ userId: 'me', universeId: 'club' }, { userId: 'tariq', universeId: 'club' });
   expect((await ask('me', 'tariq')).body.code).toBe('reachable');
+});
+
+it('is words only: a link is turned down and nothing is sent', async () => {
+  expect((await ask('tariq', 'me', 'Look at https://example.com')).body.code).toBe('no_links');
+  expect((await list('me')).incoming).toEqual([]);
+});
+
+it('follows the limits a super admin set', async () => {
+  db.settings.set('contact-limits', { requestCharacters: 20, asksPerPerson: 1, requestsWaiting: 1, bigUniverse: 2 });
+  expect((await ask('tariq', 'me', 'a'.repeat(21))).body.code).toBe('text_too_long');
+  const { body } = await ask('tariq', 'me', 'Hi');
+  expect((await list('me')).longest).toBe(20);
+  expect((await ask('tariq', 'omar', 'Hi')).body.code).toBe('too_many_open_requests');
+  await answer('tariq', body.id, 'takeBack');
+  expect((await ask('tariq', 'me', 'Hi')).body.code).toBe('not_accepting_requests');
+  // Three in a universe that may have two: its members ask first.
+  for (const userId of ['me', 'tariq', 'omar']) db.universeMembers.push({ userId, universeId: 'club' });
+  expect((await ask('me', 'omar', 'Hi')).status).toBe(200);
 });
 
 it('says so when they wrote first', async () => {
@@ -163,7 +183,7 @@ it('a block ends what was asked and what was agreed, and an unblock does not bri
 });
 
 it('limits how many one person can have waiting, taken back ones of today included', async () => {
-  for (let i = 0; i < MAX_OPEN_REQUESTS; i++) {
+  for (let i = 0; i < CONTACT_LIMITS_START.requestsWaiting; i++) {
     addUser(`p${i}`, `Person ${i}`);
     const { body } = await ask('tariq', `p${i}`);
     if (i % 2 === 0) await answer('tariq', body.id, 'takeBack');
@@ -173,7 +193,7 @@ it('limits how many one person can have waiting, taken back ones of today includ
 
 it("is nobody else's: neither to read, nor to answer, nor to answer for the other side", async () => {
   const { id } = (await ask('tariq', 'me')).body;
-  expect(await list('omar')).toEqual({ incoming: [], asked: [], accepted: [] });
+  expect(await list('omar')).toMatchObject({ incoming: [], asked: [], accepted: [] });
   for (const what of ['accept', 'ignore', 'takeBack', 'deliver']) expect((await answer('omar', id, what)).status).toBe(404);
   expect((await answer('tariq', id, 'accept')).status).toBe(404);
   expect((await answer('me', id, 'takeBack')).status).toBe(404);
@@ -184,7 +204,7 @@ it("is nobody else's: neither to read, nor to answer, nor to answer for the othe
 
 it('refuses an empty or endless message, a guest, someone signed out and a page of another site', async () => {
   expect((await ask('tariq', 'me', '   ')).status).toBe(400);
-  expect((await ask('tariq', 'me', 'a'.repeat(CHAT_REQUEST_MAX_LENGTH + 1))).status).toBe(400);
+  expect((await ask('tariq', 'me', 'a'.repeat(CONTACT_LIMITS_START.requestCharacters + 1))).status).toBe(400);
   expect((await ask('tariq', 'nobody')).status).toBe(404);
   expect((await ask('tariq', 'tariq')).status).toBe(400);
   addUser('guest', 'Guest', { isGuest: true });

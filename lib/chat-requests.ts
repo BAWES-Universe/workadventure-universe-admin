@@ -1,7 +1,8 @@
 import { Prisma } from '@prisma/client';
 import { blockedWith, reachableBy } from './contact';
+import { getContactLimits } from './contact-limits';
 import { prisma } from './db';
-import { findAccount, FriendsError, loadPeopleSettings, MAX_OPEN_REQUESTS, sharedWorldNames, type Account } from './friends';
+import { findAccount, FriendsError, loadPeopleSettings, sharedWorldNames, type Account } from './friends';
 import { notifyChatRequest } from './push-messages';
 import { wokaTexturesForMany } from './woka-avatar';
 
@@ -15,12 +16,16 @@ import { wokaTexturesForMany } from './woka-avatar';
  * - `accepted`: the two may write to each other (reachableBy) until one blocks the other. The message goes out as the first
  *   one of their chat, from one of the sender's devices, which says so when it is in there.
  *
- * A block deletes what is between them (lib/friends.ts).
+ * It is words only: no links, and nothing attached. How long, how many and how often: lib/contact-limits.ts. A block deletes
+ * what is between them (lib/friends.ts).
  */
-export const CHAT_REQUEST_MAX_LENGTH = 300;
 
-/** How often one person can send another a first message: taking it back to write it better is fine, ringing the bell is not. */
-export const MAX_ASKS = 3;
+/** The endings most links that go around have, for one written without https:// or www. */
+const LINK_ENDINGS =
+  'ac|ae|ai|app|biz|bh|buzz|cc|cfd|click|club|co|com|cyou|dev|eu|fun|gg|gl|help|icu|info|io|ir|iq|jo|kw|lb|link|live|lol|ly|me|mobi|monster|net|om|one|online|org|page|ph|pro|ps|pw|qa|quest|rest|ru|sa|sbs|shop|site|space|store|su|support|tech|tk|to|today|top|tr|tv|uk|us|vip|website|win|work|world|ws|xyz|zip';
+const LINK = new RegExp(`\\b[a-z][a-z0-9+.-]*://|\\bwww\\.|(?<![\\w@.-])(?:[a-z0-9-]+\\.)+(?:${LINK_ENDINGS})(?![\\w-])`, 'i');
+/** Whether a first message has a link in it. An email address is not one. */
+export const hasLink = (text: string): boolean => LINK.test(text);
 
 /** A device that took the message to put it in the chat, and was then closed, loses it after this long. */
 export const DELIVERY_LEASE_MS = 2 * 60 * 1000;
@@ -52,9 +57,10 @@ export async function listChatRequests(me: Account) {
   const shown = rows.filter((row) => !blocked.has(other(row).id));
   const incoming = shown.filter((row) => row.toId === me.id);
   const mine = shown.filter((row) => row.fromId === me.id);
-  const [wokas, worlds] = await Promise.all([
+  const [wokas, worlds, limits] = await Promise.all([
     wokaTexturesForMany([...new Set(shown.map((row) => other(row).id))]),
     sharedWorldNames(me.id, [...new Set(incoming.map((row) => row.fromId))]),
+    getContactLimits(),
   ]);
   const waiting = (row: (typeof rows)[number]) => {
     const person = other(row);
@@ -75,6 +81,8 @@ export async function listChatRequests(me: Account) {
         ? [{ id: row.id, uuid: row.to.uuid, name: nameOf(row.to), chatId: row.to.matrixChatId }]
         : [],
     ),
+    /** The longest a first message can be, for the box it is written in. */
+    longest: limits.requestCharacters,
   };
 }
 
@@ -82,7 +90,9 @@ export async function listChatRequests(me: Account) {
 export async function askToChat(me: Account, toUuid: string, message: string): Promise<{ id: string }> {
   const text = message.trim();
   if (text === '') throw new FriendsError('text_required', 400);
-  if (text.length > CHAT_REQUEST_MAX_LENGTH) throw new FriendsError('text_too_long', 400);
+  const limits = await getContactLimits();
+  if (text.length > limits.requestCharacters) throw new FriendsError('text_too_long', 400);
+  if (hasLink(text)) throw new FriendsError('no_links', 400);
   const to = await findAccount(toUuid);
   if (!to) throw new FriendsError('person_not_found', 404);
   if (to.id === me.id) throw new FriendsError('cannot_ask_yourself', 400);
@@ -117,14 +127,14 @@ export async function askToChat(me: Account, toUuid: string, message: string): P
     if (theirs?.status === 'pending' && !theirs.takenBackAt) throw new FriendsError('asked_you', 409);
     const before = await tx.chatRequest.findUnique({ where: { fromId_toId: { fromId: me.id, toId: to.id } }, select: { id: true, takenBackAt: true, asks: true } });
     if (before && !before.takenBackAt) throw new FriendsError('already_asked', 409);
-    if (before && before.asks >= MAX_ASKS) throw new FriendsError('not_accepting_requests', 403);
+    if (before && before.asks >= limits.asksPerPerson) throw new FriendsError('not_accepting_requests', 403);
     const open = await tx.chatRequest.count({
       where: {
         fromId: me.id,
         OR: [{ status: { in: ['pending', 'ignored'] }, takenBackAt: null }, { createdAt: { gte: new Date(Date.now() - DAY_MS) } }],
       },
     });
-    if (open >= MAX_OPEN_REQUESTS) throw new FriendsError('too_many_open_requests', 429);
+    if (open >= limits.requestsWaiting) throw new FriendsError('too_many_open_requests', 429);
     if (!before) {
       const made = await tx.chatRequest.create({ data: { fromId: me.id, toId: to.id, text }, select: { id: true } });
       return { id: made.id, again: false };

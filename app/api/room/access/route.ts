@@ -19,7 +19,7 @@ import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
 import { roleLabelsForViewer, type RoleLabel } from '@/lib/room-role-labels';
-import { SHARING_KEYS, shareRoomFromRows, type Audience } from '@/lib/people-settings';
+import { roomSharingOf, type RoomSharing } from '@/lib/room-sharing';
 import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
 
 export async function GET(request: NextRequest) {
@@ -623,19 +623,16 @@ export async function GET(request: NextRequest) {
         permissions = permissionsFromTags(verifiedTags);
       }
 
-      // Who may see from outside that they are in this room: their choice on the Sharing page. The game asks it for
-      // people who only look in. If it can't be read nobody outside sees them, which is the cautious answer.
-      let shareRoom: Audience = 'everyone';
-      if (verifiedUserId) {
+      // Who may see from outside that they are in this room, which the game asks of everyone who isn't in it: their own
+      // choice, the universes they belong to, and whom they blocked. A Brick is always seen. If it can't be read, nobody
+      // outside sees them, which is the cautious answer.
+      let sharing: RoomSharing | undefined;
+      if (!isBotIdentifier(finalUuid)) {
         try {
-          const rows = await prisma.userPreference.findMany({
-            where: { userId: verifiedUserId, key: { in: [...SHARING_KEYS] } },
-            select: { key: true, value: true },
-          });
-          shareRoom = shareRoomFromRows(rows);
+          sharing = await roomSharingOf(verifiedUserId);
         } catch (error) {
           Sentry.captureException(error);
-          shareRoom = 'nobody';
+          sharing = { shareRoom: 'nobody', universes: [], hiddenFrom: [] };
         }
       }
 
@@ -675,7 +672,7 @@ export async function GET(request: NextRequest) {
         roles: roleLabels,
         world: world,
         chatID: chatID || account?.matrixChatId || undefined,
-        shareRoom,
+        sharing,
       };
       
       // Send Discord webhook notification (non-blocking)

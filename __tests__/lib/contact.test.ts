@@ -4,14 +4,15 @@
 jest.mock('@/lib/db', () => ({
   prisma: {
     friendship: { findMany: jest.fn() },
-    universeMember: { findMany: jest.fn() },
+    universeMember: { findMany: jest.fn(), groupBy: jest.fn() },
+    appSetting: { findUnique: jest.fn() },
     universe: { findMany: jest.fn() },
     chatRequest: { findMany: jest.fn() },
     user: { findMany: jest.fn() },
   },
 }));
 
-import { reachableBy, whoMayWrite } from '@/lib/contact';
+import { reachableBy, standingWith, whoMayWrite } from '@/lib/contact';
 import { prisma } from '@/lib/db';
 
 const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
@@ -19,7 +20,8 @@ const reach = async (...others: string[]) => [...(await reachableBy('me', others
 
 beforeEach(() => {
   jest.clearAllMocks();
-  for (const table of Object.values(db)) table.findMany.mockResolvedValue([]);
+  for (const table of Object.values(db)) table.findMany?.mockResolvedValue([]);
+  db.appSetting.findUnique.mockResolvedValue(null);
 });
 
 it('reaches friends, whichever of the two asked', async () => {
@@ -82,4 +84,48 @@ it('asks nothing for a guest, or about yourself', async () => {
   expect([...(await reachableBy('', ['dana']))]).toEqual([]);
   expect(await reach('me')).toEqual([]);
   expect(db.friendship.findMany).not.toHaveBeenCalled();
+});
+
+describe('a universe bigger than the size a super admin set', () => {
+  beforeEach(() => {
+    db.appSetting.findUnique.mockResolvedValue({ value: { bigUniverse: 100 } });
+    db.universeMember.findMany.mockResolvedValue([
+      { userId: 'me', universeId: 'big' },
+      { userId: 'dana', universeId: 'big' },
+      { userId: 'omar', universeId: 'big' },
+      { userId: 'me', universeId: 'small' },
+      { userId: 'omar', universeId: 'small' },
+      { userId: 'sara', universeId: 'big' },
+      { userId: 'lina', universeId: 'big' },
+    ]);
+    db.universeMember.groupBy.mockResolvedValue([
+      { universeId: 'big', _count: { _all: 101 } },
+      { universeId: 'small', _count: { _all: 100 } },
+    ]);
+    db.friendship.findMany.mockResolvedValue([{ user1Id: 'me', user2Id: 'sara', status: 'accepted' }]);
+    db.chatRequest.findMany.mockResolvedValue([{ fromId: 'me', toId: 'lina' }]);
+  });
+  const standsWith = async (id: string) => {
+    const standing = await standingWith('me', ['dana', 'omar', 'sara', 'lina']);
+    return { known: standing.known.has(id), reachable: standing.reachable.has(id), invitable: standing.invitable.has(id) };
+  };
+
+  it('its members know each other by name, and ask first', async () => {
+    expect(await standsWith('dana')).toEqual({ known: true, reachable: false, invitable: false });
+  });
+
+  it('friends and people of a smaller universe too write directly', async () => {
+    expect(await standsWith('sara')).toEqual({ known: true, reachable: true, invitable: true });
+    expect(await standsWith('omar')).toEqual({ known: true, reachable: true, invitable: true });
+  });
+
+  it('a yes to a message is a yes to writing, not to being asked over', async () => {
+    expect(await standsWith('lina')).toEqual({ known: true, reachable: true, invitable: false });
+  });
+
+  it('no size is set until a super admin sets one, and no universe is counted then', async () => {
+    db.appSetting.findUnique.mockResolvedValue(null);
+    expect(await standsWith('dana')).toEqual({ known: true, reachable: true, invitable: true });
+    expect(db.universeMember.groupBy).not.toHaveBeenCalled();
+  });
 });

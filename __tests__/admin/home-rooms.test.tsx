@@ -162,7 +162,7 @@ describe('Home rooms keep their numbers', () => {
 
   it('counts the people there now, leaving you out of the room you are in and never counting bots', async () => {
     const place = (roomId: string, count: number, bots: number, here = false) =>
-      ({ roomId, name: roomId, world: { id: 'w-1', name: 'Office' }, universe: { id: 'u-1', name: 'BAWES' }, playPath: '/@/x', count, guests: 0, bots, here, people: [] });
+      ({ roomId, name: roomId, world: { id: 'w-1', name: 'Office' }, universe: { id: 'u-1', name: 'BAWES' }, playPath: '/@/x', count, unnamed: 0, bots, here, people: [] });
     const live: LiveView = { available: true, generatedAt: Date.now(), places: [place('r-hq', 3, 4, true), place('r-hub', 1, 2)], botRooms: [place('r-cafe', 0, 5)], people: [] };
     render(inGame(<HerePanel live={live} />));
     const here = await screen.findByTestId('room-card-here');
@@ -181,7 +181,7 @@ describe('Home rooms keep their numbers', () => {
     const live: LiveView = {
       available: true,
       generatedAt: Date.now(),
-      places: [{ roomId: 'r-hq', name: 'Headquarters', world: { id: 'w-1', name: 'Office' }, universe: { id: 'u-1', name: 'BAWES' }, playPath: '/@/x', count: 1, guests: 0, bots: 21, here: true, people: [] }],
+      places: [{ roomId: 'r-hq', name: 'Headquarters', world: { id: 'w-1', name: 'Office' }, universe: { id: 'u-1', name: 'BAWES' }, playPath: '/@/x', count: 1, unnamed: 0, bots: 21, here: true, people: [] }],
       botRooms: [],
       people: [],
     };

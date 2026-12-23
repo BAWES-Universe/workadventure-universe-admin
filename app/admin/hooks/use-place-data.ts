@@ -13,7 +13,7 @@ export interface Face {
 
 /** Who is in a place right now, as you may see it. */
 export interface Here {
-  /** The people counted: those listed and guests. */
+  /** The people counted, named to you or not. */
   count: number;
   /** Bots, counted apart from the people. */
   bots: number;

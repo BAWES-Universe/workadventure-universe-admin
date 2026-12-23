@@ -127,15 +127,16 @@ describe('/api/me/preferences', () => {
     expect((await put({ key: 'people.hideLocation', value: true })).status).toBe(200);
   });
 
-  it('accepts the two sharing choices only as Everyone, Friends or No one', async () => {
+  it('accepts the two sharing choices only as what each offers', async () => {
     for (const key of ['people.shareRoom', 'people.sharePassport']) {
       expect((await put({ key, value: 'strangers' })).status).toBe(400);
       expect((await put({ key, value: true })).status).toBe(400);
     }
     expect(prisma.userPreference.upsert).not.toHaveBeenCalled();
-    for (const value of ['everyone', 'friends', 'nobody']) {
+    for (const value of ['everyone', 'members', 'friends', 'nobody']) {
       expect((await put({ key: 'people.shareRoom', value })).status).toBe(200);
-      expect((await put({ key: 'people.sharePassport', value })).status).toBe(200);
+      // Only the room has "friends and people in your universes".
+      expect((await put({ key: 'people.sharePassport', value })).status).toBe(value === 'members' ? 400 : 200);
     }
   });
 

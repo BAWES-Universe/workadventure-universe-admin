@@ -29,14 +29,14 @@ jest.mock('@/lib/friends', () => ({
   findAccount: (...args: unknown[]) => mockFindAccount(...args),
   searchPeople: (...args: unknown[]) => mockSearchPeople(...args),
 }));
-const mockReachableBy = jest.fn();
+const mockStanding = jest.fn();
 const mockSummaries = jest.fn();
 jest.mock('@/lib/activity-summaries', () => ({ MAX_SUMMARY_IDS: 100, activitySummaries: (...args: unknown[]) => mockSummaries(...args) }));
 const mockRank = jest.fn();
 jest.mock('@/lib/universe-rank', () => ({ rankThisWeek: (...args: unknown[]) => mockRank(...args) }));
 const mockAccessFor = jest.fn();
 jest.mock('@/lib/role-access', () => ({ ...jest.requireActual('@/lib/role-access'), accessFor: (...args: unknown[]) => mockAccessFor(...args) }));
-jest.mock('@/lib/contact', () => ({ reachableBy: (...args: unknown[]) => mockReachableBy(...args) }));
+jest.mock('@/lib/contact', () => ({ standingWith: (...args: unknown[]) => mockStanding(...args) }));
 
 import { prisma } from '@/lib/db';
 import { fromKeys } from '@/lib/permissions';
@@ -268,21 +268,21 @@ describe('searchPlaces', () => {
     expect(found.rooms.map(({ name }) => name)).toEqual(['Town square', 'The town hall', 'Quiet corner']);
   });
 
-  it('finds people as Friends does, and says who you may write to without asking', async () => {
+  it('finds people as Friends does, and says who you know and may write to or ask over without asking', async () => {
     mockFindAccount.mockResolvedValue({ id: 'me', uuid: 'me-uuid', name: 'Me', matrixChatId: null });
     const found = (uuid: string, name: string, relationship: string) => ({ uuid, name, relationship, chatId: null, universes: [], characterTextures: [{ id: 'l', url: 'layer' }] });
     mockSearchPeople.mockResolvedValue([found('p1-uuid', 'Sara', 'friends'), found('p2-uuid', 'Sarah', 'none'), found('system-uuid', 'Sar', 'none')]);
     db.user.findMany.mockResolvedValue([{ id: 'p1', uuid: 'p1-uuid', matrixChatId: '@p1' }, { id: 'p2', uuid: 'p2-uuid', matrixChatId: '@p2' }]);
-    mockReachableBy.mockResolvedValue(new Set(['p1']));
+    mockStanding.mockResolvedValue({ known: new Set(['p1', 'p2']), reachable: new Set(['p1']), invitable: new Set(['p1']) });
     const { people } = await searchPlaces(ME, 'sar');
     expect(people).toEqual([
-      { id: 'p1', uuid: 'p1-uuid', name: 'Sara', woka: ['layer'], friend: true, reachable: true, chatId: '@p1' },
+      { id: 'p1', uuid: 'p1-uuid', name: 'Sara', woka: ['layer'], friend: true, known: true, reachable: true, invitable: true, chatId: '@p1' },
       // Where to write to someone you may not write to is not told.
-      { id: 'p2', uuid: 'p2-uuid', name: 'Sarah', woka: ['layer'], friend: false, reachable: false },
+      { id: 'p2', uuid: 'p2-uuid', name: 'Sarah', woka: ['layer'], friend: false, known: true, reachable: false, invitable: false },
     ]);
     // Someone who can't be found by name, or a block, is that search's to leave out.
     expect(mockSearchPeople).toHaveBeenCalledWith(expect.objectContaining({ id: 'me' }), 'sar');
-    expect(mockReachableBy).toHaveBeenCalledWith('me', ['p1', 'p2']);
+    expect(mockStanding).toHaveBeenCalledWith('me', ['p1', 'p2']);
   });
 
   it('finds nobody for a guest, or by one letter', async () => {

@@ -38,7 +38,7 @@ export function isAllowedPreferenceKey(key: unknown): key is string {
  */
 export function isAllowedPreferenceValue(key: string, value: unknown): boolean {
   if (key === HIDE_LOCATION_KEY) return typeof value === 'boolean';
-  if (key === SHARE_ROOM_KEY || key === SHARE_PASSPORT_KEY) return isAudience(value);
+  if (key === SHARE_PASSPORT_KEY) return isAudience(value);
   if (key === 'timeZone') return isTimeZone(value);
   if (key === 'workweek') return readWorkweek(value) !== null;
   return isPeopleSettingKey(key) ? isValidPeopleSetting(key, value) : true;

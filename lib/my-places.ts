@@ -3,7 +3,7 @@ import { memberWorldIdsOf } from '@/lib/access-scope';
 import { activitySummaries, type ActivitySummary, MAX_SUMMARY_IDS, type SummaryKind } from '@/lib/activity-summaries';
 import { busiestUtcHour } from '@/lib/analytics-peak';
 import type { SessionUser } from '@/lib/auth-session';
-import { reachableBy } from '@/lib/contact';
+import { standingWith } from '@/lib/contact';
 import { prisma } from '@/lib/db';
 import { findAccount, SEARCH_MAX_LENGTH, SEARCH_MIN_LENGTH, searchPeople } from '@/lib/friends';
 import { accessFor, worldsAllowing } from '@/lib/role-access';
@@ -77,8 +77,11 @@ export interface PlacePerson {
   name: string;
   woka: string[];
   friend: boolean;
-  /** Whether you may write to them or invite them over without asking first (lib/contact.ts). */
+  /** A friend, or someone in a universe with you. */
+  known: boolean;
+  /** Whether you may write to them, and ask them over, without asking first (lib/contact.ts). */
   reachable: boolean;
+  invitable: boolean;
   /** Where to write to them. Told only of the ones you may write to. */
   chatId?: string;
 }
@@ -542,7 +545,7 @@ async function findPeople(viewer: SessionUser, text: string): Promise<PlacePerso
   });
   const idOf = new Map(accounts.map((account) => [account.uuid, account.id]));
   const chatIdOf = new Map(accounts.map((account) => [account.id, account.matrixChatId]));
-  const reachable = await reachableBy(me.id, [...idOf.values()]);
+  const { known, reachable, invitable } = await standingWith(me.id, [...idOf.values()]);
   return found.flatMap((person) => {
     const id = idOf.get(person.uuid);
     if (id === undefined) return [];
@@ -552,7 +555,9 @@ async function findPeople(viewer: SessionUser, text: string): Promise<PlacePerso
       name: person.name ?? '',
       woka: person.characterTextures.map((layer) => layer.url),
       friend: person.relationship === 'friends',
+      known: known.has(id),
       reachable: reachable.has(id),
+      invitable: invitable.has(id),
       ...(reachable.has(id) ? { chatId: chatIdOf.get(id) ?? undefined } : {}),
     };
   });

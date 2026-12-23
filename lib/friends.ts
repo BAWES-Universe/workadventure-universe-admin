@@ -4,6 +4,7 @@ import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
 import { parsePlayUri } from './utils';
 import { wokaTexturesForMany } from './woka-avatar';
 import {
+  DEFAULT_PEOPLE_SETTINGS,
   PEOPLE_PREFERENCE_KEYS,
   SHARE_ROOM_KEY,
   SHARING_KEYS,
@@ -132,12 +133,12 @@ export async function loadPeopleSettingsFor(userIds: string[]): Promise<Map<stri
 
 export async function savePeopleSettings(userId: string, changes: Partial<PeopleSettings>): Promise<PeopleSettings> {
   const { friendsSeeLocation, ...direct } = changes;
-  // The game's "Friends see where I am" switch is one reading of Sharing's room choice: off is no one; on from off
-  // is everyone, and from friends or everyone it leaves the choice as it was.
-  if (friendsSeeLocation !== undefined) {
+  // An older game's "Friends see where I am" switch is one reading of Sharing's room choice: off is no one; on from off
+  // is what everyone starts with, and from any other choice it leaves it as it was.
+  if (friendsSeeLocation !== undefined && direct.shareRoom === undefined) {
     const rows = await prisma.userPreference.findMany({ where: { userId, key: { in: [...SHARING_KEYS] } }, select: { key: true, value: true } });
     const current = shareRoomFromRows(rows);
-    const next = friendsSeeLocation ? (current === 'nobody' ? 'everyone' : current) : 'nobody';
+    const next = friendsSeeLocation ? (current === 'nobody' ? DEFAULT_PEOPLE_SETTINGS.shareRoom : current) : 'nobody';
     if (next !== current || !rows.some((row) => row.key === SHARE_ROOM_KEY)) {
       await prisma.userPreference.upsert({
         where: { userId_key: { userId, key: SHARE_ROOM_KEY } },

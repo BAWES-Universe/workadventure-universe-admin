@@ -1,3 +1,5 @@
+import type { RoomSharing } from '@/lib/room-sharing';
+
 // Core Types
 export type Capabilities = {
   [endpoint: string]: string;
@@ -30,8 +32,8 @@ export interface FetchMemberDataByUuidSuccessResponse {
   roles?: { key: string; name: string; color: string; visibleOnOthers: boolean }[];
   world: string;
   chatID?: string;
-  // Who may see from outside that this person is in the room (lib/people-settings.ts); missing is everyone
-  shareRoom?: 'everyone' | 'friends' | 'nobody';
+  // Who may see from outside that this person is in the room (lib/room-sharing.ts); missing is everyone
+  sharing?: RoomSharing;
 }
 
 export type FetchMemberDataByUuidResponse = 
