@@ -13,7 +13,7 @@ import { adoptGuestChatKeepingIt, finishKeptGuestChats, GuestChatNotKeptError } 
 import { currentOutfit, recordOutfitPick } from '@/lib/user-outfits';
 import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
 import { canSeeRoom } from '@/lib/room-visibility';
-import { unverifiedGuestId } from '@/lib/player-id';
+import { uncheckedVisitId } from '@/lib/player-id';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
@@ -199,7 +199,7 @@ export async function GET(request: NextRequest) {
       const account = unverifiedAccount ? null : user;
       // Who the visit and the Discord note are about: not under the id they sent when that account wasn't verified, so
       // it never reads as that person's (#421). A guest id made from it instead, so their visits still group as one guest's.
-      const visitorUuid = unverifiedAccount ? unverifiedGuestId(finalUuid) : finalUuid;
+      const visitorUuid = unverifiedAccount ? uncheckedVisitId(finalUuid) : finalUuid;
       if (unverifiedAccount) {
         userName = name || null;
         userEmail = null;

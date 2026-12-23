@@ -129,6 +129,9 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     // A late report about a deleted bot writes nothing: its Forgets went with it
     if (!(await botStands(tx, botId))) return;
     await lockPeople(tx, botId, people);
+    // Where another account has one of these addresses now, the chat is theirs: a former account's row under it is moved aside first
+    // and keeps its things. Where nobody has it, the chat is the former account's own, opened before the address changed
+    await setApartFormers(tx, botId, [...(await accountAddressesFor(people.filter(isMadeFromEmail), tx)).keys()], owner);
     // Taken once the lock is held: a Forget that waited for another one is not older than it
     const now = at ?? new Date();
     // Rows kept as history lose the thing too: those of the account this Forget is for
