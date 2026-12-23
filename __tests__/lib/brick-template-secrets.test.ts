@@ -113,6 +113,12 @@ describe('the secret check on code, and on very large text', () => {
     expect(code('const k = sk-proj-abcdefghijklmnopqrstuvwxyz123456')).toEqual(['an AI or API key']);
   });
 
+  it('is not held by a password line followed by a long run of spaces', () => {
+    const started = Date.now();
+    findInText('password is' + ' '.repeat(100_000) + '(', 'published');
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
   it.each([
     ['dotted runs', 'a.'], ['key starts', 'sk-'], ['token starts', 'eyJ-'], ['spaced digits', '1 '], ['link starts', 'a://'],
   ])('reads half a million characters of %s without holding the server', (_name, unit) => {
