@@ -1511,10 +1511,11 @@ run('the bounded Instant executor, in a real database', () => {
           },
         };
         const out = await runInstant({ botId: bot, personId: person, tool: 'EXA_SEARCH', arguments: { query: 'weather' }, callId: callId() }, { adapter: p.adapter, funds: late });
-        expect(out).toMatchObject({ status: 'done' });
+        // The caller is told it is settled at nothing, never that the charge is still to come
+        expect(out).toMatchObject({ status: 'done', chargedMicros: 0, pending: false });
         expect(asked[0]).toBeGreaterThan(0);
         const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: person } });
-        expect(row).toMatchObject({ customerState: 'released', customerMicros: BigInt(0) });
+        expect(row).toMatchObject({ customerState: 'released', customerMicros: BigInt(0), detail: { old: true } });
         expect((await availableCredit(person, 'instant_apps')).availableMicros).toBe(before);
         const { forgetToolSchemas } = await import('@/lib/instant/tools');
         forgetToolSchemas();
@@ -3873,6 +3874,29 @@ run('the bounded Instant executor, in a real database', () => {
       p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', over), atMs: at.getTime() }]);
       await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + 60 * MIN) });
       expect(await runOf(row.id)).toMatchObject({ providerBasis: 'measured', customerState: 'released', customerMicros: BigInt(0) });
+      expect((await getInstantPause()).paused).toBe(false);
+    });
+
+    it.each([['the charge posts in time', true], ['it never posts', false]])('a day-old outcome with no charge yet frees the person at once and waits for the charge: %s', async (_name, posts) => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 25 * 60 * MIN);
+      await age(row.id, at);
+      const line = p.line(row.providerUserId, 'success', null);
+      p.script.byUser.set(row.providerUserId, [{ ...line, atMs: at.getTime() }]);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'succeeded', providerState: 'pending', customerState: 'released', customerMicros: BigInt(0) });
+      expect(f.left()).toBe(1_000_000);
+      const over = Number(row.topMicros) * 2;
+      if (posts) p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', over), atMs: at.getTime() }]);
+      const later = new Date(Date.now() + (posts ? 1 : 30 * 24 * 60) * MIN);
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: later });
+      expect(await runOf(row.id)).toMatchObject({ providerState: 'settled', providerBasis: posts ? 'measured' : 'estimated', customerState: 'released', customerMicros: BigInt(0) });
+      // Its cost was over the top price, but an old run never pauses Instant
       expect((await getInstantPause()).paused).toBe(false);
     });
 

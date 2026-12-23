@@ -16,4 +16,15 @@ CREATE TABLE "limit_stops" (
 
 -- A price of 0 saved for App use counted every step as free, so no App limit ever stopped it. Empty (the provider's price list) is what
 -- both this Orbit and the one before it read the same way, so it is removed here.
+-- An Orbit from before this one can still write a 0 back (its settings API, or a save that read the row before the line below ran): the
+-- database drops it on the way in, so no version meters App steps as free again
+CREATE FUNCTION "meter_drop_zero_app_price"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW."key" = 'meter' AND NEW."value"->>'appUseMicros' = '0' THEN
+    NEW."value" := NEW."value" - 'appUseMicros';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER "meter_drop_zero_app_price" BEFORE INSERT OR UPDATE ON "app_settings" FOR EACH ROW EXECUTE FUNCTION "meter_drop_zero_app_price"();
+
 UPDATE "app_settings" SET "value" = "value" - 'appUseMicros', "updated_at" = CURRENT_TIMESTAMP WHERE "key" = 'meter' AND "value"->>'appUseMicros' = '0';

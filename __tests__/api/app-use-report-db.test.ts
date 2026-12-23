@@ -106,10 +106,24 @@ run('App limits on the Limits page', () => {
     expect(await prisma.limitStop.count()).toBe(0);
   });
 
+  it('drops an App price of 0 written by any version, and keeps the rest of what it writes', async () => {
+    const value = async () => (await prisma.appSetting.findUniqueOrThrow({ where: { key: 'meter' } })).value;
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 0, appUseCeilingMicros: 0 } } });
+    expect(await value()).toEqual({ appUseCeilingMicros: 0 });
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 5 } } });
+    expect(await value()).toEqual({ appUseMicros: 5 });
+  });
+
   it('the migration removes a saved App price of 0 and nothing else', async () => {
     const statement = readFileSync('prisma/migrations/20261222150000_limit_stops/migration.sql', 'utf8').split('\n').find((line) => line.startsWith('UPDATE "app_settings"')) as string;
     const value = async () => (await prisma.appSetting.findUniqueOrThrow({ where: { key: 'meter' } })).value;
-    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 0, appUseCeilingMicros: 0 } } });
+    // A row saved before the migration: written with its trigger off
+    await prisma.$executeRawUnsafe('ALTER TABLE "app_settings" DISABLE TRIGGER "meter_drop_zero_app_price"');
+    try {
+      await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 0, appUseCeilingMicros: 0 } } });
+    } finally {
+      await prisma.$executeRawUnsafe('ALTER TABLE "app_settings" ENABLE TRIGGER "meter_drop_zero_app_price"');
+    }
     await prisma.$executeRawUnsafe(statement);
     expect(await value()).toEqual({ appUseCeilingMicros: 0 });
     await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 5 } } });
