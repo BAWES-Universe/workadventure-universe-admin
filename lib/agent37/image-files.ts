@@ -27,7 +27,10 @@
 import { HOME_FALLBACK_URL, HOME_PAGE, HOME_PAGE_PATH, HOME_POLICY } from '@/lib/agent37/home-page';
 
 /** Goes up when anything in the image changes; the machine's own set-up (`universe-up`) is redone when it differs from the one it saw. */
-export const IMAGE_SETUP_VERSION = '5';
+export const IMAGE_SETUP_VERSION = '6';
+
+/** The PATH every shell script of the image sets for itself before it runs a program: the system's own folders only. The tests use it too, so the two cannot drift. */
+export const SYSTEM_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
 /** The base image. A dated tag is better for reproducible builds; the registered image is pinned by digest at build anyway. */
 export const BASE_IMAGE = 'ghcr.io/agent37-platform/hermes-base';
@@ -62,6 +65,9 @@ USER node
 export const UNIVERSE_UP = String.raw`#!/bin/sh
 # Brings this computer's parts up. Safe to run any number of times, and the supervisor at the end runs it again every few seconds.
 # Prints lines Orbit reads: ready=1 or ready=0 reason=..., and restart=1 while Hermes' newly written config still waits for a restart.
+# Every program it runs is the system's own, whatever PATH it was started with, so this is the first thing it does (before the first program, not after it).
+PATH=${SYSTEM_PATH}
+export PATH
 HOME_DIR="$HOME"
 [ -n "$HOME_DIR" ] || HOME_DIR=/home/node
 STATE="$HOME_DIR/.universe"
@@ -70,8 +76,6 @@ GEOMETRY="$AGENT37_SCREEN_GEOMETRY"
 [ -n "$GEOMETRY" ] || GEOMETRY=1440x900
 WIDTH="$(echo "$GEOMETRY" | cut -dx -f1)"
 HEIGHT="$(echo "$GEOMETRY" | cut -dx -f2)"
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
 export DISPLAY=:99
 CHILD=0
 [ "$1" = "--child" ] && CHILD=1
@@ -823,7 +827,7 @@ export const UNIVERSE_SUPERVISE = String.raw`#!/bin/sh
 # Brings a part back that stopped (the browser crashing): runs universe-up again every few seconds.
 # Every program it runs is the system's own, whatever PATH it was started with: the fence keeps what this script starts, so a program the
 # agent put first in PATH must never be one of them.
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=${SYSTEM_PATH}
 export PATH
 while :; do
   sleep 5
@@ -1146,7 +1150,7 @@ export const UNIVERSE_CLEAN = String.raw`#!/bin/sh
 # tab left open on a job that is over shows nothing and a new link is needed.
 # It holds the same lock as universe-up, so the supervisor cannot start the browser again between the stop and the removal; the browser is
 # proved gone before the profile is deleted, and the parts come back only after the lock is let go.
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=${SYSTEM_PATH}
 export PATH
 # This is the AGENT's command: Orbit runs it as the agent user (never as root). Everything below removes and makes things under the agent's own home, whose folders the agent can swap for a link at any moment, so it must
 # never be done with more rights than the agent has. Started as root it does nothing itself: it hands over to the agent user and runs again there, or, when it cannot, it refuses and has touched nothing (CodeRabbit on #1025, N26)
@@ -1200,7 +1204,7 @@ export const UNIVERSE_MARK = String.raw`#!/bin/sh
 # Run by Orbit as root once a computer is ready, before a job uses it. Writes the moment from which everything that runs is the agent's:
 # this boot's id and the machine's clock then, in ticks. Run again on the same boot it keeps the first note (a later moment would take
 # in what the agent has started since); a new boot (a stop and start) gets a new one. Prints marked=1 when the note is in place.
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=${SYSTEM_PATH}
 export PATH
 [ "$(id -u)" = "0" ] || { echo "marked=0 reason=not_root"; exit 1; }
 DIR=/run/universe
@@ -1219,6 +1223,8 @@ echo "marked=1"
 /** Lists the files a person would look for: regular files in the home folder (not hidden ones, not the tools' own folders), newest first. */
 export const UNIVERSE_FILES = String.raw`#!/bin/sh
 # One line for each file: size in bytes, TAB, modified (seconds), TAB, path from the home folder. At most 201 lines (the caller says "more" for the 201st).
+PATH=${SYSTEM_PATH}
+export PATH
 HOME_DIR="$HOME"
 [ -n "$HOME_DIR" ] || HOME_DIR=/home/node
 cd "$HOME_DIR" 2>/dev/null || exit 0
