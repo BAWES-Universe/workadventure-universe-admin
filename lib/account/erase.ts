@@ -16,7 +16,7 @@ import { personHash } from '@/lib/artifact-analytics/identity';
 import { ACCOUNT_DATA, GONE } from '@/lib/account/registry';
 import { accountCode, personOf, signInCode, type Person } from '@/lib/account/ids';
 import { ADMINISTRATOR_STAYS, sharedThings, type Paused } from '@/lib/account/leaving';
-import { isSetAsideId } from '@/lib/player-id';
+import { isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { queueCleanups, type Cleanup } from '@/lib/account/cleanup';
 import { accountStore } from '@/lib/account/file-store';
@@ -225,8 +225,10 @@ async function eraseChatsAndMemory(person: Person): Promise<void> {
     prisma.botsMemory.findMany({ where: mine, select: { botId: true, userUuid: true } }),
   ]);
   // A bot server may hold them under any of their ids with no row here that says so (the only one left can be history), and
-  // would save them back: each id gets a Forget, as with "Forget everything". No bot server holds a row set aside.
-  const names = person.refs.filter((ref) => !isSetAsideId(ref));
+  // would save them back: each id gets a Forget. A Forget stays until that bot server reports it, which for a Brick that is off
+  // can be never, so it is written under the saved id alone: no address, and not the chat id or Orbit id, which no bot server
+  // names people by. No bot server holds a row set aside.
+  const names = [...new Set(person.refs.filter((ref) => !isSetAsideId(ref) && ref !== person.userId && !ref.startsWith('@')).map(storedPlayerId))];
   const botIds = [...new Set([...talks, ...memories].map((row) => row.botId))];
   await prisma.$transaction([
     prisma.botMemoryForget.createMany({ data: botIds.flatMap((botId) => names.map((userUuid) => ({ botId, userUuid }))) }),

@@ -17,14 +17,17 @@ export async function GET(request: NextRequest) {
   const user = await getAccountSession(request);
   if (!user) return reply({ error: 'Unauthorized' }, 401);
   const [file, blocked, limits] = await Promise.all([fileState(user.id), sharedThings(user.id), getBrickLimits()]);
+  // Why a deletion that was asked for is not happening: others use what is in `blocked`, or the address is on the administrator list
+  const heldBy = !user.leaving ? null : isSuperAdmin(user.email) ? 'administrator' : blocked.length > 0 ? 'shared' : null;
   return reply({
     file: file.status,
     fileSize: file.bytes,
     fileUntil: file.until,
     goneOn: user.leaving?.dueAt ?? null,
     blocked,
-    // Asked for, but not erased while others use what is in `blocked`, or the address is on the administrator list: the day moves on
-    held: !!user.leaving && (blocked.length > 0 || isSuperAdmin(user.email)),
+    // While held, the day moves on until what is in the way is gone
+    held: heldBy !== null,
+    heldBy,
     undoDays: limits.accountUndoDays,
     fileDays: limits.accountFileDays,
   });

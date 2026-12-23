@@ -285,7 +285,7 @@ run('a person’s data file and account deletion', () => {
       expect(await eraseAccount(s.leaver.id)).toBe('held');
       expect(await prisma.user.count({ where: { id: s.leaver.id } })).toBe(1);
       expect((await prisma.accountDeletion.findUniqueOrThrow({ where: { userId: s.leaver.id } })).lastError).toMatch(/^administrator/);
-      expect(await (await myAccount(await signedIn(s.leaver, '/api/me/account'))).json()).toMatchObject({ held: true });
+      expect(await (await myAccount(await signedIn(s.leaver, '/api/me/account'))).json()).toMatchObject({ held: true, heldBy: 'administrator' });
     } finally {
       if (before === undefined) delete process.env.SUPER_ADMINS;
       else process.env.SUPER_ADMINS = before;
@@ -404,6 +404,9 @@ run('a person’s data file and account deletion', () => {
     const told = (await prisma.botMemoryForget.findMany({ where: { botId: bot.id }, select: { userUuid: true } })).map((row) => row.userUuid as string);
     expect(told).toEqual(expect.arrayContaining([s.leaver.uuid, saved]));
     expect(told.filter((id) => /^(earlier|apart)-/.test(id))).toEqual([]);
+    // What stays until a bot server reports it holds no address, and each name once
+    expect(told.filter((id) => id.includes('@'))).toEqual([]);
+    expect(told.length).toBe(new Set(told).size);
   });
 
   it('keeps their words without their name when they chose to', async () => {
@@ -483,7 +486,7 @@ run('a person’s data file and account deletion', () => {
     await prisma.worldMember.create({ data: { userId: s.other.id, worldId: s.solo.world.id } });
     expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 1000))).toBe('held');
     const mine = await (await myAccount(await signedIn(s.leaver, '/api/me/account'))).json();
-    expect(mine).toMatchObject({ held: true, blocked: [{ id: s.solo.universe.id, kind: 'universe' }] });
+    expect(mine).toMatchObject({ held: true, heldBy: 'shared', blocked: [{ id: s.solo.universe.id, kind: 'universe' }] });
     const listed = await (await stuck(new NextRequest('http://localhost:3333/api/admin/account-deletions', { headers: { authorization: 'Bearer admin-token' } }))).json();
     expect(listed.deletions.find((row: { userId: string }) => row.userId === s.leaver.id)).toMatchObject({ reapply: true, inTheWay: [{ kind: 'universe', id: s.solo.universe.id, people: 1 }] });
     erasedList.delete(accountCode(s.leaver.id));
