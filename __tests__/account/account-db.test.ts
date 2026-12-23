@@ -409,6 +409,21 @@ run('a person’s data file and account deletion', () => {
     expect(told.length).toBe(new Set(told).size);
   });
 
+  it('leaves their address in no table, also where their sign-in id is the address and a Brick that is off was told to forget them', async () => {
+    const s = await seed();
+    const chat = `@${s.email.replace('@', '_')}:chat.test`;
+    await prisma.user.update({ where: { id: s.leaver.id }, data: { uuid: s.email, matrixChatId: chat } });
+    const off = await prisma.bot.create({ data: { roomId: s.theirs.room.id, name: 'Off', createdById: s.other.id, enabled: false } });
+    // What "Forget everything" left there, while the Brick never asked
+    await prisma.botMemoryForget.createMany({ data: [s.email, chat, s.leaver.id].map((userUuid) => ({ botId: off.id, userUuid })) });
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    // What has to be asked of other services is kept until they confirm it
+    await runCleanups();
+    expect(await mentions([s.email, chat])).toEqual([]);
+    expect((await prisma.botMemoryForget.findMany({ where: { botId: off.id }, select: { userUuid: true } })).map((row) => row.userUuid)).toEqual([storedPlayerId(s.email)]);
+  });
+
   it('keeps their words without their name when they chose to', async () => {
     const s = await seed();
     await requestDeletion(s.leaver.id, 'keep', new Date(Date.now() - 40 * 24 * 60 * 60 * 1000));

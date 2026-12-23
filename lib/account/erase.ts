@@ -228,13 +228,23 @@ async function eraseChatsAndMemory(person: Person): Promise<void> {
   // would save them back: each id gets a Forget. A Forget stays until that bot server reports it, which for a Brick that is off
   // can be never, so it is written under the saved id alone: no address, and not the chat id or Orbit id, which no bot server
   // names people by. No bot server holds a row set aside.
-  const names = [...new Set(person.refs.filter((ref) => !isSetAsideId(ref) && ref !== person.userId && !ref.startsWith('@')).map(storedPlayerId))];
+  const namesNobody = (ref: string) => ref === person.userId || ref.startsWith('@');
+  const names = [...new Set(person.refs.filter((ref) => !isSetAsideId(ref) && !namesNobody(ref)).map(storedPlayerId))];
   const botIds = [...new Set([...talks, ...memories].map((row) => row.botId))];
-  await prisma.$transaction([
-    prisma.botMemoryForget.createMany({ data: botIds.flatMap((botId) => names.map((userUuid) => ({ botId, userUuid }))) }),
-    prisma.botsConversation.deleteMany({ where: mine }),
-    prisma.botsMemory.deleteMany({ where: mine }),
-  ]);
+  // Marks left before (their own "Forget everything", a manager's Forget) can hold the address itself: on every Brick they are
+  // written over with the saved id, and those under the chat id or Orbit id go
+  const raw = person.refs.filter((ref) => namesNobody(ref) || storedPlayerId(ref) !== ref);
+  await prisma.$transaction(async (tx) => {
+    const before = await tx.botMemoryForget.findMany({ where: { userUuid: { in: raw } }, select: { botId: true, userUuid: true } });
+    const marks = new Map<string, { botId: string; userUuid: string }>();
+    const mark = (botId: string, userUuid: string) => marks.set(JSON.stringify([botId, userUuid]), { botId, userUuid });
+    for (const botId of botIds) for (const name of names) mark(botId, name);
+    for (const { botId, userUuid } of before) if (userUuid && !namesNobody(userUuid)) mark(botId, storedPlayerId(userUuid));
+    await tx.botMemoryForget.deleteMany({ where: { userUuid: { in: raw } } });
+    await tx.botMemoryForget.createMany({ data: [...marks.values()] });
+    await tx.botsConversation.deleteMany({ where: mine });
+    await tx.botsMemory.deleteMany({ where: mine });
+  }, { timeout: 120_000 });
 }
 
 /** Other people's own lists of what was shared in chats name the sender. Erase: those entries go. Keep: the name goes. */
