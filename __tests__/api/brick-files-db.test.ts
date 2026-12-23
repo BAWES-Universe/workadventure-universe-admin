@@ -243,21 +243,16 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
 
-  it('leaves the uploader copy of a file sent in a nearby chat, where others saw it', async () => {
-    const sent = await file(brickId, people.sara.id, { chatKind: 'nearby', chatRef: 'bubble-1' });
-    expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${sent.id}`, 'DELETE'), fileParams(brickId, sent.id))).status).toBe(200);
-    expect(await prisma.botFile.count({ where: { id: sent.id } })).toBe(0);
-    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(0);
-  });
-
-  it('leaves the uploader copy of a file somebody keeps in their list of what was shared in a nearby chat', async () => {
-    const sent = await file(brickId, people.sara.id);
+  // As Khalid decided on 17 Nov: what a person deletes leaves storage, also when others saw it nearby or keep it in their list
+  it('takes the uploader copy of a deleted file also when it was sent in a nearby chat or somebody lists it', async () => {
+    const nearby = await file(brickId, people.sara.id, { chatKind: 'nearby', chatRef: 'bubble-1' });
+    const listed = await file(brickId, people.sara.id);
     const key = `listed-${tag}`;
-    await prisma.nearbySharedItem.create({ data: { userId: people.omar.id, itemKey: key, kind: 'file', name: sent.name, fileId: `${sent.bucket}/${sent.fileId}`, senderName: 'sara', sentAt: new Date() } });
-    expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${sent.id}`, 'DELETE'), fileParams(brickId, sent.id))).status).toBe(200);
-    expect(await prisma.botFile.count({ where: { id: sent.id } })).toBe(0);
-    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(0);
+    await prisma.nearbySharedItem.create({ data: { userId: people.omar.id, itemKey: key, kind: 'file', name: listed.name, fileId: `${listed.bucket}/${listed.fileId}`, senderName: 'sara', sentAt: new Date() } });
+    for (const sent of [nearby, listed]) expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${sent.id}`, 'DELETE'), fileParams(brickId, sent.id))).status).toBe(200);
+    expect(await prisma.botFileRemoval.count({ where: { botId: brickId, fileId: { in: [nearby.fileId!, listed.fileId!] } } })).toBe(2);
     await prisma.nearbySharedItem.deleteMany({ where: { itemKey: key } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
 
   it('queues no removal for a file that is only a link', async () => {

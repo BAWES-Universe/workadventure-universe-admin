@@ -102,7 +102,8 @@ export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(has
 /**
  * The stored files people sent these bots that nobody else still has, so they can leave the uploader with the bots:
  * sent in a direct message, named by nobody's list of what was shared in a nearby chat (game #1424), and in no row that
- * stays. A file sent in a nearby chat was seen by the others there, so it stays.
+ * stays. A file sent in a nearby chat was seen by the others there, so it stays. For room bots only, whose files stayed
+ * in storage before: deleting a Brick, or one file sent to it, takes every copy (lib/brick-purge.ts, lib/brick-files.ts).
  */
 export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
   const ids = Prisma.join(botIds);
