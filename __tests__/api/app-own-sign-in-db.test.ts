@@ -279,18 +279,18 @@ run('an App with its own sign-in, in a real database', () => {
     const made = (await connect()).body.id!;
     await signedIn(made);
     const grant = (await grantToBrick(sara, made, brick))!;
-    const use = (callId: string) => checkAppUse(brick, grant.id, { forOwner: true, callId });
-    expect(await use(`a-${tag}`)).toMatchObject({ allowed: true });
+    const tryUse = (callId: string) => checkAppUse(brick, grant.id, { forOwner: true, callId });
+    expect(await tryUse(`a-${tag}`)).toMatchObject({ allowed: true });
 
     await pauseCapability('apps', boss);
-    expect(await use(`b-${tag}`)).toMatchObject({ allowed: false, reason: 'paused' });
+    expect(await tryUse(`b-${tag}`)).toMatchObject({ allowed: false, reason: 'paused' });
     await resumeCapability('apps', boss);
 
     try {
       await changeReadyMadeApps({ apps: { [KEY]: { enabled: false } } }, boss);
       forgetOverrides();
       forgetProviderRows();
-      expect(await use(`c-${tag}`)).toMatchObject({ allowed: false, reason: 'off' });
+      expect(await tryUse(`c-${tag}`)).toMatchObject({ allowed: false, reason: 'off' });
       expect((await listConnections(sara)).find((one) => one.id === made)?.switchedOff).toBe(true);
     } finally {
       await changeReadyMadeApps({ apps: { [KEY]: null } }, boss);
