@@ -9,12 +9,15 @@ import { LIVE_CHOICE, readLiveChoice } from '@/lib/voice-live-choice';
 /**
  * Universe AI talks live with (item 65): one talking model (game #1910) and voice a super admin may pick, which then listens and
  * speaks for the Bricks on Universe AI's two defaults. It is one setting, applied when a Brick speaks: no Brick's profile and no
- * provider is changed, so stopping it leaves everything as it was. Nothing is picked unless its price is known here.
+ * provider is changed, so stopping it leaves everything as it was. Nothing is picked without its price, which the super admin
+ * types from the company's own price list: Universe holds none, and never makes one up.
  */
 
 const PRICES = 'voice.livePrices';
 
-export const liveChoiceSchema = z.object({ providerId: z.string().min(1).max(100), model: z.string().min(1).max(255), voiceId: z.string().min(1).max(255) }).strict();
+export const liveChoiceSchema = z
+  .object({ providerId: z.string().min(1).max(100), model: z.string().min(1).max(255), voiceId: z.string().min(1).max(255), price: z.string().trim().min(1).max(80).optional() })
+  .strict();
 
 async function readPrices(): Promise<Record<string, string>> {
   const row = await prisma.appSetting.findUnique({ where: { key: PRICES } });
@@ -78,7 +81,7 @@ export async function liveVoiceView() {
   };
 }
 
-/** Picks the live voice: the company, one of its talking models and one of that model's voices. Refused while its price isn't known. */
+/** Picks the live voice: the company, one of its talking models and one of that model's voices. Refused without a price. */
 export async function setLiveVoice(input: z.infer<typeof liveChoiceSchema>, userId: string): Promise<void> {
   const view = await liveVoiceView();
   const option = view.options.find((entry) => entry.providerId === input.providerId);
@@ -87,9 +90,11 @@ export async function setLiveVoice(input: z.infer<typeof liveChoiceSchema>, user
   if (view.needsDefaults) throw new VoiceProviderRefused('Pick what Universe AI listens and speaks with first.', 409);
   const model = option.models.find((entry) => entry.id === input.model);
   if (!model) throw new VoiceProviderRefused(`${option.name} has no such talking model`);
-  if (!model.price) throw new VoiceProviderRefused('Price not set, so it can’t be picked yet.', 409);
+  const price = input.price ?? model.price;
+  if (!price) throw new VoiceProviderRefused('Price not set, so it can’t be picked yet.', 409);
   const voice = (await talkVoices(input.providerId)).find((entry) => entry.voiceId === input.voiceId);
   if (!voice) throw new VoiceProviderRefused(`${option.name} doesn’t list that voice`);
+  if (price !== model.price) await save(PRICES, { ...(await readPrices()), [priceKey(option.adapter, model.id)]: price }, userId);
   await save(LIVE_CHOICE, { providerId: input.providerId, model: input.model, voiceId: voice.voiceId, voiceName: voice.name, languages: voice.languages }, userId);
 }
 

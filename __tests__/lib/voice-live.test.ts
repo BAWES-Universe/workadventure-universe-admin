@@ -84,4 +84,11 @@ describe('picking one', () => {
     await setLiveVoice({ providerId: 'xai', model: 'grok-voice-latest', voiceId: 'eve' }, 'u-root');
     expect(db.appSetting.upsert.mock.calls[0][0].create).toMatchObject({ key: 'voice.universeAiTalk', value: { providerId: 'xai', model: 'grok-voice-latest', voiceId: 'eve', voiceName: 'Eve' } });
   });
+
+  it('keeps the price the super admin typed, and picks with it', async () => {
+    db.voiceProvider.findUnique.mockResolvedValue(xai);
+    await setLiveVoice({ providerId: 'xai', model: 'grok-voice-latest', voiceId: 'eve', price: 'typed by them' }, 'u-root');
+    expect(db.appSetting.upsert.mock.calls.map((call) => call[0].create.key)).toEqual(['voice.livePrices', 'voice.universeAiTalk']);
+    expect(db.appSetting.upsert.mock.calls[0][0].create.value).toEqual({ 'xai:grok-voice-latest': 'typed by them' });
+  });
 });

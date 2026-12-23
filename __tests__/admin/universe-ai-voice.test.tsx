@@ -201,9 +201,14 @@ describe('Universe AI talks live with (item 65)', () => {
     fireEvent.click(within(row).getByRole('button', { name: 'Choose' }));
     const sheet = await screen.findByRole('dialog');
     const card = within(sheet).getByRole('radio', { name: /Grok Voice/ });
-    expect(card.textContent).toContain('Price not set, so it can\u2019t be picked yet.');
-    expect(card.hasAttribute('disabled')).toBe(true);
-    expect(within(sheet).getByRole('button', { name: 'Save' }).hasAttribute('disabled')).toBe(true);
+    expect(card.textContent).toContain('Price not set');
+    fireEvent.click(card);
+    fireEvent.click(await within(sheet).findByRole('radio', { name: /Aria/ }));
+    const save = within(sheet).getByRole('button', { name: 'Save' });
+    expect(save.hasAttribute('disabled')).toBe(true);
+    fireEvent.change(within(sheet).getByLabelText('Price'), { target: { value: ' the price typed ' } });
+    fireEvent.click(save);
+    await waitFor(() => expect(calls.find((call) => call.method === 'PUT')?.body).toEqual({ providerId: 'v-xai', model: 'grok-voice-latest', voiceId: 'aria', price: 'the price typed' }));
   });
 
   it('shows the price before picking, saves the voice, and can stop using it', async () => {

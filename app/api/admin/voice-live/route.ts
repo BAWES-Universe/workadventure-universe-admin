@@ -9,7 +9,8 @@ export const runtime = 'nodejs';
 
 /**
  * Universe AI talks live with (item 65, lib/voice-live.ts). GET: the live voice picked, or null, and what may be picked.
- * PUT `{ providerId, model, voiceId }`: picks it; 409 while its price isn't set. DELETE: back to listening and speaking apart.
+ * PUT `{ providerId, model, voiceId, price? }`: picks it; `price` is what the super admin typed for the model, kept for next
+ * time. 409 with no price. DELETE: back to listening and speaking apart.
  * Super admin.
  */
 async function handle(request: NextRequest, run: (userId: string) => Promise<unknown>) {

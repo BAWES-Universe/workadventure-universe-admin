@@ -2,13 +2,15 @@
 
 /*
  * Universe AI talks live with (item 65): the sheet that picks one talking model and voice to listen and speak for Universe AI,
- * showing its price first. One with no price set can't be picked.
+ * showing its price first. One with no price set can't be picked: the super admin types it from the company's price list.
  */
 
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2, Pause, Play } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { PickCard, Radio } from '@/components/ui/choice';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from '../../components/form-sheet';
 import { LoadingRows } from '../../components/ds';
@@ -49,6 +51,8 @@ export function LiveSheet({ open, view, providers, onClose, onSaved }: { open: b
   const [picked, setPicked] = useState<{ providerId: string; model: string } | null>(null);
   const [voiceId, setVoiceId] = useState<string | null>(null);
   const [voices, setVoices] = useState<{ id: string; list: Voice[] | null; error: string | null } | null>(null);
+  // What was typed for the picked model; null: the price on file
+  const [typed, setTyped] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const { addToast } = useToast();
@@ -61,6 +65,7 @@ export function LiveSheet({ open, view, providers, onClose, onSaved }: { open: b
       samples.stop();
       setPicked(null);
       setVoiceId(null);
+      setTyped(null);
       setFailure(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -69,7 +74,8 @@ export function LiveSheet({ open, view, providers, onClose, onSaved }: { open: b
   const chosen = picked ?? (live ? { providerId: live.providerId, model: live.model } : null);
   const option = view?.options.find((entry) => entry.providerId === chosen?.providerId) ?? null;
   const model = option?.models.find((entry) => entry.id === chosen?.model) ?? null;
-  const voicesOf = open && option && model?.price && !option.problem ? option.providerId : null;
+  const voicesOf = open && option && model && !option.problem ? option.providerId : null;
+  const price = (typed ?? model?.price ?? '').trim();
   useEffect(() => {
     if (!voicesOf) return;
     let current = true;
@@ -96,7 +102,7 @@ export function LiveSheet({ open, view, providers, onClose, onSaved }: { open: b
 
   const nameOf = (job: 'recognition' | 'speech') => providers.find((entry) => (job === 'recognition' ? entry.defaultRecognition : entry.defaultSpeech))?.name;
   const names = [...new Set([nameOf('recognition'), nameOf('speech')].filter(Boolean))].join(' and ');
-  const unchanged = live !== null && chosen?.providerId === live.providerId && chosen.model === live.model && voice === live.voiceId;
+  const unchanged = live !== null && chosen?.providerId === live.providerId && chosen.model === live.model && voice === live.voiceId && price === (live.price ?? '');
 
   return (
     <FormSheet open={open} onOpenChange={(next) => !next && !busy && onClose()} title="Universe AI talks live with">
@@ -110,22 +116,30 @@ export function LiveSheet({ open, view, providers, onClose, onSaved }: { open: b
                 key={`${entry.providerId}:${each.id}`}
                 role="radio"
                 picked={isPicked}
-                disabled={entry.problem !== null || view.needsDefaults || !each.price}
+                disabled={entry.problem !== null || view.needsDefaults}
                 onClick={() => {
                   samples.stop();
                   setPicked({ providerId: entry.providerId, model: each.id });
                   setVoiceId(null);
+                  setTyped(null);
                 }}
                 indicator={<ProviderLogo info={logoOf(entry.adapter)} />}
                 trailing={<Radio checked={isPicked} />}
                 title={`${entry.name} · ${each.label}`}
-                description={entry.problem ?? each.price ?? 'Price not set, so it can’t be picked yet.'}
+                description={entry.problem ?? each.price ?? 'Price not set'}
               />
             );
           }),
         )}
         {view && view.options.length === 0 && <p className={FIELD_HINT}>No voice provider talks live yet. Add one first.</p>}
       </div>
+      {voicesOf && (
+        <div className="grid gap-1.5">
+          <Label htmlFor="live-price">Price</Label>
+          <Input id="live-price" dir="auto" autoComplete="off" maxLength={80} placeholder="Price not set" value={typed ?? model?.price ?? ''} onChange={(event) => setTyped(event.target.value)} className="h-11 rounded-xl" />
+          <p className={FIELD_HINT}>As {option?.name} lists it. It can’t be picked without one.</p>
+        </div>
+      )}
       {voicesOf && (
         <div className="grid gap-2">
           <span className="text-sm font-medium">Voice</span>
@@ -166,7 +180,7 @@ export function LiveSheet({ open, view, providers, onClose, onSaved }: { open: b
         <Button variant="outline" className="h-11 px-5" disabled={busy} onClick={onClose}>
           Cancel
         </Button>
-        <Button className="h-11 px-5" disabled={busy || unchanged || !chosen || !voice || !listed?.list} onClick={() => void send('PUT', { providerId: chosen!.providerId, model: chosen!.model, voiceId: voice }, 'Universe AI talks live now')}>
+        <Button className="h-11 px-5" disabled={busy || unchanged || !chosen || !voice || !listed?.list || !price} onClick={() => void send('PUT', { providerId: chosen!.providerId, model: chosen!.model, voiceId: voice, ...(price !== model?.price ? { price } : {}) }, 'Universe AI talks live now')}>
           {busy && <Loader2 size={16} className="animate-spin" aria-hidden="true" />}
           Save
         </Button>
