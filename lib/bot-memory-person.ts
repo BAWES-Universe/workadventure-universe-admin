@@ -113,8 +113,8 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
     // purge that begins now waits for this write and deletes it. null: purged, nothing was written.
     if (await purgedUnderLock(tx, botId)) return null;
     await lockPeople(tx, botId, [userUuid]);
-    // A whole Forget already waiting, asked for since this save was checked. One this save asks for itself just below is not it
-    const waiting = await tx.botMemoryForget.findFirst({ where: { botId, userUuid, reportedAt: null }, select: { id: true } });
+    // A whole Forget already waiting, of this person or of everyone, asked for since this save was checked. One this save asks for itself just below is not it
+    const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
     await setApartFormer(tx, botId, userUuid);
     // The account this save is for may have lost the address since it was checked: whoever has it now keeps their row, and the bot
     // server drops the copy it holds, or its next save would be taken for theirs. false: not written.
