@@ -70,7 +70,15 @@ export async function GET(
 
     // A row kept as history is shown to people, never handed to a bot server: it would come back as a second person
     // Nor the row of an account that has another address by now: whoever has its old one would be handed it
-    const inUse = isServiceToken ? rows.filter((row) => !isSetAsideId(row.userUuid) && !(row.user && isMadeFromEmail(row.userUuid) && !holdsAddress(row.user, row.userUuid))) : rows;
+    // One still under an email, where it could not be moved, is handed out as the saved id: never a former account's once another
+    // account has that address
+    const passedOn = new Set<number>();
+    for (const row of isServiceToken ? rows : []) {
+      const savedAs = storedPlayerId(row.userUuid);
+      if (savedAs === row.userUuid || !row.user || holdsAddress(row.user, savedAs)) continue;
+      if (await prisma.user.findFirst({ where: { OR: [{ email: row.userUuid }, { uuid: row.userUuid }] }, select: { id: true } })) passedOn.add(row.id);
+    }
+    const inUse = isServiceToken ? rows.filter((row) => !passedOn.has(row.id) && !isSetAsideId(row.userUuid) && !(row.user && isMadeFromEmail(row.userUuid) && !holdsAddress(row.user, row.userUuid))) : rows;
     const restored = inUse.map((row) => {
       const rawEmotions = (row.emotions as Record<string, unknown> | null) || {};
       const lastEmotionMs = row.lastEmotionUpdate
@@ -354,10 +362,10 @@ export async function POST(
               },
             });
             return row;
-          });
+          }, userId);
           // Purged while this save was running: nothing was written, and nothing more is
           if (saved === null) break;
-          written.push(userUuid);
+          if (saved !== false) written.push(userUuid);
         }
 
         // Handle immediate emotion updates (if emotions provided directly)
@@ -482,8 +490,8 @@ export async function POST(
               },
             });
             return row;
-          });
-          if (savedNow !== null) written.push(storedUuid);
+          }, body.userId);
+          if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         }
       } catch (err) {
         // Log error but don't block response (fire-and-forget)

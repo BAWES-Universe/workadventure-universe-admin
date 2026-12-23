@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { addressesStillKept, adoptEmailRows, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
+import { accountOfSaved, addressesStillKept, adoptEmailRows, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
@@ -100,7 +100,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid }))];
       // Two accounts that had one address share these ids, and picking one person is never a Forget of the other
       const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { userUuid: true, userId: true } }) : [];
-      const holder = family.find((row) => row.userUuid === who)?.userId;
+      // A row set aside is not what the bot server holds under the saved id: where the account with the address has no row
+      // under it yet, the id is still theirs
+      const holder = family.find((row) => row.userUuid === who)?.userId ?? (ownerId && isSetAsideId(nowAs) ? await accountOfSaved(tx, id, who) : undefined);
       // The saved id is in use by the other account: the bot server is not told to drop whoever it holds under it
       const shared = !!holder && holder !== ownerId;
       // Picking a row that names no account is never a Forget of an account's rows
