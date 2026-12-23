@@ -357,7 +357,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const { hidden } = await passBotGate(input);
   const who = await resolvePerson(input.person);
   if (await isForgotten(input.botId, who)) {
-    await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source, chatKind: input.chat.kind, uploadProven, ownerId: who.userId });
+    await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source, chatKind: input.chat.kind, uploadProven });
     throw forgotten();
   }
 
