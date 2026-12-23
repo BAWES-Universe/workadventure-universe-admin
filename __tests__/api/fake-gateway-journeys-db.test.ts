@@ -138,8 +138,10 @@ async function connectFakeGateway(ownerId: string, key: string): Promise<{ id: s
   return { id, serverId: grant.id };
 }
 async function makeArtifact(ownerId: string): Promise<string> {
-  const row = await prisma.artifact.create({ data: { ownerId, makerBotId: brickOf(ownerId), makerName: 'Brick', title: 'Shop', kind: 'app', openScope: 'link', chatKind: 'dm', chatRef: `chat-${tag}` } });
+  // Published: a page shared by link opens for visitors, and takes their payments, only once its owner has published it
+  const row = await prisma.artifact.create({ data: { ownerId, makerBotId: brickOf(ownerId), makerName: 'Brick', title: 'Shop', kind: 'app', openScope: 'link', chatKind: 'dm', chatRef: `chat-${tag}`, publishedVersion: 1, publishedTitle: 'Shop', publishedAt: new Date() } });
   artifacts.push(row.id);
+  await prisma.artifactVersion.create({ data: { artifactId: row.id, number: 1, fileKey: `o2/${row.id}/1.html`, sizeBytes: 10 } });
   return row.id;
 }
 async function page(ownerId: string, key: string): Promise<{ artifactId: string; connectionId: string }> {
