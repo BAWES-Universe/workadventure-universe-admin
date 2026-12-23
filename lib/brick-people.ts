@@ -6,7 +6,6 @@ import { INSTRUCTIONS_MAX, ownsBrick } from '@/lib/brick';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import { endAllApprovals } from '@/lib/bot-actions';
 import { forgetKeyForms } from '@/lib/app-direct/connect';
-import { hasBeenShared } from '@/lib/brick-shared';
 import { clearBrickRefusals, lockKeysOfRun, whileKeyMoves, KeyMoved } from '@/lib/ai-key-refusals';
 import { addNotice, clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
@@ -250,9 +249,11 @@ export async function answerInvite(botId: string, userId: string, join: boolean,
     if (join && ((await bannedEverywhere(tx, userId)) || (await takenOff(tx, botId, userId)))) throw new BrickPeopleError('not_found');
     const row = await tx.brickMember.findUnique({ where: { botId_userId: { botId, userId } } });
     const answer = join ? { state: 'joined', joinedAt: now, endedAt: null } : { state: 'declined', endedAt: now };
-    // From the first time anyone else is in it, its holder's Apps ask first (`askFirstWhenShared`)
+    // The first time anyone else is in it, its holder's Apps are set to ask first (`setAppsToAskFirst`)
     const markShared = async () => {
-      if (join) await tx.bot.updateMany({ where: { id: botId, sharedAt: null }, data: { sharedAt: now } });
+      if (!join) return;
+      const first = await tx.bot.updateMany({ where: { id: botId, sharedAt: null }, data: { sharedAt: now } });
+      if (first.count > 0) await setAppsToAskFirst(tx, botId);
     };
     if (row?.state === 'invited') {
       if (join && shown && row.part !== shown) throw new BrickPeopleError('changed');
@@ -516,6 +517,8 @@ export interface PeopleView {
   teams: { universeId: string; name: string }[];
   /** The holder leaving must pick who holds it next. */
   needsSuccessor: boolean;
+  /** The AI key it runs on is lent somewhere: there, everyone it talks to is answered on it (lib/brick-lend.ts). */
+  keyLent: boolean;
 }
 
 /**
@@ -533,6 +536,7 @@ export async function peopleView(botId: string, viewerId: string): Promise<Peopl
       roomId: true,
       ownerId: true,
       deletedAt: true,
+      aiProviderRef: true,
       members: { select: { userId: true, part: true, state: true, universeId: true, joinedAt: true, invitedAt: true, endedAt: true, handOverAt: true } },
       teams: { select: { universeId: true, universe: { select: { name: true } } }, orderBy: { createdAt: 'asc' } },
     },
@@ -568,7 +572,14 @@ export async function peopleView(botId: string, viewerId: string): Promise<Peopl
     people,
     teams: bot.teams.map((team) => ({ universeId: team.universeId, name: team.universe.name })),
     needsSuccessor: !people.some((person) => !person.holder && !person.invited && person.part === 'runs'),
+    keyLent: await isKeyLent(bot.aiProviderRef),
   };
+}
+
+/** Whether what runs a Brick is a person's own key that is lent to a universe. */
+async function isKeyLent(ref: string | null): Promise<boolean> {
+  if (!ref) return false;
+  return !!(await prisma.aiKeyLend.findFirst({ where: { providerId: ref, provider: { ownerId: { not: null } } }, select: { id: true } }));
 }
 
 export interface Candidate {
@@ -690,6 +701,8 @@ export interface BrickInviteCard {
   universe: string | null;
   /** They are in it, and the person leaving asks them to take it over. */
   handOver: boolean;
+  /** The AI key it runs on is lent somewhere, so their chats there would use it. */
+  keyLent: boolean;
 }
 
 /** A Brick this person was in and no longer is: their chat with it stays theirs to read, under its name and look. */
@@ -728,6 +741,7 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
     hello: true,
     createdAt: true,
     ownerId: true,
+    aiProviderRef: true,
     owner: { select: { name: true } },
   } satisfies Prisma.BotSelect;
 
@@ -780,11 +794,11 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
         people: await peopleCount(row.bot.id),
       });
       if (row.handOverAt) {
-        result.invites.push({ ...card(row.bot), part: 'runs', invitedBy: row.bot.owner?.name ?? null, with: await others(row.bot.id, row.bot.ownerId!), universe: null, handOver: true });
+        result.invites.push({ ...card(row.bot), part: 'runs', invitedBy: row.bot.owner?.name ?? null, with: await others(row.bot.id, row.bot.ownerId!), universe: null, handOver: true, keyLent: await isKeyLent(row.bot.aiProviderRef) });
       }
     } else if (row.state === 'invited' && !(await takenOff(prisma, row.bot.id, userId))) {
       seen.add(row.bot.id);
-      result.invites.push({ ...card(row.bot), part: row.part as BrickPart, invitedBy: row.invitedBy?.name ?? null, with: await others(row.bot.id, row.bot.ownerId!), universe: null, handOver: false });
+      result.invites.push({ ...card(row.bot), part: row.part as BrickPart, invitedBy: row.invitedBy?.name ?? null, with: await others(row.bot.id, row.bot.ownerId!), universe: null, handOver: false, keyLent: await isKeyLent(row.bot.aiProviderRef) });
     }
   }
   for (const team of offered) {
@@ -793,7 +807,7 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
     const offer = await teamOffer(prisma, team.botId, userId, row);
     if (!offer) continue;
     seen.add(team.botId);
-    result.invites.push({ ...card(team.bot), part: 'uses', invitedBy: team.addedBy?.name ?? null, with: await others(team.botId, team.bot.ownerId!), universe: universeName.get(offer.universeId) ?? null, handOver: false });
+    result.invites.push({ ...card(team.bot), part: 'uses', invitedBy: team.addedBy?.name ?? null, with: await others(team.botId, team.bot.ownerId!), universe: universeName.get(offer.universeId) ?? null, handOver: false, keyLent: await isKeyLent(team.bot.aiProviderRef) });
   }
   for (const bot of own) result.ownShared[bot.id] = await peopleCount(bot.id);
   return result;
@@ -928,17 +942,21 @@ export async function changeSettings(botId: string, userId: string, change: Shar
 }
 
 /**
- * A Brick someone else has been in: its holder's own Apps ask before they change or send anything. The people who run a
- * shared Brick write what it is told to be like, and that is what it follows in the holder's own chat too, where the
- * holder's Apps are. Only the holder is ever served those Apps, so this is the answer the bot server is given for them;
- * what the holder chose is kept as it is.
+ * The first time someone else is in a Brick, its holder's Apps are set to ask before they change or send anything: the
+ * people who run it write what it is told to be like, and that is what it follows in the holder's own chat too, where the
+ * holder's Apps are. It is the holder's ordinary App setting, written once: they see it on each App and can set it back,
+ * and nothing in the code holds it there.
  */
-export async function askFirstWhenShared<T extends { settings: Record<'looksUp' | 'makesNew' | 'changesThings' | 'deletesOrSends', string>; tools: { heading: string | null; setting: string | null }[] }>(botId: string, policy: T): Promise<T> {
-  if (!(await hasBeenShared(botId))) return policy;
-  const stricter = <S extends string | null>(setting: S): S | 'asksFirst' => (setting === 'rightAway' ? 'asksFirst' : setting);
-  return {
-    ...policy,
-    settings: { ...policy.settings, changesThings: stricter(policy.settings.changesThings), deletesOrSends: stricter(policy.settings.deletesOrSends) },
-    tools: policy.tools.map((tool) => (tool.heading === 'changesThings' || tool.heading === 'deletesOrSends' || tool.heading === null ? { ...tool, setting: stricter(tool.setting) } : tool)),
-  };
+async function setAppsToAskFirst(tx: Prisma.TransactionClient, botId: string): Promise<void> {
+  const grants = (await tx.botMcpServer.findMany({ where: { botId }, select: { id: true } })).map((grant) => grant.id);
+  if (grants.length === 0) return;
+  await tx.botMcpServer.updateMany({ where: { id: { in: grants }, changeSetting: 'rightAway' }, data: { changeSetting: 'asksFirst' } });
+  await tx.botMcpServer.updateMany({ where: { id: { in: grants }, deleteSendSetting: 'rightAway' }, data: { deleteSendSetting: 'asksFirst' } });
+  // A choice made for one action says more than its heading's, so it is set the same way
+  await tx.botMcpTool.updateMany({
+    where: { serverId: { in: grants }, setting: 'rightAway', OR: [{ heading: null }, { heading: { in: ['changesThings', 'deletesOrSends'] } }] },
+    data: { setting: 'asksFirst' },
+  });
+  // The bot server reads a grant again when its number moves
+  await tx.botMcpServer.updateMany({ where: { id: { in: grants } }, data: { policyRevision: { increment: 1 } } });
 }

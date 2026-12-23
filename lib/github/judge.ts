@@ -1,7 +1,6 @@
 import { prisma } from '@/lib/db';
 import { actionJudgeFor, slugKey, startingChoice, stricterSetting, type ActionJudge, type ActionVerdict } from '@/lib/app-actions/grant';
 import { nameRule } from '@/lib/app-actions/sort';
-import { hasBeenShared } from '@/lib/brick-shared';
 import { settingsOf, type Heading, type Setting } from '@/lib/mcp-tool-policy';
 import { GITHUB_ACTIONS, GITHUB_ACTIONS_KEY } from '@/lib/github/actions';
 
@@ -13,22 +12,6 @@ import { GITHUB_ACTIONS, GITHUB_ACTIONS_KEY } from '@/lib/github/actions';
  * rows judged a tool before, so every GitHub grant is judged the same way on Orbit's side from the start. Null when the Brick has no grant of this connection.
  */
 export async function gitHubJudgeFor(botId: string, connectionId: string): Promise<ActionJudge | null> {
-  const judge = await ownChoiceFor(botId, connectionId);
-  if (!judge || !(await hasBeenShared(botId))) return judge;
-  // A Brick someone else has been in changes and sends nothing without asking (lib/brick-people.ts, askFirstWhenShared),
-  // on the computer as in chat
-  return {
-    ...judge,
-    judge(slug: string): ActionVerdict {
-      const verdict = judge.judge(slug);
-      const changes = verdict.heading === 'changesThings' || verdict.heading === 'deletesOrSends';
-      return changes && verdict.setting === 'rightAway' ? { ...verdict, setting: 'asksFirst' } : verdict;
-    },
-  };
-}
-
-/** The same, by the owner's own choices alone. */
-async function ownChoiceFor(botId: string, connectionId: string): Promise<ActionJudge | null> {
   const judge = await actionJudgeFor(botId, connectionId);
   if (judge) return judge;
   const grant = await prisma.botMcpServer.findFirst({

@@ -18,7 +18,7 @@ import * as policy from '@/lib/mcp-tool-policy';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
-jest.mock('@/lib/db', () => ({ prisma: { bot: { findUnique: jest.fn() }, brickMember: { findFirst: jest.fn(async () => null) } } }));
+jest.mock('@/lib/db', () => ({ prisma: { bot: { findUnique: jest.fn() } } }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/bot-permissions', () => ({ canManageBotMcpServers: jest.fn() }));
 jest.mock('@/lib/bot-actions', () => ({

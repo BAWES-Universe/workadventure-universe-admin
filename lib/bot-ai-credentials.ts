@@ -5,6 +5,7 @@ import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-
 import { whereIsBrick } from '@/lib/brick-visit';
 import { isTakenOff, standingMeeting } from '@/lib/brick-met';
 import { activeMember } from '@/lib/brick-people';
+import { lentUniverseFor } from '@/lib/brick-lend';
 import { addNotice } from '@/lib/notices';
 import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
@@ -122,7 +123,7 @@ const loadBot = (botId: string) =>
     },
   });
 
-export async function credentialsForBot(botId: string, options: { asker?: string | null; roomUrl?: string | null } = {}): Promise<BotAiCredentials> {
+export async function credentialsForBot(botId: string, options: { asker?: string | null; roomUrl?: string | null; nearby?: boolean } = {}): Promise<BotAiCredentials> {
   const bot = await loadBot(botId);
   if (!bot) return { status: 404, error: 'Brick not found' };
   // A Brick its owner deleted runs on nothing while it waits for Undo (game #1996): no key is served for it, Universe
@@ -145,12 +146,12 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       // Someone who met it and writes to it where it no longer is (lib/brick-met.ts): served as when it was there, on the lend of
       // the universe they met it in, whatever room the caller names (a direct message does not depend on where anyone is, as in
       // lib/bot-access.ts). Never the owner's key unless it was lent there, so naming a room gets them nothing more
-      // Someone it is shared with writes to it from anywhere. They are served like anyone who is not its holder, on their own
-      // Universe AI allowance wherever the Brick stands or walks: never on the holder's key, and never with the holder's
-      // apps, files or computer
+      // Someone it is shared with writes to it from anywhere. They are served like anyone who is not its holder: on the
+      // holder's key where it is lent for this chat (lib/brick-lend.ts), on their own Universe AI allowance otherwise, and
+      // never with the holder's apps, files or computer
       member = asker ? await activeMember(bot.id, asker.id) : null;
       const met = !member && !here && asker && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
-      if (member) others = { universeId: null };
+      if (member) others = { universeId: await lentUniverseFor(bot, asker!.id, { roomUrl: options.roomUrl, nearby: options.nearby }) };
       else if (here) others = { universeId: here.universeId };
       else if (met) others = { universeId: met.place?.universeId ?? null };
       // Someone named, and not its owner, while it is not visiting anywhere and they never met it (or were taken off): nobody to serve. Nothing named at all (no person,
@@ -187,9 +188,14 @@ async function withLimits(bot: BotForCredentials, body: ServedProvider): Promise
  */
 export async function visionPlan(bot: BotForCredentials, main: ServedProvider, others: Others | null = null): Promise<VisionPlan | undefined> {
   const picked = readVisionPick(bot.behaviorConfig);
-  // Another of the owner's keys describes images only for the owner (game #2005). For other people the pick can't be used, and an
-  // image never goes to a place the owner did not pick (the model that answers, or Universe AI): nobody looks, as for any pick that can't be used
-  if (others && picked?.choice === 'another') return { choice: 'this', problem: 'key' };
+  // Another of the owner's keys describes images for other people only where it too is lent, and they are answered on the lent
+  // key. Otherwise the pick can't be used, and an image never goes to a place the owner did not pick (the model that answers, or
+  // Universe AI): nobody looks, as for any pick that can't be used
+  if (others && picked?.choice === 'another') {
+    const allowed = main.source === 'own-key' && others.universeId ? await prisma.aiKeyLend.findUnique({ where: { providerId_universeId: { providerId: picked.keyId, universeId: others.universeId } }, select: { models: true } }) : null;
+    const models = lendModels(allowed?.models);
+    if (!allowed || (models && !models.includes(picked.model))) return { choice: 'this', problem: 'key' };
+  }
   const own = main.source === 'own-key';
   // Another model on the same key only when the lend there allows it (#575). A Brick stands in no universe: its
   // owner's key runs it with all of its models (lib/ai-key-pay.ts), so there is no lend to narrow them.

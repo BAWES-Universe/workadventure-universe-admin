@@ -24,7 +24,6 @@ import {
   instructionsNote,
   instructionsTold,
   readSettings,
-  askFirstWhenShared,
   answerHandOver,
   candidates,
   changePart,
@@ -104,7 +103,7 @@ run('a Brick a team shares, in a real database', () => {
     await prisma.user.deleteMany({ where: { id: { in: [sara.id, omar.id, lina.id, stranger.id] } } });
   });
 
-  it('never hears a teammate’s voice note on the holder’s key, and checks their own replies first', async () => {
+  it('hears a teammate’s voice note on their own allowance while no key is lent for them, and checks their replies first', async () => {
     const botId = await newBrick('Ears');
     await join(botId, omar, 'uses');
     const listening = [{ id: 'stt', kind: 'recognition' }];
@@ -122,7 +121,7 @@ run('a Brick a team shares, in a real database', () => {
       await prisma.bot.update({ where: { id: botId }, data: { voiceRevision: 1 } });
       const adapters = new Set(['soniox']);
       expect((await botHearing(botId, adapters)).payer).toBe('owner');
-      expect(await botHearing(botId, adapters, { forTeammate: true })).toMatchObject({ payer: 'universe-ai', provider: { id: server.id } });
+      expect(await botHearing(botId, adapters, { teammate: { universeIds: [] } })).toMatchObject({ payer: 'universe-ai', provider: { id: server.id } });
 
       // The bot server asks as for the holder ("own-key"); the teammate's note is still Universe AI's, on their allowance
       const note = () => reserveVoiceNote({ scope: 'bot', botId, userId: omar.uuid, isGuest: false, clientTurnId: randomUUID(), contentHash: randomUUID(), seconds: 5, adapters: ['soniox'], source: 'own-key' });
@@ -272,21 +271,23 @@ run('a Brick a team shares, in a real database', () => {
     expect(own.status === 200 && 'forOthers' in own.body).toBe(false);
   });
 
-  it('has the holder’s Apps ask first once someone else has been in it', async () => {
+  it('sets the holder’s Apps to ask first when someone first joins, and leaves what the holder then chooses', async () => {
     const botId = await newBrick();
-    const chosen = {
-      settings: { looksUp: 'rightAway', makesNew: 'rightAway', changesThings: 'rightAway', deletesOrSends: 'off' },
-      tools: [{ heading: 'changesThings', setting: 'rightAway' }, { heading: 'looksUp', setting: 'rightAway' }],
-    };
-    expect(await askFirstWhenShared(botId, chosen)).toEqual(chosen);
-    await join(botId, omar, 'runs');
-    expect(await askFirstWhenShared(botId, chosen)).toEqual({
-      settings: { looksUp: 'rightAway', makesNew: 'rightAway', changesThings: 'asksFirst', deletesOrSends: 'off' },
-      tools: [{ heading: 'changesThings', setting: 'asksFirst' }, { heading: 'looksUp', setting: 'rightAway' }],
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara.id, name: 'Tracker', serverUrl: 'https://tracker.example/mcp' } });
+    const grant = await prisma.botMcpServer.create({
+      data: { botId, name: 'tracker', serverUrl: 'https://tracker.example/mcp', connectionId: connection.id, changeSetting: 'rightAway', deleteSendSetting: 'off', tools: { create: [{ name: 'edit', fingerprint: 'a', heading: 'changesThings', setting: 'rightAway' }, { name: 'read', fingerprint: 'b', heading: 'looksUp', setting: 'rightAway' }] } },
     });
-    // Still so after they are gone: what they wrote may still be there
-    await removePerson(botId, sara.id, omar.uuid);
-    expect((await askFirstWhenShared(botId, chosen)).settings.changesThings).toBe('asksFirst');
+    const now = async () => {
+      const row = await prisma.botMcpServer.findUniqueOrThrow({ where: { id: grant.id }, include: { tools: { orderBy: { name: 'asc' } } } });
+      return { change: row.changeSetting, send: row.deleteSendSetting, look: row.lookUpSetting, edit: row.tools[0].setting, read: row.tools[1].setting };
+    };
+    await join(botId, omar, 'runs');
+    expect(await now()).toEqual({ change: 'asksFirst', send: 'off', look: 'rightAway', edit: 'asksFirst', read: 'rightAway' });
+    // It is an ordinary setting: the holder sets it back, and someone else joining leaves it so
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { changeSetting: 'rightAway' } });
+    await join(botId, lina, 'uses');
+    expect((await now()).change).toBe('rightAway');
+    await prisma.appConnection.delete({ where: { id: connection.id } });
   });
 
   it('ends access at once when someone is removed, and says why', async () => {
@@ -387,40 +388,118 @@ run('a Brick a team shares, in a real database', () => {
     expect(results.some((one) => one.status === 'fulfilled')).toBe(true);
   });
 
-  it('never serves a member on the holder’s key, even where the Brick stands and the key is lent', async () => {
+  it('answers everyone it talks to on a lent key, members included, only where it is lent', async () => {
     const botId = await newBrick(`Homed ${tag}`);
     await prisma.bot.update({ where: { id: botId }, data: { aiProviderRef: keyId } });
+    const owner = await prisma.universe.findUniqueOrThrow({ where: { id: universeId }, select: { slug: true } });
     const world = await prisma.world.create({ data: { universeId, slug: `w-${botId}`, name: 'World' } });
     const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
-    await prisma.aiKeyLend.create({ data: { providerId: keyId, universeId } });
-    await prisma.brickHome.create({ data: { botId, roomId: room.id, placedById: sara.id } });
-    // Anyone else the Brick answers there is on the lent key; someone it is shared with is not
-    expect(await credentialsForBot(botId, { asker: stranger.uuid })).toMatchObject({ status: 200, body: { source: 'own-key' } });
-    await join(botId, omar, 'uses');
-    expect(await credentialsForBot(botId, { asker: omar.uuid })).toMatchObject({ status: 200, body: { source: 'universe-ai' } });
-    await prisma.aiKeyLend.deleteMany({ where: { providerId: keyId } });
-    await prisma.world.delete({ where: { id: world.id } });
+    const roomUrl = `http://play.example/@/${owner.slug}/${world.slug}/lobby`;
+    const elsewhere = await prisma.universe.create({ data: { slug: `away-${botId}`, name: 'Away', ownerId: lina.id, isPublic: true } });
+    const awayWorld = await prisma.world.create({ data: { universeId: elsewhere.id, slug: 'w', name: 'World', isPublic: true } });
+    const awayRoom = await prisma.room.create({ data: { worldId: awayWorld.id, slug: 'hall', name: 'Hall', isPublic: true } });
+    const awayUrl = `http://play.example/@/${elsewhere.slug}/w/hall`;
+    const served = (asker: Person, where: { roomUrl?: string; nearby?: boolean } = {}) => credentialsForBot(botId, { asker: asker.uuid, ...where });
+    const onKey = { status: 200, body: { source: 'own-key' } };
+    const onOwn = { status: 200, body: { source: 'universe-ai' } };
+    try {
+      await prisma.brickHome.create({ data: { botId, roomId: room.id, placedById: sara.id } });
+      await join(botId, omar, 'uses');
+      // Nothing lent: their own allowance
+      expect(await served(omar)).toMatchObject(onOwn);
+
+      await prisma.aiKeyLend.create({ data: { providerId: keyId, universeId } });
+      expect(await served(stranger)).toMatchObject(onKey);
+      expect(await served(omar)).toMatchObject({ status: 200, body: { source: 'own-key', forOthers: true, member: { part: 'uses' } } });
+      expect(await served(omar, { roomUrl, nearby: true })).toMatchObject(onKey);
+      // Said in a room the Brick is not in: never taken as said where the key is lent
+      expect(await served(omar, { roomUrl: awayUrl, nearby: true })).toMatchObject(onOwn);
+
+      // Walking with its holder in a universe the key is not lent to, still shared with everyone in the one it is lent to
+      await prisma.brickHome.deleteMany({ where: { botId } });
+      await prisma.brickTeam.create({ data: { botId, universeId } });
+      await prisma.brickVisit.create({ data: { userId: sara.id, botId, roomId: awayRoom.id } });
+      expect(await served(omar, { roomUrl: awayUrl, nearby: true })).toMatchObject(onOwn);
+      // A direct message is not said in that room
+      expect(await served(omar, { roomUrl: awayUrl })).toMatchObject(onKey);
+      await prisma.brickVisit.deleteMany({ where: { botId } });
+
+      // Neither living nor shared in the universe the key is lent to: nothing ties this chat to it
+      await prisma.brickTeam.deleteMany({ where: { botId } });
+      expect(await served(omar)).toMatchObject(onOwn);
+
+      // A key that stops does what its owner set for it, for everyone on it: "Stop replying" rests, "Use Universe AI" carries on
+      await prisma.brickHome.create({ data: { botId, roomId: room.id, placedById: sara.id } });
+      await prisma.botsAiProvider.update({ where: { providerId: keyId }, data: { downSince: new Date(), healthCheckedAt: new Date(), ifDown: 'stop' } });
+      expect(await served(stranger)).toMatchObject({ status: 200, body: { source: 'resting' } });
+      expect(await served(omar)).toMatchObject({ status: 200, body: { source: 'resting' } });
+      await prisma.botsAiProvider.update({ where: { providerId: keyId }, data: { ifDown: 'universe-ai' } });
+      expect(await served(omar)).toMatchObject(onOwn);
+    } finally {
+      await prisma.botsAiProvider.update({ where: { providerId: keyId }, data: { downSince: null, healthCheckedAt: null, ifDown: 'universe-ai' } });
+      await prisma.aiKeyLend.deleteMany({ where: { providerId: keyId } });
+      await prisma.brickHome.deleteMany({ where: { botId } });
+      await prisma.brickVisit.deleteMany({ where: { botId } });
+      await prisma.universe.delete({ where: { id: elsewhere.id } });
+      await prisma.world.delete({ where: { id: world.id } });
+    }
   });
 
-  it('keeps asking first after someone asked back, or the universe they came through is gone', async () => {
+  it('hears a teammate’s voice note on the holder’s voice key where it is lent, within that key’s own limits', async () => {
+    const botId = await newBrick(`Lent ears ${tag}`);
+    await join(botId, omar, 'uses');
+    await prisma.brickTeam.create({ data: { botId, universeId } });
+    const listening = [{ id: 'stt', kind: 'recognition' }];
+    const defaults = (await prisma.voiceProvider.findMany({ where: { ownerId: null, defaultRecognition: true }, select: { id: true } })).map((row) => row.id);
+    await prisma.voiceProvider.updateMany({ where: { id: { in: defaults } }, data: { defaultRecognition: false } });
+    const meter = await prisma.appSetting.findUnique({ where: { key: 'meter' }, select: { value: true } });
+    await saveMeterSettings({ speechCeilingSeconds: 1_000_000_000, speechMemberCeilingSeconds: 100_000_000 }, sara.id);
+    const server = await prisma.voiceProvider.create({ data: { adapter: 'soniox', name: `Lent server ${tag}`, recognition: true, enabled: true, apiKeyEncrypted: 'iv:tag:ua', defaultRecognition: true, models: listening } });
+    const hers = await prisma.voiceProvider.create({ data: { adapter: 'soniox', name: `Lent Sara ${tag}`, recognition: true, enabled: true, apiKeyEncrypted: 'iv:tag:sara', ownerId: sara.id, models: listening, voiceLimits: { listenMinutesPerDay: 1 } } });
+    try {
+      await prisma.botVoiceRevision.create({
+        data: { botId, number: 1, profile: { recognition: { providerId: hers.id, model: 'stt' }, speech: { providerId: server.id, model: 'tts', voiceId: 'v' }, expression: 'natural', language: { mode: 'follow' } } },
+      });
+      await prisma.bot.update({ where: { id: botId }, data: { voiceRevision: 1 } });
+      await prisma.voiceKeyLend.create({ data: { providerId: hers.id, universeId } });
+      const adapters = new Set(['soniox']);
+      expect(await botHearing(botId, adapters, { teammate: { universeIds: [universeId] } })).toMatchObject({ payer: 'owner', provider: { id: hers.id } });
+
+      const note = () => reserveVoiceNote({ scope: 'bot', botId, userId: omar.uuid, isGuest: false, clientTurnId: randomUUID(), contentHash: randomUUID(), seconds: 5, adapters: ['soniox'], source: 'universe-ai' });
+      expect(await note()).toMatchObject({ ok: true });
+      expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId } })).toMatchObject({ payer: 'owner', providerId: hers.id });
+
+      // The key's own day of listening is for everyone on it
+      const today = new Date(new Date().toISOString().slice(0, 10));
+      await prisma.voiceListenUse.update({ where: { botId_day: { botId, day: today } }, data: { seconds: 60 } });
+      const next = await note();
+      expect(next).toMatchObject({ ok: false, reason: 'note-minutes', limit: 'bot' });
+    } finally {
+      await prisma.voiceNoteTurn.deleteMany({ where: { botId } });
+      await prisma.voiceListenUse.deleteMany({ where: { botId } });
+      await prisma.voiceProvider.deleteMany({ where: { id: { in: [server.id, hers.id] } } });
+      await prisma.voiceProvider.updateMany({ where: { id: { in: defaults } }, data: { defaultRecognition: true } });
+      if (meter) await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: meter.value as never } });
+      else await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
+    }
+  });
+
+  it('keeps an old chat listed after someone is asked back, or the universe they came through is gone', async () => {
     const botId = await newBrick();
-    const chosen = { settings: { looksUp: 'rightAway', makesNew: 'rightAway', changesThings: 'rightAway', deletesOrSends: 'rightAway' }, tools: [] };
     const other = await prisma.universe.create({ data: { slug: `gone-${tag}`, name: 'Gone', ownerId: sara.id, members: { create: [{ userId: omar.id }] } } });
     await invite(botId, sara.id, { people: [], universeId: other.id });
     await answerInvite(botId, omar.id, true);
     await prisma.universe.delete({ where: { id: other.id } });
     expect(await activeMember(botId, omar.id)).toBeNull();
-    expect((await askFirstWhenShared(botId, chosen)).settings.changesThings).toBe('asksFirst');
     expect((await sharedWithMe(omar.id)).former.map((one) => one.id)).toContain(botId);
     // Asked back and not yet answered: still shared, and their old chat is still listed
     await invite(botId, sara.id, { people: [{ uuid: omar.uuid, part: 'uses' }] });
-    expect((await askFirstWhenShared(botId, chosen)).settings.deletesOrSends).toBe('asksFirst');
     const asked = await sharedWithMe(omar.id);
     expect(asked.former.map((one) => one.id)).toContain(botId);
     expect(asked.invites.map((one) => one.id)).toContain(botId);
   });
 
-  it('asks first on GitHub too once the Brick has been shared, computer included', async () => {
+  it('sets GitHub to ask first the same way, computer included, until the holder sets it back', async () => {
     const botId = await newBrick();
     const connection = await prisma.appConnection.create({ data: { ownerId: sara.id, name: 'GitHub', serverUrl: 'https://api.github.com', source: 'github' } });
     await prisma.botMcpServer.create({
@@ -431,6 +510,8 @@ run('a Brick a team shares, in a real database', () => {
     await join(botId, omar, 'uses');
     expect(await push()).toBe('asksFirst');
     expect((await gitHubJudgeFor(botId, connection.id))!.judge('github_read_file').setting).toBe('rightAway');
+    await prisma.botMcpServer.updateMany({ where: { botId }, data: { changeSetting: 'rightAway' } });
+    expect(await push()).toBe('rightAway');
     await prisma.appConnection.delete({ where: { id: connection.id } });
   });
 
