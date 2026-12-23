@@ -87,6 +87,8 @@ export function MemberPage() {
   const queues = useRef<Map<string, Promise<void>>>(new Map());
   const [confirming, setConfirming] = useState(false);
   const [removing, setRemoving] = useState(false);
+  // Taking a role that keeps them in the room they are in now is asked about first
+  const [closing, setClosing] = useState<{ role: UniverseRole; rooms: string[] } | null>(null);
   const [viewerId, setViewerId] = useState<string | null>(null);
   // Passing the universe on: the sheet, the name typed to confirm, and a request on its way
   const [offering, setOffering] = useState(false);
@@ -197,8 +199,24 @@ export function MemberPage() {
     queues.current.set(role.id, after.then(run));
   }
 
+  async function takeAway(role: UniverseRole) {
+    setError(null);
+    setPending((current) => new Set(current).add(role.id));
+    const rooms = await authenticatedFetch(`/api/admin/universes/${id}/members/${userId}/roles/${role.id}`)
+      .then(async (response) => (response.ok ? ((await response.json()) as { rooms?: string[] }).rooms : undefined))
+      .catch(() => undefined);
+    setPending((current) => {
+      const copy = new Set(current);
+      copy.delete(role.id);
+      return copy;
+    });
+    if (rooms?.length) setClosing({ role, rooms });
+    else save(role, null);
+  }
+
   function toggle(role: UniverseRole, on: boolean) {
-    if (!on) return void save(role, null);
+    // Only a role the server holds can be keeping them somewhere
+    if (!on) return confirmed.current.has(role.id) ? void takeAway(role) : void save(role, null);
     // Administrator always works in every world, so it is only sent that way (the row is off when you can't give it there).
     // Any other role starts in every world when they are in every world, else in the worlds they are in that you may give it in.
     void save(role, isAdministrator(role.permissions) || startsAll ? { allWorlds: true, worldIds: [] } : { allWorlds: false, worldIds: allowed.ids });
@@ -548,6 +566,31 @@ export function MemberPage() {
           </Button>
           <Button variant="destructive" className="h-11 px-5" disabled={typed !== universe.name || offerBusy} onClick={() => void offerOwnership()}>
             {offerBusy ? 'Sending…' : 'Offer ownership'}
+          </Button>
+        </div>
+      </FormSheet>
+
+      <FormSheet
+        open={!!closing}
+        onOpenChange={(open) => !open && setClosing(null)}
+        title={closing ? `Remove ${closing.role.name} from ${name}?` : ''}
+      >
+        <p className="text-sm text-muted-foreground">
+          {isYou ? 'You are' : `${name} is`} in {listOf(closing?.rooms ?? [])} now and will leave it.
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" className="h-11 px-5" onClick={() => setClosing(null)}>
+            Cancel
+          </Button>
+          <Button
+            variant="destructive"
+            className="h-11 px-5"
+            onClick={() => {
+              if (closing) save(closing.role, null);
+              setClosing(null);
+            }}
+          >
+            Remove role
           </Button>
         </div>
       </FormSheet>

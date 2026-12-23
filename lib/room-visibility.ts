@@ -4,7 +4,10 @@ import type { SessionUser } from '@/lib/auth-session';
 type Viewer = Pick<SessionUser, 'id' | 'isSuperAdmin'> | null;
 
 export interface VisibleRoomRecord {
+  id: string;
   isPublic: boolean;
+  /** "Who can enter" a private room: role ids, empty for every member. */
+  enterRoleIds: string[];
   world: {
     id: string;
     isPublic: boolean;
@@ -12,13 +15,25 @@ export interface VisibleRoomRecord {
   };
 }
 
+/** A private room that only chosen roles may enter. A public room stays open to everyone, whatever is saved on it. */
+export function isRestricted(room: { isPublic: boolean; enterRoleIds?: readonly string[] | null }): boolean {
+  return !room.isPublic && (room.enterRoleIds?.length ?? 0) > 0;
+}
+
 /**
- * Whether this person may see a room: it and its world and universe are public, or they own the universe, or they
- * are a member of the world. Super admins see everything.
+ * Whether this person may see and enter a room: it and its world and universe are public, or they own the universe, or
+ * they are a member of the world. A room open to chosen roles only asks for one of those roles instead of membership
+ * (`openByRole`, from lib/room-entry.ts). Super admins see everything.
  */
-export function canSeeRoom(room: VisibleRoomRecord, viewer: Viewer, memberWorldIds: Set<string>): boolean {
+export function canSeeRoom(
+  room: VisibleRoomRecord,
+  viewer: Viewer,
+  memberWorldIds: Set<string>,
+  openByRole: ReadonlySet<string>,
+): boolean {
   if (viewer?.isSuperAdmin) return true;
   if (viewer && room.world.universe.ownerId === viewer.id) return true;
+  if (isRestricted(room)) return openByRole.has(room.id);
   if (memberWorldIds.has(room.world.id)) return true;
   return room.isPublic && room.world.isPublic && room.world.universe.isPublic;
 }

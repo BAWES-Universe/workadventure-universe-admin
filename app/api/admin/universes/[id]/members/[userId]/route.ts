@@ -4,6 +4,7 @@ import { withWokas } from '@/lib/woka-avatar';
 import { allows } from '@/lib/role-access';
 import { memberCan, reachOfMember } from '@/lib/member-can';
 import { leaveUniverse } from '@/lib/universe-members';
+import { turnAwayAfterRoleChange } from '@/lib/room-turn-away';
 import { mayOffer } from '@/lib/ownership-offer';
 import { failed, managesPeople, memberForJson, memberInclude, needs, seesHiddenRoles, universeContext } from '@/lib/universe-route';
 
@@ -137,6 +138,7 @@ export async function DELETE(request: NextRequest, { params }: Params) {
 
     const announce = await prisma.$transaction((tx) => leaveUniverse(tx, id, userId), { timeout: 30_000 });
     await announce?.();
+    await turnAwayAfterRoleChange({ universeId: id });
     return NextResponse.json({ success: true });
   } catch (error) {
     return failed(error, 'remove member');

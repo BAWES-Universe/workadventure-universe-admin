@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { accessDetailFor, detailForRecord, memberWorldIdsOf, redactAccess, type AccessDetail, type AccessScope, type Viewer } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
+import { roomsOpenByRole } from '@/lib/room-entry';
 import { withWokas } from '@/lib/woka-avatar';
 
 /**
@@ -169,11 +170,12 @@ async function hiddenPlaces(viewer: Viewer | null, scope: AccessScope, rows: Vis
   if (roomIds.length === 0) return hidden;
   const rooms = await prisma.room.findMany({
     where: { id: { in: roomIds } },
-    select: { id: true, isPublic: true, world: { select: { id: true, isPublic: true, universe: { select: { isPublic: true, ownerId: true } } } } },
+    select: { id: true, isPublic: true, enterRoleIds: true, world: { select: { id: true, isPublic: true, universe: { select: { isPublic: true, ownerId: true } } } } },
   });
   const memberWorldIds = user ? await memberWorldIdsOf(user.id, [...new Set(rooms.map((room) => room.world.id))]) : new Set<string>();
+  const openByRole = await roomsOpenByRole(user?.id, rooms);
   for (const room of rooms) {
-    if (!canSeeRoom(room, user, memberWorldIds)) hidden.rooms.add(room.id);
+    if (!canSeeRoom(room, user, memberWorldIds, openByRole)) hidden.rooms.add(room.id);
     if (!canSeeWorld(room.world, user, memberWorldIds)) hidden.worlds.add(room.world.id);
   }
   return hidden;

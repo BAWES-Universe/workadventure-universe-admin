@@ -37,12 +37,13 @@ export interface Place {
   name: string;
   takesVisits: boolean;
   /** What `mayReadRoomBots` needs to say whether a person may see the room. */
-  room: { isPublic: boolean; world: { id: string; universeId: string; isPublic: boolean; universe: { isPublic: boolean; ownerId: string } } };
+  room: { id: string; isPublic: boolean; enterRoleIds: string[]; world: { id: string; universeId: string; isPublic: boolean; universe: { isPublic: boolean; ownerId: string } } };
 }
 
 const PLACE_SELECT = {
   id: true,
   isPublic: true,
+  enterRoleIds: true,
   world: { select: { id: true, isPublic: true, universe: { select: { id: true, name: true, isPublic: true, ownerId: true, allowVisitingBricks: true } } } },
 } satisfies Prisma.RoomSelect;
 
@@ -56,7 +57,7 @@ function toPlace(row: PlaceRow, roomUrl: string): Place {
     universeId: universe.id,
     name: universe.name,
     takesVisits: universe.allowVisitingBricks,
-    room: { isPublic: row.isPublic, world: { id: row.world.id, universeId: universe.id, isPublic: row.world.isPublic, universe: { isPublic: universe.isPublic, ownerId: universe.ownerId } } },
+    room: { id: row.id, isPublic: row.isPublic, enterRoleIds: row.enterRoleIds ?? [], world: { id: row.world.id, universeId: universe.id, isPublic: row.world.isPublic, universe: { isPublic: universe.isPublic, ownerId: universe.ownerId } } },
   };
 }
 

@@ -2,9 +2,9 @@
  * The "Used in" tab of a role (#314): where a role opens doors and what it reaches, worked out only from what Orbit
  * can really read.
  *
- * - Rooms: Orbit has no per-room list of roles. A room is open to everyone (it, its world and its universe are
- *   public) or to the members of its world (canSeeRoom). So "rooms set to this role" is real for Member (the
- *   members-only rooms) and Everyone (the open rooms), and for every other role there is none to list.
+ * - Rooms: a room is open to everyone (it, its world and its universe are public), to the members of its world, or,
+ *   when it is private and has a "Who can enter" list, to the roles on that list (canSeeRoom). So "rooms set to this
+ *   role" is the members-only rooms for Member, the open rooms for Everyone, and the rooms that list it for any other.
  * - Map areas: a map area is locked to roles in its map file (a WAM in map-storage), as read and write tags that are
  *   role keys. Orbit does not keep a copy, but map-storage serves the file, so it is read from there, a few at a
  *   time. The file's address is rebuilt from the slugs and the current map-storage address, as the rest of Orbit does
@@ -13,9 +13,10 @@
 import { prisma } from '@/lib/db';
 import { roomWamAddresses } from '@/lib/room-wam';
 import { isBlankWam } from '@/lib/map-storage';
-import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
-import { keysOf, type PermissionKey } from '@/lib/permissions';
-import { EVERYONE_KEY, MEMBER_KEY, worldsOf, type WorldScope } from '@/lib/roles';
+import { canSeeRoom, canSeeWorld, isRestricted } from '@/lib/room-visibility';
+import { roomsOpenByRole } from '@/lib/room-entry';
+import { flag, keysOf, type PermissionKey } from '@/lib/permissions';
+import { ADMIN_KEY, EVERYONE_KEY, MEMBER_KEY, worldsOf, type WorldScope } from '@/lib/roles';
 
 /** At most this many room maps are read per request, so a big universe never holds the page up. */
 export const MAX_MAPS_READ = 60;
@@ -52,7 +53,7 @@ export type MapAreasStatus =
 
 export interface UsedIn {
   doors: {
-    basis: 'members' | 'everyone' | 'none';
+    basis: 'members' | 'chosen' | 'everyone' | 'none';
     rooms: UsedInRoom[];
     roomsTotal: number;
   };
@@ -142,6 +143,7 @@ interface RoomRecord {
   name: string;
   slug: string;
   isPublic: boolean;
+  enterRoleIds: string[];
   wamUrl: string | null;
   world: { id: string; name: string; slug: string; isPublic: boolean; universe: { isPublic: boolean; ownerId: string; slug: string } };
 }
@@ -177,6 +179,7 @@ export async function computeUsedIn(input: UsedInInput): Promise<UsedIn> {
         name: true,
         slug: true,
         isPublic: true,
+        enterRoleIds: true,
         wamUrl: true,
         world: { select: { id: true, name: true, slug: true, isPublic: true, universe: { select: { isPublic: true, ownerId: true, slug: true } } } },
       },
@@ -185,7 +188,8 @@ export async function computeUsedIn(input: UsedInInput): Promise<UsedIn> {
     prisma.worldMember.findMany({ where: { userId: viewer.id, world: { universeId } }, select: { worldId: true } }),
   ]);
   const memberWorldIds = new Set(viewerWorlds.map((row) => row.worldId));
-  const visible = (rooms as RoomRecord[]).filter((room) => canSeeRoom(room, viewer, memberWorldIds));
+  const openByRole = await roomsOpenByRole(viewer.id, rooms as RoomRecord[]);
+  const visible = (rooms as RoomRecord[]).filter((room) => canSeeRoom(room, viewer, memberWorldIds, openByRole));
   const universeWorldIds = worlds.map((world) => world.id);
   const openToEveryone = (room: RoomRecord) => room.isPublic && room.world.isPublic && room.world.universe.isPublic;
 
@@ -212,16 +216,23 @@ export async function computeUsedIn(input: UsedInInput): Promise<UsedIn> {
   const allWorlds = universeWorldIds.length > 0 && universeWorldIds.every((id) => reached.has(id));
 
   // Rooms the role reaches: Everyone, the open ones; anyone else, every room in the worlds it works in
-  const reachRooms = visible.filter((room) => reached.has(room.world.id) && (role.key !== EVERYONE_KEY || openToEveryone(room)));
+  const passesAll = role.key === ADMIN_KEY || (BigInt(role.permissions) & flag('ADMINISTRATOR')) !== BigInt(0);
+  const lets = (room: RoomRecord) => !isRestricted(room) || passesAll || room.enterRoleIds.includes(role.id);
+  const reachRooms = visible.filter(
+    (room) => reached.has(room.world.id) && lets(room) && (role.key !== EVERYONE_KEY || openToEveryone(room)),
+  );
 
   let doorRooms: RoomRecord[] = [];
   let basis: UsedIn['doors']['basis'] = 'none';
   if (role.key === MEMBER_KEY) {
     basis = 'members';
-    doorRooms = visible.filter((room) => !openToEveryone(room));
+    doorRooms = visible.filter((room) => !openToEveryone(room) && !isRestricted(room));
   } else if (role.key === EVERYONE_KEY) {
     basis = 'everyone';
     doorRooms = visible.filter(openToEveryone);
+  } else {
+    doorRooms = visible.filter((room) => isRestricted(room) && room.enterRoleIds.includes(role.id));
+    if (doorRooms.length > 0) basis = 'chosen';
   }
 
   // Map areas locked to the role: read the map files, a few at a time

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, isPrivileged, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { roomsOpenByRole } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
 
@@ -59,8 +60,11 @@ export async function GET(
     // show everything.
     const seesAll = isPrivileged(viewer) || sessionUser?.id === id;
     const memberWorldIds = seesAll || !sessionUser ? new Set<string>() : await memberWorldIdsOf(sessionUser.id);
+    const openByRole = seesAll
+      ? new Set<string>()
+      : await roomsOpenByRole(sessionUser?.id, favorites.flatMap((f) => (f.room ? [f.room] : [])));
     const visible = favorites.filter(
-      (f) => f.room !== null && (seesAll || canSeeRoom(f.room, sessionUser, memberWorldIds))
+      (f) => f.room !== null && (seesAll || canSeeRoom(f.room, sessionUser, memberWorldIds, openByRole))
     );
 
     // Get star counts for all rooms in one query

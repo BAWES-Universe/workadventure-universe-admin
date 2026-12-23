@@ -560,6 +560,8 @@ model Room {
   templateMapId String? @map("template_map_id") // Reference to template map if created from template
   authenticationMandatory Boolean @default(false) @map("authentication_mandatory")
   isPublic    Boolean  @default(true) @map("is_public")
+  /// "Who can enter" a private room: role ids. Empty = everyone who joined the world. Ids of deleted roles stay, and open it to nobody.
+  enterRoleIds String[] @default([]) @map("enter_role_ids")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 

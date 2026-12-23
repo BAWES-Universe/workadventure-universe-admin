@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { AdministratorScopeError, leaveWorld, setTagsInWorld } from '@/lib/universe-members';
+import { turnAwayAfterRoleChange } from '@/lib/room-turn-away';
 
 const updateMemberSchema = z.object({
   tags: z.array(z.string()).min(1),
@@ -91,6 +92,7 @@ export async function PATCH(
 
     // Their roles in this world become these tags' roles (lib/universe-members.ts), which writes the tags
     await prisma.$transaction((tx) => setTagsInWorld(tx, worldId, member.userId, data.tags));
+    await turnAwayAfterRoleChange({ worldId });
     const updated = await prisma.worldMember.findUniqueOrThrow({
       where: { userId_worldId: { userId: member.userId, worldId } },
       include: {
@@ -188,6 +190,7 @@ export async function DELETE(
     });
     await announce?.();
 
+    await turnAwayAfterRoleChange({ worldId });
     return NextResponse.json({ success: true });
   } catch (error) {
     if (error instanceof AdministratorScopeError) return NextResponse.json({ error: error.message }, { status: 400 });

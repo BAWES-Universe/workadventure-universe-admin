@@ -233,13 +233,16 @@ async function main() {
   for (const row of after) usersAfter.set(row.user_id, (usersAfter.get(row.user_id) ?? new Set()).add(row.world_id));
   for (const userId of new Set([...usersBefore.keys(), ...usersAfter.keys()])) {
     for (const room of rooms) {
+      // Before roles there is no "Who can enter" rule to check
       const record = {
+        id: room.id,
+        enterRoleIds: [],
         isPublic: room.is_public,
         world: { id: room.world_id, isPublic: room.world_public, universe: { isPublic: room.universe_public, ownerId: room.owner_id } },
       };
       const viewer = { id: userId, isSuperAdmin: false };
-      const was = canSeeRoom(record, viewer, usersBefore.get(userId) ?? new Set());
-      const now = canSeeRoom(record, viewer, usersAfter.get(userId) ?? new Set());
+      const was = canSeeRoom(record, viewer, usersBefore.get(userId) ?? new Set(), new Set());
+      const now = canSeeRoom(record, viewer, usersAfter.get(userId) ?? new Set(), new Set());
       roomChecks += 1;
       if (was !== now) fail(`room entry changed: user ${userId} room ${room.id} ${was} -> ${now}`);
     }
