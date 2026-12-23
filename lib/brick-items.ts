@@ -318,13 +318,16 @@ export async function createItem(viaBrickId: string, input: NewItemInput, now: D
     const alive = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${viaBrickId} AND "enabled" = true AND "deleted_at" IS NULL FOR SHARE`);
     if (!alive.length) return { ok: false as const, status: 409 as const, code: 'off' as const, error: 'This Brick is switched off' };
     let parentId: string | null = null;
+    // A check a goal sets for itself is part of that goal: it may use the computer when the goal may
+    let computer = false;
     if (input.parentId) {
-      const goal = await tx.brickItem.findFirst({ where: { id: input.parentId, ownerId, botId: viaBrickId, kind: 'goal', state: 'on' }, select: { id: true } });
+      const goal = await tx.brickItem.findFirst({ where: { id: input.parentId, ownerId, botId: viaBrickId, kind: 'goal', state: 'on' }, select: { id: true, computer: true } });
       if (!goal) return { ok: false as const, status: 422 as const, code: 'needs_goal' as const, error: 'A check is set by a goal of this person that is on' };
       // A goal may set as many checks as a person may have goals and tasks, never more: checks are not a way round the limit
       const checks = await tx.brickItem.count({ where: { parentId: goal.id, state: { in: ['on', 'paused'] } } });
       if (checks >= limits.itemsPerPerson) return { ok: false as const, status: 422 as const, code: 'too_many' as const, limit: limits.itemsPerPerson, error: `${limits.itemsPerPerson} checks for one goal is the most` };
       parentId = goal.id;
+      computer = goal.computer;
     } else {
       const have = await tx.brickItem.count({ where: { ownerId, parentId: null, state: { in: ['on', 'paused'] } } });
       if (have >= limits.itemsPerPerson) return { ok: false as const, status: 422 as const, code: 'too_many' as const, limit: limits.itemsPerPerson, error: `${limits.itemsPerPerson} goals and tasks at once is the most` };
@@ -343,6 +346,7 @@ export async function createItem(viaBrickId: string, input: NewItemInput, now: D
         waitingFor: settled.type === 'none' ? input.waitingFor ?? null : null,
         setBy: parentId ? 'brick' : 'you',
         parentId,
+        computer,
       },
     });
     return { ok: true as const, item: viewOf(row) };
@@ -674,12 +678,15 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         // A one-off that was claimed has no next due time while its run is in flight. Changing it drops that run (its revision moved), so it is
         // due again now, with its new words: never left on with nothing due
         const due = row.state === 'on' ? (rescheduled ? firstDue(settled, timeZone, now) : (row.nextDueAt ?? (settled.type === 'once' ? now : null))) : null;
+        // The yes to use the computer was for this as it was: new words, a new condition or a new outcome ask again, for a goal's checks
+        // too. A check the goal set for itself follows the goal, so the Brick rewording one takes nothing back
+        const askAgain = !row.parentId && asksSomethingElse(row, change);
+        if (askAgain) await tx.brickItem.updateMany({ where: { parentId: row.id }, data: { computer: false, computerWaitSince: null } });
         return finish({
           words: change.words ?? row.words,
           condition: kind === 'watch' && change.condition !== undefined ? change.condition : row.condition,
           outcome: kind === 'goal' && change.outcome !== undefined ? change.outcome : row.outcome,
-          // The yes to use the computer was for this goal as it was: new words, a new condition or a new outcome ask again
-          ...(asksSomethingElse(row, change) ? { computer: false, computerWaitSince: null } : {}),
+          ...(askAgain ? { computer: false, computerWaitSince: null } : {}),
           cadence: settled as unknown as Prisma.InputJsonValue,
           timeZone,
           nextDueAt: due,

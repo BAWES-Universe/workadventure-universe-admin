@@ -8,7 +8,7 @@ import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { drawComputerCredit } from '@/lib/computer-credit';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
-import { goalsHaveComputerTime, runMayUseComputer } from '@/lib/computer-goal-share';
+import { runMayUseComputer } from '@/lib/computer-goal-share';
 import { monthOf } from '@/lib/meter-values';
 import { checkSpend } from '@/lib/spend-rules';
 import { priceChanges, pinnedMicrosPerMinute } from '@/lib/spend-rules-values';
@@ -704,6 +704,7 @@ export type Started =
   | { ok: false; reason: 'cannot_continue'; why: FreshBecause; job?: NamedJob };
 
 /** Why a goal or task's job was stopped part way (kept on the job; its check reads it and tells the person). */
+export const NOT_AGREED_WORDS = 'the computer is no longer switched on for this goal or task';
 export const GOALS_TIME_WORDS = 'goals and tasks have used their share of this month\u2019s computer time';
 
 /** Room is asked for once for each try to run a job: room that was released stays closed, so a later try asks under a new key. */
@@ -2674,9 +2675,11 @@ export async function renewJob(
   if (!first.reservationKey) return { ok: false, reason: 'over' };
   const row = await prisma.brickComputer.findUnique({ where: { botId: first.botId } });
   const provider = providerFor(row);
-  // A goal or task's job stops once goals and tasks have used their share of the month. Never while the person has the screen.
-  if (first.runId && first.status === 'running' && first.control === 'brick' && epochMatches(first.ownerEpoch, owner.epoch) && !(await goalsHaveComputerTime(first.personId, now))) {
-    const words = GOALS_TIME_WORDS;
+  // A goal or task's job stops once its owner's yes is taken back, or goals and tasks have used their share of the month. Never while the
+  // person has the screen.
+  const may = first.runId && first.status === 'running' && first.control === 'brick' && epochMatches(first.ownerEpoch, owner.epoch) ? await runMayUseComputer(first.runId, first.personId, now) : 'ok';
+  if (may !== 'ok') {
+    const words = may === 'not_agreed' ? NOT_AGREED_WORDS : GOALS_TIME_WORDS;
     const report: EndReport = {};
     await endJob(jobId, 'stopped', 'rule', now, true, undefined, true, null, false, { owner: { epoch: first.ownerEpoch }, refusal: {}, note: words }, report);
     return refusedAnswer(report, { ok: false, reason: 'rule', words } as const);

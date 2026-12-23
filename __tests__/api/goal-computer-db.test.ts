@@ -17,7 +17,7 @@ import { allowComputerFromScreen, didByBrick } from '@/lib/brick-item-screens';
 import { saveServerLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { finishJob, giveComputer, startJob } from '@/lib/computer';
+import { finishJob, giveComputer, NOT_AGREED_WORDS, renewJob, startJob } from '@/lib/computer';
 import { keepReportTold, reportsToTell } from '@/lib/computer-report';
 import { checkResultOf, keepRunAnswer } from '@/lib/computer-run-answer';
 
@@ -94,6 +94,10 @@ run('goals and the computer', () => {
     // Asking for something else is not what was agreed to
     expect((await changeItem(sara.brickId, itemId, { userId: sara.uuid, action: 'change', change: { words: 'Buy the flight' } }, minutes(63))).ok).toBe(true);
     expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } })).computer).toBe(false);
+    // and the job that yes started stops at its next renewal
+    const jobId = started.ok ? started.job.id : '';
+    expect(await renewJob(jobId, minutes(64))).toMatchObject({ ok: false, reason: 'rule', words: NOT_AGREED_WORDS });
+    expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).status).toBe('stopped');
   });
 
   it('keeps goals to their own share of the month, and leaves the rest for what the person asks', async () => {
@@ -111,6 +115,28 @@ run('goals and the computer', () => {
     // More share, and the goal may
     await saveServerLimits({ bricks: { goalsComputerShare: 50 } }, 'admin');
     expect((await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(63))).ok).toBe(true);
+  });
+
+  it('lets a check the goal sets for itself follow the goal’s yes, and takes it back with the goal’s', async () => {
+    const amal = await person('amal');
+    const goalId = await goal(amal);
+    const computerOf = async (id: string) => (await prisma.brickItem.findUniqueOrThrow({ where: { id } })).computer;
+    const check = async (words: string) => {
+      const made = await createItem(amal.brickId, { userId: amal.uuid, kind: 'watch', words, condition: 'Under 100', parentId: goalId, cadence: { type: 'every', minutes: 60 } }, NOW);
+      if (!made.ok) throw new Error(made.error);
+      return made.item.id;
+    };
+    const early = await check('Flights');
+    expect(await computerOf(early)).toBe(false);
+    expect((await allowComputerFromScreen(amal.id, amal.brickId, goalId, true)).ok).toBe(true);
+    const later = await check('Hotels');
+    expect(await computerOf(early)).toBe(true);
+    expect(await computerOf(later)).toBe(true);
+    // The Brick rewording its own check keeps the yes; new words for the goal take it back from all of them
+    expect((await changeItem(amal.brickId, early, { userId: amal.uuid, action: 'change', change: { words: 'Cheap flights' } }, NOW)).ok).toBe(true);
+    expect(await computerOf(early)).toBe(true);
+    expect((await changeItem(amal.brickId, goalId, { userId: amal.uuid, action: 'change', change: { words: 'Watch train prices' } }, NOW)).ok).toBe(true);
+    for (const id of [goalId, early, later]) expect(await computerOf(id)).toBe(false);
   });
 
   it('holds a due check while the owner has control of the computer, and says it waited', async () => {
