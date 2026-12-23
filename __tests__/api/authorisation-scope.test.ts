@@ -13,7 +13,9 @@ jest.mock('@/lib/db', () => ({
     universe: { findUnique: jest.fn() },
     world: { findUnique: jest.fn() },
     room: { findUnique: jest.fn(), findMany: jest.fn() },
-    worldMember: { findFirst: jest.fn(), findMany: jest.fn() },
+    worldMember: { findFirst: jest.fn(), findUnique: jest.fn(), findMany: jest.fn() },
+    role: { findUnique: jest.fn(), findMany: jest.fn() },
+    universeMember: { findUnique: jest.fn() },
     favorite: { groupBy: jest.fn() },
     roomAccess: {
       count: jest.fn(),
@@ -172,9 +174,13 @@ beforeEach(() => {
   db.room.findUnique.mockResolvedValue(null);
 
   // World B belongs to a universe owned by someone else; nobody is a member.
-  db.world.findUnique.mockResolvedValue({ universe: { ownerId: 'u-owner' } });
-  db.universe.findUnique.mockResolvedValue({ ownerId: 'u-owner' });
+  db.world.findUnique.mockResolvedValue({ id: 'world-b', universeId: 'uni-b', isPublic: true, universe: { ownerId: 'u-owner', isPublic: true } });
+  db.universe.findUnique.mockResolvedValue({ ownerId: 'u-owner', isPublic: true, worlds: [{ id: 'world-b' }] });
   db.worldMember.findFirst.mockResolvedValue(null);
+  db.worldMember.findUnique.mockResolvedValue(null);
+  db.universeMember.findUnique.mockResolvedValue(null);
+  db.role.findUnique.mockResolvedValue(null);
+  db.role.findMany.mockResolvedValue([]);
   (canManageBots as jest.Mock).mockResolvedValue(false);
 });
 
@@ -296,7 +302,7 @@ describe('scope analytics', () => {
   });
 
   it('a world manager sees visitor names but not emails or IPs', async () => {
-    db.worldMember.findFirst.mockResolvedValue({ id: 'm1', tags: ['editor'] });
+    db.worldMember.findUnique.mockResolvedValue({ tags: ['editor'] });
     const res = await worldAnalytics(req('/api/admin/analytics/worlds/world-b', 'alice'), params('world-b'));
     const body = await res.json();
     const entry = body.recentActivity[0];

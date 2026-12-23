@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { validateAdminToken } from '@/lib/auth';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
@@ -104,9 +105,23 @@ async function seesVisitorsIn(
 }
 
 /**
+ * Whether this person may see every room behind a list of visitors. A world's or universe's list names visits to all of
+ * its rooms, private ones too, so it goes only to somebody who may see each of them. Universe roles make their holders
+ * members of the worlds they work in (syncWorldMembers), so an Admin or Editor of every world always passes.
+ */
+async function seesEveryRoom(user: ScopeUser, where: Prisma.RoomWhereInput): Promise<boolean> {
+  const rooms = await prisma.room.findMany({
+    where,
+    select: { isPublic: true, world: { select: { id: true, isPublic: true, universe: { select: { isPublic: true, ownerId: true } } } } },
+  });
+  const memberWorldIds = await memberWorldIdsOf(user.id, [...new Set(rooms.map((room) => room.world.id))]);
+  return rooms.every((room) => canSeeRoom(room, user, memberWorldIds));
+}
+
+/**
  * Who may see who visited a place: the universe's owner, and anyone whose roles there have See visitors. A universe's
- * visitors come from every world, so the universe page asks for it in every world. A permission somebody holds only
- * through Everyone counts only where they may see the place at all.
+ * visitors come from every world, so the universe page asks for it in every world. Whoever holds it, only through
+ * Everyone or otherwise, must also be able to see the place and every room whose visits the list would name.
  */
 export async function canSeeVisitors(user: ScopeUser, scope: AccessScope): Promise<boolean> {
   const WORLD = { id: true, universeId: true, isPublic: true, universe: { select: { isPublic: true, ownerId: true } } } as const;
@@ -119,14 +134,16 @@ export async function canSeeVisitors(user: ScopeUser, scope: AccessScope): Promi
     if (universe.ownerId === user.id) return true;
     const access = await accessFor(prisma, scope.universeId, user);
     if (!access || !allows(access, 'SEE_VISITORS', { allWorlds: true })) return false;
-    return canSeeUniverse(universe, user, access.inUniverse);
+    if (!canSeeUniverse(universe, user, access.inUniverse)) return false;
+    return seesEveryRoom(user, { world: { universeId: scope.universeId } });
   }
   if ('worldId' in scope) {
     const world = await prisma.world.findUnique({ where: { id: scope.worldId }, select: WORLD });
     if (!world) return false;
     if (world.universe.ownerId === user.id) return true;
     const { permitted, member } = await seesVisitorsIn(user, world);
-    return permitted && canSeeWorld(world, user, new Set(member ? [world.id] : []));
+    if (!permitted || !canSeeWorld(world, user, new Set(member ? [world.id] : []))) return false;
+    return seesEveryRoom(user, { worldId: scope.worldId });
   }
   const room = await prisma.room.findUnique({
     where: { id: scope.roomId },

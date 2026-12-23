@@ -8,8 +8,10 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     universe: { findUnique: jest.fn() },
     world: { findUnique: jest.fn() },
-    room: { findUnique: jest.fn() },
-    worldMember: { findFirst: jest.fn() },
+    room: { findUnique: jest.fn(), findMany: jest.fn() },
+    worldMember: { findFirst: jest.fn(), findUnique: jest.fn(), findMany: jest.fn() },
+    role: { findUnique: jest.fn(), findMany: jest.fn() },
+    universeMember: { findUnique: jest.fn() },
     roomAccess: { count: jest.fn(), findMany: jest.fn(), findFirst: jest.fn(), groupBy: jest.fn() },
     $queryRaw: jest.fn(),
   },
@@ -63,9 +65,13 @@ beforeEach(() => {
   db.roomAccess.findFirst.mockImplementation(async (args: { where: { OR?: unknown } }) =>
     args.where.OR ? { ...LATEST, userId: 'u-alice', userUuid: 'uuid-alice' } : LATEST,
   );
-  db.world.findUnique.mockResolvedValue({ universe: { ownerId: 'u-owner' } });
-  db.universe.findUnique.mockResolvedValue({ ownerId: 'u-owner' });
+  db.world.findUnique.mockResolvedValue({ id: 'x', universeId: 'u', isPublic: true, universe: { ownerId: 'u-owner', isPublic: true } });
+  db.universe.findUnique.mockResolvedValue({ ownerId: 'u-owner', isPublic: true, worlds: [] });
   db.worldMember.findFirst.mockResolvedValue(null);
+  db.worldMember.findUnique.mockResolvedValue(null);
+  db.universeMember.findUnique.mockResolvedValue(null);
+  db.role.findUnique.mockResolvedValue(null);
+  db.role.findMany.mockResolvedValue([]);
   (canManageBots as jest.Mock).mockResolvedValue(false);
 });
 

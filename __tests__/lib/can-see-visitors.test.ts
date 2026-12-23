@@ -13,9 +13,12 @@ let universe: { ownerId: string; isPublic: boolean };
 // userId -> roles held, each in every world or in the ones listed
 let members: Record<string, { key: string; worldIds?: string[] }[]>;
 let tagged: { userId: string; worldId: string; tags: string[] }[];
+let privateWorlds: string[];
+let rooms: { id: string; worldId: string; isPublic: boolean }[];
 
 const role = (key: string, permissions: bigint, position: number): RoleRow => ({ id: `role-${key}`, key, permissions, position });
-const worldRow = (id: string) => (WORLDS.includes(id) ? { id, universeId: 'u1', isPublic: true, universe } : null);
+const worldRow = (id: string) => (WORLDS.includes(id) ? { id, universeId: 'u1', isPublic: !privateWorlds.includes(id), universe } : null);
+const roomRow = (room: { isPublic: boolean; worldId: string }) => ({ isPublic: room.isPublic, world: worldRow(room.worldId)! });
 const membershipOf = (userId: string) =>
   members[userId]
     ? {
@@ -29,8 +32,15 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     universe: { findUnique: jest.fn(async ({ where }) => (where.id === 'u1' ? { ...universe, worlds: WORLDS.map((id) => ({ id })) } : null)) },
     world: { findUnique: jest.fn(async ({ where }) => worldRow(where.id)) },
-    room: { findUnique: jest.fn(async ({ where }) => (where.id === 'room-hq' ? { isPublic: true, world: worldRow('hq') } : null)) },
+    room: {
+      findUnique: jest.fn(async ({ where }) => {
+        const found = rooms.find((room) => room.id === where.id);
+        return found ? roomRow(found) : null;
+      }),
+      findMany: jest.fn(async ({ where }) => rooms.filter((room) => !where.worldId || room.worldId === where.worldId).map(roomRow)),
+    },
     worldMember: {
+      findMany: jest.fn(async ({ where }) => tagged.filter((row) => row.userId === where.userId && (!where.worldId || where.worldId.in.includes(row.worldId)))),
       findUnique: jest.fn(async ({ where }) => tagged.find((row) => row.userId === where.userId_worldId.userId && row.worldId === where.userId_worldId.worldId) ?? null),
     },
     universeMember: { findUnique: jest.fn(async ({ where }) => membershipOf(where.universeId_userId.userId)) },
@@ -69,6 +79,11 @@ beforeEach(() => {
     plain: [],
   };
   tagged = WORLDS.flatMap((worldId) => Object.keys(members).map((userId) => ({ userId, worldId, tags: ['member'] })));
+  privateWorlds = [];
+  rooms = [
+    { id: 'room-hq', worldId: 'hq', isPublic: true },
+    { id: 'room-lab', worldId: 'lab', isPublic: true },
+  ];
 });
 
 describe('canSeeVisitors', () => {
@@ -107,6 +122,24 @@ describe('canSeeVisitors', () => {
     universe.isPublic = false;
     expect(await everywhere('stranger')).toEqual([false, false, false]);
     expect(await everywhere('plain')).toEqual([true, true, true]);
+  });
+
+  it('never names visits to a private room or world to somebody who may not see it', async () => {
+    roles.everyone = role('everyone', EVERYONE_DEFAULT_PERMISSIONS | SEE, 0);
+    rooms.push({ id: 'board', worldId: 'hq', isPublic: false });
+    // A list for the universe or the world would include the private room, so a stranger gets neither
+    expect(await sees('stranger', { universeId: 'u1' })).toBe(false);
+    expect(await sees('stranger', { worldId: 'hq' })).toBe(false);
+    expect(await sees('stranger', { roomId: 'board' })).toBe(false);
+    expect(await sees('stranger', { worldId: 'lab' })).toBe(true);
+    expect(await sees('stranger', { roomId: 'room-hq' })).toBe(true);
+    // Members of the world, and the universe's Admins and Editors, see the private room, so their lists stay whole
+    for (const id of ['plain', 'admin', 'editor', 'owner']) expect(await sees(id, { universeId: 'u1' })).toBe(true);
+
+    rooms.pop();
+    privateWorlds = ['lab'];
+    expect(await sees('stranger', { universeId: 'u1' })).toBe(false);
+    expect(await sees('stranger', { worldId: 'hq' })).toBe(true);
   });
 
   it('refuses a missing place', async () => {

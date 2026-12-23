@@ -139,7 +139,7 @@ export default function VisitRecordsPage() {
             />
             <p id="keep-days-hint" className={`text-sm ${valid ? 'text-muted-foreground' : 'text-destructive'}`}>
               {valid
-                ? 'Leave empty to keep them all. Deleted visits also leave visitor lists, visit counts, Passport stamps and friends’ last seen.'
+                ? 'Leave empty to keep them all. Deleted visits also leave visitor lists, visit counts and rankings, last-visit dates and Passport stamps. Old guests show as “Guest” on reports.'
                 : `Type a whole number from ${setting.range.min} to ${setting.range.max.toLocaleString()}.`}
             </p>
           </div>
