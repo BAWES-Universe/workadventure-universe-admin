@@ -18,7 +18,7 @@ import { readList, writeList } from '../lists.mjs';
 import { dump, givingWay, pgEnv, restoreTest, scratchServer } from '../postgres.mjs';
 import { redisTarget } from '../redis.mjs';
 import { dueNow, retryAfter } from '../schedule.mjs';
-import { keepFile, openRepository, prune, snapshots } from '../store.mjs';
+import { keepFile, keepFolder, openRepository, prune, setAside, snapshots } from '../store.mjs';
 
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
 const major = Number(process.env.TEST_PG_MAJOR || 16);
@@ -266,6 +266,15 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
         assert.equal(left.filter((s) => s.state === 'good').length, 1);
         assert.ok(left.some((s) => s.state === 'held'));
         assert.ok(left.length < 6);
+
+        // A folder copy that turned out partial still says `good`, and must not take a real one's place
+        const folder = join(dir, 'kept-folder');
+        await put(join(folder, 'a'), 'a');
+        for (const daysAgo of [2, 1]) await keepFolder('host', { kind: 'dir', name: 'app', state: 'good', count: daysAgo, takenAt: at(daysAgo) }, folder);
+        const [, partial] = await snapshots('host', 'dir', 'app');
+        await setAside('host', 'dir', 'app', new Date(partial.time).toISOString());
+        await prune('host', { keepDaily: 1, keepWeekly: 0, keepMonthly: 0, minimumDays: 0 }, [{ kind: 'dir', name: 'app' }], {});
+        assert.deepEqual((await snapshots('host', 'dir', 'app')).map((s) => [s.count, s.state]), [[2, 'good']]);
       } finally {
         if (previous.repository === undefined) delete process.env.RESTIC_REPOSITORY;
         else process.env.RESTIC_REPOSITORY = previous.repository;

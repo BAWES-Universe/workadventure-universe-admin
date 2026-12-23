@@ -60,7 +60,11 @@ export async function snapshots(host, kind, name, state) {
   const list = await tagged(`${kind},name-${name}`);
   const aside = new Set(kind === 'dir' ? (await tagged(`aside-${kind},name-${name}`)).map((s) => s.time) : []);
   return list
-    .map((s) => ({ ...s, state: s.tags.includes('good') && !aside.has(s.time) ? 'good' : 'held', count: Number(s.tags.find((tag) => tag.startsWith('count-'))?.slice(6)) }))
+    .map((s) => {
+      // Tagged good, then noted as partial: it counts as held, and clean-up removes it
+      const partial = s.tags.includes('good') && aside.has(s.time);
+      return { ...s, partial, state: s.tags.includes('good') && !partial ? 'good' : 'held', count: Number(s.tags.find((tag) => tag.startsWith('count-'))?.slice(6)) };
+    })
     .filter((s) => !state || s.state === state)
     .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
 }
@@ -79,6 +83,19 @@ export const keptDays = (s) => Math.max(s.keepDaily, s.keepWeekly * 7, s.keepMon
 const KINDS = { postgres: ['db', 'keys-postgres'], redis: ['redis'], dir: ['dir', 'keys-dir'], bucket: ['keys-bucket'] };
 
 /**
+ * The rules go by the tags, and a partial copy still says `good`: it is removed before they run. False while a locked
+ * destination will not let it go, and then nothing of that folder is removed.
+ */
+async function removePartial(host, name) {
+  const partial = async () => (await snapshots(host, 'dir', name)).filter((s) => s.partial);
+  const found = await partial();
+  if (!found.length) return true;
+  // Looked at again rather than trusted: a refused removal need not end in an error
+  await restic(['forget', ...found.map((s) => s.id)]).catch(() => {});
+  return (await partial()).length === 0;
+}
+
+/**
  * Removes old copies of the sources given, which must be those with nothing wrong tonight. The newest good copy of each
  * is never removed, whatever the settings, and nothing younger than `minimumDays`.
  */
@@ -89,6 +106,7 @@ export async function prune(host, settings, sources, env, now = new Date()) {
   const forget = (tags, rules) => restic(['forget', '--host', host, '--group-by', 'host', '--tag', tags, ...rules]);
   for (const source of sources) {
     for (const kind of KINDS[source.kind]) {
+      if (kind === 'dir' && !(await removePartial(host, source.name))) continue;
       await forget(`${kind},name-${source.name},good`, kind.startsWith('keys') ? ['--keep-hourly', '48', ...keep] : keep);
       await forget(`${kind},name-${source.name},held`, aside);
       if (kind === 'dir') await forget(`aside-${kind},name-${source.name}`, ['--keep-last', '1', '--keep-within', `${keptDays(settings)}d`]);
