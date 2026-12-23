@@ -1758,6 +1758,19 @@ model AppConnection {
   @@map("app_connections")
 }
 
+// A connected account at the App company that no connection names any more, waiting to be removed there (lib/app-account-removal.ts).
+// Written by a trigger on app_connections in the same step that lets go of it; the row goes once the company says the account is gone.
+model AppAccountRemoval {
+  providerAccountId String   @id @map("provider_account_id") @db.VarChar(255)
+  attempts          Int      @default(0)
+  nextTryAt         DateTime @default(now()) @map("next_try_at")
+  lastError         String?  @map("last_error") @db.VarChar(200)
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  @@index([nextTryAt])
+  @@map("app_account_removals")
+}
+
 // A key for one GitHub repository (Brick permission card, mock approved 7 Dec 2026): a token the person made on GitHub for just this
 // repository, used for it instead of the sign-in. Kept encrypted, never shown again and never given to a Brick or the bot server. It goes
 // with the GitHub connection (Disconnect deletes it) and with Remove on the GitHub page. `repo` is owner/name in lower case.
@@ -3550,6 +3563,8 @@ model BotActionRequest {
   requesterKey    String    @map("requester_key") @db.VarChar(400)
   conversationKey String    @map("conversation_key") @db.VarChar(400)
   connectionRef   String?   @map("connection_ref") @db.VarChar(200)
+  // The connection the card was for, filled in by the database when the Brick's row for it goes (a disconnect clears the card's words)
+  appConnectionId String?   @map("app_connection_id")
   toolName        String    @map("tool_name") @db.VarChar(255)
   // makesNew | changesThings | deletesOrSends | looksUp: the heading the tool was confirmed under
   heading         String    @db.VarChar(20)
@@ -3582,6 +3597,7 @@ model BotActionRequest {
   @@unique([botId, proposalKey])
   @@index([botId, conversationKey, status])
   @@index([status, reviewExpiresAt])
+  @@index([appConnectionId])
   @@map("bot_action_requests")
 }
 

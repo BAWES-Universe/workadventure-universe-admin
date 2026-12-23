@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { z } from 'zod';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
@@ -850,6 +850,19 @@ export async function endApprovalsForServers(db: Db, serverIds: string[], now: D
   if (serverIds.length === 0) return { grants: 0, requests: 0 };
   const grants = await db.botActionGrant.updateMany({ where: { connectionRef: { in: serverIds }, revokedAt: null }, data: { revokedAt: now, revokedReason: ENDED_BY_APP_REMOVED } });
   return { grants: grants.count, requests: await closeOpenCards(db, { connectionRef: { in: serverIds } }, 'revoked', 'revoke', now) };
+}
+
+/**
+ * An app is disconnected: its cards keep who decided what and how each ended, but no longer the words written on them (the
+ * arguments: a message's text, who it was for) nor the values a remembered approval held. That includes the cards of a Brick that
+ * was taken off the app earlier (`appConnectionId`, kept by the database). `serverIds` are the Bricks' rows for the app now.
+ */
+export async function forgetAppCardWords(db: Db, connectionId: string, serverIds: string[]): Promise<void> {
+  const where: Prisma.BotActionRequestWhereInput = { OR: [{ appConnectionId: connectionId }, { connectionRef: { in: serverIds } }] };
+  const cards = await db.botActionRequest.findMany({ where, select: { connectionRef: true }, distinct: ['connectionRef'] });
+  if (cards.length > 0) await db.botActionRequest.updateMany({ where, data: { arguments: encryptApiKey('{}'), rememberScope: Prisma.DbNull } });
+  const refs = [...serverIds, ...cards.flatMap((card) => (card.connectionRef ? [card.connectionRef] : []))];
+  await db.botActionGrant.updateMany({ where: { connectionRef: { in: refs } }, data: { scope: { fixed: {}, varies: [] } } });
 }
 
 /** One remembered approval that is still alive, as the bot's Approvals page lists it ("Allowed more right now"). */

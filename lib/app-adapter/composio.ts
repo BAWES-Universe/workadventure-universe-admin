@@ -639,12 +639,9 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         // Only a clean-up
       }
     },
-    async dropConnectedAccount(providerAccountId) {
-      try {
-        await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(30_000), redirect: 'error' }));
-      } catch {
-        // Only a clean-up
-      }
+    async endConnectedAccount(providerAccountId) {
+      const response = await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(30_000), redirect: 'error' }));
+      return response.ok || response.status === 404;
     },
     async startConnect({ person, toolkit, returnUrl, authConfigId: given }): Promise<ConnectStart> {
       // A caller that already read the setting passes it (undefined: read it here), so a caller inside a database transaction never

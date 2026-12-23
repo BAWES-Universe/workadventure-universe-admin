@@ -7,6 +7,7 @@ import { connectableForPerson } from '@/lib/provider-apps/directory';
 import { providerDetail } from '@/lib/provider-apps/detail';
 import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
+import { queueAccountRemoval, removeAccountNow } from '@/lib/app-account-removal';
 import { getMeterSettings } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
 import { personKeyOf } from '@/lib/meter-values';
@@ -243,13 +244,13 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
       },
       { maxWait: 15_000, timeout: 90_000 },
     );
-    if (replacedAccount) await adapter.dropConnectedAccount?.(replacedAccount);
+    if (replacedAccount) await removeAccountNow(replacedAccount);
     return outcome;
   } catch (error) {
     // Nothing was saved, so the account just made is removed, unless the row names it after all (a commit can fail after it went
     // through); a row that cannot be read back is not proof either way, and the account is kept rather than removed on a guess
     const again = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key } }).then((row) => row, () => undefined);
-    if (madeAccount && again !== undefined && again?.providerAccountId !== madeAccount) await adapter.dropConnectedAccount?.(madeAccount);
+    if (madeAccount && again !== undefined && again?.providerAccountId !== madeAccount) await queueAccountRemoval(madeAccount);
     if (createFailed && again) return { status: 'done', id: again.id, created: false };
     throw error;
   }

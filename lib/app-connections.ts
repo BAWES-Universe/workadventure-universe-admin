@@ -7,7 +7,8 @@ import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { endApprovalsForServers } from '@/lib/bot-actions';
+import { endApprovalsForServers, forgetAppCardWords } from '@/lib/bot-actions';
+import { removeAccountNow } from '@/lib/app-account-removal';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
 import { botUniverseId, recordUse } from '@/lib/app-uses';
@@ -516,8 +517,10 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
 }
 
 /**
- * "Disconnect": the app is taken away from every Brick at once. The connection and every grant of it are deleted, and every
- * approval for them ends. Nothing in the person's account at the app is touched. False when it is not theirs.
+ * "Disconnect": the app is taken away from every Brick at once. The connection and every grant of it are deleted, every approval
+ * for them ends, and the words on their approval cards are cleared. A ready-made app's stored sign-in is removed at the App company
+ * too (lib/app-account-removal.ts tries again until it is). Nothing the person has inside the app is touched. False when it is not
+ * theirs.
  */
 export async function disconnect(ownerId: string, connectionId: string): Promise<boolean> {
   if (!(await getManagedConnection(connectionId, ownerId))) return false;
@@ -526,6 +529,7 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
   const letGo = await holdRefreshLease(connectionId);
   let connection: AppConnection | null;
   let bots: string[];
+  let providerAccountId: string | null = null;
   try {
     connection = await getManagedConnection(connectionId, ownerId);
     if (!connection) return false;
@@ -535,8 +539,9 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
       const rows = await tx.botMcpServer.findMany({ where: { connectionId }, select: { id: true, botId: true } });
       await clearAppCheckReferences(tx, rows);
       await endApprovalsForServers(tx, rows.map((row) => row.id));
+      await forgetAppCardWords(tx, connectionId, rows.map((row) => row.id));
       // The rows go with it (onDelete cascade); the connection is gone in the same statement as the rows are
-      await tx.appConnection.delete({ where: { id: connectionId } });
+      ({ providerAccountId } = await tx.appConnection.delete({ where: { id: connectionId } }));
       return [...new Set(rows.map((row) => row.botId))];
     });
   } finally {
@@ -547,6 +552,8 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
   // Best effort, after everything above: the app takes the sign-in back when it said where (never throws)
   if (connection.source === 'github') await revokeGitHub(connection);
   else await revokeAtApp(connection);
+  // Written down by the database with the delete above, so it is tried again if the company cannot be reached now
+  if (providerAccountId) await removeAccountNow(providerAccountId);
   return true;
 }
 

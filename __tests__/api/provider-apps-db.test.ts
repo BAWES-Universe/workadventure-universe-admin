@@ -97,7 +97,7 @@ const fake = (list: unknown[] = everything) => {
     makeOAuthConfig: jest.fn(async (_input: { toolkit: string; clientId: string; clientSecret: string; extra?: Record<string, string> }) => ({ authConfigId: `ac_${tag}` })),
     authConfigIsOn: jest.fn(async (): Promise<boolean> => true),
     dropAuthConfig: jest.fn(async () => undefined),
-    dropConnectedAccount: jest.fn(async (_providerAccountId: string) => undefined),
+    endConnectedAccount: jest.fn(async (_providerAccountId: string) => true),
     startConnect: jest.fn(async () => ({ redirectUrl: 'https://connect.example/sign-in', providerAccountId: `ca_${tag}`, expiresAt: null })),
     connectionStatus: jest.fn(async (): Promise<'active' | 'pending' | 'failed'> => 'active'),
     appLink: jest.fn(async () => ({ url: `https://mcp.example/${tag}/mcp` })),
@@ -1136,7 +1136,7 @@ run('every App the provider lists, in a real database', () => {
       expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: first.id } })).toMatchObject({ providerAccountId: `ca_new_${tag}`, signInLostAt: null });
       expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(1);
       // The account the new key replaced holds the old key and nothing uses it now: it is removed at the provider, and only that one
-      expect(adapter.dropConnectedAccount.mock.calls).toEqual([[`ca_${tag}`]]);
+      expect(adapter.endConnectedAccount.mock.calls).toEqual([[`ca_${tag}`]]);
     });
 
     it('saves the key for a connection made with no account while the App needed no sign-in, which still reads confirmed', async () => {
@@ -1154,7 +1154,7 @@ run('every App the provider lists, in a real database', () => {
       // Now it names an account and is confirmed: asked again, nothing is sent
       expect((await connect({ key: 'serpapi', fields: { generic_api_key: 'another-key' } })).status).toBe(200);
       expect(adapter.connectWithKey).toHaveBeenCalledTimes(1);
-      expect(adapter.dropConnectedAccount).not.toHaveBeenCalled();
+      expect(adapter.endConnectedAccount).not.toHaveBeenCalled();
     });
 
     it('removes the account just made at the provider when the connection could not be saved, and keeps one the row names', async () => {
@@ -1165,11 +1165,11 @@ run('every App the provider lists, in a real database', () => {
       quiet();
       expect((await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } })).status).toBe(500);
       expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
-      expect(adapter.dropConnectedAccount.mock.calls).toEqual([[`ca_${tag}`]]);
+      expect(adapter.endConnectedAccount.mock.calls).toEqual([[`ca_${tag}`]]);
       // A saved one is never removed
-      adapter.dropConnectedAccount.mockClear();
+      adapter.endConnectedAccount.mockClear();
       expect((await connect({ key: 'serpapi', fields: { generic_api_key: SECRET } })).status).toBe(201);
-      expect(adapter.dropConnectedAccount).not.toHaveBeenCalled();
+      expect(adapter.endConnectedAccount).not.toHaveBeenCalled();
     });
 
     it('opens one account when two taps come at once', async () => {
