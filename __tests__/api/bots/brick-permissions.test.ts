@@ -61,7 +61,7 @@ describe('a Brick\'s permissions', () => {
     session.mockResolvedValue({ id: 'u-omar', email: 'omar@example.com', isSuperAdmin: true });
     for (const response of [await call(GET, 'GET'), await call(PUT, 'PUT', { privateBot: true })]) {
       expect(response.status).toBe(404);
-      expect(await response.json()).toEqual({ error: 'Bot not found' });
+      expect(await response.json()).toEqual({ error: 'Brick not found' });
     }
     expect(updateBot).not.toHaveBeenCalled();
   });

@@ -3,11 +3,12 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { ensureBuiltInRoles } from '@/lib/roles';
 import { z } from 'zod';
+import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId } from '@/lib/system-user';
 
 const createUniverseSchema = z.object({
-  slug: z.string().min(1).max(100),
+  slug: z.string().min(1).max(100).refine(validWamSegment, 'Invalid address.'),
   name: z.string().min(1).max(200),
   description: z.string().nullable().optional(),
   ownerId: z.string().uuid(),

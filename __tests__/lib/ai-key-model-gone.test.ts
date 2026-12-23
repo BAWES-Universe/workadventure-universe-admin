@@ -64,7 +64,7 @@ describe('moveBotOffGoneModel', () => {
     expect(list).toHaveBeenCalledWith(key, { fresh: true });
     expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: guide.id, aiProviderRef: 'key-1', aiModel: 'meta-llama/llama-4-maverick' }, data: { aiModel: 'anthropic/claude-haiku-5-5', aiAssignmentRev: { increment: 1 } } });
     expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'maker', kind: 'ai-key-moved', title: 'Guide now replies with anthropic/claude-haiku-5-5' });
-    expect(notice.mock.calls[0][0].body).toBe('OpenRouter no longer has meta-llama/llama-4-maverick, so Guide in Sandbox Universe moved to anthropic/claude-haiku-5-5 on My OpenRouter. Pick another model for it on its bot page if you like.');
+    expect(notice.mock.calls[0][0].body).toBe('OpenRouter no longer has meta-llama/llama-4-maverick, so Guide in Sandbox Universe moved to anthropic/claude-haiku-5-5 on My OpenRouter. Pick another model for it on its Brick page if you like.');
     // The key's check model is still there: the key is not touched
     expect(db.botsAiProvider.updateMany).not.toHaveBeenCalled();
   });
@@ -183,7 +183,7 @@ describe('moveBotOffGoneModel', () => {
     expect(await moveBotOffGoneModel(key, guide.id)).toBe(true);
     expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'openai/gpt-5-mini', aiAssignmentRev: { increment: 1 } } }));
     expect(chat.mock.calls.map((call) => call[0].model)).toEqual(['meta-llama/llama-4-maverick', 'openai/gpt-5-mini']);
-    expect(notice.mock.calls[0][0].body).toBe('OpenRouter doesn’t answer with meta-llama/llama-4-maverick, so Guide in Sandbox Universe moved to openai/gpt-5-mini on My OpenRouter. Pick another model for it on its bot page if you like.');
+    expect(notice.mock.calls[0][0].body).toBe('OpenRouter doesn’t answer with meta-llama/llama-4-maverick, so Guide in Sandbox Universe moved to openai/gpt-5-mini on My OpenRouter. Pick another model for it on its Brick page if you like.');
   });
 
   it('moves nothing on a late report for a bot it just moved: its new model answers when asked, and a real 404 later moves it again', async () => {

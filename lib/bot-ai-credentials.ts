@@ -124,10 +124,10 @@ const loadBot = (botId: string) =>
 
 export async function credentialsForBot(botId: string, options: { asker?: string | null; roomUrl?: string | null } = {}): Promise<BotAiCredentials> {
   const bot = await loadBot(botId);
-  if (!bot) return { status: 404, error: 'Bot not found' };
+  if (!bot) return { status: 404, error: 'Brick not found' };
   // A Brick its owner deleted runs on nothing while it waits for Undo (game #1996): no key is served for it, Universe
   // AI's included, so a reply that was about to start for it cannot
-  if (bot.deletedAt !== null) return { status: 404, error: 'Bot not found' };
+  if (bot.deletedAt !== null) return { status: 404, error: 'Brick not found' };
   // A Brick asked for by someone other than its owner (game #2005): only while it walks beside its owner in a place
   // that takes visiting Bricks, and then on what it runs on there. `asker` is who is about to be answered, by their
   // WorkAdventure id, email or Orbit id; the bot server names the owner for the Brick's own small calls. While a visit is live a call
@@ -157,7 +157,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       // no room) and not visiting is the Brick's own business, as it always was. A call that names a room is not that: the Brick is not visiting that room, so it is
       // answered for nobody, and the owner's key is never served to a call from a room the Brick is not in. The room is judged by the one lookup above, never looked up
       // again (a visit that ran out between two lookups would read as "nowhere" and serve the key).
-      else if (options.asker || options.roomUrl) return { status: 404, error: 'Bot not found' };
+      else if (options.asker || options.roomUrl) return { status: 404, error: 'Brick not found' };
     }
   }
   const main = await mainCredentials(bot, others);
@@ -241,7 +241,7 @@ async function lentModelsHere(providerId: string, universeId: string): Promise<s
 
 async function mainCredentials(bot: BotForCredentials, others: Others | null = null): Promise<BotAiCredentials> {
   const ref = bot.aiProviderRef;
-  if (!ref) return { status: 404, error: 'This bot has no AI provider' };
+  if (!ref) return { status: 404, error: 'This Brick has no AI provider' };
 
   if (ref === UNIVERSE_AI_REF) return universeAi();
 

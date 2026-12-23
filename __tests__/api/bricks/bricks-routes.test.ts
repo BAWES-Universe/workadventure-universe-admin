@@ -832,7 +832,7 @@ describe('GET /api/bots/configuration/:id: a Brick, as the bot server reads it',
     db.bot.findUnique.mockResolvedValue({ ...brick, enabled: false, deletedAt: new Date('2026-11-12T09:00:00Z') });
     const response = await configuration(SARA);
     expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({ error: 'Bot not found' });
+    expect(await response.json()).toEqual({ error: 'Brick not found' });
   });
 
   it('never hands a Brick to a bot server from before Bricks, which would read it as a bot in a room', async () => {
@@ -868,7 +868,7 @@ describe('GET /api/bots/configuration/:id: a Brick, as the bot server reads it',
       for (const query of ['?bricks=1', '']) {
         const response = await configuration(who, query);
         expect(response.status).toBe(404);
-        expect(await response.json()).toEqual({ error: 'Bot not found' });
+        expect(await response.json()).toEqual({ error: 'Brick not found' });
       }
     }
   });
