@@ -82,7 +82,7 @@ describe('GET /api/room/access, members-only places', () => {
   });
   beforeEach(() => {
     jest.clearAllMocks();
-    db.user.findFirst.mockImplementation(({ where }) => Promise.resolve(USERS[where.OR[0].uuid] ?? null));
+    db.user.findFirst.mockImplementation(({ where }) => Promise.resolve(USERS[where.uuid ?? where.OR[0].uuid] ?? null));
     db.user.update.mockImplementation(({ where, data }) =>
       Promise.resolve({ ...Object.values(USERS).find((candidate) => candidate.id === where.id), ...data }),
     );

@@ -20,6 +20,7 @@ import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
 import { roleLabelsForViewer, type RoleLabel } from '@/lib/room-role-labels';
 import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
+import { writeWithAddress } from '@/lib/email-owner';
 
 export async function GET(request: NextRequest) {
   try {
@@ -108,13 +109,10 @@ export async function GET(request: NextRequest) {
       // Try to find user by identifier (either from authenticated user or userIdentifier)
       const lookupIdentifier = authenticatedUser?.identifier || userIdentifier;
       if (lookupIdentifier) {
+        // A checked sign-in is found by its subject alone
+        const byAddress = !isAuthenticated && lookupIdentifier.includes('@');
         user = await prisma.user.findFirst({
-          where: {
-            OR: [
-              { uuid: lookupIdentifier },
-              { email: lookupIdentifier.includes('@') ? lookupIdentifier : undefined },
-            ],
-          },
+          where: byAddress ? { OR: [{ uuid: lookupIdentifier }, { email: lookupIdentifier }] } : { uuid: lookupIdentifier },
         });
       }
       
@@ -122,15 +120,18 @@ export async function GET(request: NextRequest) {
       if (isAuthenticated && authenticatedUser?.identifier) {
         // User already found above, but if not found, create new one
         if (!user) {
-          // Create new authenticated user
-          user = await prisma.user.create({
-            data: {
-              uuid: authenticatedUser.identifier,
-              email: userEmail,
-              name: userName,
-              lastIpAddress: ipAddress || null,
-              isGuest: false,
-            },
+          // Create new authenticated user, without an address another account holds
+          user = await writeWithAddress(userEmail, undefined, (db, held) => {
+            if (held) userEmail = null;
+            return db.user.create({
+              data: {
+                uuid: authenticatedUser.identifier,
+                email: userEmail,
+                name: userName,
+                lastIpAddress: ipAddress || null,
+                isGuest: false,
+              },
+            });
           });
           // Update userName and userEmail from created user record (prefer user record)
           if (user) {
@@ -151,9 +152,8 @@ export async function GET(request: NextRequest) {
             updateData.isGuest = false; // User is now authenticated
           }
           
-          if (userEmail && !user.email) {
-            updateData.email = userEmail;
-          }
+          // An address the account lacks is added, unless another account holds it
+          const added = userEmail && !user.email ? userEmail : null;
           
           // The name picked in the game is the person's name everywhere: the sign-in name is only used when they
           // have none yet (it never replaces one on a later room entry).
@@ -165,10 +165,12 @@ export async function GET(request: NextRequest) {
             updateData.lastIpAddress = ipAddress;
           }
           
-          if (Object.keys(updateData).length > 0) {
-            user = await prisma.user.update({
-              where: { id: user.id },
-              data: updateData,
+          if (added || Object.keys(updateData).length > 0) {
+            const current = user;
+            user = await writeWithAddress(added, current.id, async (db, held) => {
+              if (added && !held) updateData.email = added;
+              else if (added) userEmail = null;
+              return Object.keys(updateData).length > 0 ? db.user.update({ where: { id: current.id }, data: updateData }) : current;
             });
           }
           // Update userName and userEmail from user record (prefer user record)

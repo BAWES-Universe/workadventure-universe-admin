@@ -7,6 +7,9 @@ import { NextRequest } from 'next/server';
 jest.mock('@/lib/db', () => ({
   prisma: {
     user: { findFirst: jest.fn(), create: jest.fn(), update: jest.fn() },
+    $queryRaw: jest.fn().mockResolvedValue([]),
+    $executeRaw: jest.fn().mockResolvedValue(1),
+    $transaction: jest.fn(),
     world: { findFirst: jest.fn() },
     room: { findFirst: jest.fn() },
     ban: { findFirst: jest.fn().mockResolvedValue(null) },
@@ -44,6 +47,7 @@ const userUpdates = () => db.user.update.mock.calls.map(([args]) => args.data);
 
 beforeEach(() => {
   jest.clearAllMocks();
+  (prisma.$transaction as jest.Mock).mockImplementation((work) => work(prisma));
   (authenticateRequest as jest.Mock).mockResolvedValue(SIGN_IN);
   db.world.findFirst.mockResolvedValue({
     id: 'w',

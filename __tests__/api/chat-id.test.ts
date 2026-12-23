@@ -8,6 +8,8 @@ import { NextRequest } from 'next/server';
 jest.mock('@/lib/db', () => ({
   prisma: {
     user: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+    $queryRaw: jest.fn().mockResolvedValue([]),
+    $executeRaw: jest.fn().mockResolvedValue(1),
     world: { findFirst: jest.fn() },
     $transaction: jest.fn(),
   },
@@ -57,7 +59,7 @@ function roomAccessRequest(query: Record<string, string>) {
 
 beforeEach(() => {
   jest.clearAllMocks();
-  db.$transaction.mockImplementation((operations: unknown[]) => Promise.all(operations));
+  db.$transaction.mockImplementation((work: unknown) => (typeof work === 'function' ? work(db) : Promise.all(work as unknown[])));
   db.user.updateMany.mockResolvedValue({ count: 0 });
   db.user.update.mockImplementation(({ data }: { data: object }) => Promise.resolve({ ...ALICE, ...data }));
 });
