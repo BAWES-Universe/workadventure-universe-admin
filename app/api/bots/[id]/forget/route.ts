@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
 import { forgetFilesWhere } from '@/lib/bot-files';
+import { deleteStoredRows } from '@/lib/brick-files';
 import { corsHeaders } from '@/lib/cors';
 
 export const runtime = 'nodejs';
@@ -51,6 +52,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     if ('everyone' in parsed.data) {
+      // Stored copies leave with their rows; the rest of the files go in the step below
+      await deleteStoredRows(forgetFilesWhere(id, 'everyone'));
       const [, deleted] = await prisma.$transaction([
         prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
         prisma.botsMemory.deleteMany({ where: { botId: id } }),
@@ -61,6 +64,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
+    await deleteStoredRows(forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId }));
     // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
     const [, deleted] = await prisma.$transaction([
       prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),

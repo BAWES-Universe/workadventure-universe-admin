@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { deleteStoredRows, dropRefusedCopy } from '@/lib/brick-files';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
 
@@ -353,7 +354,10 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const madeWith = input.source === 'bot' ? cleanLine(input.madeWith, MAX_TOOL_NAME_LENGTH) : null;
   const { hidden } = await passBotGate(input);
   const who = await resolvePerson(input.person);
-  if (await isForgotten(input.botId, who)) throw forgotten();
+  if (await isForgotten(input.botId, who)) {
+    if (input.chat.kind === 'dm' && 'bucket' in store) await dropRefusedCopy({ botId: input.botId, ...store });
+    throw forgotten();
+  }
 
   const counter = await prisma.botFileCounter.upsert({
     where: { botId: input.botId },
@@ -388,6 +392,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   });
   // A Forget pressed between the check and the write: take the file out again
   if (await isForgotten(input.botId, who)) {
+    await deleteStoredRows({ id: row.id });
     await prisma.botFile.deleteMany({ where: { id: row.id } });
     throw forgotten();
   }
@@ -511,39 +516,20 @@ export function resetFilePruneClock(): void {
 }
 
 /**
- * A guest's file past its day: the row goes, and the stored file too, through the list the bot server empties the uploader from.
- * Not while somebody else may still open it: another row names it, or it is kept among what was shared in a nearby chat.
- */
-async function pruneWithStored(row: { id: string; botId: string; bucket: string; fileId: string }): Promise<number> {
-  const { id, botId, bucket, fileId } = row;
-  return prisma.$transaction(async (tx) => {
-    // The same lock as deleteSentFile: of two rows of one stored file going at once, the second sees the first one gone
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`bot-file:${bucket}:${fileId}`}, 0))`;
-    const { count } = await tx.botFile.deleteMany({ where: { id } });
-    if (count === 0) return 0;
-    const stillUsed = (await tx.botFile.count({ where: { bucket, fileId } })) + (await tx.nearbySharedItem.count({ where: { fileId: `${bucket}/${fileId}` } }));
-    if (stillUsed === 0) await tx.botFileRemoval.upsert({ where: { bucket_fileId: { bucket, fileId } }, update: {}, create: { botId, bucket, fileId } });
-    return count;
-  });
-}
-
-/**
- * Removes guests' files past their day and, when the super admin keeps files for a number of days, older ones. A guest's stored
- * file goes with it when it came in a direct message; one sent in a nearby chat stays for the others who were there.
+ * Removes guests' files past their day and, when the super admin keeps files for a number of days, older ones. The stored
+ * copy made for a direct chat goes with its row (lib/brick-files); one sent in a nearby chat stays for the others who were there.
  */
 export async function pruneGoneFiles(ctx: Context = defaultContext()): Promise<number> {
   const { findable } = limitsOf(ctx);
   const gone: object[] = [{ expiresAt: { lte: ctx.now } }];
-  // A guest's row has a day of its own and stays until then: removed sooner, nothing would be left to name its stored file
-  if (findable > 0) gone.push({ expiresAt: null, createdAt: { lte: new Date(ctx.now.getTime() - findable * DAY_MS) } });
-  const rows = await prisma.botFile.findMany({ where: { OR: gone }, select: { id: true, botId: true, bucket: true, fileId: true, chatKind: true, expiresAt: true }, take: PRUNE_BATCH });
+  if (findable > 0) gone.push({ createdAt: { lte: new Date(ctx.now.getTime() - findable * DAY_MS) } });
+  const rows = await prisma.botFile.findMany({ where: { OR: gone }, select: { id: true }, take: PRUNE_BATCH });
   if (rows.length === 0) return 0;
-  const stored = rows.flatMap(({ id, botId, bucket, fileId, chatKind, expiresAt }) => (expiresAt && bucket && fileId && chatKind === 'dm' ? [{ id, botId, bucket, fileId }] : []));
-  const withStored = new Set(stored.map((row) => row.id));
-  const rest = rows.filter((row) => !withStored.has(row.id)).map((row) => row.id);
-  let count = rest.length > 0 ? (await prisma.botFile.deleteMany({ where: { id: { in: rest } } })).count : 0;
-  for (const row of stored) count += await pruneWithStored(row);
-  return count;
+  const batch = { id: { in: rows.map((row) => row.id) } };
+  // Those with a stored copy first, while what else names it is still there
+  const stored = await deleteStoredRows(batch);
+  const { count } = await prisma.botFile.deleteMany({ where: batch });
+  return stored + count;
 }
 
 /** The tidy-up from the add and read paths, once a minute at most, never in the way of the answer. */

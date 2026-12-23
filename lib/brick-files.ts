@@ -247,7 +247,7 @@ export async function deleteSentFile(botId: string, userId: string, fileId: stri
   return prisma.$transaction(async (tx) => {
     // The same stored file can be named by more than one row. Rows of one stored file are deleted one at a time, so of two that delete
     // the last two rows at the same moment, the second sees the first one gone and queues the removal; neither leaves the file behind
-    if (bucket && stored) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`bot-file:${bucket}:${stored}`}, 0))`;
+    await lockStoredDeletes(tx);
     const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
     if (deleted.count === 0) return false;
     if (bucket && stored) {
@@ -256,6 +256,60 @@ export async function deleteSentFile(botId: string, userId: string, fileId: stri
       if (stillUsed === 0) await tx.botFileRemoval.upsert({ where: { bucket_fileId: { bucket, fileId: stored } }, update: {}, create: { botId, bucket, fileId: stored } });
     }
     return true;
+  });
+}
+
+/** Deletes that can queue a stored file take turns, so of two that take the last two rows naming it, the second queues it. */
+async function lockStoredDeletes(tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('bot-files:delete', 0))`;
+}
+
+interface StoredFile {
+  botId: string;
+  bucket: string;
+  fileId: string;
+}
+
+const storedKey = (file: { bucket: string | null; fileId: string | null }) => `${file.bucket}/${file.fileId}`;
+
+/**
+ * Lists these stored files for the bot server to take out of the uploader, each only when nobody else may still open it: no
+ * row names it, and it is not kept among what was shared in a nearby chat.
+ */
+async function queueUnnamed(tx: Prisma.TransactionClient, files: StoredFile[]): Promise<void> {
+  const [rows, shared] = await Promise.all([
+    tx.botFile.findMany({ where: { fileId: { in: files.map((file) => file.fileId) } }, select: { bucket: true, fileId: true } }),
+    tx.nearbySharedItem.findMany({ where: { fileId: { in: files.map(storedKey) } }, select: { fileId: true } }),
+  ]);
+  const named = new Set([...rows.map(storedKey), ...shared.map((item) => item.fileId)]);
+  const data = files.filter((file) => !named.has(storedKey(file))).map(({ botId, bucket, fileId }) => ({ botId, bucket, fileId }));
+  if (data.length > 0) await tx.botFileRemoval.createMany({ data, skipDuplicates: true });
+}
+
+/**
+ * Of the rows that match, deletes those from a direct chat with a Brick that have a stored file, and lists each such file to
+ * leave the uploader unless somebody else may still open it. The chat keeps its own copy. A nearby chat's file stays for the
+ * others who were there, so the caller deletes the other rows itself, after this.
+ */
+export async function deleteStoredRows(where: Prisma.BotFileWhereInput): Promise<number> {
+  return prisma.$transaction(
+    async (tx) => {
+      await lockStoredDeletes(tx);
+      const rows = await tx.botFile.findMany({ where: { AND: [where, { chatKind: 'dm', bucket: { not: null }, fileId: { not: null } }] }, select: { id: true, botId: true, bucket: true, fileId: true } });
+      if (rows.length === 0) return 0;
+      const { count } = await tx.botFile.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });
+      await queueUnnamed(tx, rows as StoredFile[]);
+      return count;
+    },
+    { timeout: 60_000 },
+  );
+}
+
+/** A stored copy made for a direct chat that was refused a row: listed to leave the uploader unless somebody else may open it. */
+export async function dropRefusedCopy(file: StoredFile): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    await lockStoredDeletes(tx);
+    await queueUnnamed(tx, [file]);
   });
 }
 

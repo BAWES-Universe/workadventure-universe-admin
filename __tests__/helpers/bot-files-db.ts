@@ -50,6 +50,7 @@ function matches(row: Row, where: Row): boolean {
         gt: (operand) => value !== null && value > operand,
         gte: (operand) => value !== null && value >= operand,
         in: (operand) => operand.includes(value),
+        not: (operand) => value !== operand,
         contains: (operand) => typeof value === 'string' && value.toLowerCase().includes(String(operand).toLowerCase()),
         mode: () => true,
       };
@@ -129,12 +130,12 @@ const client: Row = {
     },
   },
   nearbySharedItem: {
-    count: async ({ where }: Row) => db.shared.filter((fileId) => fileId === where.fileId).length,
+    findMany: async ({ where }: Row) => db.shared.filter((fileId) => where.fileId.in.includes(fileId)).map((fileId) => ({ fileId })),
   },
   botFileRemoval: {
-    upsert: async ({ create }: Row) => {
-      if (!db.removals.some((row) => row.bucket === create.bucket && row.fileId === create.fileId)) db.removals.push({ ...create });
-      return create;
+    createMany: async ({ data }: Row) => {
+      for (const file of data) if (!db.removals.some((row) => row.bucket === file.bucket && row.fileId === file.fileId)) db.removals.push({ ...file });
+      return { count: data.length };
     },
   },
   $executeRaw: async () => 0,

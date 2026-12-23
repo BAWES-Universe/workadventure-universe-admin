@@ -401,13 +401,26 @@ describe('files in bot chats (game #1508)', () => {
       expect(db.removals.map((row) => row.fileId)).toEqual(['alone']);
     });
 
-    it('keeps a guest\'s row until its own day, so its stored file is not lost track of', async () => {
+    it('takes the stored file also when the days files can be found end before the guest days, or for someone signed in', async () => {
       const limits = { text: 2_000_000, findable: 30, guestDays: 60 };
-      await addFile(song(guest, DM) as Parameters<typeof addFile>[0], { now: new Date('2026-09-01T00:00:00Z'), limits });
-      Object.assign(db.files[0], { bucket: 'chat', fileId: 'held', url: null });
-      expect(await pruneGoneFiles({ now: new Date('2026-10-05T00:00:00Z'), limits })).toBe(0);
-      expect(await pruneGoneFiles({ now: new Date('2026-11-01T00:00:01Z'), limits })).toBe(1);
-      expect(db.removals.map((row) => row.fileId)).toEqual(['held']);
+      const added = async (who: unknown, chat: unknown, fileId: string) => {
+        await addFile(song(who as typeof guest, chat as typeof DM) as Parameters<typeof addFile>[0], { now: new Date('2026-09-01T00:00:00Z'), limits });
+        Object.assign(db.files[db.files.length - 1], { bucket: 'chat', fileId, url: null });
+      };
+      await added(guest, DM, 'guests');
+      await added(person('owner'), DM, 'signed-in');
+      // Named by a nearby chat and a direct message, both gone at once: the others there had it, so it stays
+      await added(person('owner'), DM, 'both');
+      await added(person('owner'), DM, 'both');
+      db.files[db.files.length - 1].chatKind = 'nearby';
+      expect(await pruneGoneFiles({ now: new Date('2026-10-05T00:00:00Z'), limits })).toBe(4);
+      expect(db.removals.map((row) => row.fileId).sort()).toEqual(['guests', 'signed-in']);
+    });
+
+    it('takes the stored copy of a direct message file that is refused because the Brick is forgetting them', async () => {
+      (takeForgets as jest.Mock).mockResolvedValueOnce({ everyone: true, userUuids: new Set() });
+      await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: DM as never, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000001.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
+      expect(db.removals.map((row) => row.fileId)).toEqual(['00000000-0000-4000-8000-000000000001.mp3']);
     });
   });
 

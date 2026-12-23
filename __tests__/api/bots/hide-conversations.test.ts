@@ -37,7 +37,7 @@ jest.mock('@/lib/db', () => ({
     botsAiUsage: { count: jest.fn() },
     botMemoryForget: { findMany: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
-    botFile: { deleteMany: jest.fn() },
+    botFile: { findMany: jest.fn(), deleteMany: jest.fn() },
     brickPurge: { count: jest.fn() },
   },
 }));
@@ -92,6 +92,8 @@ beforeEach(() => {
   db.botMemoryForget.findMany.mockResolvedValue([]);
   db.botMemoryItemForget.findMany.mockResolvedValue([]);
   db.bot.findMany.mockResolvedValue([]);
+  // Nobody here has a stored file (lib/brick-files deleteStoredRows)
+  db.botFile.findMany.mockResolvedValue([]);
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
 });
