@@ -1,5 +1,6 @@
 import * as Sentry from "@sentry/nextjs";
 import { scrubKeyRequest, scrubPrivateAddress, tracesSamplerAt } from "./lib/sentry-private";
+import { cleanSentryRequest } from "./lib/sentry-request";
 
 Sentry.init({
   dsn: process.env.SENTRY_DSN_ADMIN || process.env.SENTRY_DSN,
@@ -7,6 +8,8 @@ Sentry.init({
   // The address of a private artifact's file is its key (game #1994): no request for one is traced, and an error
   // while serving one is sent without it
   tracesSampler: tracesSamplerAt(parseFloat(process.env.SENTRY_TRACES_SAMPLE_RATE || "0.1")),
-  beforeSend: (event) => scrubKeyRequest(scrubPrivateAddress(event)),
+  // Errors and traces alike: a request goes out with its method, path and a few harmless headers, nothing more
+  beforeSend: (event) => cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event))),
+  beforeSendTransaction: (event) => cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event))),
   debug: false,
 });

@@ -1,0 +1,164 @@
+/**
+ * Errors and traces carry a request's method, path and a few harmless headers, and nothing else about it.
+ */
+import { fork } from 'node:child_process';
+import http from 'node:http';
+import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import { cleanSentryRequest, withoutQueries } from '@/lib/sentry-request';
+
+const HEADERS = {
+  authorization: 'Bearer AUTHSECRET',
+  cookie: 'ph_x=COOKIESECRET%40mail; cf_clearance=CFSECRET',
+  'x-forwarded-for': '203.0.113.71',
+  'x-real-ip': '203.0.113.72',
+  'cf-connecting-ip': '203.0.113.73',
+  forwarded: 'for=203.0.113.74',
+  'true-client-ip': '203.0.113.75',
+  'x-hub-signature-256': 'sha256=HUBSECRET',
+  referer: 'https://x.example.test/p?token=REFSECRET',
+  'content-type': 'application/json',
+  'user-agent': 'proof-agent',
+};
+const PRIVATE = /SECRET|203\.0\.113\./;
+
+/** Every header as its own attribute, and every cookie as its own, the way the SDK writes them. */
+const attributes = () => ({
+  ...Object.fromEntries(Object.entries(HEADERS).map(([name, value]) => [`http.request.header.${name.replace(/-/g, '_')}`, value])),
+  'http.request.header.cookie.ph_x': 'COOKIESECRET@mail',
+  'http.request.header.cookie.cf_clearance': 'CFSECRET',
+  'http.response.header.set_cookie.sid': 'COOKIESECRET',
+  'http.request.body.data': '{"message":"BODYSECRET"}',
+  'http.client_ip': '203.0.113.71',
+  'client.address': '203.0.113.71',
+  'net.peer.ip': '203.0.113.71',
+  'user.ip_address': '203.0.113.71',
+  'url.query': 'token=QUERYSECRET',
+  'http.query': '?token=QUERYSECRET',
+  'url.full': 'https://orbit.example.test/api/x?token=QUERYSECRET',
+  'http.url': 'https://orbit.example.test/api/x#token=QUERYSECRET',
+  'http.target': '/api/x?token=QUERYSECRET',
+});
+
+describe('what a record says about a request', () => {
+  it('keeps the method, the path and a few headers', () => {
+    const event = cleanSentryRequest({
+      request: {
+        method: 'POST',
+        url: 'https://orbit.example.test/api/x?token=QUERYSECRET',
+        query_string: 'token=QUERYSECRET',
+        data: '{"message":"BODYSECRET"}',
+        cookies: { ph_x: 'COOKIESECRET' },
+        headers: { ...HEADERS },
+      },
+      user: { id: 'u1', ip_address: '203.0.113.71' },
+    });
+    expect(event.request).toEqual({
+      method: 'POST',
+      url: 'https://orbit.example.test/api/x',
+      headers: { 'content-type': 'application/json', 'user-agent': 'proof-agent' },
+    });
+    expect(event.user).toEqual({ id: 'u1' });
+  });
+
+  it('cleans a trace: each header and cookie attribute, outgoing calls, breadcrumbs and names', () => {
+    const headers = { ...HEADERS };
+    const event = cleanSentryRequest({
+      type: 'transaction',
+      transaction: 'GET /api/x?token=QUERYSECRET',
+      contexts: {
+        trace: { data: attributes() },
+        nextjs: { request_path: '/api/x?token=QUERYSECRET', route_type: 'route' },
+        response: { headers, status_code: 500 },
+      },
+      spans: [{ description: 'GET https://api.example.test/v1?token=QUERYSECRET', data: attributes() }],
+      breadcrumbs: [{ data: { url: 'https://api.example.test/v1?token=QUERYSECRET', 'http.query': '?token=QUERYSECRET', status_code: 200 } }],
+      sdkProcessingMetadata: { dynamicSamplingContext: { transaction: 'GET /api/x?token=QUERYSECRET' } },
+    });
+    expect(JSON.stringify(event)).not.toMatch(PRIVATE);
+    expect(event.transaction).toBe('GET /api/x');
+    expect(event.contexts.nextjs).toEqual({ request_path: '/api/x', route_type: 'route' });
+    expect(event.spans[0].description).toBe('GET https://api.example.test/v1');
+    expect(event.breadcrumbs[0].data).toEqual({ url: 'https://api.example.test/v1', status_code: 200 });
+    // The headers object it was given may still be the request's own
+    expect(headers).toEqual(HEADERS);
+  });
+
+  it('keeps the error’s words, its stack and its route', () => {
+    const stacktrace = { frames: [{ filename: 'app:///.next/x.js?abc', context_line: "fetch('/a?b=1')" }] };
+    const event = cleanSentryRequest({
+      transaction: 'POST /api/bots/[id]',
+      exception: { values: [{ type: 'Error', value: 'Is the key set? fetch failed for /v1/models?key=QUERYSECRET', stacktrace }] },
+    });
+    expect(event.exception.values[0].value).toBe('Is the key set? fetch failed for /v1/models');
+    expect(event.exception.values[0].stacktrace).toEqual(stacktrace);
+    expect(event.transaction).toBe('POST /api/bots/[id]');
+    expect(withoutQueries('either/or? see SELECT ? FROM t')).toBe('either/or? see SELECT ? FROM t');
+  });
+});
+
+describe('both server configs', () => {
+  it.each(['sentry.server.config', 'sentry.edge.config'])('%s cleans errors and traces', (file) => {
+    jest.isolateModules(() => {
+      const init = jest.fn();
+      jest.doMock('@sentry/nextjs', () => ({ init }));
+      jest.requireActual(`../../${file}`);
+      const { beforeSend, beforeSendTransaction } = init.mock.calls[0][0];
+      for (const hook of [beforeSend, beforeSendTransaction]) {
+        const sent = hook({ request: { url: '/api/x?token=QUERYSECRET', headers: { ...HEADERS } }, contexts: { trace: { data: attributes() } } });
+        expect(JSON.stringify(sent)).not.toMatch(PRIVATE);
+      }
+      jest.dontMock('@sentry/nextjs');
+    });
+  });
+
+  it('sends nothing private for a real request', async () => {
+    const received: string[] = [];
+    const sink = http.createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk) => chunks.push(chunk));
+      request.on('end', () => {
+        const body = Buffer.concat(chunks);
+        if (request.url?.startsWith('/api/')) received.push((request.headers['content-encoding'] === 'gzip' ? gunzipSync(body) : body).toString());
+        response.end('{}');
+      });
+    });
+    await new Promise<void>((done) => sink.listen(0, '127.0.0.1', done));
+    const sinkPort = (sink.address() as { port: number }).port;
+    const app = fork(path.join(__dirname, '../helpers/sentry-request-app.ts'), [], {
+      execArgv: ['--import', 'tsx'],
+      env: {
+        ...process.env,
+        SENTRY_DSN_ADMIN: `http://public@127.0.0.1:${sinkPort}/1`,
+        SENTRY_TRACES_SAMPLE_RATE: '1',
+        PROOF_OUTGOING: `http://127.0.0.1:${sinkPort}/outgoing?token=OUTGOINGSECRET`,
+      },
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
+    try {
+      const port = await new Promise<number>((done, fail) => {
+        app.once('message', (message) => done(message as number));
+        app.once('exit', (code) => fail(new Error(`the app stopped (${code})`)));
+      });
+      await fetch(`http://127.0.0.1:${port}/api/proof/7?token=QUERYSECRET`, {
+        method: 'POST',
+        headers: HEADERS,
+        body: '{"message":"BODYSECRET"}',
+      });
+      const exited = new Promise((done) => app.once('exit', done));
+      app.send('flush');
+      await exited;
+    } finally {
+      app.kill();
+      sink.close();
+    }
+    const sent = received.join('\n');
+    expect(sent).toContain('"type":"event"');
+    expect(sent).toContain('"type":"transaction"');
+    expect(sent).toContain('the proof route failed on /api/proof/7');
+    expect(sent).toContain('"stacktrace"');
+    expect(sent).toContain('/api/proof/[id]');
+    expect(sent).toContain('proof-agent');
+    expect(sent).not.toMatch(PRIVATE);
+  }, 60000);
+});
