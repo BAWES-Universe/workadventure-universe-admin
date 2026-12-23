@@ -36,6 +36,8 @@ beforeEach(() => {
     return { endpoint: now.endpoint, apiKeyEncrypted: now.apiKeyEncrypted, settings: now.settings };
   });
   notice.mockResolvedValue(true);
+  // No Brick of the owner's is on the key, unless a test says so
+  (prisma.bot.findMany as jest.Mock).mockReset().mockResolvedValue([]);
 });
 
 describe('markDown', () => {
@@ -226,7 +228,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
       probe.mockResolvedValue({ ok: true, models: [], facts: {} });
       chat.mockResolvedValue({ ok: true });
       await checkAndRecord(downNow(hosted));
-      expect(db.updateMany.mock.calls[0][0].where).toEqual({ ...checked(hosted), ownerId: { not: null }, downSince: { not: null } });
+      expect(db.updateMany.mock.calls[0][0].where).toEqual({ ...checked(hosted), ownerId: { not: null }, downSince: downNow(hosted).downSince });
       expect(db.updateMany.mock.calls[1][0].where).toEqual(checked(hosted));
     });
 
@@ -523,6 +525,22 @@ describe('recordReply', () => {
       await recordReply('key-1', forbidden);
       expect(downWrites()).toHaveLength(0);
       expect(notice).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['refused too', { ok: false, reason: 'rejected', status: 403, message: 'no' }, 2],
+      ['passed', { ok: true }, 1],
+    ])('takes a 403’s refusal back only when the check finds the key itself dead (the check %s)', async (_what, answer, writes) => {
+      const raw = prisma.$executeRaw as unknown as jest.Mock;
+      raw.mockReset().mockResolvedValue(1);
+      const query = jest.fn(async (strings: string[]) => (strings.join('?').includes('FROM "bots_ai_providers"') ? [{ model: 'deepseek-chat' }] : [{ ai_provider_ref: 'key-1', ai_model: null }]));
+      (prisma.$transaction as jest.Mock).mockReset().mockImplementation(async (work: (tx: unknown) => unknown) => work({ $queryRaw: query, $executeRaw: raw }));
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue(answer);
+      await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
+      expect(raw).toHaveBeenCalledTimes(writes);
+      if (writes === 2) expect((raw.mock.calls[1][0] as string[]).join('?')).toContain('"down_since" IS NOT NULL');
     });
 
     it('counts a 403 the check passed as that Brick’s request turned down', async () => {
@@ -1011,6 +1029,23 @@ describe('checkKey and checkAndRecord', () => {
       chat.mockResolvedValue({ ok: true });
       expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
       expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'm', withTool: true }));
+    });
+
+    it('a Down key with no saved model is asked first on the model its owner’s Brick is on, however far down the list', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['a', 'b', 'c', 'd', 'e'], facts: { a: { tools: true }, b: { tools: true } } });
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'e' }]);
+      chat.mockResolvedValue({ ok: true });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
+      expect(chat).toHaveBeenCalledTimes(1);
+      expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'e' }));
+      expect(prisma.bot.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { aiProviderRef: 'key-1', ownerId: 'owner', deletedAt: null, aiModel: { not: null } } }));
+    });
+
+    it('a check of a key read as Working never brings one back, asked by Check now or by a reply', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash'] });
+      chat.mockResolvedValue({ ok: true });
+      await checkAndRecord(withModel(hosted));
+      expect(db.updateMany.mock.calls.filter(([call]) => call.data.downSince === null)).toHaveLength(0);
     });
 
     it('a Down key with no saved model stays Down while no listed model replies', async () => {
