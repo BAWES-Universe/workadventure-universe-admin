@@ -411,6 +411,9 @@ async function setApartFormer(tx: MemoryTx, botId: string, userUuid: string, exc
   if (!row) return false;
   const to = await freeAsideId(tx, botId, apartIdOf(userUuid, row.userId)!, row.id);
   await tx.botsMemory.update({ where: { id: row.id }, data: { userUuid: to, updatedAt: row.updatedAt } });
+  // Their history rows are read with what was forgotten under this id, which is about to move: it is taken out of them now
+  const history = await historyRows(tx, botId, userUuid, row.userId);
+  if (history.length > 0) await stripForgotten(tx, botId, userUuid, { OR: history });
   await moveItemForgets(tx, botId, userUuid, to, false);
   // The bot server may still hold that row's memory with no account on it, which a save could not be told apart by: it drops
   // what it holds under this id, and saves under it wait until it says it did
@@ -455,10 +458,24 @@ export async function forgetFormerHolders(botId: string, saves: { userId?: unkno
       if (await purgedUnderLock(tx, botId)) return;
       await lockPeople(tx, botId, [userUuid]);
       await setApartFormer(tx, botId, userUuid);
+      // The row under the id is someone else's by now. That bot server drops them whole and starts fresh, and its next save
+      // would replace what is saved for them: the row is kept as their history first, where it is known whose it is
+      if (namesFormer) await keepAsHistory(tx, botId, userUuid, userId as string);
       const waiting = await tx.botMemoryForget.findFirst({ where: { botId, userUuid, reportedAt: null }, select: { id: true } });
       if (!waiting) await tx.botMemoryForget.create({ data: { botId, userUuid } });
     });
   }
+}
+
+/** The row under a saved id, unless it is `former`'s, moves to that id's history with its account on it. */
+async function keepAsHistory(tx: MemoryTx, botId: string, userUuid: string, former: string): Promise<void> {
+  const history = earlierIdOf(userUuid);
+  if (!history) return;
+  const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { id: true, updatedAt: true, memories: true } });
+  const owner = row?.memories ? await accountOfSaved(tx, botId, userUuid) : null;
+  if (!row || !owner || owner === former) return;
+  const to = await freeAsideId(tx, botId, history, row.id);
+  await tx.botsMemory.update({ where: { id: row.id }, data: { userUuid: to, userId: owner, isGuest: false, updatedAt: row.updatedAt } });
 }
 
 /** One memory row written under `sentAs`, whose account is `owner`, moves to `userUuid`, the saved id. */

@@ -1027,6 +1027,31 @@ run('what a bot remembers about a person (real database)', () => {
     }
   });
 
+  it('a late copy that names the former account never costs the new holder what the Brick had saved of theirs', async () => {
+    const saved = storedPlayerId(`sara-${tag}@example.test`);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.sara.id, isGuest: false, memories: memoryOf({ preferences: ['sara-own'] }) } });
+    const one = (preferences: string[], userId?: string) => save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: saved, ...(userId ? { userId } : {}), isGuest: false, memories: memoryOf({ preferences }) }] }), params(melodyId));
+    // Another bot server still holds Omar's copy, from before
+    await one(['omar-secret'], people.omar.id); await settle();
+    const ids = (await prisma.botMemoryForget.findMany({ where: { botId: melodyId }, select: { id: true } })).map((r) => r.id);
+    expect(ids.length).toBe(1);
+    // It drops what it holds and says so; she goes on talking there and starts fresh, as PersistentMemory.forget says
+    await reportDropped(asBotServer(`/api/bots/memory/${melodyId}/forgotten`, { ids }), params(melodyId));
+    await one(['sara-new'], undefined); await settle();
+    const list = await valuesOf('sara', melodyId);
+    expect(list).not.toContain('omar-secret');
+    expect(list).toContain('sara-own');
+  });
+  it('what an account forgot stays gone from its own history after its row is set apart', async () => {
+    const saved = storedPlayerId(`sara-${tag}@example.test`);
+    const history = saved.replace('unverified-', 'earlier-');
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: history, userId: people.omar.id, isGuest: false, memories: memoryOf({ preferences: ['his-forgotten'] }) } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: memoryOf({ preferences: ['his-kept'] }) } });
+    await prisma.botMemoryItemForget.create({ data: { botId: melodyId, userUuid: saved, itemKey: memoryItemKey('pref', null, 'his-forgotten'), kind: 'pref' } });
+    expect(await valuesOf('omar', melodyId)).not.toContain('his-forgotten');
+    await readSaved(asBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
+    expect(await valuesOf('omar', melodyId)).not.toContain('his-forgotten');
+  });
   it('never takes another account’s row under the saved id with one person’s waiting Forget', async () => {
     const email = `waiting-${tag}@example.test`;
     const saved = storedPlayerId(email);
