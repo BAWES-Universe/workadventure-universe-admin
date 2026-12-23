@@ -23,6 +23,9 @@ export const CODE_JOB_PROVIDER = 'composio';
 
 /** The provider's name for the tool that runs a cell of code, and for its sibling that runs a command. Neither is ever offered on an ordinary App link. */
 export const SANDBOX_TOOLS: readonly string[] = ['COMPOSIO_REMOTE_WORKBENCH', 'COMPOSIO_REMOTE_BASH_TOOL'];
+
+/** The provider's tools that start or wait for a sign-in from inside an App link: refused, an App is connected on its own page only. */
+export const CONNECTION_TOOLS: readonly string[] = ['COMPOSIO_MANAGE_CONNECTIONS', 'COMPOSIO_WAIT_FOR_CONNECTIONS'];
 /** The provider's batch tool: one call that runs up to 50 others, which may include the two above. */
 export const BATCH_TOOL = 'COMPOSIO_MULTI_EXECUTE_TOOL';
 

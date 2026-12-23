@@ -43,6 +43,15 @@ describe('the real adapter speaks the provider as its docs say, against a preten
   const sent = (n = 0) => JSON.parse(String(calls[n].init.body));
   beforeEach(() => (calls.length = 0));
 
+  it('finishes a held sign-in for the person named, and keeps the provider’s own refusal status', async () => {
+    const adapter = make([answer({ connected_account_id: 'ca_1', toolkit_slug: 'gmail' }), answer({ error: {} }, 400)]);
+    await expect(adapter.completeAuth!({ person: 'user-1', sessionUri: 'urn:session:1' })).resolves.toEqual({ providerAccountId: 'ca_1' });
+    expect(calls[0].url).toBe('https://backend.composio.dev/api/v3.1/connected_accounts/complete_auth');
+    expect(calls[0].init.method).toBe('POST');
+    expect(sent()).toEqual({ session_uri: 'urn:session:1', user_id: 'user-1' });
+    await expect(adapter.completeAuth!({ person: 'user-2', sessionUri: 'urn:session:1' })).rejects.toMatchObject({ status: 400 });
+  });
+
   it('starts a sign-in with the app’s auth config and the person’s id, and nothing else of theirs', async () => {
     const adapter = make([answer({ redirect_url: 'https://connect.example/x', connected_account_id: 'ca_1', expires_at: 'soon' })]);
     const start = await adapter.startConnect({ person: 'person-1', toolkit: 'gmail', returnUrl: 'https://orbit.example/admin/apps' });
@@ -116,13 +125,13 @@ describe('the real adapter speaks the provider as its docs say, against a preten
     const adapter = make([answer({ session_id: 'trs_1', mcp: { type: 'http', url: 'https://mcp.example/trs_1/mcp' } })]);
     const link = await adapter.appLink({ person: 'person-1', toolkits: ['gmail'] });
     expect(link).toEqual({ url: 'https://mcp.example/trs_1/mcp' });
-    expect(sent()).toEqual({ user_id: 'person-1', toolkits: { enable: ['gmail'] }, workbench: { enable: false }, instant: false });
+    expect(sent()).toEqual({ user_id: 'person-1', toolkits: { enable: ['gmail'] }, workbench: { enable: false }, manage_connections: { enable: false }, instant: false });
   });
 
   it('pins the app link to the connected account the person signed in with, a list of one for the app', async () => {
     const adapter = make([answer({ mcp: { url: 'https://mcp.example/pinned' } })]);
     await adapter.appLink({ person: 'person-1', toolkits: ['gmail'], accounts: { gmail: 'ca_9' } });
-    expect(sent()).toEqual({ user_id: 'person-1', toolkits: { enable: ['gmail'] }, workbench: { enable: false }, instant: false, connected_accounts: { gmail: ['ca_9'] } });
+    expect(sent()).toEqual({ user_id: 'person-1', toolkits: { enable: ['gmail'] }, workbench: { enable: false }, manage_connections: { enable: false }, instant: false, connected_accounts: { gmail: ['ca_9'] } });
   });
 
   it('never follows a redirect on a request that carries the provider key', async () => {

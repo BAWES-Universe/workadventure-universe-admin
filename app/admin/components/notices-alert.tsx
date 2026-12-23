@@ -6,6 +6,7 @@ import { Bell, ChevronRight, KeyRound, LogIn, Loader2, Unplug, X } from 'lucide-
 import { authenticatedFetch } from '@/lib/client-auth';
 import { announceAttentionChanged } from './shell/attention-badge';
 import { describeToolSignIn, type ToolSignInNoticeData } from '@/lib/tool-signin-words';
+import { noteSignInStarted } from '@/lib/sign-in-return-client';
 
 interface Notice {
   id: string;
@@ -71,6 +72,7 @@ export function NoticesAlert() {
     setReconnectFailed(null);
     // Opened right now, inside the tap, because a browser can refuse a window opened after a wait; it moves to the provider's
     // sign-in page once the start request has answered, and closes if that did not work
+    noteSignInStarted();
     const popup = window.open('', 'oauth-popup', 'width=600,height=700');
     if (!popup) {
       setReconnectFailed(server.id);
