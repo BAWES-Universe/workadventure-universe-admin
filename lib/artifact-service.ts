@@ -140,7 +140,7 @@ export interface ArtifactView {
   openScope: string;
   changeScope: string;
   /** Whether the page its link opens names the owner beside the Brick (the owner's choice in Share). */
-  nameOnLink: boolean;
+  nameOnLink: boolean | null;
   /** The kind of chat it was made in; a copy has none. */
   chatKind: string | null;
   copiedFromId: string | null;
@@ -964,7 +964,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     const who = await whoIsLooking(artifact, viewer);
     requireOpen(artifact, who, now);
     requireOwner(artifact, who);
-    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean; nameOnLink?: boolean } = {};
+    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean; nameOnLink?: boolean; updatedAt?: Date } = {};
     if (input.openScope !== undefined) {
       if (!isOneOf(OPEN_SCOPES, input.openScope)) throw new ArtifactError('invalid_open_scope', 422, 'Who can open it is me, chat, link or public.');
       data.openScope = input.openScope;
@@ -1011,17 +1011,22 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       wrote();
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
+    // Whether the link names its owner changes nothing about the page: it keeps the time it was last edited
+    const onlyName = data.openScope === undefined && data.changeScope === undefined;
+    if (onlyName) data.updatedAt = artifact.updatedAt;
     // Only for who could open it when it was read. Its owner may have opened it to others from another window in this
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
     const count = await prisma.$transaction(async (tx) => {
-      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope }, data });
+      const where = { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, ...(onlyName ? { updatedAt: artifact.updatedAt } : {}) };
+      const { count: written } = await tx.artifact.updateMany({ where, data });
       // Narrower access takes the listing off in the same step (Discover, D13)
       if (written === 1) await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
       return written;
     });
     if (count !== 1) continue;
-    wrote();
+    // Not counted as sharing: who can open it, and who can ask for changes, are as they were
+    if (!onlyName) wrote();
     // "Just you" asked for again: it is not called done while the bucket still holds a file from before (see makeJustYou)
     if (data.openScope === 'me') await closeOldAddresses(artifact.id, ctx);
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
@@ -1550,7 +1555,7 @@ export async function openOwned(id: string, userId: string, ctx: Context = defau
  * (an account that never picked a name can carry one over from sign-in).
  */
 function nameShownByLink(artifact: Pick<ArtifactRow, 'nameOnLink' | 'owner'>): string | null {
-  const name = artifact.nameOnLink ? artifact.owner?.name?.trim() : null;
+  const name = artifact.nameOnLink === true ? artifact.owner?.name?.trim() : null;
   return name && !/\S@\S+\.\S/.test(name) ? name : null;
 }
 

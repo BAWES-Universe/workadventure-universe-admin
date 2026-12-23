@@ -100,7 +100,7 @@ export function PublicArtifact({ view, universeUrl, artifactId, opening }: { vie
       {/* Never on paper: the pills sit over the page only on screen */}
       <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center justify-end gap-2 print:hidden">
         {view.byName ? (
-          <span data-testid="publicArtifactBy" className="inline-flex min-h-7 max-w-full items-center break-words rounded-full border border-white/12 bg-[#0A0814]/72 px-[11px] py-1 text-[11.5px] font-semibold leading-tight text-[#b3acc7] shadow-[0_4px_14px_rgba(0,0,0,.35)] backdrop-blur-[6px] [font-family:var(--font-inter),system-ui,sans-serif]">
+          <span data-testid="publicArtifactBy" className="inline-flex min-h-7 max-w-full items-center rounded-full border border-white/12 bg-[#0A0814]/72 px-[11px] py-1 [overflow-wrap:anywhere] text-[11.5px] font-semibold leading-tight text-[#b3acc7] shadow-[0_4px_14px_rgba(0,0,0,.35)] backdrop-blur-[6px] [font-family:var(--font-inter),system-ui,sans-serif]">
             By {artifactCredit(view)}
           </span>
         ) : null}
