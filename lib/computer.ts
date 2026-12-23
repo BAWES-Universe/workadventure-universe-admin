@@ -2215,7 +2215,9 @@ async function restIfUnheld(botId: string, now: Date, exceptJobId?: string): Pro
     return false;
   }
   // Its work is saved before it rests, and a save that failed is not claimed
+  const savingAt = Date.now();
   await saveCopy(botId, row.providerRef, provider);
+  console.log(`[Computer] Bot ${botId}: copy of the files before rest took ${Date.now() - savingAt} ms`);
   // The sleep is a power operation (post-0.5.0 B), recorded under the row lock only while this rest's own claim still stands: a start that took the machine since (its ticket moved it on) gets no sleep sent under it, and one that
   // comes after sees the sleep open and waits for it
   const ref = row.providerRef;
@@ -2880,7 +2882,7 @@ const saidByIntent = (intent: { outcome: string; why: string | null; cause: stri
 async function finishWith(
   jobId: string,
   said: Said,
-  guard: Pick<EndGuard, 'generation' | 'brick' | 'intentFirst' | 'owner' | 'startNextAt'>,
+  guard: Pick<EndGuard, 'generation' | 'brick' | 'intentFirst' | 'owner' | 'startNextAt' | 'later'>,
   /** Whether the next job in line may start once this one is over. False for a Stop of everything: nothing in line may start while that Stop ends them all. */
   advance = true,
 ): Promise<{ stale: boolean; superseded: boolean; ended: boolean; notBrick: boolean; job: JobView | null }> {
@@ -2901,7 +2903,7 @@ async function finishWith(
       // The run the runner reported is carried whatever else it named: it is where the relay's arrival is looked for (never another run's). Which fault rows are read does not follow it (no turn named: every row of the job)
       const runner = mine.outcome !== 'failed' ? null : { turns: mine.turns ?? null, run: mine.run ?? null, hint: ours ? ('ours' as const) : mine.cause === 'agent' ? ('agent' as const) : ('none' as const) };
       // A finish honors a pool cutoff Orbit decided for this job (`finish`): such a job ends as `pool` (ours, given back), never as the outcome the runner reports after its keys were ended for our own capacity
-      await endJob(jobId, mine.outcome, ours ? 'error' : null, mine.now, advance, undefined, true, runner, true, { generation: guard.generation, brick: guard.brick, intentFirst: guard.intentFirst && round === 0, owner: round === 0 ? guard.owner : undefined, note, startNextAt: guard.startNextAt }, report);
+      await endJob(jobId, mine.outcome, ours ? 'error' : null, mine.now, advance, undefined, true, runner, true, { generation: guard.generation, brick: guard.brick, intentFirst: guard.intentFirst && round === 0, owner: round === 0 ? guard.owner : undefined, note, startNextAt: guard.startNextAt, later: guard.later }, report);
     }
     if (!report.intent) break;
   }
@@ -2926,6 +2928,8 @@ export async function finishJobUnder(
   turns?: number[] | null,
   run?: string | null,
   epoch?: EpochSaid,
+  /** Runs the machine's copy and rest after the caller has answered (`EndGuard.later`). */
+  later?: Later,
 ): Promise<{ stale: boolean; /** Stale because another worker owns the job (not the control generation). */ superseded?: boolean; job: JobView | null }> {
   const intent = await prisma.computerFinishIntent.findUnique({ where: { jobId } });
   // A kept intent is the committed word that stands whoever sends the finish (a replacement, a worker that never claimed): it is completed as it said, so it is never turned away by the epoch
@@ -2939,7 +2943,7 @@ export async function finishJobUnder(
   }
   const at = now ?? new Date();
   const said: Said = intent ? saidByIntent(intent, at) : { outcome, now: at, why, cause, turns, run };
-  const done = await finishWith(jobId, said, { generation, intentFirst: !intent, owner: intent ? undefined : { epoch: epoch ?? null } });
+  const done = await finishWith(jobId, said, { generation, intentFirst: !intent, owner: intent ? undefined : { epoch: epoch ?? null }, later });
   return { stale: done.stale, ...(done.superseded ? { superseded: true } : {}), job: done.job };
 }
 
@@ -3228,6 +3232,11 @@ interface EndGuard {
   startNextAt?: Date;
   /** One start's own room key: an ending decided while bringing the machine up lands only while that try's room is still the job's (GPT round 6, finding 3b). A pause and resume in between gave the job another room, so the old try's outcome lands on nothing and the job that runs now is left alone. */
   reservation?: string;
+  /**
+   * Runs what follows the message (the copy of the files, the machine's rest, the next job's turn), so that a request which ends the job can be answered first (the copy can take minutes, and a proxy gives up on an answer
+   * after about two minutes). Without it they are done before the ending returns. Either way they run only after the ending is closed, so the person is never told before the files and the bill are kept.
+   */
+  later?: Later;
   /** The person was told this job had NOT started (a Cancel that carries `expected: 'not_started'`): the ending is written only while the job is still in line, never paused, never run and with no step done, in the very write that lands it. A job that started since is left alone and the report says `started`. */
   notStarted?: boolean;
 }
@@ -3244,6 +3253,30 @@ interface EndReport {
   /** The ending was for a job that had not started, and it has (see `EndGuard.notStarted`): nothing was written. */
   started?: boolean;
   intent?: Prisma.ComputerFinishIntentGetPayload<Record<string, never>> | null;
+}
+
+/** Runs a piece of work that nothing waits for, or (where there is no request to answer first) returns it to be waited for. */
+export type Later = (work: () => Promise<void>) => void | Promise<void>;
+
+/** An ending that takes longer than this before the person can be told is reported, with the time of each step. */
+const SLOW_ENDING_MS = 30_000;
+
+/** Times the steps of one ending, for the one line that says where an end's time went. */
+function stepClock(): { time: <T>(step: string, work: () => Promise<T>) => Promise<T>; took: Record<string, number>; total: () => number } {
+  const took: Record<string, number> = {};
+  const began = Date.now();
+  return {
+    took,
+    total: () => Date.now() - began,
+    time: async (step, work) => {
+      const at = Date.now();
+      try {
+        return await work();
+      } finally {
+        took[step] = (took[step] ?? 0) + (Date.now() - at);
+      }
+    },
+  };
 }
 
 /** How many times an end is tried again when the job's state moved between reading it and writing the end. */
@@ -3505,22 +3538,27 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   // Someone else ended it between the read and the write: that one counts and settles
   if (!job || ended.count === 0) return;
   report.ended = true;
+  const clock = stepClock();
   const held = job.status === 'running' || job.status === 'waiting';
   // The job's computer holds no key from here on: a call it makes after this is refused
   await revokeJobTokens(jobId, now).catch((error) => console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'));
   // A turn the agent was still running is cancelled, so it does not go on working (and spending) for a job that is over
-  if (outside && held && job.agentResponseId) await cancelAgentTurn(job.botId, job.agentResponseId);
+  const turn = job.agentResponseId;
+  if (outside && held && turn) await clock.time('turn', () => cancelAgentTurn(job.botId, turn));
   // A job that was ever paused may have its sign-ins put away: they go with its ending, whatever the ending
-  if (outside && job.pauses > 0) await dropProfile(job.botId, jobId, now).catch((error) => console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'));
+  const { botId, pauses } = job;
+  if (outside && pauses > 0) await clock.time('profile', () => dropProfile(botId, jobId, now)).catch((error) => console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'));
 
   // A job that finished well hands over the files it made while its machine is still awake for it (the file card). The time that takes is the machine held for the
   // job, so it is counted with the job's; one that cannot be handed over is only named in the message. It never holds up the end of the job for long: it is limited by time.
   // The message about it waits for the ending to be closed below, so it never goes without its cards.
-  if (outside && held && status === 'done') seconds += await handOverJobFiles(job, now);
+  const ran = job;
+  if (outside && held && status === 'done') seconds += await clock.time('files', () => handOverJobFiles(ran, now));
   // The chat files copied onto the computer for this job go with its ending, whatever the ending (file reading, step 5). Before the list of files after a job is taken, so a copy is never listed as the person's file
   // A job that was paused and is still in line (not held) keeps its copy while it waits for its turn; ended there (the person stopped it), the copy goes too. `removeJobInputs` leaves a computer that is not working alone, so no sleeping machine is woken for it
-  if (outside && (held || job.pauses > 0)) await removeJobInputs(job.id, job.botId);
+  if (outside && (held || pauses > 0)) await clock.time('inputs', () => removeJobInputs(jobId, botId));
 
+  const billedAt = Date.now();
   try {
     if (job.reservationKey) {
       if (held) {
@@ -3535,6 +3573,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     // The job is over either way: the machine still rests and the line still moves, and the sweep gives the room back
     console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown');
   }
+  clock.took.bill = Date.now() - billedAt;
   // A job that ended as a failure still waiting for its give-back to be decided may have been decided while its time was being written (the decision found no event to
   // detach): it is read again NOW, after the event exists, and a given-back job's time is written against nobody (the sweep does the same for one this does not reach)
   if (status === 'failed' && endedBy === null && job.startedAt) {
@@ -3551,7 +3590,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   const moves = advance && endedBy !== 'off' && endedBy !== 'deleted';
   if (held) {
     // Where the computer's browser went during the job is read before anything can clear it (the browser is cleared below once no job holds the machine)
-    if (outside) await recordJobVisits(job, now);
+    if (outside) await clock.time('visits', () => recordJobVisits(ran, now));
     // The person's hold on the computer ends with their last job: control goes back to Brick's so the next job can start
     await releaseIfUnheld(job.botId).catch((error) => console.error('[Computer] Could not release control:', error instanceof Error ? error.message : 'unknown'));
     // A pause beside a job that was still working left its browser to be emptied once none is left on the machine, and the machine holds every job in line until then: this ending may be the last one, so the wipe is tried now,
@@ -3560,17 +3599,36 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       const pending = await pendingParkOf(job.botId).catch(() => null);
       if (pending) await finishParkOf(job.botId, pending, guard.startNextAt ?? now).catch((error) => console.error('[Computer] Could not finish a paused job’s browser after a job ended:', error instanceof Error ? error.message : 'unknown'));
     }
-    if (outside) {
-      endFiles = await closeOutIfUnheld(job.botId);
-      // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
-      if (await underTurnHold(job.botId)) await settleTurnHold(job.botId);
-      else await restIfUnheld(job.botId, now, job.id);
-    }
+    if (outside) endFiles = await clock.time('list', () => closeOutIfUnheld(botId));
   }
-  // Everything this ending does is finished: only now may Brick tell the person how it went (its time is in the books, its files are listed)
+  // The person is told from here: the job's time is in the books and its files are handed over and listed. What is left (saving a copy of the computer's files and putting it to sleep) is housekeeping they need not wait for
   await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
-  // The turn passes to the next job in line, except while a Stop is ending everything
-  if (moves) await startNext(job.botId, guard.startNextAt ?? now);
+  noteEnding(jobId, status, clock);
+
+  const afterwards = async (): Promise<void> => {
+    if (held && outside) {
+      // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
+      if (await underTurnHold(botId)) await settleTurnHold(botId);
+      else await restIfUnheld(botId, now, jobId);
+    }
+    // The turn passes to the next job in line, except while a Stop is ending everything
+    if (moves) await startNext(botId, guard.startNextAt ?? now);
+  };
+  if (!guard.later) return afterwards();
+  await guard.later(() =>
+    afterwards().catch((error) => {
+      // Nothing is lost: the sweep rests a machine nobody holds and starts the job in line
+      Sentry.captureException(error, { tags: { area: 'computer', step: 'after_ending' }, extra: { jobId } });
+      console.error('[Computer] Could not finish the housekeeping after a job ended:', error instanceof Error ? error.message : 'unknown');
+    }),
+  );
+}
+
+/** One line per ending that says where its time went before the person could be told; a slow one goes to Sentry too. */
+function noteEnding(jobId: string, status: string, clock: ReturnType<typeof stepClock>): void {
+  const total = clock.total();
+  console.log(`[Computer] Job ${jobId} ${status}: ready to tell after ${total} ms ${JSON.stringify(clock.took)}`);
+  if (total > SLOW_ENDING_MS) Sentry.captureMessage('A computer job took long to close', { level: 'warning', tags: { area: 'computer', step: 'slow_ending' }, extra: { jobId, totalMs: total, steps: clock.took } });
 }
 
 /**

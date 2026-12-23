@@ -24,7 +24,7 @@ import { saveServerLimits } from '@/lib/bot-limits';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { isFenceCheckCommand } from '@/lib/computer-fence-script';
 import { proposeRule } from '@/lib/spend-rules';
-import { finishJob, giveComputer, setHandOverClaimWaitForTests, startJob, stopJobFor, sweepComputers } from '@/lib/computer';
+import { finishJob, finishJobUnder, giveComputer, setHandOverClaimWaitForTests, startJob, stopJobFor, sweepComputers } from '@/lib/computer';
 import { keepReportTold, reportsToTell } from '@/lib/computer-report';
 import { deleteOwnResult, deleteResult, DELETED_BRICK_LABEL, markFileDelivered, orphanResultsOf, orphanResultsPage, PIECE_BYTES, readCard, readOwnResult, readResult, resultsOf } from '@/lib/computer-file-cards';
 import { setOutputStoreForTests, type OutputStore } from '@/lib/workbench/store';
@@ -376,6 +376,80 @@ run('The files a finished computer job made reach the chat as cards, in a real d
     const job = await prisma.computerJob.findUniqueOrThrow({ where: { id } });
     expect(job.endClosedAt).not.toBeNull();
     expect(await prisma.computerJobFile.count({ where: { jobId: id, resultId: { not: null } } })).toBe(1);
+  });
+
+  describe('the person is told before the computer is copied and put to sleep', () => {
+    /** Holds the copy of the computer's files until let go, as a big home folder does. */
+    const holdCopy = () => {
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let begun: () => void = () => undefined;
+      const began = new Promise<void>((resolve) => (begun = resolve));
+      const real = provider.saveFiles.bind(provider);
+      provider.saveFiles = async (ref: string) => {
+        begun();
+        await gate;
+        return real(ref);
+      };
+      return { release, began };
+    };
+    const calls = (name: string) => provider.calls.filter((call) => call.name === name).length;
+    const machineOf = async (brickId: string) => (await prisma.brickComputer.findUniqueOrThrow({ where: { botId: brickId } })).machine;
+    const bills = (id: string) => prisma.meterEvent.count({ where: { eventId: `computer:${id}:time` } });
+
+    it('has the files and the bill kept when it is told, while the copy is still being saved, and a finish said again ends the job once', async () => {
+      const sara = await person('sara');
+      const id = await started(sara);
+      out(id, 'answer.pdf', 'the answer', 5);
+      const copy = holdCopy();
+      const finishing = finishJob(id, 'done', minutes(9));
+      await copy.began;
+      const [done] = await mine([id]);
+      expect(done.handed.map((card) => card.name)).toEqual(['answer.pdf']);
+      expect(await bills(id)).toBe(1);
+      expect(calls('rest')).toBe(0);
+      // The runner's request was given up on by a proxy and it says it again, while the first is still at work
+      await finishJob(id, 'done', minutes(12));
+      copy.release();
+      await finishing;
+      expect(await bills(id)).toBe(1);
+      expect(await prisma.computerJobFile.count({ where: { jobId: id } })).toBe(1);
+      expect(calls('saveFiles')).toBe(1);
+      expect(calls('rest')).toBe(1);
+      expect(await machineOf(sara.brickId)).toBe('resting');
+    });
+
+    it('answers the runner first where the caller can run the rest afterwards', async () => {
+      const sara = await person('sara');
+      const id = await started(sara);
+      out(id, 'answer.pdf', 'the answer', 5);
+      const waiting: (() => Promise<void>)[] = [];
+      const answer = await finishJobUnder(id, null, 'done', minutes(9), null, null, null, null, undefined, (work) => {
+        waiting.push(work);
+      });
+      expect(answer.job?.status).toBe('done');
+      expect((await mine([id])).map((report) => report.handed.length)).toEqual([1]);
+      expect(calls('saveFiles')).toBe(0);
+      expect(await machineOf(sara.brickId)).toBe('working');
+      expect(waiting).toHaveLength(1);
+      await waiting[0]();
+      expect(calls('saveFiles')).toBe(1);
+      expect(await machineOf(sara.brickId)).toBe('resting');
+    });
+
+    it('lets a new job take the computer while the last one is still being copied, and does not put it to sleep under it', async () => {
+      const sara = await person('sara');
+      const id = await started(sara);
+      const copy = holdCopy();
+      const finishing = finishJob(id, 'done', minutes(9));
+      await copy.began;
+      const next = await started(sara, 'And one more thing', minutes(10));
+      copy.release();
+      await finishing;
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: next } })).status).toBe('running');
+      expect(await machineOf(sara.brickId)).toBe('working');
+      expect(calls('rest')).toBe(0);
+    });
   });
 
   it('hands over no more files than Limits say and none bigger, and names the rest', async () => {

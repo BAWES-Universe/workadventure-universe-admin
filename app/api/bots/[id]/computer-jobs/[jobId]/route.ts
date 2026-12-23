@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
@@ -10,6 +10,15 @@ import { notesSent, pendingNotes } from '@/lib/computer-job-notes';
 export const runtime = 'nodejs';
 // Finishing a job hands its files over before it answers (limited by time: a few minutes), so a host that limits how long a request may run is told how long this one may
 export const maxDuration = 300;
+
+/** What follows the end of a job (the copy and the rest of its machine) runs after the runner has its answer. Where there is no request to run after (a call from a test), it is waited for. */
+function afterAnswer(work: () => Promise<void>): void | Promise<void> {
+  try {
+    after(work);
+  } catch {
+    return work();
+  }
+}
 
 /** The run a runner is in, and the ownership epoch it won by claiming the job (every request after the claim names it; one that names none is a worker that knows none: good only while the job has none). */
 const runSchema = z.string().min(1).max(40).regex(/^[0-9A-Za-z._:-]+$/);
@@ -134,7 +143,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         return NextResponse.json({ job: done.job });
       }
       case 'finish': {
-        const finished = await finishJobUnder(jobId, body.generation, body.outcome, new Date(), body.why, body.cause, body.turns, body.run, body.epoch);
+        const finished = await finishJobUnder(jobId, body.generation, body.outcome, new Date(), body.why, body.cause, body.turns, body.run, body.epoch, afterAnswer);
         // A finish from an older control generation is business, not an error: HTTP 200 `{ ok: false, reason: 'stale', job }` and nothing changed
         return NextResponse.json(finished.stale ? { ok: false, reason: 'stale', ...(finished.superseded ? { run: 'superseded' } : {}), job: finished.job } : { job: finished.job });
       }
