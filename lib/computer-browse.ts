@@ -15,7 +15,8 @@
  * it is being prepared.
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { PassThrough, Readable, pipeline } from 'node:stream';
+import { once } from 'node:events';
+import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import { prisma } from '@/lib/db';
 import { derivedKey } from '@/lib/encryption';
@@ -33,24 +34,24 @@ export interface Copy {
 
 export interface CopySource {
   /** The newest saved copy of this Brick's home folder, or null when none is saved. */
-  latest(botId: string): Promise<Copy | null>;
-  /** Its tar.gz, decrypted, and the version of what was opened. */
-  open(key: string): Promise<{ stream: Readable; version: string }>;
+  latest(botId: string, signal?: AbortSignal): Promise<Copy | null>;
+  /** Its tar.gz, decrypted, and the version of what was opened. `signal` gives the request up. */
+  open(key: string, signal?: AbortSignal): Promise<{ stream: Readable; version: string }>;
 }
 
 /** The plain copy (saved before a rest) or a pack-away's, whichever is newer. */
 const bucketSource: CopySource = {
-  async latest(botId) {
+  async latest(botId, signal) {
     const [plain, packed] = await Promise.all([
-      sealedInfo(savedCopyKey(botId)),
+      sealedInfo(savedCopyKey(botId), signal),
       prisma.computerArchive.findFirst({ where: { botId, state: { in: ['verified', 'stored'] } }, orderBy: { generation: 'desc' }, select: { id: true, objectKey: true, createdAt: true } }),
     ]);
     if (packed && (!plain || packed.createdAt > plain.savedAt)) return { key: packed.objectKey, version: packed.id, savedAt: packed.createdAt };
     if (!plain) return null;
     return { key: savedCopyKey(botId), version: plain.version ?? String(plain.savedAt.getTime()), savedAt: plain.savedAt };
   },
-  async open(key) {
-    const opened = await openSealedStream(key);
+  async open(key, signal) {
+    const opened = await openSealedStream(key, signal);
     // A pack-away's object is written once under its own name, so its row's id is its version
     const packed = key.startsWith('computer-cold/') ? /\.([0-9a-f-]{36})\.ubc$/.exec(key)?.[1] : undefined;
     return { stream: opened.stream, version: packed ?? opened.version ?? '' };
@@ -86,10 +87,56 @@ const KEPT_MAX = 600_000;
 /** One page of a folder, as the list of a computer's files already holds (lib/computer-files FILES_LIST_MAX). */
 export const PAGE = 200;
 
-/** Reads a copy's tar.gz: its entries, in order. `stop` lets go of the stream (the reader may stop early). */
-function entriesOf(stream: Readable) {
+/** `work`, given up on when `signal` fires whether or not it listens to it; what it brings after that goes to `late`. */
+function unless<T>(signal: AbortSignal, work: Promise<T>, late?: (value: T) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const give = () => reject(signal.reason);
+    if (signal.aborted) give();
+    else signal.addEventListener('abort', give, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', give);
+        if (signal.aborted) late?.(value);
+        else resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', give);
+        reject(error);
+      },
+    );
+  });
+}
+
+/** Opens a copy under `signal`: when it fires, the request is given up, and the stream (if it got that far) is closed. */
+async function openUnder(key: string, signal: AbortSignal) {
+  const opened = await unless(signal, source.open(key, signal), (late) => late.stream.destroy());
+  opened.stream.on('error', () => undefined);
+  signal.addEventListener('abort', () => opened.stream.destroy(signal.reason as Error), { once: true });
+  return opened;
+}
+
+/** The newest copy, or a failure when the bucket does not say within the time a download may move nothing. */
+async function newestOf(botId: string): Promise<Copy | null> {
+  const give = new AbortController();
+  const late = setTimeout(() => give.abort(new Error('Looking the copy up took too long')), STALL_MS);
+  late.unref?.();
+  try {
+    return await unless(give.signal, source.latest(botId, give.signal));
+  } finally {
+    clearTimeout(late);
+  }
+}
+
+/** Reads a copy's tar.gz: its entries, in order. `stop` lets go of the stream (the reader may stop early). `moved` is told as its bytes arrive. */
+function entriesOf(stream: Readable, moved?: () => void) {
   const gunzip = createGunzip();
-  pipeline(stream, gunzip, () => undefined);
+  const arriving = new Transform({
+    transform(piece, _encoding, next) {
+      moved?.();
+      next(null, piece);
+    },
+  });
+  pipeline(stream, arriving, gunzip, () => undefined);
   return {
     entries: readTar(gunzip),
     stop: () => {
@@ -244,21 +291,19 @@ function indexOf(botId: string, copy: Pick<Copy, 'key' | 'version'>, who: string
   made.index = (async () => {
     const done = await readings.wait(who);
     let index: CopyIndex;
+    // A reading that never ends would keep its place for good: from asking the bucket to the last byte it is given as long as a download waits
+    const give = new AbortController();
+    const late = setTimeout(() => give.abort(new Error('Reading the copy took too long')), READ_MAX_MS);
+    late.unref?.();
     try {
-      const opened = await source.open(copy.key);
+      const opened = await openUnder(copy.key, give.signal);
       if (opened.version !== copy.version) {
         opened.stream.destroy();
         throw new CopyChanged();
       }
-      // A reading that never ends would keep its place for good: it is given as long as a download waits for one
-      const late = setTimeout(() => opened.stream.destroy(new Error('Reading the copy took too long')), READ_MAX_MS);
-      late.unref?.();
-      try {
-        index = await indexCopy(opened.stream);
-      } finally {
-        clearTimeout(late);
-      }
+      index = await indexCopy(opened.stream);
     } finally {
+      clearTimeout(late);
       done();
     }
     made.count = index.files.size;
@@ -293,7 +338,7 @@ export const WAIT_MS = 15_000;
 /** The newest copy of this Brick's files and what may be shown of it, read for `who` (their turn is waited for). */
 export async function readCopy(botId: string, waitMs: number = WAIT_MS, who: string = botId): Promise<Read> {
   for (let attempt = 0; ; attempt++) {
-    const copy = await source.latest(botId);
+    const copy = await newestOf(botId);
     if (!copy) return { state: 'none' };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<null>((resolve) => {
@@ -404,34 +449,43 @@ export function downloadName(name: string): string {
   return Array.from(clean).slice(0, 120).join('') || 'file';
 }
 
+/** What a download asks of the bucket is given up when its stream closes, however it ends. */
+function untilClosed(out: Readable): AbortSignal {
+  const give = new AbortController();
+  out.once('close', () => give.abort(new Error('The download was stopped')));
+  return give.signal;
+}
+
 /** One file's bytes, out of the same copy its list was read from. */
 export function fileStream(botId: string, copy: Copy, file: IndexedFile): Readable {
-  return Readable.from(
-    (async function* () {
-      const opened = await source.open(copy.key);
-      const read = entriesOf(opened.stream);
-      try {
-        // Another copy took its place since the list was read: nothing is taken from it on the old list's word
-        if (opened.version !== copy.version) throw new Error('The saved copy changed');
-        let entry = -1;
-        for await (const one of read.entries) {
-          if (++entry !== file.entry) continue;
-          if (one.kind !== 'file' || one.size !== file.size) throw new Error('The saved copy changed');
-          yield* one.content();
-          return;
-        }
-        throw new Error('The file is not in the saved copy');
-      } finally {
-        read.stop();
+  const out = new PassThrough();
+  const closed = untilClosed(out);
+  void (async () => {
+    const opened = await openUnder(copy.key, closed);
+    const read = entriesOf(opened.stream, () => out.emit('moved'));
+    try {
+      // Another copy took its place since the list was read: nothing is taken from it on the old list's word
+      if (opened.version !== copy.version) throw new Error('The saved copy changed');
+      let entry = -1;
+      for await (const one of read.entries) {
+        if (++entry !== file.entry) continue;
+        if (one.kind !== 'file' || one.size !== file.size) throw new Error('The saved copy changed');
+        for await (const piece of one.content()) if (!out.write(piece)) await once(out, 'drain', { signal: closed });
+        out.end();
+        return;
       }
-    })(),
-    { objectMode: false },
-  );
+      throw new Error('The file is not in the saved copy');
+    } finally {
+      read.stop();
+    }
+  })().catch((error) => out.destroy(error instanceof Error ? error : new Error('failed')));
+  return out;
 }
 
 /** A folder's shown files as a zip, sent as it is made. The folder keeps its own name inside it; home's files are at the top. */
 export function zipStream(copy: Copy, files: IndexedFile[], folder: string): Readable {
   const out = new PassThrough();
+  const closed = untilClosed(out);
   const zip = new ZipStream(out);
   const top = folder ? folder.slice(0, folder.lastIndexOf('/') + 1).length : 0;
   const taken = new Set<string>();
@@ -453,10 +507,9 @@ export function zipStream(copy: Copy, files: IndexedFile[], folder: string): Rea
         if (wanted.has(file.entry)) later.push(file);
         else wanted.set(file.entry, file);
       }
-      const opened = await source.open(copy.key);
-      const read = entriesOf(opened.stream);
-      // A download that was stopped stops the reading too
-      out.once('close', read.stop);
+      // A download that was stopped gives up the request and the reading too
+      const opened = await openUnder(copy.key, closed);
+      const read = entriesOf(opened.stream, () => out.emit('moved'));
       try {
         if (opened.version !== copy.version) throw new Error('The saved copy changed');
         let entry = -1;
@@ -470,7 +523,6 @@ export function zipStream(copy: Copy, files: IndexedFile[], folder: string): Rea
         }
         if (wanted.size > 0) throw new Error('A file is not in the saved copy');
       } finally {
-        out.off('close', read.stop);
         read.stop();
       }
       left = later;
@@ -487,11 +539,15 @@ export function zipStream(copy: Copy, files: IndexedFile[], folder: string): Rea
 /** How long a download may move nothing before it is stopped: nginx's default between two writes to a client (`proxy_send_timeout`). */
 export const STALL_MS = 60_000;
 
-/** A download's bytes for the response, stopped (and its place given back) when nobody takes any of them for `stallMs`. */
+/**
+ * A download's bytes for the response, stopped (and its place given back) when nothing moves for `stallMs`: none of it taken, and none of the copy
+ * arriving from the bucket (finding a file far into a copy sends nothing for a while).
+ */
 export function untilStalled(stream: Readable, stallMs: number = STALL_MS): ReadableStream<Uint8Array> {
   const timer = setTimeout(() => stream.destroy(new Error('The download stopped moving')), stallMs);
   timer.unref?.();
   stream.once('close', () => clearTimeout(timer));
+  stream.on('moved', () => timer.refresh());
   return (Readable.toWeb(stream) as ReadableStream<Uint8Array>).pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(piece, out) {

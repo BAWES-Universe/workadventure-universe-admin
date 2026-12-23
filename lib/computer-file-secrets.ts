@@ -6,12 +6,14 @@
  *     profile with its sign-ins (`.config`), the job keys (`.universe`), `.ssh`, `.aws`, `.netrc`, `.git-credentials`, `.env`, `.git`.
  *  2. **What they are called.** Key files, cookie and password stores, credential files, and a browser profile wherever it was put.
  *  3. **What is in them.** A private key, a service's key or token, a signed-in cookie, or a written-down password, under any name. A tar, a zip
- *     and a gzip file are known by their first bytes and opened; one of these that cannot be checked is left out.
+ *     and a gzip file are known by their first bytes and opened; one of these that cannot be checked is left out. A Word file's text is read as
+ *     notes.
  *
  * What this cannot see, said plainly: a secret inside a format it does not open (7z, rar, bzip2, xz, zstd, the text of a PDF or a picture), one
  * written in words this does not know, and a random string with nothing about it that says it is a key. So the screen tells the person to check a
  * file before they share it.
  */
+import { setImmediate as otherWork } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { createGunzip, inflateRaw } from 'node:zlib';
 import { looksLikeTar, readTar } from '@/lib/tar-reader';
@@ -147,20 +149,35 @@ const SAID_PASSWORD =
 /** The same in Arabic: كلمة المرور، كلمة السر، الرقم السري، followed by a colon or by هي / هو. */
 const ARABIC_PASSWORD =
   /(?:كلم[ةه][ \t]{1,4}(?:ال)?(?:مرور|سر)|الرقم[ \t]{1,4}السري|الباسورد)[*_]{0,4}(?:[ \t]{1,8}[^\s:=：]{1,30}){0,4}?(?:[ \t]{0,8}[:=：]|[ \t]{1,8}(?:هي|هو))[ \t]{0,8}[*_"'`]{0,4}[ \t]{0,8}([^\s*"'`]{4,200})/gu;
+/** `Pass: …`, only where it starts a line or an item, or follows what it is the pass of: a "boarding pass: …" is not one. */
+const SHORT_PASSWORD =
+  /pass(?=[*_"'`]{0,4}[ \t]{0,8}[:=：])(?<=(?:^|[\r\n,;|/•]|(?<![a-z])(?:wi-?fi|db|admin|root|ssh|ftp|smtp|router|server|login|account|e?mail|user)|(?<![a-z])(?:user(?:name)?|login)[ \t]{0,4}[:=][ \t]{0,4}[^\s]{1,60})[ \t]{0,8}(?:(?:[-+>*]|\d{1,3}[.)])[ \t]{1,4})?[*_]{0,4}pass)[*_"'`]{0,4}[ \t]{0,8}(?::=?|=|：)[ \t]{0,8}[*_"'`]{0,4}[ \t]{0,8}([^\s*"'`]{4,200})/giu;
 /** Words that follow "password" in a sentence about passwords, and are not one. */
 const NOT_A_PASSWORD = new Set(
   (
     'required optional string text type field hidden empty none null true false here same below above saved stored hashed encrypted protected needed ' +
     'incorrect wrong invalid correct valid reset forgot forgotten change changed update updated enter leave must should minimum maximum least ' +
     'case sensitive secure strong weak missing expired shared sent kept what that this with from when where will have been your their ' +
-    'مطلوبة مطلوب خاطئة صحيحة مخفية اختيارية محفوظة التي الخاصة'
+    'password passwd passcode passphrase click visit contact prompt stdin always never auto ' +
+    'مطلوبة مطلوب خاطئة صحيحة مخفية اختيارية محفوظة التي الخاصة كلمة'
   ).split(' '),
 );
+/** What a sentence says of a password ("the password is important"). After a label (`Password: …`) the same word is taken as the password. */
+const SAID_OF_A_PASSWORD = new Set(
+  (
+    'important necessary confidential private personal unique different mandatory compulsory available ready done fine good safe unsafe secret ' +
+    'yours enough visible masked blank compromised leaked unknown known attached critical essential irrelevant unchanged ' +
+    'مهمة مهم ضرورية ضروري سرية سري طويلة قصيرة قوية ضعيفة جديدة قديمة'
+  ).split(' '),
+);
+/** A web address with no login in it: where a password is reset, not a password. */
+const PLAIN_ADDRESS = /^(?:https?:\/\/|www\.)[^\s@]*$/i;
 
 /** Whether this whole value, written where a password goes, reads as one. A plain word said in a sentence counts only when the sentence ends on it. */
 function looksLikePassword(value: string, ends: boolean, said: boolean): boolean {
   const word = value.replace(/[.,;:!?،؛؟]+$/u, '');
   if ([...word].length < 4 || PLACEHOLDER.test(word) || NOT_A_PASSWORD.has(word.toLowerCase())) return false;
+  if (PLAIN_ADDRESS.test(word) || (said && SAID_OF_A_PASSWORD.has(word.toLowerCase()))) return false;
   // Code and markup, not a value: `<password>`, `request.body.password`, `z.string()`
   if (/^[<[({$%#|>\\/-]|[()[\]{}<>]/.test(word) || /^[A-Za-z_]+(\.[A-Za-z_]+)+$/.test(word)) return false;
   return /[\p{N}!@#$%^&*+=~]/u.test(word) || !said || ends || word !== value;
@@ -170,6 +187,7 @@ function looksLikePassword(value: string, ends: boolean, said: boolean): boolean
 function notedPassword(text: string, final: boolean): boolean {
   for (const [shape, said] of [
     [NAMED_PASSWORD, false],
+    [SHORT_PASSWORD, false],
     [SAID_PASSWORD, true],
     [ARABIC_PASSWORD, true],
   ] as const) {
@@ -181,6 +199,8 @@ function notedPassword(text: string, final: boolean): boolean {
       const ends = /^[*_"'`]{0,4}[ \t]{0,4}[\r\n.,;!?)،؛؟]/u.test(after) || (final && /^[*_"'`]{0,4}[ \t]{0,4}$/u.test(after));
       // Only the Arabic colon form is a label; هي and هو make it a sentence
       const sentence = shape === ARABIC_PASSWORD ? /[ \t](هي|هو)[ \t]/u.test(found[0]) : said;
+      // A bare "pass" also labels counts and times: there a password has a letter in it
+      if (shape === SHORT_PASSWORD && !/\p{L}/u.test(found[1])) continue;
       if (looksLikePassword(found[1], ends, sentence)) return true;
     }
   }
@@ -190,6 +210,7 @@ function notedPassword(text: string, final: boolean): boolean {
 function writtenSecret(text: string): boolean {
   for (const found of text.matchAll(WRITTEN_SECRET)) {
     const value = found[1];
+    if (/^(pass|pwd)/i.test(found[0]) && PLAIN_ADDRESS.test(value)) continue;
     if (/\d/.test(value) && /[A-Za-z]/.test(value) && !PLACEHOLDER.test(value)) return true;
   }
   return false;
@@ -205,10 +226,30 @@ function quotedSecret(text: string): boolean {
   return false;
 }
 
+/** Scripts and notebooks, where a name ending in PASSWORD given a plain word holds a password. */
+const SCRIPTS = /\.(sh|bash|zsh|py|ipynb)$/i;
+/** `DB_PASSWORD="…"`, `password: str = "…"`, `env["DB_PASSWORD"] = "…"`, the value letters only (any other is found by the quoted shape). */
+const SCRIPT_PASSWORD =
+  /(?:password|passwd)["']?\]?[ \t]{0,8}(?::[ \t]{0,8}[A-Za-z_][\w.[\]]{0,40}[ \t]{0,8})?(?:==|:=|=|:)[ \t]{0,8}(["'])(\p{L}{4,200})\1/giu;
+/** In a shell script also without quotes: `export DB_PASSWORD=…` */
+const SHELL_PASSWORD = /(?:password|passwd)=()(\p{L}{4,200})(?=[ \t\r\n;&|)]|$)/giu;
+
+function scriptPassword(text: string, name: string): boolean {
+  for (const shape of /\.(sh|bash|zsh)$/i.test(name) ? [SCRIPT_PASSWORD, SHELL_PASSWORD] : [SCRIPT_PASSWORD]) {
+    for (const found of text.matchAll(shape)) {
+      const value = found[2];
+      if (!PLACEHOLDER.test(value) && !NOT_A_PASSWORD.has(value.toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
 /** True when the text holds a key, a token, a signed-in cookie, or a password or key written out in a file called `name`. */
 export function textHoldsSecret(text: string, name: string, final = true): boolean {
   if (MAYBE.test(text) && (KEY_SHAPES.some((shape) => shape.test(text)) || ADDRESS_LOGIN.test(text))) return true;
-  if (quotedSecret(text)) return true;
+  // A notebook or a JSON file holds code with its quotes escaped: read as the code says it
+  const code = text.includes('\\') ? text.replace(/\\{1,4}(["'])/g, '$1') : text;
+  if (quotedSecret(code) || (SCRIPTS.test(name) && scriptPassword(code, name))) return true;
   if (WRITTEN_IN.test(name) && writtenSecret(text)) return true;
   return NOTES_OR_SETTINGS.test(name) && notedPassword(text, final);
 }
@@ -219,6 +260,17 @@ const BROWSER_TABLES = /CREATE TABLE ["'`]?(cookies|moz_cookies|logins|moz_login
 const SEAM = 4096;
 /** How much is looked at in one go, so one big piece never holds the server up for long. */
 const STEP = 64 * 1024;
+
+/** Bytes looked at since the server last got on with its other work. */
+let sinceOtherWork = 0;
+
+/** Lets the server answer others between one stretch of looking and the next, however the bytes were handed over (one big piece or many small files). */
+async function breathe(bytes: number): Promise<void> {
+  sinceOtherWork += bytes;
+  if (sinceOtherWork < STEP) return;
+  sinceOtherWork = 0;
+  await otherWork();
+}
 
 /** How much of a file's start says what kind of file it is. */
 const HEAD = 512;
@@ -238,8 +290,12 @@ export class ContentScan {
     private readonly words = true,
   ) {}
 
-  push(piece: Buffer): void {
-    for (let at = 0; at < piece.length && !this.found; at += STEP) this.look(piece.subarray(at, at + STEP));
+  async push(piece: Buffer): Promise<void> {
+    for (let at = 0; at < piece.length && !this.found; at += STEP) {
+      const slice = piece.subarray(at, at + STEP);
+      this.look(slice);
+      await breathe(Math.max(slice.length, HEAD));
+    }
   }
 
   private look(piece: Buffer): void {
@@ -404,6 +460,34 @@ const one = (data: Buffer): Bytes =>
     yield data;
   })();
 
+/** The parts of a Word file that hold its words: the body, headers, footnotes, comments. */
+const WORD_PART = /^word\/[^/]+\.xml$/i;
+const ENTITIES: Record<string, string> = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
+
+/** Word's markup as plain lines: a paragraph is a line (a table cell stays on its row's), and a word split into runs is one word again. */
+const plainWords = (xml: string): string =>
+  xml
+    .replace(/<\/w:p>[ \t\r\n]{0,8}<\/w:tc>|<w:tab\b[^<>]*>/g, ' ')
+    .replace(/<\/w:p>|<w:(br|cr)\b[^<>]*>/g, '\n')
+    .replace(/<[^<>]*>/g, '')
+    .replace(/&(lt|gt|amp|quot|apos);/g, (_, name: string) => ENTITIES[name]);
+
+/** True when the text of one part of a Word file holds a secret, read as notes are. A slice at a time, so it never holds the server up. */
+async function wordsHoldSecret(xml: Buffer): Promise<boolean> {
+  const scan = new ContentScan('word.txt');
+  const decoder = new TextDecoder();
+  let rest = '';
+  for (let at = 0; at < xml.length && !scan.found; at += STEP) {
+    const text = rest + decoder.decode(xml.subarray(at, at + STEP), { stream: true });
+    // A tag cut by the edge of a slice waits for its end (no tag of Word's is as long as a seam)
+    const open = text.lastIndexOf('<');
+    const cut = open > text.lastIndexOf('>') && text.length - open < SEAM ? open : text.length;
+    rest = text.slice(cut);
+    await scan.push(Buffer.from(plainWords(text.slice(0, cut)), 'utf8'));
+  }
+  return scan.end();
+}
+
 async function zipRefused(bytes: Bytes, depth: number, budget: Budget): Promise<boolean> {
   const pieces: Buffer[] = [];
   let length = 0;
@@ -418,6 +502,7 @@ async function zipRefused(bytes: Bytes, depth: number, budget: Budget): Promise<
     const entries = zipEntries(zip);
     if (!entries) throw new CannotCheck();
     for (const entry of entries) {
+      await breathe(HEAD);
       if (entry.names.some(secretInsidePack)) return true;
       if (entry.size > HELD_MAX) throw new CannotCheck();
       spend(budget, entry.size, entry.size, entry.packed);
@@ -425,6 +510,7 @@ async function zipRefused(bytes: Bytes, depth: number, budget: Budget): Promise<
       const data = entry.method === 0 ? stored : await inflate(stored, { maxOutputLength: Math.max(1, entry.size) });
       if (data.length !== entry.size) throw new CannotCheck();
       if (await refused(baseName(entry.names[0]), one(data), depth + 1, budget)) return true;
+      if (entry.names.some((name) => WORD_PART.test(name)) && (await wordsHoldSecret(data))) return true;
     }
     return false;
   } finally {
@@ -478,6 +564,7 @@ async function gzipRefused(name: string, bytes: Bytes, depth: number, budget: Bu
 
 async function tarRefused(bytes: Bytes, depth: number, budget: Budget): Promise<boolean> {
   for await (const entry of readTar({ [Symbol.asyncIterator]: () => bytes })) {
+    await breathe(HEAD);
     if (secretInsidePack(entry.name)) return true;
     if (await refused(baseName(entry.name), entry.content(), depth + 1, budget)) return true;
   }
@@ -514,12 +601,12 @@ async function refused(name: string, content: AsyncIterable<Buffer> | Bytes, dep
   let broken: { error: unknown } | null = null;
   const bytes = (async function* () {
     if (head.length > 0) {
-      scan.push(head);
+      await scan.push(head);
       yield head;
     }
     try {
       for (let next = await source.next(); !next.done; next = await source.next()) {
-        scan.push(next.value);
+        await scan.push(next.value);
         yield next.value;
       }
     } catch (error) {

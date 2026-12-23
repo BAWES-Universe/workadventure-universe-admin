@@ -159,6 +159,12 @@ describe('contents that are left out, whatever the file is called', () => {
     ['words of an app’s screens', 'es.json', '{"password": "Contraseña"}'],
     ['the word bearer', 'a.txt', 'the bearer of this letter may pass'],
     ['a table of people', 'people.csv', 'name,email,city\na,b@c.d,e\n'],
+    ['where a password is reset', 'guide.md', 'Forgot password: https://shop.test/reset\nReset password: www.shop.test/account\npassword: https://shop.test/r/1a2b3c4d\n'],
+    ['the word as its own value', 'guide.md', 'password: Password\nPASSWORD: password\n'],
+    ['what a sentence says of a password', 'guide.md', 'The password is important. The password is confidential.\nكلمة المرور هي مهمة.\n'],
+    ['other kinds of pass', 'trip.md', 'Boarding pass: attached\nDay pass: adults\nTests\npass: true\n- pass: 1500\nlow_pass: 3000\n'],
+    ['password fields named in scripts', 'form.py', 'fields = {"password": "password", "new_password": "required"}\nRESET_PASSWORD = "reset"\nif password == "":\n    pass\n'],
+    ['a shell script that asks for one', 'ask.sh', 'PASSWORD=$1\nPASSWORD="$(cat "$FILE")"\nread -rs -p "Password: " PASSWORD\nASK_PASSWORD=always\nPASSWORD=changeme\n'],
   ])('keeps %s', async (_what, path, content) => expect(await holds(path, content)).toBe(false));
 
   it.each([
@@ -171,6 +177,19 @@ describe('contents that are left out, whatever the file is called', () => {
     ['one said in Arabic', 'ملاحظات.txt', 'كلمة السر للواي فاي هي bluewhale\n'],
     ['one in Arabic, in UTF-16', 'out.txt', Buffer.from('\ufeffكلمة المرور: sunflower\n', 'utf16le')],
     ['one in settings', 'app.yaml', 'db:\n  password: correcthorse\n'],
+    ['one in a notebook’s code, its quotes escaped', 'work.ipynb', JSON.stringify({ cells: [{ source: ['password = "Hunter2abc"\n'] }] })],
+    ['a key in a notebook’s code', 'work.ipynb', JSON.stringify({ cells: [{ source: ["client(api_key='9f8e7d6c5b4a3928')\n", 'config["client_secret"] = "s3cr3tv4lue99"'] }] })],
+    ['a plain word in a notebook’s code', 'work.ipynb', JSON.stringify({ cells: [{ source: ['DB_PASSWORD = "correcthorse"'] }] })],
+    ['a short label', 'notes.md', 'WiFi\nPass: sunflower\n'],
+    ['a short label in a list', 'notes.txt', '- **Pass:** sunflower\n'],
+    ['a short label after what it opens', 'notes.txt', 'the wifi pass: bluewhale'],
+    ['a short label after a user', 'notes.txt', 'user: sara pass: bluewhale\n'],
+    ['a plain word in a shell script', 'run.sh', 'export DB_PASSWORD=correcthorse\n'],
+    ['a plain word quoted in a shell script', 'run.sh', "MYSQL_ROOT_PASSWORD='sunflower'\n"],
+    ['a plain word in Python', 'db.py', 'DB_PASSWORD = "correcthorse"\n'],
+    ['a plain word set by key', 'db.py', 'os.environ["DB_PASSWORD"] = "sunflower"\n'],
+    ['a label with an ordinary word, unlike a sentence', 'notes.md', 'Password: Important\n'],
+    ['a login in a password’s address', 'notes.md', 'password: https://sara:letmeinpls@host.test/\n'],
     ['a quoted password in code', 'db.py', 'PASSWORD = "Hunter2abc"\n'],
     ['one with a type', 'db.ts', "const password: string = 'sup3rSecretValue';\n"],
     ['a quoted key in code', 'client.js', 'const client = new Client({ apiKey: "9f8e7d6c5b4a3928" });\n'],
@@ -182,6 +201,45 @@ describe('contents that are left out, whatever the file is called', () => {
   ])('leaves out %s', async (_what, path, content) => {
     expect(await holds(path, content)).toBe(true);
     expect(await holds(path, content, 7)).toBe(true);
+  });
+
+  it('reads the text of a Word file as notes, a word split into runs read whole', async () => {
+    const run = (text: string) => `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${text}</w:t></w:r>`;
+    const word = (...paragraphs: string[]) => zipOf({ '[Content_Types].xml': '<Types/>', 'word/document.xml': `<?xml version="1.0"?><w:document><w:body>${paragraphs.map((p) => `<w:p>${p}</w:p>`).join('')}</w:body></w:document>` });
+    for (const held of [
+      word(run('Password: ') + run('sun') + run('flower')),
+      word(run('Wifi'), run('The password is Sunshine.')),
+      word(run('Pass: ') + run('sunflower')),
+      word(run('كلمة المرور: ') + run('زهرةالربيع')),
+      word(run('password: &quot;correcthorse&quot;')),
+      word(run('x '.repeat(100_000)), run('Password: sunflower')),
+    ]) {
+      expect(await holds('Plan.docx', held)).toBe(true);
+      expect(await holds('backup.zip', zipOf({ 'Plan.docx': held }))).toBe(true);
+    }
+    expect(await holds('Plan.docx', word(run('The password is important.'), run('Password: ') + run('required')))).toBe(false);
+    const table = '<w:tbl><w:tr><w:tc><w:p>' + run('Password:') + '</w:p></w:tc><w:tc><w:p>' + run('sunflower') + '</w:p></w:tc></w:tr></w:tbl>';
+    expect(await holds('table.docx', zipOf({ 'word/document.xml': table }))).toBe(true);
+  });
+
+  it.each([
+    ['one big file', () => ['big.txt', Buffer.alloc(8 * 1024 * 1024, 'a ')] as const],
+    ['one big file in a zip', () => ['big.zip', zipOf({ 'a.txt': Buffer.alloc(8 * 1024 * 1024, randomBytes(3000).toString('base64')) }, 'stored')] as const],
+    ['a Word file', () => ['big.docx', zipOf({ 'word/document.xml': Buffer.alloc(4 * 1024 * 1024, `<w:p><w:r><w:t>${randomBytes(3000).toString('hex')}</w:t></w:r></w:p>`) }, 'stored')] as const],
+    ['many small files in a zip', () => ['many.zip', zipOf(Object.fromEntries(Array.from({ length: 4000 }, (_, at) => [`f${at}.txt`, 'words'])), 'stored')] as const],
+  ])('lets the server get on with other work while it looks through %s', async (_what, made) => {
+    const [name, content] = made();
+    let turns = 0;
+    let looking = true;
+    const turn = () => {
+      turns++;
+      if (looking) setImmediate(turn);
+    };
+    setImmediate(turn);
+    expect(await holds(name, content)).toBe(false);
+    looking = false;
+    // One turn or more for each 64 KB looked at
+    expect(turns).toBeGreaterThanOrEqual(30);
   });
 
   it('does not take a word cut by the edge of a piece for a password', async () => {

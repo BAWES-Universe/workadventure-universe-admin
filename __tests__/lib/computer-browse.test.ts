@@ -3,6 +3,7 @@ process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import {
@@ -26,6 +27,10 @@ import {
   zipStream,
   downloadName,
   TICKET_LIFE_MS,
+  READ_MAX_MS,
+  STALL_MS,
+  type Copy,
+  type CopySource,
   type Read,
 } from '@/lib/computer-browse';
 import { contentHoldsSecret } from '@/lib/computer-file-secrets';
@@ -251,6 +256,96 @@ describe('heavy work', () => {
     const [first, second] = [mintTicket(ticket, 1000), mintTicket(ticket, 1000)];
     expect(first).not.toBe(second);
     expect([spendTicket(first, 1000), spendTicket(first, 2000), spendTicket(second, 2000)]).toEqual([true, false, true]);
+  });
+});
+
+describe('a bucket that stops answering', () => {
+  const copy: Copy = { key: 'computer-saves/b.ubc', version: 'v', savedAt: new Date() };
+  const file = { path: 'a.txt', size: 1, mtime: 0, entry: 0 };
+  /** Opening never answers (and does not listen to being given up on), or answers with a stream that says nothing. */
+  function stuck(how: 'open never answers' | 'the stream goes silent') {
+    const signals: AbortSignal[] = [];
+    const streams: Readable[] = [];
+    const source: CopySource = {
+      latest: async (botId) => ({ ...copy, key: botId }),
+      open: (_key, signal) => {
+        signals.push(signal!);
+        if (how === 'open never answers') return new Promise(() => {});
+        streams.push(new Readable({ read() {} }));
+        return Promise.resolve({ stream: streams[streams.length - 1], version: 'v' });
+      },
+    };
+    setCopySourceForTests(source);
+    return { signals, streams };
+  }
+  const ways = ['open never answers', 'the stream goes silent'] as const;
+
+  afterEach(() => jest.useRealTimers());
+
+  it.each(ways)('gives back the places for reading when %s', async (how) => {
+    jest.useFakeTimers();
+    const bucket = stuck(how);
+    const reads = ['one', 'two'].map((id) => readCopy(id, 2 * READ_MAX_MS, 'me').catch((error: Error) => error.message));
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(readings.free('me')).toBe(false);
+    await jest.advanceTimersByTimeAsync(READ_MAX_MS);
+    for (const read of reads) expect(await read).toEqual(expect.any(String));
+    expect(readings.free('me')).toBe(true);
+    expect(bucket.signals.map((signal) => signal.aborted)).toEqual([true, true]);
+    expect(bucket.streams.every((stream) => stream.destroyed)).toBe(true);
+  });
+
+  it.each(ways)('gives back the places for downloads when %s', async (how) => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    for (const make of [() => fileStream('b', copy, file), () => zipStream(copy, [file], '')]) {
+      const bucket = stuck(how);
+      const done = downloads.take('me')!;
+      const stream = make();
+      stream.once('close', done);
+      stream.on('error', () => undefined);
+      const closed = new Promise((resolve) => stream.once('close', resolve));
+      await expect(new Response(untilStalled(stream, 30)).arrayBuffer()).rejects.toThrow('stopped moving');
+      await closed;
+      const again = [downloads.take('me'), downloads.take('me')];
+      expect(again.every(Boolean)).toBe(true);
+      again.forEach((back) => back!());
+      expect(bucket.signals[0].aborted).toBe(true);
+      expect(bucket.streams.every((one) => one.destroyed)).toBe(true);
+    }
+    jest.restoreAllMocks();
+  });
+
+  it('gives up on looking the copy up when that is never answered', async () => {
+    jest.useFakeTimers();
+    setCopySourceForTests({ latest: () => new Promise(() => {}), open: () => new Promise(() => {}) });
+    const read = readCopy('b').catch((error: Error) => error.message);
+    await jest.advanceTimersByTimeAsync(STALL_MS);
+    expect(await read).toBe('Looking the copy up took too long');
+  });
+
+  it('does not stop a download while the file is still being looked for in the arriving copy', async () => {
+    const tar = rawTar([{ name: 'first.bin', data: randomBytes(200_000) }, { name: 'last.txt', data: 'found' }]);
+    setCopySourceForTests({
+      latest: async () => copy,
+      open: async () => ({
+        version: 'v',
+        stream: Readable.from(
+          (async function* () {
+            const size = Math.ceil(tar.length / 16);
+            for (let at = 0; at < tar.length; at += size) {
+              await new Promise((resolve) => setTimeout(resolve, 40));
+              yield tar.subarray(at, at + size);
+            }
+          })(),
+          { objectMode: false },
+        ),
+      }),
+    });
+    // 16 pieces, 40 ms apart: far longer than the stall allowed, with nothing to send until the last of them
+    const last = { path: 'last.txt', size: 5, mtime: 0, entry: 1 };
+    expect(await new Response(untilStalled(fileStream('b', copy, last), 250)).text()).toBe('found');
+    const zip = await new Response(untilStalled(zipStream(copy, [last], ''), 250)).arrayBuffer();
+    expect(unzip(Buffer.from(zip))).toEqual({ 'last.txt': 'found' });
   });
 });
 

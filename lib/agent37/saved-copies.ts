@@ -286,10 +286,10 @@ export async function openSealedStream(key: string, signal?: AbortSignal): Promi
 }
 
 /** The size of a stored copy's tar.gz and when it was written; null when nothing is stored there. `version` changes whenever the object does. */
-export async function sealedInfo(key: string): Promise<(SavedCopyInfo & { version?: string }) | null> {
+export async function sealedInfo(key: string, signal?: AbortSignal): Promise<(SavedCopyInfo & { version?: string }) | null> {
   const { s3, bucket } = artifactBucket();
   try {
-    const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }), signal ? { abortSignal: signal } : undefined);
     return { bytes: Math.max(0, (head.ContentLength ?? 0) - COPY_OVERHEAD), savedAt: head.LastModified ?? new Date(), version: head.ETag };
   } catch (error) {
     const status = (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
