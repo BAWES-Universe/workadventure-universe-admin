@@ -10,20 +10,20 @@ export const runtime = 'nodejs';
 const askSchema = z
   .object({
     userId: z.string().min(1).max(255),
-    isGuest: z.enum(['true', 'false']).optional(),
+    isGuest: z.boolean().optional(),
     view: z.enum(LOOK_VIEWS).default('overview'),
     path: z.string().max(300).optional(),
     query: z.string().max(200).optional(),
-    offset: z.coerce.number().int().min(0).max(100_000_000).optional(),
+    offset: z.number().int().min(0).max(100_000_000).optional(),
   })
   .strict();
 
 /**
- * GET /api/bots/:id/computer-look?userId=&isGuest=&view=&path=&query=&offset= - the Brick looks at its own computer to answer its owner (lib/computer-look):
- * `view` is overview, files, read, search or jobs. Someone else's Brick or a guest: `{ mine: false }`. Who it is for could not be looked up: 503 `{ retry: true }`.
+ * POST /api/bots/:id/computer-look { userId, isGuest, view, path, query, offset } - the Brick looks at its own computer to answer its owner (lib/computer-look):
+ * a POST so a file's name and the words searched for are in the body, never in an address that logs and traces keep. `view` is overview, files, read, search or jobs. Someone else's Brick or a guest: `{ mine: false }`. Who it is for could not be looked up: 503 `{ retry: true }`.
  * Reads only: it never makes, wakes or changes a computer. Auth: service token only.
  */
-export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     requireServiceToken(request);
   } catch {
@@ -31,10 +31,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
   try {
     const { id } = await params;
-    const asked = askSchema.safeParse(Object.fromEntries(request.nextUrl.searchParams));
+    const asked = askSchema.safeParse(await request.json().catch(() => null));
     if (!asked.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
     const { userId, isGuest, ...input } = asked.data;
-    const person = await resolveUsagePerson(userId, isGuest === 'true');
+    const person = await resolveUsagePerson(userId, isGuest === true);
     if (person.lookupFailed) return NextResponse.json({ retry: true }, { status: 503 });
     const look = person.personId ? await lookAtComputer(id, person.personId, input) : null;
     return NextResponse.json(look ?? { mine: false }, { headers: { 'Cache-Control': 'no-store' } });

@@ -32,7 +32,7 @@ import {
 } from '@/lib/computer-control';
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
-import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
+import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, readBesideJob, showOnScreen, untilLooked, untilScreenWritten } from '@/lib/computer-screen-home';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
@@ -2217,6 +2217,8 @@ async function restIfUnheld(botId: string, now: Date, exceptJobId?: string): Pro
   }
   // Its work is saved before it rests, and a save that failed is not claimed
   await saveCopy(botId, row.providerRef, provider);
+  // A look or an inventory that is still reading it ends before the sleep is sent: the rest is claimed, so no new one starts
+  await untilLooked(botId);
   // The sleep is a power operation (post-0.5.0 B), recorded under the row lock only while this rest's own claim still stands: a start that took the machine since (its ticket moved it on) gets no sleep sent under it, and one that
   // comes after sees the sleep open and waits for it
   const ref = row.providerRef;
@@ -3130,10 +3132,13 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
       const listed = await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
       if (listed.exitCode === 0 && !listed.truncated) {
         taken = parseFilesList(listed.stdout, new Date());
-        // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). A take that fails keeps the one before
+        // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). The one before is kept with the new
+        // list, and the new one is read on the side: the person is told their job is done without waiting for it, only the machine's rest does
         const ref = row.providerRef;
-        const inventory = (await takeInventory((command) => provider.exec(ref, command, { timeoutMs: 15_000 }), new Date())) ?? keptInventory(row.filesList);
-        await prisma.brickComputer.updateMany({ where: { botId, providerRef: ref }, data: { filesList: { ...taken, ...(inventory ? { inventory } : {}) } as unknown as Prisma.InputJsonValue } });
+        const before = keptInventory(row.filesList);
+        await prisma.brickComputer.updateMany({ where: { botId, providerRef: ref }, data: { filesList: { ...taken, ...(before ? { inventory: before } : {}) } as unknown as Prisma.InputJsonValue } });
+        // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
+        if (!(await underTurnHold(botId))) void keepInventory(botId, ref, provider);
       }
     } catch (error) {
       console.error('[Computer] Could not list the files after a job:', error instanceof Error ? error.message : 'unknown');
@@ -3157,6 +3162,19 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     if (claimedAt) await prisma.brickComputer.updateMany({ where: { botId, cleanClaimedAt: claimedAt }, data: { cleanClaimedAt: null } }).catch(() => undefined);
   }
   return taken;
+}
+
+/**
+ * Reads what is on a computer a job has just left and keeps it with its list of files. Runs beside the ending, which never waits for it; it counts as a look, so the take-over
+ * fence and the machine's rest do. Best effort: a take that fails keeps the one before.
+ */
+async function keepInventory(botId: string, providerRef: string, provider: Provider): Promise<void> {
+  await readBesideJob(botId, async () => {
+    const inventory = await takeInventory((command) => provider.exec(providerRef, command, { timeoutMs: 15_000 }), new Date());
+    if (!inventory) return;
+    // Only the inventory is written, so a list taken since stands
+    await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = jsonb_set("files_list"::jsonb, '{inventory}', ${JSON.stringify(inventory)}::jsonb) WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND "files_list" IS NOT NULL`;
+  }).catch((error) => console.error('[Computer] Could not keep the inventory of a computer:', error instanceof Error ? error.message : 'unknown'));
 }
 
 /** How long a claim for handing over files is believed: the hand-over ends within its own time budget, so one older than this was left by a server that stopped. */

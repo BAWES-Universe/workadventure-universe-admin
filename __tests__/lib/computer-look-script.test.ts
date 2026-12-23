@@ -143,3 +143,69 @@ describe('text read off the computer', () => {
     expect(redactFileText(code)).toBe(code);
   });
 });
+
+describe('passwords and keys are taken out on the computer, before anything is cut', () => {
+  const body = 'MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu';
+  const said = (answer: Answer) => JSON.stringify(answer);
+  const write = (name: string, text: string) => writeFileSync(join(home, 'Outputs', name), text);
+  const matches = (query: string) => run({ verb: 'search', query, path: 'Outputs' }).matches as { line: number; text: string }[];
+
+  afterEach(() => {
+    for (const name of ['secret.txt', 'long.json', 'server.pem', 'id_rsa', 'prod.env']) rmSync(join(home, 'Outputs', name), { force: true });
+  });
+
+  it('a private key in an ordinary file: not by search, not by reading into the middle of it', () => {
+    write('secret.txt', `notes\n-----BEGIN RSA PRIVATE KEY-----\n${body}\n${body}\n-----END RSA PRIVATE KEY-----\nafter\n`);
+    expect(matches('MIIB')).toEqual([expect.objectContaining({ line: 3, text: HIDDEN_LINE }), expect.objectContaining({ line: 4, text: HIDDEN_LINE })]);
+    const whole = run({ verb: 'read', path: 'Outputs/secret.txt' });
+    expect(whole.text).toBe(`notes\n${HIDDEN_LINE}\nafter\n`);
+    for (const offset of [6, 10, 30, 70]) expect(said(run({ verb: 'read', path: 'Outputs/secret.txt', offset }))).not.toContain('MIIB');
+  });
+
+  it('a long line with its clue far before the match shows none of it', () => {
+    write('long.json', `{"password": "${'x'.repeat(400)}endofit"}\n`);
+    expect(matches('endofit')).toEqual([expect.objectContaining({ text: HIDDEN_LINE })]);
+    expect(said(run({ verb: 'read', path: 'Outputs/long.json' }))).not.toContain('xxxx');
+  });
+
+  it('a page ends where a line does, so a value is never cut off from its name', () => {
+    const filler = 'a line of notes\n'.repeat(749);
+    write('secret.txt', `${filler}password: hunter2hunter2\nlast\n`);
+    const first = run({ verb: 'read', path: 'Outputs/secret.txt' }) as unknown as { text: string; next: number };
+    const second = run({ verb: 'read', path: 'Outputs/secret.txt', offset: first.next });
+    expect(first.text.endsWith('\n')).toBe(true);
+    expect(first.text + second.text).toBe(`${filler}${HIDDEN_LINE}\nlast\n`);
+    for (let offset = first.next - 30; offset < first.next + 30; offset += 3) expect(said(run({ verb: 'read', path: 'Outputs/secret.txt', offset }))).not.toContain('hunter');
+  });
+
+  it.each([
+    'PASS=hunter2',
+    'pass: hunter2',
+    'pwd=hunter2',
+    'passphrase: open sesame',
+    'PIN: 4821',
+    'DB_PASSWORD=ab1',
+    'stripe sk_live_51HxAbCdEfGhIj',
+    'maps AIzaSyA1234567890abcdefghijklmnopqrs',
+    'git glpat-AbCdEfGhIjKlMnOp',
+  ])('hides %s, on the computer and in Orbit', (line) => {
+    write('secret.txt', `before\n${line}\n`);
+    expect(run({ verb: 'read', path: 'Outputs/secret.txt' }).text).toBe(`before\n${HIDDEN_LINE}\n`);
+    expect(redactFileText(line)).toBe(HIDDEN_LINE);
+  });
+
+  it.each(['max_tokens: 4000', 'bypass: true', 'the compass = north', 'total=5'])('leaves %s alone', (line) => {
+    write('secret.txt', `${line}\n`);
+    expect(run({ verb: 'read', path: 'Outputs/secret.txt' }).text).toBe(`${line}\n`);
+    expect(redactFileText(line)).toBe(line);
+  });
+
+  it.each(['server.pem', 'id_rsa', 'prod.env'])('never opens %s: its name and size only', (name) => {
+    write(name, 'plain looking words\n');
+    const answer = run({ verb: 'read', path: `Outputs/${name}` }) as unknown as Record<string, unknown>;
+    expect(answer).toMatchObject({ withheld: true, bytes: 20 });
+    expect(answer.text).toBeUndefined();
+    expect(answer.sha256).toBeUndefined();
+    expect(matches('plain looking')).toEqual([]);
+  });
+});

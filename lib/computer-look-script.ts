@@ -5,6 +5,9 @@
  * search for travels as base64 data and is only ever compared or opened. It only reads. It runs as the computer's own user, never root, and keeps to the home folder:
  * hidden files and folders (the agent's settings and keys, the browser's profile with its sign-ins) are never listed, read or searched, and a link that leads out of
  * the home folder or into a hidden one is refused. It travels with the command, so computers made before it need no new image.
+ *
+ * Passwords and keys are taken out HERE, on whole lines of the whole file, before anything is cut into a page or a match: a filter that only sees the cut piece can
+ * miss the words that mark a secret. A file that is a key by its name is never opened. Orbit filters what comes back once more (lib/computer-redact).
  */
 
 export type LookAsk =
@@ -13,7 +16,7 @@ export type LookAsk =
   | { verb: 'read'; path: string; offset?: number }
   | { verb: 'search'; query: string; path?: string };
 
-export const LOOK_SCRIPT = String.raw`import base64, glob, hashlib, json, os, shutil, stat, subprocess, sys, time, wave
+export const LOOK_SCRIPT = String.raw`import base64, glob, hashlib, json, os, re, shutil, stat, subprocess, sys, time, wave
 
 ask = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
 HOME = os.path.realpath(os.environ.get('HOME') or '/home/node')
@@ -22,6 +25,67 @@ UNTIL = time.time() + 8
 LISTED = 200
 READ_CHARS = 12000
 MATCHES = 40
+LINE_BYTES = 1000000
+HIDDEN = '[a line with a password or key is not shown]'
+TOO_LONG = '[a very long line is not shown]'
+
+# Files whose whole content is a secret: named and sized, never opened
+KEY_FILE = re.compile(r'(?i)(\.(pem|key|p12|pfx|ppk|jks|keystore|kdbx|env)$|^id_(rsa|dsa|ecdsa|ed25519)(?![a-z0-9]))')
+KEY_BEGIN = re.compile(r'-----BEGIN[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----')
+KEY_END = re.compile(r'-----END[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----')
+SECRETS = [re.compile(shape) for shape in (
+    r'(?i)(password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential)(?![a-z0-9])[\w-]*["\']?\s*(:|=>|=)\s*["\']?[^\s"\']',
+    r'(?i)(?<![a-z])(pass|pwd|pin)(?![a-z0-9])["\']?\s*(:|=>|=)\s*["\']?[^\s"\']',
+    r'\bcjt_[A-Za-z0-9_-]+',
+    r'\b(sk|pk|rk)-[A-Za-z0-9_-]{8,}',
+    r'\b(sk|rk)_(live|test)_[A-Za-z0-9]{8,}',
+    r'\bwhsec_[A-Za-z0-9]{8,}',
+    r'\b(ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{8,}',
+    r'\bglpat-[A-Za-z0-9_-]{8,}',
+    r'\bAIza[A-Za-z0-9_-]{20,}',
+    r'\bnpm_[A-Za-z0-9]{20,}',
+    r'\bxox[abprs]-[A-Za-z0-9-]{8,}',
+    r'\bAKIA[0-9A-Z]{12,}',
+    r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}',
+    r'(?i)\b(authorization|proxy-authorization|x-api-key|x-auth-token)["\']?\s*[:=]',
+    r'(?i)\b(cookie|set-cookie)\s*[:=]\s*\S',
+    r'\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+(?!([a-z]+|[A-Z][a-z]+)(?![A-Za-z0-9_~+=]|[./-][A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/=-]+',
+    r'\b[Bb][Aa][Ss][Ii][Cc]\s+(?=[A-Za-z0-9._~+/=-]*(\d|[+=_~])|(?=[A-Za-z0-9._~+/=-]{8})[A-Za-z0-9._~+/=-]*[a-z][A-Z])[A-Za-z0-9._~+/=-]{6,}',
+    r'(?i)(?<![a-z0-9_])--?(password|passwd|token|secret|api-key|apikey|auth)\b[=\s]+\S',
+    r'(?i)(--user|-u)\s+\S+:\S',
+    r'(?i)[a-z][a-z0-9+.-]*://[^\s/@:]+(:[^\s/@]*)?@',
+)]
+
+def judged(handle):
+    """Each line of a file as it may be shown, with the line as it is: (shown, raw). A private key block is hidden from its first line to its last."""
+    in_key = False
+    while True:
+        data = handle.readline(LINE_BYTES)
+        if not data:
+            return
+        long = False
+        while data and not data.endswith(b'\n'):
+            more = handle.readline(LINE_BYTES)
+            if not more:
+                break
+            long = True
+            if KEY_END.search(more.decode('utf-8', 'replace')):
+                in_key = False
+            data = more
+        if long:
+            yield TOO_LONG + '\n', ''
+            continue
+        line = data.decode('utf-8', 'replace')
+        end = '\n' if line.endswith('\n') else ''
+        raw = line[:len(line) - len(end)]
+        begins = KEY_BEGIN.search(raw)
+        if begins or in_key:
+            in_key = not KEY_END.search(raw, begins.end() if begins else 0)
+            yield HIDDEN + end, raw
+        elif any(shape.search(raw) for shape in SECRETS):
+            yield HIDDEN + end, raw
+        else:
+            yield raw + end, raw
 
 def inside(relative):
     real = os.path.realpath(os.path.join(HOME, relative or '.'))
@@ -134,6 +198,9 @@ def read(path, offset):
         if not stat.S_ISREG(info.st_mode):
             return {'missing': True}
         out = {'bytes': info.st_size, 'modifiedAt': int(info.st_mtime)}
+        if KEY_FILE.search(os.path.basename(real)):
+            out['withheld'] = True
+            return out
         length = seconds_of(real, info.st_size)
         if length is not None:
             out['seconds'] = length
@@ -143,12 +210,34 @@ def read(path, offset):
         if b'\0' in head or real.lower().endswith(MEDIA):
             out['binary'] = True
             return out
+        # Positions are counted in the text as it may be shown, and a page ends where a line does
         start = max(0, int(offset or 0))
-        handle.seek(start)
-        data = handle.read(READ_CHARS)
+        handle.seek(0)
+        at = 0
+        took = 0
+        page = []
+        following = None
+        last = ''
+        for shown, _ in judged(handle):
+            if shown.startswith(HIDDEN) and last.startswith(HIDDEN):
+                continue
+            last = shown
+            end = at + len(shown)
+            if end > start:
+                piece = shown[max(0, start - at):]
+                if took + len(piece) > READ_CHARS:
+                    if took:
+                        following = at
+                    else:
+                        page.append(piece[:READ_CHARS])
+                        following = max(at, start) + READ_CHARS
+                    break
+                page.append(piece)
+                took += len(piece)
+            at = end
         out['offset'] = start
-        out['next'] = start + len(data) if start + len(data) < info.st_size else None
-        out['text'] = data.decode('utf-8', 'replace')
+        out['next'] = following
+        out['text'] = ''.join(page)
         return out
 
 def search(query, path):
@@ -159,22 +248,25 @@ def search(query, path):
     state = {'cut': False}
     matches = []
     for full, relative, info in walk(base, state):
-        if info.st_size > 2000000:
+        if info.st_size > 2000000 or KEY_FILE.search(os.path.basename(full)):
             continue
         try:
             with open(full, 'rb') as handle:
-                data = handle.read()
+                if b'\0' in handle.read(8192):
+                    continue
+                handle.seek(0)
+                for number, (shown, raw) in enumerate(judged(handle), 1):
+                    found = raw.lower().find(want)
+                    if found < 0:
+                        continue
+                    text = shown.rstrip('\n')
+                    if text != HIDDEN:
+                        text = text[max(0, found - 100):found + 140]
+                    matches.append({'path': clean(relative), 'line': number, 'text': text})
+                    if len(matches) >= MATCHES:
+                        return {'matches': matches, 'more': True}
         except OSError:
             continue
-        if b'\0' in data[:8192]:
-            continue
-        for number, line in enumerate(data.decode('utf-8', 'replace').split('\n'), 1):
-            at = line.lower().find(want)
-            if at < 0:
-                continue
-            matches.append({'path': clean(relative), 'line': number, 'text': line[max(0, at - 100):at + 140]})
-            if len(matches) >= MATCHES:
-                return {'matches': matches, 'more': True}
     return {'matches': matches, 'more': state['cut']}
 
 def text_of(path):

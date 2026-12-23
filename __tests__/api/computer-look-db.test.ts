@@ -20,7 +20,8 @@ import { createBrick } from '@/lib/brick-create';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { finishJob, giveComputer, startJob } from '@/lib/computer';
 import { holdScreenWrites, readBesideJob, resetScreenHomeForTests, untilScreenWritten } from '@/lib/computer-screen-home';
-import { GET } from '@/app/api/bots/[id]/computer-look/route';
+import { POST } from '@/app/api/bots/[id]/computer-look/route';
+import { LOOKS_A_MINUTE, resetLooksForTests } from '@/lib/computer-look';
 import { saveMeterSettings } from '@/lib/meter';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -45,7 +46,11 @@ async function person(name: string) {
 type Who = { id: string; uuid: string; brickId: string };
 
 async function ask(brickId: string, userId: string, query = '') {
-  const response = await GET(new NextRequest(`http://orbit.test/api/bots/${brickId}/computer-look?userId=${encodeURIComponent(userId)}${query}`), { params: Promise.resolve({ id: brickId }) });
+  const given: Record<string, unknown> = Object.fromEntries(new URLSearchParams(query));
+  if ('isGuest' in given) given.isGuest = given.isGuest === 'true';
+  if ('offset' in given) given.offset = Number(given.offset);
+  const request = new NextRequest(`http://orbit.test/api/bots/${brickId}/computer-look`, { method: 'POST', body: JSON.stringify({ userId, ...given }) });
+  const response = await POST(request, { params: Promise.resolve({ id: brickId }) });
   return { status: response.status, body: await response.json() };
 }
 const look = async (who: Who, query = '') => (await ask(who.brickId, who.uuid, query)).body;
@@ -65,6 +70,7 @@ run('a Brick looks at its own computer, in a real database', () => {
   });
   beforeEach(() => {
     resetScreenHomeForTests();
+    resetLooksForTests();
     home = mkdtempSync(join(tmpdir(), 'look-db-'));
     mkdirSync(join(home, 'Outputs'), { recursive: true });
     mkdirSync(join(home, '.universe'), { recursive: true });
@@ -169,6 +175,73 @@ run('a Brick looks at its own computer, in a real database', () => {
     finish('done');
     await Promise.all([reading, fence]);
     expect(waited).toBe(true);
+  });
+
+  it('a job that ends while the provider is being asked leaves the computer alone: no command after it', async () => {
+    const khalid = await person('gone');
+    const job = await working(khalid);
+    let after = -1;
+    jest.spyOn(provider, 'awake').mockImplementationOnce(async () => {
+      await finishJob(job.id, 'done', minutes(1));
+      after = looks();
+      return true;
+    });
+    const said = await look(khalid, '&view=files');
+    expect(said).toMatchObject({ now: false, notNow: 'asleep' });
+    expect(after).toBeGreaterThanOrEqual(0);
+    expect(looks()).toBe(after);
+  });
+
+  it('one look at a time, and past the limit the record answers with nothing sent', async () => {
+    const khalid = await person('often');
+    await working(khalid);
+    const results = await Promise.all(Array.from({ length: LOOKS_A_MINUTE }, () => look(khalid, '&view=files')));
+    expect(results.every((one) => one.now === true)).toBe(true);
+    const before = looks();
+    expect(await look(khalid, '&view=files')).toMatchObject({ now: false, notNow: 'too_many' });
+    expect(looks()).toBe(before);
+  });
+
+  it('the computer is not put to rest under a look that is running', async () => {
+    const khalid = await person('rest');
+    const job = await working(khalid);
+    const rest = jest.spyOn(provider, 'rest');
+    let finish: (value: string) => void = () => undefined;
+    const reading = readBesideJob(khalid.brickId, () => new Promise<string>((resolve) => { finish = resolve; }));
+    const ending = finishJob(job.id, 'done', minutes(1));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(rest).not.toHaveBeenCalled();
+    finish('done');
+    await Promise.all([reading, ending]);
+    expect(rest).toHaveBeenCalledTimes(1);
+  });
+
+  it('a job ends without waiting for the inventory; the computer rests only after it, and it is kept', async () => {
+    const khalid = await person('later');
+    const job = await working(khalid);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let asked = false;
+    const answer = provider.execAnswer;
+    provider.execAnswer = async (command: string) => {
+      // The inventory is the one look made while a job ends
+      if (command.includes('python3 -I -')) {
+        asked = true;
+        await held;
+      }
+      return answer(command);
+    };
+    const rest = jest.spyOn(provider, 'rest');
+    const ending = finishJob(job.id, 'done', minutes(1));
+    for (let i = 0; i < 100 && !asked; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(asked).toBe(true);
+    expect(rest).not.toHaveBeenCalled();
+    release();
+    await ending;
+    expect(rest).toHaveBeenCalledTimes(1);
+    const row = await prisma.brickComputer.findUniqueOrThrow({ where: { botId: khalid.brickId } });
+    expect(row.filesList).toMatchObject({ inventory: { homeFiles: 2 } });
   });
 
   it('only the owner: another person and a guest get nothing, and nothing is sent', async () => {

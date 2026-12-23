@@ -106,8 +106,10 @@ export function cleanStepLabel(label: string | null | undefined): string | null 
   return letters.length > STEP_LABEL_MAX ? `${letters.slice(0, STEP_LABEL_MAX - 1).join('').trimEnd()}…` : shown;
 }
 
-/** A password or key written as a setting in a file (`password: x`, `API_KEY = "x"`, `"token": "x"`), which the shapes above do not catch outside a command. */
-const NAMED_SECRET = /(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)(?![a-z0-9])[A-Za-z0-9_-]*["']?\s*[:=]\s*["']?[^\s"']{4,}/i;
+/** A password or key written as a setting in a file (`password: x`, `API_KEY = "x"`, `"token": "x"`, `PIN: 4821`), which the shapes above do not catch outside a command. */
+const NAMED_SECRET = /(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential)(?![a-z0-9])[A-Za-z0-9_-]*["']?\s*(?::|=>|=)\s*["']?[^\s"']|(?<![a-z])(?:pass|pwd|pin)(?![a-z0-9])["']?\s*(?::|=>|=)\s*["']?[^\s"']/i;
+/** Keys of services the label shapes above do not name. */
+const MORE_KEYS = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|\bwhsec_[A-Za-z0-9]{8,}|\bglpat-[A-Za-z0-9_-]{8,}|\bAIza[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{20,}/;
 const PRIVATE_KEY_BLOCK = /-----BEGIN[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*?(?:-----END[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|$)/g;
 
 /** What stands in place of a line that is not shown. */
@@ -121,6 +123,6 @@ export function redactFileText(text: string): string {
   return text
     .replace(PRIVATE_KEY_BLOCK, HIDDEN_LINE)
     .split('\n')
-    .map((line) => (SECRET_SHAPES.slice(1).some((shape) => shape.test(line)) || NAMED_SECRET.test(line) || basicCredential(line) ? HIDDEN_LINE : line))
+    .map((line) => (SECRET_SHAPES.slice(1).some((shape) => shape.test(line)) || NAMED_SECRET.test(line) || MORE_KEYS.test(line) || basicCredential(line) ? HIDDEN_LINE : line))
     .join('\n');
 }

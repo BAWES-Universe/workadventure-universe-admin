@@ -178,14 +178,18 @@ export async function readBesideJob<T>(botId: string, run: () => Promise<T>): Pr
   }
 }
 
+/** Waits until the looks at this computer that are running now have ended (at most `maxMs`): a rest sent under one could be woken again by it. */
+export async function untilLooked(botId: string, maxMs: number = WRITE_TIMEOUT_MS + 5_000): Promise<void> {
+  const reads = [...(looking.get(botId) ?? [])];
+  if (reads.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([Promise.allSettled(reads), new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); timer.unref?.(); })]);
+  clearTimeout(timer);
+}
+
 /** Waits until a status write that is running on this computer has ended, and any look at it (at most `maxMs`: a command that hangs is not waited for for ever). */
 export async function untilScreenWritten(botId: string, maxMs: number = WRITE_TIMEOUT_MS + 5_000): Promise<void> {
-  const reads = [...(looking.get(botId) ?? [])];
-  if (reads.length > 0) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([Promise.allSettled(reads), new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); timer.unref?.(); })]);
-    clearTimeout(timer);
-  }
+  await untilLooked(botId, maxMs);
   if (!inFlight.has(botId)) return;
   await new Promise<void>((resolve) => {
     const timer = setTimeout(resolve, maxMs);

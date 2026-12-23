@@ -35,8 +35,8 @@ export interface LookInput {
   offset?: number;
 }
 
-/** Why the computer was not looked at just now: it is asleep, control is changing hands, or it did not answer. */
-export type NotNow = 'asleep' | 'changing_hands' | 'unreachable';
+/** Why the computer was not looked at just now: it is asleep, control is changing hands, it did not answer, or it was looked at too often in the last minute. */
+export type NotNow = 'asleep' | 'changing_hands' | 'unreachable' | 'too_many';
 
 export interface LookedFile {
   path: string;
@@ -72,7 +72,8 @@ export interface LookedJob {
     asked: string | null;
     why: string | null;
     steps: string[];
-    notes: string[];
+    /** How many messages the person sent the job while it worked. Their words are not repeated: one can be a code or a password. */
+    messages: number;
     pages: { site: string; page: string; times: number; failed: boolean; by: string }[];
     sent: { site: string; page: string; times: number; by: string }[];
     wentOut: ReportEffect[];
@@ -89,7 +90,7 @@ export interface Look {
   notNow: NotNow | null;
   inventory?: Inventory | null;
   files?: LookedFiles;
-  file?: { path: string; missing?: boolean; folder?: boolean; binary?: boolean; bytes?: number; modifiedAt?: string; seconds?: number; sha256?: string; text?: string; offset?: number; next?: number | null };
+  file?: { path: string; missing?: boolean; folder?: boolean; binary?: boolean; withheld?: boolean; bytes?: number; modifiedAt?: string; seconds?: number; sha256?: string; text?: string; offset?: number; next?: number | null };
   matches?: { path: string; line: number; text: string }[];
   matchesMore?: boolean;
   jobs?: LookedJob[];
@@ -115,8 +116,44 @@ const FILES_SHOWN = 200;
 const STEPS_MAX = 30;
 const PAGES_MAX = 30;
 
+/** A look uses the computer the person's job runs on: one at a time for a Brick, and no more than this many a minute (past it, the record answers). */
+export const LOOKS_A_MINUTE = 30;
+const lookTimes = new Map<string, number[]>();
+const lookLine = new Map<string, Promise<unknown>>();
+
+function oneAtATime<T>(botId: string, run: () => Promise<T>): Promise<T> {
+  const next = (lookLine.get(botId) ?? Promise.resolve()).then(run, run);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  lookLine.set(botId, settled);
+  void settled.then(() => {
+    if (lookLine.get(botId) === settled) lookLine.delete(botId);
+  });
+  return next;
+}
+
+function withinLimit(botId: string, now: number = Date.now()): boolean {
+  const recent = (lookTimes.get(botId) ?? []).filter((at) => now - at < 60_000);
+  const allowed = recent.length < LOOKS_A_MINUTE;
+  if (allowed) recent.push(now);
+  lookTimes.set(botId, recent);
+  return allowed;
+}
+
+/** For tests. */
+export function resetLooksForTests(): void {
+  lookTimes.clear();
+  lookLine.clear();
+}
+
 /** Runs one look on the computer itself, only while a job holds it awake. */
-async function lookNow(botId: string, ask: LookAsk): Promise<Record<string, unknown> | NotNow> {
+function lookNow(botId: string, ask: LookAsk): Promise<Record<string, unknown> | NotNow> {
+  return oneAtATime(botId, async () => (withinLimit(botId) ? lookOnce(botId, ask) : 'too_many'));
+}
+
+async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unknown> | NotNow> {
   const row = await prisma.brickComputer.findUnique({ where: { botId } });
   const provider = providerFor(row);
   if (!row?.providerRef || !provider || !row.enabled || row.machine !== 'working') return 'asleep';
@@ -128,8 +165,18 @@ async function lookNow(botId: string, ask: LookAsk): Promise<Record<string, unkn
     // A command wakes a sleeping machine, so the provider is asked first (this never wakes one)
     const awake = provider.awakeOnce ? await provider.awakeOnce(ref, AWAKE_TIMEOUT_MS) : await provider.awake(ref);
     if (!awake) return 'asleep';
-    const done = await readBesideJob(botId, () => provider.exec(ref, lookCommand(ask), { timeoutMs: LOOK_TIMEOUT_MS }));
-    if (!done) return 'changing_hands';
+    let gone: NotNow | null = null;
+    const done = await readBesideJob(botId, async () => {
+      // Read again right before the command: the job may have ended, the machine gone to rest or control started to move while the provider was asked
+      const [still, holding] = await Promise.all([
+        prisma.brickComputer.findUnique({ where: { botId } }),
+        prisma.computerJob.count({ where: { botId, status: { in: HOLDING } } }),
+      ]);
+      if (still?.controlState === 'fencing' || still?.controlState === 'returning') gone = 'changing_hands';
+      else if (!still || still.providerRef !== ref || !still.enabled || still.machine !== 'working' || holding === 0) gone = 'asleep';
+      return gone ? null : provider.exec(ref, lookCommand(ask), { timeoutMs: LOOK_TIMEOUT_MS });
+    });
+    if (!done) return gone ?? 'changing_hands';
     if (done.exitCode !== 0 || done.truncated) return 'unreachable';
     return parseLookAnswer(done.stdout) ?? 'unreachable';
   } catch (error) {
@@ -224,10 +271,11 @@ async function jobsOf(botId: string, personId: string, full: boolean, query: str
       made: files.slice(0, 20),
     };
     if (full) {
-      const [steps, notes, visits] = await Promise.all([
+      const [steps, messages, visits] = await Promise.all([
         stepsOf(row.id),
-        prisma.computerJobNote.findMany({ where: { jobId: row.id }, orderBy: { seq: 'asc' }, take: 20, select: { text: true } }),
-        prisma.computerJobVisit.findMany({ where: { jobId: row.id, kind: { in: ['visit', 'post'] } }, orderBy: [{ at: 'desc' }, { id: 'desc' }], take: PAGES_MAX * 2 }),
+        prisma.computerJobNote.count({ where: { jobId: row.id } }),
+        // Sites the person opened themselves while they had control are theirs: not told
+        prisma.computerJobVisit.findMany({ where: { jobId: row.id, kind: { in: ['visit', 'post'] }, by: { not: 'person' } }, orderBy: [{ at: 'desc' }, { id: 'desc' }], take: PAGES_MAX * 2 }),
       ]);
       const places = (kind: string) =>
         visits
@@ -239,7 +287,7 @@ async function jobsOf(botId: string, personId: string, full: boolean, query: str
         asked: live && row.brief ? clip(redactFileText(row.brief), 1500) : null,
         why: facts?.get(row.id)?.why ?? null,
         steps: steps.slice(-STEPS_MAX).map((step) => step.label),
-        notes: notes.map((note) => clip(redactFileText(note.text), 300)),
+        messages,
         pages: places('visit'),
         sent: places('post').map(({ site, page, times, by }) => ({ site, page, times, by })),
         wentOut: effectsOf(row),
@@ -291,6 +339,7 @@ export async function lookAtComputer(botId: string, personId: string, input: Loo
           ...(typeof live.seconds === 'number' ? { seconds: live.seconds } : {}),
           ...(typeof live.sha256 === 'string' && /^[0-9a-f]{64}$/.test(live.sha256) ? { sha256: live.sha256 } : {}),
           ...(live.binary === true ? { binary: true } : {}),
+          ...(live.withheld === true ? { withheld: true } : {}),
           ...(typeof live.text === 'string' ? { text: redactFileText(live.text), offset: typeof live.offset === 'number' ? live.offset : 0, next: typeof live.next === 'number' ? live.next : null } : {}),
         };
       }
