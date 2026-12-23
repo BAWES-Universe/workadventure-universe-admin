@@ -19,6 +19,7 @@ let patchAnswer: { ok: boolean; body: unknown };
 let holdList = false;
 let checkAnswer: { ok: boolean; body: unknown };
 let matchesAnswer: unknown;
+let liveAnswer: unknown;
 const push = jest.fn();
 
 jest.mock('@/lib/client-auth', () => ({
@@ -29,6 +30,7 @@ jest.mock('@/lib/client-auth', () => ({
     if (url === '/api/admin/voice-providers' && method === 'GET') return holdList ? new Promise(() => {}) : answer(true, { providers });
     if (url.split('?')[0].endsWith('/voices')) return (holdVoices ?? Promise.resolve()).then(() => answer(voicesAnswer.ok, voicesAnswer.body, voicesAnswer.status));
     if (url.endsWith('/matches')) return answer(true, matchesAnswer);
+    if (url === '/api/admin/voice-live') return answer(true, liveAnswer);
     if (method === 'PATCH') return answer(patchAnswer.ok, patchAnswer.body);
     if (url === '/api/admin/voice-providers/check') return answer(checkAnswer.ok, checkAnswer.body);
     if (url === '/api/admin/voice-providers' && method === 'POST') return answer(true, { provider: {} }, 201);
@@ -66,6 +68,7 @@ beforeEach(() => {
   holdList = false;
   checkAnswer = { ok: true, body: { ok: true } };
   matchesAnswer = {};
+  liveAnswer = {};
   push.mockReset();
 });
 
@@ -185,6 +188,37 @@ describe('the Voice part', () => {
     expect(listen.textContent).toContain('1 Brick listens with Deepgram. While it’s off, it listens with Soniox. Turn Deepgram on again and it listens with it again.');
   });
 
+});
+
+describe('Universe AI talks live with (item 65)', () => {
+  it('adds an empty row, and a live voice with no price set can\u2019t be picked', async () => {
+    liveAnswer = { live: null, needsDefaults: false, options: [{ providerId: 'v-xai', adapter: 'xai', name: 'xAI', problem: null, models: [{ id: 'grok-voice-latest', label: 'Grok Voice', price: null }] }] };
+    render(<VoiceSection />);
+    const row = await screen.findByTestId('default-live');
+    expect(row.textContent).toContain('Universe AI talks live with');
+    expect(row.textContent).toContain('Nothing yet');
+    expect(row.textContent).toContain('One voice that listens and speaks. If you pick one, it takes over from the two above.');
+    fireEvent.click(within(row).getByRole('button', { name: 'Choose' }));
+    const sheet = await screen.findByRole('dialog');
+    const card = within(sheet).getByRole('radio', { name: /Grok Voice/ });
+    expect(card.textContent).toContain('Price not set, so it can\u2019t be picked yet.');
+    expect(card.hasAttribute('disabled')).toBe(true);
+    expect(within(sheet).getByRole('button', { name: 'Save' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('shows the price before picking, saves the voice, and can stop using it', async () => {
+    liveAnswer = { live: null, needsDefaults: false, options: [{ providerId: 'v-xai', adapter: 'xai', name: 'xAI', problem: null, models: [{ id: 'grok-voice-latest', label: 'Grok Voice', price: 'The price on file' }] }] };
+    render(<VoiceSection />);
+    fireEvent.click(within(await screen.findByTestId('default-live')).getByRole('button', { name: 'Choose' }));
+    const sheet = await screen.findByRole('dialog');
+    expect(within(sheet).getByRole('radio', { name: /Grok Voice/ }).textContent).toContain('The price on file');
+    fireEvent.click(within(sheet).getByRole('radio', { name: /Grok Voice/ }));
+    fireEvent.click(await within(sheet).findByRole('radio', { name: /Aria/ }));
+    expect(sheet.textContent).toContain('Bricks on Soniox and ElevenLabs talk live with it, in this voice.');
+    expect(calls.some((call) => call.url === '/api/admin/voice-providers/v-xai/voices?part=talk')).toBe(true);
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(calls.find((call) => call.method === 'PUT')?.body).toEqual({ providerId: 'v-xai', model: 'grok-voice-latest', voiceId: 'aria' }));
+  });
 });
 
 describe('Change what Universe AI listens with', () => {

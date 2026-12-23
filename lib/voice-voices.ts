@@ -631,3 +631,16 @@ export async function matchVoices(providerId: string): Promise<MatchVoice[]> {
     return [{ voiceId: voice.voiceId, name: voice.name, description: voice.description, languages: voice.languages, ...(voice.gender ? { gender: voice.gender } : {}), ...(everyLanguage ? { everyLanguage } : {}), previewUrl, model }];
   });
 }
+
+/** A server provider's talking voices (item 65), from its company's free list or the catalog. No provider row needs to speak. */
+export async function talkVoices(providerId: string): Promise<ServerVoiceChoice[]> {
+  const provider = await prisma.voiceProvider.findUnique({ where: { id: providerId } });
+  if (!provider || provider.ownerId !== null || !voiceKeyCompanyInfo(provider.adapter)?.jobs.talk) throw new VoiceListRefused('That company doesn’t talk live.', 404);
+  return (await listedFor(provider, 'talk')).map((voice) => ({
+    voiceId: voice.voiceId,
+    name: voice.name,
+    description: voice.description,
+    languages: voice.languages,
+    previewUrl: !voice.preview || voice.previewNeedsKey ? null : voice.preview,
+  }));
+}

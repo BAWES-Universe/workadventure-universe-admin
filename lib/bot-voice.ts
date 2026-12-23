@@ -9,6 +9,7 @@ import { fixedVoiceModel, modelDoes, talksLive, voicesTiedToModels } from '@/lib
 import { lendModelId, readLendModels } from '@/lib/voice-keys';
 import { isOwnSpeechAdapter } from '@/lib/voice-own-server';
 import { offMatchFor, type OffMatch } from '@/lib/voice-off-matches';
+import { talkingLive } from '@/lib/voice-live-choice';
 import { claimVoiceKeyTry, healthOf, tryIsDue } from '@/lib/voice-key-health';
 import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits, servedVoiceLimits } from '@/lib/voice-limits';
@@ -502,7 +503,9 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
   // company a super admin turned off borrows what Universe AI uses now until it is on again
   const speaker = providers.get(parsed.data.speech.providerId);
   const match = speaker && speaker.ownerId === null && !speaker.enabled ? await offMatchFor(speaker.id, botId) : undefined;
-  const profile = borrowUniverseAi(followUniverseAi(parsed.data, providers), providers, match);
+  const apart = borrowUniverseAi(followUniverseAi(parsed.data, providers), providers, match);
+  // Universe AI's live voice, when a super admin picked one, takes over from its two defaults (item 65)
+  const profile = (await talkingLive(apart, providers)) ?? apart;
   if (profileProblem(profile, providers, lent)) return result('provider', revision.number);
   if (!options.ignoreKeyHealth) {
     const ids = [...new Set([profile.recognition.providerId, profile.speech.providerId])];
