@@ -1463,6 +1463,9 @@ model BrickWake {
   awayUntil    DateTime? @map("away_until")
   // The day's most is used up (or the App use Limits stopped it): nothing wakes it until then
   restingUntil DateTime? @map("resting_until")
+  // There was a time it was on and could not hear (the day's paid events used up, or the provider would not subscribe it):
+  // it looks once when it can again
+  unheard      Boolean   @default(false)
   createdAt    DateTime  @default(now()) @map("created_at")
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
@@ -1473,12 +1476,15 @@ model BrickWake {
 }
 
 // Every App event taken, by the sender's own message id, so one sent twice does nothing. Kept a day: an older copy is
-// already refused by its signed time.
+// already refused by its signed time, and a day is what the most paid events of a watch are counted over.
 model AppEventReceipt {
   id         String   @id @db.VarChar(255)
   receivedAt DateTime @default(now()) @map("received_at")
+  // The watch it was charged for as App use; empty when nothing was charged
+  itemId     String?  @map("item_id")
 
   @@index([receivedAt])
+  @@index([itemId, receivedAt])
   @@map("app_event_receipts")
 }
 

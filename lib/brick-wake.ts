@@ -6,7 +6,9 @@ import { ownsBrick } from '@/lib/brick';
 import { connectedState } from '@/lib/app-connections';
 import { getAdapter, type TriggerType } from '@/lib/app-adapter';
 import { appEventsUrl, ensureEventAddress } from '@/lib/app-events/secret';
-import { resolveOnApp } from '@/lib/provider-apps/resolve';
+import { capExemptConnection, resolveOnApp } from '@/lib/provider-apps/resolve';
+import { appUseHasRoom } from '@/lib/app-use-cap';
+import { TRIGGER_EVENT_MICROS } from '@/lib/composio-rates';
 import { firstDue, isTimeZone, ownZone, readCadence, repeatMinutes } from '@/lib/brick-item-time';
 import { viewOf, type ItemView } from '@/lib/brick-items';
 
@@ -21,9 +23,11 @@ import { viewOf, type ItemView } from '@/lib/brick-items';
  * may. Waking grants nothing, and nothing the App sent is ever kept or shown to the Brick.
  *
  * One rule keeps the provider in step (`reconcileWake`): a subscription exists only while the watch can be woken. Paused,
- * done, deleted, a Brick that is off, an App taken off the Brick or signed out: no subscription. A watch resting after the
- * day's most keeps it until the first thing arrives: that one is noted, the subscription ends (so nothing more is delivered
- * or charged), and one look follows the rest. A rest in which nothing arrived is followed by no look.
+ * done, deleted, a Brick that is off, an App taken off the Brick, switched off or signed out, or App use Limits with no room:
+ * no subscription. Nor while something that arrived waits to be looked at (that look reads all that is new; the run that
+ * takes it listens again), and never once the owner's most a day of events has been charged in the last day. A watch resting
+ * after the day's most runs, with paid events left, keeps it until the first thing arrives and looks once after the rest; a
+ * rest in which nothing could be heard is also followed by one look.
  */
 
 const WAITING_FOR_MAX = 300;
@@ -43,7 +47,7 @@ export interface WakeApp {
   may: { heading: WakeHeading; setting: WakeSetting; stricter: boolean }[];
 }
 
-export type WakeRefused = { ok: false; status: 400 | 404 | 409 | 422 | 502; error: string; code?: 'off' | 'too_many' | 'too_often' | 'needs_limit' | 'unavailable' | 'not_at_once' | 'try_again'; limit?: number };
+export type WakeRefused = { ok: false; status: 400 | 404 | 409 | 422 | 502; error: string; code?: 'off' | 'too_many' | 'too_often' | 'needs_limit' | 'unavailable' | 'not_at_once' | 'no_room' | 'try_again'; limit?: number };
 
 const setting = (value: string): WakeSetting => (value === 'rightAway' || value === 'off' ? value : 'asksFirst');
 
@@ -205,9 +209,10 @@ export async function createWake(ownerId: string, botId: string, input: NewWakeI
   if (atOnce) {
     const state = await reconcileWake(made.id, now);
     // Nothing is left behind that would look as if it were watching
-    if (made.fresh && (state === 'failed' || state === 'not_at_once')) {
+    if (made.fresh && (state === 'failed' || state === 'not_at_once' || state === 'no_room')) {
       await dropSubscription(made.id);
       await prisma.brickItem.delete({ where: { id: made.id } });
+      if (state === 'no_room') return { ok: false, status: 422, code: 'no_room', error: 'App use is used up for now, so nothing would tell this Brick' };
       return state === 'not_at_once' ? { ok: false, status: 422, code: 'not_at_once', error: 'That App cannot tell us at once' } : tryAgain;
     }
   }
@@ -228,21 +233,46 @@ export async function setWakeMax(ownerId: string, botId: string, itemId: string,
   return { ok: true, item: viewOf(fresh) };
 }
 
+const DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * One at a time for each account at the provider. A subscription is shared by every watch of one account on one event, so
+ * making one, ending one, judging one unknown and taking what it sends never overlap. `work` uses only `tx`.
+ */
+export function withAccountLock<T>(accountId: string, work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`app-events:${accountId}`}))`;
+      return work(tx);
+    },
+    // Long enough for a call to the provider with its own waits
+    { maxWait: 10_000, timeout: 120_000 },
+  );
+}
+
+/** Whether as many events as the owner's most a day have been charged for this watch in the last day. */
+export async function paidOut(db: Prisma.TransactionClient | typeof prisma, itemId: string, maxPerDay: number | null, now: Date): Promise<boolean> {
+  return maxPerDay !== null && (await db.appEventReceipt.count({ where: { itemId, receivedAt: { gt: new Date(now.getTime() - DAY) } } })) >= maxPerDay;
+}
+
 /** Ends this watch's subscription, unless another watch shares it (one account, one event, one subscription). */
 async function dropSubscription(itemId: string): Promise<boolean> {
   const wake = await prisma.brickWake.findUnique({ where: { itemId } });
-  if (!wake?.triggerId) return true;
-  const shared = await prisma.brickWake.count({ where: { triggerId: wake.triggerId, itemId: { not: itemId } } });
-  if (shared === 0) {
-    try {
-      await getAdapter()?.triggers?.remove(wake.triggerId);
-    } catch (error) {
-      console.error('[BrickWake] Could not end an event subscription; tried again later:', error instanceof Error ? error.message : 'unknown');
-      return false;
+  const triggerId = wake?.triggerId;
+  if (!triggerId) return true;
+  return withAccountLock(wake.accountId ?? triggerId, async (tx) => {
+    const shared = await tx.brickWake.count({ where: { triggerId, itemId: { not: itemId } } });
+    if (shared === 0) {
+      try {
+        await getAdapter()?.triggers?.remove(triggerId);
+      } catch (error) {
+        console.error('[BrickWake] Could not end an event subscription; tried again later:', error instanceof Error ? error.message : 'unknown');
+        return false;
+      }
     }
-  }
-  await prisma.brickWake.updateMany({ where: { itemId, triggerId: wake.triggerId }, data: { triggerId: null, accountId: null } });
-  return true;
+    await tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { triggerId: null, accountId: null } });
+    return true;
+  });
 }
 
 /** Makes the watch due now, once. A run already due or waiting for usage is left as it is. */
@@ -250,7 +280,7 @@ export async function dueNow(tx: Prisma.TransactionClient | typeof prisma, itemI
   await tx.brickItem.updateMany({ where: { id: itemId, state: 'on', nextDueAt: null }, data: { nextDueAt: now } });
 }
 
-export type WakeState = 'gone' | 'idle' | 'listening' | 'not_at_once' | 'failed';
+export type WakeState = 'gone' | 'idle' | 'listening' | 'no_room' | 'not_at_once' | 'failed';
 
 /** Puts the provider's subscription, and what the watch knows of being away or resting, in step with how things are now. */
 export async function reconcileWake(itemId: string, now: Date = new Date()): Promise<WakeState> {
@@ -284,35 +314,68 @@ export async function reconcileWake(itemId: string, now: Date = new Date()): Pro
   const resting = wake.restingUntil !== null && wake.restingUntil > now;
   if (on && lostAt && !wake.awaySince) await prisma.brickWake.update({ where: { itemId }, data: { awaySince: lostAt, awayUntil: null } });
 
-  const want = on && !(resting && wake.arrivedAt !== null) && appOn && usable(grant) && account !== null;
+  const spent = on && (await paidOut(prisma, itemId, wake.maxPerDay, now));
+  // With its paid events used up it cannot hear; a watch switched off owes no look for that
+  const unheard = on ? wake.unheard || spent : false;
+  if (unheard !== wake.unheard) await prisma.brickWake.update({ where: { itemId }, data: { unheard } });
+
+  const able = on && appOn && usable(grant) && account !== null;
+  let arrivedAt = wake.arrivedAt;
+  if (able) {
+    // Back after being away: nothing was heard meanwhile, so it looks once. A rest that ended with something noted during it,
+    // or in which nothing could be heard, gets that one look too
+    const back = wake.awaySince !== null && wake.awayUntil === null;
+    const rested = wake.restingUntil !== null && !resting;
+    const hearsAgain = unheard && !spent && !resting;
+    if (back || rested || hearsAgain) {
+      const look = back || hearsAgain || arrivedAt !== null;
+      if (look) arrivedAt ??= now;
+      await prisma.brickWake.update({ where: { itemId }, data: { ...(back ? { awayUntil: now } : {}), ...(rested ? { restingUntil: null } : {}), ...(look ? { arrivedAt } : {}), ...(hearsAgain ? { unheard: false } : {}) } });
+    }
+    // Whatever waits to be looked at is due, unless it rests
+    if (arrivedAt && !resting) await dueNow(prisma, itemId, now);
+  }
+
+  // Each event is paid for: with no room for one, nothing is asked to send
+  const room = able && (capExemptConnection(grant.connection!.connectKind) || (await appUseHasRoom(item.ownerId, TRIGGER_EVENT_MICROS, now)));
+  const want = able && room && arrivedAt === null && !spent;
   // Signing in again makes a new account at the provider, and a subscription stays on the one it was made on
   if (wake.triggerId && (!want || wake.accountId !== account!.accountId) && !(await dropSubscription(itemId))) return 'failed';
-  if (!want) return 'idle';
+  if (!want) return able && !room ? 'no_room' : 'idle';
 
-  const current = await prisma.brickWake.findUniqueOrThrow({ where: { itemId } });
-  if (!current.triggerId) {
-    const triggers = getAdapter()?.triggers;
-    if (!triggers) return 'failed';
-    let made: { triggerId: string; atOnce: boolean };
-    try {
-      made = await triggers.create({ event: wake.event, person: item.ownerId, providerAccountId: account!.accountId });
-    } catch (error) {
-      console.error('[BrickWake] Could not subscribe to an App’s events; tried again later:', error instanceof Error ? error.message : 'unknown');
-      return 'failed';
-    }
-    await prisma.brickWake.update({ where: { itemId }, data: { triggerId: made.triggerId, accountId: account!.accountId } });
-    if (!made.atOnce) return 'not_at_once';
+  const event = wake.event;
+  try {
+    // Made and kept under the account's lock: another watch ending the same subscription sees this one holds it
+    return await withAccountLock(account!.accountId, async (tx): Promise<WakeState> => {
+      const current = await tx.brickWake.findUnique({ where: { itemId } });
+      if (!current) return 'gone';
+      if (current.triggerId) return 'listening';
+      if (current.arrivedAt) return 'idle';
+      const triggers = getAdapter()?.triggers;
+      if (!triggers) return 'failed';
+      let made: { triggerId: string; atOnce: boolean };
+      try {
+        made = await triggers.create({ event, person: item.ownerId, providerAccountId: account!.accountId });
+      } catch (error) {
+        console.error('[BrickWake] Could not subscribe to an App’s events; tried again later:', error instanceof Error ? error.message : 'unknown');
+        await tx.brickWake.update({ where: { itemId }, data: { unheard: true } });
+        return 'failed';
+      }
+      await tx.brickWake.update({ where: { itemId }, data: { triggerId: made.triggerId, accountId: account!.accountId } });
+      return made.atOnce ? 'listening' : 'not_at_once';
+    });
+  } catch (error) {
+    console.error('[BrickWake] Could not keep an event subscription; tried again later:', error instanceof Error ? error.message : 'unknown');
+    return 'failed';
   }
-  // Back after being away: nothing was heard meanwhile, so it looks once. A rest that ended with something noted during it
-  // gets that one look too
-  const back = current.awaySince !== null && current.awayUntil === null;
-  const rested = current.restingUntil !== null && current.restingUntil <= now;
-  if (back || rested) {
-    const look = back || current.arrivedAt !== null;
-    await prisma.brickWake.update({ where: { itemId }, data: { ...(back ? { awayUntil: now } : {}), ...(rested ? { restingUntil: null } : {}), ...(look ? { arrivedAt: current.arrivedAt ?? now } : {}) } });
-    if (look && !resting) await dueNow(prisma, itemId, now);
+}
+
+/** A watch is sent nothing while something waits to be looked at: once a run has taken it, it listens again. */
+export async function listenAgain(runs: { itemId: string; wake?: unknown }[], now: Date = new Date()): Promise<void> {
+  for (const run of runs) {
+    if (!run.wake) continue;
+    await reconcileWake(run.itemId, now).catch((error) => console.error('[BrickWake] Could not put a watch in step:', error instanceof Error ? error.message : 'unknown'));
   }
-  return 'listening';
 }
 
 const HOUSEKEEPING_BATCH = 50;
@@ -330,6 +393,14 @@ export async function wakeHousekeeping(now: Date = new Date()): Promise<void> {
   housekeeping = true;
   try {
     await prisma.appEventReceipt.deleteMany({ where: { receivedAt: { lt: new Date(now.getTime() - 24 * 60 * 60 * 1000) } } });
+    // Apps a super admin has switched off since they were subscribed to: their subscriptions end
+    const listened = await prisma.$queryRaw<{ toolkit: string }[]>(Prisma.sql`
+      SELECT DISTINCT c."provider_toolkit" AS "toolkit" FROM "brick_wakes" w
+      JOIN "bot_mcp_servers" s ON s."id" = w."server_id"
+      JOIN "app_connections" c ON c."id" = s."connection_id"
+      WHERE w."trigger_id" IS NOT NULL AND c."provider_toolkit" IS NOT NULL`);
+    const off: string[] = [];
+    for (const { toolkit } of listened) if (!(await resolveOnApp(toolkit))) off.push(toolkit);
     const out = await prisma.$queryRaw<{ item_id: string }[]>(Prisma.sql`
       SELECT w."item_id" FROM "brick_wakes" w
       JOIN "brick_items" i ON i."id" = w."item_id"
@@ -338,17 +409,19 @@ export async function wakeHousekeeping(now: Date = new Date()): Promise<void> {
       LEFT JOIN "app_connections" c ON c."id" = s."connection_id"
       WHERE (s."id" IS NULL AND i."state" <> 'done')
         OR (w."trigger_id" IS NOT NULL AND (i."state" <> 'on' OR NOT b."enabled" OR b."deleted_at" IS NOT NULL OR b."owner_id" IS DISTINCT FROM i."owner_id" OR NOT s."enabled"
-              OR c."sign_in_lost_at" IS NOT NULL OR c."provider_account_id" IS DISTINCT FROM w."account_id" OR (w."resting_until" > ${now} AND w."arrived_at" IS NOT NULL)))
-        OR (w."event" IS NOT NULL AND w."trigger_id" IS NULL AND i."state" = 'on' AND i."cadence"->>'type' = 'none' AND b."enabled" AND b."deleted_at" IS NULL AND b."owner_id" = i."owner_id" AND s."enabled"
-              AND c."sign_in_lost_at" IS NULL AND c."provider_confirmed_at" IS NOT NULL AND (w."resting_until" IS NULL OR w."resting_until" <= ${now} OR w."arrived_at" IS NULL))
+              OR c."sign_in_lost_at" IS NOT NULL OR c."provider_account_id" IS DISTINCT FROM w."account_id" OR w."arrived_at" IS NOT NULL OR c."provider_toolkit" = ANY(${off}::text[])))
+        OR (w."event" IS NOT NULL AND i."state" = 'on' AND i."cadence"->>'type' = 'none' AND b."enabled" AND b."deleted_at" IS NULL AND b."owner_id" = i."owner_id" AND s."enabled"
+              AND c."sign_in_lost_at" IS NULL AND c."provider_confirmed_at" IS NOT NULL
+              AND ((w."arrived_at" IS NULL AND (w."trigger_id" IS NULL OR w."resting_until" <= ${now}))
+                OR (w."arrived_at" IS NOT NULL AND i."next_due_at" IS NULL AND (w."resting_until" IS NULL OR w."resting_until" <= ${now}))))
         OR (w."event" IS NOT NULL AND i."state" = 'on' AND c."sign_in_lost_at" IS NOT NULL AND w."away_since" IS NULL)
-        OR (w."event" IS NOT NULL AND i."state" = 'on' AND w."resting_until" <= ${now} AND w."arrived_at" IS NOT NULL AND b."enabled" AND s."enabled" AND c."sign_in_lost_at" IS NULL)
         OR (i."state" = 'deleted')
       ORDER BY random() LIMIT ${HOUSEKEEPING_BATCH}`);
     for (const { item_id: itemId } of out) {
       if (now.getTime() - (failedAt.get(itemId) ?? -TRY_AGAIN_MS) < TRY_AGAIN_MS) continue;
       try {
-        if ((await reconcileWake(itemId, now)) === 'failed') failedAt.set(itemId, now.getTime());
+        const state = await reconcileWake(itemId, now);
+        if (state === 'failed' || state === 'no_room') failedAt.set(itemId, now.getTime());
         else failedAt.delete(itemId);
       } catch (error) {
         failedAt.set(itemId, now.getTime());

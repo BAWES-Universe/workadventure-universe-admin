@@ -3,7 +3,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { z } from 'zod';
 import { ITEM_KINDS, claimWork } from '@/lib/brick-items';
 import { itemsFailed } from '@/lib/brick-item-api';
-import { wakeHousekeeping } from '@/lib/brick-wake';
+import { listenAgain, wakeHousekeeping } from '@/lib/brick-wake';
 
 export const runtime = 'nodejs';
 
@@ -46,7 +46,10 @@ export async function POST(request: NextRequest) {
     if (!parsed.success) return NextResponse.json({ error: 'Invalid input data', details: parsed.error.issues }, { status: 400 });
     // Watches that an App wakes are put in step here (subscriptions, rests, new sign-ins): not waited for
     void wakeHousekeeping().catch((error) => console.error('[BrickWake] Housekeeping failed:', error instanceof Error ? error.message : 'unknown'));
-    return NextResponse.json(await claimWork(new Date(), undefined, undefined, parsed.data.kinds));
+    const work = await claimWork(new Date(), undefined, undefined, parsed.data.kinds);
+    // A woken run has taken what was waiting: its App is listened to again, without holding this answer back
+    void listenAgain(work.runs);
+    return NextResponse.json(work);
   } catch (error) {
     return itemsFailed(error, 'Claiming due runs');
   }

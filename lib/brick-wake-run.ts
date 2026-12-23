@@ -52,3 +52,20 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
     wake: { app: wake.appName, eventName: wake.eventName, arrivedAt: wake.arrivedAt?.toISOString() ?? null, away, restsUntil: restsUntil?.toISOString() ?? null, maxPerDay: wake.maxPerDay },
   };
 }
+
+/**
+ * A woken run that did not get to look (it failed, or was dropped unreported): what it was to look at is still owed, so it is
+ * put back. With `retryAt` the watch is due again then; the most a day still holds it (takeWake).
+ */
+export async function owedAgain(tx: Prisma.TransactionClient, itemId: string, runWake: unknown, retryAt: Date | null): Promise<void> {
+  const run = runWake as RunWake | null | undefined;
+  const arrivedAt = run?.arrivedAt ?? run?.away?.to;
+  if (!run || !arrivedAt) return;
+  const wake = await tx.brickWake.findUnique({ where: { itemId } });
+  if (!wake?.event) return;
+  await tx.brickWake.update({
+    where: { itemId },
+    data: { arrivedAt: new Date(arrivedAt), ...(run.away && !wake.awaySince ? { awaySince: new Date(run.away.from), awayUntil: new Date(run.away.to) } : {}) },
+  });
+  if (retryAt) await tx.brickItem.updateMany({ where: { id: itemId, state: 'on' }, data: { nextDueAt: retryAt } });
+}

@@ -8,7 +8,7 @@ import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
-import { takeWake, type RunWake } from '@/lib/brick-wake-run';
+import { owedAgain, takeWake, type RunWake } from '@/lib/brick-wake-run';
 import { checkpointsOf, historyOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
@@ -663,8 +663,14 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         const nextCadence = change.cadence === undefined ? cadence : readCadence(change.cadence);
         const waitingFor = change.waitingFor === undefined ? row.waitingFor : change.waitingFor;
         const kind = row.kind as ItemKind;
+        // A watch an App wakes as things arrive has no times: giving it some would stop the App from waking it
+        const wake = await tx.brickWake.findUnique({ where: { itemId: row.id }, select: { event: true, appName: true } });
+        const onArrival = Boolean(wake?.event);
+        if (onArrival && change.cadence !== undefined && nextCadence?.type !== 'none') {
+          return { ok: false as const, status: 409 as const, code: 'wrong_state' as const, error: `it runs when something arrives in ${wake!.appName}, so it has no times to change; disconnect it in Goals and tasks and set a watch on times instead` };
+        }
         // A one-off is kept as the instant it means, so a new zone alone moves nothing for it; a time of day or a repeat is read on the zone's clock
-        const rescheduled = change.cadence !== undefined || (change.timeZone !== undefined && nextCadence?.type !== 'once');
+        const rescheduled = !onArrival && (change.cadence !== undefined || (change.timeZone !== undefined && nextCadence?.type !== 'once'));
         if (rescheduled) {
           const problem = cadenceProblem(kind, nextCadence, timeZone, now, limits.shortestRepeat, waitingFor);
           if (problem) return problem;
@@ -941,6 +947,12 @@ async function claimItemReminders(out: ClaimedRun[], now: Date, lease: Date, lim
   }
 }
 
+/**
+ * When a failed look at what arrived is tried again: after the shortest wait between two runs, and once a day from the failure
+ * that tells the person, so it is not lost and does not use up their usage meanwhile.
+ */
+const retryOfWake = (now: Date, failuresInRow: number, tellAt: number, shortestRepeat: number): Date => new Date(now.getTime() + (failuresInRow < tellAt ? shortestRepeat * MINUTE : DAY));
+
 /** A one-off (a single moment, never a goal) has no next time: when its run fails for good it ends, it is never left on with nothing due. */
 function endsOnFailure(item: { kind: string; cadence: Prisma.JsonValue }): boolean {
   return item.kind !== 'goal' && readCadence(item.cadence)?.type === 'once';
@@ -997,6 +1009,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (!stillOn) {
           await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', finishedAt: now } });
+          await owedAgain(tx, run.itemId, run.wake, null);
           return null;
         }
         // And only while its Brick is on: a Brick that is off or deleted is not handed anything. A one-off that was claimed has no next
@@ -1005,6 +1018,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (!bot?.enabled || bot.deletedAt || bot.roomId !== null || bot.ownerId !== item.ownerId) {
           await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', finishedAt: now } });
+          await owedAgain(tx, run.itemId, run.wake, null);
           // (A run that was asked for was extra: the item's own time is not touched)
           if (!run.manual && !run.itemReminder && readCadence(item.cadence)?.type === 'once') await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: now } });
           return null;
@@ -1018,6 +1032,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           // confirmed), told once per row of failures like any other
           const tellAt = item.kind === 'reminder' || item.kind === 'schedule' ? 1 : limits.failuresBeforeTelling;
           const tell = item.failuresInRow + 1 >= tellAt && !item.failureTold;
+          await owedAgain(tx, item.id, run.wake, retryOfWake(now, item.failuresInRow + 1, tellAt, limits.shortestRepeat));
           await tx.brickItem.update({ where: { id: run.itemId }, data: { failuresInRow: { increment: 1 }, lastRunAt: now, ...(tell ? { tellRunId: id, failureNoticeAt: now } : {}), ...(!run.manual && endsOnFailure(item) ? endedOneOff(now) : {}) } });
           if (!tell) return null;
           const owner = await tx.user.findUnique({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
@@ -1432,6 +1447,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     const applied = item.revision === run.revision && (item.state === 'on' || (run.manual && manualMayRun(item)));
     const failuresInRow = report.state === 'failed' ? item.failuresInRow + 1 : 0;
     if (!applied) {
+      if (report.state === 'failed') await owedAgain(tx, item.id, run.wake, null);
       // The one change since the claim was a pause, and the run it stopped had already done its work: a reminder that was sent, or a watch
       // that spoke. Resume would otherwise start the same moment again (a one-off whose time has passed is due now), so it is Done
       // already, with Reopen. Anything else changed in between (new words, a new time) is meant to run again, and stays as it is.
@@ -1461,6 +1477,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // A timeout notice still waiting to be confirmed (failureNoticeAt) is kept when a later run's failure takes the tell over: the notice is
     // then retried until confirmed, instead of being forgotten
     const tellPerson = report.state === 'failed' && failuresInRow >= tellAt && !item.failureTold;
+    if (report.state === 'failed') await owedAgain(tx, item.id, run.wake, retryOfWake(now, failuresInRow, tellAt, limits.shortestRepeat));
     const data: Prisma.BrickItemUpdateInput = { lastRunAt: now, failuresInRow, ...(report.state === 'failed' ? (tellPerson ? { tellRunId: runId, ...(item.failureNoticeAt && !item.failureTold ? {} : { failureNoticeAt: null }) } : {}) : { failureTold: false, tellRunId: null, failureNoticeAt: null }) };
     if (report.progress && kind === 'goal') {
       if (report.progress.statusLine !== undefined) data.statusLine = report.progress.statusLine;

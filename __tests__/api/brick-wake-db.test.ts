@@ -11,22 +11,26 @@ import { NextRequest } from 'next/server';
 const mockUser: { current: { id: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
+// The bot server's routes, without its token
+jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 
 import { prisma } from '@/lib/db';
 import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { createConnection, grantToBrick } from '@/lib/app-connections';
-import { claimDueRuns, finishRun, runReportSchema, listItems } from '@/lib/brick-items';
+import { changeItem, claimDueRuns, finishRun, runReportSchema, listItems } from '@/lib/brick-items';
+import { getBrickLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
-import { reconcileWake, wakeHousekeeping } from '@/lib/brick-wake';
+import { listenAgain, reconcileWake, wakeHousekeeping } from '@/lib/brick-wake';
 import { APP_EVENTS_PATH } from '@/lib/app-events/secret';
 import { MAX_BODY_BYTES } from '@/lib/app-events/signature';
 import { POST as events } from '@/app/api/apps/events/route';
 import { GET as listWake, POST as makeWake } from '@/app/api/bricks/[id]/wake/route';
 import { PATCH as changeWake } from '@/app/api/bricks/[id]/wake/[itemId]/route';
 import { PATCH as tapItem } from '@/app/api/bricks/[id]/items/[itemId]/route';
+import { PATCH as botChangesItem } from '@/app/api/bots/[id]/brick-items/[itemId]/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -109,7 +113,16 @@ async function send(payload: unknown, options: { id?: string; secret?: string; a
 }
 
 const later = (ms: number) => new Date(Date.now() + ms);
-const claim = async (itemId: string, now = new Date()) => (await claimDueRuns(now, 200)).filter((one) => one.itemId === itemId);
+// As the due route does: what was claimed is listened for again
+const claim = async (itemId: string, now = new Date()) => {
+  const runs = await claimDueRuns(now, 200);
+  await listenAgain(runs, now);
+  return runs.filter((one) => one.itemId === itemId);
+};
+/** The subscriptions held for one person's account (other tests' watches are put in step by the same housekeeping). */
+const heard = (who: Who) => [...subscriptions].filter((id) => id.startsWith(`ti_${who.accountId}_`));
+const fail = (claimed: { runId: string; attempt: number }, now = new Date()) => finishRun(claimed.runId, runReportSchema.parse({ attempt: claimed.attempt, state: 'failed', error: 'The App did not answer' }), now);
+const charges = (who: Who) => prisma.meterEvent.count({ where: { personId: who.id, kind: 'app_use' } });
 const finish = (claimed: { runId: string; attempt: number }, now = new Date()) => finishRun(claimed.runId, runReportSchema.parse({ attempt: claimed.attempt, state: 'done', outcome: 'spoke', result: 'Drafted a reply' }), now);
 const itemOf = (id: string) => prisma.brickItem.findUniqueOrThrow({ where: { id }, include: { wake: true } });
 
@@ -256,7 +269,7 @@ run('an App wakes a Brick, in a real database', () => {
     expect(await claim(itemId)).toEqual([]);
   });
 
-  it('stops at the owner’s most a day, and looks once after the rest only if something arrived', async () => {
+  it('stops at the owner’s most a day, and looks once after a rest in which it could not hear', async () => {
     const rana = await person('rana');
     const itemId = (await watch(rana, { maxPerDay: 2 })).body.item.id;
     await wokenOnce(rana, itemId);
@@ -264,28 +277,195 @@ run('an App wakes a Brick, in a real database', () => {
     expect(last.wake).toMatchObject({ maxPerDay: 2, restsUntil: expect.any(String) });
     expect((await itemOf(itemId)).wake!.restingUntil).not.toBeNull();
 
-    // The first thing during the rest is noted and ends the subscription; nothing runs
+    // The day's paid events are used up: nothing is asked to send, and nothing more is charged
+    expect(heard(rana)).toEqual([]);
     await send(message(rana));
-    expect(subscriptions.size).toBe(0);
     expect(await claim(itemId)).toEqual([]);
-    const charged = await prisma.meterEvent.count({ where: { personId: rana.id } });
-    await send(message(rana));
-    expect(await prisma.meterEvent.count({ where: { personId: rana.id } })).toBe(charged);
+    expect(await charges(rana)).toBe(2);
 
     await wakeHousekeeping(later(DAY + MIN));
-    expect(subscriptions.size).toBe(1);
     const [after] = await claim(itemId, later(DAY + MIN));
     expect(after).toBeDefined();
     await finish(after, later(DAY + MIN));
+    expect(heard(rana)).toHaveLength(1);
     expect(await claim(itemId, later(DAY + 2 * MIN))).toEqual([]);
+  });
 
-    // A rest in which nothing arrived is followed by no look
+  it('keeps listening through a rest while paid events are left, and then looks only if something arrived', async () => {
     const sami = await person('sami');
-    const other = (await watch(sami, { maxPerDay: 1 })).body.item.id;
-    await wokenOnce(sami, other);
-    await wakeHousekeeping(later(DAY + MIN));
-    await reconcileWake(other, later(DAY + MIN));
-    expect(await claim(other, later(DAY + MIN))).toEqual([]);
+    const itemId = (await watch(sami, { maxPerDay: 3 })).body.item.id;
+    const rest = () => prisma.brickWake.update({ where: { itemId }, data: { restingUntil: later(60 * MIN) } });
+
+    await rest();
+    await reconcileWake(itemId);
+    expect(heard(sami)).toHaveLength(1);
+    await wakeHousekeeping(later(61 * MIN));
+    expect((await itemOf(itemId)).wake!.restingUntil).toBeNull();
+    expect(await claim(itemId, later(61 * MIN))).toEqual([]);
+
+    // The first thing during a rest is noted, ends the subscription, and is looked at after it
+    await rest();
+    await send(message(sami));
+    await send(message(sami));
+    expect(heard(sami)).toEqual([]);
+    expect(await charges(sami)).toBe(1);
+    expect(await claim(itemId)).toEqual([]);
+    await wakeHousekeeping(later(75 * MIN));
+    expect(await claim(itemId, later(75 * MIN))).toHaveLength(1);
+  });
+
+  it('charges one event while a look waits, and never more in a day than the owner’s most, on the person’s own key too', async () => {
+    for (const [name, connectKind] of [['omid', 'signIn'], ['ola', 'key']] as const) {
+      const who = await person(name);
+      await prisma.appConnection.update({ where: { id: who.connectionId }, data: { connectKind } });
+      const itemId = (await watch(who, { maxPerDay: 2 })).body.item.id;
+      const flood = () => Promise.all(Array.from({ length: 10 }, () => send(message(who))));
+      await flood();
+      expect(await charges(who)).toBe(1);
+      expect(heard(who)).toEqual([]);
+      const [first] = await claim(itemId);
+      expect(heard(who)).toHaveLength(1);
+      await finish(first);
+      await flood();
+      expect(await charges(who)).toBe(2);
+      const [second] = await claim(itemId);
+      await finish(second);
+      expect(heard(who)).toEqual([]);
+      await flood();
+      expect(await charges(who)).toBe(2);
+      expect(await claim(itemId)).toEqual([]);
+    }
+  });
+
+  it('keeps what a failed look was for, tries again after a wait, and once a day after telling the person', async () => {
+    const fadi = await person('fadi');
+    const itemId = (await watch(fadi)).body.item.id;
+    const { shortestRepeat, failuresBeforeTelling } = await getBrickLimits();
+    await send(message(fadi));
+    const arrived = (await itemOf(itemId)).wake!.arrivedAt!;
+    let now = new Date();
+    for (let failure = 1; failure <= failuresBeforeTelling; failure += 1) {
+      const [claimed] = await claim(itemId, now);
+      expect(claimed.wake!.arrivedAt).toBe(arrived.toISOString());
+      const finished = await fail(claimed, now);
+      expect(finished).toMatchObject({ ok: true, tellPerson: failure === failuresBeforeTelling });
+      expect((await itemOf(itemId)).wake!.arrivedAt).toEqual(arrived);
+      await reconcileWake(itemId, now);
+      expect(await claim(itemId, now)).toEqual([]);
+      now = new Date(now.getTime() + (failure < failuresBeforeTelling ? (shortestRepeat + 1) * MIN : DAY + MIN));
+      if (failure < failuresBeforeTelling) continue;
+      expect(await claim(itemId, new Date(now.getTime() - 60 * MIN))).toEqual([]);
+    }
+    const [claimed] = await claim(itemId, now);
+    await finish(claimed, now);
+    expect((await itemOf(itemId)).wake!.arrivedAt).toBeNull();
+  });
+
+  it('keeps what a run that never reported, or was stopped by a change, was to look at', async () => {
+    const jad = await person('jad');
+    const itemId = (await watch(jad)).body.item.id;
+    await send(message(jad));
+    const { longestRun } = await getBrickLimits();
+    let now = new Date();
+    expect(await claim(itemId, now)).toHaveLength(1);
+    // Handed out again until given up
+    for (let attempt = 2; attempt <= 3; attempt += 1) {
+      now = new Date(now.getTime() + (longestRun + 1) * MIN);
+      expect((await claim(itemId, now))[0].attempt).toBe(attempt);
+    }
+    now = new Date(now.getTime() + (longestRun + 1) * MIN);
+    expect(await claim(itemId, now)).toEqual([]);
+    expect((await itemOf(itemId)).wake!.arrivedAt).not.toBeNull();
+    now = new Date(now.getTime() + DAY);
+    const [again] = await claim(itemId, now);
+    expect(again.wake!.arrivedAt).not.toBeNull();
+
+    // Paused while it ran: the failed look is made after Resume
+    mockUser.current = { id: jad.id };
+    const tap = (action: string) => tapItem(json(`/api/bricks/${jad.brickId}/items/${itemId}`, 'PATCH', { action }), params({ id: jad.brickId, itemId }));
+    await tap('pause');
+    await fail(again, now);
+    await tap('resume');
+    expect(await claim(itemId)).toHaveLength(1);
+  });
+
+  it('gives a watch that runs on arrival no times from a chat, and ends its subscription at once when paused there', async () => {
+    const nadia = await person('nadia');
+    const itemId = (await watch(nadia)).body.item.id;
+    const change = (changes: Record<string, unknown>) => changeItem(nadia.brickId, itemId, { userId: nadia.uuid, action: 'change', change: changes });
+    expect(await change({ cadence: { type: 'daily', time: '09:00', days: [0, 1, 2, 3, 4, 5, 6] } })).toMatchObject({ ok: false, status: 409, code: 'wrong_state', error: expect.stringContaining('Shop Inbox') });
+    expect(await change({ words: 'Only tell me about returns.' })).toMatchObject({ ok: true, item: { words: 'Only tell me about returns.', cadence: { type: 'none' } } });
+    expect(await change({ timeZone: 'Europe/Paris' })).toMatchObject({ ok: true, item: { timeZone: 'Europe/Paris', cadence: { type: 'none' } } });
+    expect(heard(nadia)).toHaveLength(1);
+    const bot = (action: string) => botChangesItem(json(`/api/bots/${nadia.brickId}/brick-items/${itemId}`, 'PATCH', { userId: nadia.uuid, action }), params({ id: nadia.brickId, itemId }));
+    expect((await bot('pause')).status).toBe(200);
+    expect(heard(nadia)).toEqual([]);
+    expect((await bot('resume')).status).toBe(200);
+    expect(heard(nadia)).toHaveLength(1);
+  });
+
+  /** The provider has made the subscription but its answer is still on the way. */
+  const heldAnswer = () => {
+    let answer!: () => void;
+    let asked!: () => void;
+    const waiting = new Promise<void>((resolve) => (asked = resolve));
+    const released = new Promise<void>((resolve) => (answer = resolve));
+    triggers.create.mockImplementationOnce(async (input) => {
+      const triggerId = `ti_${input.providerAccountId}_${input.event}`;
+      subscriptions.add(triggerId);
+      asked();
+      await released;
+      return { triggerId, atOnce: true };
+    });
+    return { waiting, answer };
+  };
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+  it('keeps a shared subscription when one watch ends while another is being set up', async () => {
+    const rami = await person('rami');
+    const first = (await watch(rami)).body.item.id;
+    const held = heldAnswer();
+    const second = watch(rami, { words: 'Tell me about returns.' });
+    await held.waiting;
+    mockUser.current = { id: rami.id };
+    const removed = tapItem(json(`/api/bricks/${rami.brickId}/items/${first}`, 'PATCH', { action: 'delete' }), params({ id: rami.brickId, itemId: first }));
+    await pause();
+    held.answer();
+    await Promise.all([second, removed]);
+    expect(heard(rami)).toHaveLength(1);
+    expect((await itemOf((await second).body.item.id)).wake!.triggerId).not.toBeNull();
+  });
+
+  it('does not end a subscription it does not know while one of that account is being set up', async () => {
+    const lama = await person('lama');
+    const held = heldAnswer();
+    const made = watch(lama);
+    await held.waiting;
+    const sent = send(message(lama));
+    await pause();
+    held.answer();
+    await Promise.all([made, sent]);
+    expect(triggers.remove).toHaveBeenCalledTimes(1);
+    expect(await claim((await made).body.item.id)).toHaveLength(1);
+  });
+
+  it('ends the subscription of an App a super admin switched off, when it sends and on the next look', async () => {
+    const boss = await prisma.user.findUniqueOrThrow({ where: { uuid: `boss-${tag}` } });
+    const gmail = (enabled: boolean) => saveReadyMadeApps({ apps: { gmail: { name: 'Gmail', enabled } } }, boss.id);
+    const sent = await person('wael');
+    const quiet = await person('widad');
+    const first = (await watch(sent)).body.item.id;
+    await watch(quiet);
+    await gmail(false);
+    await send(message(sent));
+    expect(heard(sent)).toEqual([]);
+    expect(await charges(sent)).toBe(0);
+    await wakeHousekeeping(later(MIN));
+    expect(heard(quiet)).toEqual([]);
+    await gmail(true);
+    await wakeHousekeeping(later(2 * MIN));
+    expect(heard(sent)).toHaveLength(1);
+    expect(await claim(first)).toEqual([]);
   });
 
   it('lets the owner raise the most a day, which ends the rest', async () => {
@@ -327,20 +507,20 @@ run('an App wakes a Brick, in a real database', () => {
     const tap = (action: string) => tapItem(json(`/api/bricks/${yara.brickId}/items/${itemId}`, 'PATCH', { action }), params({ id: yara.brickId, itemId }));
     const paused = await (await tap('pause')).json();
     expect(paused.item.wake).toMatchObject({ app: 'Shop Inbox' });
-    expect(subscriptions.size).toBe(0);
+    expect(heard(yara)).toEqual([]);
     await tap('resume');
-    expect(subscriptions.size).toBe(1);
+    expect(heard(yara)).toHaveLength(1);
 
     await prisma.bot.update({ where: { id: yara.brickId }, data: { enabled: false } });
     await wakeHousekeeping();
-    expect(subscriptions.size).toBe(0);
+    expect(heard(yara)).toEqual([]);
     await prisma.bot.update({ where: { id: yara.brickId }, data: { enabled: true } });
     await wakeHousekeeping();
-    expect(subscriptions.size).toBe(1);
+    expect(heard(yara)).toHaveLength(1);
 
     await prisma.botMcpServer.delete({ where: { id: yara.grantId } });
     await wakeHousekeeping();
-    expect(subscriptions.size).toBe(0);
+    expect(heard(yara)).toEqual([]);
     expect(await itemOf(itemId)).toMatchObject({ state: 'done', result: 'Shop Inbox was disconnected' });
   });
 
@@ -350,23 +530,41 @@ run('an App wakes a Brick, in a real database', () => {
     const lost = new Date(Date.now() - 20 * MIN);
     await prisma.appConnection.update({ where: { id: zain.connectionId }, data: { signInLostAt: lost } });
     await wakeHousekeeping();
-    expect(subscriptions.size).toBe(0);
+    expect(heard(zain)).toEqual([]);
     await prisma.appConnection.update({ where: { id: zain.connectionId }, data: { signInLostAt: null, providerAccountId: `${zain.accountId}_new` } });
     await wakeHousekeeping(later(MIN));
-    expect([...subscriptions]).toEqual([`ti_${zain.accountId}_new_GMAIL_NEW_MESSAGE`]);
+    // The look is waiting: the run that takes it listens on the new account
     const [claimed] = await claim(itemId, later(2 * MIN));
+    expect(heard(zain)).toEqual([`ti_${zain.accountId}_new_GMAIL_NEW_MESSAGE`]);
     expect(claimed.wake!.away).toEqual({ from: lost.toISOString(), to: expect.any(String) });
     await finish(claimed);
   });
 
-  it('does not wake when the App use Limits are used up', async () => {
+  it('does not wake when the App use Limits are used up, then or after the rest, and listens again once there is room', async () => {
     const huda = await person('huda');
     const itemId = (await watch(huda)).body.item.id;
     const boss = await prisma.user.findUniqueOrThrow({ where: { uuid: `boss-${tag}` } });
-    await saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: 0 }, boss.id);
+    const limit = (micros: number) => saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: micros }, boss.id);
+    const { shortestRepeat } = await getBrickLimits();
+    await limit(0);
     await send(message(huda));
     expect(await claim(itemId)).toEqual([]);
     expect((await itemOf(itemId)).wake!.restingUntil).not.toBeNull();
-    expect(subscriptions.size).toBe(0);
+    expect(heard(huda)).toEqual([]);
+
+    const past = later((shortestRepeat + 1) * MIN);
+    await wakeHousekeeping(past);
+    await reconcileWake(itemId, past);
+    expect(heard(huda)).toEqual([]);
+    expect(await claim(itemId, past)).toEqual([]);
+    expect(await charges(huda)).toBe(0);
+    // Nor is a new watch kept that nothing could tell
+    expect(await watch(huda, { words: 'Another job.' })).toMatchObject({ status: 422, body: { code: 'no_room' } });
+    expect(await prisma.brickItem.count({ where: { ownerId: huda.id } })).toBe(1);
+
+    await limit(1_000_000_000);
+    await reconcileWake(itemId, past);
+    expect(heard(huda)).toHaveLength(1);
+    expect(await claim(itemId, past)).toEqual([]);
   });
 });

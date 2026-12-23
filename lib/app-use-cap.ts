@@ -22,12 +22,14 @@ export type AppUseWritten = RecordedEvent & { stopped?: 'month' | 'person' | 'no
  * 26 Nov rule that own keys are never limited): Universe still pays the small per-use fee, so it is written to the books in full, priced
  * at the own-sign-in rate, and marked (`detail.capExempt`) so the totals below leave it out.
  */
-export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = new Date(), options: { exempt?: boolean } = {}): Promise<AppUseWritten> {
+export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = new Date(), options: { exempt?: boolean; tx?: Tx } = {}): Promise<AppUseWritten> {
   const price = event.costMicros;
   try {
     // A free step, one on the person's own key and one not paid by Universe are written as they are, with no check of the Limits
-    if (options.exempt || price === null || price <= 0 || event.payerKind !== 'universe') return await recordMeterEvent(event);
-    return await countedUnderLock(event, price, now);
+    if (options.exempt || price === null || price <= 0 || event.payerKind !== 'universe') return await recordMeterEvent(event, options.tx);
+    // A caller that records it together with what it is for hands its own transaction
+    if (options.tx) return await countedUnderLock(options.tx, event, price, now);
+    return await prisma.$transaction((tx) => countedUnderLock(tx, event, price, now), { maxWait: 10_000, timeout: 20_000 });
   } catch (error) {
     // The lock or the books did not answer in time (or the write itself failed): the use is held back (nothing was called), never let through unchecked and never a server error
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
@@ -72,15 +74,13 @@ export async function appUseHasRoom(personId: string | null, priceMicros: number
   }
 }
 
-async function countedUnderLock(event: MeterEventInput, price: number, now: Date): Promise<AppUseWritten> {
-  return prisma.$transaction(async (tx) => {
-    // One at a time for everyone: two calls at the same moment cannot both read the same total and both pass
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('app-use:cap'))`;
-    // A call id seen before is a retry: it answers as one, and is never stopped for what it already counted
-    const seen = await tx.meterEvent.findUnique({ where: { eventId: event.eventId }, select: { id: true } });
-    if (seen) return recordMeterEvent(event, tx);
-    const stopped = await stoppedBy(tx, event.personId ?? null, price, now);
-    if (stopped) return { recorded: false, conflict: false, stopped };
-    return recordMeterEvent(event, tx);
-  }, { maxWait: 10_000, timeout: 20_000 });
+async function countedUnderLock(tx: Tx, event: MeterEventInput, price: number, now: Date): Promise<AppUseWritten> {
+  // One at a time for everyone: two calls at the same moment cannot both read the same total and both pass
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('app-use:cap'))`;
+  // A call id seen before is a retry: it answers as one, and is never stopped for what it already counted
+  const seen = await tx.meterEvent.findUnique({ where: { eventId: event.eventId }, select: { id: true } });
+  if (seen) return recordMeterEvent(event, tx);
+  const stopped = await stoppedBy(tx, event.personId ?? null, price, now);
+  if (stopped) return { recorded: false, conflict: false, stopped };
+  return recordMeterEvent(event, tx);
 }
