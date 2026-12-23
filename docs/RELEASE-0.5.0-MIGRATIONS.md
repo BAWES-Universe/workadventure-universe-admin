@@ -147,7 +147,7 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | A stored copy and the deletion of its object | `computer_archives` | `lib/computer-archives.ts` (and `lib/computer-cold.ts`, which marks a proof that failed inside its own claim) | state guards on every update; the copy is taken for deletion (and its wait written down) before its object is touched; the pack-away claim on the Brick's computer |
 | What is left to delete outside for a deleted Brick | `brick_purges`, `bot_file_removals` | `lib/brick-purge.ts`; `lib/brick-files.ts` | one row per Brick / per file (primary key, unique file); retried with a next-try time |
 | A voice note's files at the provider | `voice_note_cleanups` | `lib/voice-note-cleanups.ts` | unique (provider, kind, object), a lease per row |
-| A usage report | `bots_ai_usage` | `app/api/bots/ai-usage/route.ts` | one `report_key` per report, written once |
+| A usage report | `bots_ai_usage` | `app/api/bots/ai-usage/route.ts`, `lib/page-ai/index.ts` | one `report_key` per report, written once; a page’s use is its own row, reserved under the pool lock and only ever marked failed by the request that made it |
 | Extra usage granted; an App use counted | `meter_grants`, `app_uses` | `lib/meter-grants.ts`; `lib/app-uses.ts` | unique grant key; advisory lock per connection and universe |
 
 What an older version can still do to these tables is tested in `__tests__/migrations/upgrade-from-populated-db.test.ts` ("lets an OLDER worker go on writing"):
