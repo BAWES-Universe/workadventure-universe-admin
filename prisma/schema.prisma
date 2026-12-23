@@ -1076,6 +1076,9 @@ model Bot {
   // speaks with (BotVoiceRevision.number); null until one is published.
   voiceEnabled        Boolean  @default(false) @map("voice_enabled")
   voiceRevision       Int?     @map("voice_revision")
+  // "Check who I'm talking to" (decision models): in a group, a spoken line is checked for being meant for this Brick before it is sent.
+  // False = answer everything, as before.
+  voiceSideTalkCheck  Boolean  @default(false) @map("voice_side_talk_check")
   // A Brick its owner deleted (game #1996) waits until `goneAt`, and Undo gives it back before then. While it waits it
   // is off and nobody's to use (the database holds a deleted Brick to `enabled` false, bots_deleted_brick), and
   // `enabledBeforeDelete` is where Undo leaves its switch. All three are null for every other bot, a room bot always.

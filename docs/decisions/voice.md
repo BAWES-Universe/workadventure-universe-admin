@@ -12,18 +12,35 @@ These references document the implementation targets. They do not authorize a pu
 | DeepSeek Flash control | [Model](https://api-docs.deepseek.com/quick_start/pricing), [JSON mode](https://api-docs.deepseek.com/guides/json_mode/), [commercial terms](https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html) | [Privacy policy](https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html). Open Platform §3.3 requires an appropriate basis for end-user processing. Obtain service-specific retention and transfer assurances, and revalidate on changes to the Flash alias. |
 | In-house Decider | [Published weights and Apache 2.0 license](https://huggingface.co/perplexity-ai/pplx-decider-v1.3) | Operate the Decisions-compatible service inside the private network, with no remote inference, external telemetry or body logging. Check its deployment and license obligations separately. |
 
-The super-admin Decisions API uses the existing save, validate, promote and rollback actions at /api/admin/decisions/voice-check. Supply voiceCalibration with the saved setting and leave fallback empty. The super-admin screen shows the current revision numbers. The in-house route ID is in-house-decider-v1.3 and expects an independently operated HTTPS gateway at decider.internal serving the published model under its native name. This change does not deploy that service.
+A super admin adds the model on the Universe AI page under **Decision models** (see `README.md`), and tries it on made-up lines before "Use". No
+live line is ever sent to a model being tried. Your own server takes the https address and key typed there; this change deploys no service. No
+redirects, personal keys, content logging, second route or cross-route retries.
 
-Each model uses a dedicated server-owned provider with an explicit endpoint matching the adapter. No redirects, personal keys, content logging, secondary route, cross-route retries or automatic Candidate traffic. A synthetic validation probes direct and overheard speech. These probes test the adapter and do not establish safety or set thresholds.
+Each Brick has one choice (`PUT /api/bots/:id/voice { sideTalkCheck }`): answer everything, as before, or check who the speaker is talking to. The
+bot server reads it as `sideTalkCheck` from `GET /api/bots/:id/voice/active` and only then calls `POST /api/voice/addressed`.
 
 ## Calibration and timing
 
-The score is the route's estimate from zero to one of whether the speaker addressed the Brick. Native routes return the affirmative value. The JSON control estimates it directly. It is neither transcription confidence nor comparable across models. Each saved voice revision needs its own held-out report reference, clearAt and sendAt operating points and the deadlineMs measured by the voice timing study. At or below clearAt, clear the line. At or above sendAt, send it. The open interval and all failures require private review. No defaults are supplied.
+The score is the route's estimate from zero to one of whether the speaker addressed the Brick. Native routes return the affirmative value. The JSON
+control estimates it directly. It is neither transcription confidence nor comparable across models. The test on made-up lines sets `clearAt`,
+`sendAt` and `deadlineMs` for the model (`lib/decisions/validation.ts`); how sure it must be can then be changed under More. At or below `clearAt`
+the line is cleared. At or above `sendAt` it is sent. Between them, and on every failure, the speaker is asked. These values show the adapter works;
+they are not an accuracy claim, which needs the labelled test set run on the real model.
 
-The bots server sends only line, brickName, people, askedQuestion and secondsSinceReply to POST /api/voice/addressed with its existing service credential. It owns the outer transport cancellation. Orbit counts from request entry against the revision budget, pins the Live generation, and discards stale and late replies. The only voice decision record contains a row ID, revision, outcome, fixed reason, optional score and latency. No subject, job or transcript is created.
+The bots server sends only line, brickName, people, askedQuestion and secondsSinceReply to `POST /api/voice/addressed` with its service credential.
+It owns the outer transport cancellation. Orbit counts from request entry against the revision's budget, pins the Live generation, and discards stale
+and late replies. The only voice decision record contains a row ID, revision, outcome, fixed reason, optional score and latency. No subject, job or
+transcript is created.
 
 ## Spending stop and the decision log
 
-Every call to a voice-check provider is paid: a spoken line while a route is Live, and the two synthetic lines of a Validate. Each is counted and written to the books (a `model_call` on the route `voice-check`, paid by Universe, no price, no person, no Brick, no line) BEFORE it is sent, under one lock (`lib/voice-spend.ts`). Two settings, saved with the other Limits in the meter settings, hold the ceilings: `voiceCallsPerMinute` (a UTC clock minute) and `voiceCallsPerDay` (a UTC day). **No value is supplied.** Empty stops every call (so a route cannot be validated, and a Live route answers `unavailable` with the log reason `limit`), and 0 pauses it. A call that is counted and then not sent stays counted. A burst across a minute change can use two minutes' worth.
+Every call to a voice-check provider is paid. Before a spoken line is sent, under one lock (`lib/voice-spend.ts`), its most possible cost is
+reserved against the one monthly amount (see `README.md`), it is counted against the calls a minute, and it is written to the books (a `model_call`
+on the route `voice-check`, paid by Universe, no person, no Brick, no line). The amount is settled to the company's charge afterwards. No monthly
+amount typed: nothing is sent.
+
+Calls a minute (`voiceCallsPerMinute`, a UTC clock minute) is 600 unless another number is saved: 10 requests a second, Perplexity's documented
+limit for this endpoint (https://docs.perplexity.ai/docs/decisions/decisions). 0 stops every call. A burst across a minute change can use two
+minutes' worth. There is no daily count: the monthly amount bounds the spend.
 
 `voice_decision_logs` has a `created_at` and an index on it. `voiceLogKeepDays` (empty keeps every row) is how many days a row is kept; an hourly timer in Orbit takes the older ones (`lib/voice-sweep.ts`). **No window is supplied.** The rows hold no person or line.

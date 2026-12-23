@@ -55,6 +55,7 @@ const fakeDb = () => {
     },
     appSetting: { findUnique: async () => (savedVoiceLimits ? { value: savedVoiceLimits } : null) },
     voiceKeyUsage: { findMany: async () => usage },
+    decisionSlot: { findUnique: async () => null },
     botVoiceDraft: {
       findUnique: async () => draft,
       upsert: async ({ create, update }: { create: Row; update: Row }) => (draft = { ...(draft ?? create), ...update, updatedAt: new Date('2026-10-30T12:00:00Z') }),
@@ -120,7 +121,7 @@ const asGame = { Authorization: 'Bearer service-secret' };
 
 beforeEach(() => {
   process.env.BOT_SERVICE_TOKEN = 'service-secret';
-  bot = { id: 'bot-1', createdById: 'u-maker', roomId: 'room-1', voiceEnabled: false, voiceRevision: null };
+  bot = { id: 'bot-1', createdById: 'u-maker', roomId: 'room-1', voiceEnabled: false, voiceRevision: null, voiceSideTalkCheck: false };
   universe = { allowVoiceBots: true };
   draft = null;
   revisions = [];
@@ -160,6 +161,32 @@ describe('who may', () => {
   });
 });
 
+describe('who the speaker is talking to', () => {
+  const live = () => Object.assign(prisma, {
+    decisionSlot: { findUnique: async () => ({ liveRevisionId: 'rev' }) },
+    decisionRevision: { findUnique: async () => ({ providerId: 'conn' }) },
+    decisionConnection: { findUnique: async () => ({ company: 'typesafe', url: 'https://api.typesafe.ai/v1/systems/run' }) },
+  });
+
+  it('starts at answering everything, and the check cannot be chosen while none is in use', async () => {
+    expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ check: false, company: null });
+    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBeFalsy();
+    const refused = await call(putVoice, 'PUT', { sideTalkCheck: true });
+    expect(refused.status).toBe(409);
+    expect(bot.voiceSideTalkCheck).toBe(false);
+  });
+
+  it('can be chosen and put back, naming the company the words go to, and the bot server is told', async () => {
+    live();
+    const chosen = await call(putVoice, 'PUT', { sideTalkCheck: true });
+    expect((await chosen.json()).sideTalk).toEqual({ check: true, company: 'TypeSafe' });
+    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBe(true);
+    expect((await call(putVoice, 'PUT', { sideTalkCheck: false })).status).toBe(200);
+    expect(bot.voiceSideTalkCheck).toBe(false);
+    expect((await call(putVoice, 'PUT', { sideTalkCheck: true, enabled: true })).status).toBe(400);
+  });
+});
+
 describe('a bot that has never had voice', () => {
   it('has it off, no draft and no revision, and the universe\'s answer', async () => {
     const body = await (await call(getVoice, 'GET')).json();
@@ -173,6 +200,7 @@ describe('a bot that has never had voice', () => {
       draft: { profile: {}, updatedAt: null },
       revisions: [],
       lentKeys: [],
+      sideTalk: { check: false, company: null },
       // No server provider is the default yet, so Universe AI has nothing to speak or listen with
       universeAi: { recognition: null, speech: null },
       voiceLimits: expect.objectContaining({ revision: 0, limits: expect.objectContaining({ turnSeconds: 180 }), window: expect.objectContaining({ hours: 5 }) }),
@@ -207,7 +235,7 @@ describe('a bot that has never had voice', () => {
   });
 
   it('does not speak, because voice is off', async () => {
-    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toEqual({ speaks: false, reason: 'off', paidBy: 'universe-ai', parts: { recognition: 'universe-ai', speech: 'universe-ai' }, revision: null, profile: null, down: null, limits: expect.objectContaining({ turnSeconds: 180 }) });
+    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toEqual({ speaks: false, reason: 'off', sideTalkCheck: false, paidBy: 'universe-ai', parts: { recognition: 'universe-ai', speech: 'universe-ai' }, revision: null, profile: null, down: null, limits: expect.objectContaining({ turnSeconds: 180 }) });
   });
 
   it('can\'t be switched on until a profile is published', async () => {
@@ -301,7 +329,7 @@ describe('turning voice on and off', () => {
     const on = await call(putVoice, 'PUT', { enabled: true });
     expect(on.status).toBe(200);
     expect((await on.json()).enabled).toBe(true);
-    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toEqual({ speaks: true, reason: null, paidBy: 'universe-ai', parts: { recognition: 'universe-ai', speech: 'universe-ai' }, revision: 1, profile: FINISHED, down: null, limits: expect.objectContaining({ turnSeconds: 180 }) });
+    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toEqual({ speaks: true, reason: null, sideTalkCheck: false, paidBy: 'universe-ai', parts: { recognition: 'universe-ai', speech: 'universe-ai' }, revision: 1, profile: FINISHED, down: null, limits: expect.objectContaining({ turnSeconds: 180 }) });
   });
 
   it('is refused when the universe doesn\'t allow voice bots, and off always works', async () => {
@@ -383,6 +411,7 @@ describe('a bot that speaks on a key its maker lent', () => {
     await call(putVoice, 'PUT', { enabled: true });
     expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toMatchObject({
       speaks: true,
+      sideTalkCheck: false,
       reason: null,
       paidBy: 'mixed',
       parts: { recognition: 'universe-ai', speech: 'owner' },
