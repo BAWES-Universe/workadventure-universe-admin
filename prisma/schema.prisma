@@ -4999,6 +4999,8 @@ model DecisionConnection {
   image           Boolean  @default(false)
   // The date of the company's terms the super admin saw before adding
   termsSeen       String   @map("terms_seen") @db.VarChar(10)
+  // Set when a call was charged more than the price allows: not asked again until it is added anew
+  overchargedAt   DateTime? @map("overcharged_at")
   createdById     String?  @map("created_by_id")
   createdAt       DateTime @default(now()) @map("created_at")
 
@@ -5092,6 +5094,8 @@ model DecisionJob {
   claim       Int       @default(0)
   // The verdict once it is settled and waits only to be handed on (a failed hand-over is retried without asking the route again). Codes only, never content
   verdict     Json?
+  // The first model's unsure answer while a second one is still to be asked, so it is never paid for twice
+  firstAnswer Json? @map("first_answer")
   runAfter    DateTime  @default(now()) @map("run_after")
   createdAt   DateTime  @default(now()) @map("created_at")
   updatedAt   DateTime  @updatedAt @map("updated_at")

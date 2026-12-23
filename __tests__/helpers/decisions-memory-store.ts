@@ -85,8 +85,12 @@ export class MemoryDecisionStore implements DecisionStore {
   async addEvent(event: ChangeEvent) {
     this.events.push({ ...event, id: `ev-${this.events.length + 1}`, createdAt: this.now() });
   }
-  async wasOvercharged(slot: DecisionSlotId, revisionId: string) {
-    return this.events.some((event) => event.slot === slot && event.revisionId === revisionId && event.action === 'overcharged');
+  overcharged = new Set<string>();
+  async isOvercharged(connectionId: string) {
+    return this.overcharged.has(connectionId);
+  }
+  async markOvercharged(connectionId: string) {
+    this.overcharged.add(connectionId);
   }
 
   async listEvents(slot: DecisionSlotId, limit: number) {
@@ -113,6 +117,7 @@ export class MemoryDecisionStore implements DecisionStore {
     const found = this.jobs.find((job) => job.id === id);
     if (!found || !from.includes(found.status) || (claim !== undefined && found.claim !== claim) || (expectedRevisionId !== undefined && found.revisionId !== expectedRevisionId)) return false;
     if (patch.verdict !== undefined) found.verdict = patch.verdict;
+    if (patch.firstAnswer !== undefined) found.firstAnswer = patch.firstAnswer;
     if (patch.status) found.status = patch.status;
     if (patch.revisionId !== undefined) found.revisionId = patch.revisionId;
     if (patch.runAfter) found.runAfter = patch.runAfter;

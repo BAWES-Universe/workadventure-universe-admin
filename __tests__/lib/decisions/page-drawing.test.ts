@@ -17,6 +17,12 @@ it.each([
   ['pixel art in painted boxes', '<div style="background:red">.</div>'.repeat(70)],
   ['pixel art in empty boxes', '<div class="p"></div>'.repeat(210)],
   ['a picture inside a template', '<template><svg></svg></template>'],
+  ['a shape cut out of a box', '<div style="clip-path:path(\'M0 0 L9 9 Z\')">x</div>'],
+  ['pixel art in table colours', '<table><tr>' + '<td bgcolor=red>.</td>'.repeat(70) + '</tr></table>'],
+  ['pixel art painted by a class', '<style>.r{background:red}</style>' + '<i class=r>.</i>'.repeat(210)],
+  ['pixel art spread over many shadows', '<style>' + Array.from({ length: 30 }, (_, n) => `.p${n}{box-shadow:${Array.from({ length: 8 }, (_, i) => `${i}px 0 red`).join(',')}}`).join('') + '</style><p>x</p>'],
+  ['a picture button for readers without scripts', '<noscript><input value=">" type=image src="x"></noscript>'],
+  ['more markup than is parsed', '<div>x</div>'.repeat(1100)],
 ])('holds back %s', (_name, html) => {
   expect(htmlShowsMoreThanText(html)).toBe(true);
 });
@@ -33,4 +39,12 @@ it('judges a document by the HTML it becomes: code stays text, raw HTML and pict
   expect(markdownShowsMoreThanText('# Notes\n\n- [x] done\n\nSee <https://example.com>.\n\n```ts\nconst a: List<String> = [];\n<input type=image>\n```\n\n| a |\n|---|\n| 1 |')).toBe(false);
   expect(markdownShowsMoreThanText('Hello <input value=">" type=image> there')).toBe(true);
   expect(markdownShowsMoreThanText('![x](https://example.com/x.png)')).toBe(true);
+});
+
+it('does not hand a parser what would keep it busy: such a page counts as not checked', () => {
+  const started = Date.now();
+  expect(markdownShowsMoreThanText('*a_ '.repeat(20_000))).toBe(true);
+  expect(htmlShowsMoreThanText('<div>'.repeat(60_000))).toBe(true);
+  expect(markdownShowsMoreThanText('>'.repeat(5_000))).toBe(true);
+  expect(Date.now() - started).toBeLessThan(500);
 });

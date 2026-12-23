@@ -10,6 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { useToast } from '@/components/ui/toast';
 import type { ConnectionView } from '@/lib/decisions/connections';
 import type { RevisionView, SlotView } from '@/lib/decisions/config';
+import { OPENROUTER_VENDORS, vendorOfModel } from '@/lib/decisions/companies';
 import { JOBS, isJobId, type JobId } from '@/lib/decisions/jobs';
 import type { DecisionScreen } from '@/lib/decisions/screen';
 import type { SlotTest } from '@/lib/decisions/setup';
@@ -118,7 +119,7 @@ function TryCard({ job, screen, onTried }: { job: JobId; screen: DecisionScreen;
       </label>
       <p className="text-xs text-muted-foreground">
         {w.emptyNoTest}. {connection.company === 'own' ? w.freeOwn : w.spends(companyName(w, connection.company))}
-        {ceiling > 0 && second === 'none' && connection.company !== 'own' && <> {w.atMost(money(ceiling, locale))}</>}
+        {ceiling > 0 && second === 'none' && <> {w.atMost(money(ceiling, locale))}</>}
       </p>
       {tests.filter((test) => !test.passed).map((test) => (
         <p key={test.slot} role="alert" className="text-sm text-destructive">{w.failedTest(connection.name)} {testProblem(w, test.problem)}</p>
@@ -209,21 +210,26 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
   };
 
   const liveSince = live && (main.events.find((event) => event.revisionId === live.id && ['promote', 'rollback', 'sure'].includes(event.action))?.createdAt ?? live.validatedAt);
+  // OpenRouter passes the words on, so the model's maker is sent them too
+  const receiversOf = (connection: ConnectionView) => {
+    const maker = connection.company === 'openrouter' ? OPENROUTER_VENDORS[vendorOfModel(connection.model)] : undefined;
+    return [companyName(w, connection.company), ...(maker ? [companyName(w, maker)] : [])].join(' · ');
+  };
   const companyOfRevision = (revision: RevisionView) => {
     const { connection } = modelOf(screen.connections, revision);
     return connection ? companyName(w, connection.company) : '';
   };
-  const companyOfProvider = (id: string) => {
+  const sentTo = (id: string) => {
     const connection = screen.connections.find((item) => item.id === id);
-    return connection ? companyName(w, connection.company) : '';
+    return connection ? receiversOf(connection) : '';
   };
   // Everyone who is sent real content today: each model in use, its second model, and one tried on real pages
   const receivers = [...new Set(views.flatMap((view) => [
-    view.live && companyOfRevision(view.live),
-    view.live?.fallback && companyOfProvider(view.live.fallback.providerId),
-    view.watching && view.candidate && companyOfRevision(view.candidate),
-    view.watching && view.candidate?.fallback && companyOfProvider(view.candidate.fallback.providerId),
-  ]).filter((name): name is string => !!name))];
+    view.live && sentTo(view.live.providerId),
+    view.live?.fallback && sentTo(view.live.fallback.providerId),
+    view.watching && view.candidate && sentTo(view.candidate.providerId),
+    view.watching && view.candidate?.fallback && sentTo(view.candidate.fallback.providerId),
+  ]).flatMap((names) => (names ? names.split(' · ') : [])))];
   const second = live?.fallback ? screen.connections.find((item) => item.id === live.fallback!.providerId) : undefined;
   const secondAt = live?.calibration && 'passAt' in live.calibration ? Math.round((live.calibration.secondPassAt ?? live.calibration.passAt) * 100) : null;
 
@@ -308,7 +314,12 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
           {job === 'community' && <PageOpening />}
           {main?.live && <Sure slot={main.slot} live={main.live} label={job === 'voice' ? w.sure : w.sureText} change={change} busy={busy} />}
           {pictures?.live && <Sure slot={pictures.slot} live={pictures.live} label={w.surePictures} change={change} busy={busy} />}
-          {second && secondAt !== null && <p className="text-xs text-muted-foreground">{w.secondSure(second.name, secondAt)}</p>}
+          {second && secondAt !== null && (
+            <p className="text-xs text-muted-foreground">
+              {w.secondSure(second.name, secondAt)}
+              {live?.validation?.secondScore && <> {w.secondRight(w.of(live.validation.secondScore.right, live.validation.secondScore.total))}</>}
+            </p>
+          )}
           {job === 'voice' ? <PerMinute screen={screen} change={change} busy={busy} /> : main && <Retries view={main} change={change} busy={busy} />}
           {back.length > 0 && (
             <Button variant="outline" className="h-11 justify-self-start px-5" disabled={busy} onClick={() => setAsking('back')}>{w.goBack}</Button>

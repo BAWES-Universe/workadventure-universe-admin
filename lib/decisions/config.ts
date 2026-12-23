@@ -186,6 +186,8 @@ export function createConfigService(deps: {
     const rows = revisions.map(toView);
     const byId = new Map(rows.map((revision) => [revision.id, revision]));
     const pick = (revisionId: string | null) => revisionId ? byId.get(revisionId) ?? null : null;
+    const overchargedIn = async (live: RevisionView | null) =>
+      !!live && ((await store.isOvercharged(live.providerId)) || (!!live.fallback && (await store.isOvercharged(live.fallback.providerId))));
     const events = await store.listEvents(slot, 20);
     const spend = await store.getSpend(slot);
     return {
@@ -194,7 +196,7 @@ export function createConfigService(deps: {
       live: pick(record.liveRevisionId),
       candidate: pick(record.candidateRevisionId),
       watching: !!record.candidateRevisionId && record.watchRevisionId === record.candidateRevisionId,
-      overcharged: record.liveRevisionId ? await store.wasOvercharged(slot, record.liveRevisionId) : false,
+      overcharged: await overchargedIn(pick(record.liveRevisionId)),
       rollbackTo: pick(record.previousLiveRevisionId),
       revisions: rows,
       spend: { spentMicros: spend.committedMicros, paidRejectRetries: spend.paidRejectRetries },

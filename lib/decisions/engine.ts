@@ -209,6 +209,11 @@ export function createEngine(deps: EngineDeps) {
     if (!adapter) return failureResult(new AdapterError('no_adapter', false), route, 0);
     if (isFixture(adapter)) return runAdapter(adapter, input, route, timeoutMs);
     const refuse = (code: SpendRefusal) => failureResult(new AdapterError(code, true), route, 0);
+    try {
+      if (await store.isOvercharged(revision.providerId)) return refuse('overcharged');
+    } catch {
+      return refuse('spending_unavailable');
+    }
     let maximum: number | null = null;
     try {
       const { isProviderAdapter } = await import('@/lib/decisions/provider');
@@ -232,8 +237,9 @@ export function createEngine(deps: EngineDeps) {
       logger.warn('spend_settle_failed', { slot });
     }
     // A company that charged more than its own price allows is not asked again under this setting: the amount typed could not hold it
-    if (revisionId && result.error?.code === 'charge_outside_ceiling') {
+    if (result.error?.code === 'charge_outside_ceiling' || (result.usage.costMicros !== null && result.usage.costMicros > maximum)) {
       try {
+        await store.markOvercharged(revision.providerId);
         await store.addEvent({ slot, revisionId, action: 'overcharged', actorId: null, evidence: { reservedMicros: maximum, chargedMicros: result.usage.costMicros } });
       } catch {
         logger.warn('overcharge_not_recorded', { slot });
@@ -271,13 +277,13 @@ export function createEngine(deps: EngineDeps) {
   }
 
   /** The reason a real route cannot be called at all right now, before anything is read; null when it can (or when the route is a synthetic one). */
-  async function spendBlock(slot: DecisionSlotId, revision: RouteOf & { id: string }): Promise<SpendRefusal | null> {
+  async function spendBlock(slot: DecisionSlotId, revision: RouteOf): Promise<SpendRefusal | null> {
     const provider = await store.getConnection(revision.providerId);
     if (!provider) return null; // the call itself will say so
     const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, fallback: false });
     if (!adapter || isFixture(adapter)) return null;
     try {
-      if (await store.wasOvercharged(slot, revision.id)) return 'overcharged';
+      if (await store.isOvercharged(revision.providerId)) return 'overcharged';
       const { limitMicros, spentMicros } = await store.getMonth();
       if (limitMicros === null) return 'spending_limit_required';
       return spentMicros >= limitMicros ? 'spending_limit_reached' : null;
@@ -440,11 +446,17 @@ export function createEngine(deps: EngineDeps) {
             // Its own tested threshold, never the first model's where it has one
             calibration: revision.calibration && 'passAt' in revision.calibration ? { ...revision.calibration, passAt: revision.calibration.secondPassAt ?? revision.calibration.passAt } : null }
         : null;
-      if (second && !subject.held && !(await roomForBoth(revision, second, input))) return waitForBudget('spending_limit_reached');
+      // An unsure answer already paid for, under this same setting: only the second model is left to ask
+      const saved = second && job.firstAnswer?.revisionId === revision.id ? job.firstAnswer.result : null;
+      if (second && !saved && !subject.held && !(await roomForBoth(revision, second, input))) return waitForBudget('spending_limit_reached');
       const before = await stillAllowed(null);
       if ('kind' in before) return before;
-      primary = await callRoute(job.slot, revision, input, false, revision.id);
+      primary = saved ?? (await callRoute(job.slot, revision, input, false, revision.id));
       if (refusedForSpend(primary)) return waitForBudget(primary?.error?.code ?? 'spending_unavailable');
+      if (!saved && second && primary.status === 'unsure') {
+        // Its cost is counted now, so it is zero when the answer is used again
+        if (!(await move({ firstAnswer: { revisionId: revision.id, result: { ...primary, usage: { inputTokens: 0, outputTokens: 0, images: 0, costMicros: 0 } } } }))) return { kind: 'dropped', jobId: job.id };
+      }
       const beforeFallback = primary.status === 'unsure' && second ? await stillAllowed(primary) : null;
       if (beforeFallback && 'kind' in beforeFallback) return beforeFallback;
       if (primary.status === 'unsure' && second && !subject.held && !before.held && !beforeFallback?.held) {

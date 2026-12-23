@@ -34,13 +34,15 @@ export const decideVoice = createVoiceService({
   ask: askVoice,
   spend: async (call) => {
     const { revisionId, maximumMicros } = call;
-    // A company that charged more than its own price allows is not asked again under this setting: the speaker is asked instead
-    if (revisionId && (await prismaDecisionStore.wasOvercharged('voice-check', revisionId))) return null;
+    // A model that charged more than its own price allows is not asked again: the speaker is asked instead
+    const connectionId = revisionId ? (await prismaDecisionStore.getRevision(revisionId))?.providerId : undefined;
+    if (connectionId && (await prismaDecisionStore.isOvercharged(connectionId))) return null;
     const reserved = await reserveVoiceCall(call);
     if (reserved.status !== 'ok') return null;
     return async (actual) => {
       await settleVoiceCall(reserved.period, maximumMicros, actual);
-      if (revisionId && actual !== null && actual > maximumMicros) {
+      if (connectionId && actual !== null && actual > maximumMicros) {
+        await prismaDecisionStore.markOvercharged(connectionId).catch(() => console.warn('[Decisions] overcharge_not_recorded'));
         await prismaDecisionStore.addEvent({ slot: 'voice-check', revisionId, action: 'overcharged', actorId: null, evidence: { reservedMicros: maximumMicros, chargedMicros: actual } })
           .catch(() => console.warn('[Decisions] overcharge_not_recorded'));
       }

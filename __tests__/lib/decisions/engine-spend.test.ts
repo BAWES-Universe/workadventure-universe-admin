@@ -208,6 +208,57 @@ describe('H1: no real call without a typed budget', () => {
     expect(m.calls.map((call) => call.model)).toEqual(['model-a', 'model-b']);
   });
 
+  it('a second model that is down does not make the first be paid for again', async () => {
+    const m = meter({ max: 10, cost: 7 });
+    const down = { second: true };
+    const world = makeWorld();
+    world.gate.put(subjectOf('v1', TEXT));
+    await world.goLive(SLOT, 'prov-a', 'model-a', { fallback: { providerId: 'prov-b', protocol: 'decision', model: 'model-b' } });
+    install(m);
+    // model-a is unsure; model-b is down until it is not
+    const build = (context: AdapterContext): DecisionAdapter => ({
+      protocol: context.protocol,
+      capabilities: { text: true },
+      prepare: async () => ({ provider: context.provider.name, model: context.model, maxCostMicros: () => 10, fingerprint: 'fp' }),
+      async decide(): Promise<RawAnswer> {
+        m.calls.push({ model: context.model, maxCostMicros: 10 });
+        if (context.model === 'model-b' && down.second) throw new AdapterError('provider_http_503', true);
+        const unsure = context.model === 'model-a';
+        return { provider: context.provider.name, model: context.model, usage: { inputTokens: 5, outputTokens: 5, images: 0, costMicros: 7 }, body: { decision: unsure ? 'unsure' : 'pass', score: 0.1, reason: 'clean', shelf: null, shelfScore: 0 } };
+      },
+    }) as DecisionAdapter;
+    registerAdapter('decision', build);
+    await budget(world, 1_000);
+    await ask(world);
+    await world.engine.runNext(SLOT);
+    later(world, 24 * 60 * 60_000);
+    await world.engine.runNext(SLOT);
+    expect(m.calls.filter((call) => call.model === 'model-a')).toHaveLength(1);
+    down.second = false;
+    later(world, 24 * 60 * 60_000);
+    expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed' });
+    expect(m.calls.filter((call) => call.model === 'model-a')).toHaveLength(1);
+    expect(m.calls.at(-1)?.model).toBe('model-b');
+  });
+
+  it('a model that charged more than its price allows is not asked again, under any setting that uses it', async () => {
+    const m = meter({ max: 10, cost: 25 });
+    const world = await live(m);
+    await budget(world, 1_000);
+    await ask(world);
+    await world.engine.runNext(SLOT);
+    expect(await world.store.isOvercharged('prov-a')).toBe(true);
+    const asked = m.calls.length;
+    // A setting saved after it (a rollback, a changed threshold) uses the same model and price
+    world.routes.register();
+    await world.goLive(SLOT, 'prov-a', 'model-a');
+    install(m);
+    await ask(world, 'v2');
+    later(world, 24 * 60 * 60_000);
+    await world.engine.runNext(SLOT);
+    expect(m.calls).toHaveLength(asked);
+  });
+
   it('a synthetic adapter is not metered', async () => {
     const world = makeWorld();
     world.gate.put(subjectOf('v1', TEXT));

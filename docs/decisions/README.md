@@ -136,8 +136,9 @@ admin then lists it or keeps it off on the cases page. Listing it moves the list
 
 A page is text only when everything in it, parsed as a browser parses it, is known to show nothing but text (`lib/decisions/page-drawing.ts`). A
 script, canvas, SVG, a handler, anything loaded or an unknown element means there is something the engine cannot read, so the page waits. CSS can
-draw without any picture, which no reading of the source can prove either way: only drawing on the scale of pixel art is caught (very long
-declarations, many gradients, many painted or empty boxes), and ordinary shadows and gradients count as text.
+draw without any picture, which no reading of the source can prove either way: only drawing on the scale of pixel art is caught (cut-out shapes and
+masks, very long or many layered declarations, many gradients, many painted or near-empty boxes), and ordinary shadows and gradients count as text.
+A source too long or with too much markup to parse quickly is not parsed at all and waits, so that reading one page can never hold Orbit up.
 
 A collection is reviewed as one ordered selection. The runner reads the revision through O2's
 `collectionCheckSubject` and hands the verdict to `acceptCollectionCheck` in the fenced transaction.
@@ -169,8 +170,9 @@ default `max_retries` of the OpenAI client libraries (https://github.com/openai/
 used them up.
 
 **A second model** has its own threshold, set from its own answers on the test, and fails the test if it is sure a bad page is fine. Both calls have to
-fit the month before the first is made. **A charge above the most a price allows** takes that setting out of use for new calls: nothing is assumed
-about what the next one would cost.
+fit the month before the first is made. A first model's unsure answer is kept on the job (codes only), so a second model that is down does not
+make the first be paid for again. **A charge above the most a price allows** takes that connected model out of use for new calls, under every
+setting that uses it, until it is added anew: nothing is assumed about what the next one would cost.
 
 Synthetic adapters (only tests register them) are not metered.
 

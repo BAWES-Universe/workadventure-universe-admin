@@ -205,6 +205,11 @@ export type SpendRefusal = 'spending_limit_required' | 'spending_limit_reached' 
 export type JobMode = 'live' | 'shadow';
 export type JobStatus = 'queued' | 'running' | 'waiting' | 'done' | 'stale' | 'failed';
 
+export interface FirstAnswer {
+  revisionId: string;
+  result: NormalizedResult;
+}
+
 export interface JobRecord {
   id: string;
   slot: DecisionSlotId;
@@ -219,6 +224,8 @@ export interface JobRecord {
   claim: number;
   /** The settled verdict, kept when only the hand-over is left to retry. */
   verdict: Verdict | null;
+  /** The first model's unsure answer while a second one is still to be asked. Codes only, never content. */
+  firstAnswer?: FirstAnswer | null;
   runAfter: Date;
   createdAt: Date;
   updatedAt: Date;
