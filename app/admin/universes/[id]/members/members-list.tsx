@@ -93,7 +93,7 @@ export function UniverseMembersPage() {
   const [visible, setVisible] = useState(FIRST);
   const [attempt, setAttempt] = useState(0);
   const [inviting, setInviting] = useState(false);
-  const [invitations, setInvitations] = useState<{ list: Invitation[]; emails: EmailInvitation[]; total: number; nextCursor: string | null } | null>(null);
+  const [invitations, setInvitations] = useState<{ list: Invitation[]; emails: EmailInvitation[]; emailTotal: number; nextEmailCursor: string | null; total: number; nextCursor: string | null } | null>(null);
   const [moreInvitations, setMoreInvitations] = useState<'idle' | 'busy'>('idle');
   const [cancelling, setCancelling] = useState<string | null>(null);
 
@@ -142,7 +142,15 @@ export function UniverseMembersPage() {
         if (!response.ok) return;
         const body = await response.json();
         const list: Invitation[] = body.invitations ?? [];
-        setInvitations({ list, emails: body.emailInvitations ?? [], total: typeof body.total === 'number' ? body.total : list.length, nextCursor: body.nextCursor ?? null });
+        const emails: EmailInvitation[] = body.emailInvitations ?? [];
+        setInvitations({
+          list,
+          emails,
+          emailTotal: typeof body.emailTotal === 'number' ? body.emailTotal : emails.length,
+          nextEmailCursor: body.nextEmailCursor ?? null,
+          total: typeof body.total === 'number' ? body.total : list.length,
+          nextCursor: body.nextCursor ?? null,
+        });
       })
       .catch(() => {});
   }, [id]);
@@ -182,7 +190,27 @@ export function UniverseMembersPage() {
       setInvitations((now) => {
         if (!now) return now;
         const seen = new Set(now.list.map((invitation) => invitation.id));
-        return { emails: now.emails, list: [...now.list, ...next.filter((invitation) => !seen.has(invitation.id))], total: typeof body.total === 'number' ? body.total : now.total, nextCursor: body.nextCursor ?? null };
+        return { ...now, list: [...now.list, ...next.filter((invitation) => !seen.has(invitation.id))], total: typeof body.total === 'number' ? body.total : now.total, nextCursor: body.nextCursor ?? null };
+      });
+    } catch {
+      addToast({ description: 'Couldn’t load more invitations. Try again.', variant: 'error' });
+    } finally {
+      setMoreInvitations('idle');
+    }
+  }
+
+  async function showMoreEmails() {
+    if (!invitations?.nextEmailCursor || moreInvitations === 'busy') return;
+    setMoreInvitations('busy');
+    try {
+      const response = await authenticatedFetch(`/api/admin/universes/${id}/invitations?emailCursor=${encodeURIComponent(invitations.nextEmailCursor)}`);
+      if (!response.ok) throw new Error('more');
+      const body = await response.json();
+      const next: EmailInvitation[] = body.emailInvitations ?? [];
+      setInvitations((now) => {
+        if (!now) return now;
+        const seen = new Set(now.emails.map((invitation) => invitation.id));
+        return { ...now, emails: [...now.emails, ...next.filter((invitation) => !seen.has(invitation.id))], nextEmailCursor: body.nextEmailCursor ?? null };
       });
     } catch {
       addToast({ description: 'Couldn’t load more invitations. Try again.', variant: 'error' });
@@ -339,9 +367,16 @@ export function UniverseMembersPage() {
 
       {invitations && (invitations.list.length > 0 || invitations.emails.length > 0 || invitations.nextCursor !== null) && (
         <section className="grid min-w-0 gap-2" aria-labelledby="pending-invitations">
-          <SectionHeader id="pending-invitations" title="Pending invitations" count={invitations.total + invitations.emails.length} />
+          <SectionHeader id="pending-invitations" title="Pending invitations" count={invitations.total + invitations.emailTotal} />
           <div className="grid min-w-0 gap-0.5">
             <EmailInvitationRows universeId={id} invitations={invitations.emails} rolesById={rolesById} worldNames={worldNames} onChange={loadInvitations} />
+            {invitations.nextEmailCursor && invitations.emailTotal > invitations.emails.length && (
+              <div>
+                <Button variant="outline" className="h-11 px-5" disabled={moreInvitations === 'busy'} onClick={showMoreEmails}>
+                  Show {invitations.emailTotal - invitations.emails.length} more by email
+                </Button>
+              </div>
+            )}
             {invitations.list.map((invitation) => {
               const name = invitation.name || 'Someone';
               const held = invitation.roleIds

@@ -16,6 +16,7 @@ export async function POST(request: NextRequest) {
     const claim = await claimByToken(token, user.id);
     if (claim.ok) return NextResponse.json({ id: claim.id });
     if (claim.why === 'other_address') return NextResponse.json({ why: claim.why, email: claim.email, signedInAs: user.email }, { status: 403 });
+    if (claim.why === 'unverified') return NextResponse.json({ why: claim.why, email: claim.email }, { status: 403 });
     return NextResponse.json({ why: claim.why }, { status: claim.why === 'expired' ? 410 : 404 });
   } catch (error) {
     return failed(error, 'open the invitation');

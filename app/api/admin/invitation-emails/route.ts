@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { emailSettingsChange, getEmailSettings, saveEmailSettings } from '@/lib/email-settings';
-import { orbitUrl } from '@/lib/email-invitations';
+import { orbitUrl, signInConfirmsAddresses } from '@/lib/email-invitations';
 import { failed } from '@/lib/universe-route';
 
 async function superAdmin(request: NextRequest) {
@@ -30,6 +30,7 @@ async function view() {
   });
   return {
     ...settings,
+    signInConfirms: await signInConfirmsAddresses(),
     hasApiKey: !!apiKey,
     hasWebhookSecret: !!webhookSecret,
     webhookUrl: `${orbitUrl()}/api/email/events`,

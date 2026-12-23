@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { canSend, getEmailSettings } from '@/lib/email-settings';
-import { LIMIT_WORDS, LimitReached, sendAgain } from '@/lib/email-invitations';
+import { LIMIT_WORDS, LimitReached, sendAgain, stillThere } from '@/lib/email-invitations';
 import { inviteRefusal } from '@/lib/invite-grant';
 import { allows, reachOf, type Access } from '@/lib/role-access';
 import { badRequest, failed, needs, universeContext } from '@/lib/universe-route';
@@ -45,11 +45,14 @@ export async function POST(request: NextRequest, { params }: Params) {
     if (found.response) return found.response;
     // It goes out in the sender's name, so they must be allowed to offer all of it
     const { invitation } = found;
-    const refusal = await inviteRefusal(prisma, id, context.access, invitation.roleIds, invitation);
+    // A world deleted since is left out; the invitation stays good for the others
+    const worlds = await stillThere(prisma, invitation);
+    if (!worlds.allWorlds && worlds.worldIds.length === 0) return badRequest('The worlds it named are gone. Cancel it and invite again.');
+    const refusal = await inviteRefusal(prisma, id, context.access, invitation.roleIds, worlds);
     if (refusal) return NextResponse.json({ error: refusal.error }, { status: refusal.status });
     const settings = await getEmailSettings();
     if (!canSend(settings)) return badRequest('Invitations by email aren’t set up yet.');
-    if (!(await sendAgain(invitation, context.user.id, settings))) return badRequest('This invitation has been answered');
+    if (!(await sendAgain(invitation, context.user.id, settings, worlds))) return badRequest('This invitation has been answered');
     return NextResponse.json({ success: true });
   } catch (error) {
     if (error instanceof LimitReached) return NextResponse.json({ error: LIMIT_WORDS[error.limit] }, { status: 429 });

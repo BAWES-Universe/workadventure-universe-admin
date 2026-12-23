@@ -82,7 +82,7 @@ run('invitations by email (real database)', () => {
     await prisma.appSetting.deleteMany({ where: { key: EMAIL_SETTINGS_KEY } });
     for (const who of ['owner', 'admin', 'noor', 'sam', 'root', 'taken']) {
       const user = await prisma.user.create({
-        data: { uuid: `${who}-${tag}`, email: address(who), name: who, signInEmail: address(who) },
+        data: { uuid: `${who}-${tag}`, email: address(who), name: who, signInEmail: address(who), signInEmailVerified: true },
       });
       people[who] = user.id;
     }
@@ -180,7 +180,7 @@ run('invitations by email (real database)', () => {
     expect((await call('owner', one.POST, { params: { invitationId: first.id }, body: {} })).status).toBe(200);
     const second = tokenIn(lastEmail());
     expect(second).not.toBe(first.token);
-    const late = await prisma.user.create({ data: { uuid: `later-${tag}`, email: address('later'), name: 'later', signInEmail: address('later') } });
+    const late = await prisma.user.create({ data: { uuid: `later-${tag}`, email: address('later'), name: 'later', signInEmail: address('later'), signInEmailVerified: true } });
     people.later = late.id;
     expect((await call('later', claim, { body: { token: first.token } })).status).toBe(404);
 
@@ -205,11 +205,64 @@ run('invitations by email (real database)', () => {
 
   it('shows an invitation without the link once the sign-in service has checked the address', async () => {
     const { id } = await invited(address('verified'));
-    const user = await prisma.user.create({ data: { uuid: `verified-${tag}`, email: address('verified'), name: 'verified', signInEmail: address('verified') } });
+    const user = await prisma.user.create({ data: { uuid: `verified-${tag}`, email: address('verified'), name: 'verified', signInEmail: address('verified'), signInEmailVerified: true } });
     people.verified = user.id;
     expect((await call('verified', myInvitations)).body.invitations).toEqual([]);
     await claimForVerifiedAddress(user.id, address('verified').toUpperCase());
     expect((await call('verified', myInvitations)).body.invitations.map((row: { id: string }) => row.id)).toEqual([id]);
+  });
+
+  it('never lets an address the sign-in service has not checked claim or accept', async () => {
+    const { id, token } = await invited(address('unchecked'));
+    const user = await prisma.user.create({
+      data: { uuid: `unchecked-${tag}`, email: address('unchecked'), name: 'unchecked', signInEmail: address('unchecked'), signInEmailVerified: false },
+    });
+    people.unchecked = user.id;
+    expect(await call('unchecked', claim, { body: { token } })).toMatchObject({ status: 403, body: { why: 'unverified' } });
+    // Even tied to them by an earlier, checked sign-in, accepting looks again
+    await prisma.emailInvitation.update({ where: { id }, data: { claimedByUserId: user.id } });
+    expect((await call('unchecked', accept, { params: { id }, body: {} })).status).toBe(403);
+    expect(await prisma.universeMember.findUnique({ where: { universeId_userId: { universeId, userId: user.id } } })).toBeNull();
+  });
+
+  it('leaves out a world deleted since, and refuses only when none is left', async () => {
+    const [b, c] = await Promise.all(
+      ['b', 'c'].map((slug) => prisma.world.create({ data: { universeId, slug: `${slug}-${tag}`, name: slug } })),
+    );
+    const { id } = await invited(address('roam'), 'owner', { worlds: { allWorlds: false, worldIds: [b.id, c.id] } });
+    const user = await prisma.user.create({
+      data: { uuid: `roam-${tag}`, email: address('roam'), name: 'roam', signInEmail: address('roam'), signInEmailVerified: true },
+    });
+    people.roam = user.id;
+    await prisma.world.delete({ where: { id: b.id } });
+    expect((await call('owner', one.POST, { params: { invitationId: id }, body: {} })).status).toBe(200);
+    expect((await call('roam', claim, { body: { token: tokenIn(lastEmail()) } })).status).toBe(200);
+    expect((await call('roam', accept, { params: { id }, body: {} })).status).toBe(200);
+    const member = await prisma.universeMember.findUniqueOrThrow({ where: { universeId_userId: { universeId, userId: people.roam } } });
+    expect(member.worldIds).toEqual([c.id]);
+  });
+
+  it('pages the waiting invitations by email', async () => {
+    const before = (await call('owner', listInvitations)).body.emailTotal as number;
+    await prisma.emailInvitation.createMany({
+      data: Array.from({ length: 205 }, (_, index) => ({
+        universeId,
+        email: address(`bulk-${index}`),
+        invitedByUserId: people.owner,
+        allWorlds: true,
+        tokenHash: `${tag}-bulk-${index}`,
+        expiresAt: new Date(Date.now() + 1000 * 60 * 60),
+      })),
+    });
+    const first = (await call('owner', listInvitations)).body;
+    expect(first.emailInvitations).toHaveLength(200);
+    expect(first.emailTotal).toBe(before + 205);
+    const second = (await call('owner', listInvitations, { query: `emailCursor=${first.nextEmailCursor}` })).body;
+    expect(second.emailInvitations).toHaveLength(before + 5);
+    expect(second.nextEmailCursor).toBeNull();
+    const seen = new Set([...first.emailInvitations, ...second.emailInvitations].map((row: { id: string }) => row.id));
+    expect(seen.size).toBe(before + 205);
+    await prisma.emailInvitation.deleteMany({ where: { universeId, tokenHash: { startsWith: `${tag}-bulk-` } } });
   });
 
   it('holds the daily limit for one address, counting sends again', async () => {
@@ -244,7 +297,7 @@ run('invitations by email (real database)', () => {
     expect(again.status).toBe(201);
     expect(mail).not.toHaveBeenCalled();
     const row = await prisma.emailInvitation.findUniqueOrThrow({ where: { id: again.body.invitation.id } });
-    expect(row.deliveryFailedAt).not.toBeNull();
+    expect(row.deliveryFailedAt).toBeNull();
   });
 
   it('withdraws a reported invitation and shows the report to super admins', async () => {
@@ -273,5 +326,15 @@ run('invitations by email (real database)', () => {
     expect((await prisma.emailInvitation.findUniqueOrThrow({ where: { id } })).deliveryFailedAt).not.toBeNull();
     const list = await call('owner', listInvitations);
     expect(list.body.emailInvitations.find((row: { id: string }) => row.id === id)).toMatchObject({ deliveryFailed: true });
+
+    // A complaint stops emails to the address it names, even about a send we no longer hold the number of
+    const complaint = JSON.stringify({ type: 'email.complained', data: { email_id: 'an-earlier-send', to: [address('bounce')] } });
+    const signed = createHmac('sha256', Buffer.from(webhookSecret.slice(6), 'base64')).update(`evt.${timestamp}.${complaint}`).digest('base64');
+    expect((await call(null, events, { body: complaint, headers: { ...headers, 'svix-signature': `v1,${signed}` } })).status).toBe(200);
+    expect(await prisma.emailOptOut.findUnique({ where: { emailHash: emailHash(address('bounce')) } })).toMatchObject({ source: 'complaint' });
+  });
+
+  it('refuses a webhook secret that would sign with nothing', async () => {
+    expect((await call('root', settingsRoute.PUT, { method: 'PUT', body: { webhookSecret: 'whsec_!!!!!!!!' } })).status).toBe(400);
   });
 });

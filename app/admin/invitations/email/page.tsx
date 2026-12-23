@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { authenticatedFetch } from '@/lib/client-auth';
 import { EmptyCard, LoadError, LoadingRows } from '../../components/ds';
@@ -11,7 +11,8 @@ type State =
   | { state: 'none' }
   | { state: 'gone' }
   | { state: 'expired' }
-  | { state: 'other_address'; email: string; signedInAs: string | null };
+  | { state: 'other_address'; email: string; signedInAs: string | null }
+  | { state: 'unverified'; email: string };
 
 /**
  * Where the game lands someone who pressed View invitation in an email: ties the invitation to them, then shows it on
@@ -21,11 +22,17 @@ export default function OpenEmailInvitationPage() {
   const router = useRouter();
   const [load, setLoad] = useState<State>({ state: 'opening' });
   const [attempt, setAttempt] = useState(0);
+  const tokenRef = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     async function open(): Promise<State | null> {
-      const token = new URLSearchParams(window.location.hash.slice(1)).get('t');
+      // Read once, then taken out of the address
+      if (tokenRef.current === null) {
+        tokenRef.current = new URLSearchParams(window.location.hash.slice(1)).get('t');
+        if (tokenRef.current) window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+      }
+      const token = tokenRef.current;
       if (!token) return { state: 'none' };
       const response = await authenticatedFetch('/api/memberships/email-invitations/claim', {
         method: 'POST',
@@ -39,6 +46,7 @@ export default function OpenEmailInvitationPage() {
         return null;
       }
       if (body.why === 'other_address') return { state: 'other_address', email: body.email, signedInAs: body.signedInAs ?? null };
+      if (body.why === 'unverified') return { state: 'unverified', email: body.email };
       if (body.why === 'expired' || body.why === 'gone') return { state: body.why };
       return { state: 'error' };
     }
@@ -68,6 +76,11 @@ export default function OpenEmailInvitationPage() {
           title: 'This invitation is for another address',
           text: `It was sent to ${load.email}${load.signedInAs ? `, and you’re signed in as ${load.signedInAs}` : ''}. Log out of Universe, sign in or sign up with ${load.email}, then press View invitation in the email again.`,
         }
+      : load.state === 'unverified'
+        ? {
+            title: 'Confirm your address first',
+            text: `Universe hasn’t confirmed that ${load.email} is yours. Log out, sign in with Google using that address or confirm it from the sign-up email, then press View invitation again.`,
+          }
       : load.state === 'expired'
         ? { title: 'This invitation has expired', text: 'Ask the person who invited you to send it again.' }
         : load.state === 'gone'

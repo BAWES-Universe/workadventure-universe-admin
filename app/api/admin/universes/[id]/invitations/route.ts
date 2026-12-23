@@ -98,20 +98,28 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 const EXPIRED_SHOWN_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** The universe's waiting email invitations. Whether an address has an account, or opened its link, is never said. */
-async function emailInvitationRows(universeId: string, access: Access, seesHidden: boolean) {
+async function emailInvitationRows(universeId: string, access: Access, seesHidden: boolean, after: ReturnType<typeof afterCursor>) {
   const now = new Date();
-  const rows = await prisma.emailInvitation.findMany({
-    where: { universeId, status: 'pending', expiresAt: { gt: new Date(now.getTime() - EXPIRED_SHOWN_MS) } },
-    include: { invitedBy: { select: { id: true, name: true } } },
-    orderBy: [{ sentAt: 'desc' }, { id: 'desc' }],
-    take: LISTED,
-  });
+  const waiting = { universeId, status: 'pending', expiresAt: { gt: new Date(now.getTime() - EXPIRED_SHOWN_MS) } };
+  const [page, emailTotal] = await Promise.all([
+    prisma.emailInvitation.findMany({
+      where: after ? { AND: [waiting, { OR: [{ sentAt: { lt: after.time } }, { sentAt: after.time, id: { lt: after.id } }] }] } : waiting,
+      include: { invitedBy: { select: { id: true, name: true } } },
+      orderBy: [{ sentAt: 'desc' }, { id: 'desc' }],
+      // One more than shown tells whether there is a next page
+      take: LISTED + 1,
+    }),
+    prisma.emailInvitation.count({ where: waiting }),
+  ]);
+  const rows = page.slice(0, LISTED);
+  const last = rows[rows.length - 1];
+  const nextEmailCursor = page.length > LISTED ? cursorOf({ invitedAt: last.sentAt, id: last.id }) : null;
   const named = [...new Set(rows.flatMap((row) => row.roleIds))];
   const hidden =
     seesHidden || named.length === 0
       ? new Set<string>()
       : new Set((await prisma.role.findMany({ where: { universeId, showBadge: false, id: { in: named } }, select: { id: true } })).map((role) => role.id));
-  return rows.map((row) => ({
+  const emailInvitations = rows.map((row) => ({
     id: row.id,
     email: row.email,
     invitedBy: { userId: row.invitedBy.id, name: row.invitedBy.name },
@@ -123,6 +131,7 @@ async function emailInvitationRows(universeId: string, access: Access, seesHidde
     worlds: { allWorlds: row.allWorlds, worldIds: row.worldIds },
     canCancel: allows(access, 'INVITE_AND_REMOVE', reachOf(row)),
   }));
+  return { emailInvitations, emailTotal, nextEmailCursor };
 }
 
 /** The most invitations listed at once, newest first; the rest come with `cursor`. */
@@ -135,7 +144,7 @@ function afterCursor(cursor: string | null) {
   const [time, id] = Buffer.from(cursor, 'base64url').toString().split('|');
   const invitedAt = new Date(time);
   if (!id || Number.isNaN(invitedAt.getTime())) return undefined;
-  return { OR: [{ invitedAt: { lt: invitedAt } }, { invitedAt, id: { lt: id } }] };
+  return { time: invitedAt, id };
 }
 
 // GET /api/admin/universes/[id]/invitations - Invitations still waiting for an answer, newest first, 200 at a time (`cursor`
@@ -151,11 +160,16 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const { access } = context;
 
     const where = worldsAllowing(access, 'INVITE_AND_REMOVE');
-    if (where !== 'all' && where.length === 0) return NextResponse.json({ invitations: [], canCancel: false, total: 0, nextCursor: null, emailInvitations: [] });
+    const noEmails = { emailInvitations: [], emailTotal: 0, nextEmailCursor: null };
+    if (where !== 'all' && where.length === 0) return NextResponse.json({ invitations: [], canCancel: false, total: 0, nextCursor: null, ...noEmails });
 
     const cursor = request.nextUrl.searchParams.get('cursor');
-    const after = afterCursor(cursor);
-    if (after === undefined) return badRequest('That is not a place in the list');
+    const place = afterCursor(cursor);
+    const emailPlace = afterCursor(request.nextUrl.searchParams.get('emailCursor'));
+    if (place === undefined || emailPlace === undefined) return badRequest('That is not a place in the list');
+    // The next page of invitations by email, on its own
+    if (emailPlace) return NextResponse.json(await emailInvitationRows(id, access, seesHiddenRoles(access), emailPlace));
+    const after = place && { OR: [{ invitedAt: { lt: place.time } }, { invitedAt: place.time, id: { lt: place.id } }] };
 
     const query = {
       include: {
@@ -212,8 +226,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       canCancel: invitations.some((invitation) => invitation.canCancel),
       total,
       nextCursor,
-      // Invitations to an email address come whole with the first page
-      emailInvitations: cursor ? [] : await emailInvitationRows(id, access, seesHiddenRoles(access)),
+      // The newest invitations by email come with the first page; `emailCursor` asks for the older ones
+      ...(cursor ? noEmails : await emailInvitationRows(id, access, seesHiddenRoles(access), null)),
     });
   } catch (error) {
     return failed(error, 'list invitations');

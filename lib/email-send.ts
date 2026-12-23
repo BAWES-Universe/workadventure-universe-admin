@@ -61,7 +61,9 @@ export function signedByMailService(secret: string, headers: Headers, body: stri
   if (!id || !timestamp || !signatures) return false;
   const seconds = Number(timestamp);
   if (!Number.isFinite(seconds) || Math.abs(now / 1000 - seconds) > TOLERANCE_SECONDS) return false;
-  const expected = createHmac('sha256', Buffer.from(secret.replace(/^whsec_/, ''), 'base64'))
+  const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
+  if (key.length < 16) return false;
+  const expected = createHmac('sha256', key)
     .update(`${id}.${timestamp}.${body}`)
     .digest();
   return signatures.split(' ').some((entry) => {

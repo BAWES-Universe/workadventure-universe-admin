@@ -14,7 +14,7 @@ jest.mock('@/lib/db', () => ({
     role: { findMany: jest.fn(), findFirst: jest.fn() },
     roomAccess: { aggregate: jest.fn(), findMany: jest.fn(), groupBy: jest.fn() },
     membershipInvitation: { findMany: jest.fn(), findFirst: jest.fn(), update: jest.fn(), count: jest.fn() },
-    emailInvitation: { findMany: jest.fn(async () => []) },
+    emailInvitation: { findMany: jest.fn(async () => []), count: jest.fn(async () => 0) },
     appSetting: { findUnique: jest.fn(async () => null) },
     ownershipOffer: { findUnique: jest.fn() },
   },
@@ -357,7 +357,7 @@ describe('invitations list and cancel', () => {
 
     asViewer('plain');
     const none = await (await listInvitations(request('/api/admin/universes/u1/invitations'), params())).json();
-    expect(none).toEqual({ invitations: [], canCancel: false, total: 0, nextCursor: null, emailInvitations: [] });
+    expect(none).toEqual({ invitations: [], canCancel: false, total: 0, nextCursor: null, emailInvitations: [], emailTotal: 0, nextEmailCursor: null });
   });
 
   it('lists every pending invitation to whoever may invite in some world, and marks the ones they may take back', async () => {

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { canSend, getEmailSettings } from '@/lib/email-settings';
-import { LIMIT_WORDS, LimitReached, createEmailInvitation, emailAddress, normalizeEmail } from '@/lib/email-invitations';
+import { LIMIT_WORDS, LimitReached, createEmailInvitation, emailAddress, normalizeEmail, signInConfirmsAddresses } from '@/lib/email-invitations';
 import { inviteRefusal } from '@/lib/invite-grant';
 import { badRequest, failed, scopeSchema, universeContext } from '@/lib/universe-route';
 
@@ -32,7 +32,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (user.email && normalizeEmail(user.email) === data.email) return badRequest('That’s your own address.');
 
     const settings = await getEmailSettings();
-    if (!canSend(settings)) return badRequest('Invitations by email aren’t set up yet.');
+    if (!canSend(settings) || !(await signInConfirmsAddresses())) return badRequest('Invitations by email aren’t set up yet.');
 
     const waiting = await prisma.emailInvitation.findFirst({
       where: { universeId: id, email: data.email, status: 'pending', expiresAt: { gt: new Date() } },

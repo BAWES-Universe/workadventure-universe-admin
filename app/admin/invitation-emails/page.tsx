@@ -27,6 +27,7 @@ interface Settings {
   perAddressPerDay: number;
   hasApiKey: boolean;
   hasWebhookSecret: boolean;
+  signInConfirms: boolean;
   webhookUrl: string;
   reports: Report[];
 }
@@ -132,7 +133,11 @@ export default function InvitationEmailsPage() {
         title="Invitation emails"
         context={
           <span className="text-sm text-muted-foreground">
-            {ready ? 'People can be invited by email.' : 'Save a key and a sending address to let people invite by email.'}
+            {!ready
+              ? 'Save a key and a sending address to let people invite by email.'
+              : settings.signInConfirms
+                ? 'People can be invited by email.'
+                : 'Saved. Inviting by email starts once sign-in says it has checked an address (email_verified), so that people can accept.'}
           </span>
         }
       />

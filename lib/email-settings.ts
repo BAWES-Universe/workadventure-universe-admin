@@ -36,6 +36,10 @@ export interface EmailSettings {
   perAddressPerDay: number;
 }
 
+/** "whsec_" then base64 of a real key: anything that decodes to little or nothing would let anyone sign a report. */
+export const isWebhookSecret = (value: string) =>
+  /^whsec_[A-Za-z0-9+/]+={0,2}$/.test(value) && Buffer.from(value.slice(6), 'base64').length >= 16;
+
 /** "name@host.tld" or "Name <name@host.tld>". */
 export function isSender(value: string): boolean {
   const match = /^([^<>\r\n]{1,80})<([^<>\s]+)>$/.exec(value.trim());
@@ -47,7 +51,7 @@ const limit = z.number().int().min(1).max(100_000);
 export const emailSettingsChange = z
   .object({
     apiKey: z.string().trim().min(8).max(200),
-    webhookSecret: z.string().trim().min(8).max(200),
+    webhookSecret: z.string().trim().max(200).refine(isWebhookSecret, 'Paste the signing secret that starts with whsec_'),
     from: z.string().trim().max(200).refine(isSender, 'Enter an address such as Universe <invites@example.com>'),
     expiryDays: z.number().int().min(EXPIRY_DAYS.min).max(EXPIRY_DAYS.max),
     perInviterPerDay: limit,
@@ -62,7 +66,16 @@ async function stored(): Promise<Stored> {
   return row && row.value && typeof row.value === 'object' && !Array.isArray(row.value) ? (row.value as Stored) : {};
 }
 
-const opened = (value: string | undefined): string | null => (value ? decryptApiKey(value) : null);
+/** A saved key that can't be read any more (the encryption key changed) counts as not saved, so it can be entered again. */
+function opened(value: string | undefined): string | null {
+  if (!value) return null;
+  try {
+    return decryptApiKey(value);
+  } catch (error) {
+    console.error('[EmailSettings] A saved key can’t be read:', error instanceof Error ? error.message : error);
+    return null;
+  }
+}
 
 export async function getEmailSettings(): Promise<EmailSettings> {
   const value = await stored();

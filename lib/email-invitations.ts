@@ -5,6 +5,7 @@
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { EmailInvitation, Prisma, PrismaClient } from '@prisma/client';
+import { after } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { derivedKey } from '@/lib/encryption';
@@ -12,6 +13,7 @@ import { sendEmail } from '@/lib/email-send';
 import type { EmailSettings } from '@/lib/email-settings';
 import { invitationEmail } from '@/lib/email-invitation-words';
 import { inviteRefusal } from '@/lib/invite-grant';
+import { notifyInvitation } from '@/lib/push-messages';
 import { accessFor } from '@/lib/role-access';
 import { PLAY_URL } from '@/lib/play-origin';
 import { joinUniverse } from '@/lib/universe-members';
@@ -84,19 +86,51 @@ async function takeSend(tx: Prisma.TransactionClient, send: { inviterId: string;
 
 type Ready = EmailSettings & { apiKey: string; from: string };
 
+/**
+ * Runs once the answer has gone, so how long sending takes tells the inviter nothing about the address. Outside a
+ * request (tests) there is no answer to wait for, and it runs now.
+ */
+async function afterAnswer(work: () => Promise<void>): Promise<void> {
+  const run = () => work().catch((error) => console.error('[EmailInvitation] Not delivered:', error));
+  try {
+    after(run);
+  } catch {
+    await run();
+  }
+}
+
+/** Someone whose sign-in address is this one, checked, also gets the usual in-app invitation at once. */
+async function showToAccount(invitation: EmailInvitation): Promise<void> {
+  const accounts = await prisma.user.findMany({
+    where: { signInEmail: invitation.email, signInEmailVerified: true },
+    select: { id: true },
+    take: 2,
+  });
+  // Two accounts with one checked address: neither is guessed at, and the link decides
+  if (accounts.length !== 1) return;
+  const taken = await prisma.emailInvitation.updateMany({
+    where: { id: invitation.id, status: 'pending', claimedByUserId: null },
+    data: { claimedByUserId: accounts[0].id },
+  });
+  if (taken.count !== 1) return;
+  const universe = await prisma.universe.findUniqueOrThrow({ where: { id: invitation.universeId }, select: { id: true, name: true } });
+  notifyInvitation(accounts[0], universe);
+}
+
 /** Sends the email for a row that already holds this token's hash. A failure is kept on the row, never thrown. */
 async function deliver(invitation: EmailInvitation, token: string, settings: Ready): Promise<void> {
-  // An address that asked not to be emailed gets nothing; the inviter sees the same "couldn't be delivered" as a bounce
+  // An address that asked not to be emailed gets nothing, and the row looks like any sent one: the inviter is not told
   const optedOut = await prisma.emailOptOut.findUnique({ where: { emailHash: emailHash(invitation.email) } });
   let messageId: string | null = null;
-  let failed = !!optedOut;
+  let failed = false;
   if (!optedOut) {
     const [universe, inviter] = await Promise.all([
       prisma.universe.findUniqueOrThrow({ where: { id: invitation.universeId }, select: { name: true } }),
       prisma.user.findUniqueOrThrow({ where: { id: invitation.invitedByUserId }, select: { name: true } }),
     ]);
-    const address = Buffer.from(invitation.email).toString('base64url');
-    const optOut = `a=${address}&s=${linkSignature('opt-out', invitation.email)}`;
+    // The address is not in the link, so it never reaches a server's logs
+    const hash = emailHash(invitation.email);
+    const optOut = `h=${hash}&s=${linkSignature('opt-out', hash)}`;
     const report = `i=${invitation.id}&s=${linkSignature('report', invitation.id)}`;
     const sent = await sendEmail(settings.apiKey, {
       from: settings.from,
@@ -160,12 +194,20 @@ export async function createEmailInvitation(
       },
     });
   });
-  await deliver(invitation, token, settings);
+  await afterAnswer(async () => {
+    await showToAccount(invitation);
+    await deliver(invitation, token, settings);
+  });
   return invitation;
 }
 
 /** A new link (the old one stops working) and a new expiry, in the name of whoever sends it again. */
-export async function sendAgain(invitation: EmailInvitation, inviterId: string, settings: Ready): Promise<boolean> {
+export async function sendAgain(
+  invitation: EmailInvitation,
+  inviterId: string,
+  settings: Ready,
+  worlds: { worldIds: string[] },
+): Promise<boolean> {
   const token = newToken();
   const next = await prisma.$transaction(async (tx) => {
     await takeSend(tx, { inviterId, universeId: invitation.universeId, email: invitation.email }, settings);
@@ -174,6 +216,7 @@ export async function sendAgain(invitation: EmailInvitation, inviterId: string, 
       data: {
         tokenHash: tokenHash(token),
         invitedByUserId: inviterId,
+        worldIds: worlds.worldIds,
         sentAt: new Date(),
         expiresAt: new Date(Date.now() + settings.expiryDays * DAY_MS),
         providerMessageId: null,
@@ -183,13 +226,31 @@ export async function sendAgain(invitation: EmailInvitation, inviterId: string, 
     return changed.count === 1 ? tx.emailInvitation.findUniqueOrThrow({ where: { id: invitation.id } }) : null;
   });
   if (!next) return false;
-  await deliver(next, token, settings);
+  await afterAnswer(() => deliver(next, token, settings));
   return true;
 }
 
-export type Claim = { ok: true; id: string } | { ok: false; why: 'gone' | 'expired' } | { ok: false; why: 'other_address'; email: string };
+export type Claim =
+  | { ok: true; id: string }
+  | { ok: false; why: 'gone' | 'expired' }
+  | { ok: false; why: 'other_address' | 'unverified'; email: string };
 
-/** Ties the invitation a link names to the person signed in, when their sign-in address is the invited one. */
+/**
+ * Who a signed-in person is to an invitation: only the exact sign-in address, checked by the sign-in service, counts.
+ * The link alone is not enough, because an email can be forwarded and an address typed at sign-up without proof.
+ */
+async function addressStanding(db: Db, userId: string, email: string): Promise<'ok' | 'other_address' | 'unverified'> {
+  const user = await db.user.findUnique({ where: { id: userId }, select: { signInEmail: true, signInEmailVerified: true } });
+  if (!user?.signInEmail || normalizeEmail(user.signInEmail) !== email) return 'other_address';
+  return user.signInEmailVerified ? 'ok' : 'unverified';
+}
+
+/** Whether the sign-in service says it checks addresses at all. Until it does, nobody could accept an invitation. */
+export async function signInConfirmsAddresses(): Promise<boolean> {
+  return !!(await prisma.user.findFirst({ where: { signInEmailVerified: true }, select: { id: true } }));
+}
+
+/** Ties the invitation a link names to the person signed in, when their checked sign-in address is the invited one. */
 export async function claimByToken(token: string, userId: string): Promise<Claim> {
   const invitation = await prisma.emailInvitation.findUnique({ where: { tokenHash: tokenHash(token) } });
   if (!invitation || invitation.status === 'cancelled' || invitation.status === 'rejected') return { ok: false, why: 'gone' };
@@ -197,10 +258,8 @@ export async function claimByToken(token: string, userId: string): Promise<Claim
     return invitation.claimedByUserId === userId ? { ok: true, id: invitation.id } : { ok: false, why: 'gone' };
   }
   if (isExpired(invitation)) return { ok: false, why: 'expired' };
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { signInEmail: true } });
-  if (!user?.signInEmail || normalizeEmail(user.signInEmail) !== invitation.email) {
-    return { ok: false, why: 'other_address', email: invitation.email };
-  }
+  const standing = await addressStanding(prisma, userId, invitation.email);
+  if (standing !== 'ok') return { ok: false, why: standing, email: invitation.email };
   await prisma.emailInvitation.updateMany({ where: { id: invitation.id, status: 'pending' }, data: { claimedByUserId: userId } });
   return { ok: true, id: invitation.id };
 }
@@ -233,7 +292,17 @@ export async function shownWorldId(db: Db, invitation: { universeId: string; all
   return world?.id ?? null;
 }
 
-export type Accepted = { ok: true; notGiven: string[] } | { ok: false; why: 'answered' | 'expired' | 'invalid' | 'other_address' };
+export type Accepted =
+  | { ok: true; notGiven: string[] }
+  | { ok: false; why: 'answered' | 'expired' | 'invalid' | 'other_address' | 'unverified' };
+
+/** The worlds it names that still exist: a deleted one is left out, as for invitations to an account. */
+export async function stillThere(db: Db, invitation: { universeId: string; allWorlds: boolean; worldIds: string[] }) {
+  if (invitation.allWorlds) return { allWorlds: true, worldIds: [] as string[] };
+  const found = await db.world.findMany({ where: { universeId: invitation.universeId, id: { in: invitation.worldIds } }, select: { id: true } });
+  const ids = new Set(found.map((world) => world.id));
+  return { allWorlds: false, worldIds: invitation.worldIds.filter((id) => ids.has(id)) };
+}
 
 /**
  * Accepting: the invited address again, and whoever invited must still be allowed to offer exactly this (a role or
@@ -243,9 +312,10 @@ export async function acceptEmailInvitation(invitation: EmailInvitation, userId:
   if (invitation.status !== 'pending') return { ok: false, why: 'answered' };
   if (isExpired(invitation)) return { ok: false, why: 'expired' };
   return prisma.$transaction(async (tx): Promise<Accepted> => {
-    const user = await tx.user.findUnique({ where: { id: userId }, select: { signInEmail: true } });
-    if (!user?.signInEmail || normalizeEmail(user.signInEmail) !== invitation.email) return { ok: false, why: 'other_address' };
-    const worlds = { allWorlds: invitation.allWorlds, worldIds: invitation.worldIds };
+    const standing = await addressStanding(tx, userId, invitation.email);
+    if (standing !== 'ok') return { ok: false, why: standing };
+    const worlds = await stillThere(tx, invitation);
+    if (!worlds.allWorlds && worlds.worldIds.length === 0) return { ok: false, why: 'invalid' };
     const access = await accessFor(tx, invitation.universeId, { id: invitation.invitedByUserId });
     if (!access || (await inviteRefusal(tx, invitation.universeId, access, invitation.roleIds, worlds))) {
       return { ok: false, why: 'invalid' };

@@ -12,7 +12,7 @@ jest.mock('@/lib/db', () => ({
     worldMember: { findUnique: jest.fn() },
     user: { findUnique: jest.fn() },
     membershipInvitation: { findMany: jest.fn(), findFirst: jest.fn(), create: jest.fn(), update: jest.fn(), count: jest.fn() },
-    emailInvitation: { findMany: jest.fn(async () => []) },
+    emailInvitation: { findMany: jest.fn(async () => []), count: jest.fn(async () => 0) },
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
