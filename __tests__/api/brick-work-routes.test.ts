@@ -2,12 +2,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { POST } from '@/app/api/bricks/work-cards/route';
 import { GET, DELETE } from '@/app/api/bricks/work-cards/[id]/route';
 import { brickOwner } from '@/lib/brick-api';
-import { workCardCommand, readWorkRecord, deleteWorkRecord } from '@/lib/brick-work-cards';
+import { POST as STOP } from '@/app/api/bricks/work-cards/[id]/stop/route';
+import { GET as LIST } from '@/app/api/bricks/work-cards/route';
+import { workCardCommand, readWorkRecord, deleteWorkRecord, listOpenWork, stopWork } from '@/lib/brick-work-cards';
 import { workCommand } from '@/lib/brick-work-contract';
 import * as Sentry from '@sentry/nextjs';
 
 jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn() }));
-jest.mock('@/lib/brick-work-cards', () => ({ workCardCommand: jest.fn(), readWorkRecord: jest.fn(), deleteWorkRecord: jest.fn() }));
+jest.mock('@/lib/brick-work-cards', () => ({
+  workCardCommand: jest.fn(), readWorkRecord: jest.fn(), deleteWorkRecord: jest.fn(), listOpenWork: jest.fn(), stopWork: jest.fn(),
+}));
 jest.mock('@/lib/brick-api', () => ({
   brickOwner: jest.fn(), brickJson: (_r: unknown, body: unknown, status: number) => NextResponse.json(body, { status }),
 }));
@@ -84,4 +88,33 @@ it('takes the owner from the session for both operations and does not distinguis
   expect(deleteWorkRecord).toHaveBeenCalledWith('signed', id);
   expect((await GET(req, context)).status).toBe(404);
   expect((await DELETE(req, context)).status).toBe(404);
+});
+it.each([LIST, (req: NextRequest) => STOP(req, context)])('gives the list and Stop to a signed-in owner only %#', async fn => {
+  (brickOwner as jest.Mock).mockResolvedValueOnce({ response: NextResponse.json({}, { status: 401 }) });
+  expect((await fn(new NextRequest(address))).status).toBe(401);
+  expect(listOpenWork).not.toHaveBeenCalled();
+  expect(stopWork).not.toHaveBeenCalled();
+});
+it('lists and stops the session owner\'s own jobs, whatever the request names', async () => {
+  (brickOwner as jest.Mock).mockResolvedValue({ userId: 'signed' });
+  (listOpenWork as jest.Mock).mockResolvedValueOnce([{ id }]);
+  (stopWork as jest.Mock).mockResolvedValueOnce('stopped').mockResolvedValueOnce(null);
+  const listed = await LIST(new NextRequest(address + '?userId=other'));
+  expect(listOpenWork).toHaveBeenCalledWith('signed');
+  expect(listed.headers.get('cache-control')).toContain('no-store');
+  expect(await listed.json()).toEqual({ cards: [{ id }] });
+  const stopped = await STOP(new NextRequest(address + '/' + id + '/stop?userId=other', { method: 'POST' }), context);
+  expect(stopWork).toHaveBeenCalledWith('signed', id);
+  expect(await stopped.json()).toEqual({ status: 'stopped' });
+  expect((await STOP(new NextRequest(address, { method: 'POST' }), context)).status).toBe(404);
+});
+it('says nothing of the failure when the list or Stop breaks', async () => {
+  (brickOwner as jest.Mock).mockResolvedValue({ userId: 'signed' });
+  (listOpenWork as jest.Mock).mockRejectedValueOnce(new Error(ask.ask));
+  (stopWork as jest.Mock).mockRejectedValueOnce(new Error(ask.ask));
+  for (const response of [await LIST(new NextRequest(address)), await STOP(new NextRequest(address, { method: 'POST' }), context)]) {
+    expect(response.status).toBe(500);
+    expect(JSON.stringify(await response.json())).not.toContain(ask.ask);
+  }
+  expect(JSON.stringify((Sentry.captureMessage as jest.Mock).mock.calls)).not.toContain(ask.ask);
 });

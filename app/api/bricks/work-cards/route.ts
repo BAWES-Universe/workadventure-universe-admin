@@ -2,12 +2,35 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { validateServiceToken } from '@/lib/service-tokens';
 import { workCommand } from '@/lib/brick-work-contract';
-import { workCardCommand } from '@/lib/brick-work-cards';
+import { listOpenWork, workCardCommand } from '@/lib/brick-work-cards';
+import { brickJson, brickOwner } from '@/lib/brick-api';
+import { corsHeaders } from '@/lib/cors';
 
 export const runtime = 'nodejs';
 
 const reply = (data: unknown, status: number) =>
   NextResponse.json(data, { status, headers: { 'Cache-Control': 'private, no-store' } });
+
+export async function OPTIONS(request: NextRequest) {
+  return NextResponse.json({}, { headers: corsHeaders(request, 'GET, OPTIONS') });
+}
+
+/** The signed-in owner's open jobs, for the Bricks page. */
+export async function GET(request: NextRequest) {
+  const answer = (data: unknown, status = 200) => {
+    const response = brickJson(request, data, status);
+    response.headers.set('Cache-Control', 'private, no-store');
+    return response;
+  };
+  try {
+    const owner = await brickOwner(request);
+    if (owner.response) return owner.response;
+    return answer({ cards: await listOpenWork(owner.userId) });
+  } catch {
+    Sentry.captureMessage('Brick work list unavailable', { tags: { area: 'brick-work' } });
+    return answer({ error: 'Internal server error' }, 500);
+  }
+}
 
 /** Only the bot service can claim, authorize or report work. Never echo a failed request. */
 export async function POST(request: NextRequest) {
