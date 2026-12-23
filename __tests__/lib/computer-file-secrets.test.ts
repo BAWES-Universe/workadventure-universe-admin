@@ -163,6 +163,7 @@ describe('contents that are left out, whatever the file is called', () => {
     ['the word as its own value', 'guide.md', 'password: Password\nPASSWORD: password\n'],
     ['what a sentence says of a password', 'guide.md', 'The password is important. The password is confidential.\nكلمة المرور هي مهمة.\n'],
     ['other kinds of pass', 'trip.md', 'Boarding pass: attached\nDay pass: adults\nTests\npass: true\n- pass: 1500\nlow_pass: 3000\n'],
+    ['marks and results after a short label', 'marks.md', 'Pass: Grade C or above\n- pass: succeeded\n- **Pass:** Grade C or above\nPass: **Merit** and higher\nPass: failed.\npass: Skipped\nFinal pass: waiting for review\n'],
     ['password fields named in scripts', 'form.py', 'fields = {"password": "password", "new_password": "required"}\nRESET_PASSWORD = "reset"\nif password == "":\n    pass\n'],
     ['a shell script that asks for one', 'ask.sh', 'PASSWORD=$1\nPASSWORD="$(cat "$FILE")"\nread -rs -p "Password: " PASSWORD\nASK_PASSWORD=always\nPASSWORD=changeme\n'],
   ])('keeps %s', async (_what, path, content) => expect(await holds(path, content)).toBe(false));
@@ -184,6 +185,15 @@ describe('contents that are left out, whatever the file is called', () => {
     ['a short label in a list', 'notes.txt', '- **Pass:** sunflower\n'],
     ['a short label after what it opens', 'notes.txt', 'the wifi pass: bluewhale'],
     ['a short label after a user', 'notes.txt', 'user: sara pass: bluewhale\n'],
+    ['a short label with more on its line', 'notes.txt', 'the wifi pass: bluewhale for guests\n'],
+    ['a short label with more on its line, under a sign-in', 'notes.md', 'Username: sara\nPass: sunflower until Friday\n'],
+    ['a short label with a note in brackets', 'notes.md', 'Pass: sunflower (guests)\n'],
+    ['a short label with a digit and more on its line', 'notes.md', 'Pass: sunflower7 until Friday\n'],
+    ['a reset link that carries a token', 'guide.md', 'Reset password: https://host.test/reset?token=abcd1234efgh5678\n'],
+    ['a link that carries a token after its #', 'guide.md', 'password: www.host.test/reset#abcd1234efgh5678\n'],
+    ['a quoted password holding a quote', 'db.py', 'password = "Hunter2\\"abc"\n'],
+    ['a quoted password holding a quote near its start', 'db.py', 'password = "Hu\\"nter2abc"\n'],
+    ['a quoted password holding a quote, then a space', 'db.py', 'password = "Hunter2\\"abc def"\n'],
     ['a plain word in a shell script', 'run.sh', 'export DB_PASSWORD=correcthorse\n'],
     ['a plain word quoted in a shell script', 'run.sh', "MYSQL_ROOT_PASSWORD='sunflower'\n"],
     ['a plain word in Python', 'db.py', 'DB_PASSWORD = "correcthorse"\n'],
@@ -243,7 +253,10 @@ describe('contents that are left out, whatever the file is called', () => {
   });
 
   it('does not take a word cut by the edge of a piece for a password', async () => {
-    for (let size = 1; size < 24; size++) expect(await holds('guide.md', 'the password is required by the form\n', size)).toBe(false);
+    for (let size = 1; size < 24; size++) {
+      expect(await holds('guide.md', 'the password is required by the form\n', size)).toBe(false);
+      expect(await holds('marks.md', 'Pass: Grade C or above\n- pass: succeeded\n', size)).toBe(false);
+    }
   });
 
   it('looks inside a zip, at names and at what each file holds', async () => {

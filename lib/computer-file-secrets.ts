@@ -170,8 +170,25 @@ const SAID_OF_A_PASSWORD = new Set(
     'مهمة مهم ضرورية ضروري سرية سري طويلة قصيرة قوية ضعيفة جديدة قديمة'
   ).split(' '),
 );
-/** A web address with no login in it: where a password is reset, not a password. */
-const PLAIN_ADDRESS = /^(?:https?:\/\/|www\.)[^\s@]*$/i;
+/** A web address with no login, query or fragment: the page where a password is reset, not a password or a link that carries one. */
+const PLAIN_ADDRESS = /^(?:https?:\/\/|www\.)[^\s@?#]*$/i;
+/** What a check, a job or a mark came to: after a bare "Pass:" this is not a password. */
+const RESULTS = new Set(
+  'pass passes passed passing fail fails failed failure succeed succeeded success successful successfully skipped pending done complete completed approved rejected accepted yes okay good fine excellent satisfactory merit distinction'.split(' '),
+);
+/** A word that says what stands near it is a sign-in. */
+const SIGN_IN = /(?<![a-z])(?:wi-?fi|ssid|network|router|user(?:name)?|login|log[ -]in|sign[ -]?in|admin|root|ssh|ftp|smtp|server|account|e-?mail)(?![a-z])/i;
+
+/**
+ * A plain word after a bare "Pass:" that is a mark or a result, not a password: "pass: succeeded", and "Pass: Grade C or above", where the line
+ * goes on as a sentence does and no sign-in is named just before. A value with a digit or a sign in it is neither.
+ */
+function markOrResult(value: string, before: string, after: string): boolean {
+  const word = value.replace(/[.,;:!?،؛؟]+$/u, '');
+  if (/[\p{N}!@#$%^&*+=~]/u.test(word)) return false;
+  if (RESULTS.has(word.toLowerCase())) return true;
+  return word === value && /^[*_"'`]{0,4}[ \t]{1,8}[\p{L}\p{N}]/u.test(after) && !SIGN_IN.test(before);
+}
 
 /** Whether this whole value, written where a password goes, reads as one. A plain word said in a sentence counts only when the sentence ends on it. */
 function looksLikePassword(value: string, ends: boolean, said: boolean): boolean {
@@ -199,8 +216,12 @@ function notedPassword(text: string, final: boolean): boolean {
       const ends = /^[*_"'`]{0,4}[ \t]{0,4}[\r\n.,;!?)،؛؟]/u.test(after) || (final && /^[*_"'`]{0,4}[ \t]{0,4}$/u.test(after));
       // Only the Arabic colon form is a label; هي and هو make it a sentence
       const sentence = shape === ARABIC_PASSWORD ? /[ \t](هي|هو)[ \t]/u.test(found[0]) : said;
-      // A bare "pass" also labels counts and times: there a password has a letter in it
-      if (shape === SHORT_PASSWORD && !/\p{L}/u.test(found[1])) continue;
+      if (shape === SHORT_PASSWORD) {
+        // What follows on the line says what it is: not here yet, it is looked at again with the next piece
+        if (!final && /^[*_"'`]{0,4}[ \t]{0,8}$/u.test(after)) continue;
+        // A bare "pass" also labels counts, times, marks and results: there a password has a letter in it
+        if (!/\p{L}/u.test(found[1]) || markOrResult(found[1], text.slice(Math.max(0, found.index - 80), found.index), after)) continue;
+      }
       if (looksLikePassword(found[1], ends, sentence)) return true;
     }
   }
@@ -249,7 +270,9 @@ export function textHoldsSecret(text: string, name: string, final = true): boole
   if (MAYBE.test(text) && (KEY_SHAPES.some((shape) => shape.test(text)) || ADDRESS_LOGIN.test(text))) return true;
   // A notebook or a JSON file holds code with its quotes escaped: read as the code says it
   const code = text.includes('\\') ? text.replace(/\\{1,4}(["'])/g, '$1') : text;
-  if (quotedSecret(code) || (SCRIPTS.test(name) && scriptPassword(code, name))) return true;
+  // A value may hold a quote of its own, escaped: so also read as written, and with such a quote as one more of its characters
+  const readings = code === text ? [text] : [text, code, text.replace(/(?<!\\)\\["'`]/g, '_')];
+  if (readings.some(quotedSecret) || (SCRIPTS.test(name) && scriptPassword(code, name))) return true;
   if (WRITTEN_IN.test(name) && writtenSecret(text)) return true;
   return NOTES_OR_SETTINGS.test(name) && notedPassword(text, final);
 }
