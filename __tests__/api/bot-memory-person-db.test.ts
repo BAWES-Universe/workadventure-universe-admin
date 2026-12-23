@@ -551,6 +551,15 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
   });
 
+  it('writes nothing while a "forget everyone" waits to be reported', async () => {
+    const saved = storedPlayerId(`everyone-${tag}@example.test`);
+    const notice = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: null } });
+    const write = jest.fn(async () => 'written');
+    expect(await saveMemoryRow(melodyId, saved, null, write)).toBe(false);
+    await prisma.botMemoryForget.delete({ where: { id: notice.id } });
+    expect(await saveMemoryRow(melodyId, saved, null, write)).toBe('written');
+  });
+
   it('two Forgets that reach one moved-off row under different locks both hold', async () => {
     const saved = storedPlayerId(`both-${tag}@example.test`);
     const aside = `${saved.replace('unverified-', 'apart-')}-${people.omar.id}`;
