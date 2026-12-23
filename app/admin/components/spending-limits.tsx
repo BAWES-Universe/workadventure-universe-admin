@@ -49,7 +49,7 @@ export function appLimitRows(settings: Settings, report: AppUseReport | null): L
           ? `Reached: ${dollars(everyone.usedMicros)} of ${dollars(everyone.limitMicros)} used. Apps connected by sign-in are stopped for everyone until ${back}, or until you raise this.`
           : `${dollars(everyone.usedMicros)} of ${dollars(everyone.limitMicros)} used this month, ${dollars(everyone.limitMicros - everyone.usedMicros)} left.`;
   return [
-    row(settings, 'appUseCeilingMicros', { label: 'Apps: monthly limit for everyone together', hint: 'The most Universe pays in a month for steps in Apps connected by sign-in. 0 pauses them.', unit: 'dollars', status: everyoneStatus, note: 'Applies from the next step an App takes.' }, { min: 0, max: 1_000_000_000 }),
+    row(settings, 'appUseCeilingMicros', { label: 'Apps: monthly limit for everyone together', hint: 'The most Universe pays in a month for steps in Apps connected by sign-in. 0 stops them.', unit: 'dollars', status: everyoneStatus, note: 'Applies from the next step an App takes.' }, { min: 0, max: 1_000_000_000 }),
     row(
       settings,
       'appUseMemberCeilingMicros',
@@ -93,7 +93,7 @@ export function speechStatus(report: AppUseReport | null): string | undefined {
 export function speechRows(settings: Settings, report: AppUseReport | null = null): Limit[] {
   const empty = { label: 'Leave it empty', meaning: 'Universe AI pays for no speech until a number is set.' };
   return [
-    row(settings, 'speechCeilingSeconds', { label: 'Speech: minutes a month for everyone', status: speechStatus(report), hint: 'Audio heard and voice spoken on Universe AI, in calls and voice notes. 0 pauses it.', unit: 'minutes', clearable: empty }, { min: 0, max: 16_000_000, whole: true }),
+    row(settings, 'speechCeilingSeconds', { label: 'Speech: minutes a month for everyone', status: speechStatus(report), hint: 'Audio heard and voice spoken on Universe AI, in calls and voice notes. 0 stops it.', unit: 'minutes', clearable: empty }, { min: 0, max: 16_000_000, whole: true }),
     row(settings, 'speechMemberCeilingSeconds', { label: 'Speech: minutes a month for each person', hint: 'One person’s share of the line above.', unit: 'minutes', clearable: empty }, { min: 0, max: 1_600_000, whole: true }),
   ];
 }
