@@ -8,7 +8,7 @@ import { DecisionConfigError } from '@/lib/decisions/config';
 export const runtime = 'nodejs';
 
 /**
- * GET /api/admin/decisions - the two slots of Universe AI "Decisions" (Discover check, Picture check): what is Live, the
+ * GET /api/admin/decisions - the slots of Universe AI "Decisions" (Discover, picture and voice): what is Live, the
  * Candidate that only watches, where Roll back would go, every setting with its route tests, and the latest changes.
  * `chooseProvider` is true while no route is live: nothing is approved automatically then. Super admins only.
  */

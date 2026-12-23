@@ -9,7 +9,7 @@ describe('the slots at the start', () => {
   it('no route is set: "Choose provider", nothing live, nothing to roll back to', async () => {
     const world = makeWorld();
     const views = await world.config.views();
-    expect(views.map((view) => view.slot)).toEqual(['discover-check', 'picture-check']);
+    expect(views.map((view) => view.slot)).toEqual(['discover-check', 'picture-check', 'voice-check']);
     for (const view of views) expect(view).toMatchObject({ chooseProvider: true, live: null, candidate: null, rollbackTo: null, revisions: [] });
   });
 });

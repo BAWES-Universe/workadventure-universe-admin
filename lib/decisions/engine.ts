@@ -127,7 +127,7 @@ export function createEngine(deps: EngineDeps) {
    * jobs and adding one happen under the slot's job lock, so concurrent callers can never go past the bound, a revived job included.
    */
   async function enqueue(slot: DecisionSlotId, subjectRef: string, fingerprint: string, mode: JobMode = 'live', options?: { automatic: boolean }): Promise<EnqueueResult> {
-    if (!subjectRef || !fingerprint || subjectRef.length > MAX_REF_CHARS || fingerprint.length > MAX_REF_CHARS) return { status: 'refused', reason: 'bad_subject' };
+    if (slot === 'voice-check' || !subjectRef || !fingerprint || subjectRef.length > MAX_REF_CHARS || fingerprint.length > MAX_REF_CHARS) return { status: 'refused', reason: 'bad_subject' };
     return store.transaction(async (tx): Promise<EnqueueResult> => {
       await tx.lockSlotJobs(slot);
       const slotRecord = await tx.getSlot(slot);
@@ -469,6 +469,7 @@ export function createEngine(deps: EngineDeps) {
 
   /** Takes the next due job of a slot and runs it. Null when nothing is due. */
   async function runNext(slot: DecisionSlotId, mode: JobMode | null = null): Promise<RunOutcome | null> {
+    if (slot === 'voice-check') return null;
     const job = await store.claimNext(slot, mode, now(), LEASE_MS);
     if (!job) return null;
     try {
@@ -485,6 +486,7 @@ export function createEngine(deps: EngineDeps) {
 
   /** Runs every due job of a slot, up to a limit (one worker pass). Jobs waiting for a route are put behind the live one first, so a route that went live is never missed. */
   async function runDue(slot: DecisionSlotId, limit = 25): Promise<RunOutcome[]> {
+    if (slot === 'voice-check') return [];
     await requeueWaiting(slot);
     const outcomes: RunOutcome[] = [];
     for (let i = 0; i < limit; i += 1) {

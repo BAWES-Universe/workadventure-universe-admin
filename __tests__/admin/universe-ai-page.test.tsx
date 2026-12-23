@@ -22,6 +22,14 @@ const vision = { ...base, providerId: 'vision', name: 'OpenAI vision', type: 'op
 function answer(providers: unknown[], patch: { ok: boolean; body?: unknown } = { ok: true, body: {} }) {
   fetchMock.mockImplementation((url: string, init?: RequestInit) => {
     if (url === '/api/auth/me') return Promise.resolve({ ok: true, json: () => Promise.resolve({ user: { isSuperAdmin: true } }) });
+    if (url === '/api/admin/decisions') return Promise.resolve({
+      ok: true,
+      json: async () => ({ slots: [
+        { slot: 'discover-check' },
+        { slot: 'picture-check' },
+        { slot: 'voice-check', live: { number: 2 }, candidate: { number: 3 }, rollbackTo: { number: 1 } },
+      ] }),
+    });
     if (init?.method === 'PATCH') return Promise.resolve({ ok: patch.ok, status: patch.ok ? 200 : 400, json: () => Promise.resolve(patch.body) });
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(providers) });
   });
@@ -40,6 +48,27 @@ describe('Universe AI page', () => {
     render(<AiProvidersPage />);
     expect(await screen.findByRole('heading', { name: 'Universe AI' })).toBeTruthy();
     expect(screen.getByText(/People see one choice, Universe AI: it uses the default below/)).toBeTruthy();
+  });
+
+  it('shows all three Decisions slots and the voice route revisions', async () => {
+    answer([deepseek]);
+    render(<AiProvidersPage />);
+    expect(await screen.findByText('Voice check')).toBeTruthy();
+    for (const label of ['Discover check', 'Picture check', 'Live #2', 'Candidate #3', 'Roll back to #1']) {
+      expect(screen.getByText(label)).toBeTruthy();
+    }
+  });
+
+  it('shows the Arabic voice check and revision status right to left', async () => {
+    const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+    try {
+      answer([deepseek]);
+      render(<AiProvidersPage />);
+      expect((await screen.findByText('فحص الصوت')).closest('section')?.dir).toBe('rtl');
+      expect(screen.getByText('المسار الحالي #2')).toBeTruthy();
+    } finally {
+      language.mockRestore();
+    }
   });
 
   it('marks the Default, which can’t be turned off, and counts its bots', async () => {

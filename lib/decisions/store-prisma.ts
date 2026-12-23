@@ -6,7 +6,7 @@ import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
-const toRevision = (row: { id: string; slot: string; number: number; state: string; providerId: string; protocol: string; model: string; policyVersion: string; fallback: Prisma.JsonValue; capabilities: Prisma.JsonValue; validation: Prisma.JsonValue; createdById: string | null; createdAt: Date; validatedAt: Date | null; validatingSince: Date | null }): RevisionRecord => {
+const toRevision = (row: { id: string; slot: string; number: number; state: string; providerId: string; protocol: string; model: string; policyVersion: string; fallback: Prisma.JsonValue; voiceCalibration: Prisma.JsonValue; capabilities: Prisma.JsonValue; validation: Prisma.JsonValue; createdById: string | null; createdAt: Date; validatedAt: Date | null; validatingSince: Date | null }): RevisionRecord => {
   const fallback = row.fallback as FallbackConfig | null;
   return {
     id: row.id,
@@ -18,6 +18,7 @@ const toRevision = (row: { id: string; slot: string; number: number; state: stri
     model: row.model,
     policyVersion: row.policyVersion,
     fallback: fallback && typeof fallback === 'object' ? fallback : null,
+    voiceCalibration: row.voiceCalibration as RevisionRecord['voiceCalibration'],
     capabilities: (row.capabilities as RevisionRecord['capabilities']) ?? null,
     validation: (row.validation as ValidationReport | null) ?? null,
     createdById: row.createdById,
@@ -88,6 +89,7 @@ function build(db: Db): DecisionStore {
           model: revision.model,
           policyVersion: revision.policyVersion,
           fallback: json(revision.fallback),
+          ...(revision.voiceCalibration && { voiceCalibration: revision.voiceCalibration }),
           createdById: revision.createdById,
         },
       });

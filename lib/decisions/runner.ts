@@ -8,7 +8,7 @@ import { failSubject } from './receipt';
 import type { DecisionStore } from './store';
 import { prismaDecisionStore } from './store-prisma';
 import type { SubjectGate } from './subject-gate';
-import { DECISION_SLOTS, isDecisionSlot } from './types';
+import { JOB_SLOTS, isDecisionSlot } from './types';
 
 // Match runDue's default page. The keyset cursors advance even over a refused item or a full queue, so e.g. a
 // pageful of images waiting for a Picture route cannot indefinitely hide a newer text-only version.
@@ -101,7 +101,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
    */
   async function paidOut(ref: string): Promise<boolean> {
     try {
-      for (const slot of DECISION_SLOTS) {
+      for (const slot of JOB_SLOTS) {
         const { paidRejectRetries } = await store.getSpend(slot);
         if ((await store.countPaidRejects(slot, ref)) > (paidRejectRetries ?? 0)) return true;
       }
@@ -119,7 +119,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
   let retry: string | undefined;
 
   return async function run(): Promise<void> {
-    const slots = await prisma.decisionSlot.findMany({ where: { slot: { in: [...DECISION_SLOTS] } } });
+    const slots = await prisma.decisionSlot.findMany({ where: { slot: { in: [...JOB_SLOTS] } } });
     const live = slots.some((s) => s.liveRevisionId);
     const shadow = slots.some((s) => s.candidateRevisionId);
     if (!live && !shadow) return; // Nothing to ask. Leave the queue in Checking, without reading content.
@@ -132,7 +132,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
         const purpose = watchingOnly || !live ? 'shadow' : 'live';
         const current = known ? { eligible: true, held: false, fingerprint: known } : await gate.recheck(ref, purpose);
         if (!current.eligible || current.held) return;
-        for (const slot of DECISION_SLOTS) {
+        for (const slot of JOB_SLOTS) {
           const route = slots.find((s) => s.slot === slot);
           if (!route || (!route.candidateRevisionId && (watchingOnly || !route.liveRevisionId))) continue;
           if (slot === 'picture-check') {
@@ -189,7 +189,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
       });
     }
     // Jobs keep their own leases and backoff. Service the two queues independently of a failed producer.
-    for (const slot of DECISION_SLOTS) await attempt(slot, () => engine.runDue(slot, PAGE));
+    for (const slot of JOB_SLOTS) await attempt(slot, () => engine.runDue(slot, PAGE));
   };
 }
 
