@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Prisma, type BrickTemplate, type BrickTemplateVersion } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { ownsBrick } from '@/lib/brick';
+import { INSTRUCTIONS_MAX, ownsBrick } from '@/lib/brick';
 import { readCadence, type Cadence } from '@/lib/brick-item-time';
 import { blocksSharing, findInText, type Finding } from '@/lib/brick-template-secrets';
 import { discoverStatus, reachFromHold, reconcileDiscover, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
@@ -191,6 +191,8 @@ export async function lookAtTemplate(botId: string, ownerId: string, choices: Sh
     select: { roomId: true, ownerId: true, deletedAt: true, name: true, description: true, characterTextureId: true, chatInstructions: true, hello: true },
   });
   if (!bot || !ownsBrick(bot, ownerId)) return { ok: false, status: 404, error: 'Brick not found' };
+  // A template is a new copy of the instructions, so the limit holds for it too
+  if ((bot.chatInstructions?.trim().length ?? 0) > INSTRUCTIONS_MAX) return { ok: false, status: 422, error: `Instructions can be at most ${INSTRUCTIONS_MAX.toLocaleString('en-US')} characters` };
 
   const optional = new Set(choices.optionalNeeds);
   const needs: Need[] = (await usedNeeds(botId, db)).map((need) => ({ ...need, required: !optional.has(need.key) }));

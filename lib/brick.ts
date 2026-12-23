@@ -50,3 +50,6 @@ export function brickHasNoRoomText(bot: BotHome, reader: { userId?: string | nul
 
 /** The filter for lists that are about rooms and the people who run them: room bots only, never a Brick. */
 export const ROOM_BOTS_ONLY = { roomId: { not: null } } as const;
+
+/** The longest instructions a Brick takes, on every way in (the same as one made in chat). */
+export const INSTRUCTIONS_MAX = 4000;

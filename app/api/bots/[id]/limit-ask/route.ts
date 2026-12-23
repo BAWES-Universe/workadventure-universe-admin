@@ -39,8 +39,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         })
       : null;
     if (!hit) return json(request, { error: 'Nothing to ask for' }, 404);
+    // `askedAt` is what the maker's usage page counts as "asked the maker", so a teammate's ask to Universe is not marked there
     if (await activeMember(id, session.id)) await askForMore(session.id, new Date(), 'replies');
-    if (!hit.askedAt) await prisma.botReplyLimitHit.update({ where: { id: hit.id }, data: { askedAt: new Date() } });
+    else if (!hit.askedAt) await prisma.botReplyLimitHit.update({ where: { id: hit.id }, data: { askedAt: new Date() } });
     return json(request, { asked: true });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'reply-limits' } });

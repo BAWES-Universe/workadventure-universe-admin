@@ -45,6 +45,7 @@ import { POST as addPeople } from '@/app/api/bricks/[id]/people/route';
 import { POST as leaveRoute } from '@/app/api/bricks/[id]/leave/route';
 import { GET as readTeamRoute, POST as changeTeamRoute } from '@/app/api/bots/[id]/team/route';
 import { botHearing } from '@/lib/voice-note-hearing';
+import { askForMore, openRequestFor } from '@/lib/meter-requests';
 import { checkReplyAllowance } from '@/lib/reply-limits';
 import { reserveVoiceNote } from '@/lib/voice-note-turns';
 import { saveMeterSettings } from '@/lib/meter';
@@ -173,9 +174,13 @@ run('a Brick a team shares, in a real database', () => {
     await prisma.botsAiUsage.createMany({ data: Array.from({ length: 200 }, () => ({ botId, providerId: serverProviderId, talkedPersonId: omar.id, talkedUserId: omar.uuid })) });
     try {
       expect(await checkReplyAllowance(botId, { userId: omar.uuid, isGuest: false, source: 'universe-ai' })).toMatchObject({ allowed: false, who: 'member', team: true });
+      await askForMore(omar.id, new Date(), 'replies');
     } finally {
       await prisma.botsAiUsage.deleteMany({ where: { botId } });
     }
+    // Once they are answered again, the ask is over
+    expect(await checkReplyAllowance(botId, { userId: omar.uuid, isGuest: false, source: 'universe-ai' })).toEqual({ allowed: true });
+    expect(await openRequestFor(omar.id, 'replies')).toBeNull();
   });
 
   it('asks before it lets anyone in, and shows them who is in it first', async () => {

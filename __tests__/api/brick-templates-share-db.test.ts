@@ -195,6 +195,13 @@ run('sharing a Brick as a template, in a real database', () => {
       expect(row!.versions[0]).toMatchObject({ number: 1, name: 'Recipe Brick', description: 'Keeps the family recipes', characterTextureId: 'brick-red', chatInstructions: 'You keep my family recipes. Send me one when I ask.', firstThing: 'Send me the first recipe', needs: [], routines: [] });
     });
 
+    it('does not share instructions longer than a Brick takes', async () => {
+      await prisma.bot.update({ where: { id: brickId }, data: { chatInstructions: 'x'.repeat(4001) } });
+      const response = await look(brickId);
+      expect(response.status).toBe(422);
+      expect((await response.json()).error).toBe('Instructions can be at most 4,000 characters');
+    });
+
     it('shares nothing unless the token is the look just read: a changed Brick gets 409 and the new look', async () => {
       const read = await (await look(brickId)).json();
       await prisma.bot.update({ where: { id: brickId }, data: { chatInstructions: 'A different prompt that was never read' } });

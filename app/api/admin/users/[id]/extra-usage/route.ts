@@ -4,6 +4,8 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
 import { GrantKeyUsed, GrantRefused, changeGrant, endGrantNow, markGrantBilled, recordGrant } from '@/lib/meter-grants';
 import { answerRequests } from '@/lib/meter-requests';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { personUsage } from '@/lib/meter-person';
 
 export const runtime = 'nodejs';
@@ -111,8 +113,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         const answeredAt = new Date();
         const askedUntil = result.recorded ? answeredAt : result.grant.startsAt;
         await answerRequests(id, key, answeredAt, askedUntil, 'computer', tx);
-        // Extra usage also raises their reply window (lib/reply-limits.ts), so it answers an ask for more replies too
-        await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
+        // Extra usage also raises their reply window (lib/reply-limits.ts), so it answers an ask for more replies too. Not for
+        // someone whose exception gives them none: twice none is still none, and their ask keeps waiting
+        const replies = amount.noLimit ? 1 : await repliesPerWindowFor(id, (await getUniverseAiReplyLimits()).signedIn, now);
+        if (replies > 0) await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
         return result;
       },
       { timeout: 30_000, maxWait: 10_000 },

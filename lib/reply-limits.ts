@@ -200,5 +200,11 @@ export async function checkReplyAllowance(
     }
     return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(team ? { team: true } : {}) };
   }
+  // An ask for more replies is over once they are answered again, whether their window reset or their number was raised
+  if (source !== 'own-key' && person.personId) {
+    await prisma.meterRequest
+      .updateMany({ where: { personId: person.personId, what: 'replies', answeredAt: null }, data: { answeredAt: now } })
+      .catch((error) => console.error('Error closing an answered ask for more replies:', error));
+  }
   return { allowed: true };
 }

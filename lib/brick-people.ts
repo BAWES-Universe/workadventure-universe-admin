@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
-import { ownsBrick } from '@/lib/brick';
+import { INSTRUCTIONS_MAX, ownsBrick } from '@/lib/brick';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import { endAllApprovals } from '@/lib/bot-actions';
 import { forgetKeyForms } from '@/lib/app-direct/connect';
@@ -830,8 +830,7 @@ export async function readSettings(botId: string, userId: string): Promise<Brick
 /** Instructions as one short value, line ends and outer space aside. The bot server works out the same of what it read. */
 const asSeen = (instructions: string | null): string => createHash('sha256').update((instructions ?? '').replace(/\r\n/g, '\n').trim()).digest('hex');
 
-/** The longest instructions a Brick takes, on every way in (the same as one made in chat). */
-export const INSTRUCTIONS_MAX = 4000;
+export { INSTRUCTIONS_MAX };
 
 /** Whether saving `next` over `current` would write longer instructions than a Brick takes. Saving back what is there already is fine. */
 export function instructionsTooLong(next: string | null | undefined, current: string | null): boolean {

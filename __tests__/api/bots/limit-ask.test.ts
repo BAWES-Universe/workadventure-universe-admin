@@ -50,6 +50,8 @@ it('from someone in a shared Brick, asks where extra usage is given: their repli
   (activeMember as jest.Mock).mockResolvedValue({ part: 'uses' });
   expect((await ask()).status).toBe(200);
   expect(askForMore).toHaveBeenCalledWith('u-sara', expect.any(Date), 'replies');
+  // Not counted on the maker's usage page as an ask to the maker: it went to Universe
+  expect(db.botReplyLimitHit.update).not.toHaveBeenCalled();
 });
 
 it('counts a second tap in the same window once', async () => {
