@@ -237,7 +237,7 @@ function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onK
           <Sub warn={warn}>
             <Words>{outlookWords(row.outlook, row.renewsAt)}</Words>
             {estimated(row.outlook) && <SurePill how="Estimated" />}
-            {row.checkedAt && <bdi className="font-normal text-muted-foreground">· checked {when(row.checkedAt)}</bdi>}
+            {row.checkedAt && <bdi className="font-normal text-muted-foreground">Checked {when(row.checkedAt)}</bdi>}
           </Sub>
         </div>
         <Aside value={value} under={row.percentLeft !== null ? <Words>of the plan</Words> : undefined} />
@@ -274,7 +274,7 @@ function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onK
         <Title>{name}</Title>
         <Sub>
           <Words>{row.state === 'counted' || !row.topUpUrl ? 'This service does not share its balance' : 'Could not be read just now'}</Words>
-          {row.checkedAt && <bdi>· tried {when(row.checkedAt)}</bdi>}
+          {row.checkedAt && <bdi>Tried {when(row.checkedAt)}</bdi>}
         </Sub>
       </div>
       <Aside
