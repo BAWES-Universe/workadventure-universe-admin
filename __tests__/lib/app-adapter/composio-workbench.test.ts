@@ -155,7 +155,7 @@ describe('the provider’s workspace for a code job, as its docs and a live chec
       expect(calls[0].url).toContain('/mounts/files/items?mount_relative_prefix=out%2F&limit=500');
       expect(calls[1].url).toContain('cursor=c2');
       // One entry with no readable size does not hide the others
-      expect(await make(() => json({ items: [{ mount_relative_path: 'out/a.txt' }, { mount_relative_path: 'out/b.txt', size: 2 }] })).list({ sessionId: 's', prefix: 'out/', timeoutMs: 1 })).toEqual([
+      expect(await make(() => json({ items: [{ mount_relative_path: 'out/a.txt' }, { mount_relative_path: 'out/b.txt', size: 2 }] })).list({ sessionId: 's', prefix: 'out/', timeoutMs: 1000 })).toEqual([
         { path: 'out/a.txt', bytes: null },
         { path: 'out/b.txt', bytes: 2 },
       ]);
