@@ -484,6 +484,33 @@ run('what a bot remembers about a person (real database)', () => {
     expect(text).not.toContain('chess');
   });
 
+  it('a person’s own Forget and a "forget that" in the chat on one moved-off row both hold', async () => {
+    const saved = storedPlayerId(`paths-${tag}@example.test`);
+    const aside = `${saved.replace('unverified-', 'apart-')}-${people.omar.id}`;
+    const row = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: aside, userId: people.omar.id, isGuest: false, memories: memoryOf({ preferences: [COFFEE, 'chess'] }) } });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The row is held, so both Forgets have begun before either can write it
+    const holding = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT "id" FROM "bots_memory" WHERE "id" = ${row.id} FOR UPDATE`;
+      await gate;
+    });
+    await settle();
+    const mine = forgetMine(as('omar', `/api/bots/${melodyId}/my-memory/forget`, { itemId: memoryItemKey('pref', null, COFFEE) }), params(melodyId));
+    await settle();
+    // As the bot server sends it: it is sent under the address nobody holds
+    const chat = forgetKeys(melodyId, [saved], new Map([[memoryItemKey('pref', null, 'chess'), 'pref']]));
+    await settle();
+    release();
+    const [answer] = await Promise.all([mine, chat, holding]);
+    expect(answer.status).toBe(200);
+    const text = JSON.stringify((await rows(melodyId, aside))?.memories);
+    expect(text).not.toContain(COFFEE);
+    expect(text).not.toContain('chess');
+  });
+
   it('a manager who forgets a former account’s history never has the bot server drop whoever has the address now, row or not', async () => {
     const email = `sara-${tag}@example.test`;
     const saved = storedPlayerId(email);
