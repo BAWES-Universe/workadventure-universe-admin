@@ -20,8 +20,21 @@ const escapeText = (text: string): string =>
  * page as a tag at all, whatever the document's policy says.
  */
 const documents = new Marked({
+  // A picture that is itself a link, like a badge, stays inside its own link: as its words
+  walkTokens: (token) => {
+    if (token.type !== 'link') return;
+    token.tokens = token.tokens?.map((inner) =>
+      inner.type === 'image' ? { type: 'text', raw: inner.raw, text: escapeText(inner.text || inner.href) } : inner
+    );
+  },
   renderer: {
     html: (html: string) => escapeText(html),
+    // Only a picture written into the document itself is drawn. One from a web address is a link to it, as in the docs
+    // window in the game, so opening a document asks nothing of another site.
+    image: (href: string, _title: string | null, text: string) => {
+      if (/^data:image\//i.test(href)) return `<img src="${escapeText(href)}" alt="${escapeText(text)}">`;
+      return /^https?:\/\//i.test(href) ? `<a href="${escapeText(href)}">${escapeText(text || href)}</a>` : escapeText(text);
+    },
   },
 });
 
@@ -51,8 +64,8 @@ export const KEEP_SINGLE_LINE_BREAKS = true;
 
 /**
  * A document for the public link page: the Markdown drawn as HTML, in a page of its own that the page shows in an iframe
- * without its own origin. The document's own policy blocks everything but styles, https images and the one script above
- * (by its hash), so nothing a document says can run or reach anything of the viewer.
+ * without its own origin. The document's own policy blocks everything but styles, pictures written into it and the one
+ * script above (by its hash), so nothing a document says can run or reach anything of the viewer.
  *
  * A single new line inside a paragraph, a list item or a quote is drawn as a line break (`KEEP_SINGLE_LINE_BREAKS`), the same as the
  * docs window in the game, so one document reads the same in both. Lists, code blocks, tables and two-space breaks
@@ -61,7 +74,7 @@ export const KEEP_SINGLE_LINE_BREAKS = true;
 export function markdownDocument(markdown: string): string {
   const html = documents.parse(markdown, { async: false, gfm: true, breaks: KEEP_SINGLE_LINE_BREAKS }) as string;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; script-src 'sha256-${HEIGHT_SCRIPT_HASH}'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'sha256-${HEIGHT_SCRIPT_HASH}'">
 <base target="_blank">
 <style>
 :root { color-scheme: dark; }

@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { middleware } from '@/middleware';
-import { sharedPagePolicy } from '@/lib/shared-page-policy';
+import { heldPageDocument, sharedPagePolicy } from '@/lib/shared-page-policy';
 
 const sourcesOf = (policy: string, directive: string): string[] =>
   (policy.split(';').map((part) => part.trim().split(/\s+/)).find(([name]) => name === directive) ?? []).slice(1);
@@ -39,5 +39,22 @@ describe('the policy of the shared page', () => {
       if (before === undefined) delete process.env.ARTIFACTS_PUBLIC_URL;
       else process.env.ARTIFACTS_PUBLIC_URL = before;
     }
+  });
+});
+
+describe("the holder page of an artifact's frame on Orbit's own pages", () => {
+  const policyOf = (holder: string) => /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(holder)?.[1];
+
+  it("may hold only the artifact's own address", () => {
+    const holder = heldPageDocument('https://files.example/a1/v2/index.html?x=1', 'Menu', 'allow-scripts');
+    expect(policyOf(holder)).toBe('frame-src https://files.example/a1/v2/index.html');
+    expect(holder).toContain('<iframe title="Menu" src="https://files.example/a1/v2/index.html?x=1" sandbox="allow-scripts"');
+  });
+
+  it('holds nothing for an address that is not a web one, and keeps a title as text', () => {
+    expect(policyOf(heldPageDocument('data:text/html,hi', 'T', 'allow-scripts'))).toBe("frame-src 'none'");
+    const holder = heldPageDocument('https://files.example/a;b,c', '"><b>', 'allow-scripts');
+    expect(policyOf(holder)).toBe('frame-src https://files.example/a%3Bb%2Cc');
+    expect(holder).toContain('title="&quot;&gt;&lt;b&gt;"');
   });
 });

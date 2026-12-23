@@ -1,5 +1,6 @@
 import { artifactKindLabel } from '@/lib/artifact-labels';
 import { markdownDocument } from '@/lib/artifact-public';
+import { heldPageDocument } from '@/lib/shared-page-policy';
 import type { PublicView } from '@/lib/artifact-service';
 import { PublicArtifactRender, type PublicOpening } from '@/components/public-artifact-render';
 import { PagePaymentsBridge } from '@/components/page-payments-bridge';
@@ -56,12 +57,13 @@ function Frame({ children, footer }: { children: React.ReactNode; footer: React.
  * The artifact itself in its locked frame, view only: a document drawn from its text, anything else from its own address.
  * A link in either opens in a new tab when tapped, as the other site itself (it never takes this page away).
  */
-function ArtifactFrame({ view, className }: { view: PublicView; className: string }) {
-  return view.content !== null ? (
-    <DocumentFrame title={view.title} html={markdownDocument(view.content)} className={className} />
-  ) : (
-    <iframe title={view.title} sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox" src={view.url ?? undefined} referrerPolicy="no-referrer" data-artifact-frame className={className} />
-  );
+const PAGE_SANDBOX = 'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox';
+
+/** `held`: on a page of Orbit's own, where the frame sits in a holder page (see `heldPageDocument`). */
+function ArtifactFrame({ view, className, held = false }: { view: PublicView; className: string; held?: boolean }) {
+  if (view.content !== null) return <DocumentFrame title={view.title} html={markdownDocument(view.content)} className={className} />;
+  const address = held && view.url ? { srcDoc: heldPageDocument(view.url, view.title, PAGE_SANDBOX) } : { src: view.url ?? undefined };
+  return <iframe title={view.title} sandbox={PAGE_SANDBOX} {...address} referrerPolicy="no-referrer" data-artifact-frame className={className} />;
 }
 
 /** The artifact's header and its locked box, the same as the game's window: view only. */
@@ -80,7 +82,7 @@ export function ArtifactBox({ view }: { view: PublicView }) {
       </header>
       {/* On paper the box is just the document: no border, corners, clipping or tint, so nothing of the document can be cut */}
       <div className="min-h-[60dvh] flex-1 overflow-hidden rounded-2xl border border-[#2a2638] bg-[#15121f] print:min-h-0 print:overflow-visible print:rounded-none print:border-0 print:bg-white">
-        <ArtifactFrame view={view} className="block size-full min-h-[60dvh] border-0" />
+        <ArtifactFrame view={view} className="block size-full min-h-[60dvh] border-0" held />
       </div>
     </>
   );
