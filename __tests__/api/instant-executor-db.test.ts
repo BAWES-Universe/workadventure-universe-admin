@@ -1482,6 +1482,44 @@ run('the bounded Instant executor, in a real database', () => {
         await prisma.user.deleteMany({ where: { id: { in: people } } });
       });
 
+      it('a charge that reaches the books after the day is over takes nothing, however late the asker was', async () => {
+        await setLimits();
+        const { createInstantFunds } = await import('@/lib/funding/instant-funds');
+        const books = createInstantFunds();
+        setInstantFunds(books);
+        const p = fakeProvider();
+        liveTools(p);
+        setAdapterForTests(p.adapter);
+        await setBudget(1_000_000_000_000);
+        const { person, bot } = await newOwner('dalal-late');
+        const { availableCredit } = await import('@/lib/credit-spend');
+        await listFor(bot);
+        const before = (await availableCredit(person, 'instant_apps')).availableMicros;
+        // The asker stops between its own look at the age and the ask: by the time the books decide, the day is over
+        let stall: jest.SpyInstance | undefined;
+        const asked: number[] = [];
+        const late: InstantFunds = {
+          ...books,
+          settle: async (input) => {
+            asked.push(input.chargeMicros);
+            stall = jest.spyOn(Date, 'now').mockReturnValue(input.notAfter!.getTime());
+            try {
+              return await books.settle(input);
+            } finally {
+              stall.mockRestore();
+            }
+          },
+        };
+        const out = await runInstant({ botId: bot, personId: person, tool: 'EXA_SEARCH', arguments: { query: 'weather' }, callId: callId() }, { adapter: p.adapter, funds: late });
+        expect(out).toMatchObject({ status: 'done' });
+        expect(asked[0]).toBeGreaterThan(0);
+        const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: person } });
+        expect(row).toMatchObject({ customerState: 'released', customerMicros: BigInt(0) });
+        expect((await availableCredit(person, 'instant_apps')).availableMicros).toBe(before);
+        const { forgetToolSchemas } = await import('@/lib/instant/tools');
+        forgetToolSchemas();
+      });
+
       it('with the month’s budget gone: no research tools, "not given" said once, a run refused as not given (no carry-on), and nothing ready to use', async () => {
         await setLimits();
         const { createInstantFunds } = await import('@/lib/funding/instant-funds');

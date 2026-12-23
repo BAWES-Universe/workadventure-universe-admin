@@ -255,7 +255,7 @@ async function holdLocks(tx: Tx, holdId: string, personId: string): Promise<stri
  * The step ran: it is charged `customerMicros` (up to what was held), in the order the room was taken, and the rest goes back. Safe to
  * say twice: once it ended it stays as it ended, and a second word, even a different one, changes nothing.
  */
-export async function settleHold(input: { holdKey: string; customerMicros: number; provider?: ProviderCost }, now: Date = new Date()): Promise<HoldView | null> {
+export async function settleHold(input: { holdKey: string; customerMicros: number; provider?: ProviderCost; notAfter?: Date }, now: Date = new Date()): Promise<HoldView | null> {
   if (!Number.isSafeInteger(input.customerMicros) || input.customerMicros < 0) throw new RangeError('customerMicros must be a whole number, 0 or more');
   const head = await prisma.creditHold.findUnique({ where: { holdKey: input.holdKey }, select: { id: true, personId: true } });
   if (!head) return null;
@@ -265,7 +265,9 @@ export async function settleHold(input: { holdKey: string; customerMicros: numbe
     if (!row) return null;
     if (row.state !== 'held') return holdView(row);
     if (input.customerMicros > asNumber(row.amountMicros)) throw new RangeError('A step cannot be charged more than was held for it');
-    let left = input.customerMicros;
+    // The deadline is judged here, under the hold's lock, by the clock as it reads now: however long the asker took to get here, nothing is taken late
+    const customerMicros = input.notAfter && Date.now() >= input.notAfter.getTime() ? 0 : input.customerMicros;
+    let left = customerMicros;
     for (const allocation of row.allocations) {
       const amount = asNumber(allocation.amountMicros);
       const charged = Math.min(amount, left);
@@ -276,7 +278,7 @@ export async function settleHold(input: { holdKey: string; customerMicros: numbe
       where: { id: row.id },
       data: {
         state: 'settled',
-        customerMicros: BigInt(input.customerMicros),
+        customerMicros: BigInt(customerMicros),
         closedAt: now,
         ...(input.provider ? { providerCostMicros: input.provider.costMicros === null ? null : BigInt(input.provider.costMicros), providerCostBasis: input.provider.basis } : {}),
       },

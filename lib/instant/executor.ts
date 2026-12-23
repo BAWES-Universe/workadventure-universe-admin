@@ -490,13 +490,14 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
     const providerMicros = asNumber(run.providerMicros);
     // The markup the hold was made with, never today's: a settlement said again after a markup change asks the books for the same amount
     // Zero rather than a release: a settlement the books already took answers with what was really charged, and an open hold goes back whole.
-    // The age is looked at again here, as late as it can be: a sweep's `now` is from when it began, and no amount may leave after the day is over
+    // The age is looked at again here: a sweep's `now` is from when it began. The books are told when the day is over too, and judge it under
+    // their own lock, so an ask that gets to them late takes nothing
     const letGo = isLetGoForAge(run.detail) || isOld(run, new Date(Math.max(ctx.now?.getTime() ?? 0, Date.now())));
     const charge = letGo ? 0 : customerChargeFor(providerMicros, asNumber(run.holdMicros), run.markupBps ?? limits.markupBps);
     let confirmed: number | null = null;
     try {
       // Read as what a books adapter may actually send: the amount is checked at run time, whatever the type promises
-      const answer: { ok: boolean; chargedMicros?: unknown } = await ctx.funds.settle({ key: fundsKey(run.id), chargeMicros: charge, providerCostMicros: providerMicros });
+      const answer: { ok: boolean; chargedMicros?: unknown } = await ctx.funds.settle({ key: fundsKey(run.id), chargeMicros: charge, providerCostMicros: providerMicros, notAfter: new Date(startedAt(run).getTime() + OLD_RUN_MINUTES * MINUTE) });
       // A settlement the books took before (and this side never recorded) answers with its FIRST amount: that is what the person was
       // charged, so that is what is recorded, whatever today's figures work out to. A yes without a readable amount is not taken as done.
       const amount = answer.chargedMicros;
@@ -513,9 +514,10 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
       // Under the run's own lock, like every other writer of the run (late evidence, a lookup, the repair of an event): a repair that read the run
       // before this step cannot write the event with "not known" after this step has looked for it and found nothing to update
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`instant:run:${run.id}`}, 0))`;
-      // Read again under the lock: the clean-up may have marked it old meanwhile, and its zero may be the amount the books took
+      // Read again under the lock: the clean-up may have marked it old meanwhile, and its zero may be the amount the books took. A zero for
+      // an amount that was asked is the books' own: the day was over when the ask got there, or they had already let the run go
       const marked = await tx.instantRun.findUnique({ where: { id: runId }, select: { detail: true } });
-      const freed = confirmed === 0 && (letGo || isLetGoForAge(marked?.detail));
+      const freed = confirmed === 0 && (letGo || charge > 0 || isLetGoForAge(marked?.detail));
       await tx.instantRun.updateMany({ where: { id: runId, customerState: 'held' }, data: { customerState: freed ? 'released' : 'charged', customerMicros: BigInt(confirmed) } });
       // The meter event of the run says what the person was charged only from here, at the amount the books confirmed: the one writer of the event
       await reportInstantRunIn(tx, runId, ctx.now ?? new Date(), { insertIsBestEffort: true });
