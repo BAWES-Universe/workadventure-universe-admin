@@ -187,6 +187,9 @@ run('the Brick for guests, in a real database', () => {
     expect(served.brick.chatInstructions).toContain('Room: Lobby (The coffee corner is on the second row)');
     expect(served.brick.chatInstructions).not.toMatch(/free/i);
     expect(served.brick.chatInstructions).toContain('I can only remember things once I\'m yours');
+    // A guest's first screen says it is AI and offers what people made: the Brick says the same, and invents none
+    expect(served.brick.chatInstructions).toContain('say you are an AI');
+    expect(served.brick.chatInstructions).toContain('Never make one up');
     expect(served.credentials.source).toBe('universe-ai');
     expect(served.credentials.providerId).toBeTruthy();
     // A room outside any universe still has it, and nothing about it
