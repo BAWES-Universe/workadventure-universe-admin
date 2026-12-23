@@ -59,6 +59,14 @@ test('a request that is not a page and its own files is refused', async (t) => {
   assert.equal((await call('GET', '/open'))[0], 404);
 });
 
+test('a picture written into the code may be any kind a browser draws', async (t) => {
+  const { call } = await box(t, { open: async () => ({ status: 'loaded', pictures: [], words: '' }) });
+  const extra = ['image/svg+xml', 'image/bmp', 'image/x-icon', 'image/png'].map((type) => ({ type, data: '' }));
+  assert.equal((await call('POST', '/open', { ...good(), extra }))[0], 200);
+  // Not as a file of the version
+  assert.equal((await call('POST', '/open', { ...good(), files: [...good().files, { name: 'a.bmp', type: 'image/bmp', data: '' }] }))[0], 400);
+});
+
 test('where the sandbox cannot start, nothing is opened', async (t) => {
   const { call } = await box(t, { test: async () => false, open: async () => assert.fail('nothing may be opened') });
   assert.deepEqual(await call('GET', '/health'), [503, { ok: false, code: 'no_sandbox' }]);

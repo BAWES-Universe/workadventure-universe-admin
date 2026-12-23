@@ -204,6 +204,12 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
       for (const id of ids) await queue('c:' + id, false);
     });
     if (shadow) {
+      const trying = picture && watched(picture) ? picture.candidateRevisionId : null;
+      if (trying) {
+        await attempt('watch_opened', async () => {
+          for (const ref of await pages.unasked(trying)) await queue(ref, true);
+        });
+      }
       await attempt('watch_listings', async () => {
         const page = await listOnDiscover({ shelf: 'new', after: listed, limit: PAGE });
         listed = page.next ?? undefined;

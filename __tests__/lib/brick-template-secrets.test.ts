@@ -95,3 +95,30 @@ describe('the secret check of the look before sharing', () => {
     expect(blocksSharing(findInText('password: Summer2026!x', 'instructions'))).toBe(true);
   });
 });
+
+describe('the secret check on code, and on very large text', () => {
+  const code = (text: string) => findInText(text, 'published', { code: true }).filter((finding) => finding.kind === 'secret').map((finding) => finding.what);
+
+  it('takes a name set to something worked out for code, not a key', () => {
+    for (const line of [
+      'const secret = Math.floor(Math.random()*100)+1', 'let password = generatePassword(16)',
+      'const password = document.getElementById("pw").value', 'const token = this.nextToken()', '{ "token": this.current }',
+    ]) expect(code(line)).toEqual([]);
+  });
+
+  it('still finds a value written out in quotes, and keys by their shape', () => {
+    for (const line of ['const password = "hunter2hunter2"', "{ 'token': 'abc12345def' }", 'secret: `correct-horse-staple`']) {
+      expect(code(line)).toEqual(['a password or key written out']);
+    }
+    expect(code('const k = sk-proj-abcdefghijklmnopqrstuvwxyz123456')).toEqual(['an AI or API key']);
+  });
+
+  it.each([
+    ['dotted runs', 'a.'], ['key starts', 'sk-'], ['token starts', 'eyJ-'], ['spaced digits', '1 '], ['link starts', 'a://'],
+  ])('reads half a million characters of %s without holding the server', (_name, unit) => {
+    const text = unit.repeat(Math.ceil(500_000 / unit.length)) + 'x ' + 'Abcdefghij1234567890Abcdefghij1234567890Xy '.repeat(2_000);
+    const started = Date.now();
+    findInText(text, 'published');
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+});

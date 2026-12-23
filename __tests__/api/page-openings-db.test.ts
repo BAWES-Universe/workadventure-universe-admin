@@ -345,4 +345,55 @@ run('Opening a page before it is checked', () => {
     await Promise.all([w.pages.idle(), other.idle()]);
     expect(most).toBe(1);
   });
+  it('counts a run that never ended as a try, so a page cannot take the server down over and over', async () => {
+    const open = jest.fn(async () => answer());
+    const w = world(open);
+    await w.ready();
+    const p = await page();
+    await w.pages.check(p.subject, (await import('@/lib/decisions/content')).listingFingerprint(p.row.id, p.row.epoch, 1, 'Stars'), true);
+    // As a server that stopped in the middle would leave it, more often than a page is tried
+    await prisma.pageOpening.updateMany({ where: { subjectRef: p.subject }, data: { attempts: 2, leaseUntil: new Date(Date.now() - 1000), runAfter: new Date(0) } });
+    w.pages.kick();
+    await w.pages.idle();
+    expect(open).not.toHaveBeenCalled();
+    expect(await p.opening()).toMatchObject({ status: 'unverifiable', cause: 'opener_failed', attempts: 3 });
+  });
+
+  it('puts an opened page in line for a model being tried without waiting for its walk to come round', async () => {
+    const w = world(async () => answer());
+    await w.ready();
+    const p = await page();
+    await w.step();
+    await w.step();
+    await w.step();
+    const picture = await prisma.decisionSlot.findUniqueOrThrow({ where: { slot: 'picture-check' } });
+    expect(await w.pages.unasked(picture.liveRevisionId!)).toEqual([]);
+    await prisma.pageOpening.updateMany({ where: { subjectRef: p.subject }, data: { status: 'ready' } });
+    expect(await w.pages.unasked('a-model-not-asked-yet')).toEqual([p.subject]);
+  });
+
+  it('puts every picture written into the code on the sheets, whatever it is labelled', async () => {
+    const asked: OpenRequest[] = [];
+    const w = world(async (request) => { asked.push(request); return answer({ imagesGiven: request.extra.length, imagesShown: request.extra.length }); });
+    await w.ready();
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const drawing = Buffer.from('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>').toString('base64');
+    await page(GAME + `<img data-a="data:image/jpg;base64,${png}"><img data-b="data:application/octet-stream;x=1;base64,${png}AA=="><img data-c="data:image/svg+xml;base64,${drawing}">`);
+    await w.step();
+    expect(asked[0].extra.map((picture) => picture.type)).toEqual(['image/png', 'image/png', 'image/svg+xml']);
+    const odd = await page(GAME + `<img data-a="data:image/heic;base64,AAAAHGZ0eXBoZWlj">`);
+    await w.step();
+    await w.step();
+    expect(await odd.opening()).toMatchObject({ status: 'unverifiable', cause: 'unreadable' });
+  });
+
+  it('opens a guessing game: a secret worked out in its code is not a key written out', async () => {
+    const w = world(async () => answer());
+    await w.ready();
+    const p = await page(GAME + '<script>const secret = Math.floor(Math.random()*100)+1; const f="data:font/woff2;charset=utf-8;base64,' + 'A1b2C3d4'.repeat(12) + '"</script>');
+    await w.step();
+    await w.step();
+    await w.step();
+    expect(await p.read()).toMatchObject({ state: 'on_discover' });
+  });
 });

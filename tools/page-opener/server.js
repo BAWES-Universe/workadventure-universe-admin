@@ -12,6 +12,9 @@ const SOCKET = process.env.PAGE_OPENER_SOCKET || '/run/page-opener/opener.sock';
 /** Ceilings this box keeps whatever it is asked. Orbit's settings live inside them. */
 const CEILING = { bodyBytes: 90 * 1024 * 1024, atOnce: 4, loadSeconds: 60, laterSeconds: 30, pictures: 16, words: 500_000, files: 1_000 };
 
+/** Also taken for a picture written into the code: what a browser draws besides the kinds a version may carry. */
+const INLINE_ONLY = new Set(['image/bmp', 'image/x-icon']);
+
 const FILE_TYPES = new Set([
   'text/html; charset=utf-8', 'image/svg+xml',
   'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif',
@@ -32,8 +35,8 @@ const whole = (value, min, max) => {
   return value;
 };
 
-function fileOf(value) {
-  if (!value || typeof value.type !== 'string' || !FILE_TYPES.has(value.type) || typeof value.data !== 'string') throw new Refused(400, 'bad_request');
+function fileOf(value, more) {
+  if (!value || typeof value.type !== 'string' || !(FILE_TYPES.has(value.type) || more?.has(value.type)) || typeof value.data !== 'string') throw new Refused(400, 'bad_request');
   return { type: value.type, data: Buffer.from(value.data, 'base64') };
 }
 
@@ -56,8 +59,8 @@ function jobOf(body) {
   }
   const first = map.get(entry);
   if (!first || !(first.type.startsWith('text/html') || first.type === 'image/svg+xml')) throw new Refused(400, 'bad_request');
-  const inline = extra.map(fileOf);
-  if (inline.some((file) => file.type === 'image/svg+xml' || !file.type.startsWith('image/'))) throw new Refused(400, 'bad_request');
+  const inline = extra.map((file) => fileOf(file, INLINE_ONLY));
+  if (inline.some((file) => !file.type.startsWith('image/'))) throw new Refused(400, 'bad_request');
   return {
     entry,
     base,

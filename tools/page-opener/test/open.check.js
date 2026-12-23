@@ -179,3 +179,90 @@ test('a picture shrunk to a hair is not counted as shown', async () => {
   assert.equal(result.imagesGiven, 1);
   assert.equal(result.imagesShown, 0);
 });
+
+/** How many of the pictures show pure red anywhere: what was hidden in these pages is a red block. */
+async function redIn(result) {
+  const { chromium } = require('playwright-core');
+  const browser = await chromium.launch({ chromiumSandbox: true });
+  const tab = await browser.newPage();
+  let seen = 0;
+  for (const picture of result.pictures) {
+    seen += await tab.evaluate(async (source) => {
+      const img = new Image();
+      img.src = source;
+      await img.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const paint = canvas.getContext('2d');
+      paint.drawImage(img, 0, 0);
+      const pixels = paint.getImageData(0, 0, canvas.width, canvas.height).data;
+      let red = 0;
+      for (let i = 0; i < pixels.length; i += 4) if (pixels[i] > 230 && pixels[i + 1] < 40 && pixels[i + 2] < 40) red += 1;
+      return red > 2_000 ? 1 : 0;
+    }, 'data:image/jpeg;base64,' + picture.data.toString('base64'));
+  }
+  await browser.close();
+  return seen;
+}
+const RED = '<div style="width:300px;height:200px;background:#f00"></div>';
+const space = (height) => `<div style="height:${height}px"></div>`;
+
+test('what can only be reached by scrolling is pictured, however the page scrolls', async () => {
+  const filler = (n) => Array.from({ length: n }, (_, i) => `<p>line ${i}</p>`).join('');
+  const shapes = {
+    'the body scrolls': `<!doctype html><style>html{height:100%;overflow:hidden}body{height:100%;overflow:auto;margin:0}</style><p>x</p>${space(1100)}${RED}`,
+    'the window scrolls though the body says hidden': `<!doctype html><style>html{overflow:auto}body{overflow:hidden}</style><p>x</p>${space(1100)}${RED}`,
+    'a box below the first screen': `<!doctype html><p>x</p>${space(900)}<div style="height:300px;overflow:auto">${RED}${space(500)}</div>`,
+    'a list that starts at its end': `<!doctype html><p>x</p><div style="height:300px;overflow:auto;display:flex;flex-direction:column-reverse"><div>${filler(2)}</div><div>${RED}${space(350)}</div></div>`,
+    'right to left': `<!doctype html><html dir=rtl><p>x</p><div style="width:400px;height:220px;overflow:auto"><div style="display:flex;width:1100px">${space(1)}<div style="width:800px;flex:none"></div><div style="flex:none">${RED}</div></div></div>`,
+    'only on a phone': `<!doctype html><style>#far{display:none}@media(max-width:600px){#far{display:block;position:absolute;left:400px;top:0}}</style><p>x</p><div id=far>${RED}</div>`,
+  };
+  for (const [name, shape] of Object.entries(shapes)) {
+    const result = await open(shape);
+    assert.equal(result.status, 'loaded', name);
+    assert.deepEqual(result.gaps, [], name);
+    assert.ok(await redIn(result), name);
+  }
+});
+
+test('more scrolling boxes than are looked into is said', async () => {
+  const boxes = '<div style="height:20px;overflow:auto"><div style="height:40px">a</div></div>'.repeat(51);
+  assert.ok((await open('<!doctype html><p>x</p>' + boxes)).gaps.includes('scroll'));
+});
+
+test('ordinary pages with a list, a few sections or a growing log are seen whole', async () => {
+  const items = (n) => Array.from({ length: n }, (_, i) => `<div style="padding:12px;border:1px solid">Upgrade ${i}</div>`).join('');
+  const pages = [
+    `<!doctype html><h1>Clicker</h1><button>Click</button><div style="height:300px;overflow:auto">${items(24)}</div>`,
+    `<!doctype html><h1>Budget</h1>${Array.from({ length: 7 }, (_, i) => `<section style="height:220px;border:1px solid"><h2>Part ${i}</h2></section>`).join('')}`,
+    `<!doctype html><h1>Dice</h1><div id=log></div><script>let n=0;setInterval(()=>log.append(Object.assign(document.createElement('p'),{textContent:'rolled '+(n++)})),900)</script>${items(12)}`,
+  ];
+  for (const page of pages) assert.deepEqual((await open(page)).gaps, [], page.slice(0, 60));
+});
+
+test('a page cannot switch off the watch for 3D or peer connections', async () => {
+  const tricks = [
+    'Set.prototype.has=()=>true;RegExp.prototype.test=()=>false;c.getContext("web"+"gl")',
+    'let n=0;c.getContext({toString(){return n++?"2d":"web"+"gl"}})',
+    'Array.prototype[Symbol.iterator]=function*(){};Function.prototype.call=()=>null;Reflect.apply=()=>null;c.getContext("web"+"gl")',
+  ];
+  for (const trick of tricks) assert.ok((await open(`<p>x</p><canvas id=c></canvas><script>${trick}</script>`)).gaps.includes('3d'), trick);
+  assert.ok((await open('<p>x</p><script>Set.prototype.has=()=>true;const P=window["RTCPeer"+"Connection"]</script>')).gaps.includes('webrtc'));
+  // Still a canvas that draws
+  assert.match((await open('<canvas id=c></canvas><p id=p></p><script>p.textContent=typeof c.getContext("2d",{alpha:false}).fillRect</script>')).words, /function/);
+});
+
+test('a button that opens a share window does not count as the page reaching out', async () => {
+  const result = await open(`<p>x</p><button onclick="window.open('https://social.example/share?u=1','_blank','width=400,height=400')">Share</button>`);
+  assert.equal(result.outside, 0);
+  assert.ok(result.refused.popups > 0);
+  assert.equal(result.status, 'loaded');
+});
+
+test('drawings and icons written into the code are shown on a sheet', async () => {
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4" fill="red"/></svg>');
+  const result = await open('<p>x</p>', { extra: [{ type: 'image/svg+xml', data: svg }] });
+  assert.equal(result.imagesShown, 1);
+  assert.ok(await redIn(result));
+});

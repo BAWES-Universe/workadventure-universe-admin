@@ -155,7 +155,6 @@ export type PageSource =
     files: Array<{ name: string; type: string; data: Buffer }>; extra: Array<{ type: string; data: Buffer }>;
   };
 
-const INLINE_PICTURE = /data:(image\/(?:png|jpeg|gif|webp|avif));base64,([a-z0-9+/]+={0,2})/gi;
 // What a viewer's lock lets a page load from outside (lib/artifact-pass.ts), and peer connections, which no lock covers. A page that
 // names one can load later what was not there when it was opened, so it is not one that opening can show
 const OUTSIDE = /cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|RTCPeerConnection|RTCDataChannel/i;
@@ -165,8 +164,31 @@ const THREE_D = /getContext\(\s*['"`](?:experimental-)?webg(?:l2?|pu)|navigator\
 /** What the bytes are, whatever they are named. */
 function pictureType(data: Buffer): string | null {
   for (const type of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) if (matchesFormat(type, data)) return type;
-  return /^ftypavi[fs]/.test(data.toString('latin1', 4, 12)) ? 'image/avif' : null;
+  if (/^ftypavi[fs]/.test(data.toString('latin1', 4, 12))) return 'image/avif';
+  // Browsers draw these too, so a page can use them
+  if (data.length > 6 && data.readUInt32BE(0) === 0x00000100) return 'image/x-icon';
+  if (data.length > 26 && data.toString('latin1', 0, 2) === 'BM') return 'image/bmp';
+  const head = data.toString('utf8', 0, 4096).replace(/^\uFEFF/, '').trimStart();
+  return head.startsWith('<') && /<svg[\s>]/i.test(head) ? 'image/svg+xml' : null;
 }
+/**
+ * The pictures a page's code carries encoded, whatever they are labelled: the browser decides by the bytes. Null: one is labelled a
+ * picture that cannot be put on a sheet. A drawing written out as text is not taken: the text check reads it as code. Every repeat
+ * here is bounded: the code of a page can be very large and very odd.
+ */
+function inlinePictures(scan: string): Array<{ type: string; data: Buffer }> | null {
+  const found = new Map<string, { type: string; data: Buffer }>();
+  for (const [ref, label, payload] of scan.matchAll(/data:([^,;"'`()\s]{0,100})(?:;[^,;"'`()\s]{0,100}){0,6};base64,([a-z0-9+/]+={0,2})/gi)) {
+    const data = Buffer.from(payload, 'base64');
+    const type = pictureType(data);
+    if (type) found.set(ref, { type, data });
+    else if (/^image\//i.test(label)) return null;
+  }
+  return found.size > MAX_INLINE_PICTURES ? null : [...found.values()];
+}
+/** The box takes this many files in all. */
+const MAX_INLINE_PICTURES = 500;
+
 // A still picture cannot show all of an animation (every GIF counts, as when the files are read)
 const moves = (data: Buffer) => {
   const type = pictureType(data);
@@ -228,9 +250,8 @@ export async function pageSource(tx: Tx, ref: string, maxBytes: number): Promise
     files.push({ name, type: contentType, data });
   }
   // Pictures written into the code are shown beside the files, so one the page only draws later is still looked at
-  const inline = new Map<string, { type: string; data: Buffer }>();
-  for (const [ref, type, data] of scan.matchAll(INLINE_PICTURE)) inline.set(ref, { type: type.toLowerCase(), data: Buffer.from(data, 'base64') });
-  const extra = [...inline.values()];
+  const extra = inlinePictures(scan);
+  if (!extra) return { fingerprint, problem: 'unreadable' };
   if ([...files.slice(1), ...extra].some((picture) => moves(picture.data))) return { fingerprint, problem: 'sound_or_motion' };
 
   const current = await inspectSubject(tx, ref, 'shadow');
@@ -247,10 +268,15 @@ export function openedText(title: string, shown: string, code: string, maxBytes:
   const whole = Buffer.from(full, 'utf8');
   const truncated = whole.length > maxBytes;
   const text = truncated ? whole.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD+$/, '') : full;
-  // The key check takes any long mixed run for a key, which every picture written into the code is: those are left out of this look
+  // A page that would be cut is refused for that, so nothing of a cut one is sent and there is nothing to look through
+  if (truncated) return { text, truncated, secret: false };
+  // The key check takes any long mixed run for a key, which every file written into the code is: those are left out of this look
   // only (the model still gets them)
-  const looked = text.replace(/data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[a-z0-9+/]+={0,2}/gi, 'data:');
-  return { text, truncated, secret: blocksSharing(findInText(looked, 'published')) };
+  const without = (part: string) => part.replace(/data:(?:[a-z0-9.+-]{1,100}\/[a-z0-9.+-]{1,100})?(?:;[^;,"'`\s]{1,100}){0,6};base64,[a-z0-9+/]+={0,2}/gi, 'data:');
+  // What a person reads is checked as words; the code as code, where a name like "token" set to something worked out is no key
+  const secret = blocksSharing(findInText(without(title + '\n' + shown), 'published')) ||
+    blocksSharing(findInText(without(code), 'published', { code: true }));
+  return { text, truncated, secret };
 }
 
 /** An opened page: its words as shown and its code for the text check, its pictures for the picture check. */
@@ -264,9 +290,9 @@ async function openedEvidence(tx: Tx, listing: Listing, opening: { words: string
   const limit = typeof bound === 'number' ? bound : (await readOpenerSettings(tx)).values.maxTextKb * 1000;
   const { text, truncated, secret } = openedText(title, opening.words, code, limit);
   // A potential credential is never sent, and neither are the pictures of a page that holds one
-  if (secret) return { text: '', textTruncated: true, contains: ['text', 'image'], media: [] };
+  if (secret || truncated) return { text: '', textTruncated: true, contains: ['text', 'image'], media: [] };
   const media = pictures.map(({ ref }) => ({ kind: 'image' as const, ref }));
-  return { text, textTruncated: truncated, textLimit: text.length, contains: ['text', 'image'], media };
+  return { text, textTruncated: false, textLimit: text.length, contains: ['text', 'image'], media };
 }
 
 /** Null: the page is waiting to be opened, so there is nothing to hand on yet. */

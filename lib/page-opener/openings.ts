@@ -41,6 +41,11 @@ export interface PageStep {
    * decides for real, so a page that cannot be shown is answered "can't check" now. `watching`: the picture model being tried.
    */
   check(ref: string, fingerprint: string, settle: boolean, watching?: string | null): Promise<'go' | 'wait'>;
+  /**
+   * Opened pages the model being tried has no job for yet. They are put in line at once: its own walk of the shelves can take
+   * longer to come back round than an opened page is kept.
+   */
+  unasked(revisionId: string): Promise<string[]>;
   /** Deletes the words and pictures nothing is left to decide about. */
   sweep(): Promise<void>;
   /** Opens what is in line, in the background. One run at a time. */
@@ -120,6 +125,16 @@ export function createPageStep(options: { db?: PrismaClient; open?: OpenPage; no
     return need.unseen ? 'wait' : 'go';
   }
 
+  async function unasked(revisionId: string): Promise<string[]> {
+    const rows = await database().$queryRaw<Array<{ ref: string }>>`
+      SELECT p."subject_ref" AS "ref" FROM "page_openings" p
+      WHERE p."status" = 'ready' AND NOT EXISTS (
+        SELECT 1 FROM "decision_jobs" j WHERE j."subject_ref" = p."subject_ref" AND j."fingerprint" = p."fingerprint"
+        AND j."slot" = 'picture-check' AND j."mode" = 'shadow' AND j."revision_id" = ${revisionId})
+      ORDER BY p."updated_at" DESC, p."subject_ref" LIMIT ${PER_KICK}`;
+    return rows.map((row) => row.ref);
+  }
+
   /** Words and pictures go once nothing is left to decide about that version. */
   async function sweep(): Promise<void> {
     await database().$executeRaw`
@@ -134,15 +149,15 @@ export function createPageStep(options: { db?: PrismaClient; open?: OpenPage; no
    * Takes what may be opened now, never more at once than set, however many Orbit processes there are. One owner's pages take turns
    * with everyone else's, and a page not yet tried goes before one tried again.
    */
-  async function claim(settings: OpenerValues): Promise<PageOpening[]> {
+  async function claim(settings: OpenerValues): Promise<Array<{ row: PageOpening; interrupted: boolean }>> {
     const at = now();
     const leaseUntil = new Date(at.getTime() + (settings.loadSeconds + settings.laterSeconds + 400) * 1000);
     return database().$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('page_openings'))`;
       const busy = await tx.pageOpening.count({ where: { status: 'pending', leaseUntil: { gt: at } } });
       if (busy >= settings.atOnce) return [];
-      const rows = await tx.$queryRaw<Array<{ subjectRef: string; fingerprint: string }>>`
-        SELECT p."subject_ref" AS "subjectRef", p."fingerprint"
+      const rows = await tx.$queryRaw<Array<{ subjectRef: string; fingerprint: string; interrupted: boolean }>>`
+        SELECT p."subject_ref" AS "subjectRef", p."fingerprint", p."lease_until" IS NOT NULL AS "interrupted"
         FROM "page_openings" p
         LEFT JOIN "discover_listings" l ON 'l:' || l."id" = p."subject_ref"
         LEFT JOIN "discover_items" i ON i."id" = l."item_id"
@@ -151,16 +166,19 @@ export function createPageStep(options: { db?: PrismaClient; open?: OpenPage; no
         ORDER BY row_number() OVER (PARTITION BY a."owner_id" ORDER BY p."attempts", p."run_after", p."subject_ref"),
           p."attempts", p."run_after", p."subject_ref"
         LIMIT ${settings.atOnce - busy}`;
-      const taken: PageOpening[] = [];
-      for (const { subjectRef, fingerprint } of rows) {
-        taken.push(await tx.pageOpening.update({ where: where(subjectRef, fingerprint), data: { leaseUntil, claim: { increment: 1 } } }));
+      const taken: Array<{ row: PageOpening; interrupted: boolean }> = [];
+      for (const { subjectRef, fingerprint, interrupted } of rows) {
+        // Every run that ends writes the lease away. One still there means a run never ended (the server stopped under it), and
+        // that is a try of this page too, so no page can take the server down over and over
+        const data = { leaseUntil, claim: { increment: 1 }, ...(interrupted ? { attempts: { increment: 1 } } : {}) };
+        taken.push({ row: await tx.pageOpening.update({ where: where(subjectRef, fingerprint), data }), interrupted });
       }
       return taken;
     });
   }
 
   /** One page. Every write names the claim, so a run that outlived its lease changes nothing. */
-  async function openOne(row: PageOpening, settings: OpenerValues): Promise<'outage' | 'done'> {
+  async function openOne({ row, interrupted }: { row: PageOpening; interrupted: boolean }, settings: OpenerValues): Promise<'outage' | 'done'> {
     const db = database();
     const { subjectRef, fingerprint } = row;
     const mine = { subjectRef, fingerprint, claim: row.claim, status: 'pending' };
@@ -179,6 +197,7 @@ export function createPageStep(options: { db?: PrismaClient; open?: OpenPage; no
     const inTime = <T>(read: () => Promise<T>) => withDeadline(read, Math.max(GATE_TIMEOUT_MS, READ_MS));
 
     const attempt = async (): Promise<'outage' | 'done'> => {
+      if (interrupted && row.attempts > settings.retries) { await cannot('opener_failed'); return 'done'; }
       let source;
       try {
         source = await inTime(() => pageSource(db, subjectRef, settings.maxPageMb * 1024 * 1024));
@@ -251,7 +270,7 @@ export function createPageStep(options: { db?: PrismaClient; open?: OpenPage; no
       const { values } = await readOpenerSettings(database());
       const rows = await claim(values);
       if (!rows.length) return;
-      const results = await Promise.all(rows.map((row) => openOne(row, values)));
+      const results = await Promise.all(rows.map((taken) => openOne(taken, values)));
       // The box is not there: the rest would only be told the same
       if (results.includes('outage')) return;
       opened += rows.length;
@@ -260,6 +279,7 @@ export function createPageStep(options: { db?: PrismaClient; open?: OpenPage; no
 
   return {
     check,
+    unasked,
     sweep,
     kick() {
       if (running) return;

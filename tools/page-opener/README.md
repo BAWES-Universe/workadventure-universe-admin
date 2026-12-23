@@ -12,7 +12,8 @@ seconds before the second picture, how many pictures, how many characters of wor
 address of anything.
 
 Given back: `loaded`, `blank`, `crashed` or `slow`; five pictures of the page (on load, a moment later, after taps, after keys, at
-phone size), one more for each further windowful a viewer can scroll to, and pictures of its image files; the words it showed
+phone size), then every further windowful a viewer can scroll to (two wide ones or four phone ones to a picture, each at full
+size), and pictures of its image files and of the pictures written into its code; the words it showed
 (closed parts included); what it tried to do (requests to anything outside its own files, pop-ups, dialogs, downloads); and
 `gaps`, what could not be looked at (`scroll`: too long to picture, `frames`, `3d`, `webrtc`). Orbit treats all of it as untrusted and checks it again (`lib/page-opener/client.ts`).
 
