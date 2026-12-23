@@ -45,6 +45,8 @@ const MAX_TRIES = 3;
 const MINUTE = 60 * 1000;
 /** Inside the scheduler only, never a setting: a run this far behind its time is told as late. */
 const LATE_GRACE = 15 * MINUTE;
+/** How late a check that keeps to hours may be taken up and still count as on time: the time between two asks, no more. */
+const HOURS_SLACK = 2 * MINUTE;
 const DAY = 24 * 60 * MINUTE;
 /** How many due items one ask for work looks at. The next ask takes the rest. */
 const CLAIM_BATCH = 50;
@@ -990,6 +992,14 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           if (!run.manual && !run.itemReminder && readCadence(item.cadence)?.type === 'once') await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: now } });
           return null;
         }
+        // Handing it out again would do the work again: a check that keeps to hours is not started outside them (the next one in hours
+        // covers the gap). One the owner asked for, an item reminder, and one whose message already went out (it only needs closing) go on.
+        const hours = readCadence(item.cadence);
+        if (hours && hasHours(hours) && !run.manual && !run.itemReminder && !run.deliveredEventId && !withinHours(hours, item.timeZone, now)) {
+          await keepCarried(tx, run, run.item);
+          await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', finishedAt: now } });
+          return null;
+        }
         if (run.attempts >= MAX_TRIES) {
           await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'failed', error: 'It did not finish in time', finishedAt: now } });
@@ -1142,6 +1152,16 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         const overdue = behind > LATE_GRACE;
         const reminderLike = item.kind === 'reminder' || item.kind === 'schedule';
 
+        // A check that keeps to hours never starts outside them: one that comes late (an outage, a wait for usage) waits for the next hours,
+        // and that run looks over the whole gap. A snooze is the person's own time, so it runs when they said, if taken up then. Looked at
+        // before the usage, so nobody is told at night that a check is waiting.
+        const windowed = cadence && hasHours(cadence) ? cadence : null;
+        if (windowed && !withinHours(windowed, item.timeZone, now) && !(behind <= HOURS_SLACK && item.heldSince === null && (item.regularDueAt !== null || withinHours(windowed, item.timeZone, dueAt)))) {
+          const next = item.regularDueAt && item.regularDueAt.getTime() > now.getTime() ? item.regularDueAt : nextDue(windowed, item.timeZone, item.regularDueAt ?? dueAt, now);
+          await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, ...NOT_HELD } });
+          return null;
+        }
+
         // Usage: a watch, briefing or goal that runs on Universe AI uses the owner's usage, inside the share goals and tasks may use. When it
         // is used up the item waits, with its work saved, and is due again the moment it is back; Brick says so once per wait. A reminder
         // is fixed text with no AI: it always comes, and a Brick on its owner's own key never uses the Universe AI bar.
@@ -1154,14 +1174,16 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           onUniverse = bot.aiProviderRef === UNIVERSE_AI_REF;
           const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings) : ({ ok: true } as const);
           if (!room.ok) {
+            // A check that keeps to hours carries on inside them, and that is the time it is told
+            const resumesAt = windowed && !withinHours(windowed, item.timeZone, room.resumesAt) ? firstDue(windowed, item.timeZone, room.resumesAt) ?? room.resumesAt : room.resumesAt;
             // The notice is owed until the bot server confirms it (markHeldTold); it is handed out now, and handed out again after the
             // retry interval if no confirm came, so an answer that never arrived does not lose it and a quick second ask does not repeat it
             const since = item.heldSince ?? now;
             const owed = item.heldToldAt === null && (item.heldNoticeAt === null || item.heldNoticeAt.getTime() <= now.getTime() - noticeRetry);
-            await tx.brickItem.update({ where: { id }, data: { nextDueAt: room.resumesAt, heldSince: since, ...(owed ? { heldNoticeAt: now } : {}) } });
+            await tx.brickItem.update({ where: { id }, data: { nextDueAt: resumesAt, heldSince: since, ...(owed ? { heldNoticeAt: now } : {}) } });
             if (owed) {
               const owner = await tx.user.findUniqueOrThrow({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
-              notice = { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: room.resumesAt.toISOString(), waitId: since.toISOString() };
+              notice = { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: resumesAt.toISOString(), waitId: since.toISOString() };
             }
             return null;
           }
@@ -1169,13 +1191,6 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
 
         // There is room: the wait is over, whether or not this check goes on to run (the runs a day below can still hold it back)
         if (item.heldSince !== null) await tx.brickItem.update({ where: { id }, data: NOT_HELD });
-
-        // A check that keeps to hours never starts outside them: one that comes late (an outage, a wait for usage) waits for the next hours,
-        // and that run looks over the whole gap. A snooze is the person's own time, so it runs when they said.
-        if (cadence && hasHours(cadence) && !item.regularDueAt && !withinHours(cadence, item.timeZone, now) && !(behind <= LATE_GRACE && item.heldSince === null && withinHours(cadence, item.timeZone, dueAt))) {
-          await tx.brickItem.update({ where: { id }, data: { nextDueAt: nextDue(cadence, item.timeZone, dueAt, now), ...NOT_SNOOZED } });
-          return null;
-        }
 
         // Runs a day: what Universe AI runs for watches, schedules and goals together, per person. A reminder is fixed text with no AI and never uses
         // them, and a Brick on the person's own key is never limited by them.

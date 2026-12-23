@@ -207,6 +207,16 @@ run('goals and tasks, in a real database', () => {
     expect((await claimDueRuns(at(23 * HOUR + MIN))).filter((one) => one.itemId === watch.id)).toHaveLength(1);
   });
 
+  it('a run of a check with hours that was never reported is not handed out again at night', async () => {
+    const noor = await person('noor-hours');
+    const watch = await set(noor, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    // Handed out at 12:00, the bot server goes down, and asks again at 3:00 the next morning
+    const [run] = (await claimDueRuns(at(3 * HOUR))).filter((one) => one.itemId === watch.id);
+    expect(run).toBeDefined();
+    expect((await claimDueRuns(at(18 * HOUR))).filter((one) => one.itemId === watch.id)).toEqual([]);
+    expect((await runsOf(watch.id)).map((one) => one.state)).toEqual(['dropped']);
+  });
+
   it('after an outage a reminder comes once and says it is late, a watch does one fresh check, and nothing is replayed', async () => {
     const dana = await person('dana');
     const briefing = await set(dana, { kind: 'schedule', words: 'Tell me what is on', cadence: { type: 'daily', time: '07:30', days: [0, 1, 2, 3, 4] } });

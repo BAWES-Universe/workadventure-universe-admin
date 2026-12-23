@@ -963,6 +963,37 @@ run('bringing a Brick along, in a real database', () => {
       expect((await (await card()).json()).work).toEqual([{ id: open, title: 'Study table', kind: 'page' }]);
       await prisma.artifact.deleteMany({ where: { id: { in: [open, linked, draft] } } });
     });
+
+    it('answers nobody the Brick is not visiting for, and drops a piece that is narrowed after it was picked', async () => {
+      const open = await piece('Study table', 'public', 1);
+      as(sara);
+      expect((await save({ tryFirst: 'Make a loop', work: [open] })).status).toBe(200);
+      await startVisit(brickId, sara.id, universes.open.roomUrl);
+      as(omar);
+      expect((await card()).status).toBe(200);
+
+      // The universe stops taking visiting Bricks
+      await prisma.universe.update({ where: { id: universes.open.id }, data: { allowVisitingBricks: false } });
+      expect((await card()).status).toBe(404);
+      await prisma.universe.update({ where: { id: universes.open.id }, data: { allowVisitingBricks: true } });
+
+      // The person asking is banned from it
+      const ban = await prisma.ban.create({ data: { userId: omar.id, universeId: universes.open.id, isActive: true } });
+      expect((await card()).status).toBe(404);
+      await prisma.ban.delete({ where: { id: ban.id } });
+
+      // Its owner is banned from it
+      const owners = await prisma.ban.create({ data: { userId: sara.id, universeId: universes.open.id, isActive: true } });
+      expect((await card()).status).toBe(404);
+      await prisma.ban.delete({ where: { id: owners.id } });
+
+      // Picked while Public, then "anyone with the link": the link is not handed to people who meet the Brick
+      await prisma.artifact.update({ where: { id: open }, data: { openScope: 'link' } });
+      expect((await (await card()).json()).work).toEqual([]);
+      as(sara);
+      expect((await (await getCard(call('GET', `/api/bricks/${brickId}/card?edit=1`), ids(brickId))).json()).work).toEqual([]);
+      await prisma.artifact.delete({ where: { id: open } });
+    });
   });
 
   describe('what a visit does not touch', () => {
