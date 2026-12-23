@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { adoptEmailRows, lockRowMoves } from '@/lib/bot-memory-person';
+import { addressesStillKept, adoptEmailRows, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
@@ -68,30 +68,30 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     await adoptEmailRows(id);
     const who = storedPlayerId(currentIdOf(person.userUuid));
     const history = earlierIdOf(who);
-    // The id the row carried too, where it is not their saved id: a bot server from before #505 knows them by it
-    const other = who === person.userUuid ? null : who;
-    // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
-    const [, , deleted] = await prisma.$transaction([
-      lockRowMoves(prisma, id),
-      prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),
-      prisma.botsMemory.deleteMany({ where: { id: person.id } }),
-      prisma.botFile.deleteMany({ where: forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId }) }),
-      // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
-      // people still named on it
-      ...(person.userUuid
-        ? [prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`]
-        : []),
-      // Their row under the saved id, and any kept as history
-      ...(other
-        ? [
-            prisma.botMemoryForget.create({ data: { botId: id, userUuid: other } }),
-            prisma.botFile.deleteMany({ where: forgetFilesWhere(id, { userUuid: other, userId: person.userId }) }),
-            prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${other}) WHERE "bot_id" = ${id} AND ${other} = ANY("seen_by")`,
-          ]
-        : []),
-      ...(history ? [prisma.botsMemory.deleteMany({ where: { botId: id, OR: [{ userUuid: who }, { userUuid: { startsWith: history } }] } })] : []),
-    ]);
-    return json(request, { forgotten: deleted.count, everyone: false });
+    const account = person.userId ? await prisma.user.findUnique({ where: { id: person.userId }, select: { email: true, uuid: true } }) : null;
+    const forgotten = await prisma.$transaction(async (tx) => {
+      await lockRowMoves(tx, id);
+      // Their address too, where the release before #505 may know them by it: what it wrote under it since the move above
+      // goes as well, and a save it finishes after this checks for that name
+      const addresses = [...(await addressesStillKept(tx, id, [who])), ...[account?.email, account?.uuid].filter((ref): ref is string => !!ref && ref !== who && storedPlayerId(ref) === who)];
+      // The id the row carried, their saved id and those addresses
+      const names = [...new Set([person.userUuid, who, ...addresses])];
+      await lockPeople(tx, id, names);
+      for (const userUuid of names) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
+      const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
+      // Their row under the saved id or an address, and any kept as history
+      const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid }))];
+      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, OR: theirs } }) : { count: 0 };
+      for (const name of names) {
+        if (name) await tx.botFile.deleteMany({ where: forgetFilesWhere(id, { userUuid: name, userId: person.userId }) });
+        // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
+        // people still named on it
+        if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
+      }
+      // One person, even where the row picked was folded into their other one a moment ago
+      return picked.count || Math.min(others.count, 1);
+    }, { timeout: 70_000, maxWait: 10_000 });
+    return json(request, { forgotten, everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
     console.error('Error forgetting bot memory:', error);

@@ -47,7 +47,15 @@ run('bot rows without email ids', () => {
         ('f1', 'b1', 'ana@example.com', 'k1', 'fact', '2026-11-02'),
         ('f2', 'b1', '${ANA}', 'k1', 'fact', '2026-11-01'),
         ('f3', 'b1', 'ana@example.com', 'k2', 'name', '2026-11-03');
-      INSERT INTO bot_memory_forgets (id, bot_id, user_uuid) VALUES ('w1', 'b1', 'ana@example.com'), ('w2', 'b1', NULL);
+      INSERT INTO bot_memory_forgets (id, bot_id, user_uuid) VALUES ('w1', 'b9', 'ana@example.com'), ('w2', 'b9', NULL), ('w3', 'b10', 'ana@example.com'), ('w4', 'b11', NULL);
+      -- One person under each id where only one row holds memories: the newer is a mood alone (b7 by email, b8 by id)
+      INSERT INTO bots_memory (bot_id, user_uuid, user_id, user_name, memories, emotions, updated_at) VALUES
+        ('b7', '${ANA}', 'u-ana', 'Ana', '{"n":"kept"}', '{"mood":1}', '2026-09-01'),
+        ('b7', 'ana@example.com', NULL, NULL, NULL, '{"mood":2}', '2026-10-01'),
+        ('b8', '${ANA}', 'u-ana', NULL, NULL, '{"mood":3}', '2026-11-01'),
+        ('b8', 'ana@example.com', NULL, 'Ana', '{"n":"kept"}', '{"mood":4}', '2026-10-01'),
+        ('b10', 'ana@example.com', NULL, NULL, '{"n":"forgotten"}', NULL, '2026-10-01'),
+        ('b11', 'ana@example.com', NULL, NULL, '{"n":"forgotten"}', NULL, '2026-10-01');
     `);
     // A file needs its Brick
     await db.client.query(`INSERT INTO bots (id, name, owner_id, updated_at) VALUES ('b1', 'Nora', 'u-ana', now())`);
@@ -91,6 +99,17 @@ run('bot rows without email ids', () => {
     ]);
   });
 
+  it('makes one row where only one of the two holds memories, with them and the newer mood', async () => {
+    expect(await rows(`SELECT bot_id, user_uuid, user_id, user_name, memories->>'n' AS n, emotions->>'mood' AS mood, to_char(updated_at, 'MM-DD') AS day FROM bots_memory WHERE bot_id IN ('b7', 'b8') ORDER BY bot_id`)).toEqual([
+      { bot_id: 'b7', user_uuid: ANA, user_id: 'u-ana', user_name: 'Ana', n: 'kept', mood: '2', day: '10-01' },
+      { bot_id: 'b8', user_uuid: ANA, user_id: 'u-ana', user_name: 'Ana', n: 'kept', mood: '3', day: '11-01' },
+    ]);
+  });
+
+  it('does not move in what a whole Forget still on its way covers, one person or everyone', async () => {
+    expect(await rows(`SELECT bot_id FROM bots_memory WHERE bot_id IN ('b10', 'b11')`)).toEqual([]);
+  });
+
   it('leaves other ids alone', async () => {
     const ids = (await rows(`SELECT user_uuid FROM bots_memory WHERE bot_id = 'b1' ORDER BY user_uuid`)).map((row) => row.user_uuid);
     expect(ids).toEqual(['guest-1', ANA, `unverified-${hex('bo@example.com')}`, `unverified-${hex('nobody@example.com')}`].sort());
@@ -114,7 +133,7 @@ run('bot rows without email ids', () => {
       { user_uuid: ANA, item_key: 'k1', day: '11-02' },
       { user_uuid: ANA, item_key: 'k2', day: '11-03' },
     ]);
-    expect(await rows(`SELECT user_uuid FROM bot_memory_forgets ORDER BY user_uuid NULLS LAST`)).toEqual([{ user_uuid: 'ana@example.com' }, { user_uuid: ANA }, { user_uuid: null }]);
+    expect(await rows(`SELECT user_uuid FROM bot_memory_forgets WHERE bot_id = 'b9' ORDER BY user_uuid NULLS LAST`)).toEqual([{ user_uuid: 'ana@example.com' }, { user_uuid: ANA }, { user_uuid: null }]);
   });
 
   it('moves who a file is from and who saw it, in the same order', async () => {

@@ -1,7 +1,8 @@
 -- A signed-in person's email was their id on a Brick's saved chats, memory and files (#505). Moves what is saved to the guest
 -- id made from that address ("unverified-" and the first 32 hex of sha256, as app/api/room/access makes it). The routes and
 -- the bot server make the same id from the same address, so whoever found a record by their email still finds it, and a
--- Forget still names them. Nothing is deleted except a Forget of one thing that is now kept under the new id.
+-- Forget still names them. Nothing is deleted except what a Forget still on its way covers, a Forget of one thing that is
+-- now kept under the new id, and a row folded into the person's other one.
 BEGIN;
 
 -- Saves and Forgets made while this runs wait for it, so none can take a new id between the check and the move. Reads go on.
@@ -62,6 +63,38 @@ WHERE c."user_uuid" = e."email" AND c."ended_at" = c."started_at";
 
 UPDATE "bots_conversations_recent" c SET "user_uuid" = e."id", "user_id" = COALESCE(c."user_id", e."user_id")
 FROM "bot_email_ids" e WHERE c."user_uuid" = e."email";
+
+-- A whole Forget still on its way covers what was saved under the email meanwhile: it goes, and is not moved in
+DELETE FROM "bots_memory" m USING "bot_email_ids" e
+WHERE m."user_uuid" = e."email" AND EXISTS (
+  SELECT 1 FROM "bot_memory_forgets" w
+  WHERE w."bot_id" = m."bot_id" AND w."reported_at" IS NULL AND (w."user_uuid" IS NULL OR w."user_uuid" IN (e."email", e."id"))
+);
+
+-- Where the person has a row under each id and only one of them holds memories, the two become one: the newer mood and name,
+-- and the memories, so a save that carried only a mood never puts what was remembered aside
+CREATE TEMPORARY TABLE "bot_memory_pairs" AS
+SELECT k."id" AS "kept", m."id" AS "late", e."user_id", m."updated_at" > k."updated_at" AS "late_is_newer"
+FROM "bot_email_ids" e
+JOIN "bots_memory" m ON m."user_uuid" = e."email"
+JOIN "bots_memory" k ON k."bot_id" = m."bot_id" AND k."user_uuid" = e."id"
+WHERE NULLIF(k."memories", 'null'::jsonb) IS NULL OR NULLIF(m."memories", 'null'::jsonb) IS NULL;
+
+UPDATE "bots_memory" k SET
+  "memories" = CASE WHEN NULLIF(k."memories", 'null'::jsonb) IS NULL THEN m."memories" ELSE k."memories" END,
+  "emotions" = CASE
+    WHEN NULLIF(m."emotions", 'null'::jsonb) IS NOT NULL AND (p."late_is_newer" OR NULLIF(k."emotions", 'null'::jsonb) IS NULL) THEN m."emotions"
+    ELSE k."emotions" END,
+  "last_emotion_update" = CASE WHEN p."late_is_newer" THEN COALESCE(m."last_emotion_update", k."last_emotion_update") ELSE COALESCE(k."last_emotion_update", m."last_emotion_update") END,
+  "user_name" = CASE WHEN p."late_is_newer" THEN COALESCE(m."user_name", k."user_name") ELSE COALESCE(k."user_name", m."user_name") END,
+  "user_id" = COALESCE(k."user_id", m."user_id", p."user_id"),
+  "is_guest" = k."is_guest" AND COALESCE(k."user_id", m."user_id", p."user_id") IS NULL,
+  "updated_at" = GREATEST(k."updated_at", m."updated_at")
+FROM "bot_memory_pairs" p, "bots_memory" m
+WHERE k."id" = p."kept" AND m."id" = p."late";
+
+DELETE FROM "bots_memory" m USING "bot_memory_pairs" p WHERE m."id" = p."late";
+DROP TABLE "bot_memory_pairs";
 
 -- Where the person already has a memory row under the new id, the newer of the two stays in use. The older one is kept beside
 -- it, still theirs to see and forget (user_id), under an "earlier-" id: Orbit never hands one to a bot server, and what is

@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { adoptEmailRows, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { adoptEmailRows, botServerAsker, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
 import { isEarlierId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
@@ -88,19 +88,23 @@ export async function GET(
       };
     });
 
-    // What a person forgot stays gone, also in a row that was restored with it still in (game #2003)
-    // The bot server gets one row for each person, the newest: the release before this one may have saved somebody under
-    // their email again while this one was going out (#505)
-    const seen = new Set<string>();
-    const theirs = !isServiceToken
-      ? restored
-      : restored.flatMap((memory) => {
-          const userUuid = storedPlayerId(memory.userUuid);
-          if (seen.has(userUuid)) return [];
-          seen.add(userUuid);
-          return [{ ...memory, userUuid }];
-        });
-    const kept = await withoutForgottenFor(botId, theirs);
+    // What a person forgot stays gone, also in a row that was restored with it still in (game #2003). Taken out while each
+    // row still has its own id, which is what a Forget written by the release before names
+    const filtered = await withoutForgottenFor(botId, restored);
+    // The bot server gets one row for each person: the release before this one may have saved somebody under their email
+    // again while this one was going out (#505). The newest, with what only the other one holds
+    const people = new Map<string, (typeof filtered)[number]>();
+    for (const memory of isServiceToken ? filtered : []) {
+      const userUuid = storedPlayerId(memory.userUuid);
+      const newer = people.get(userUuid);
+      people.set(
+        userUuid,
+        newer
+          ? { ...newer, userId: newer.userId ?? memory.userId, userName: newer.userName ?? memory.userName, memories: newer.memories ?? memory.memories, emotions: newer.emotions ?? memory.emotions }
+          : { ...memory, userUuid },
+      );
+    }
+    const kept = isServiceToken ? [...people.values()] : filtered;
     // A bot server from before #505 looks an account up by the address or own id it knows them by: hand that back to that
     // bot server alone, so it still finds what it saved and does not write a fresh memory over it. One that matches saved
     // ids gets the saved id, the same one a Forget names
@@ -490,8 +494,10 @@ export async function POST(
 
     // Only when someone asked the bot to forget: the people to drop from what it keeps in memory.
     // A bot server from before #505 knows some of these people by the email it sent them under
-    const emails = new Map(sent.filter((memory) => memory.sentAs !== memory.userUuid).map((memory) => [memory.userUuid, String(memory.sentAs)]));
-    const asker = { savedIds: matchesSavedIds(request), emails };
+    // A mood save names its person at the top, with or without the list
+    const named = [...sent.map((memory) => String(memory.sentAs)), ...(body.userUuid ? [String(body.userUuid)] : [])];
+    const emails = new Map(named.filter((id) => storedPlayerId(id) !== id).map((id) => [storedPlayerId(id), id]));
+    const asker = await botServerAsker(botId, matchesSavedIds(request), emails);
     const forget = forgetNotice(forgetting, asker);
     const forgetItems = await takeItemForgets(botId, asker);
     return NextResponse.json(

@@ -127,7 +127,6 @@ async function adoptEarlierFiles(botId: string, identifier: string | null | unde
 /** The same gate as artifacts: the bot exists, the person may use it this way, and the bot's chat telemetry switch. */
 export async function passBotGate(call: BotCall): Promise<{ hidden: boolean }> {
   const identifier = call.person.identifier?.trim();
-  await adoptEarlierFiles(call.botId, identifier, identifier ? storedPlayerId(identifier) : null);
   const access = await checkBotAccess({
     botId: call.botId,
     action: call.chat.kind === 'dm' ? 'dm' : 'chat',
@@ -135,6 +134,8 @@ export async function passBotGate(call: BotCall): Promise<{ hidden: boolean }> {
   });
   if (!access) throw new BotFileError('bot_not_found', 404, 'No such Brick.');
   if (!access.allowed) throw new BotFileError('not_allowed', 403, access.reason ?? 'This person cannot use this Brick.');
+  // Only for someone let in: nothing of theirs is written for a request that is refused
+  await adoptEarlierFiles(call.botId, identifier, identifier ? storedPlayerId(identifier) : null);
   const privacy = await loadBotPrivacy(call.botId);
   return { hidden: privacy?.hidden === true };
 }

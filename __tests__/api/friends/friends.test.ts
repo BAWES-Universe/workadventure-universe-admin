@@ -1,3 +1,5 @@
+import { savePeopleSettings } from '@/lib/friends';
+import { prisma } from '@/lib/db';
 import { NextRequest } from 'next/server';
 import { GET as list } from '@/app/api/friends/route';
 import { POST as act } from '@/app/api/friends/action/route';
@@ -275,6 +277,19 @@ describe('/api/friends', () => {
       expect(room()).toBe('nobody');
       await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-b', settings: { friendsSeeLocation: true } });
       expect(room()).toBe('friends');
+    });
+
+    it('turning the switch on leaves a choice saved in Sharing while it was running', async () => {
+      const row = { userId: 'b', key: 'people.shareRoom', value: 'nobody' as string };
+      db.preferences.push(row);
+      const real = (prisma.userPreference.findMany as jest.Mock).getMockImplementation()!;
+      (prisma.userPreference.findMany as jest.Mock).mockImplementationOnce(async (args: unknown) => {
+        const read = await real(args);
+        row.value = 'everyone';
+        return read;
+      });
+      await savePeopleSettings('b', { friendsSeeLocation: true });
+      expect(row.value).toBe('everyone');
     });
   });
 

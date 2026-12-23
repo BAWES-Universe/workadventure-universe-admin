@@ -215,12 +215,67 @@ export interface ItemForgetNotice {
 export const ITEM_FORGET_BATCH = 1000;
 
 export async function takeItemForgets(botId: string, asker: BotServerAsker): Promise<ItemForgetNotice[]> {
-  const rows = await prisma.botMemoryItemForget.findMany({ where: { botId, droppedAt: null }, select: { id: true, userUuid: true, itemKey: true, kind: true, createdAt: true }, orderBy: { createdAt: 'asc' }, take: ITEM_FORGET_BATCH });
+  // The limit counts what this bot server can be told: the ones it cannot be named never fill the batch and hold up the rest
+  const nameable: Prisma.BotMemoryItemForgetWhereInput = asker.savedIds
+    ? {}
+    : { OR: [{ NOT: { userUuid: { startsWith: 'unverified-' } } }, { userUuid: { in: [...(asker.emails?.keys() ?? [])] } }] };
+  const rows = await prisma.botMemoryItemForget.findMany({ where: { botId, droppedAt: null, ...nameable }, select: { id: true, userUuid: true, itemKey: true, kind: true, createdAt: true }, orderBy: { createdAt: 'asc' }, take: ITEM_FORGET_BATCH });
   // As for a whole Forget: a notice this bot server cannot act on is not handed out, so it is not reported as dropped
   return rows.flatMap(({ createdAt, ...row }) => {
     const userUuid = nameForBotServer(row.userUuid, asker);
     return userUuid === undefined ? [] : [{ ...row, userUuid, at: createdAt.getTime() }];
   });
+}
+
+/** The accounts whose address stands for one of these saved ids: saved id to address. */
+async function accountAddressesFor(savedIds: string[]): Promise<Map<string, string>> {
+  if (savedIds.length === 0) return new Map();
+  const found = await prisma.$queryRaw<{ address: string }[]>`
+    SELECT a."address" FROM (SELECT "email" AS "address" FROM "users" UNION SELECT "uuid" FROM "users") a
+    WHERE a."address" ~ '^[^@[:space:]]+@[^@[:space:]]+$'
+      AND 'unverified-' || left(encode(sha256(convert_to(a."address", 'UTF8')), 'hex'), 32) IN (${Prisma.join(savedIds)})`;
+  return new Map(found.map(({ address }) => [storedPlayerId(address), address]));
+}
+
+/** The waiting Forgets of this Brick that name somebody by an id made from an address it was not sent: saved id to account address. */
+async function unnamedAccountsFor(botId: string, sent: ReadonlyMap<string, string>): Promise<Map<string, string>> {
+  const where = { botId, userUuid: { startsWith: 'unverified-' } };
+  const [whole, items] = await Promise.all([
+    prisma.botMemoryForget.findMany({ where, select: { userUuid: true }, distinct: ['userUuid'] }),
+    prisma.botMemoryItemForget.findMany({ where: { ...where, droppedAt: null }, select: { userUuid: true }, distinct: ['userUuid'] }),
+  ]);
+  return accountAddressesFor([...new Set([...whole, ...items].flatMap(({ userUuid }) => (userUuid && !sent.has(userUuid) ? [userUuid] : [])))]);
+}
+
+/**
+ * Who is asking for what to forget. A bot server from before #505 knows some people only by their address, and asks about
+ * some without sending it (the privacy check, a mood save): where an account holds the address, it is named by it.
+ * `sent` is what it sent in this very request, by saved id.
+ */
+export async function botServerAsker(botId: string, savedIds: boolean, sent: ReadonlyMap<string, string> = new Map()): Promise<BotServerAsker> {
+  if (savedIds) return { savedIds };
+  // Only extra names: a failed look-up leaves those Forgets waiting and never fails the save or the check that asked
+  const accounts = await unnamedAccountsFor(botId, sent).catch((error: unknown) => {
+    console.error('Error looking up accounts for a Forget:', error instanceof Error ? error.message : 'unknown');
+    return new Map<string, string>();
+  });
+  return { savedIds, emails: new Map([...accounts, ...sent]) };
+}
+
+/**
+ * The addresses a Brick still holds that stand for one of these saved ids: what the release before #505 wrote while this
+ * one was going out.
+ */
+export async function addressesStillKept(tx: MemoryTx, botId: string, savedIds: string[]): Promise<string[]> {
+  const email = '^[^@[:space:]]+@[^@[:space:]]+$';
+  const found = await tx.$queryRaw<{ ref: string }[]>`
+    SELECT x."ref" FROM (
+      SELECT "user_uuid" AS "ref" FROM "bots_memory" WHERE "bot_id" = ${botId}
+      UNION SELECT "person_ref" FROM "bot_files" WHERE "bot_id" = ${botId}
+      UNION SELECT unnest("seen_by") FROM "bot_files" WHERE "bot_id" = ${botId}
+    ) x WHERE x."ref" ~ ${email}`;
+  const wanted = new Set(savedIds);
+  return found.flatMap(({ ref }) => (wanted.has(storedPlayerId(ref)) ? [ref] : []));
 }
 
 /**

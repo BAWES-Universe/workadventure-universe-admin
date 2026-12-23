@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
-import { takeItemForgets } from '@/lib/bot-memory-person';
+import { botServerAsker, takeItemForgets } from '@/lib/bot-memory-person';
 import { BOT_PRIVACY_CHOICES, forgetNotice, loadBotPrivacy, memoryTally, storedFor, takeForgets, type BotPrivacyChoice } from '@/lib/bot-privacy';
 import { validateServiceToken } from '@/lib/service-tokens';
 import { matchesSavedIds } from '@/lib/player-id';
@@ -48,9 +48,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     if (!privacy) return json(request, { error: 'Brick not found' }, 404);
     if (fromBotServer) {
       // The bot server asks every 30 seconds, so a Forget reaches it even while nobody is talking to the bot
-      const forget = forgetNotice(await takeForgets(id), { savedIds: matchesSavedIds(request) });
+      const forgetting = await takeForgets(id);
+      const asker = await botServerAsker(id, matchesSavedIds(request));
+      const forget = forgetNotice(forgetting, asker);
       // Things a person forgot one at a time (game #2003), until the bot server says it dropped them
-      const forgetItems = await takeItemForgets(id, { savedIds: matchesSavedIds(request) });
+      const forgetItems = await takeItemForgets(id, asker);
       return json(request, { botId: id, ...privacy, ...(forget ? { forget } : {}), ...(forgetItems.length > 0 ? { forgetItems } : {}) });
     }
 

@@ -138,12 +138,21 @@ export async function savePeopleSettings(userId: string, changes: Partial<People
     const rows = await prisma.userPreference.findMany({ where: { userId, key: { in: [...SHARING_KEYS] } }, select: { key: true, value: true } });
     const current = shareRoomFromRows(rows);
     const next = friendsSeeLocation ? (current === 'nobody' ? 'friends' : current) : 'nobody';
-    if (next !== current || !rows.some((row) => row.key === SHARE_ROOM_KEY)) {
-      await prisma.userPreference.upsert({
-        where: { userId_key: { userId, key: SHARE_ROOM_KEY } },
-        create: { userId, key: SHARE_ROOM_KEY, value: next },
-        update: { value: next },
-      });
+    const stored = rows.find((row) => row.key === SHARE_ROOM_KEY);
+    if (next !== current || !stored) {
+      if (!friendsSeeLocation) {
+        // Off is what they asked for, whatever was saved meanwhile
+        await prisma.userPreference.upsert({
+          where: { userId_key: { userId, key: SHARE_ROOM_KEY } },
+          create: { userId, key: SHARE_ROOM_KEY, value: next },
+          update: { value: next },
+        });
+      } else if (stored) {
+        // On writes only over the choice it read: one saved in Sharing meanwhile is newer and stays
+        await prisma.userPreference.updateMany({ where: { userId, key: SHARE_ROOM_KEY, value: { equals: stored.value as Prisma.InputJsonValue } }, data: { value: next } });
+      } else {
+        await prisma.userPreference.createMany({ data: [{ userId, key: SHARE_ROOM_KEY, value: next }], skipDuplicates: true });
+      }
     }
   }
   const writes = (Object.keys(direct) as (keyof typeof direct)[]).map((field) => {

@@ -19,7 +19,8 @@ import { createBrick } from '@/lib/brick-create';
 import { memoryItemKey } from '@/lib/bot-memory-items';
 import { storedPlayerId } from '@/lib/player-id';
 import { passBotGate, seenByAll } from '@/lib/bot-files';
-import { adoptEmailRows, forgetKeys, lockPeople, saveMemoryRow } from '@/lib/bot-memory-person';
+import { adoptEmailRows, forgetKeys, ITEM_FORGET_BATCH, lockPeople, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
+import { findFiles } from '@/lib/bot-file-search';
 import { GET as listMine } from '@/app/api/bots/[id]/my-memory/route';
 import { POST as forgetMine } from '@/app/api/bots/[id]/my-memory/forget/route';
 import { GET as readSaved, POST as save } from '@/app/api/bots/memory/[id]/route';
@@ -297,7 +298,10 @@ run('what a bot remembers about a person (real database)', () => {
     const email = `file-${tag}@example.test`;
     const saved = storedPlayerId(email);
     const file = await prisma.botFile.create({ data: { botId: melodyId, number: 9000, personRef: email, source: 'sent', kind: 'file', name: 'a.txt', chatKind: 'dm', chatRef: 'r', seenBy: ['guest-1', email] } });
+    // Somebody refused (a direct message needs a sign-in) changes nothing; somebody let in has their earlier files moved
     await passBotGate({ botId: melodyId, chat: { kind: 'dm', ref: 'r' }, person: { signedIn: false, identifier: email, name: 'F' } }).catch(() => undefined);
+    expect((await prisma.botFile.findUniqueOrThrow({ where: { id: file.id } })).personRef).toBe(email);
+    await passBotGate({ botId: melodyId, chat: { kind: 'nearby', ref: 'r' }, person: { signedIn: true, identifier: email, name: 'F' } });
     expect(await prisma.botFile.findUnique({ where: { id: file.id }, select: { personRef: true, seenBy: true } })).toEqual({ personRef: saved, seenBy: ['guest-1', saved] });
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf() } });
     await save(asBotServer(`/api/bots/memory/${melodyId}`, { saveType: 'immediate', userUuid: email, emotions: { mood: 1 }, memories: [{ userUuid: email, isGuest: true, memories: memoryOf() }] }), params(melodyId));
@@ -516,6 +520,69 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
     expect(await prisma.botsMemory.count({ where: { botId: melodyId, userUuid: { in: [saved, saved.replace('unverified-', 'earlier-')] } } })).toBe(0);
     expect(await prisma.botMemoryForget.findMany({ where: { botId: melodyId }, select: { userUuid: true } })).toEqual([{ userUuid: saved }]);
+  });
+
+  it('a manager’s Forget of a guest takes the files and the “was there” marks still under their email', async () => {
+    const email = `filed-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const row = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, memories: memoryOf() } });
+    const file = { botId: melodyId, source: 'sent', kind: 'file', chatKind: 'dm', chatRef: 'r' } as const;
+    await prisma.botFile.create({ data: { ...file, number: 9101, name: 'theirs.txt', personRef: email } });
+    const shared = await prisma.botFile.create({ data: { ...file, number: 9102, name: 'shared.txt', personRef: 'guest-2', seenBy: ['guest-2', email] } });
+    await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: true } });
+    const answer = await managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: row.id }), params(melodyId));
+    await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
+    expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
+    expect(await prisma.botFile.count({ where: { botId: melodyId, name: 'theirs.txt' } })).toBe(0);
+    expect((await prisma.botFile.findUniqueOrThrow({ where: { id: shared.id } })).seenBy).toEqual(['guest-2']);
+    // Named both ways: a save the release before finishes now is dropped by it
+    expect((await prisma.botMemoryForget.findMany({ where: { botId: melodyId }, select: { userUuid: true } })).map((one) => one.userUuid).sort()).toEqual([email, saved].sort());
+  });
+
+  it('keeps what an email row forgot out of a restore that could not move it, and gives one row with what either holds', async () => {
+    const email = `both-ways-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf(), updatedAt: new Date('2026-12-01') } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, emotions: { mood: 7 }, updatedAt: new Date('2026-12-02') } });
+    await prisma.botMemoryItemForget.create({ data: { botId: melodyId, userUuid: email, itemKey: memoryItemKey('pref', null, COFFEE), kind: 'pref' } });
+    const failing = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('down'));
+    const answer = await readSaved(asCurrentBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
+    failing.mockRestore();
+    const theirs = ((await answer.json()) as { memories: { userUuid: string; memories: unknown; emotions: unknown }[] }).memories.filter((memory) => memory.userUuid === saved);
+    expect(theirs).toHaveLength(1);
+    expect(theirs[0].emotions).toEqual({ mood: 7 });
+    expect(JSON.stringify(theirs[0].memories)).toContain('lo-fi');
+    expect(JSON.stringify((theirs[0].memories as { personalInfo: unknown }).personalInfo)).not.toContain(COFFEE);
+  });
+
+  it('names a person to a bot server from before #505 on a mood save, and from their account on the privacy check', async () => {
+    const email = `mood-only-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const row = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: saved } });
+    const answer = await save(asBotServer(`/api/bots/memory/${melodyId}`, { saveType: 'immediate', userUuid: email, emotions: { mood: 1 } }), params(melodyId));
+    expect(((await answer.json()) as { forget: { userUuids: string[] } }).forget.userUuids).toContain(email);
+    const account = `sara-${tag}@example.test`;
+    const notice = await prisma.botMemoryItemForget.create({ data: { botId: melodyId, userUuid: storedPlayerId(account), itemKey: 'b'.repeat(32), kind: 'fact' } });
+    const polled = (await (await privacy(asBotServer(`/api/bots/${melodyId}/privacy`), params(melodyId))).json()) as { forgetItems?: { id: string; userUuid: string }[] };
+    expect(polled.forgetItems).toContainEqual(expect.objectContaining({ id: notice.id, userUuid: account }));
+    await prisma.botMemoryForget.delete({ where: { id: row.id } });
+    await settle();
+  });
+
+  it('never lets notices it cannot name hold back the ones it can from a bot server from before #505', async () => {
+    await prisma.botMemoryItemForget.createMany({
+      data: Array.from({ length: ITEM_FORGET_BATCH }, (_, index) => ({ botId: melodyId, userUuid: storedPlayerId(`full-${index}-${tag}@example.test`), itemKey: 'c'.repeat(32), kind: 'fact', createdAt: new Date('2026-01-01') })),
+    });
+    const later = await prisma.botMemoryItemForget.create({ data: { botId: melodyId, userUuid: 'guest-later', itemKey: 'd'.repeat(32), kind: 'fact' } });
+    expect((await takeItemForgets(melodyId, { savedIds: false })).map((one) => one.id)).toEqual([later.id]);
+    expect(await takeItemForgets(melodyId, { savedIds: true })).toHaveLength(ITEM_FORGET_BATCH);
+  });
+
+  it('finds a file for readers one of whom is still recorded by email', async () => {
+    const email = `reader-${tag}@example.test`;
+    await prisma.botFile.create({ data: { botId: melodyId, number: 9201, source: 'sent', kind: 'file', name: 'minutes.txt', chatKind: 'nearby', chatRef: 'room', personRef: 'guest-3', seenBy: ['guest-3', email] } });
+    const found = await findFiles({ botId: melodyId, chat: { kind: 'nearby', ref: 'room' }, person: { signedIn: false, identifier: 'guest-3' }, everyoneHere: true, others: [storedPlayerId(email)], limit: 10 });
+    expect(JSON.stringify(found)).toContain('minutes.txt');
   });
 
   it('counts a reader recorded by email as the same reader of a shared file', () => {
