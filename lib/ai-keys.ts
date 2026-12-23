@@ -1,6 +1,8 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
+import { takesMyKey } from '@/lib/brick-own-key';
+import { activeMember } from '@/lib/brick-people';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
 import { cleanFacts, lendModels, modelFactsOf, servedModel } from '@/lib/ai-key-model-list';
@@ -116,7 +118,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     prisma.brickMember.findMany({
       where: { userId: ownerId, state: 'joined', aiKeyId: { in: ids }, bot: { deletedAt: null } },
       orderBy: { botId: 'asc' },
-      select: { aiKeyId: true, bot: { select: { name: true } } },
+      select: { aiKeyId: true, botId: true, bot: { select: { name: true, aiProviderRef: true } } },
     }),
     prisma.aiKeyLend.findMany({
       where: { providerId: { in: ids } },
@@ -137,6 +139,11 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
   const keyIds = new Set(ids);
   const bricks = ownBricks.filter((brick) => brick.aiProviderRef !== null && keyIds.has(brick.aiProviderRef));
   const repliesOf = new Map(perBot.map((entry) => [`${entry.providerId}:${entry.botId}`, Number(entry._sum.apiCalls ?? 0)]));
+  // Only the chats the key is really answering: not a Brick since moved to a provider of its own, nor one they are out of
+  const theirs: { aiKeyId: string | null; name: string }[] = [];
+  for (const one of chosen) {
+    if (takesMyKey(one.bot.aiProviderRef) && (await activeMember(one.botId, ownerId))) theirs.push({ aiKeyId: one.aiKeyId, name: one.bot.name });
+  }
   return rows.map((row) => {
     const settings = (row.settings ?? {}) as { kind?: unknown; modelCount?: unknown };
     // Each of the owner's Bricks on this key has its own run, shown from its third refusal: one refused once is not shown with another's
@@ -158,7 +165,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       address: info?.group === 'own-computer' ? hostOf(row.endpoint) : null,
       last4: row.apiKeyLast4,
       month: { replies: Number(sum?.apiCalls ?? 0), tokens: Number(sum?.tokensUsed ?? 0) },
-      yourChats: chosen.filter((one) => one.aiKeyId === row.providerId).map((one) => one.bot.name),
+      yourChats: theirs.filter((one) => one.aiKeyId === row.providerId).map((one) => one.name),
       lentTo: lends
         .filter((lend) => lend.providerId === row.providerId)
         .map((lend) => {

@@ -681,8 +681,12 @@ run('a Brick a team shares, in a real database', () => {
       expect((await listAiKeys(omar.id)).find((key) => key.id === mine)?.yourChats).toEqual([]);
       await join(botId, omar, 'uses');
       expect((await peopleView(botId, omar.id)).myKey).toMatchObject({ chosen: null });
+      // A choice made before the Brick was moved to a provider of its own stops counting everywhere, not only on the page
+      await setMyKey(botId, omar.id, mine);
       await prisma.bot.update({ where: { id: botId }, data: { aiProviderRef: serverProviderId } });
       expect((await peopleView(botId, omar.id)).myKey).toBeNull();
+      expect((await listAiKeys(omar.id)).find((key) => key.id === mine)?.yourChats).toEqual([]);
+      expect(await credentialsForBot(botId, { asker: omar.uuid })).not.toMatchObject({ body: { keyOwnerId: omar.id } });
       await expect(setMyKey(botId, omar.id, mine)).rejects.toMatchObject({ code: 'fixed_provider', status: 409 });
     } finally {
       await prisma.botsAiProvider.deleteMany({ where: { providerId: mine } });
