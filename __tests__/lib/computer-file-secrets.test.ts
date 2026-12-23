@@ -159,7 +159,7 @@ describe('contents that are left out, whatever the file is called', () => {
     ['words of an app’s screens', 'es.json', '{"password": "Contraseña"}'],
     ['the word bearer', 'a.txt', 'the bearer of this letter may pass'],
     ['a table of people', 'people.csv', 'name,email,city\na,b@c.d,e\n'],
-    ['where a password is reset', 'guide.md', 'Forgot password: https://shop.test/reset\nReset password: www.shop.test/account\npassword: https://shop.test/r/1a2b3c4d\n'],
+    ['where a password is reset', 'guide.md', 'Forgot password: https://shop.test/reset\nReset password: www.shop.test/account\n'],
     ['the word as its own value', 'guide.md', 'password: Password\nPASSWORD: password\n'],
     ['what a sentence says of a password', 'guide.md', 'The password is important. The password is confidential.\nكلمة المرور هي مهمة.\n'],
     ['other kinds of pass', 'trip.md', 'Boarding pass: attached\nDay pass: adults\nTests\npass: true\n- pass: 1500\nlow_pass: 3000\n'],
@@ -238,6 +238,12 @@ describe('contents that are left out, whatever the file is called', () => {
     ['a harmless key beside an escaped one', '/in?lang=en\\u0026password=sunflower'],
     ['a value written in the path', '/in&password=sunflower'],
     ['a fragment that is not a word', '/help#Sunflower7'],
+    ['a fragment that is a word of its own', '/forgot#sunflower'],
+    ['a code as its path', '/Ab3x9Q'],
+    ['a number in its path', '/reset/482913'],
+    ['a short token in its path', '/r/1a2b3c4d'],
+    ['a word under a page', '/forgot?page=hunter2'],
+    ['a word under a language', '/forgot?lang=sunflower'],
     ['a fragment that carries a query', '/#/in?password=sunflower'],
   ])('leaves out a password’s link with %s', async (_what, rest) => {
     for (const [path, content] of [
@@ -267,6 +273,8 @@ describe('contents that are left out, whatever the file is called', () => {
     ['a language and a step', 'guide.md', `password: ${link('/forgot?lang=en&step=2')}\n`],
     ['a plain anchor', 'guide.md', `password: ${link('/help#reset')}\n`],
     ['a plain path', 'guide.md', `password: ${link('/forgot')}\n`],
+    ['a locale and plain words in its path', 'guide.md', `password: ${link('/es-419/account/forgot_password/')}\n`],
+    ['nothing but punctuation after it on its line', 'guide.md', `| Forgot password: ${link('/forgot')} |\nthen choose a new one\n`],
     ['a language and a step, in settings', 'app.json', JSON.stringify({ password: link('/forgot?lang=en&step=2') })],
     ['a plain anchor, in settings', 'app.json', JSON.stringify({ password: link('/#reset') })],
     ['a plain path, in settings', 'app.json', '{"password": "https:\\/\\/host.test\\/forgot"}'],
@@ -274,6 +282,54 @@ describe('contents that are left out, whatever the file is called', () => {
     ['a plain link in program code', 'routes.ts', `const routes = { password: '${link('/forgot')}', page: 1 };\n`],
     ['a link with no password label', 'guide.md', `Sign up: ${link('/join?code=Ab3x9Q&ref=sara')}\n`],
   ])('keeps a link with %s', async (_what, path, content) => {
+    expect(await holds(path, content)).toBe(false);
+    expect(await holds(path, content, 7)).toBe(false);
+  });
+
+  it.each([
+    ['after a comma', 'guide.md', `Password: ${link('/forgot')}, sunflower7\n`],
+    ['after a space, a word alone', 'guide.md', `Password: ${link('/forgot')} sunflower\n`],
+    ['after a link in angle brackets', 'guide.md', `Password: <${link('/forgot')}> sunflower7\n`],
+    ['in a table', 'guide.md', `| password: ${link('/help#reset')} | sunflower7 |\n`],
+    ['in settings', 'app.yaml', `password: "${link('/forgot')}" # sunflower7\n`],
+    ['in a list in JSON', 'app.json', `{"password": "${link('/forgot')}", "sunflower7": 1}`],
+    ['after a sentence’s link', 'notes.txt', `The password is ${link('/help')} or sunflower7\n`],
+  ])('leaves out a password written after a harmless link, %s', async (_what, path, content) => {
+    expect(await holds(path, content)).toBe(true);
+    expect(await holds(path, content, 7)).toBe(true);
+  });
+
+  it.each([
+    ['an element of XML', 'settings.xml', '<server><password>Hunter2xyz</password></server>\n'],
+    ['an element with a prefix, an attribute and CDATA', 'a.config', '<db:Password kind="plain"><![CDATA[sunflower]]></db:Password>\n'],
+    ['the value of a password input', 'login.html', '<input name="p" type="password" value="Hunter2xyz">\n'],
+    ['an input with its value first', 'form.html', "<input value='sunflower' data-on=\"a > b\"\n  type=password />\n"],
+    ['a JSON value in a list', 'users.json', '{"password": ["Hunter2xyz"]}'],
+    ['a later value in a list', 'seed.json', '{"passwords": ["required", "Hunter2xyz"]}'],
+    ['a JSON value on the next line', 'users.json', '{\n  "db_password":\n    "Hunter2xyz"\n}\n'],
+    ['a link with a PIN on the next line', 'users.json', `{\n  "password":\n    "${link('/in?pin=482913')}"\n}\n`],
+    ['a Python f-string', 'db.py', 'password = f"Hunter2{year}"\n'],
+    ['a Python f-string with a type', 'db.py', "DB_PASSWORD: str = f'sunflower-{env}'\n"],
+    ['a Python raw string', 'db.py', 'password = r"Hunter2xyz"\n'],
+    ['a Python f-string in three quotes', 'db.py', 'password = f"""Hunter2xyz"""\n'],
+    ['a table with a column of passwords alone', 'wifi.csv', 'network,password\nhome,sunflower\n'],
+    ['a table with one column', 'list.csv', 'Password\nsunflower\n'],
+    ['a table with a named column of passwords', 'hosts.tsv', 'host\t"DB Password"\tport\n'],
+    ['a table of one line with no end', 'h.csv', 'host,db_password'],
+  ])('leaves out %s', async (_what, path, content) => {
+    expect(await holds(path, content)).toBe(true);
+    expect(await holds(path, content, 7)).toBe(true);
+  });
+
+  it.each([
+    ['elements with no password written', 'settings.xml', '<password></password>\n<password>${env.DB_PASSWORD}</password>\n<password>{{ pw }}</password>\n<password-policy>strong1</password-policy>\n'],
+    ['inputs with no password written', 'login.html', '<input type="password" value="">\n<input type="password" placeholder="Password1" :value="form.pass2">\n<input type="text" value="Hunter2xyz">\n<input type="password" value={password1}>\n'],
+    ['what an app says about a password, in a list', 'errors.json', '{"password": ["This field is required.", "required"]}'],
+    ['a screen’s word on the next line', 'es.json', '{\n  "password":\n    "Contraseña"\n}\n'],
+    ['a form’s rules in a list', 'form.ts', "const form = { password: ['', Validators.required] };\n"],
+    ['f-strings that only fill in', 'db.py', 'password = f"{os.environ[\'DB_PASSWORD\']}"\npwd = f"{user}:{secrets.token_hex(16)}"\n'],
+    ['a table that is about passwords and holds none', 'pages.csv', 'page,password_required,password_policy\n/a,yes,strong\n'],
+  ])('keeps %s', async (_what, path, content) => {
     expect(await holds(path, content)).toBe(false);
     expect(await holds(path, content, 7)).toBe(false);
   });
@@ -412,7 +468,7 @@ describe('contents that are left out, whatever the file is called', () => {
     expect(await holds('broken.gz', Buffer.alloc(200_000, 1), 65536)).toBe(false);
   });
 
-  it.each([['eyJ-'], ['eyJaaaaaaaaaa.eyJ'], ['password: '], ['password=https://a?'], ['the password for '], ['كلمة المرور '], ['password="'], ['sk-']])('stays quick on a big file of %j repeated', async (unit) => {
+  it.each([['eyJ-'], ['eyJaaaaaaaaaa.eyJ'], ['password: '], ['password=https://a?'], ['the password for '], ['كلمة المرور '], ['password="'], ['sk-'], ['<password>'], ['<input '], ['<input "'], ['"password":['], ['password = f"{'], ['password: https://host.test/forgot ']])('stays quick on a big file of %j repeated', async (unit) => {
     const from = Date.now();
     await holds('notes.txt', unit.repeat(Math.ceil((1024 * 1024) / unit.length)));
     expect(Date.now() - from).toBeLessThan(5000);

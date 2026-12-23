@@ -181,23 +181,27 @@ const QUOTED_PASSWORD_LINK =
 const ADDRESS_MAX = 2048;
 /** A web address taken apart: a host with no login before it, then its path, query and fragment. */
 const WEB_PARTS = /^(?:(?:https?:)?\/\/|(?=www\.))(?:[\p{L}\p{N}.-]+|\[[\da-f:.]+\])(?::\d{1,5})?(\/[^?#]*)?(?:\?([^#]*))?(?:#(.*))?$/iu;
-/** The only parts of a query that are plainly harmless: the language and the place in a form, each with a short value. */
-const HARMLESS_QUERY = /^(?:lang|language|locale|hl|step|page)(?:=[A-Za-z0-9_-]{0,10})?$/i;
-/** A fragment that names a place on the page in plain words: `#reset`, `#forgot-password`. */
-const PLAIN_ANCHOR = /^(?:\p{L}{1,15}(?:[-_]\p{L}{1,15}){0,10})?$/u;
+/** A plain word: letters, hyphens and underscores, each run of letters as long as a word is. */
+const PLAIN_WORD = /^\p{L}{1,15}(?:[-_]\p{L}{1,15}){0,10}$/u;
+/** A language or locale: `en`, `en-US`, `es-419`, `zh-Hans-CN`. */
+const LOCALE = /^[a-z]{2,3}(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|\d{3}))?$/i;
+/** The only parts of a query that are plainly harmless: the language, and the place in a form as a short number. */
+const HARMLESS_QUERY = /^(?:(?:lang|language|locale|hl)(?:=(?:[a-z]{2,3}(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|\d{3}))?)?)?|(?:step|page)(?:=\d{0,3})?)$/i;
+/** The only fragments that are plainly harmless. */
+const HARMLESS_ANCHOR = /^(?:reset|help|faq|top|password|forgot)?$/i;
 /** The punctuation of the sentence or markup around a link. */
 const AFTER_LINK = /(?<![.,;:!?)\]}'*_|…»”’،؛؟])[.,;:!?)\]}'*_|…»”’،؛؟]+$/u;
 
 /**
- * Whether a link is clearly harmless: a web address with no login in it, no query but the harmless parts above, no fragment but a plain word, and
- * no part of its path that writes out a value (`name=…`) or reads as a token (16 characters or more, letters and digits mixed).
+ * Whether a link is clearly harmless: a web address with no login in it, every part of its path a plain word or a locale, no query but the parts
+ * above and no fragment but the words above.
  */
 function harmlessLink(link: string): boolean {
   const parts = WEB_PARTS.exec(link.replace(/&amp;/g, '&').replace(AFTER_LINK, ''));
   if (!parts) return false;
   const [, path = '', query = '', fragment = ''] = parts;
-  if (path.split('/').some((part) => part.includes('=') || (part.length >= 16 && /\p{L}/u.test(part) && /\p{N}/u.test(part)))) return false;
-  return query.split('&').every((pair) => pair === '' || HARMLESS_QUERY.test(pair)) && PLAIN_ANCHOR.test(fragment);
+  if (!path.split('/').every((part) => part === '' || PLAIN_WORD.test(part) || LOCALE.test(part))) return false;
+  return query.split('&').every((pair) => pair === '' || HARMLESS_QUERY.test(pair)) && HARMLESS_ANCHOR.test(fragment);
 }
 
 /** Where the link written at `from` starts, or -1 when none is written there. */
@@ -206,16 +210,24 @@ function linkAt(text: string, from: number): number {
   return LINK.test(text.slice(start, start + 40)) ? start : -1;
 }
 
+/** What may follow a link on its line: punctuation and markup only, read up to the first letter or digit. */
+const NO_WORDS = /[^\p{L}\p{N}\r\n]*/uy;
+
 /**
  * Whether the link that starts at `from`, after a password's label, may carry a secret: every link does unless it is clearly harmless. The whole
- * link is read, past where the shape that found it stopped. One that runs to the edge of a piece is judged with the next, when it is whole.
+ * link is read, past where the shape that found it stopped. One that runs to the edge of a piece is judged with the next, when it is whole. In
+ * notes and settings (`wholeLine`) the rest of its line must hold no word or number either: a password may be written after a harmless link.
  */
-function addressCarriesSecret(text: string, from: number, final: boolean): boolean {
+function addressCarriesSecret(text: string, from: number, final: boolean, wholeLine = false): boolean {
   let link = /^[^\s"<>`]*/.exec(text.slice(from, from + ADDRESS_MAX + 1))![0];
   if (link.length > ADDRESS_MAX) return true;
   if (!final && from + link.length === text.length) return false;
   if (text[from - 1] === "'") link = link.split("'")[0];
-  return !harmlessLink(link);
+  if (!harmlessLink(link)) return true;
+  if (!wholeLine) return false;
+  NO_WORDS.lastIndex = from + link.length;
+  NO_WORDS.exec(text);
+  return /^[\p{L}\p{N}]/u.test(text.slice(NO_WORDS.lastIndex, NO_WORDS.lastIndex + 2));
 }
 
 /** What a check, a job or a mark came to: after a bare "Pass:" one of these is not a password, and any other word is taken as one. */
@@ -252,7 +264,7 @@ function notedPassword(text: string, final: boolean): boolean {
       if (shape === SHORT_PASSWORD && (!/\p{L}/u.test(found[1]) || RESULTS.has(found[1].replace(/[.,;:!?،؛؟]+$/u, '').toLowerCase()))) continue;
       const link = linkAt(text, end - found[1].length);
       if (link >= 0) {
-        if (addressCarriesSecret(text, link, final)) return true;
+        if (addressCarriesSecret(text, link, final, true)) return true;
         continue;
       }
       if (looksLikePassword(found[1], ends, sentence)) return true;
@@ -265,7 +277,7 @@ function writtenSecret(text: string, final: boolean): boolean {
   for (const found of text.matchAll(WRITTEN_SECRET)) {
     const value = found[1];
     if (/^(pass|pwd)/i.test(found[0]) && LINK.test(value)) {
-      if (addressCarriesSecret(text, found.index + found[0].length - value.length, final)) return true;
+      if (addressCarriesSecret(text, found.index + found[0].length - value.length, final, true)) return true;
       continue;
     }
     if (/\d/.test(value) && /[A-Za-z]/.test(value) && !PLACEHOLDER.test(value)) return true;
@@ -289,6 +301,74 @@ function quotedPasswordLink(text: string, final: boolean): boolean {
   }
   return false;
 }
+
+/** A value still to be filled in by a program or a person: `${X}`, `{{x}}`, `{password}`, `%X%`, `[password]`, `<password>`. */
+const TO_FILL_IN = /^(?:\$|\{\{|\{[\w.?]*\}$|%[\w.]*%$|\[[\w.]*\]$|<)/;
+/** Whether a value put where only a password goes (not in a sentence) is one. */
+const givenPassword = (value: string): boolean =>
+  [...value].length >= 4 && !TO_FILL_IN.test(value) && !PLACEHOLDER.test(value) && !NOT_A_PASSWORD.has(value.toLowerCase());
+
+/** `<password>…</password>`, `<db:Password type="…">…</db:Password>`, also as CDATA. */
+const ELEMENT_PASSWORD =
+  /<((?:[a-z_][\w.-]{0,40}:)?[\w.-]{0,60}?(?:password|passwd|passphrase|pwd))(?:[ \t\r\n][^<>]{0,300})?>\s{0,100}(?:<!\[CDATA\[([^\r\n]{1,200}?)\]\]>|([^<]{1,300}))\s{0,100}<\/\1>/gi;
+/** An HTML input tag, a `>` inside a quoted attribute included. */
+const INPUT_TAG = /<input\b(?:[^<>"']|"[^"]{0,1000}"|'[^']{0,1000}'){0,2000}>/gi;
+const PASSWORD_TYPE = /(?<![\w:.[-])type\s{0,8}=\s{0,8}(["']?)password\1(?=[\s/>])/i;
+/** Its written value, not a bound one (`:value`, `[value]`, `value={…}`). */
+const INPUT_VALUE = /(?<![\w:.[-])value\s{0,8}=\s{0,8}(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`{]+))/i;
+
+function markupPassword(text: string): boolean {
+  for (const found of text.matchAll(ELEMENT_PASSWORD)) {
+    if (givenPassword((found[2] ?? found[3]).trim())) return true;
+  }
+  for (const [tag] of text.matchAll(INPUT_TAG)) {
+    if (!PASSWORD_TYPE.test(tag)) continue;
+    const value = INPUT_VALUE.exec(tag);
+    if (value && givenPassword(value[1] ?? value[2] ?? value[3])) return true;
+  }
+  return false;
+}
+
+/** A password's name whose value is in a list, or starts on a later line: `"password": ["…"]`, `"password":\n "…"`. */
+const LISTED_PASSWORD = /(?:password|passwd|passphrase|(?<![a-z])pwd)s?["'`]?\]?\s{0,40}[:=]\s{0,40}(?:\[\s{0,40})?(?=["'])/gi;
+/** One quoted value, and the comma that leads to the next. */
+const ONE_VALUE = /(?:"([^"\r\n]{0,2048})"|'([^'\r\n]{0,2048})')(\s{0,40},\s{0,40})?/y;
+
+function listedPassword(text: string): boolean {
+  for (const found of text.matchAll(LISTED_PASSWORD)) {
+    // A plain value on the same line is judged by the quoted shape
+    if (!/[\r\n[]/.test(found[0])) continue;
+    const inList = found[0].includes('[');
+    ONE_VALUE.lastIndex = found.index + found[0].length;
+    for (let one = ONE_VALUE.exec(text); one; one = ONE_VALUE.exec(text)) {
+      const value = one[1] ?? one[2];
+      if (LINK.test(value)) {
+        if (!harmlessLink(value)) return true;
+      } else if (!/\s|^\.{0,2}\//.test(value) && /[\d!@#$^&*+~=]/.test(value) && givenPassword(value)) {
+        // As on one line: a word alone is what an app's screens say, a sentence or a path is no password
+        return true;
+      }
+      if (!inList || !one[3]) break;
+    }
+  }
+  return false;
+}
+
+/** Python's prefixed strings given to a password: `password = f"…"`, `r"…"`, `b"…"`. Braces are read whole, quotes inside them too. */
+const PREFIXED_PASSWORD =
+  /(?:password|passwd|passphrase|(?<![a-z])pwd)["']?\]?[ \t]{0,8}(?::[ \t]{0,8}[A-Za-z_][\w.[\]]{0,40}[ \t]{0,8})?(?:==|:=|=|:)[ \t]{0,8}[furb]{1,2}("""|\x27\x27\x27|"|')((?:\{[^{}\r\n]{0,200}\}|(?!\1)[^{}\r\n]){0,200})\1/gi;
+
+function prefixedPassword(text: string): boolean {
+  for (const found of text.matchAll(PREFIXED_PASSWORD)) {
+    // What is written out, without what the program fills in
+    const written = found[2].replace(/\{[^{}]*\}/g, '');
+    if (/[\p{L}\p{N}]/u.test(written) && !PLACEHOLDER.test(written) && !NOT_A_PASSWORD.has(written.toLowerCase())) return true;
+  }
+  return false;
+}
+
+/** A table's column that holds passwords: `password`, `db_password`, `Wifi Password`. */
+const PASSWORD_COLUMN = /(?:password|passwords|passwd|passphrase|pwd)["' \t\r]*$/i;
 
 /** JSON may write an address's slashes escaped (`https:\/\/…`): read as the address it is. */
 const plainSlashes = (text: string): string => (text.includes('\\/') ? text.replace(/\\{1,4}\//g, '/') : text);
@@ -319,6 +399,7 @@ export function textHoldsSecret(text: string, name: string, final = true): boole
   // A value may hold a quote of its own, escaped: so also read as written, and with such a quote as one more of its characters
   const readings = code === text ? [text] : [text, code, text.replace(/(?<!\\)\\["'`]/g, '_')];
   if (readings.some(quotedSecret) || (SCRIPTS.test(name) && scriptPassword(code, name))) return true;
+  if (markupPassword(code) || listedPassword(plainSlashes(code)) || prefixedPassword(code)) return true;
   if (quotedPasswordLink(plainSlashes(code), final)) return true;
   if (WRITTEN_IN.test(name) && writtenSecret(plainSlashes(text), final)) return true;
   return NOTES_OR_SETTINGS.test(name) && notedPassword(plainSlashes(text), final);
@@ -374,14 +455,23 @@ export class ContentScan {
       this.head = (this.head + piece.toString('latin1', 0, HEAD)).slice(0, HEAD);
       this.database = this.head.startsWith('SQLite format 3\u0000');
       if (first && (this.head.startsWith('\u00ff\u00fe') || this.head.startsWith('\u00fe\u00ff'))) this.wide = new TextDecoder(this.head[0] === '\u00ff' ? 'utf-16le' : 'utf-16be');
-      // A password export: a table whose first line names a user and a password
-      const line = (this.wide ? this.head.replace(/\u0000/g, '') : this.head).split('\n')[0].toLowerCase();
-      this.passwordTable = /\.(csv|tsv)$/i.test(this.name) && /(user|login|email)/.test(line) && line.includes('password');
+      this.passwordTable = this.namesPasswords(this.head.length >= HEAD);
     }
     // latin1: one character for one byte, so a key in the middle of other bytes is still the same characters
     const text = this.carry + (this.wide ? this.wide.decode(piece, { stream: true }) : piece.toString('latin1'));
     if (this.passwordTable || (this.database && BROWSER_TABLES.test(text)) || this.holds(text, false)) this.found = true;
     this.carry = text.slice(-SEAM);
+  }
+
+  /** A password export: a table whose first line names a column of passwords. `whole` says the start of the file is all there. */
+  private namesPasswords(whole: boolean): boolean {
+    if (!/\.(csv|tsv)$/i.test(this.name)) return false;
+    const [line, ...rest] = (this.wide ? this.head.replace(/\u0000/g, '') : this.head).split('\n');
+    if (/(user|login|email)/i.test(line) && /password/i.test(line)) return true;
+    const columns = line.split(/[,;\t]/);
+    // The last name of a line still arriving may go on: `password` of `password_policy`
+    if (!whole && rest.length === 0) columns.pop();
+    return columns.some((column) => PASSWORD_COLUMN.test(column));
   }
 
   private holds(text: string, final: boolean): boolean {
@@ -393,7 +483,7 @@ export class ContentScan {
 
   /** No more of the file follows. */
   end(): boolean {
-    if (!this.found && this.holds(this.carry, true)) this.found = true;
+    if (!this.found && (this.namesPasswords(true) || this.holds(this.carry, true))) this.found = true;
     return this.found;
   }
 }
