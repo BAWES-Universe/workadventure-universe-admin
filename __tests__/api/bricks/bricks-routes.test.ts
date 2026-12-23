@@ -505,6 +505,17 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       });
     });
 
+    it('saves how long it answers, keeping the rest of the config, and refuses any other value', async () => {
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { behaviorConfig: { answerLength: 'full' } } }), params());
+      expect(response.status).toBe(200);
+      expect(db.bot.update).toHaveBeenLastCalledWith({
+        where: { id: BRICK_ID },
+        data: { behaviorConfig: { ...brick.behaviorConfig, answerLength: 'full' }, updatedById: SARA.id },
+      });
+      const refused = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { behaviorConfig: { answerLength: 'tiny' } } }), params());
+      expect(refused.status).toBe(400);
+    });
+
     it('turns Show app use off or on (the Apps screen), keeping the rest of the config as it stands', async () => {
       const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { behaviorConfig: { showToolCalls: false } } }), params());
       expect(response.status).toBe(200);
