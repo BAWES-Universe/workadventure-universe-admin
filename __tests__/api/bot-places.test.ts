@@ -13,6 +13,8 @@ jest.mock('@/lib/db', () => ({
     ban: { findMany: jest.fn() },
   },
 }));
+// Which universes the Brick is in right now is tried against a real database (bot-places-db.test.ts)
+jest.mock('@/lib/brick-visit', () => ({ universesOfBrick: jest.fn(async () => []) }));
 jest.mock('@/lib/system-user', () => ({ hiddenSystemOwnerId: jest.fn(async () => null) }));
 process.env.BOT_SERVICE_TOKEN = 'test-bot-token';
 
@@ -85,8 +87,7 @@ describe('GET /api/bots/:id/places', () => {
       { roomUrl: 'https://play.example.test/@/acme/garden/lobby', room: 'Lobby', world: 'Garden', universe: 'Acme' },
     ]);
     const scope = db.room.findMany.mock.calls[0][0].where.world.universe.OR;
-    expect(scope).toEqual([expect.objectContaining({ worlds: expect.anything() }), { id: 'u-acme' }]);
-    expect(JSON.stringify(scope[0])).toContain('"botId":"b1"');
+    expect(scope).toEqual([{ id: { in: ['u-acme'] } }]);
   });
 
   it('shows a members-only room to a member of its world', async () => {

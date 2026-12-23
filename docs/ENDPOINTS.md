@@ -949,7 +949,7 @@ Rooms a person may enter, for their Brick to show as a card. Service token only.
 
 **Query:** `userId` (game uuid or email, required), `signedIn=true` when the game checked that they signed in (without it they are answered as a guest), and either `q` (words to match against room, world and universe names) or `roomUrl` (one room; an empty list when the person may not enter it).
 
-**Response:** `{ places: [{ roomUrl, room, world, universe, description?, pictureUrl? }] }`, at most 5. "May enter" is the game's rule: a public room, or one in a world or universe of theirs, and no ban. `pictureUrl` is the preview of the template the room was made from.
+**Response:** `{ places: [{ roomUrl, room, world, universe, description?, pictureUrl? }] }`, at most 5. "May enter" is the game's rule: a public room, or one in a world or universe of theirs, and no ban on their account. A ban on an IP address is not checked here (no address is sent); entry itself refuses it. Rooms are looked for, by words or by address, only in the universes the Brick is in now and the person's own. `pictureUrl` is the preview of the template the room was made from.
 
 ### PUT /api/bots/:id
 
