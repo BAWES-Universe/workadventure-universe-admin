@@ -1078,9 +1078,11 @@ runWithBrowser('a real browser’s sign-ins and open pages', () => {
   });
 
   it('the owner’s own sign-ins, forgotten: the file, the parked browsers and the running browser’s cookies are all gone; a drop takes the file alone', async () => {
-    const owner = { root: join(root, 'var', 'lib', 'universe', 'owner-signins'), devtools: places.devtools, answerWait: 20, parkRoot: places.parkRoot };
+    const owner = { root: join(root, 'var', 'lib', 'universe', 'owner-signins'), devtools: places.devtools, answerWait: 20, parkRoot: places.parkRoot, user: AGENT, home };
     const run = (action: 'keep' | 'drop' | 'forget') => {
-      const done = spawnSync('sh', ['-c', ownerSignInsCommand(action, 'person-1', owner)], { encoding: 'utf8', timeout: 60_000 });
+      // As in `act`: the command's pgrep sees only this test's own browsers
+      const script = ownerSignInsCommand(action, 'person-1', owner).replace('export PATH\n', `PATH="${shim}:$PATH"\nexport PATH\n`);
+      const done = spawnSync('sh', ['-c', script], { encoding: 'utf8', timeout: 60_000 });
       return readOwnerSignInsAnswer(done.status ?? 1, done.stdout);
     };
     const file = join(owner.root, 'person-1.json');
@@ -1102,11 +1104,18 @@ runWithBrowser('a real browser’s sign-ins and open pages', () => {
     expect(run('forget')).toEqual({ cookies: 0 });
     expect([existsSync(file), existsSync(parked(JOB_A)), (await context.cookies()).length]).toEqual([false, false, 0]);
     await live.close().catch(() => undefined);
-    // With no browser running there is nothing to clear, and the files still go
+    // With no browser listening, the cookies the stopped one left on disk go with the live profile
     killBrowsers();
+    fakeProfile('the owner’s cookies');
     leftovers();
+    // ...never while another command holds the start-up's lock: the answer is "not done", so the delete stays due
+    const lock = join(home, '.universe', 'up.lock');
+    mkdirSync(lock);
+    expect(run('forget')).toBeNull();
+    expect(existsSync(profile())).toBe(true);
+    rmSync(lock, { recursive: true });
     expect(run('forget')).toEqual({ cookies: 0 });
-    expect([existsSync(file), existsSync(parked(JOB_A))]).toEqual([false, false]);
+    expect([existsSync(file), existsSync(parked(JOB_A)), existsSync(profile()), existsSync(join(home, '.cache', 'chromium')), existsSync(lock)]).toEqual([false, false, false, false, false]);
   }, 120_000);
 });
 

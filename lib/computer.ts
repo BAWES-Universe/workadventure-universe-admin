@@ -2170,7 +2170,8 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   }
   // The machine is up: a job with no browser to bring back is ready now, and its stretch starts here. The clock is the try's own plus the time it really spent (a wake takes minutes, and none of it is the customer's). A job that is restoring is
   // made ready, and its stretch started, by the write that clears its `prep_state` below
-  // Sign-ins that were thrown away while the machine could not delete them are deleted first, before anything on it is worked on or brought back
+  // Sign-ins that were thrown away while the machine could not delete them are deleted first. While a delete is still due, nothing is put back and no paused job's browser is
+  // brought back (the load and the restore below each look for themselves)
   await deleteDueSignIns(job.botId);
   // The sign-ins the owner made with "Open browser" are in the browser before any job of theirs is listed for a runner (their own session loads them itself, in `openBrowser`). Never beside a job already on the
   // machine: the browser is one, and the kept copy would be written over the cookies that job has renewed since
@@ -3149,10 +3150,20 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     // The cleanup is claimed first (one at a time, a claim that was never let go is taken over after a while), and the holders are counted
     // again after: a job that took the machine before the claim is seen here, and one that comes after it waits for the cleanup in bringUp
     const now = new Date();
-    const claim = await prisma.brickComputer.updateMany({
-      where: { botId, machine: 'working', OR: [{ cleanClaimedAt: null }, { cleanClaimedAt: { lte: new Date(now.getTime() - CLEAN_CLAIM_STALE_MS) } }] },
-      data: { cleanClaimedAt: now },
-    });
+    const claimCleanup = () =>
+      prisma.brickComputer.updateMany({
+        where: { botId, machine: 'working', OR: [{ cleanClaimedAt: null }, { cleanClaimedAt: { lte: new Date(now.getTime() - CLEAN_CLAIM_STALE_MS) } }] },
+        data: { cleanClaimedAt: now },
+      });
+    // A delete of forgotten sign-ins holds the same claim and clears no profile: it is waited for, and the clean-up still runs. What is due is read before and after the look,
+    // so a delete that finishes in between is still known to have held it
+    const deleting = async () => (await prisma.brickComputer.count({ where: { botId, signInsDeleteDue: { not: null } } })) > 0;
+    const wasDeleting = await deleting();
+    let claim = await claimCleanup();
+    if (claim.count !== 1 && (wasDeleting || (await deleting()))) {
+      await untilCleaned(botId);
+      claim = await claimCleanup();
+    }
     if (claim.count !== 1) return null;
     claimedAt = now;
     if ((await holders()) > 0) {
@@ -3549,6 +3560,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   report.ended = true;
   guard.written?.();
   const held = job.status === 'running' || job.status === 'waiting';
+  // A copy of the owner's sign-ins their session could not replace is deleted now: after the person's answer, before the browser is cleared or the next job starts
+  if (outside && job.route === 'browser') await deleteDueSignIns(job.botId).catch((error) => console.error('[Computer] Could not delete sign-ins that were thrown away:', error instanceof Error ? error.message : 'unknown'));
   // The job's computer holds no key from here on: a call it makes after this is refused
   await revokeJobTokens(jobId, now).catch((error) => console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'));
   // A turn the agent was still running is cancelled, so it does not go on working (and spending) for a job that is over
@@ -5122,8 +5135,9 @@ export async function openBrowser(botId: string, ownerId: string, title: string,
   };
   if (!control.ok || control.job.id !== session.id) return give(!control.ok && control.reason === 'not_secured' ? 'not_secured' : 'busy');
   if (!session.used) {
-    // Their sign-ins go in before anything they do can be kept over them: a browser without them is not handed over (closing it then keeps nothing)
-    if (!(await loadOwnerSignIns(botId, ownerId))) return give('failed');
+    // Their sign-ins go in before anything they do can be kept over them: a browser without them is not handed over (closing it then keeps nothing). Nor is one that may
+    // still hold sign-ins that were thrown away
+    if (!(await deleteDueSignIns(botId)) || !(await loadOwnerSignIns(botId, ownerId))) return give('failed');
     // The screen is theirs from here, and so is the time: what waking, securing and loading took is not booked against them
     const at = new Date(now.getTime() + (Date.now() - began));
     const handed = await prisma.computerJob.updateMany({
@@ -5161,14 +5175,24 @@ export async function browserPage(botId: string, ownerId: string): Promise<{ hos
 
 /**
  * "Forget sign-ins": the sign-ins the owner made with "Open browser" are thrown away. From this call on they are put back for no job. The machine deletes its copy (and the
- * cookies its running and parked browsers hold) now when it is awake; a resting one is woken for that after the answer, and put back to rest. One that cannot be reached
- * deletes them as it next comes up, before anything runs on it.
+ * cookies its running and parked browsers hold) now when it is awake; a resting one is woken for that after the answer, and put back to rest. One that cannot be reached, or
+ * that is busy with a browser right now, deletes them later, and nothing is put back before it has. With nothing to forget, nothing is woken.
  */
 export async function forgetSignIns(botId: string, ownerId: string, now: Date = new Date()): Promise<ComputerView | null> {
   if (!(await brickOf(botId, ownerId))) return null;
-  await discardSignIns(botId, 'all');
-  if (!(await deleteDueSignIns(botId))) afterAnswer(wakeToDeleteSignIns(botId, now));
+  if (await mayHoldSignIns(botId)) {
+    await discardSignIns(botId, 'all');
+    if (!(await deleteDueSignIns(botId))) afterAnswer(wakeToDeleteSignIns(botId, now));
+  }
   return computerView(botId, ownerId, now);
+}
+
+/** Sign-ins are kept or still to be deleted, a paused job's browser is parked (or about to be), or the computer is awake, and then asking it wakes nothing. */
+async function mayHoldSignIns(botId: string): Promise<boolean> {
+  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true, signInsKeptFor: true, signInsDeleteDue: true, parkPendingJobId: true } });
+  if (!row) return false;
+  if (row.machine === 'working' || row.signInsKeptFor || row.signInsDeleteDue || row.parkPendingJobId) return true;
+  return (await prisma.computerJob.count({ where: { botId, status: { in: ['queued', 'running', 'waiting'] }, pauseRows: { some: { signInsKept: true } } } })) > 0;
 }
 
 async function wakeToDeleteSignIns(botId: string, now: Date): Promise<void> {

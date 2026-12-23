@@ -18,7 +18,8 @@ import { saveMeterSettings } from '@/lib/meter';
 import { CONTROL_TIMING } from '@/lib/computer-control';
 import { checkScreen, openScreen, screenTicket } from '@/lib/computer-screen';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { cancelJob, pauseJob } from '@/lib/computer-job-controls';
+import { cancelJob, pauseJob, resumeJob } from '@/lib/computer-job-controls';
+import { machineDoesSignIns } from '../helpers/working-signins';
 import { jobsNow } from '@/lib/computer-jobs-now';
 import { browserPage, claimJob, computerView, forgetSignIns, giveComputer, handBack, openBrowser, recoverControl, runnableJobs, startJob, stopJobFor, sweepBrowserSessions, sweepComputers } from '@/lib/computer';
 
@@ -35,6 +36,7 @@ let cookies = 0;
 let asked: string[] = [];
 let loadFails = false;
 let keepFails = false;
+let deleteFails = false;
 /** Run as a command reaches the machine, before it is answered: a test holds one back, or changes something under it. */
 let during: (command: string) => Promise<void> = async () => undefined;
 let pageUrl = 'https://museum.example/tickets?ref=private';
@@ -64,8 +66,8 @@ const jobsOf = (brickId: string) => prisma.computerJob.findMany({ where: { botId
 const signIns = () => [...asked];
 const computerOf = (brickId: string) => prisma.brickComputer.findUniqueOrThrow({ where: { botId: brickId } });
 
-async function until(done: () => Promise<boolean>): Promise<void> {
-  for (let tries = 0; tries < 400; tries++) {
+async function until(done: () => Promise<boolean>, looks = 400): Promise<void> {
+  for (let tries = 0; tries < looks; tries++) {
     if (await done()) return;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
@@ -89,6 +91,7 @@ run('“Open browser”, in a real database', () => {
     asked = [];
     loadFails = false;
     keepFails = false;
+    deleteFails = false;
     during = async () => undefined;
     provider = new FakeComputerProvider();
     const machine = provider.execAnswer;
@@ -97,7 +100,7 @@ run('“Open browser”, in a real database', () => {
       await during(command);
       if (action && command.includes('owner-signins')) {
         asked.push(action);
-        if ((action === 'load' && loadFails) || (action === 'keep' && keepFails)) return { exitCode: 1, stdout: '' };
+        if ((action === 'load' && loadFails) || (action === 'keep' && keepFails) || ((action === 'forget' || action === 'drop') && deleteFails)) return { exitCode: 1, stdout: '' };
         return { stdout: `signins=1 cookies=${cookies}\n` };
       }
       if (command.includes('/json/list')) return { stdout: JSON.stringify([{ type: 'page', url: pageUrl }]) };
@@ -447,4 +450,159 @@ run('“Open browser”, in a real database', () => {
     expect(await computerOf(sara.brickId)).toMatchObject({ signInsKeptFor: null, signInsDeleteDue: null });
     expect(signIns()).toEqual(['forget', 'keep', 'drop']);
   });
+
+  it('keeps nothing and hands no screen over while a forget is still due', async () => {
+    const sara = await signedIn('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    asked = [];
+    deleteFails = true;
+    await forgetSignIns(sara.brickId, sara.id);
+    cookies = 3;
+    await handBack(sara.brickId, sara.id);
+    await settled(sara.brickId);
+    expect(signIns()).not.toContain('keep');
+    expect(await computerOf(sara.brickId)).toMatchObject({ signInsKeptFor: null, signInsDeleteDue: 'all' });
+    expect(await openBrowser(sara.brickId, sara.id, 'Browser', NOW)).toEqual({ ok: false, reason: 'failed' });
+    expect(signIns()).not.toContain('load');
+    deleteFails = false;
+    expect((await openBrowser(sara.brickId, sara.id, 'Browser', NOW)).ok).toBe(true);
+    expect((await computerOf(sara.brickId)).signInsDeleteDue).toBeNull();
+  });
+
+  it('writes nothing as kept when a delete became due while the save ran', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    cookies = 3;
+    during = async (command) => {
+      if (!/^ACTION="keep"$/m.test(command)) return;
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { signInsDeleteDue: 'all' } });
+    };
+    await handBack(sara.brickId, sara.id);
+    await settled(sara.brickId);
+    expect((await computerOf(sara.brickId)).signInsKeptFor).toBeNull();
+  });
+
+  it('answers a hand back before deleting a copy that could not be replaced, and deletes it before the clean-up and the next job', async () => {
+    const sara = await signedIn('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+    keepFails = true;
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const seen: string[] = [];
+    during = async (command) => {
+      if (command === 'universe-clean') seen.push('clean');
+      if (!/^ACTION="drop"$/m.test(command)) return;
+      seen.push('drop');
+      await held;
+    };
+    const back = await handBack(sara.brickId, sara.id);
+    expect(back.ok && back.job.status).toBe('stopped');
+    expect((await jobsOf(sara.brickId)).at(-1)?.status).toBe('queued');
+    release();
+    await settled(sara.brickId);
+    await until(async () => (await jobsOf(sara.brickId)).at(-1)?.status === 'running');
+    expect(seen).toEqual(['drop', 'clean']);
+  });
+
+  it('wakes nothing when there is nothing to forget', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    await handBack(sara.brickId, sara.id);
+    await settled(sara.brickId);
+    await until(async () => (await computerOf(sara.brickId)).machine === 'resting');
+    asked = [];
+    await forgetSignIns(sara.brickId, sara.id);
+    expect(await computerOf(sara.brickId)).toMatchObject({ machine: 'resting', signInsForgottenAt: null, signInsDeleteDue: null });
+    expect(signIns()).toEqual([]);
+  });
+
+  it('leaves a delete due while a park or a restore holds the machine, and deletes it after', async () => {
+    const sara = await signedIn('sara');
+    await startJob({ botId: sara.brickId, personId: sara.id, title: 'look', writes: false });
+    asked = [];
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { cleanClaimedAt: new Date() } });
+    await forgetSignIns(sara.brickId, sara.id);
+    expect(signIns()).toEqual([]);
+    expect((await computerOf(sara.brickId)).signInsDeleteDue).toBe('all');
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { cleanClaimedAt: null } });
+    await sweepComputers(new Date());
+    expect(signIns()).toEqual(['forget']);
+    expect((await computerOf(sara.brickId)).signInsDeleteDue).toBeNull();
+  }, 20_000);
+
+  it('still clears the browser after a job that ends while a delete holds the machine', async () => {
+    const sara = await signedIn('sara');
+    const look = await startJob({ botId: sara.brickId, personId: sara.id, title: 'look', writes: false });
+    expect(look.ok).toBe(true);
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { cleanClaimedAt: new Date(), signInsDeleteDue: 'all' } });
+    let cleaned = false;
+    during = async (command) => {
+      if (command === 'universe-clean') cleaned = true;
+    };
+    setTimeout(() => void prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { cleanClaimedAt: null } }).then(), 600);
+    await stopJobFor(sara.brickId, sara.id);
+    expect(cleaned).toBe(true);
+  });
+
+  /** What the paused jobs' browser command was asked to do (not the owner's sign-ins one), and what runs as it does. */
+  let profile: string[] = [];
+  let onProfile: (action: string) => Promise<void> = async () => undefined;
+
+  /** A writing job that was paused, its browser parked on the machine. */
+  async function paused(name: string) {
+    const sara = await signedIn(name);
+    machineDoesSignIns(provider);
+    const working = provider.execAnswer;
+    profile = [];
+    onProfile = async () => undefined;
+    provider.execAnswer = async (command: string) => {
+      const action = /^ACTION="(park|restore|clear)"$/m.exec(command)?.[1];
+      if (action) {
+        profile.push(action);
+        await onProfile(action);
+      }
+      return working(command);
+    };
+    const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+    if (!started.ok) throw new Error('not started');
+    expect((await pauseJob(sara.brickId, sara.id, started.job.id)).ok).toBe(true);
+    await until(async () => (await computerOf(sara.brickId)).machine === 'resting');
+    expect(profile).toEqual(['park']);
+    profile = [];
+    return { ...sara, jobId: started.job.id };
+  }
+
+  it('brings no paused job’s browser back while a forget is still due', async () => {
+    const sara = await paused('sara');
+    deleteFails = true;
+    await forgetSignIns(sara.brickId, sara.id);
+    // A parked browser is something to forget, so the resting computer is woken for it
+    await until(async () => signIns().includes('forget'));
+    await until(async () => (await computerOf(sara.brickId)).machine === 'resting');
+    // The person is told it could not carry on yet, and nobody works on it
+    expect(await resumeJob(sara.brickId, sara.id, sara.jobId)).toMatchObject({ ok: false });
+    expect((await jobsOf(sara.brickId)).at(-1)?.prepState).toBe('recover');
+    expect(profile).toEqual([]);
+    deleteFails = false;
+    await sweepComputers(new Date());
+    expect((await computerOf(sara.brickId)).signInsDeleteDue).toBeNull();
+  });
+
+  it('empties the browser of a paused job whose sign-ins were forgotten while it was being brought back', async () => {
+    const sara = await paused('sara');
+    onProfile = async (action) => {
+      if (action !== 'restore') return;
+      await forgetSignIns(sara.brickId, sara.id);
+      // The restore holds the machine: the delete waits for it
+      expect(signIns()).not.toContain('forget');
+    };
+    expect((await resumeJob(sara.brickId, sara.id, sara.jobId)).ok).toBe(true);
+    // The delete looks for the machine for a few seconds before it gives up
+    await until(async () => profile.includes('clear') && (await jobsOf(sara.brickId)).at(-1)?.prepState === null, 1_000);
+    expect(profile).toEqual(['restore', 'clear']);
+    await sweepComputers(new Date());
+    expect(signIns()).toContain('forget');
+    expect((await computerOf(sara.brickId)).signInsDeleteDue).toBeNull();
+  }, 30_000);
 });

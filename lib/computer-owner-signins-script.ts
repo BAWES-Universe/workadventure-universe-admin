@@ -11,7 +11,8 @@
  * machine. The cookies themselves are another matter: a job of that person's drives the browser they are put into, so it can use them.
  *
  * UNTIL WHEN. Until the person forgets them ("Forget sign-ins"). `forget` deletes the file, the parked browsers of paused jobs (a job's browser may hold them) and every cookie in
- * the running browser. `drop` deletes the file alone, for a save that did not reach the machine: what is left there is older than what the person last had.
+ * the running browser. With no browser listening there is none to ask, so the live profile is removed, under the lock the image's start-up takes (so none starts meanwhile);
+ * when that cannot be done the command says so and the delete stays due. `drop` deletes the file alone, for a save that did not reach the machine: what is left there is older than what the person last had.
  *
  * HOW. `keep` removes the old file FIRST and then writes what the browser holds now: a sign-out the owner made is never undone by an older copy, and a read that fails loses
  * sign-ins rather than bring old ones back. `load` puts the cookies into the running browser. Nothing in the command line is a secret.
@@ -29,9 +30,12 @@ export interface OwnerSignInsPlaces {
   answerWait: number;
   /** Where the browsers of paused jobs are parked (lib/computer-browser-profile-script): emptied by `forget`. */
   parkRoot?: string;
+  /** The user the browser runs as, and that user's home folder (empty = read from the user database): where `forget` finds the live profile when no browser listens. */
+  user?: string;
+  home?: string;
 }
 
-export const OWNER_SIGNINS_PLACES: OwnerSignInsPlaces = { root: '/var/lib/universe/owner-signins', devtools: '127.0.0.1:9222', answerWait: 15, parkRoot: MACHINE_PLACES.parkRoot };
+export const OWNER_SIGNINS_PLACES: OwnerSignInsPlaces = { root: '/var/lib/universe/owner-signins', devtools: '127.0.0.1:9222', answerWait: 15, parkRoot: MACHINE_PLACES.parkRoot, user: MACHINE_PLACES.user, home: MACHINE_PLACES.home };
 
 /** A person id that may be written into the command: anything else is refused before a command is made. */
 const PERSON_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -44,6 +48,8 @@ export function ownerSignInsCommand(action: OwnerSignInsAction, personId: string
     .replace('__PERSON__', personId)
     .replace('__ROOT__', places.root)
     .replace('__PARK_ROOT__', places.parkRoot ?? '')
+    .replace('__NODE_USER__', places.user ?? MACHINE_PLACES.user)
+    .replace('__HOME__', places.home ?? '')
     .replace('__DEVTOOLS__', places.devtools)
     .replace('__ANSWER_WAIT__', String(Math.max(1, Math.round(places.answerWait))));
 }
@@ -62,6 +68,8 @@ ACTION="__ACTION__"
 PERSON="__PERSON__"
 ROOT="__ROOT__"
 PARK_ROOT="__PARK_ROOT__"
+NODE_USER="__NODE_USER__"
+HOME_DIR="__HOME__"
 DEVTOOLS="__DEVTOOLS__"
 ANSWER_WAIT="__ANSWER_WAIT__"
 say() { echo "signins=$*"; }
@@ -104,8 +112,10 @@ def no_browser():
         return True
 
 if mode == "forget":
-    if not no_browser():
-        connect().send("Storage.clearCookies")
+    if no_browser():
+        # The shell around this removes the live profile
+        sys.exit(3)
+    connect().send("Storage.clearCookies")
     print("signins=1 cookies=0")
     sys.exit(0)
 
@@ -150,4 +160,27 @@ except Exception:
             pass
 print("signins=1 cookies=%d" % put)
 PYEND
+CODE=$?
+[ "$ACTION" = "forget" ] && [ "$CODE" = "3" ] || exit "$CODE"
+# No browser listens. One that stopped keeps its cookies on disk, so the live profile goes, under the lock the image's universe-up and universe-clean hold
+[ -n "$HOME_DIR" ] || HOME_DIR="$(getent passwd "$NODE_USER" | cut -d: -f6)"
+[ -n "$HOME_DIR" ] || HOME_DIR=/home/node
+STATE="$HOME_DIR/.universe"
+PROFILE="$HOME_DIR/.config/universe-chromium"
+CACHE="$HOME_DIR/.cache/chromium"
+LOCK="$STATE/up.lock"
+mkdir -p "$STATE" 2>/dev/null
+if [ -d "$LOCK" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rmdir "$LOCK" 2>/dev/null; fi
+waited=0
+until mkdir "$LOCK" 2>/dev/null; do
+  waited=$((waited+1))
+  [ "$waited" -gt 150 ] && { say "0 reason=busy"; exit 1; }
+  sleep 0.2
+done
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+# A browser that runs but does not listen (starting, or stuck) still has the profile open
+if pgrep -x chromium >/dev/null 2>&1 || pgrep -x chrome >/dev/null 2>&1; then say "0 reason=browser_running"; exit 1; fi
+rm -rf "$PROFILE" "$CACHE" 2>/dev/null
+if [ -e "$PROFILE" ] || [ -L "$PROFILE" ] || [ -e "$CACHE" ]; then say "0 reason=profile_not_removed"; exit 1; fi
+say "1 cookies=0"
 `;
