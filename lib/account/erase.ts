@@ -8,6 +8,7 @@ import { BOT_FILES_DELETE_LOCK, deleteWithBotData } from '@/lib/bot-privacy';
 import { stopComputerWork, stopJobFor } from '@/lib/computer';
 import { retireFiles } from '@/lib/artifact-service';
 import { retireLibraryFiles } from '@/lib/library-service';
+import { fileIdsInRows, fileRowsWithCopy, listedFileIds } from '@/lib/brick-files';
 import { clearOffered } from '@/lib/ownership-offer-ends';
 import { retireDiscoverOf } from '@/lib/discover';
 import { artifactFiles } from '@/lib/artifact-storage';
@@ -259,27 +260,26 @@ async function eraseSharedNames(person: Person, messages: string): Promise<void>
 
 /**
  * Files they sent Bricks, and files Bricks made for them: the rows go, and a stored file that goes too is listed for the bot
- * server to remove. Never one somebody else still has. "Erase" takes what they sent, wherever they sent it. "Keep" leaves
- * what others saw (a nearby chat) and takes only what nobody but them ever saw: files in direct chats with a Brick. A file
- * a Brick made is theirs alone only in a direct chat, whichever they chose.
+ * server to remove. Only one known to be theirs (sent by them in a direct chat, or marked proven), and never one that
+ * somebody else's file row still opens. "Erase" takes what they sent, wherever they sent it, so what other people listed
+ * from a nearby chat does not keep it. "Keep" leaves what others saw and takes only what nobody but them ever saw: files in
+ * direct chats with a Brick. A file a Brick made is theirs alone only in a direct chat, whichever they chose.
  */
 async function eraseSentFiles(person: Person, messages: string): Promise<void> {
   const refs = Prisma.join(person.refs);
-  const theirs = Prisma.sql`(f."owner_id" = ${person.userId} OR (f."owner_id" IS NULL AND f."person_ref" IN (${refs})))`;
+  const isTheirs = Prisma.sql`("owner_id" IS NOT DISTINCT FROM ${person.userId} OR ("owner_id" IS NULL AND COALESCE("person_ref" IN (${refs}), FALSE)))`;
+  const proven = Prisma.sql`(f."upload_proven" OR (f."chat_kind" = 'dm' AND f."source" = 'person'))`;
   const privateChat = Prisma.sql`f."chat_kind" = 'dm'
-        AND NOT EXISTS (SELECT 1 FROM "nearby_shared_items" n WHERE n."file_id" = f."bucket" || '/' || f."file_id")
-        AND NOT EXISTS (SELECT 1 FROM "bot_files" d WHERE d."bucket" = f."bucket" AND d."file_id" = f."file_id" AND d."chat_kind" <> 'dm')`;
+        AND f."file_id" NOT IN (SELECT "id" FROM (${listedFileIds()} UNION ALL ${fileIdsInRows(Prisma.sql`"chat_kind" <> 'dm'`)}) AS "named" WHERE "id" IS NOT NULL)`;
   const goes = messages === 'erase' ? Prisma.sql`(f."source" = 'person' OR (${privateChat}))` : Prisma.sql`(${privateChat})`;
   await prisma.$transaction([
     prisma.$executeRaw(BOT_FILES_DELETE_LOCK),
     prisma.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
-      SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" FROM "bot_files" f
-      WHERE ${theirs} AND ${goes} AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM "nearby_shared_items" n WHERE n."file_id" = f."bucket" || '/' || f."file_id" AND n."user_id" <> ${person.userId})
-        AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id"
-          AND NOT (o."owner_id" IS NOT DISTINCT FROM ${person.userId} OR (o."owner_id" IS NULL AND o."person_ref" IN (${refs}))))
+      SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" FROM ${fileRowsWithCopy()} f
+      WHERE ${isTheirs} AND ${proven} AND ${goes} AND f."file_id" IS NOT NULL
+        AND f."file_id" NOT IN (SELECT "id" FROM (${fileIdsInRows(Prisma.sql`NOT ${isTheirs}`)}) AS "named" WHERE "id" IS NOT NULL)
       ON CONFLICT DO NOTHING`,
-    prisma.$executeRaw`DELETE FROM "bot_files" f WHERE ${theirs}`,
+    prisma.$executeRaw`DELETE FROM "bot_files" WHERE ${isTheirs}`,
     // Who was in the chat of someone else's file
     prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = ARRAY(SELECT x FROM unnest("seen_by") AS x WHERE x NOT IN (${refs})) WHERE "seen_by" && ARRAY[${refs}]::text[]`,
   ]);

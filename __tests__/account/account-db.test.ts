@@ -172,8 +172,11 @@ async function seed() {
   await prisma.botFile.create({ data: { botId: roomBot.id, number: 2, ownerId: other.id, personRef: other.uuid, source: 'person', kind: 'image', name: 'dog.png', chatKind: 'nearby', chatRef: 'bubble', bucket: 'chat', fileId: `dog-${tag}`, seenBy: [other.uuid, leaver.uuid] } });
 
   // Sent where others saw it, and one a Brick made for them in their own chat with it
-  await prisma.botFile.create({ data: { botId: roomBot.id, number: 3, ownerId: leaver.id, personRef: leaver.uuid, source: 'person', kind: 'image', name: 'tree.png', chatKind: 'nearby', chatRef: 'bubble', bucket: 'chat', fileId: `tree-${tag}`, seenBy: [leaver.uuid, other.uuid] } });
-  await prisma.botFile.create({ data: { botId: roomBot.id, number: 4, ownerId: leaver.id, personRef: leaver.uuid, source: 'bot', kind: 'document', name: 'plan.pdf', chatKind: 'dm', chatRef: chat, bucket: 'chat', fileId: `plan-${tag}`, seenBy: [leaver.uuid] } });
+  await prisma.botFile.create({ data: { botId: roomBot.id, number: 3, ownerId: leaver.id, personRef: leaver.uuid, source: 'person', kind: 'image', name: 'tree.png', chatKind: 'nearby', chatRef: 'bubble', bucket: 'chat', fileId: `tree-${tag}`, uploadProven: true, seenBy: [leaver.uuid, other.uuid] } });
+  await prisma.botFile.create({ data: { botId: roomBot.id, number: 4, ownerId: leaver.id, personRef: leaver.uuid, source: 'bot', kind: 'document', name: 'plan.pdf', chatKind: 'dm', chatRef: chat, bucket: 'chat', fileId: `plan-${tag}`, uploadProven: true, seenBy: [leaver.uuid] } });
+
+  // Nothing shows they uploaded this one: it may be somebody else's, so it stays in the uploader whatever they choose
+  await prisma.botFile.create({ data: { botId: roomBot.id, number: 5, ownerId: leaver.id, personRef: leaver.uuid, source: 'person', kind: 'image', name: 'rose.png', chatKind: 'nearby', chatRef: 'bubble', bucket: 'chat', fileId: `rose-${tag}`, seenBy: [leaver.uuid] } });
 
   const artifact = await prisma.artifact.create({ data: { ownerId: leaver.id, makerBotId: brick.id, makerName: 'My Brick', title: 'My page', kind: 'page' } });
   const fileKey = `artifacts/${artifact.id}/1/index-${tag}.html`;
@@ -448,6 +451,19 @@ run('a person’s data file and account deletion', () => {
     const { sessionId } = await sessionStore.createSession({ userId: user.id, uuid: user.uuid, email: user.email, name: null, tags: [] });
     return new NextRequest(`http://localhost:3333${path}`, { headers: { authorization: `Bearer ${sessionId}` } });
   };
+
+  it('takes a file kept as a link like any other, and not one somebody else’s row opens', async () => {
+    const s = await seed();
+    const [alone, both] = [`${randomUUID()}.png`, `${randomUUID()}.png`];
+    const linked = (number: number, owner: { id: string; uuid: string }, fileId: string) =>
+      prisma.botFile.create({ data: { botId: s.roomBot.id, number, ownerId: owner.id, personRef: owner.uuid, source: 'person', kind: 'image', name: 'a.png', chatKind: 'dm', chatRef: 'c', url: `https://cdn.test/refs/${fileId}?v=1` } });
+    await linked(11, s.leaver, alone);
+    await linked(12, s.leaver, both);
+    await linked(13, s.other, both);
+    await requestDeletion(s.leaver.id, 'keep', longAgo());
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    expect(await prisma.botFileRemoval.findMany({ where: { fileId: { in: [alone, both] } }, select: { bucket: true, fileId: true } })).toEqual([{ bucket: 'link', fileId: alone }]);
+  });
 
   it('takes private files always, and files others saw only when they chose erase', async () => {
     for (const [messages, gone] of [['keep', ['cat', 'plan']], ['erase', ['cat', 'plan', 'tree']]] as const) {

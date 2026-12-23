@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { fileIdsInRows, fileRowsWithCopy, listedFileIds } from '@/lib/brick-files';
 import { lockPeople } from '@/lib/bot-memory-person';
 import { isEmailId, nameForBotServer, storedPlayerId, type BotServerAsker } from './player-id';
 
@@ -104,15 +105,14 @@ export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(has
 /**
  * The stored files people sent these bots that nobody else still has, so they can leave the uploader with the bots:
  * sent in a direct message, named by nobody's list of what was shared in a nearby chat (game #1424), and in no row that
- * stays. A file sent in a nearby chat was seen by the others there, so it stays.
+ * stays. A file sent in a nearby chat was seen by the others there, so it stays. Also one kept as a link.
  */
 export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
   const ids = Prisma.join(botIds);
-  return Prisma.sql`FROM "bot_files" f
-    WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM "nearby_shared_items" n WHERE n."file_id" = f."bucket" || '/' || f."file_id")
-      AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id"
-        AND (o."bot_id" NOT IN (${ids}) OR o."chat_kind" <> 'dm'))`;
+  const stays = Prisma.sql`NOT ("bot_id" IN (${ids}) AND "chat_kind" = 'dm')`;
+  return Prisma.sql`FROM ${fileRowsWithCopy()} f
+    WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."file_id" IS NOT NULL
+      AND f."file_id" NOT IN (SELECT "id" FROM (${listedFileIds()} UNION ALL ${fileIdsInRows(stays)}) AS "named" WHERE "id" IS NOT NULL)`;
 }
 
 /**

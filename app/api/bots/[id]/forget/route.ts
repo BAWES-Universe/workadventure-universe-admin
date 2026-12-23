@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
@@ -7,6 +8,7 @@ import { isBotHidden } from '@/lib/bot-privacy';
 import { accountOfSaved, addressesStillKept, adoptEmailRows, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
+import { deleteFileRows } from '@/lib/brick-files';
 import { corsHeaders } from '@/lib/cors';
 
 export const runtime = 'nodejs';
@@ -52,13 +54,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return json(request, { error: 'Forget is for Bricks whose chat telemetry is off.' }, 409);
     }
 
+    // In each case the mark is written first, together with the memory going: a bot server that reports the mark and loads the
+    // Brick again is handed nothing, and a file added from then on is refused, or takes itself out again. The files follow
     if ('everyone' in parsed.data) {
       const [, , deleted] = await prisma.$transaction([
         lockRowMoves(prisma, id),
         prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
         prisma.botsMemory.deleteMany({ where: { botId: id } }),
-        prisma.botFile.deleteMany({ where: forgetFilesWhere(id, 'everyone') }),
       ]);
+      await deleteFileRows(forgetFilesWhere(id, 'everyone'));
       return json(request, { forgotten: deleted.count, everyone: true });
     }
 
@@ -79,7 +83,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return [account?.email, account?.uuid].filter((ref): ref is string => !!ref && ref !== who && storedPlayerId(ref) === who);
     };
     const theirAddresses = await addressOf(prisma, pickedUserId);
-    const forgotten = await prisma.$transaction(async (tx) => {
+    const rest = await prisma.$transaction(async (tx) => {
       await lockRowMoves(tx, id);
       // Their address too, where the release before #505 may know them by it: what it wrote under it since the move above
       // goes as well, and a save it finishes after this checks for that name
@@ -112,18 +116,22 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // A row set aside from another account's is held by no bot server: naming its address would drop the other account
       const names = shared || nowAs.startsWith('apart-') ? [nowAs].filter((name) => !shared || name !== who) : [...new Set([nowAs, person.userUuid, who, ...addresses])];
       for (const userUuid of names) if (!isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
-      const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
-      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
+      // The picked row is emptied here and goes last, once their files have, so pressing Forget again finishes a step that failed
+      await tx.botsMemory.updateMany({ where: { id: person.id }, data: { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null } });
+      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, id: { not: person.id }, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
       for (const name of names) {
-        if (name) await tx.botFile.deleteMany({ where: { AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles] } });
         // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
         // people still named on it
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
       }
-      // One person, even where the row picked was folded into their other one a moment ago
-      return picked.count || Math.min(others.count, 1);
+      const files = names.filter(Boolean).map((name) => ({ AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles] }));
+      return { files, others: others.count };
     }, { timeout: 70_000, maxWait: 10_000 });
-    return json(request, { forgotten, everyone: false });
+    for (const where of rest.files) await deleteFileRows(where);
+    // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
+    const picked = await prisma.botsMemory.deleteMany({ where: { id: person.id } });
+    // One person, even where the row picked was folded into their other one a moment ago
+    return json(request, { forgotten: picked.count || Math.min(rest.others, 1), everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
     console.error('Error forgetting bot memory:', error);

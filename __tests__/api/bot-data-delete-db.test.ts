@@ -170,6 +170,28 @@ run('bot data goes for good (real database)', () => {
     await prisma.user.delete({ where: { id: someone.id } });
   });
 
+  it('takes a file kept as a link too, and keeps one a list names at the end of its link', async () => {
+    const gone = await newBot();
+    const stays = await newBot();
+    const [alone, listed, shared] = [`${randomUUID()}.png`, `${randomUUID()}.png`, `${randomUUID()}.png`];
+    const linked = (botId: string, fileId: string) =>
+      prisma.botFile.create({ data: { botId, number: ++fileNumber, source: 'person', kind: 'image', name: 'a.png', chatKind: 'dm', chatRef: 'dm-1', url: `https://cdn.test/refs/${fileId}?v=1` } });
+    await linked(gone, alone);
+    await linked(gone, listed);
+    await linked(gone, shared);
+    await linked(stays, shared);
+    // Not an uploader's link: nothing to take out
+    await prisma.botFile.create({ data: { botId: gone, number: ++fileNumber, source: 'person', kind: 'document', name: 'b.pdf', chatKind: 'dm', chatRef: 'dm-1', url: 'https://example.test/report.pdf' } });
+    const someone = await prisma.user.create({ data: { uuid: randomUUID() } });
+    await prisma.nearbySharedItem.create({ data: { userId: someone.id, itemKey: listed, kind: 'link', name: 'a.png', link: `https://cdn.test/refs/${listed}`, senderName: 'Ann', sentAt: new Date() } });
+
+    await deleteWithBotData({ id: gone }, () => prisma.bot.deleteMany({ where: { id: gone } }));
+
+    expect((await prisma.botFileRemoval.findMany({ where: { botId: gone }, select: { bucket: true, fileId: true } }))).toEqual([{ bucket: 'link', fileId: alone }]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: gone } });
+    await prisma.user.delete({ where: { id: someone.id } });
+  });
+
   it('asks for a file two bots share to leave when both are deleted at the same moment', async () => {
     const one = await newBot();
     const two = await newBot();
