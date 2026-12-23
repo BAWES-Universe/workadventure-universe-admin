@@ -3,6 +3,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { z } from 'zod';
 import { ITEM_KINDS, claimWork } from '@/lib/brick-items';
 import { itemsFailed } from '@/lib/brick-item-api';
+import { wakeHousekeeping } from '@/lib/brick-wake';
 
 export const runtime = 'nodejs';
 
@@ -43,6 +44,8 @@ export async function POST(request: NextRequest) {
     }
     const parsed = dueSchema.safeParse(body);
     if (!parsed.success) return NextResponse.json({ error: 'Invalid input data', details: parsed.error.issues }, { status: 400 });
+    // Watches that an App wakes are put in step here (subscriptions, rests, new sign-ins): not waited for
+    void wakeHousekeeping().catch((error) => console.error('[BrickWake] Housekeeping failed:', error instanceof Error ? error.message : 'unknown'));
     return NextResponse.json(await claimWork(new Date(), undefined, undefined, parsed.data.kinds));
   } catch (error) {
     return itemsFailed(error, 'Claiming due runs');

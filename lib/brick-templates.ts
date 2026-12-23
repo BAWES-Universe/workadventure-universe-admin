@@ -165,7 +165,8 @@ export async function usedNeeds(botId: string, db: Prisma.TransactionClient | ty
 /** The routines of this Brick its maker may add to a template: their own, coming back by themselves, not set by a goal. */
 export async function routineChoices(botId: string, ownerId: string, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<RoutineChoice[]> {
   const rows = await db.brickItem.findMany({
-    where: { botId, ownerId, parentId: null, setBy: 'you', kind: { in: [...ROUTINE_KINDS] }, state: { in: ['on', 'paused'] } },
+    // A watch on an App never goes into a template: it is on its maker's own App
+    where: { botId, ownerId, parentId: null, setBy: 'you', kind: { in: [...ROUTINE_KINDS] }, state: { in: ['on', 'paused'] }, wake: { is: null } },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });
   const choices: RoutineChoice[] = [];

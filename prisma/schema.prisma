@@ -1376,6 +1376,8 @@ model BrickItem {
   checks BrickItem[]    @relation("BrickItemChecks")
   runs   BrickItemRun[]
   records BrickCheckRecord[]
+  // Set when this watch is on an App (brick_wakes)
+  wake    BrickWake?
 
   @@index([ownerId, state])
   @@index([botId])
@@ -1436,6 +1438,48 @@ model BrickItemRun {
 
   // An extra occurrence for just the references the person asked to hear about again.
   itemReminder Boolean @default(false) @map("item_reminder")
+  // For a watch on an App: what this run was woken by (lib/brick-wake-run.ts). Never anything the App sent.
+  wake         Json?
+}
+
+// A watch on an App (approved item 44): the BrickItem says the job, this says which App, what wakes it and the owner's
+// most a day. With no `event` the App can't say at once, so the item runs on its own cadence.
+model BrickWake {
+  itemId    String  @id @map("item_id")
+  // The Brick's grant of the App (bot_mcp_servers). Gone = the App was taken off the Brick
+  serverId  String  @map("server_id")
+  appName   String  @map("app_name") @db.VarChar(255)
+  event     String? @db.VarChar(255)
+  eventName String? @map("event_name") @db.VarChar(255)
+  maxPerDay Int?    @map("max_per_day")
+  // The provider's id for the subscription (shared by every watch of one account on one event) and the account it was made
+  // on; empty while nothing can wake it
+  triggerId    String?   @map("trigger_id") @db.VarChar(255)
+  accountId    String?   @map("account_id") @db.VarChar(255)
+  // The earliest verified event no run has looked at yet
+  arrivedAt    DateTime? @map("arrived_at")
+  // Since when the App could not tell us, and when it was back: said once, by the run that looks again
+  awaySince    DateTime? @map("away_since")
+  awayUntil    DateTime? @map("away_until")
+  // The day's most is used up (or the App use Limits stopped it): nothing wakes it until then
+  restingUntil DateTime? @map("resting_until")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([serverId])
+  @@index([triggerId])
+  @@map("brick_wakes")
+}
+
+// Every App event taken, by the sender's own message id, so one sent twice does nothing. Kept a day: an older copy is
+// already refused by its signed time.
+model AppEventReceipt {
+  id         String   @id @db.VarChar(255)
+  receivedAt DateTime @default(now()) @map("received_at")
+
+  @@index([receivedAt])
+  @@map("app_event_receipts")
 }
 
 // What a check has already raised with its person, one row per thing (mock "tell once" 6 Dec, step 2): the source's own stable id for it,

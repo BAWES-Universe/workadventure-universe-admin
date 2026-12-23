@@ -179,7 +179,35 @@ export interface ProviderAppDetail {
   guideUrl: string | null;
 }
 
+/** One kind of event an App can report, as the provider lists it (POST events: lib/app-events). */
+export interface TriggerType {
+  slug: string;
+  /** The provider's own words for it ("New Message Received"). */
+  name: string;
+  /** The provider is told by the App as it happens (`webhook`), rather than looking for it on a schedule of its own. */
+  atOnce: boolean;
+  /** It needs something typed before it can be made (a repository, a channel): not offered. */
+  needsSettings: boolean;
+}
+
+/** What waking a Brick needs of the provider. Optional on the adapter: without it no App can report anything at once. */
+export interface TriggerAdapter {
+  /** Every event type of one App. Throws when they cannot be read. */
+  types(toolkit: string): Promise<TriggerType[]>;
+  /** Subscribes one connected account to one event, asked for as it happens. `atOnce` false when the provider could only look on a schedule. */
+  create(input: { event: string; person: string; providerAccountId: string }): Promise<{ triggerId: string; atOnce: boolean }>;
+  /** Ends a subscription. One that is already gone counts as ended. */
+  remove(triggerId: string): Promise<void>;
+  /**
+   * The provider sends every event of this project to one address, signed with one secret. Makes that address ours when the
+   * project has none and answers the secret; throws rather than taking over an address that is somewhere else.
+   */
+  signingSecret(url: string): Promise<string>;
+}
+
 export interface ReadyMadeAdapter {
+  /** Events that can wake a Brick. */
+  triggers?: TriggerAdapter;
   /** Every App the provider lists, as it sends them (every page). Throws when any page cannot be read, so a cut list is never taken for all of them. Reading costs nothing. */
   providerApps?(): Promise<unknown[]>;
   /** How one App signs in (its key fields, the callback address of a sign-in setup). Null when the provider has no such App. */

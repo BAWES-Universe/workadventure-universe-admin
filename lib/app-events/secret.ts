@@ -1,0 +1,52 @@
+import type { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
+import { getAdapter } from '@/lib/app-adapter';
+
+/**
+ * Where Apps' events arrive, and the secret they are signed with. The provider sends the events of the whole project to one
+ * address; Orbit registers its own the first time a Brick is set to wake and keeps the secret encrypted.
+ */
+
+export const APP_EVENTS_PATH = '/api/apps/events';
+const SETTING_KEY = 'app-events';
+// So a flood of unsigned requests does not become a flood of database reads
+const KEEP_MS = 10_000;
+let kept: { at: number; secret: string | null } | null = null;
+
+/** Our public address for events; null when Orbit has no https address of its own, and then nothing can arrive at once. */
+export function appEventsUrl(): string | null {
+  const base = (process.env.NEXT_PUBLIC_API_URL || process.env.ADMIN_API_URL || '').trim().replace(/\/+$/, '');
+  return base.startsWith('https://') ? `${base}${APP_EVENTS_PATH}` : null;
+}
+
+export function forgetEventSecret(): void {
+  kept = null;
+}
+
+export async function readEventSecret(): Promise<string | null> {
+  if (kept && Date.now() - kept.at < KEEP_MS && !process.env.JEST_WORKER_ID) return kept.secret;
+  const row = await prisma.appSetting.findUnique({ where: { key: SETTING_KEY } });
+  const value = row?.value as { secret?: unknown } | null | undefined;
+  let secret: string | null = null;
+  if (typeof value?.secret === 'string') {
+    try {
+      secret = decryptApiKey(value.secret);
+    } catch {
+      secret = null;
+    }
+  }
+  kept = { at: Date.now(), secret };
+  return secret;
+}
+
+/** Makes sure the provider sends events to us and that we hold the secret they are signed with. Throws when it can't. */
+export async function ensureEventAddress(): Promise<void> {
+  const adapter = getAdapter();
+  const url = appEventsUrl();
+  if (!adapter?.triggers || !url) throw new Error('Apps cannot send events here');
+  const secret = await adapter.triggers.signingSecret(url);
+  const value = { secret: encryptApiKey(secret) } as Prisma.InputJsonValue;
+  await prisma.appSetting.upsert({ where: { key: SETTING_KEY }, create: { key: SETTING_KEY, value }, update: { value } });
+  forgetEventSecret();
+}

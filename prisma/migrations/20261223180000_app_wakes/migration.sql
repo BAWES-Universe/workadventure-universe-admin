@@ -1,0 +1,33 @@
+-- An App can wake a Brick (approved item 44). Additive only: two new tables and one new nullable column; nothing existing changes.
+ALTER TABLE "brick_item_runs" ADD COLUMN "wake" JSONB;
+
+CREATE TABLE "brick_wakes" (
+    "item_id" TEXT NOT NULL,
+    "server_id" TEXT NOT NULL,
+    "app_name" VARCHAR(255) NOT NULL,
+    "event" VARCHAR(255),
+    "event_name" VARCHAR(255),
+    "max_per_day" INTEGER,
+    "trigger_id" VARCHAR(255),
+    "account_id" VARCHAR(255),
+    "arrived_at" TIMESTAMP(3),
+    "away_since" TIMESTAMP(3),
+    "away_until" TIMESTAMP(3),
+    "resting_until" TIMESTAMP(3),
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "brick_wakes_pkey" PRIMARY KEY ("item_id")
+);
+
+CREATE INDEX "brick_wakes_trigger_id_idx" ON "brick_wakes"("trigger_id");
+CREATE INDEX "brick_wakes_server_id_idx" ON "brick_wakes"("server_id");
+ALTER TABLE "brick_wakes" ADD CONSTRAINT "brick_wakes_item_id_fkey" FOREIGN KEY ("item_id") REFERENCES "brick_items"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+CREATE TABLE "app_event_receipts" (
+    "id" VARCHAR(255) NOT NULL,
+    "received_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "app_event_receipts_pkey" PRIMARY KEY ("id")
+);
+
+CREATE INDEX "app_event_receipts_received_at_idx" ON "app_event_receipts"("received_at");
