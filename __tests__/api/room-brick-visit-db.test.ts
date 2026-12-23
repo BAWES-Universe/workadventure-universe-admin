@@ -312,7 +312,11 @@ run('a room’s Brick visits another place, in a real database', () => {
       expect(JSON.stringify(await stillAlive(id, sara, away.roomUrl))).toContain('false');
       expect(await notices(sara)).toContain('Hala was sent home from away place');
       as(sara);
-      expect((await list(away.roomUrl)).bricks[0]).toMatchObject({ permit: 'no', visit: null });
+      expect((await list(away.roomUrl)).bricks[0]).toMatchObject({ permit: 'home', visit: null });
+      // Said again it stays as it is, and the one who asked is not told twice
+      as(host);
+      expect((await answer(id, away.roomUrl, false)).status).toBe(200);
+      as(sara);
       expect(await (await tap(away.roomUrl)).json()).toMatchObject({ state: 'asked' });
     });
 

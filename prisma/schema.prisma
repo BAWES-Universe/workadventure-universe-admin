@@ -1202,7 +1202,7 @@ model BrickVisit {
 model RoomVisitPermit {
   botId        String    @map("bot_id")
   worldId      String    @map("world_id")
-  // asked | yes | no
+  // asked | yes | no | home (sent home after a yes)
   state        String    @db.VarChar(5)
   askedById    String?   @map("asked_by_id")
   askedAt      DateTime  @default(now()) @map("asked_at")

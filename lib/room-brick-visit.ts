@@ -47,7 +47,7 @@ export interface RoomBrickCard {
   knows: number;
   settings: VisitSettings;
   /** What the world the person is in has said: null when nothing was asked there yet. */
-  permit: 'asked' | 'yes' | 'no' | null;
+  permit: 'asked' | 'yes' | 'no' | 'home' | null;
   visit: RoomBrickVisitStatus | null;
 }
 

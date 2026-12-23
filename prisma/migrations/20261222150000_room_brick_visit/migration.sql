@@ -25,7 +25,7 @@ CREATE TABLE "room_visit_permits" (
   "answered_by_id" TEXT,
   "answered_at" TIMESTAMP(3),
   CONSTRAINT "room_visit_permits_pkey" PRIMARY KEY ("bot_id", "world_id"),
-  CONSTRAINT "room_visit_permits_state" CHECK ("state" IN ('asked', 'yes', 'no'))
+  CONSTRAINT "room_visit_permits_state" CHECK ("state" IN ('asked', 'yes', 'no', 'home'))
 );
 CREATE INDEX "room_visit_permits_world_id_state_idx" ON "room_visit_permits"("world_id", "state");
 ALTER TABLE "room_visit_permits" ADD CONSTRAINT "room_visit_permits_bot_id_fkey" FOREIGN KEY ("bot_id") REFERENCES "bots"("id") ON DELETE CASCADE ON UPDATE CASCADE;

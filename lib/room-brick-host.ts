@@ -115,14 +115,15 @@ export async function answerVisit(userId: string, recordId: string, roomUrl: str
   const worldId = place.room.world.id;
   const permit = await prisma.roomVisitPermit.findUnique({ where: { botId_worldId: { botId: recordId, worldId } }, select: { state: true, askedById: true, bot: { select: { name: true } } } });
   if (!permit) return false;
-  const state = yes ? 'yes' : 'no';
-  if (permit.state === state) return true;
+  if (yes ? permit.state === 'yes' : permit.state === 'no' || permit.state === 'home') return true;
+  // Turned down, or sent home after a yes: the one who asked is told which
+  const sentHome = !yes && permit.state === 'yes';
+  const state = yes ? 'yes' : sentHome ? 'home' : 'no';
   await prisma.$transaction([
     prisma.roomVisitPermit.update({ where: { botId_worldId: { botId: recordId, worldId } }, data: { state, answeredById: userId, answeredAt: now } }),
     ...(yes ? [] : [prisma.brickVisit.deleteMany({ where: { botId: recordId, room: { worldId } } })]),
   ]);
   if (permit.askedById && permit.askedById !== userId) {
-    const sentHome = !yes && permit.state === 'yes';
     const title = yes ? `${permit.bot.name} can visit ${place.name}` : sentHome ? `${permit.bot.name} was sent home from ${place.name}` : `${place.name} said no to ${permit.bot.name}`;
     await addNotice({
       userId: permit.askedById,
