@@ -225,7 +225,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
       await checkAndRecord(hosted);
       expect(db.updateMany.mock.calls[0][0].where).toEqual({ ...checked(hosted), ownerId: { not: null }, downSince: null });
       db.updateMany.mockClear();
-      probe.mockResolvedValue({ ok: true, models: [], facts: {} });
+      probe.mockResolvedValue({ ok: true, models: ['m'], facts: {} });
       chat.mockResolvedValue({ ok: true });
       await checkAndRecord(downNow(hosted));
       expect(db.updateMany.mock.calls[0][0].where).toEqual({ ...checked(hosted), ownerId: { not: null }, downSince: downNow(hosted).downSince });
@@ -1046,6 +1046,15 @@ describe('checkKey and checkAndRecord', () => {
       chat.mockResolvedValue({ ok: true });
       await checkAndRecord(withModel(hosted));
       expect(db.updateMany.mock.calls.filter(([call]) => call.data.downSince === null)).toHaveLength(0);
+    });
+
+    it.each([
+      ['lists no models', { ok: true, models: [], facts: {} }],
+      ['has no model list', { ok: false, noList: true, reason: 'other', message: 'no list' }],
+    ])('a Down key with no saved model stays Down when its provider %s and no Brick names one', async (_what, listed) => {
+      probe.mockResolvedValue(listed);
+      expect(await checkKey(downNow(hosted))).toMatchObject({ ok: false, reason: 'stopped' });
+      expect(chat).not.toHaveBeenCalled();
     });
 
     it('a Down key with no saved model stays Down while no listed model replies', async () => {

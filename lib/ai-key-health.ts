@@ -283,11 +283,13 @@ export async function checkKey(key: KeyRow, { askChat = false }: { askChat?: boo
   // A provider with no model list (typed model) is asked for a chat reply every time: nothing else proves the key
   // A kind whose model list is public proves nothing about the key, so only a chat reply does
   // A key saved with no check model, when a reply has to be seen: the models its provider lists are asked, as a bot would ask
-  if (!key.model && models.ok && (askChat || (key.downSince && models.models.length > 0))) {
-    const listed = models.models.filter((model) => models.facts?.[model]?.tools !== false);
+  if (!key.model && (askChat || key.downSince)) {
+    // With nothing to ask (an empty list, or none at all), a Down key stays Down
+    const known = models.ok ? models.facts : {};
+    const listed = models.ok ? models.models.filter((model) => known?.[model]?.tools !== false) : [];
     // Its owner's Bricks may be on a model that is not among the few listed ones that get asked, so theirs go first
-    const own = (await ownBrickModels(key, info.kind)).filter((model) => models.facts?.[model]?.tools !== false);
-    const facts = { ...models.facts };
+    const own = (await ownBrickModels(key, info.kind)).filter((model) => known?.[model]?.tools !== false);
+    const facts = { ...known };
     for (const model of own) facts[model] = { ...facts[model], tools: true };
     const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true }, [...new Set([...own, ...listed])], own[0] ?? info.suggestedModel, undefined, facts);
     if (!found.ok && found.reason !== 'request') return failed(found);
