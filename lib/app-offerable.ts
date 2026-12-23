@@ -7,6 +7,7 @@ import { getGitHubApp } from '@/lib/github/app';
 import { GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
 import { brickOwnRowsOf, ownCopyWorks, sameApp } from '@/lib/app-same';
 import { topicKey } from '@/lib/brick-offers';
+import { ownSignIns, theirConnection } from '@/lib/app-own-sign-in';
 
 /** One app on the list as the bot server needs it to tell a Brick what it may offer its owner. Never the link or the sign-in. */
 export interface OfferableApp {
@@ -75,7 +76,8 @@ export async function firstChatApps(viaBrickId: string, ownerId: string) {
 async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string): Promise<OfferableApp[]> {
   const adapterOn = getAdapter() !== null;
   const [entries, githubApp, mine] = await Promise.all([
-    prisma.appCatalogEntry.findMany({ where: { enabled: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
+    // An App of the directory with its own sign-in is offered as that App (below), never as a second one of the list
+    prisma.appCatalogEntry.findMany({ where: { enabled: true, ownSignIn: false }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
     getGitHubApp(),
     prisma.appConnection.findMany({
       where: { ownerId, OR: [{ catalogKey: { not: null } }, { providerToolkit: { not: null } }] },
@@ -85,7 +87,10 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
   ]);
   // The ready-made Apps to offer: the ones the person has, and the most connected in Universe (or the first matches of what they look for), at
   // most a short list, never the two thousand there are. Read by key from the cached list. None while the adapter is off.
-  const readyMade = adapterOn ? await readyMadeToOffer(mine.flatMap((row) => (row.providerToolkit ? [row.providerToolkit] : [])), query) : [];
+  // An App connected with its own sign-in is one of theirs too: it is kept under the App's key, apart from the ready-made connections
+  const madeOwn = await ownSignIns(mine.flatMap((row) => (row.catalogKey ? [row.catalogKey] : [])));
+  const readyMade = adapterOn ? await readyMadeToOffer([...mine.flatMap((row) => (row.providerToolkit ? [row.providerToolkit] : [])), ...madeOwn.keys()], query) : [];
+  const ownWays = await ownSignIns(readyMade.map((app) => app.key));
   // The Apps the person added themselves, by their link or with their key, that work: a listed or ready-made App that is the same App (lib/app-same.ts) is
   // never suggested, so the Brick never pushes another copy (one Universe may pay for) of an App the person already has
   // Only one that works counts (ownCopyWorks): a signed-out link, a key the service stopped taking or a server that stopped answering
@@ -159,8 +164,9 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     if (!app.enabled) continue;
     if (listedKeys.has(app.key) || listedNames.has(nameKey(app.name))) continue;
     // One they already connected is still shown as it is; one they only have by their own link or key is not suggested
-    if (!byToolkit.get(app.key) && alreadyAdded(app, true)) continue;
-    out.push({ key: app.key, name: app.name, blurb: '', kind: 'readyMade', ...view(byToolkit.get(app.key)) });
+    const theirs = theirConnection(ownWays.get(app.key), byToolkit.get(app.key), byCatalogKey.get(app.key));
+    if (!theirs && alreadyAdded(app, true)) continue;
+    out.push({ key: app.key, name: app.name, blurb: '', kind: 'readyMade', ...view(theirs) });
   }
   return out;
 }

@@ -97,3 +97,37 @@ export function costTotalNote(cost: CostCompleteness): string | null {
   if (cost.estimated > 0) return `${plural(cost.estimated, 'use is', 'uses are')} priced with our estimate until the provider’s own figure is in.`;
   return null;
 }
+
+/** "New sign-ins use" on an App's sheet: the ready-made way, or the App's own sign-in (lib/app-own-sign-in.ts). */
+export const signInWords = {
+  title: 'New sign-ins use',
+  readyMade: 'Composio',
+  readyMadeLine: 'The default.',
+  own: (app: string) => `${app}’s own sign-in`,
+  ownLine: 'Pick it when we have the details and it works better than Composio.',
+  address: (app: string) => `${app}’s address`,
+  addressLine: 'Save checks this address and finds the sign-in from it.',
+  advanced: 'Advanced',
+  advancedLine: 'Client ID and secret, optional',
+  clientId: 'Client ID',
+  clientSecret: 'Client secret',
+  onlyIfGiven: (app: string) => `Only if ${app} gave you one`,
+  saved: 'Saved. Leave empty to keep it.',
+  insecure: 'This address isn’t secure. Others could read what is sent to it, including sign-ins.',
+  saveAnyway: 'Save anyway',
+  /** Under "Runs on" while the own sign-in is picked: the choice there is for the older connections only. */
+  runsOnOnly: (app: string) => `Only for ${app} connections people made before.`,
+  note: (app: string) => `New sign-ins go straight to ${app}, and people see “No Universe fee · uses your own ${app} account”. People who already connected ${app} keep the connection they have. You can move it back any time.`,
+  backNote: (app: string) => `New sign-ins use Composio again. People who signed in on ${app}’s own page keep that connection. You can move it back any time.`,
+  failed: 'Could not save the sign-in. Try again.',
+} as const;
+
+/** The search over every App, used or not. */
+export const findWords = {
+  label: 'Search Apps',
+  placeholder: 'Search any App',
+  found: 'Found',
+  none: 'No App with that name.',
+  failed: 'Could not search. Try again.',
+  looking: 'Looking…',
+} as const;

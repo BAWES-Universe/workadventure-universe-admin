@@ -1,0 +1,251 @@
+/**
+ * An App of the directory with its own sign-in (the super admin's Apps page), against a real database, a FAKE adapter and a faked app at
+ * the address. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database. Nothing outside is ever called.
+ */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+
+const mockUser: { current: { id: string; email?: string | null; isGuest?: boolean } | null } = { current: null };
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
+jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
+const mockApp = jest.fn();
+jest.mock('@/lib/mcp/outbound-guard', () => ({ ...jest.requireActual('@/lib/mcp/outbound-guard'), pinnedFetch: (...args: unknown[]) => mockApp(...args) }));
+
+import { prisma } from '@/lib/db';
+import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
+import { forgetOverrides } from '@/lib/app-adapter/settings';
+import { forgetProviderRows } from '@/lib/provider-apps/resolve';
+import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
+import { GET as readSignIn, PUT as saveSignIn } from '@/app/api/admin/apps-sign-in/[key]/route';
+import { GET as findApps } from '@/app/api/admin/apps-find/route';
+import { POST as connectReadyMadeApp } from '@/app/api/me/apps/ready-made/route';
+import { GET as appPage } from '@/app/api/me/apps/directory/[key]/route';
+import { GET as catalog } from '@/app/api/me/apps/catalog/route';
+import { offerableForBrick } from '@/lib/app-offerable';
+import { demandReport } from '@/lib/app-demand';
+import { createConnection } from '@/lib/app-connections';
+import { createBrick } from '@/lib/brick-create';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const tag = randomUUID().slice(0, 8);
+const KEY = `attio_${tag}`;
+const ADDRESS = `https://mcp.${tag}.example/mcp`;
+const ORIGIN = 'https://play.example.test';
+const RETURN = `${ORIGIN}/oauth-popup-callback.html?oauth=success`;
+
+const request = (path: string, init: { method?: string; body?: unknown } = {}) =>
+  new NextRequest(`http://localhost${path}`, { method: init.method ?? 'GET', headers: { 'content-type': 'application/json' }, ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
+const params = <T extends Record<string, string>>(value: T) => ({ params: Promise.resolve(value) });
+
+let sara = '';
+let boss = '';
+let brick = '';
+const envBefore = { key: process.env.ENCRYPTION_KEY, admin: process.env.ADMIN_API_URL, cors: process.env.CORS_ALLOWED_ORIGINS };
+const restore = (name: string, value: string | undefined) => {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+};
+
+const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+
+/** The app at the address: a 401 that points at its sign-in, and a registration that hands out a client. */
+function appAnswers(options: { register?: boolean; base?: string } = {}) {
+  const base = options.base ?? `https://auth.${tag}.example`;
+  mockApp.mockImplementation(async (url: string) => {
+    if (url.endsWith('/mcp')) return new Response('', { status: 401, headers: { 'WWW-Authenticate': `Bearer resource_metadata="${base}/resource"` } });
+    if (url === `${base}/resource`) return json({ authorization_servers: [base] });
+    if (url === `${base}/.well-known/oauth-authorization-server`) {
+      return json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, ...(options.register === false ? {} : { registration_endpoint: `${base}/register` }), scopes_supported: ['read', 'offline_access'], token_endpoint_auth_methods_supported: ['none'] });
+    }
+    if (url === `${base}/register`) return json({ client_id: 'registered-client' }, 201);
+    return json({}, 404);
+  });
+}
+
+const adapter = () =>
+  ({
+    startConnect: jest.fn(async () => ({ redirectUrl: 'https://connect.example/sign-in', providerAccountId: `ca_${tag}`, expiresAt: null })),
+    connectionStatus: jest.fn(async (): Promise<'active' | 'pending' | 'failed'> => 'pending'),
+    appLink: jest.fn(async () => ({ url: `https://ready.example/${tag}/mcp` })),
+    callLink: jest.fn(),
+    use: jest.fn(),
+  }) as unknown as ReadyMadeAdapter & { startConnect: jest.Mock };
+
+run('an App with its own sign-in, in a real database', () => {
+  beforeAll(async () => {
+    process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
+    process.env.ADMIN_API_URL = 'https://orbit.example.test';
+    process.env.CORS_ALLOWED_ORIGINS = ORIGIN;
+    const person = (name: string, email?: string) => prisma.user.create({ data: { uuid: `${name}-${tag}`, email: email ?? `${name}-${tag}@example.test`, name } });
+    sara = (await person('sara')).id;
+    boss = (await person('boss', 'boss@example.test')).id;
+    brick = (await createBrick({ ownerId: sara, name: 'Brick' })).id;
+  });
+  beforeEach(async () => {
+    mockApp.mockReset();
+    appAnswers();
+    await prisma.providerApp.create({ data: { key: KEY, name: `Attio ${tag}`, nameKey: `attio ${tag}`, slugKey: `attio${tag}`, blurb: 'Sales records', connect: 'key', authSchemes: ['API_KEY'], groups: ['other'], providerOrder: 1 } });
+    forgetProviderRows();
+  });
+  afterEach(async () => {
+    setAdapterForTests(undefined);
+    mockUser.current = null;
+    forgetOverrides();
+    forgetProviderRows();
+    await prisma.appConnection.deleteMany({ where: { ownerId: sara } });
+    await prisma.appCatalogEntry.deleteMany({ where: { key: KEY } });
+    await prisma.providerApp.deleteMany({ where: { key: KEY } });
+  });
+  afterAll(async () => {
+    restore('ENCRYPTION_KEY', envBefore.key);
+    restore('ADMIN_API_URL', envBefore.admin);
+    restore('CORS_ALLOWED_ORIGINS', envBefore.cors);
+    await prisma.user.deleteMany({ where: { id: { in: [sara, boss] } } });
+    await prisma.$disconnect();
+  });
+
+  const asSara = () => (mockUser.current = { id: sara, email: `sara-${tag}@example.test` });
+  const asBoss = () => (mockUser.current = { id: boss, email: 'boss@example.test' });
+  const save = async (body: Record<string, unknown>) => {
+    asBoss();
+    const response = await saveSignIn(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'PUT', body }), params({ key: KEY }));
+    return { status: response.status, body: await response.json() };
+  };
+  const turnOn = () => save({ on: true, serverUrl: ADDRESS });
+  const connect = async () => {
+    asSara();
+    const response = await connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: KEY, returnUrl: RETURN } }));
+    return { status: response.status, body: (await response.json()) as { id?: string; redirectUrl?: string; error?: string } };
+  };
+  const page = async () => {
+    asSara();
+    return (await (await appPage(request(`/api/me/apps/directory/${KEY}`), params({ key: KEY }))).json()) as { connect: string; connectionId: string | null; ownSignIn?: { host: string; secure: boolean }; keyFields: unknown };
+  };
+  const entry = () => prisma.appCatalogEntry.findUnique({ where: { key: KEY } });
+  const signedIn = (connectionId: string) => prisma.appConnection.update({ where: { id: connectionId }, data: { authConfig: encryptApiKey(JSON.stringify({ clientId: 'registered-client', authorizeUrl: 'https://a.example/a', tokenUrl: 'https://a.example/t', accessToken: 'token' })) } });
+
+  it('is only for super admins', async () => {
+    asSara();
+    expect((await readSignIn(request(`/api/admin/apps-sign-in/${KEY}`), params({ key: KEY }))).status).toBe(403);
+    expect((await saveSignIn(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'PUT', body: { on: true, serverUrl: ADDRESS } }), params({ key: KEY }))).status).toBe(403);
+    expect((await findApps(request(`/api/admin/apps-find?q=attio`))).status).toBe(403);
+    expect(mockApp).not.toHaveBeenCalled();
+    expect(await entry()).toBeNull();
+  });
+
+  it('finds an App nobody has used, and keeps it on the page once it signs in on its own', async () => {
+    setAdapterForTests(adapter());
+    asBoss();
+    const found = await (await findApps(request(`/api/admin/apps-find?q=attio%20${tag}`))).json();
+    expect(found.apps).toEqual([expect.objectContaining({ key: KEY, uses: 0, people: 0, route: 'composio' })]);
+    expect((await demandReport(30)).apps.map((app) => app.key)).not.toContain(KEY);
+    await turnOn();
+    expect((await demandReport(30)).apps.map((app) => app.key)).toContain(KEY);
+  });
+
+  it('checks the address, registers once, and never answers with the client', async () => {
+    const saved = await turnOn();
+    expect(saved).toEqual({ status: 200, body: { available: true, name: `Attio ${tag}`, on: true, address: ADDRESS, hasClient: true } });
+    const made = await entry();
+    expect(made).toMatchObject({ ownSignIn: true, enabled: true, authType: 'oauth', serverUrl: ADDRESS });
+    expect(JSON.parse(decryptApiKey(made!.authConfig!))).toMatchObject({ clientId: 'registered-client', tokenUrl: `https://auth.${tag}.example/token` });
+
+    // Off and on again with the same address: nothing is asked of the app, and the client is the one kept
+    mockApp.mockClear();
+    expect((await save({ on: false })).body.on).toBe(false);
+    expect((await turnOn()).body.on).toBe(true);
+    expect(mockApp).not.toHaveBeenCalled();
+  });
+
+  it('asks before saving an address that is not secure', async () => {
+    const insecure = `http://mcp.${tag}.example/mcp`;
+    expect(await save({ on: true, serverUrl: insecure })).toEqual({ status: 409, body: { code: 'insecure' } });
+    expect(await entry()).toBeNull();
+    expect((await save({ on: true, serverUrl: insecure, acceptInsecure: true })).status).toBe(200);
+    setAdapterForTests(adapter());
+    expect((await page()).ownSignIn).toEqual({ host: `mcp.${tag}.example`, secure: false });
+  });
+
+  it('asks for a Client ID when the app registers nobody, and takes the one given', async () => {
+    appAnswers({ register: false });
+    const refused = await turnOn();
+    expect(refused.status).toBe(422);
+    expect(refused.body.message).toContain('needs a Client ID');
+    expect(await entry()).toBeNull();
+    const saved = await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'very-secret' });
+    expect(saved.status).toBe(200);
+    expect(JSON.stringify(saved.body)).not.toContain('very-secret');
+    expect(JSON.parse(decryptApiKey((await entry())!.authConfig!))).toMatchObject({ clientId: 'mine', clientSecret: 'very-secret' });
+  });
+
+  it('refuses a private address and an address with no sign-in, and saves nothing', async () => {
+    expect((await save({ on: true, serverUrl: 'https://127.0.0.1/mcp' })).status).toBe(422);
+    expect(mockApp).not.toHaveBeenCalled();
+    mockApp.mockImplementation(async () => json({}, 404));
+    expect((await turnOn()).status).toBe(422);
+    expect(await entry()).toBeNull();
+  });
+
+  it('is one tap on the App’s page, sends the person to its own sign-in, and is never listed twice', async () => {
+    const ready = adapter();
+    setAdapterForTests(ready);
+    await turnOn();
+    const before = await page();
+    expect(before).toMatchObject({ connect: 'signIn', connectionId: null, keyFields: null, ownSignIn: { host: `mcp.${tag}.example`, secure: true } });
+
+    const made = await connect();
+    expect(made.status).toBe(201);
+    const url = new URL(made.body.redirectUrl!);
+    expect(url.origin + url.pathname).toBe(`https://auth.${tag}.example/authorize`);
+    expect(url.searchParams.get('client_id')).toBe('registered-client');
+    expect(url.searchParams.get('resource')).toBe(ADDRESS);
+    const state = JSON.parse(decryptApiKey(url.searchParams.get('state')!));
+    expect(state).toMatchObject({ connectionId: made.body.id, personId: sara, redirectUrl: RETURN });
+    expect(ready.startConnect).not.toHaveBeenCalled();
+    const connection = await prisma.appConnection.findUniqueOrThrow({ where: { id: made.body.id! } });
+    expect(connection).toMatchObject({ source: 'listed', catalogKey: KEY, providerToolkit: null, serverUrl: ADDRESS });
+
+    // Tapped again before signing in: the same connection
+    expect((await connect()).body.id).toBe(made.body.id);
+    await signedIn(made.body.id!);
+    expect(await connect()).toEqual({ status: 200, body: { id: made.body.id } });
+    expect((await page()).connectionId).toBe(made.body.id);
+
+    asSara();
+    expect((await (await catalog(request('/api/me/apps/catalog'))).json()).apps.map((app: { key: string }) => app.key)).not.toContain(KEY);
+    const offers = (await offerableForBrick(brick, `sara-${tag}`, `attio ${tag}`))!.filter((app) => app.key === KEY);
+    expect(offers).toEqual([expect.objectContaining({ kind: 'readyMade', connectionId: made.body.id, connected: true })]);
+  });
+
+  it('leaves a person who already connected the App on the connection they have', async () => {
+    setAdapterForTests(adapter());
+    const old = await createConnection(sara, { name: 'Attio', serverUrl: 'https://ready.example/mcp', authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: KEY, providerAccountId: `ca_${tag}`, connectKind: 'key' });
+    await prisma.appConnection.update({ where: { id: old.id }, data: { providerConfirmedAt: new Date() } });
+    await turnOn();
+    expect((await page()).connectionId).toBe(old.id);
+    await connect().catch(() => undefined);
+    expect(await prisma.appConnection.count({ where: { ownerId: sara, catalogKey: KEY } })).toBe(0);
+  });
+
+  it('takes a person whose ready-made sign-in never finished to the App’s own', async () => {
+    setAdapterForTests(adapter());
+    const unfinished = await createConnection(sara, { name: 'Attio', serverUrl: 'https://ready.example/mcp', authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: KEY, providerAccountId: `ca_${tag}`, connectKind: 'signIn' });
+    await turnOn();
+    expect((await page()).connectionId).toBeNull();
+    const made = await connect();
+    expect(made.body.id).not.toBe(unfinished.id);
+    expect(made.body.redirectUrl).toContain(`https://auth.${tag}.example/authorize`);
+  });
+
+  it('turned off again, keeps the connection a person made and goes back to the ready-made way for others', async () => {
+    setAdapterForTests(adapter());
+    await turnOn();
+    const made = await connect();
+    await signedIn(made.body.id!);
+    await save({ on: false });
+    const after = await page();
+    expect(after).toMatchObject({ connect: 'key', connectionId: made.body.id });
+    expect(after.ownSignIn).toBeUndefined();
+    expect(await prisma.appConnection.findUnique({ where: { id: made.body.id! } })).toMatchObject({ catalogKey: KEY });
+  });
+});

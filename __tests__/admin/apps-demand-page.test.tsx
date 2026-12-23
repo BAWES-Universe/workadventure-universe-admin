@@ -221,7 +221,7 @@ describe('Apps: use and demand', () => {
     // The first save now ends with "someone moved it": the new sheet must not show that, and a success must not close it
     finish({ ok: false, status: 409, json: () => Promise.resolve({ code: 'stale', route: 'universe', version: 1 }) });
     // The first save has ended: it asked for the page again
-    await waitFor(() => expect(fetchMock.mock.calls.filter(([, init]) => init?.method !== 'PUT')).toHaveLength(2));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.startsWith('/api/admin/apps-demand'))).toHaveLength(2));
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
@@ -393,5 +393,68 @@ describe('GitHub row: Universe’s GitHub App', () => {
     fireEvent.click(screen.getByTestId('apps-row-video'));
     const sheet = await screen.findByTestId('apps-sheet');
     expect(within(sheet).queryByTestId('apps-github-panel')).not.toBeInTheDocument();
+  });
+});
+
+describe('Apps: search, and an App’s own sign-in', () => {
+  const unused = app({ key: 'calendly', name: 'Calendly', kind: 'own', uses: 0, people: 0, costMicros: null, ended: 0, failed: 0, allFailedRefunded: false, refundedMicros: null, byRoute: { composio: { uses: 0, costMicros: null, unpriced: 0 }, universe: { uses: 0, costMicros: null, unpriced: 0 } } });
+  const signIn = { available: true, name: 'Calendly', on: false, address: '', hasClient: false };
+  const reply = (body: unknown, status = 200) => Promise.resolve({ ok: status < 300, status, json: () => Promise.resolve(body) });
+  const serve = (put: () => Promise<unknown> = () => reply({ ...signIn, on: true })) =>
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => {
+      if (url.startsWith('/api/admin/apps-find')) return reply({ apps: url.endsWith('nothing') ? [] : [unused] });
+      if (url.startsWith('/api/admin/apps-sign-in/')) return init?.method === 'PUT' ? put() : reply(signIn);
+      return reply(report());
+    });
+  const openCalendly = async () => {
+    render(<AppsDemandPage />);
+    fireEvent.change(await screen.findByTestId('apps-find'), { target: { value: 'calendly' } });
+    fireEvent.click(await screen.findByTestId('apps-row-calendly'));
+    return screen.findByTestId('apps-sign-in-own');
+  };
+  const puts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([url, init]) => [url, JSON.parse(init.body)]);
+
+  it('finds an App nobody has used, and says so when there is none', async () => {
+    serve();
+    render(<AppsDemandPage />);
+    const box = await screen.findByTestId('apps-find');
+    fireEvent.change(box, { target: { value: 'calendly' } });
+    expect(await screen.findByTestId('apps-row-calendly')).toHaveTextContent('Not used yet');
+    expect(screen.queryByTestId('apps-row-video')).not.toBeInTheDocument();
+    fireEvent.change(box, { target: { value: 'nothing' } });
+    expect(await screen.findByTestId('apps-find-none')).toBeInTheDocument();
+    fireEvent.change(box, { target: { value: '' } });
+    expect(screen.getByTestId('apps-row-video')).toBeInTheDocument();
+  });
+
+  it('keeps Composio as the default, and saves the App’s own sign-in with its address', async () => {
+    serve();
+    fireEvent.click(await openCalendly());
+    expect(screen.getByTestId('apps-sign-in-runs-on-note')).toHaveTextContent('Only for Calendly connections people made before.');
+    expect(screen.getByTestId('apps-sheet-note')).toHaveTextContent('No Universe fee · uses your own Calendly account');
+    const button = screen.getByTestId('apps-route-save');
+    expect(button).toBeDisabled();
+    fireEvent.change(screen.getByTestId('apps-sign-in-address'), { target: { value: 'https://mcp.calendly.example/mcp' } });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(puts()).toEqual([['/api/admin/apps-sign-in/calendly', { on: true, serverUrl: 'https://mcp.calendly.example/mcp' }]]);
+    await waitFor(() => expect(screen.queryByTestId('apps-sheet')).not.toBeInTheDocument());
+  });
+
+  it('warns about an address that is not secure, and saves it only when chosen', async () => {
+    let asked = 0;
+    serve(() => (++asked === 1 ? reply({ code: 'insecure' }, 409) : reply({ ...signIn, on: true })));
+    fireEvent.click(await openCalendly());
+    fireEvent.change(screen.getByTestId('apps-sign-in-address'), { target: { value: 'http://mcp.calendly.example/mcp' } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('apps-route-save'));
+    });
+    expect(screen.getByTestId('apps-sheet-error')).toHaveTextContent('isn’t secure');
+    expect(screen.getByTestId('apps-route-save')).toHaveTextContent('Save anyway');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('apps-route-save'));
+    });
+    expect(puts()[1]).toEqual(['/api/admin/apps-sign-in/calendly', { on: true, serverUrl: 'http://mcp.calendly.example/mcp', acceptInsecure: true }]);
   });
 });

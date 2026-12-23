@@ -1,0 +1,397 @@
+/**
+ * How an app at an address signs people in (the MCP authorization flow): where its sign-in page and token address are, and, when it lets an
+ * app register itself, a client of its own. One place for "Add a custom App" (GET /api/mcp/oauth-discover) and for an App's own sign-in a
+ * super admin sets up (lib/app-own-sign-in.ts). The caller says how requests are made, so each keeps its own outbound checks.
+ */
+
+export type DiscoveryFetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) => Promise<Response>;
+
+export interface OAuthMetadata {
+  authorization_endpoint: string;
+  token_endpoint: string;
+  registration_endpoint: string | null;
+  scopes_supported: string[] | null;
+  /** Where the app takes a sign-in back (RFC 7009), when it says. */
+  revocation_endpoint?: string | null;
+  token_endpoint_auth_methods_supported: string[] | null;
+}
+
+interface RegistrationBody {
+  client_name: string;
+  redirect_uris: string[];
+  grant_types: string[];
+  response_types: string[];
+  token_endpoint_auth_method?: string;
+}
+
+/** What an address said about its sign-in. */
+export interface FoundSignIn {
+  authorizeUrl: string;
+  tokenUrl: string;
+  registrationEndpoint: string | null;
+  scopesSupported: string[] | null;
+  authMethodsSupported: string[] | null;
+  /** Only over https: the sign-in and the client secret are sent there. */
+  revocationUrl: string | null;
+  source: 'mcp_401' | 'well_known';
+}
+
+/** Return true when `ip` belongs to a private / reserved range. */
+export function isPrivateIp(ip: string): boolean {
+  if (/^127\.\d+\.\d+\.\d+$/.test(ip)) return true;
+  if (/^0\.0\.0\.0$/.test(ip)) return true;
+  if (ip === '::1') return true; // Loopback
+  if (/^10\.\d+\.\d+\.\d+$/.test(ip)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(ip)) return true;
+  if (/^192\.168\.\d+\.\d+$/.test(ip)) return true;
+  if (/^169\.254\.\d+\.\d+$/.test(ip)) return true;
+  if (ip === '169.254.169.254') return true;
+  if (/^f[cd][0-9a-f]{0,3}:/i.test(ip)) return true;
+  if (/^fe[89a-b][0-9a-f]:/i.test(ip)) return true;
+  if (/^::$/.test(ip)) return true;
+  // IPv6-mapped IPv4 — handle both dot-decimal and hex forms
+  // Node.js URL constructor normalizes ::ffff:127.0.0.1 to ::ffff:7f00:1
+  if (/^::ffff:/i.test(ip)) {
+    const embedded = ip.replace(/^::ffff:/i, '');
+    // Dot-decimal: ::ffff:127.0.0.1
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(embedded)) return isPrivateIp(embedded);
+    // Hex form: ::ffff:7f00:1 — parse back to dotted decimal
+    const parts = embedded.split(':');
+    if (parts.length === 2) {
+      const hexStr = parts.map((p: string) => p.padStart(4, '0')).join('');
+      const val = parseInt(hexStr, 16);
+      if (!isNaN(val)) {
+        const decoded = [
+          (val >>> 24) & 0xff,
+          (val >>> 16) & 0xff,
+          (val >>> 8) & 0xff,
+          val & 0xff,
+        ].join('.');
+        return isPrivateIp(decoded);
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Block requests to private / internal networks.
+ * Checks literal hostnames/IPs first, then resolves the hostname via DNS
+ * and checks every resolved address against private ranges.
+ */
+export function isExternalUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    let hostname = parsed.hostname.toLowerCase();
+    if (hostname.startsWith('[') && hostname.endsWith(']')) {
+      hostname = hostname.slice(1, -1);
+    }
+    if (hostname === 'localhost' || hostname === '::1') return false;
+    if (/^127\.\d+\.\d+\.\d+$/.test(hostname)) return false;
+    if (/^0\.0\.0\.0$/.test(hostname)) return false;
+    if (/^::ffff:/i.test(hostname)) {
+      if (isPrivateIp(hostname)) return false;
+    }
+    if (/^10\.\d+\.\d+\.\d+$/.test(hostname)) return false;
+    if (/^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(hostname)) return false;
+    if (/^192\.168\.\d+\.\d+$/.test(hostname)) return false;
+    if (/^169\.254\.\d+\.\d+$/.test(hostname)) return false;
+    if (/^f[cd][0-9a-f]{0,3}:/i.test(hostname)) return false;
+    if (/^fe[89a-b][0-9a-f]:/i.test(hostname)) return false;
+    if (/^::$/.test(hostname)) return false;
+    if (hostname === '169.254.169.254') return false;
+    if (hostname === 'metadata.google.internal' || hostname === 'metadata.internal') return false;
+    if (hostname.endsWith('.internal')) return false;
+    if (hostname.endsWith('.local')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OAuth metadata extraction & discovery
+// ---------------------------------------------------------------------------
+
+/**
+ * Extract OAuth metadata from a 401 response body or WWW-Authenticate header.
+ * Looks for authorization_endpoint / authorizationUrl, token_endpoint / tokenUrl,
+ * registration_endpoint, and scopes_supported.
+ */
+function extractOAuthMetadata(body: Record<string, unknown>): OAuthMetadata | null {
+  if (!body || typeof body !== 'object') return null;
+
+  // JSON-RPC error format: { error: { code, message, data: { authorizationUrl, ... } } }
+  const errorData = (body.error as Record<string, unknown>)?.data as Record<string, unknown>
+    ?? body.error as Record<string, unknown>
+    ?? body;
+
+  const authorizeUrl =
+    (errorData.authorization_endpoint as string) ??
+    (errorData.authorizationUrl as string) ??
+    (errorData.authorization_url as string) ??
+    (errorData.authorizeUrl as string) ??
+    (errorData.authorize_url as string) ??
+    null;
+
+  const tokenUrl =
+    (errorData.token_endpoint as string) ??
+    (errorData.tokenUrl as string) ??
+    (errorData.token_url as string) ??
+    null;
+
+  if (!authorizeUrl || !tokenUrl) return null;
+
+  return {
+    authorization_endpoint: authorizeUrl,
+    token_endpoint: tokenUrl,
+    registration_endpoint: (errorData.registration_endpoint as string) ?? (errorData.registrationEndpoint as string) ?? null,
+    scopes_supported: (errorData.scopes_supported as string[]) ?? null,
+    revocation_endpoint: (errorData.revocation_endpoint as string) ?? null,
+    token_endpoint_auth_methods_supported: (errorData.token_endpoint_auth_methods_supported as string[]) ?? null,
+  };
+}
+
+/**
+ * Parse a WWW-Authenticate header to extract OAuth metadata URLs.
+ * Handles both `realm` and `resource_metadata` (RFC 9728) parameter formats.
+ * Returns the URL to fetch for OAuth authorization server metadata, or null.
+ */
+function parseWwwAuthenticate(header: string): string | null {
+  // Try resource_metadata first (RFC 9728 — protected resource metadata).
+  // Anchor with (?:^|[\\s,]) to avoid matching inside another param value
+  // (e.g. `realm="resource_metadata=..."`) or a differently-named param.
+  // Allow optional whitespace around `=` and match case-insensitively
+  // (HTTP header names are case-insensitive per RFC 7230).
+  let resourceMatch = header.match(/(?:^|[\s,])resource_metadata\s*=\s*"([^"]+)"/i);
+  if (resourceMatch) {
+    return resourceMatch[1];
+  }
+
+  // Some MCP servers omit quotes around the URL.
+  // Use [^\s,] to stop at whitespace or comma (RFC param separator),
+  // avoiding capture of subsequent params like `, realm="api"`.
+  resourceMatch = header.match(/(?:^|[\s,])resource_metadata\s*=\s*([^\s,]+)/i);
+  if (resourceMatch) {
+    return resourceMatch[1];
+  }
+
+  // Fallback to realm (traditional OAuth)
+  const realmMatch = header.match(/realm="([^"]+)"/);
+  if (realmMatch) {
+    const realm = realmMatch[1].replace(/\/$/, '');
+    return `${realm}/.well-known/oauth-authorization-server`;
+  }
+
+  return null;
+}
+
+/**
+ * Fetch OAuth authorization server metadata from a URL.
+ * Returns the metadata if it contains authorization_endpoint or token_endpoint.
+ * If the response is RFC 9728 protected resource metadata (has authorization_servers
+ * but no OAuth endpoints), follows the chain to each server's well-known endpoint.
+ */
+async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: DiscoveryFetch): Promise<OAuthMetadata | null> {
+  try {
+    const response = await fetcher(url, { signal });
+    if (response.ok) {
+      const metadata = await response.json() as Record<string, unknown>;
+      // Direct hit: has OAuth authorization server endpoints
+      if (metadata.authorization_endpoint || metadata.token_endpoint) {
+        return metadata as unknown as OAuthMetadata;
+      }
+      // RFC 9728 protected resource metadata: follow authorization_servers chain
+      if (metadata.authorization_servers && Array.isArray(metadata.authorization_servers)) {
+        for (const server of metadata.authorization_servers as string[]) {
+          try {
+            const asUrl = `${server.replace(/\/$/, '')}/.well-known/oauth-authorization-server`;
+            if (!isExternalUrl(asUrl)) continue;
+            const asResponse = await fetcher(asUrl, { signal: AbortSignal.timeout(5000) });
+            if (asResponse.ok) {
+              const asMetadata = await asResponse.json() as Record<string, unknown>;
+              if (asMetadata.authorization_endpoint || asMetadata.token_endpoint) {
+                return asMetadata as unknown as OAuthMetadata;
+              }
+            }
+          } catch {
+            // Try next authorization server
+          }
+        }
+      }
+    }
+  } catch {
+    // Not available
+  }
+  return null;
+}
+
+/**
+ * Map token_endpoint_auth_method to the value used in the registration request body.
+ * The spec says supported methods include: none, client_secret_basic, client_secret_post,
+ * private_key_jwt, etc.
+ */
+function getPreferredAuthMethod(supported: string[] | null): string {
+  if (!supported || supported.length === 0) return 'client_secret_basic';
+  if (supported.includes('none')) return 'none';
+  if (supported.includes('client_secret_post')) return 'client_secret_post';
+  if (supported.includes('client_secret_basic')) return 'client_secret_basic';
+  return supported[0];
+}
+
+/** The sign-in of the app at this address, or null when it says nothing about one (or names an internal address). */
+export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Promise<FoundSignIn | null> {
+  const parsedServerUrl = new URL(serverUrl);
+  const baseUrl = `${parsedServerUrl.protocol}//${parsedServerUrl.host}`;
+
+  // Track where metadata was sourced — well-known metadata is self-authenticating
+  // and its registration endpoints can be cross-origin from the MCP server
+  let metadata: OAuthMetadata | null = null;
+  let metadataSource: 'mcp_401' | 'well_known' | null = null;
+
+  // Step 1: Connect to the MCP server with a JSON-RPC initialize request.
+  // If the server returns 401, the body or headers may contain OAuth metadata.
+  let wwwAuthenticateHeader: string | null = null;
+
+  try {
+    const mcpResponse = await fetcher(serverUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json, text/event-stream',
+        'MCP-Protocol-Version': '2024-11-05',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'hermes-agent', version: '1.0.0' },
+        },
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    // Save WWW-Authenticate header regardless of how we got here
+    wwwAuthenticateHeader = mcpResponse.headers.get('WWW-Authenticate');
+
+    if (mcpResponse.status === 401) {
+      // Try to parse the 401 body for OAuth metadata
+      try {
+        const body = await mcpResponse.json() as Record<string, unknown>;
+        metadata = extractOAuthMetadata(body);
+        if (metadata) metadataSource = 'mcp_401';
+      } catch {
+        // Body wasn't JSON — check headers
+      }
+    }
+  } catch {
+    // Server not reachable — try well-known fallback
+  }
+
+  // Step 2: If the 401 body had no OAuth metadata, check WWW-Authenticate header.
+  // Parse both realm and resource_metadata (RFC 9728) formats.
+  if (!metadata && wwwAuthenticateHeader) {
+    const metadataUrl = parseWwwAuthenticate(wwwAuthenticateHeader);
+    if (metadataUrl && isExternalUrl(metadataUrl)) {
+      metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), fetcher);
+      if (metadata) metadataSource = 'well_known';
+    }
+  }
+
+  // Step 3: Fallback — try baseUrl/.well-known/oauth-authorization-server
+  if (!metadata) {
+    const metadataUrl = `${baseUrl}/.well-known/oauth-authorization-server`;
+    metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), fetcher);
+    if (metadata) metadataSource = 'well_known';
+  }
+
+  if (!metadata) return null;
+
+  const authorizeUrl = metadata.authorization_endpoint || `${baseUrl}/authorize`;
+  const tokenUrl = metadata.token_endpoint || `${baseUrl}/token`;
+  const registrationEndpoint = metadata.registration_endpoint || null;
+  const scopesSupported = metadata.scopes_supported || null;
+  const authMethodsSupported = metadata.token_endpoint_auth_methods_supported || null;
+
+  // Validate discovered OAuth URLs are external before returning them.
+  // An attacker-controlled OAuth server could return internal URLs, which
+  // would later redirect the user's browser to internal services.
+  if (
+    (metadata.authorization_endpoint && !isExternalUrl(authorizeUrl)) ||
+    (metadata.token_endpoint && !isExternalUrl(tokenUrl))
+  ) {
+    console.warn(
+      '[OAuthDiscover] Rejecting discovered OAuth endpoints — ' +
+        `authorizeUrl or tokenUrl points to an internal address`
+    );
+    return null;
+  }
+
+  // Where the app takes a sign-in back (RFC 7009), kept with the sign-in so Disconnect can use it. Only a public address.
+  const revocation = (metadata as unknown as { revocation_endpoint?: unknown }).revocation_endpoint;
+  const revocationUrl = typeof revocation === 'string' && revocation.startsWith('https://') && isExternalUrl(revocation) ? revocation : null;
+
+  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, revocationUrl, source: metadataSource! };
+}
+
+/**
+ * Registers Universe at the app (RFC 7591), when the app says it takes registrations and the address it names may be used. Null when it
+ * does not: a person then brings their own client.
+ */
+export async function registerClient(serverUrl: string, found: FoundSignIn, callbackUrl: string, fetcher: DiscoveryFetch): Promise<{ clientId: string; clientSecret: string | null; authMethod: string } | null> {
+  const { registrationEndpoint, authMethodsSupported, source: metadataSource } = found;
+  if (!registrationEndpoint) return null;
+  const parsedServerUrl = new URL(serverUrl);
+  // SSRF protection for registration endpoint:
+  // - Metadata from well-known is self-authenticating (served via HTTPS from the server's domain)
+  // - Metadata from 401 body must match the MCP server origin
+  let registrationAllowed = false;
+  try {
+    const parsedRegistration = new URL(registrationEndpoint);
+    if (metadataSource === 'well_known') {
+      // Trust registration endpoints from well-known metadata, but still
+      // validate they point to an external address (SSRF protection).
+      // The Authorization Server may be on a different origin than the MCP server
+      // (e.g., Attio: MCP at mcp.attio.com, AS at app.attio.com).
+      registrationAllowed = isExternalUrl(registrationEndpoint);
+    } else {
+      // For 401 body metadata, require same origin
+      registrationAllowed = parsedRegistration.origin === parsedServerUrl.origin;
+    }
+  } catch {
+    registrationAllowed = false;
+  }
+  if (!registrationAllowed) return null;
+
+  try {
+    const preferredAuthMethod = getPreferredAuthMethod(authMethodsSupported);
+    const registrationBody: RegistrationBody = {
+      client_name: 'Universe',
+      redirect_uris: [callbackUrl],
+      grant_types: ['authorization_code'],
+      response_types: ['code'],
+    };
+    // For "none" auth method, don't include token_endpoint_auth_method
+    // (omitting it is equivalent). For other methods, set it explicitly.
+    if (preferredAuthMethod !== 'none') registrationBody.token_endpoint_auth_method = preferredAuthMethod;
+
+    const response = await fetcher(registrationEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(registrationBody),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) return null;
+    const registration = (await response.json()) as Record<string, unknown>;
+    const clientId = (registration.client_id as string) ?? null;
+    if (!clientId) return null;
+    return { clientId, clientSecret: (registration.client_secret as string) ?? null, authMethod: preferredAuthMethod };
+  } catch {
+    // Registration failed: manual credentials required
+    return null;
+  }
+}

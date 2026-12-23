@@ -110,6 +110,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
   const [formData, setFormData] = useState<McpServerFormData>(emptyForm);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  // An address that is sent without encryption is allowed: the person is told, and chooses
+  const notSecure = /^http:\/\//i.test(formData.serverUrl.trim());
 
   // Reset add-dialog state when closed so stale discovery/form data
   // doesn't persist to the next open (e.g., "Auto-configured" showing
@@ -554,6 +556,11 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                   value={formData.serverUrl}
                   onChange={(e) => setFormData({ ...formData, serverUrl: e.target.value })}
                 />
+                {notSecure && (
+                  <p className="text-sm text-amber-600 dark:text-amber-400" data-testid="mcp-not-secure">
+                    This address isn’t secure. Others could read what is sent to it, including sign-ins.
+                  </p>
+                )}
               </div>
 
               <div className="grid gap-2">
@@ -805,7 +812,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                   disabled={submitting || oauthDiscovery === 'discovering' || (formData.authType === 'oauth' && oauthDiscovery === 'idle') || !formData.name || !formData.serverUrl}
                 >
                   {submitting ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
-                  Add app
+                  {notSecure ? 'Add anyway' : 'Add app'}
                 </Button>
               </DialogFooter>
             </DialogContent>
