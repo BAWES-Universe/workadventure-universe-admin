@@ -313,11 +313,17 @@ run('a Brick on its owner’s website, in a real database', () => {
 
     const { chats } = await listChats(brickId, sara.id);
     expect(chats).toHaveLength(1);
-    expect(chats[0]).toMatchObject({ asking: true, site: 'lumen-tutors.example' });
+    expect(chats[0]).toMatchObject({ asking: true, answered: true, site: 'lumen-tutors.example' });
     expect(await readChat(brickId, sara.id, chats[0].id)).toMatchObject({ email: 'parent@mail.example', asking: true });
     await carryOn(brickId, sara.id, chats[0].id);
     expect((await listChats(brickId, sara.id)).chats[0].asking).toBe(false);
     await expect(readChat(brickId, omar.id, chats[0].id)).rejects.toMatchObject({ status: 404 });
+
+    // A question sent to the team before the Brick answered anything is not listed as answered
+    const unanswered = await askForPerson(handoff(await visitor('203.0.113.9')));
+    if (unanswered.state !== 'deliver') throw new Error('not handed over');
+    await reportDelivery(unanswered.delivery.requestId, { outcome: 'sent' });
+    expect((await listChats(brickId, sara.id)).chats.map((chat) => chat.answered).sort()).toEqual([false, true]);
   });
 
   it('says turned down, and keeps nothing typed, when the owner has no chat to get it in', async () => {

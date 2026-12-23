@@ -348,6 +348,7 @@ export async function listChats(botId: string, ownerId: string, before?: Date) {
     include: {
       messages: { where: { sender: 'visitor' }, orderBy: { createdAt: 'asc' }, take: 1 },
       handoffs: { where: { state: 'received' }, orderBy: { deliveredAt: 'desc' }, take: 1 },
+      _count: { select: { messages: { where: { sender: 'brick' } } } },
     },
   });
   return {
@@ -358,6 +359,8 @@ export async function listChats(botId: string, ownerId: string, before?: Date) {
       site: new URL(row.site).host,
       lastAt: row.lastAt.toISOString(),
       asking: isAsking(row.handledAt, row.handoffs[0]?.deliveredAt),
+      // A chat can hold a question the Brick never answered (a limit, a failed call): the list must not say it did
+      answered: row._count.messages > 0,
     })),
     next: rows.length === 50 ? rows[rows.length - 1].lastAt.toISOString() : null,
   };
