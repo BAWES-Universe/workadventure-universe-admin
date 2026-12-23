@@ -182,7 +182,9 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
   const tried = views.filter((view) => view.candidate);
   const candidate = tried[0]?.candidate ?? null;
   const back = views.filter((view) => view.rollbackTo);
-  const sentRows = job === 'voice' ? w.voiceSent : [...w.pageSent, ...w.pictureSent];
+  // Pictures are listed only when a model is checking or trying them (or nothing is chosen yet: what would be sent)
+  const sendsPictures = !live && !candidate ? true : Boolean(pictures?.live || pictures?.candidate);
+  const sentRows = job === 'voice' ? w.voiceSent : [...w.pageSent, ...(sendsPictures ? w.pictureSent : [])];
 
   const change: Change = async (calls) => {
     setBusy(true);
@@ -231,10 +233,7 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
           <p className="text-sm text-muted-foreground">{words.none}</p>
         )}
         {job === 'community' && live && (
-          <p className="text-xs text-muted-foreground">
-            {!pictures?.live && <>{w.picturesWait} </>}
-            {w.scriptsWait}
-          </p>
+          <p className="text-xs text-muted-foreground">{pictures?.live ? w.scriptsWait : `${w.picturesWait} ${w.addPicturesHint}`}</p>
         )}
       </section>
 

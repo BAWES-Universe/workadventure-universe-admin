@@ -60,7 +60,7 @@ describe('the Decision models section', () => {
     render(<DecisionsSection />);
     const pages = await screen.findByTestId('decision-job-community');
     expect(pages.getAttribute('href')).toBe('/admin/ai-providers/decisions/community');
-    for (const text of ['Is this page fine to show everyone?', 'Decider v1.3', '38', 'Pictures can’t be sent', 'Pages with pictures or scripts wait', 'Nothing is checked until']) {
+    for (const text of ['Is this page fine to show everyone?', 'Decider v1.3', '38', 'Pages with pictures or scripts wait', 'Add a model that reads pictures', 'Nothing is checked until']) {
       expect(pages.textContent).toContain(text);
     }
     const voice = screen.getByTestId('decision-job-voice');
