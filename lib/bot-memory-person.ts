@@ -401,15 +401,16 @@ async function historyRows(tx: MemoryTx, botId: string, userUuid: string, accoun
 }
 
 /**
- * The rows of a former account set aside from a saved id, only where they name one account (and it is `owner`'s, for a
- * person's own Forget): with two, there is no telling whose older chat this is.
+ * The rows of a former account set aside from a saved id, only where they and the row still under it name one account (and it
+ * is `owner`'s, for a person's own Forget): with two, there is no telling whose older chat this is.
  */
 async function rowsMovedOff(tx: MemoryTx, botId: string, userUuid: string, owner?: string) {
   const prefix = apartPrefixOf(userUuid);
   if (!prefix) return [];
-  const rows = await tx.botsMemory.findMany({ where: { botId, userUuid: { startsWith: prefix }, userId: { not: null } }, select: { id: true, userUuid: true, userId: true, memories: true } });
+  const rows = await tx.botsMemory.findMany({ where: { botId, userId: { not: null }, OR: [{ userUuid }, { userUuid: { startsWith: prefix } }] }, select: { id: true, userUuid: true, userId: true, memories: true } });
   const accounts = new Set(rows?.map((row) => row.userId));
-  return accounts.size === 1 && (!owner || accounts.has(owner)) ? rows : [];
+  // The row still under the id is the caller's to read already
+  return accounts.size === 1 && (!owner || accounts.has(owner)) ? rows.filter((row) => row.userUuid !== userUuid) : [];
 }
 
 /** Whose a saved id is now: the account the row under it names, or else the account that holds its address. */
