@@ -2059,6 +2059,10 @@ model BrickReportProblem {
   issue       String?
   release     String?
   liveAt      DateTime? @map("live_at")
+  // A suggestion's "what would change", and what the team writes when it is live (empty on every other case)
+  detail      String    @default("") @db.VarChar(280)
+  nowWords    String?   @map("now_words") @db.VarChar(120)
+  tryLink     String?   @map("try_link") @db.VarChar(300)
 
   @@unique([kind, area, operation, failure, code])
   @@index([state])
@@ -2100,6 +2104,8 @@ model BrickReportNote {
   // problem's lock, cleared when a person marks it fixed again. Once no such note is left (and nobody moved the problem by hand), the
   // problem goes back to Fixed
   reopened     Boolean             @default(false)
+  // The account (User.uuid) that ticked "Remember this as mine" on a suggestion: told once when it is live; no screen shows it
+  suggester      String?
   takeBackHash   String            @map("take_back_hash") @db.VarChar(64)
   takeBackSealed String            @map("take_back_sealed")
   takenBackAt    DateTime?         @map("taken_back_at")
