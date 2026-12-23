@@ -197,10 +197,12 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
         removed += count;
         const twins = told.flatMap(({ userUuid, createdAt }) => (userUuid && isEmailId(userUuid) ? [{ userUuid: storedPlayerId(userUuid), createdAt: { lte: createdAt } }] : []));
         if (twins.length === 0) continue;
-        // A twin that was reported too, and would have gone with a later part, is counted here
-        const doubles = (await tx.botMemoryForget.findMany({ where: { botId, OR: twins }, select: { id: true } })) ?? [];
+        // A twin that was reported too, and would have gone with a later part, is counted here: by what this delete took, as
+        // another report at the same moment may take the same one
+        const found = (await tx.botMemoryForget.findMany({ where: { botId, OR: twins }, select: { id: true } })) ?? [];
+        const doubles = found.map(({ id }) => id).filter((id) => reported.has(id));
+        if (doubles.length > 0) removed += (await tx.botMemoryForget.deleteMany({ where: { botId, id: { in: doubles } } })).count;
         await tx.botMemoryForget.deleteMany({ where: { botId, OR: twins } });
-        removed += doubles.filter(({ id }) => reported.has(id)).length;
       }
       return removed;
     },

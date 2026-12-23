@@ -672,6 +672,12 @@ run('what a bot remembers about a person (real database)', () => {
     await forgetByKey(asBotServer(`/api/bots/memory/${melodyId}/items`, { userUuid: saved, itemKey: memoryItemKey('pref', null, COFFEE), kind: 'pref' }), params(melodyId));
     expect(await kept()).toContain(COFFEE);
 
+    // Nor with no restore first: the report alone sets his row aside
+    await his();
+    await forgetByKey(asBotServer(`/api/bots/memory/${melodyId}/items`, { userUuid: `sara-${tag}@example.test`, itemKey: memoryItemKey('pref', null, COFFEE), kind: 'pref' }), params(melodyId));
+    expect(await kept()).toContain(COFFEE);
+    expect(await rows(melodyId, saved)).toBeNull();
+
     // Sara's own "forget everything" reaches the bot server under the address, and his memory stays
     await his();
     await forgetMine(as('sara', `/api/bots/${melodyId}/my-memory/forget`, { everything: true }), params(melodyId));

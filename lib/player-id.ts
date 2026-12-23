@@ -11,6 +11,12 @@ export function unverifiedGuestId(claimed: string): string {
 export const isEmailId = (id: string): boolean => EMAIL.test(id);
 
 /**
+ * The id room entry gives a visit whose sign-in could not be checked, made from what it sent. Never the saved id of an address
+ * (storedPlayerId), so a Brick does not take such a visit for the person who has it (#408, #505).
+ */
+export const uncheckedVisitId = (claimed: string): string => unverifiedGuestId(`visit:${claimed}`);
+
+/**
  * The id a player is saved under with a Brick's chats, memory and files: never their email (#505). The game names a signed-in
  * player by their account id; one whose sign-in could not be checked arrives under their email, and is saved under the guest
  * id made from it, the same one the bot server uses (bots/utils/playerId.ts in the game). Look the account up with the id as
