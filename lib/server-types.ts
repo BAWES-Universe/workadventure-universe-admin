@@ -13,6 +13,15 @@ export type BackupProblemCode =
   | 'copies_check'
   | 'old_copies'
   | 'deletion_list'
+  | 'sign_in'
+  | 'no_permission'
+  | 'timed_out'
+  | 'version'
+  | 'busy'
+  | 'stepped_aside'
+  | 'cannot_open'
+  /** Far less than before: the older copies are kept until it recovers or is accepted. */
+  | 'held'
   | 'stopped'
   /** Late: nothing good for two days, nothing good ever, or the hourly list went quiet. */
   | 'quiet'
@@ -26,6 +35,10 @@ export interface BackupProblem {
   /** How long it has been quiet. */
   days?: number;
   hours?: number;
+  /** Held: how many there were at the last good copy, and how many now. */
+  before?: number;
+  now?: number;
+  unit?: 'rows' | 'files' | 'keys';
 }
 
 export interface BackupItemView {
@@ -37,9 +50,11 @@ export interface BackupItemView {
   restored: boolean;
   /** Stored, but the restore test failed. */
   restoreFailed: boolean;
+  held: boolean;
 }
 
-export type BackupState = 'ok' | 'failed' | 'late';
+/** `held`: nothing failed, but something suddenly has far less than before. */
+export type BackupState = 'ok' | 'failed' | 'held' | 'late';
 
 export interface BackupCard {
   /** The name the backup job was given: small letters, digits and dashes. */
@@ -48,7 +63,7 @@ export interface BackupCard {
   problem: BackupProblem | null;
   /** When it last ran, well or not. */
   lastTryAt: string | null;
-  /** Failed, and the job has been heard from recently enough to be trying again. */
+  /** Failed, and the job has been heard from recently, so it is still trying. */
   retrying: boolean;
   lastGoodAt: string | null;
   items: BackupItemView[];

@@ -67,6 +67,7 @@ function headline(view: ServerView, ar: boolean): string {
 
 function itemWords(item: BackupItemView, ar: boolean): string {
   if (item.restoreFailed) return ar ? 'فشل اختبار الاسترجاع' : 'Restore test failed';
+  if (item.held) return ar ? 'أقل بكثير من قبل' : 'Far less than before';
   if (!item.ok) return ar ? 'لم يُنسخ' : 'Not copied';
   const parts = [
     item.bytes === null ? null : sizeWords(item.bytes),
@@ -76,7 +77,7 @@ function itemWords(item: BackupItemView, ar: boolean): string {
   return parts.join(' · ') || (ar ? 'نُسخ' : 'Copied');
 }
 
-const CHIP: Record<BackupCard['state'], [string, string]> = { ok: ['Backed up', 'تم النسخ'], failed: ['Failed', 'فشل'], late: ['Late', 'متأخر'] };
+const CHIP: Record<BackupCard['state'], [string, string]> = { ok: ['Backed up', 'تم النسخ'], failed: ['Failed', 'فشل'], held: ['Held', 'محجوز'], late: ['Late', 'متأخر'] };
 
 function Backup({ card, ar }: { card: BackupCard; ar: boolean }) {
   const say = (en: string, arabic: string) => (ar ? arabic : en);
@@ -96,7 +97,7 @@ function Backup({ card, ar }: { card: BackupCard; ar: boolean }) {
       {card.problem && <p className={styles.text}>{backupSentence(card.problem, ar)}</p>}
       {card.state === 'failed' && card.lastTryAt && (
         <p className={shared.note}>
-          {say('Last try', 'آخر محاولة')} {whenWords(card.lastTryAt, ar)}. {card.retrying ? say('It tries again every hour.', 'تعاد المحاولة كل ساعة.') : say('Nothing has been heard since.', 'لم يصل شيء بعدها.')}
+          {say('Last try', 'آخر محاولة')} {whenWords(card.lastTryAt, ar)}. {card.retrying ? say('It will try again by itself.', 'ستعاد المحاولة تلقائيًا.') : say('Nothing has been heard since.', 'لم يصل شيء بعدها.')}
         </p>
       )}
       {card.state !== 'late' && card.items.length > 0 && (

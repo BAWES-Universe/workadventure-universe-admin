@@ -17,7 +17,9 @@ export function itemName(item: { name: string; database: boolean }, ar = false):
 const daysAr = (n: number) => (n === 1 ? 'يوم' : n === 2 ? 'يومين' : n <= 10 ? `${n} أيام` : `${n} يومًا`);
 const hoursAr = (n: number) => (n === 1 ? 'ساعة' : n === 2 ? 'ساعتين' : n <= 10 ? `${n} ساعات` : `${n} ساعة`);
 
-export function backupSentence({ code, item, days = 0, hours = 0 }: BackupProblem, ar = false): string {
+const UNITS: Record<NonNullable<BackupProblem['unit']>, string> = { rows: 'صف', files: 'ملف', keys: 'مفتاح' };
+
+export function backupSentence({ code, item, days = 0, hours = 0, before, now, unit }: BackupProblem, ar = false): string {
   const thing = item ? itemName(item, ar) : null;
   const the = thing ? (item!.database ? `The ${item!.name} database` : thing) : 'A part';
   const say = (en: string, arabic: string) => (ar ? arabic : en);
@@ -42,6 +44,24 @@ export function backupSentence({ code, item, days = 0, hours = 0 }: BackupProble
       return say('The hourly list of deleted items was not saved.', 'لم تُحفظ قائمة المحذوفات لكل ساعة.');
     case 'stopped':
       return say('The backup stopped before it finished. No known cause was sent.', 'توقف النسخ الاحتياطي قبل أن يكتمل. لم يُرسل سبب معروف.');
+    case 'sign_in':
+      return say(`${thing ? `${the} was not copied` : 'The backup did not finish'}: a sign-in was turned down.`, `${thing ? `لم يُنسخ ${thing}` : 'لم يكتمل النسخ'}: رُفض تسجيل الدخول.`);
+    case 'no_permission':
+      return say(`${thing ? `${the} was not copied` : 'The backup did not finish'}: it was not allowed to read something.`, `${thing ? `لم يُنسخ ${thing}` : 'لم يكتمل النسخ'}: لم يُسمح بقراءة شيء.`);
+    case 'timed_out':
+      return say(`${the} was not copied: it took too long.`, `لم يُنسخ ${thing ?? 'جزء'}: استغرق وقتًا أطول من اللازم.`);
+    case 'version':
+      return say(`${the} was not copied: the backup tool and the database are different versions.`, `لم يُنسخ ${thing ?? 'جزء'}: إصدار أداة النسخ يختلف عن إصدار قاعدة البيانات.`);
+    case 'busy':
+      return say('Another backup was still running on the stored copies.', 'كان نسخ آخر يعمل على النسخ المحفوظة.');
+    case 'stepped_aside':
+      return say('The backup stepped aside for a change to the database.', 'تنحى النسخ الاحتياطي لتغيير في قاعدة البيانات.');
+    case 'cannot_open':
+      return say('The stored copies could not be opened.', 'تعذر فتح النسخ المحفوظة.');
+    case 'held': {
+      const counts = before === undefined || now === undefined || !unit ? '' : ar ? ` (كان ${before} ${UNITS[unit]} وصار ${now})` : ` (${before.toLocaleString('en-US')} ${unit} then, ${now.toLocaleString('en-US')} now)`;
+      return say(`${the} suddenly has far less than before${counts}. Its older copies are kept.`, `${thing ?? 'جزء'} صار أقل بكثير من قبل فجأة${counts}. النسخ الأقدم محفوظة.`);
+    }
     case 'quiet':
       return say(`No backup for ${days} ${days === 1 ? 'day' : 'days'}, and no reason was sent.`, `لا نسخة احتياطية منذ ${daysAr(days)}، ولم يُرسل سبب.`);
     case 'never':

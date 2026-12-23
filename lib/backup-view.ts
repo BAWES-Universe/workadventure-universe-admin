@@ -9,41 +9,67 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 /** What is copied. The other kinds are steps of the run (the list of deletions, the check of the copies, removing old ones). */
 const COPIED = ['postgres', 'redis', 'dir', 'bucket'];
-const RETRY_WINDOW = 3 * HOUR;
+/** The job sends its lists every hour, so this long without a word means it is not trying. */
+const HEARD = 3 * HOUR;
 
-const UNREACHABLE = /could not connect|connection refused|could not translate host|no such host|connection timed out|i\/o timeout|timeout expired|no route to host|ECONNREFUSED|ENOTFOUND|ETIMEDOUT/i;
-/** The restore test starts after the copy is stored: its own programs, or anything about the throwaway server it restores into. */
-const RESTORE = /restore test failed|\b(pg_restore|initdb|pg_ctl)\b|scratch-pg-/i;
-/** The database's own tools, by name or full path. */
-const DATABASE_TOOL = /^(\S*\/)?(psql|pg_dump|redis-cli)\b/;
+/** The job's own fixed words for a cause (backup/errors.mjs). Anything else says that no known cause was sent. */
+const NAMED: [RegExp, BackupProblemCode][] = [
+  [/no space left/i, 'no_room'],
+  [/copies that were here cannot be opened/i, 'cannot_open'],
+  [/wrong password/i, 'password'],
+  [/sign-in refused/i, 'sign_in'],
+  [/permission denied/i, 'no_permission'],
+  [/stepped aside/i, 'stepped_aside'],
+  [/server version mismatch/i, 'version'],
+  [/locked by another run/i, 'busy'],
+  [/timed out|lock timeout/i, 'timed_out'],
+];
+/** The restore test starts after the copy is stored. */
+const RESTORE = /restore test failed/i;
+/** The database's own tools. */
+const DATABASE_TOOL = /^(psql|pg_dump|redis-cli)\b/;
 
 /** The cause the error itself names, or null. */
 function namedCause(error: string): BackupProblemCode | null {
-  if (/no space left|disk full|quota exceeded/i.test(error)) return 'no_room';
-  if (/wrong password|no key found/i.test(error)) return 'password';
+  const found = NAMED.find(([pattern]) => pattern.test(error))?.[1];
+  if (found) return found;
   // Which program complained says which end did not answer: the database's own tools, or the one that keeps the copies
-  if (UNREACHABLE.test(error)) {
-    if (DATABASE_TOOL.test(error) || error.startsWith('psql stopped')) return 'database_unreachable';
+  if (/could not connect/i.test(error)) {
+    if (DATABASE_TOOL.test(error)) return 'database_unreachable';
     return error.startsWith('restic ') ? 'store_unreachable' : 'unreachable';
   }
   return null;
 }
 
+/** Causes that are about the copies or the place that keeps them, whichever step met them. */
+const OF_THE_STORE: BackupProblemCode[] = ['password', 'store_unreachable', 'cannot_open', 'busy'];
+
 function causeOf(item: BackupItem): BackupProblemCode {
+  if (item.held) return 'held';
   // A step of the run says which step failed: the copies may all be there
   if (item.kind === 'deletions') return 'deletion_list';
   if (item.kind === 'prune') return 'old_copies';
   const error = item.error ?? '';
-  const named = namedCause(error);
-  if (item.kind === 'check') return named === 'password' || named === 'store_unreachable' ? named : 'copies_check';
-  if (item.kind === 'run') return named === 'password' || named === 'store_unreachable' || named === 'no_room' ? named : 'stopped';
   if (item.kind === 'postgres' && RESTORE.test(error)) return 'restore_test';
+  const named = namedCause(error);
+  if (item.kind === 'check') return named && OF_THE_STORE.includes(named) ? named : 'copies_check';
+  if (item.kind === 'run') return named && (OF_THE_STORE.includes(named) || named === 'no_room') ? named : 'stopped';
   return named ?? 'not_copied';
+}
+
+const UNIT: Record<string, 'rows' | 'files' | 'keys'> = { postgres: 'rows', redis: 'keys', dir: 'files', bucket: 'files' };
+
+/** The two counts of a held copy: numbers only, read out of the job's fixed sentence. */
+function heldCounts(item: BackupItem): Pick<BackupProblem, 'before' | 'now' | 'unit'> {
+  const counts = /(\d+) then, (\d+) now/.exec(item.error ?? '');
+  // A held list is about the source it lists
+  const unit = UNIT[item.of ?? item.kind];
+  return counts && unit ? { before: Number(counts[1]), now: Number(counts[2]), unit } : {};
 }
 
 /** A name from the job's own settings, and nothing that is not one. */
 const nameOf = (value: string) => (/^[a-z0-9 _-]{1,60}$/i.test(value) ? value : 'item');
-const named = (item: BackupItem) => ({ name: nameOf(item.name), database: item.kind === 'postgres' });
+const named = (item: BackupItem) => ({ name: nameOf(item.name), database: (item.of ?? item.kind) === 'postgres' });
 
 const viewOf = (item: BackupItem): BackupItemView => ({
   ...named(item),
@@ -52,14 +78,18 @@ const viewOf = (item: BackupItem): BackupItemView => ({
   files: item.files ?? null,
   restored: item.ok && item.tablesRestored !== undefined,
   restoreFailed: !item.ok && causeOf(item) === 'restore_test',
+  held: !item.ok && !!item.held,
 });
 
-/** The first thing that went wrong, a copy before a step of the run. */
+/** The first thing that went wrong: what failed before what is only held, and a copy before a step of the run. */
 function firstProblem(items: BackupItem[]): BackupProblem {
-  const bad = items.filter((item) => !item.ok);
-  const copy = bad.find((item) => COPIED.includes(item.kind));
-  if (copy) return { code: causeOf(copy), item: named(copy) };
-  return bad[0] ? { code: causeOf(bad[0]), item: null } : { code: 'not_copied', item: null };
+  const failed = items.filter((item) => !item.ok && !item.held);
+  const bad = failed.length ? failed : items.filter((item) => !item.ok);
+  const item = bad.find((one) => COPIED.includes(one.kind)) ?? bad[0];
+  if (!item) return { code: 'not_copied', item: null };
+  const code = causeOf(item);
+  const about = COPIED.includes(item.kind) || code === 'held' ? named(item) : null;
+  return { code, item: about, ...(code === 'held' ? heldCounts(item) : {}) };
 }
 
 export function backupCard(source: BackupSource, now: Date): BackupCard {
@@ -71,9 +101,11 @@ export function backupCard(source: BackupSource, now: Date): BackupCard {
   let state: BackupCard['state'] = 'ok';
   let problem: BackupProblem | null = null;
   if (fullFailed || listFailed) {
-    state = 'failed';
-    // Whatever went wrong in an hourly run, it is the list that was not saved: the nightly copy is its own matter
-    problem = fullFailed ? firstProblem(full.items) : { code: 'deletion_list', item: null };
+    const items = fullFailed ? full.items : deletions!.items;
+    const bad = items.filter((item) => !item.ok);
+    state = bad.length > 0 && bad.every((item) => item.held) ? 'held' : 'failed';
+    // Whatever failed in an hourly run, it is the list that was not saved: the nightly copy is its own matter
+    problem = fullFailed || state === 'held' ? firstProblem(items) : { code: 'deletion_list', item: null };
   } else if (source.overdue) {
     state = 'late';
     problem = source.lastGoodFullAt ? { code: 'quiet', item: null, days: since(source.lastGoodFullAt, DAY) } : { code: 'never', item: null };
@@ -88,8 +120,8 @@ export function backupCard(source: BackupSource, now: Date): BackupCard {
     state,
     problem,
     lastTryAt,
-    // The job tries a failed run again every hour, unless it has stopped saying anything
-    retrying: state === 'failed' && !!lastTryAt && now.getTime() - Date.parse(lastTryAt) <= RETRY_WINDOW,
+    // The job tries what failed again after a growing wait, unless it has stopped saying anything
+    retrying: state === 'failed' && lastTry.some((at) => now.getTime() - Date.parse(at) <= HEARD),
     lastGoodAt: source.lastGoodFullAt ?? null,
     items: (full?.items ?? []).filter((item) => COPIED.includes(item.kind)).map(viewOf),
   };

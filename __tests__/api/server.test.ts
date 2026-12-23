@@ -54,19 +54,26 @@ describe('what a backup is shown as', () => {
   });
 
   it.each([
-    ['psql exited 2: could not connect to server', 'postgres', 'The app database didn’t answer, so it was not copied.'],
-    ['restic exited 1: dial tcp: connection refused', 'postgres', 'The place that keeps the copies didn’t answer.'],
-    ['restic exited 1: write: no space left on device', 'postgres', 'There was no room left to make the copy.'],
+    ['pg_dump exited 1: could not connect', 'postgres', 'The app database didn’t answer, so it was not copied.'],
+    ['psql stopped: could not connect', 'postgres', 'The app database didn’t answer, so it was not copied.'],
+    ['restic exited 1: could not connect', 'postgres', 'The place that keeps the copies didn’t answer.'],
+    ['restic exited 1: no space left on device', 'postgres', 'There was no room left to make the copy.'],
+    ['no space left for this copy: it needs 3 MB of temporary space and there is 1 MB', 'postgres', 'There was no room left to make the copy.'],
     ['Restore test failed, rows differ: "public"."users": 1 of 2', 'postgres', 'The app database was copied, but its restore test failed.'],
-    ['/usr/libexec/postgresql16/pg_restore exited 1: bad archive', 'postgres', 'The app database was copied, but its restore test failed.'],
-    ['/usr/libexec/postgresql16/pg_dump exited 1: connection refused', 'postgres', 'The app database didn’t answer, so it was not copied.'],
-    ['restic exited 1: lookup store.example: no such host', 'run', 'The place that keeps the copies didn’t answer.'],
-    ['psql exited 2: could not connect to server', 'run', 'The backup stopped before it finished. No known cause was sent.'],
-    ['psql exited 2: could not connect to server', 'deletions', 'The hourly list of deleted items was not saved.'],
-    ['restic exited 1: wrong password or no key found', 'postgres', 'The password for the stored copies was turned down.'],
-    ['pg_dump exited 1: something new about secret_table', 'postgres', 'The app database was not copied. No known cause was sent.'],
-    ['restic exited 1: pack is damaged', 'check', 'The stored copies did not pass their check.'],
-    ['restic exited 1: cannot forget', 'prune', 'The new copy was made, but old copies could not be removed.'],
+    ['Restore test failed: pg_restore exited 1: could not connect', 'postgres', 'The app database was copied, but its restore test failed.'],
+    ['restic exited 1: wrong password', 'postgres', 'The password for the stored copies was turned down.'],
+    ['pg_dump exited 1: sign-in refused', 'postgres', 'The app database was not copied: a sign-in was turned down.'],
+    ['pg_dump exited 1: permission denied (table secret_table)', 'postgres', 'The app database was not copied: it was not allowed to read something.'],
+    ['pg_dump timed out', 'postgres', 'The app database was not copied: it took too long.'],
+    ['pg_dump exited 1: server version mismatch', 'postgres', 'The app database was not copied: the backup tool and the database are different versions.'],
+    ['stepped aside: something else was waiting for a lock (a migration?)', 'postgres', 'The backup stepped aside for a change to the database.'],
+    ['pg_dump exited 1: it failed (table secret_table)', 'postgres', 'The app database was not copied. No known cause was sent.'],
+    ['restic exited 1: it failed', 'check', 'The stored copies did not pass their check.'],
+    ['restic exited 1: a lock on the destination refused it', 'prune', 'The new copy was made, but old copies could not be removed.'],
+    ['the copies that were here cannot be opened, and no new set is made in their place: x', 'run', 'The stored copies could not be opened.'],
+    ['restic exited 1: could not connect', 'run', 'The place that keeps the copies didn’t answer.'],
+    ['psql exited 2: could not connect', 'run', 'The backup stopped before it finished. No known cause was sent.'],
+    ['psql exited 2: could not connect', 'deletions', 'The hourly list of deleted items was not saved.'],
   ])('says what went wrong for %s', (error, kind, words) => {
     const card = failedWith([item({ kind, ok: false, error })]);
     expect(card.state).toBe('failed');
@@ -76,8 +83,21 @@ describe('what a backup is shown as', () => {
   });
 
   it('names the copy that failed before a step of the run that did', () => {
-    const card = failedWith([item({ kind: 'check', ok: false, error: 'x' }), item({ kind: 'redis', name: 'rooms', ok: false, error: 'redis-cli exited 1: Connection refused' })]);
+    const card = failedWith([item({ kind: 'check', ok: false, error: 'x' }), item({ kind: 'redis', name: 'rooms', ok: false, error: 'redis-cli exited 1: could not connect' })]);
     expect(card.problem).toEqual({ code: 'database_unreachable', item: { name: 'rooms', database: false } });
+  });
+
+  it('is held, not failed, when something only has far less than before', () => {
+    const held = item({ ok: false, held: true, error: 'held, far less than before: 1200 then, 3 now' });
+    const card = failedWith([held]);
+    expect(card).toMatchObject({ state: 'held', retrying: false, items: [{ held: true }] });
+    expect(backupSentence(card.problem!)).toBe('The app database suddenly has far less than before (1,200 rows then, 3 now). Its older copies are kept.');
+    // A held list says which source it is about
+    const list = item({ kind: 'deletions', of: 'bucket', name: 'uploads', ok: false, held: true, error: 'held, far less than before: 90 then, 0 now' });
+    const deletions = { startedAt: at(1), finishedAt: at(1), ok: false, items: [list] };
+    expect(backupCard(source({ deletions }), NOW).problem).toEqual({ code: 'held', item: { name: 'uploads', database: false }, before: 90, now: 0, unit: 'files' });
+    // Something that failed comes before something held
+    expect(failedWith([held, item({ kind: 'redis', name: 'rooms', ok: false, error: 'redis-cli timed out' })])).toMatchObject({ state: 'failed', problem: { code: 'timed_out' } });
   });
 
   it('is failed when the hourly list failed after the last full run, and not when a later full run took the lists', () => {

@@ -134,9 +134,10 @@ export function issueWords(issue: Pick<Issue, 'source' | 'code' | 'people' | 'pl
   if (source === 'backup' && issue.backup) {
     const name = titled(issue.backup.source);
     const late = code === 'late';
+    const held = code === 'held';
     return {
-      title: `${name} backup ${late ? 'is late' : 'failed'}`,
-      titleAr: late ? `تأخر النسخ الاحتياطي لـ ${name}` : `فشل النسخ الاحتياطي لـ ${name}`,
+      title: `${name} backup ${late ? 'is late' : held ? 'is held' : 'failed'}`,
+      titleAr: late ? `تأخر النسخ الاحتياطي لـ ${name}` : held ? `النسخ الاحتياطي لـ ${name} محجوز` : `فشل النسخ الاحتياطي لـ ${name}`,
       cause: backupSentence(issue.backup.problem),
       causeAr: backupSentence(issue.backup.problem, true),
     };
