@@ -51,7 +51,7 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
       const id = await promote();
       spend.mockClear();
       const order: string[] = [];
-      spend.mockImplementation(async () => { order.push('spend'); return jest.fn(async () => {}); });
+      spend.mockImplementation(async () => { order.push('spend'); return jest.fn(async (_actual: number | null) => {}); });
       const ask = jest.fn<ReturnType<AskVoice>, Parameters<AskVoice>>(async (_r, _i, _s, beforeSend) => {
         await beforeSend(5);
         order.push('ask');
@@ -73,7 +73,7 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
     it('settles each sent call to what the company charged', async () => {
       const { promote, decide, spend } = setup();
       await promote();
-      const settle = jest.fn(async () => {});
+      const settle = jest.fn(async (_actual: number | null) => {});
       spend.mockResolvedValue(settle);
       await decide(async (_r, _i, _s, beforeSend, used) => (await beforeSend(5)) ?? (used?.(3), .95));
       expect(settle).toHaveBeenCalledWith(3);

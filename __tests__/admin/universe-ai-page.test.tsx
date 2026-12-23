@@ -27,7 +27,7 @@ function answer(providers: unknown[], patch: { ok: boolean; body?: unknown } = {
       json: async () => ({
         slots: [{ slot: 'discover-check' }, { slot: 'picture-check' }, { slot: 'voice-check', live: { providerId: 'conn', model: 'jev-1.16.0' } }],
         connections: [{ id: 'conn', company: 'typesafe', name: 'Jev 1.16', keyLast4: '81fa' }],
-        today: { 'voice-check': 12 }, testMicros: {}, voiceLimits: { perMinute: null, perDay: null }, termsChecked: '2026-12-23',
+        today: { 'voice-check': 12 }, testMicros: {}, month: { limitMicros: null, spentMicros: 0 }, voicePerMinute: { value: 600, typed: false }, termsChecked: '2026-12-23',
       }),
     });
     if (init?.method === 'PATCH') return Promise.resolve({ ok: patch.ok, status: patch.ok ? 200 : 400, json: () => Promise.resolve(patch.body) });
@@ -50,26 +50,26 @@ describe('Universe AI page', () => {
     expect(screen.getByText(/People see one choice, Universe AI: it uses the default below/)).toBeTruthy();
   });
 
-  it('shows one Decision models section: the three jobs and what is connected', async () => {
+  it('shows one Decision models section: the two jobs and Add', async () => {
     answer([deepseek]);
     render(<AiProvidersPage />);
     const section = (await screen.findByRole('heading', { name: 'Decision models' })).closest('section')!;
-    for (const text of ['Is this meant for the Brick?', 'Is this page fine to list?', 'Is this picture fine to list?', '••••81fa', 'Add a decision model']) {
+    for (const text of ['Is this page fine to show everyone?', 'Is this meant for the Brick?', 'Add a decision model']) {
       expect(await within(section).findByText(text)).toBeTruthy();
     }
-    expect(within(section).getByTestId('decision-job-voice-check').getAttribute('href')).toBe('/admin/ai-providers/decisions/voice-check');
-    expect(within(section).getByTestId('decision-job-voice-check').textContent).toContain('Jev 1.16');
+    expect(within(section).getByTestId('decision-job-voice').getAttribute('href')).toBe('/admin/ai-providers/decisions/voice');
+    expect(within(section).getByTestId('decision-job-voice').textContent).toContain('Jev 1.16');
     expect(screen.queryByText('Voice check')).toBeNull();
   });
 
-  it('shows the section right to left in Arabic, with names and keys kept apart', async () => {
+  it('shows the section right to left in Arabic, with model names kept apart', async () => {
     const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
     try {
       answer([deepseek]);
       render(<AiProvidersPage />);
-      const question = await screen.findByText('هل هذا موجّه إلى Brick؟');
-      expect(question.closest('section')?.dir).toBe('rtl');
-      expect((await screen.findByText('••••81fa')).tagName).toBe('BDI');
+      const name = await screen.findByText('Jev 1.16');
+      expect(name.tagName).toBe('BDI');
+      expect(name.closest('section')?.dir).toBe('rtl');
     } finally {
       language.mockRestore();
     }

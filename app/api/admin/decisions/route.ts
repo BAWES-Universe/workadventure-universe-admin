@@ -7,7 +7,7 @@ import { DecisionConfigError } from '@/lib/decisions/config';
 import { ConnectionError } from '@/lib/decisions/connections';
 import { decisionConfig } from '@/lib/decisions';
 import { decisionScreen } from '@/lib/decisions/screen';
-import { ADD_BODY, TRY_BODY, TestTooDear, USE_BODY, addAndTry, tryConnection, useTried } from '@/lib/decisions/setup';
+import { ADD_BODY, TRY_BODY, TestTooDear, USE_BODY, addAndTry, tryConnection, promoteTried } from '@/lib/decisions/setup';
 
 export const runtime = 'nodejs';
 
@@ -58,7 +58,7 @@ export async function POST(request: NextRequest) {
       const { action: _action, ...trial } = body;
       return NextResponse.json({ tests: await tryConnection(trial, actor) }, { headers: PRIVATE });
     }
-    if (body.action === 'use') await useTried(body, actor);
+    if (body.action === 'use') await promoteTried({ revisions: body.revisions }, actor);
     else await decisionConfig.setMonth(body.amount, actor);
     return NextResponse.json({ ok: true }, { headers: PRIVATE });
   } catch (error) {

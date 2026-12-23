@@ -1,10 +1,11 @@
 import { NextRequest } from 'next/server';
-import { GET } from '@/app/api/admin/decisions/route';
+import { GET, POST as CHANGE } from '@/app/api/admin/decisions/route';
 import { POST } from '@/app/api/admin/decisions/[slot]/route';
 import { POST as CONNECT } from '@/app/api/admin/decisions/connections/route';
 import { DecisionConfigError } from '@/lib/decisions/config';
-import { ConnectionError, addConnection, listModels, removeConnection, targetOf, testKey } from '@/lib/decisions/connections';
+import { ConnectionError, listModels, removeConnection } from '@/lib/decisions/connections';
 import { decisionScreen } from '@/lib/decisions/screen';
+import { TestTooDear, addAndTry, tryConnection, promoteTried } from '@/lib/decisions/setup';
 import { decisionConfig } from '@/lib/decisions';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
@@ -14,17 +15,23 @@ jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: jest.fn(() => true) }));
 jest.mock('@/lib/decisions/screen', () => ({ decisionScreen: jest.fn() }));
 jest.mock('@/lib/decisions/connections', () => ({
   ...jest.requireActual('@/lib/decisions/connections'),
-  targetOf: jest.fn(), listModels: jest.fn(), testKey: jest.fn(), addConnection: jest.fn(), removeConnection: jest.fn(),
+  listModels: jest.fn(), removeConnection: jest.fn(),
+}));
+jest.mock('@/lib/decisions/setup', () => ({
+  ...jest.requireActual('@/lib/decisions/setup'),
+  addAndTry: jest.fn(), tryConnection: jest.fn(), promoteTried: jest.fn(),
 }));
 jest.mock('@/lib/decisions', () => ({
-  decisionConfig: { view: jest.fn(), save: jest.fn(), validate: jest.fn(), promote: jest.fn(), rollback: jest.fn(), setLimits: jest.fn(), stop: jest.fn(), watch: jest.fn(), setSure: jest.fn() },
+  decisionConfig: { view: jest.fn(), promote: jest.fn(), rollback: jest.fn(), setLimits: jest.fn(), setMonth: jest.fn(), stop: jest.fn(), watch: jest.fn(), setSure: jest.fn() },
 }));
 
-const config = decisionConfig as unknown as Record<'view' | 'save' | 'validate' | 'promote' | 'rollback' | 'setLimits' | 'stop' | 'watch' | 'setSure', jest.Mock>;
+const config = decisionConfig as unknown as Record<'view' | 'promote' | 'rollback' | 'setLimits' | 'setMonth' | 'stop' | 'watch' | 'setSure', jest.Mock>;
 const request = (path: string, body: unknown, headers: Record<string, string> = { 'Content-Type': 'application/json' }) =>
   new NextRequest(`http://localhost:3333/api/admin/decisions/${path}`, { method: 'POST', headers, body: typeof body === 'string' ? body : JSON.stringify(body) });
 const post = (slot: string, body: unknown, headers?: Record<string, string>) => POST(request(slot, body, headers), { params: Promise.resolve({ slot }) });
 const connect = (body: unknown, headers?: Record<string, string>) => CONNECT(request('connections', body, headers));
+const change = (body: unknown, headers: Record<string, string> = { 'Content-Type': 'application/json' }) =>
+  CHANGE(new NextRequest('http://localhost:3333/api/admin/decisions', { method: 'POST', headers, body: typeof body === 'string' ? body : JSON.stringify(body) }));
 const read = () => GET(new NextRequest('http://localhost:3333/api/admin/decisions'));
 const connection = { company: 'perplexity', key: 'pplx-made-up-key', model: 'pplx-decider-v1.3' };
 
@@ -33,10 +40,8 @@ beforeEach(() => {
   (isSuperAdmin as jest.Mock).mockReturnValue(true);
   (getSessionUser as jest.Mock).mockResolvedValue({ id: 'admin-1', email: 'admin@bawes.net' });
   config.view.mockResolvedValue({ slot: 'discover-check' });
-  config.save.mockResolvedValue({ id: 'rev-new' });
-  (targetOf as jest.Mock).mockResolvedValue({ protocol: 'decision', model: 'pplx-decider-v1.3' });
-  (testKey as jest.Mock).mockResolvedValue({ right: 2, total: 2, proof: 'p' });
-  (addConnection as jest.Mock).mockResolvedValue('conn-1');
+  (addAndTry as jest.Mock).mockResolvedValue({ added: true, connectionId: 'conn-1', tests: [] });
+  (tryConnection as jest.Mock).mockResolvedValue([]);
   (listModels as jest.Mock).mockResolvedValue([]);
 });
 
@@ -48,10 +53,10 @@ describe('/api/admin/decisions', () => {
     expect((await connect({ action: 'remove', id: 'conn-1' })).status).toBe(403);
     (getSessionUser as jest.Mock).mockResolvedValue(null);
     expect((await post('discover-check', { action: 'rollback', revisionId: 'r' })).status).toBe(403);
-    expect((await connect({ action: 'test', ...connection })).status).toBe(403);
+    expect((await change({ action: 'add', ...connection, spendingLimit: '1' })).status).toBe(403);
     expect(config.rollback).not.toHaveBeenCalled();
     expect(removeConnection).not.toHaveBeenCalled();
-    expect(testKey).not.toHaveBeenCalled();
+    expect(addAndTry).not.toHaveBeenCalled();
     expect(decisionScreen).not.toHaveBeenCalled();
   });
 
@@ -78,49 +83,77 @@ describe('/api/admin/decisions', () => {
       expect((await post('discover-check', body)).status).toBe(400);
     }
     expect(config.promote).not.toHaveBeenCalled();
-    expect(config.save).not.toHaveBeenCalled();
-  });
-
-  it('tries a connected model only within a positive amount that was typed', async () => {
-    for (const spendingLimit of [undefined, null, '', 1, '0', '0.000000', '-1', '1e3', '0.0000001', '9999999999999999']) {
-      expect((await post('discover-check', { action: 'try', connectionId: 'conn-1', spendingLimit })).status).toBe(400);
-    }
-    expect((await post('discover-check', { action: 'try', connectionId: 'conn-1', spendingLimit: '1', fixture: true })).status).toBe(400);
-    expect(config.validate).not.toHaveBeenCalled();
-    expect((await post('discover-check', { action: 'try', connectionId: 'conn-1', spendingLimit: '0.02' })).status).toBe(200);
-    expect(config.save).toHaveBeenCalledWith('discover-check', { providerId: 'conn-1', protocol: 'decision', model: 'pplx-decider-v1.3', policyVersion: 'p1' }, 'admin-1');
-    expect(config.validate).toHaveBeenCalledWith('discover-check', 'rev-new', 'admin-1', '0.02');
-    (targetOf as jest.Mock).mockResolvedValue(null);
-    const gone = await post('voice-check', { action: 'try', connectionId: 'conn-2', spendingLimit: '1' });
-    expect(gone.status).toBe(400);
-    expect((await gone.json()).code).toBe('provider_not_allowed');
-    expect(config.save).toHaveBeenCalledTimes(1);
-  });
-
-  it('types the budget and the retries for real checks: exact dollars or empty, a whole number or empty, nothing else', async () => {
+    expect((await change('not json')).status).toBe(400);
     for (const body of [
-      { action: 'limits' }, { action: 'limits', budget: '1' }, { action: 'limits', paidRejectRetries: 1 },
-      ...['', 1, '0', '0.000000', '-1', '1e3', '0.0000001', '9999999999999999'].map((budget) => ({ action: 'limits', budget, paidRejectRetries: null })),
-      ...[-1, 1.5, '2', 2_147_483_648].map((paidRejectRetries) => ({ action: 'limits', budget: null, paidRejectRetries })),
-      { action: 'limits', budget: null, paidRejectRetries: null, fixture: true },
+      { action: 'pause' }, { action: 'add', ...connection }, { action: 'add', ...connection, company: 'openai', spendingLimit: '1' },
+      { action: 'add', ...connection, key: 'short', spendingLimit: '1' }, { action: 'add', ...connection, spendingLimit: '1', line: 'a real line' },
+      { action: 'try', connectionId: 'conn-1', jobs: [], spendingLimit: '1' }, { action: 'try', connectionId: 'conn-1', jobs: ['chat'], spendingLimit: '1' },
+      { action: 'use', revisions: [] }, { action: 'use', revisions: [{ slot: 'chat-default', revisionId: 'r' }] }, { action: 'month' }, { action: 'month', amount: 5 },
+    ]) {
+      expect((await change(body)).status).toBe(400);
+    }
+    for (const call of [addAndTry, tryConnection, promoteTried, config.setMonth]) expect(call).not.toHaveBeenCalled();
+  });
+
+  it('adds and tests, tries, uses and saves the monthly amount as the signed-in super admin', async () => {
+    const added = await change({ action: 'add', ...connection, spendingLimit: '0.02' });
+    expect(await added.json()).toEqual({ added: true, connectionId: 'conn-1', tests: [] });
+    expect(addAndTry).toHaveBeenCalledWith(connection, '0.02', 'admin-1');
+    expect(added.headers.get('Cache-Control')).toContain('no-store');
+    expect((await change({ action: 'try', connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '0.02' })).status).toBe(200);
+    expect(tryConnection).toHaveBeenCalledWith({ connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '0.02' }, 'admin-1');
+    await change({ action: 'use', revisions: [{ slot: 'voice-check', revisionId: 'rev-7' }] });
+    expect(promoteTried).toHaveBeenCalledWith({ revisions: [{ slot: 'voice-check', revisionId: 'rev-7' }] }, 'admin-1');
+    for (const amount of ['5', null]) {
+      expect((await change({ action: 'month', amount })).status).toBe(200);
+      expect(config.setMonth).toHaveBeenLastCalledWith(amount, 'admin-1');
+    }
+  });
+
+  it('says what a test can cost when the typed amount is too little', async () => {
+    (tryConnection as jest.Mock).mockRejectedValueOnce(new TestTooDear(4200));
+    const refused = await change({ action: 'try', connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '0.000001' });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ code: 'limit', atMostMicros: 4200 });
+  });
+
+  it('never lets a key into a reply or a log when something unexpected happens', async () => {
+    const spy = jest.spyOn(console, 'error').mockImplementation();
+    (addAndTry as jest.Mock).mockRejectedValueOnce(new ConnectionError('key_refused', 400));
+    const refused = await change({ action: 'add', ...connection, spendingLimit: '1' });
+    expect(refused.status).toBe(400);
+    expect((await refused.json()).code).toBe('key_refused');
+    (addAndTry as jest.Mock).mockRejectedValueOnce(new Error(`401 for Bearer ${connection.key}`));
+    const broken = await change({ action: 'add', ...connection, spendingLimit: '1' });
+    expect(broken.status).toBe(500);
+    expect(await broken.text()).not.toContain(connection.key);
+    expect(JSON.stringify(spy.mock.calls)).not.toContain(connection.key);
+    spy.mockRestore();
+  });
+
+  it('types the retries for real checks: a whole number or empty, nothing else', async () => {
+    for (const body of [
+      { action: 'limits' }, { action: 'limits', budget: '1', paidRejectRetries: null },
+      ...[-1, 1.5, '2', 2_147_483_648].map((paidRejectRetries) => ({ action: 'limits', paidRejectRetries })),
+      { action: 'limits', paidRejectRetries: null, fixture: true },
     ]) {
       expect((await post('discover-check', body)).status).toBe(400);
     }
     expect(config.setLimits).not.toHaveBeenCalled();
-    expect((await post('discover-check', { action: 'limits', budget: '0.5', paidRejectRetries: 2 })).status).toBe(200);
-    expect(config.setLimits).toHaveBeenLastCalledWith('discover-check', { budget: '0.5', paidRejectRetries: 2 }, 'admin-1');
-    expect((await post('picture-check', { action: 'limits', budget: null, paidRejectRetries: null })).status).toBe(200);
-    expect(config.setLimits).toHaveBeenLastCalledWith('picture-check', { budget: null, paidRejectRetries: null }, 'admin-1');
+    for (const paidRejectRetries of [2, null]) {
+      expect((await post('discover-check', { action: 'limits', paidRejectRetries })).status).toBe(200);
+      expect(config.setLimits).toHaveBeenLastCalledWith('discover-check', { paidRejectRetries }, 'admin-1');
+    }
   });
 
   it('rejects cross-origin and non-JSON requests before anything is paid for or saved', async () => {
-    const paid = { action: 'try', connectionId: 'conn-1', spendingLimit: '1' };
+    const paid = { action: 'try', connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '1' };
     for (const [headers, status] of [[{ origin: 'https://alien.example.test', 'content-type': 'application/json' }, 403], [{ 'content-type': 'text/plain' }, 415]] as const) {
-      expect((await post('discover-check', paid, headers)).status).toBe(status);
-      expect((await connect({ action: 'test', ...connection }, headers)).status).toBe(status);
+      expect((await change(paid, headers)).status).toBe(status);
+      expect((await connect({ action: 'remove', id: 'conn-1' }, headers)).status).toBe(status);
     }
-    expect(config.validate).not.toHaveBeenCalled();
-    expect(testKey).not.toHaveBeenCalled();
+    expect(tryConnection).not.toHaveBeenCalled();
+    expect(removeConnection).not.toHaveBeenCalled();
   });
 
   it('uses, stops, watches, changes how sure and goes back, as the signed-in super admin', async () => {
@@ -153,40 +186,13 @@ describe('/api/admin/decisions', () => {
 });
 
 describe('/api/admin/decisions/connections', () => {
-  it('lists models, tests a key, adds what was tested and takes it out', async () => {
+  it('lists a company’s models and takes a connected one out, and does nothing else', async () => {
     await connect({ action: 'models', company: 'openrouter' });
     expect(listModels).toHaveBeenCalledWith('openrouter', null);
-    await connect({ action: 'test', ...connection });
-    expect(testKey).toHaveBeenCalledWith(connection, 'admin-1');
-    const added = await connect({ action: 'add', proof: 'p', ...connection });
-    expect(await added.json()).toEqual({ id: 'conn-1' });
-    expect(addConnection).toHaveBeenCalledWith(connection, 'p', 'admin-1');
     await connect({ action: 'remove', id: 'conn-1' });
     expect(removeConnection).toHaveBeenCalledWith('conn-1', 'admin-1');
-  });
-
-  it('refuses an unknown company, a short key and extra fields, and adds nothing without a test', async () => {
-    for (const body of [
-      { action: 'test', ...connection, company: 'openai' }, { action: 'test', ...connection, key: 'short' },
-      { action: 'test', ...connection, line: 'a real line' }, { action: 'add', ...connection }, { action: 'models' },
-    ]) {
+    for (const body of [{ action: 'test', ...connection }, { action: 'add', ...connection }, { action: 'models' }]) {
       expect((await connect(body)).status).toBe(400);
     }
-    expect(testKey).not.toHaveBeenCalled();
-    expect(addConnection).not.toHaveBeenCalled();
-  });
-
-  it('answers with a code, and never lets the key into a reply or a log', async () => {
-    const spy = jest.spyOn(console, 'error').mockImplementation();
-    (testKey as jest.Mock).mockRejectedValueOnce(new ConnectionError('key_refused', 400));
-    const refused = await connect({ action: 'test', ...connection });
-    expect(refused.status).toBe(400);
-    expect((await refused.json()).code).toBe('key_refused');
-    (testKey as jest.Mock).mockRejectedValueOnce(new Error(`401 for Bearer ${connection.key}`));
-    const broken = await connect({ action: 'test', ...connection });
-    expect(broken.status).toBe(500);
-    expect(await broken.text()).not.toContain(connection.key);
-    expect(JSON.stringify(spy.mock.calls)).not.toContain(connection.key);
-    spy.mockRestore();
   });
 });

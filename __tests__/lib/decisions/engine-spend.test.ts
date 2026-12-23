@@ -1,3 +1,4 @@
+import { PAID_RETRIES } from '@/lib/decisions/types';
 /**
  * H1 of the Opus read of #1145: a real route is never called without a typed budget, and a paid answer that was rejected is asked for again
  * only as often as was typed (nothing typed: never). Plus the CodeRabbit finding that content must not go to a route (the first or the fallback)
@@ -226,8 +227,14 @@ describe('H1: an answer that was paid for and rejected is asked for again only a
     return { m, world, outcomes };
   }
 
-  it('nothing typed: one call, then the job is given up (no retry)', async () => {
+  it('nothing typed: the standard two retries, then the job is given up', async () => {
     const { m, world } = await rejected(null);
+    expect(m.calls).toHaveLength(1 + PAID_RETRIES);
+    expect(await world.store.getJob('job-1')).toMatchObject({ status: 'failed' });
+  });
+
+  it('typed zero: one call, then the job is given up', async () => {
+    const { m, world } = await rejected(0);
     expect(m.calls).toHaveLength(1);
     expect(await world.store.getJob('job-1')).toMatchObject({ status: 'failed' });
   });

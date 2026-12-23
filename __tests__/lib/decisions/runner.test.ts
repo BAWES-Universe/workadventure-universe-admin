@@ -250,10 +250,11 @@ describe('H1: a paid answer that was rejected is not asked for again by the retr
     }
   };
 
-  it('with nothing typed, a listing that was paid for and rejected once is left alone, and one never paid for is asked again', async () => {
+  it('with nothing typed, a listing is paid for again up to the standard two retries and then left alone', async () => {
     const { pass, store } = fixtures();
     retry.mockResolvedValueOnce([{ id: 'paid', epoch: 2 }, { id: 'unpaid', epoch: 3 }]);
-    paid(store, 'l:paid', 1);
+    paid(store, 'l:paid', 3);
+    paid(store, 'l:unpaid', 2);
     await pass();
     expect(recheckListing).toHaveBeenCalledTimes(1);
     expect(recheckListing).toHaveBeenCalledWith('unpaid', undefined, { epoch: 3, reason: 'check_unavailable' });
@@ -272,6 +273,7 @@ describe('H1: a paid answer that was rejected is not asked for again by the retr
 
   it('a paid-for rejection in either slot counts, and a log that cannot be read leaves the listing alone', async () => {
     const { pass, store } = fixtures();
+    await store.setSpend('picture-check', { paidRejectRetries: 0 });
     retry.mockResolvedValue([{ id: 'x', epoch: 2 }]);
     store.logs.push({ jobId: 'p', slot: 'picture-check', revisionId: 'r', mode: 'live', subjectRef: 'l:x', verdict: 'wait', reasonCode: 'bad_schema', provider: null, model: null, usage: null, latencyMs: null, errorCode: 'bad_schema', usedFallback: false });
     await pass();
@@ -284,6 +286,7 @@ describe('H1: a paid answer that was rejected is not asked for again by the retr
 
   it('a collection is asked again only when it is not paid out', async () => {
     const { pass, store } = fixtures();
+    await store.setSpend('discover-check', { paidRejectRetries: 0 });
     paid(store, 'c:old', 1);
     await pass();
     const allowed = (recheckCollections as jest.Mock).mock.calls[0][1] as (id: string) => Promise<boolean>;

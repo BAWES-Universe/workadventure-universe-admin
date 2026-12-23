@@ -153,6 +153,6 @@ export const USE_BODY = z.object({
 }).strict();
 
 /** "Use": the models just tried become the ones that decide. Each is the exact one the screen showed. */
-export async function useTried(body: z.infer<typeof USE_BODY>, actorId: string): Promise<void> {
+export async function promoteTried(body: z.infer<typeof USE_BODY>, actorId: string): Promise<void> {
   for (const { slot, revisionId } of body.revisions) await decisionConfig.promote(slot, '', actorId, revisionId);
 }

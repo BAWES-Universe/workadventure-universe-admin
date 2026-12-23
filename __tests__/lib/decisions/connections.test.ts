@@ -42,10 +42,10 @@ it('tests a key with the two made-up lines and nothing else', async () => {
 
 it('says wrong or no answer without repeating the company’s words', async () => {
   const wrong = await testKey(body, 'admin-1', company([0.9, 0.9]) as unknown as typeof fetch);
-  expect(wrong).toEqual({ works: false, right: 1, total: 2, problem: 'wrong_answer', proof: null });
+  expect(wrong).toEqual({ works: false, right: 1, total: 2, problem: 'wrong_answer', proof: null, costMicros: expect.any(Number) });
   const down = jest.fn(async () => new Response(`no access for ${body.key}`, { status: 401 }));
   const silent = await testKey(body, 'admin-1', down as unknown as typeof fetch);
-  expect(silent).toEqual({ works: false, right: 0, total: 2, problem: 'no_answer', proof: null });
+  expect(silent).toEqual({ works: false, right: 0, total: 2, problem: 'no_answer', proof: null, costMicros: expect.any(Number) });
 });
 
 it('adds only what was just tested, by the same person, with the key sealed', async () => {

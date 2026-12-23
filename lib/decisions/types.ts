@@ -105,7 +105,7 @@ export interface DecisionAdapter {
   protocol: Protocol;
   /** What this route was built to read, per modality. Proven by validation, never assumed. */
   capabilities: Partial<Record<Modality, boolean>>;
-  decide(input: DecisionInput, options: { signal: AbortSignal }): Promise<RawAnswer>;
+  decide(input: DecisionInput, options: { signal: AbortSignal; maxCostMicros?: number }): Promise<RawAnswer>;
 }
 
 /** A Universe AI provider (a server provider with no owner), without its key. Keys are read by an adapter, never by the engine. */
