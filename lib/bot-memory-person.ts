@@ -118,7 +118,6 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
   const people = [...new Set(userUuids)];
   await prisma.$transaction(async (tx) => {
     await lockPeople(tx, botId, people);
-    await setApartFormers(tx, botId, people, owner);
     // Taken once the lock is held: a Forget that waited for another one is not older than it
     const now = at ?? new Date();
     // Rows kept as history lose the thing too
@@ -357,18 +356,25 @@ async function freeAsideId(tx: MemoryTx, botId: string, history: string, rowId: 
   return taken ? `${history}-${rowId}` : history;
 }
 
+/** The row under a saved id whose account has another address by now, unless that account is `except`. */
+async function formerRowAt(db: Pick<MemoryTx, 'botsMemory'>, botId: string, userUuid: string, except?: string): Promise<{ id: number; userId: string; updatedAt: Date } | null> {
+  if (!isMadeFromEmail(userUuid)) return null;
+  const row = await db.botsMemory.findUnique({
+    where: { botId_userUuid: { botId, userUuid } },
+    select: { id: true, userId: true, updatedAt: true, user: { select: { email: true, uuid: true } } },
+  });
+  if (!row?.userId || row.userId === except || !row.user || holdsAddress(row.user, userUuid)) return null;
+  return { id: row.id, userId: row.userId, updatedAt: row.updatedAt };
+}
+
 /**
  * The row under a saved id names an account whose address is no longer that one. Whoever saves or forgets under it now must
  * not write over that account's memory, so the row is set aside first, with what was forgotten in it. `except` is the account
  * that is forgetting: its own row stays, so its Forget reaches it.
  */
 async function setApartFormer(tx: MemoryTx, botId: string, userUuid: string, except?: string): Promise<void> {
-  if (!isMadeFromEmail(userUuid)) return;
-  const row = await tx.botsMemory.findUnique({
-    where: { botId_userUuid: { botId, userUuid } },
-    select: { id: true, userId: true, updatedAt: true, user: { select: { email: true, uuid: true } } },
-  });
-  if (!row?.userId || row.userId === except || !row.user || holdsAddress(row.user, userUuid)) return;
+  const row = await formerRowAt(tx, botId, userUuid, except);
+  if (!row) return;
   const to = await freeAsideId(tx, botId, apartIdOf(userUuid, row.userId)!, row.id);
   await tx.botsMemory.update({ where: { id: row.id }, data: { userUuid: to, updatedAt: row.updatedAt } });
   await moveItemForgets(tx, botId, userUuid, to, false);
@@ -379,13 +385,30 @@ async function setApartFormers(tx: MemoryTx, botId: string, userUuids: string[],
 }
 
 /**
- * A bot server that restored an account's memory before that account changed its address still holds it under the id made
- * from the old one, and saves it back with that account on it. It is not written, or whoever has the address now would be
- * shown it: the old row is set aside, and a whole Forget has the bot server drop what it holds and start clean.
+ * A bot server restoring a Brick starts from rows that are each their address's own: a former account's row is set aside
+ * first. So a save that meets one later comes from a copy made before the address changed (see forgetFormerHolders).
+ */
+export async function setFormerRowsApart(botId: string): Promise<void> {
+  const rows = await prisma.botsMemory.findMany({ where: { botId, userUuid: { startsWith: 'unverified-' }, userId: { not: null } }, select: { userUuid: true, user: { select: { email: true, uuid: true } } } });
+  for (const { userUuid, user } of rows) {
+    if (!user || holdsAddress(user, userUuid)) continue;
+    await prisma.$transaction(async (tx) => {
+      await lockPeople(tx, botId, [userUuid]);
+      await setApartFormer(tx, botId, userUuid);
+    });
+  }
+}
+
+/**
+ * A bot server that holds an account's memory from before that account changed its address still saves it under the id made
+ * from the old one: with that account on it where it came from a restore, with none where the Brick met them after its last
+ * start. It is not written, or whoever has the address now would be shown it: the old row is set aside, and a whole Forget
+ * has the bot server drop what it holds and start clean.
  */
 export async function forgetFormerHolders(botId: string, saves: { userId?: unknown; userUuid: string }[]): Promise<void> {
   for (const { userId, userUuid } of saves) {
-    if (typeof userId !== 'string' || !userId || (await mayNameAccount(userId, userUuid))) continue;
+    const namesFormer = typeof userId === 'string' && userId !== '' && !(await mayNameAccount(userId, userUuid));
+    if (!namesFormer && !(await formerRowAt(prisma, botId, userUuid))) continue;
     await prisma.$transaction(async (tx) => {
       if (await purgedUnderLock(tx, botId)) return;
       await lockPeople(tx, botId, [userUuid]);

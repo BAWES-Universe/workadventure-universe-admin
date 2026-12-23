@@ -613,8 +613,9 @@ run('what a bot remembers about a person (real database)', () => {
     await his();
     const answer = await readSaved(asCurrentBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
     expect(((await answer.json()) as { memories: { userUuid: string }[] }).memories.map((memory) => memory.userUuid)).not.toContain(saved);
-    // Only the restore leaves it where it is; the save below sets it apart
-    expect((await rows(melodyId, saved))?.userId).toBe(people.omar.id);
+    // The restore sets it apart, so the bot server starts from rows that are each their address's own
+    expect(await rows(melodyId, saved)).toBeNull();
+    expect(JSON.stringify((await rows(melodyId, apart))?.memories)).toContain(COFFEE);
 
     // A bot server that restored his row before still holds his memory, and sends it back with his account: nothing of it is
     // written, his row is set aside, and the bot server is told at once to drop what it holds
@@ -658,8 +659,9 @@ run('what a bot remembers about a person (real database)', () => {
     const kept = async () => JSON.stringify((await rows(melodyId, apart))?.memories);
     const dropped = () => prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: saved } });
 
-    // Said in the chat, before Sara has ever been saved
+    // Said in the chat by whoever has the address now, after the bot server's restore and before Sara has ever been saved
     await his();
+    await readSaved(asBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
     await forgetByKey(asBotServer(`/api/bots/memory/${melodyId}/items`, { userUuid: saved, itemKey: memoryItemKey('pref', null, COFFEE), kind: 'pref' }), params(melodyId));
     expect(await kept()).toContain(COFFEE);
 
@@ -682,6 +684,45 @@ run('what a bot remembers about a person (real database)', () => {
     await his();
     await forgetMine(as('omar', `/api/bots/${melodyId}/my-memory/forget`, { everything: true }), params(melodyId));
     expect(await prisma.botsMemory.count({ where: { botId: melodyId, userId: people.omar.id, userUuid: { in: [saved, apart] } } })).toBe(0);
+  });
+
+  it('does not write what a copy with no account holds of a former account, and writes the first save after a restore', async () => {
+    const email = `unnamed-move-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const apart = `${saved.replace('unverified-', 'apart-')}-${people.omar.id}`;
+    const secret = { personalInfo: { name: 'Omar', preferences: ['kept-to-himself'], facts: [], lastInfoUpdate: 1 } };
+    const his = async () => {
+      await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
+      await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: { in: [saved, apart] } } });
+      await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: secret } });
+    };
+    // The Brick met him after its last start, so its copy names nobody
+    for (const userUuid of [email, saved]) {
+      await his();
+      await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid, isGuest: false, memories: secret }] }), params(melodyId));
+      await settle();
+      expect(await rows(melodyId, saved)).toBeNull();
+      expect((await rows(melodyId, apart))?.memories).toEqual(secret);
+      expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(1);
+    }
+    // After a restore there is no such row left, and whoever has the address now is written from the first save
+    await his();
+    await readSaved(asBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
+    await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: saved, isGuest: false, memories: memoryOf() }] }), params(melodyId));
+    await settle();
+    expect((await rows(melodyId, saved))?.userId).toBeNull();
+    expect((await rows(melodyId, apart))?.memories).toEqual(secret);
+    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(0);
+  });
+
+  it('takes a "forget that" from a chat opened before the address changed out of the former account’s row', async () => {
+    const saved = storedPlayerId(`gone-${tag}@example.test`);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: memoryOf() } });
+    const itemKey = memoryItemKey('pref', null, COFFEE);
+    await forgetByKey(asBotServer(`/api/bots/memory/${melodyId}/items`, { userUuid: saved, itemKey, kind: 'pref' }), params(melodyId));
+    expect(JSON.stringify((await rows(melodyId, saved))?.memories)).not.toContain(COFFEE);
+    expect((await rows(melodyId, saved))?.userId).toBe(people.omar.id);
+    expect(await prisma.botMemoryItemForget.count({ where: { botId: melodyId, userUuid: saved, itemKey } })).toBe(1);
   });
 
   it('leaves a row under a saved id with the account that still has the address', async () => {

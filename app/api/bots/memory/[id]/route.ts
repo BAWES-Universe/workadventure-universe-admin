@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { adoptEmailRows, botServerAsker, forgetFormerHolders, holdsAddress, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { adoptEmailRows, botServerAsker, forgetFormerHolders, holdsAddress, sameAccount, saveMemoryRow, setFormerRowsApart, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
 import { isMadeFromEmail, isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
@@ -59,6 +59,8 @@ export async function GET(
     }
     // A restore that fails would have the bot server start everybody afresh, so this one answers from what is there
     if (isServiceToken) await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
+    // The row of an account that has another address by now is set aside; one that could not be is still left out below
+    if (isServiceToken) await setFormerRowsApart(botId).catch((error: unknown) => console.error('Error setting a former account’s memory aside:', error instanceof Error ? error.message : 'unknown'));
 
     const rows = await prisma.botsMemory.findMany({
       where,
