@@ -10,6 +10,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { startOfMonth } from '@/lib/ai-keys';
 import { claimVoiceKeyTry, reportVoiceKeyCall } from '@/lib/voice-key-health';
+import { forgetRefusedRuns, REFUSED_IN_A_ROW_TO_DOWN } from '@/lib/ai-key-health';
 import { voiceProviderTable, type ProviderRow } from '../helpers/voice-provider-rows';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
@@ -46,6 +47,9 @@ const row = (changes: ProviderRow = {}): ProviderRow => ({
   failedRecognition: 0,
   failedSpeech: 0,
   healthCheckedAt: null,
+  apiKeyEncrypted: 'enc',
+  endpoint: null,
+  region: null,
   lends: [],
   ...changes,
 });
@@ -62,6 +66,7 @@ const THEN = at(0);
 
 beforeEach(() => {
   process.env.BOT_SERVICE_TOKEN = 'service-secret';
+  forgetRefusedRuns();
   rows = [row(), row({ id: 'server', ownerId: null })];
   usage = new Map();
   usageUpsert.mockClear();
@@ -92,8 +97,14 @@ describe('what the bot server reports', () => {
     expect(rows[1].downSince).toBeNull();
   });
 
+  // What the bot server really sends for a failed call names the bot
+  it('takes a failed report that names the bot', async () => {
+    const response = await call({ ok: false, status: 401, rejected: true, botId: 'b1' });
+    expect(response.status).toBe(200);
+    expect(rows[0]).toMatchObject({ downReason: 'rejected' });
+  });
+
   it.each([
-    [402, 'credit'],
     [401, 'rejected'],
   ])('marks a key Down at once for a %s, with the reason', async (status, reason) => {
     const response = await call({ ok: false, status });
@@ -103,12 +114,8 @@ describe('what the bot server reports', () => {
     expect(rows[0].downSince).toBeInstanceOf(Date);
   });
 
-  describe('a 403, which may be about the words of one call', () => {
+  describe('a 402 or 403, which may be about the words of one call', () => {
     const asked = (status: number) => jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('{}', { status }));
-    beforeEach(() => {
-      rows[0] = row({ apiKeyEncrypted: 'enc' });
-    });
-
     it('leaves the key Working, and counts nothing, when its company still takes the key', async () => {
       const fetched = asked(200);
       expect(await (await call({ ok: false, status: 403, rejected: true })).json()).toMatchObject({ status: 'working' });
@@ -133,6 +140,38 @@ describe('what the bot server reports', () => {
       expect(fetched).toHaveBeenCalledTimes(1);
       await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(6));
       expect(fetched).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      [403, 'errors'],
+      [402, 'credit'],
+    ])('marks the key Down after several %ss in a row that the free call did not explain, as "%s"', async (status, reason) => {
+      asked(200);
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await reportVoiceKeyCall('k1', 'speech', { ok: false, status }, at(n));
+      expect(rows[0].downSince).toBeNull();
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status }, at(9));
+      expect(rows[0]).toMatchObject({ downReason: reason, downPart: 'speech' });
+    });
+
+    it('starts the run again when that job works, not when only the other job does', async () => {
+      asked(200);
+      const refuse = () => reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await refuse();
+      await call({ ok: true }, 'speech');
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await refuse();
+      await call({ ok: true }, 'recognition');
+      expect(rows[0].downSince).toBeNull();
+      await refuse();
+      expect(rows[0].downSince).toBeInstanceOf(Date);
+    });
+
+    it('does not mark a key Down for what the company said about the key it replaced', async () => {
+      jest.spyOn(global, 'fetch').mockImplementation(async () => {
+        rows[0].apiKeyEncrypted = 'enc-new';
+        return new Response('{}', { status: 401 });
+      });
+      await call({ ok: false, status: 403 });
+      expect(rows[0].downSince).toBeNull();
     });
 
     it('only restarts the wait of a key that is already Down', async () => {
@@ -240,8 +279,9 @@ describe('voice replies this month', () => {
     await call({ ok: true, botId: 'b1' }, 'recognition');
     await call({ ok: false, status: 500 });
     expect((await call({ ok: true, botId: 'b1' }, 'speech', 'server')).status).toBe(404);
+    // A failed call names the bot too, and is not a reply
+    expect((await call({ ok: false, botId: 'b1' })).status).toBe(200);
     expect(usage.size).toBe(0);
-    expect((await call({ ok: false, botId: 'b1' })).status).toBe(400);
   });
 
   it('still brings a Down key back, and does not fail the report when the bot is gone', async () => {

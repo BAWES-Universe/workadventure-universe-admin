@@ -3,7 +3,7 @@ import { startOfMonth } from '@/lib/ai-keys';
 import { decryptApiKey } from '@/lib/encryption';
 import { checkVoiceKeyWithCompany } from '@/lib/voice-key-check';
 import { isOwnSpeechAdapter, loadOwnSpeechServer } from '@/lib/voice-own-server';
-import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, judgeFailedReply, type DownReason, type ReplyVerdict } from '@/lib/ai-key-health';
+import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, clearRefused, countRefused, judgeFailedReply, type DownReason, type ReplyVerdict } from '@/lib/ai-key-health';
 
 /**
  * Is a person's voice key working (#749), and what do its bots do while it isn't: they carry on in text until it is back (the
@@ -11,8 +11,9 @@ import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, judgeFailedReply, type DownReason, 
  * (lib/ai-key-health.ts): a key the provider rejects, or that is out of credit or has lost its model, is Down at once; other
  * failed calls count and two in a row mark it Down. A Down key is tried again at most every 5 minutes, and only when a bot
  * needs it: the bot server's next spoken turn is the try (lib/bot-voice.ts hands out one at a time), and it switches back as
- * soon as a call works. A 403 can be about the words of that one call, so Orbit asks the company about the key first, with
- * the free call used when it was added: nothing is heard or spoken. That is the only call Orbit makes to a provider here.
+ * soon as a call works. A 402 or 403 can be about the words of that one call, so Orbit asks the company about the key first,
+ * with the free call used when it was added: nothing is heard or spoken. That is the only call Orbit makes to a provider here.
+ * The free call can't show everything, so several such refusals of one job in a row also mark the key Down.
  * Server providers are never touched: they have no owner and no health.
  */
 export type { DownReason };
@@ -58,16 +59,21 @@ async function countVoiceReply(providerId: string, botId: string, now: Date) {
   }
 }
 
-/** Marks a Working key Down, once. `part` is the job whose calls failed, null when the provider turned the whole key away. */
-async function markDown(id: string, reason: DownReason, part: VoicePart | null, now: Date) {
+type SavedKey = { adapter: string; apiKeyEncrypted: string | null; endpoint: string | null; region: string | null };
+
+/**
+ * Marks a Working key Down, once. `part` is the job whose calls failed, null when the provider turned the whole key away.
+ * `asRead` limits it to the key as it was asked about: one replaced meanwhile is not marked for the old one.
+ */
+async function markDown(id: string, reason: DownReason, part: VoicePart | null, now: Date, asRead: Partial<SavedKey> = {}) {
   await prisma.voiceProvider.updateMany({
-    where: { ...personal(id), downSince: null },
+    where: { ...personal(id), ...asRead, downSince: null },
     data: { downSince: now, downReason: reason, downPart: part, failedRecognition: 0, failedSpeech: 0, healthCheckedAt: now },
   });
 }
 
 /** Whether the company (or the person's own speech server) turns the saved key away. No answer, or any other answer, is not a no. */
-async function turnedAway(row: { adapter: string; apiKeyEncrypted: string | null; endpoint: string | null; region: string | null }): Promise<boolean> {
+async function turnedAway(row: SavedKey): Promise<boolean> {
   let apiKey = '';
   try {
     if (row.apiKeyEncrypted) apiKey = decryptApiKey(row.apiKeyEncrypted);
@@ -80,22 +86,20 @@ async function turnedAway(row: { adapter: string; apiKeyEncrypted: string | null
   return !checked.ok && checked.reason === 'refused';
 }
 
+const voiceRun = (id: string, part: VoicePart, row: Pick<SavedKey, 'apiKeyEncrypted'>) => `voice:${id}:${part}:${row.apiKeyEncrypted}`;
+
 /**
- * A call answered 403, which may be about the words that were to be spoken or heard: a Working key is checked and goes Down only
- * if it is turned away, at most one check in RECHECK_MS. A Down key's try that got a 403 just starts its wait again.
+ * A Working key's call answered 402 or 403, which may be about the words that were to be spoken or heard. The key is asked about,
+ * at most once in RECHECK_MS, and goes Down if it is turned away. Otherwise the refusal counts toward a run for this job.
  */
-async function checkForbiddenVoiceKey(id: string, part: VoicePart, downSince: Date | null, now: Date) {
-  if (downSince) {
-    await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: { not: null }, OR: [{ downPart: null }, { downPart: part }] }, data: { healthCheckedAt: now } });
-    return;
-  }
+async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, status: number, now: Date) {
+  const asRead = { apiKeyEncrypted: row.apiKeyEncrypted, endpoint: row.endpoint, region: row.region };
   const claimed = await prisma.voiceProvider.updateMany({
     where: { ...personal(id), downSince: null, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
     data: { healthCheckedAt: now },
   });
-  if (claimed.count === 0) return;
-  const row = await prisma.voiceProvider.findFirst({ where: personal(id), select: { adapter: true, apiKeyEncrypted: true, endpoint: true, region: true } });
-  if (row && (await turnedAway(row))) await markDown(id, 'rejected', null, now);
+  if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, asRead);
+  else if (countRefused(voiceRun(id, part, row))) await markDown(id, status === 402 ? 'credit' : 'errors', part, now, asRead);
 }
 
 /**
@@ -103,9 +107,10 @@ async function checkForbiddenVoiceKey(id: string, part: VoicePart, downSince: Da
  * now, or null when it is not a person's key.
  */
 export async function reportVoiceKeyCall(id: string, part: VoicePart, outcome: VoiceCallOutcome, now = new Date()): Promise<VoiceKeyHealth | null> {
-  const key = await prisma.voiceProvider.findFirst({ where: personal(id), select: { id: true, downSince: true, downPart: true } });
+  const key = await prisma.voiceProvider.findFirst({ where: personal(id), select: { id: true, downSince: true, downPart: true, adapter: true, apiKeyEncrypted: true, endpoint: true, region: true } });
   if (!key) return null;
   if (outcome.ok) {
+    clearRefused(voiceRun(id, part, key));
     if (part === 'speech' && outcome.botId) await countVoiceReply(id, outcome.botId, now);
     if (key.downSince) {
       // A Down key is Working again when the job that failed works; a key the provider turned away whole, when any job does
@@ -119,8 +124,11 @@ export async function reportVoiceKeyCall(id: string, part: VoicePart, outcome: V
       // Only this job's failures in a row are over
       await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: null, [counter(part)]: { gt: 0 } }, data: { [counter(part)]: 0 } });
     }
-  } else if (outcome.status === 403) {
-    await checkForbiddenVoiceKey(id, part, key.downSince, now);
+  } else if (!key.downSince && (outcome.status === 402 || outcome.status === 403)) {
+    await checkRefusedCall(id, part, key, outcome.status, now);
+  } else if (key.downSince && outcome.status === 403) {
+    // A Down key's try that got a 403 only starts its wait again
+    await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: { not: null }, OR: [{ downPart: null }, { downPart: part }] }, data: { healthCheckedAt: now } });
   } else {
     // A speech call's 404 is the voice that bot named (the voice is chosen per bot), not the key: it never takes the key Down
     const verdict: ReplyVerdict = part === 'speech' && outcome.status === 404 && !outcome.rejected ? { counts: false } : judgeFailedReply(outcome.status, outcome.rejected);

@@ -40,9 +40,36 @@ export type DownReason = 'stopped' | 'rejected' | 'errors' | 'credit' | 'model';
  *     schema), not the key, so nothing is counted;
  *   - everything else (5xx, 408, 429, no answer): counts, and two in a row mark the key Down.
  * A 402 or 403 can be about the one message that was sent, so neither a text reply nor a voice call takes a key Down for
- * it on its own: the key is checked first (`recordReply`, lib/voice-key-health.ts for a voice 403).
+ * it on its own: the key is checked first (`recordReply`, lib/voice-key-health.ts), and goes Down when the check agrees, or
+ * after `REFUSED_IN_A_ROW_TO_DOWN` that pass it.
  */
 export type ReplyVerdict = { counts: false } | { counts: true; down?: DownReason };
+
+/**
+ * A call can pass the key check and still be refused because of the key: a 402 on a key too low on credit for a real reply, or a
+ * voice job the key may not do while the company's free call takes it. This many in a row, with no working call between, mark the
+ * key Down (Envoy's default for consecutive errors). Kept in memory: a restart starts the count again.
+ */
+export const REFUSED_IN_A_ROW_TO_DOWN = 5;
+const refusedRuns = new Map<string, number>();
+const RUNS_KEPT = 1000;
+
+/** One more refused in this run. True when the run is long enough, and the run then starts again. */
+export function countRefused(run: string): boolean {
+  const count = (refusedRuns.get(run) ?? 0) + 1;
+  // Moved to the end, so the run forgotten first is the one quiet longest
+  refusedRuns.delete(run);
+  if (count >= REFUSED_IN_A_ROW_TO_DOWN) return true;
+  refusedRuns.set(run, count);
+  if (refusedRuns.size > RUNS_KEPT) refusedRuns.delete(refusedRuns.keys().next().value as string);
+  return false;
+}
+
+export const clearRefused = (run: string) => void refusedRuns.delete(run);
+export const forgetRefusedRuns = () => refusedRuns.clear();
+
+/** A text key's run: by its saved secret too, so a key that is replaced starts again. */
+const textRun = (key: Pick<KeyRow, 'providerId' | 'apiKeyEncrypted'>) => `text:${key.providerId}:${key.apiKeyEncrypted}`;
 
 export function judgeFailedReply(status: number | undefined, rejected = false): ReplyVerdict {
   if (rejected || status === 401 || status === 403) return { counts: true, down: 'rejected' };
@@ -387,6 +414,7 @@ export async function recordReply(
   // Already Down: replies are not going through this key now, so a report says nothing new
   if (key.downSince) return;
   if (outcome.ok) {
+    clearRefused(textRun(key));
     if (key.failedReplies > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0 } });
     // One reply that works is the proof the model takes that Brick's requests: it leaves the run, the others stay. A reply of a Brick that was
     // never refused changes nothing (the statement finds no entry). A passing check does not do this (the tiny request it sends is the one that passed all along).
@@ -406,6 +434,8 @@ export async function recordReply(
     await checkAfterReply(key);
     // The check left the key Working, so a 403 is that Brick's request turned down (written only while the key is Working)
     if (outcome.status === 403) await noteRefusal(key, botId, model, assignment);
+    // A key low on credit can pass the short check while its real replies keep getting a 402 (a no-op if the check marked it Down)
+    else if (countRefused(textRun(key))) await markDown(key, 'credit');
     return;
   }
   const verdict = judgeFailedReply(outcome.status, outcome.rejected === true);

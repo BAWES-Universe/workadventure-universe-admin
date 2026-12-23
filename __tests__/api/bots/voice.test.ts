@@ -15,6 +15,7 @@ import { lendAccess } from '@/lib/ai-key-lend';
 import { prisma } from '@/lib/db';
 import { effectiveBotVoice } from '@/lib/bot-voice';
 import { POST as reportKeyCall } from '@/app/api/voice/providers/[id]/health/route';
+import { REFUSED_IN_A_ROW_TO_DOWN } from '@/lib/ai-key-health';
 import { GET as getCredentials } from '@/app/api/voice/providers/[id]/credentials/route';
 import { matches, applyData } from '../../helpers/voice-provider-rows';
 
@@ -92,6 +93,8 @@ const provider = (changes: Row = {}): Row => ({
   speech: false,
   enabled: true,
   apiKeyEncrypted: 'iv:tag:data',
+  endpoint: null,
+  region: null,
   models: [{ id: 'nova', kind: 'recognition' }],
   ...changes,
 });
@@ -102,6 +105,8 @@ const voice = (changes: Row = {}): Row => ({
   speech: true,
   enabled: true,
   apiKeyEncrypted: 'iv:tag:data',
+  endpoint: null,
+  region: null,
   models: [{ id: 'v4', kind: 'speech' }],
   ...changes,
 });
@@ -503,8 +508,10 @@ describe('a bot whose key stopped working', () => {
   afterEach(() => jest.useRealTimers());
 
   it('replies in text, with since when and why, and keeps voice turned on', async () => {
+    // The company still takes the key: a 402 marks it Down only after several in a row
+    jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
     expect(await active()).toMatchObject({ speaks: true, down: null });
-    await report('mouth', { part: 'speech', ok: false, status: 402 });
+    for (let n = 0; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await report('mouth', { part: 'speech', ok: false, status: 402 });
     expect(await active()).toMatchObject({ speaks: false, reason: 'key-down', profile: null, down: { since: NOW.toISOString(), reason: 'credit' } });
     expect(bot.voiceEnabled).toBe(true);
     expect(bot.voiceRevision).toBe(1);

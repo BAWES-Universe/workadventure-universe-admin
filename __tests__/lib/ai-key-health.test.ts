@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
-import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, type KeyRow } from '@/lib/ai-key-health';
+import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, forgetRefusedRuns, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
@@ -27,6 +27,7 @@ const checked = (key: KeyRow) => ({ providerId: key.providerId, endpoint: key.en
 const downNow = (key: KeyRow, over: Partial<KeyRow> = {}): KeyRow => ({ ...key, downSince: new Date('2026-10-19T12:00:00Z'), ...over });
 
 beforeEach(() => {
+  forgetRefusedRuns();
   for (const fn of [...Object.values(db), notice, clear, probe, chat]) fn.mockReset();
   db.updateMany.mockResolvedValue({ count: 1 });
   // The key as it is saved now: the one each test checked, unless a test says it was edited meanwhile
@@ -460,6 +461,28 @@ describe('recordReply', () => {
       await recordReply('key-1', { ok: false, status: 402 });
       expect(downWrites()).toHaveLength(0);
       expect(db.update).not.toHaveBeenCalled();
+    });
+
+    it('marks the key Down as "credit" after several 402s in a row that the short check passed', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
+      expect(downWrites()).toHaveLength(0);
+      await recordReply('key-1', { ok: false, status: 402 });
+      expect(downWrites()).toHaveLength(1);
+      expect(downWrites()[0][0].data).toMatchObject({ downReason: 'credit' });
+    });
+
+    it('starts that run again when a reply works, and never runs up one for 403s', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
+      await recordReply('key-1', { ok: true });
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
+      for (let n = 0; n <= REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', forbidden);
+      expect(downWrites()).toHaveLength(0);
     });
 
     it.each(['unreachable', 'busy', 'other'])('does not take the key Down on one check that came to nothing ("%s")', async (reason) => {
