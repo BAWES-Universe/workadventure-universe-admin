@@ -1377,18 +1377,17 @@ run('a Brick’s computer, in a real database', () => {
       expect((await currentEnvelope(NOW)).reservedMicros).toBe(0);
     });
 
-    it('brings a broken computer back from its last saved copy and says which day that was; nothing is made again', async () => {
+    it('wakes a broken computer as it is: nothing is made again, and nothing says its files came from an earlier day', async () => {
       const sara = await person('sara');
       await giveComputer(sara.brickId, sara.id);
       const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
       if (!a.ok) throw new Error('no');
       await finishJob(a.job.id, 'done', minutes(1));
-      const savedAt = (await computerView(sara.brickId, sara.id))?.files.savedAt;
       provider.failNext.wake = true;
       expect(await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(2))).toEqual({ ok: false, reason: 'broken_start' });
       expect((await computerView(sara.brickId, sara.id))?.machine).toBe('broken');
       const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
-      expect(again.ok && again.restoredFrom).toEqual(savedAt);
+      expect(again.ok && again.restoredFrom).toBeNull();
       expect(provider.calls.filter((call) => call.name === 'create')).toHaveLength(1);
     });
   });
@@ -1455,7 +1454,7 @@ run('a Brick’s computer, in a real database', () => {
       const { sara, used, skipped } = await brokenOnOlder();
       const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
       expect(again.ok).toBe(true);
-      // The wake from broken says which day its files are from (the last saved copy's) and no longer says the return was on an older copy
+      // The wake from broken no longer says the return was on an older copy
       expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false });
       expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
       const saveBegan = new Date(Date.now() + 60_000);

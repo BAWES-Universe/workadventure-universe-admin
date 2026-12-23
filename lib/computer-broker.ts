@@ -795,9 +795,9 @@ export type Brought =
    * `ready`: the copies that are on the computer (name, and where from the home folder). `pending`: the files still to copy: the runner makes a link for each from `store` and asks again with the links.
    * `copying`: the names of files whose copy is running right now (a copy is claimed by one request only: asking again without links tells how it is going, and never starts a second copy).
    */
-  | { ok: true; ready: Array<{ name: string; path: string }>; pending: Array<{ id: string; name: string; bytes: number; store: { bucket: string; fileId: string } | { url: string } | null }>; copying: string[]; cleanup?: 'incomplete' }
+  | { ok: true; ready: Array<{ name: string; path: string }>; pending: Array<{ id: string; name: string; bytes: number; store: { bucket: string; fileId: string } | { url: string } | null; added?: true }>; copying: string[]; cleanup?: 'incomplete' }
   /** A file could not be put on the computer: the job cannot go on as asked. `file` is its name (for the person's words), `why` says which kind of trouble. Nothing else of the file is told. */
-  | { ok: false; reason: 'file_failed'; file: string; why: CopyFailure }
+  | { ok: false; reason: 'file_failed'; file: string; why: CopyFailure; /** The file was given to the job after it was made: the job goes on without it. */ added?: true }
   | NotLive;
 
 /** The chat file's row, read in the same statement as the copy and its job (see `judgeSnapshotFile`): a file removed, or no longer the person's, after the file's own look is seen by the statement that gates the path. */
@@ -829,7 +829,8 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   await prisma.computerJobInput.updateMany({ where: { jobId, state: 'copying', copyingAt: { lt: new Date(now.getTime() - COPY_STALE_MS) } }, data: { state: 'pending', copyingAt: null, claimId: null } });
   const rows = await prisma.computerJobInput.findMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } }, orderBy: { createdAt: 'asc' } });
   // A copy that failed before (its answer was lost, or the runner asks again) is answered as it was: the file was never copied, and nothing says it was
-  const failedBefore = rows.find((row) => row.state === 'failed');
+  // (A file added later was answered when its copy failed, and the job goes on without it: it is not answered again)
+  const failedBefore = rows.find((row) => row.state === 'failed' && !row.added);
   if (failedBefore) return { ok: false, reason: 'file_failed', file: failedBefore.name, why: (failedBefore.failWhy as CopyFailure | null) ?? 'machine' };
   const markFailed = async (id: string, from: string[], why: CopyFailure) => prisma.computerJobInput.updateMany({ where: { id, state: { in: from } }, data: { state: 'failed', failWhy: why, copyingAt: null, claimId: null } });
   // Every copy already on the machine is still the person's own file, and still there: a file removed (or forgotten) since is taken off the machine and the job cannot go on with it
@@ -898,16 +899,17 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     return now_.job.generation !== live.job.generation ? { ok: false, reason: 'not_running' } : null;
   };
   for (const row of rows.filter((candidate) => candidate.state === 'pending')) {
+    const notCopied = (why: CopyFailure): Brought => ({ ok: false, reason: 'file_failed', file: row.name, why, ...(row.added ? { added: true as const } : {}) });
     // The file is looked at again here, from Orbit's own record: removed since, or no longer this person's, it is not copied
     const checked = await checkFileById(job.botId, job.personId, row.botFileId, now);
     if (!checked.ok) {
       const why: CopyFailure = checked.reason === 'file_gone' ? 'gone' : 'not_yours';
       await markFailed(row.id, ['pending'], why);
-      return { ok: false, reason: 'file_failed', file: row.name, why };
+      return notCopied(why);
     }
     const link = input.links?.[row.id];
     if (input.links === undefined) {
-      pending.push({ id: row.id, name: row.name, bytes: row.bytes, store: checked.file.store });
+      pending.push({ id: row.id, name: row.name, bytes: row.bytes, store: checked.file.store, ...(row.added ? { added: true as const } : {}) });
       continue;
     }
     // Where the row stands now, for a request that does not own it: copied is ready, failed is the failure, anything else is a copy under way (told as such; the next ask finds it done)
@@ -921,19 +923,20 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
           await markFailed(row.id, ['copied'], why);
           await takeOff();
           return { ok: false, reason: 'file_failed', file: row.name, why };
+
         }
         // ...and only for a job that is still in the same hands as when this ask began (the copy stays for a fresh ask), decided after the file's look
         const changed = await copiesStillGood([row.id]);
         if (changed) return changed;
         ready.push({ name: row.name, path: copiedPath(jobId, row.name) });
-      } else if (now_?.state === 'failed') return { ok: false, reason: 'file_failed', file: row.name, why: (now_.failWhy as CopyFailure | null) ?? 'machine' };
+      } else if (now_?.state === 'failed') return notCopied((now_.failWhy as CopyFailure | null) ?? 'machine');
       else copying.push(row.name);
       return null;
     };
     if (!linkOk(link)) {
       // A bad link fails a row that is still `pending` and nothing else: a copy another request began is its own to settle
       const failed = await markFailed(row.id, ['pending'], 'link');
-      if (failed.count > 0) return { ok: false, reason: 'file_failed', file: row.name, why: 'link' };
+      if (failed.count > 0) return notCopied('link');
       const other = await standing();
       if (other) return other;
       continue;
@@ -994,7 +997,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       const taken = await interrupted();
       if (taken) return taken;
       const lost = await settle({ state: 'failed', failWhy: 'machine' }, 'copying');
-      if (lost.count > 0) return { ok: false, reason: 'file_failed', file: row.name, why: 'machine' };
+      if (lost.count > 0) return notCopied('machine');
       const other = await standing();
       if (other) return other;
       continue;
@@ -1006,7 +1009,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       if (taken) return taken;
       const why = failureOfExit(code);
       const done = await settle({ state: 'failed', failWhy: why }, 'copying');
-      if (done.count > 0) return { ok: false, reason: 'file_failed', file: row.name, why };
+      if (done.count > 0) return notCopied(why);
       const other = await standing();
       if (other) return other;
       continue;
@@ -1032,6 +1035,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       const why: CopyFailure = after.reason === 'file_gone' ? 'gone' : 'not_yours';
       await markFailed(row.id, ['copied'], why);
       await takeOff();
+      // The person removed it: the folder is taken off, so this ends the job like any file of theirs that is gone
       return { ok: false, reason: 'file_failed', file: row.name, why };
     }
     // The job ended while this copy ran, or it is no longer Brick's to act on
@@ -1067,6 +1071,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       const why: CopyFailure = lastLook.reason === 'file_gone' ? 'gone' : 'not_yours';
       await markFailed(row.id, ['copied'], why);
       await takeOff();
+      // The person removed it: the folder is taken off, so this ends the job like any file of theirs that is gone
       return { ok: false, reason: 'file_failed', file: row.name, why };
     }
     ready.push({ name: row.name, path: copiedPath(jobId, row.name) });

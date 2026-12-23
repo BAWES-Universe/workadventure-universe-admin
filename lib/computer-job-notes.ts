@@ -56,13 +56,13 @@ type Decided =
  * The person (the Brick's owner) tells one job of that Brick something new. See the file's comment for what it does in each state. Answers the
  * computer view as it stands after, and the note's number and where it goes next.
  */
-export async function addJobNote(botId: string, ownerId: string, jobId: string, text: string, now: Date = new Date(), command?: Command): Promise<Noted> {
+export async function addJobNote(botId: string, ownerId: string, jobId: string, text: string, now: Date = new Date(), command?: Command, /** A chat file of theirs that goes with these words, as Orbit's own record of it (the caller checked it: lib/computer-job-files). */ file?: { id: string; name: string; bytes: number }): Promise<Noted> {
   const job = await ownersJob(botId, ownerId, jobId);
   if (!job) return { ok: false, reason: 'not_found' };
   const words = text.trim();
   if (!words) return { ok: false, reason: 'empty' };
   const kept = Array.from(words).slice(0, NOTE_MAX).join('');
-  const under = command ? { command, row: commandRow(botId, ownerId, jobId, 'note', { text: kept }) } : null;
+  const under = command ? { command, row: commandRow(botId, ownerId, jobId, 'note', { text: kept, ...(file ? { file: file.id } : {}) }) } : null;
   if (under) {
     const seen = await seenCommand(under.command, under.row);
     if (seen) return notedOf(botId, ownerId, seen, now);
@@ -77,6 +77,8 @@ export async function addJobNote(botId: string, ownerId: string, jobId: string, 
         if (!('fresh' in claimed)) return { kind: 'seen' as const, seen: claimed };
       }
       const out = await noteIn(tx, jobId, row, kept, now);
+      // With the note, in the same commit: the job is never told about a file it was not given, nor given one it is not told about
+      if (file && out.kind === 'kept') await giveFileIn(tx, jobId, file);
       if (under) await keepOutcome(tx, under.command, out.kind === 'kept' ? { ok: true, note: { seq: out.seq, delivery: out.delivery } } : { ok: false, reason: out.kind }, { turnResponseId: out.kind === 'kept' ? (out.cancel?.responseId ?? null) : null });
       return out;
     },
@@ -135,6 +137,13 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
       }
       if (row.status === 'waiting') return { kind: 'kept' as const, seq, delivery: 'after_hand_back' as const, cancel: null };
       return { kind: 'kept' as const, seq, delivery: 'when_it_starts' as const, cancel: null };
+}
+
+/** The file a note brought goes on the job's own list, to be copied onto the computer before the agent reads the note. One given already stays as it is; one whose copy failed or was taken off is tried again. */
+async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { id: string; name: string; bytes: number }): Promise<void> {
+  const given = await tx.computerJobInput.findUnique({ where: { jobId_botFileId: { jobId, botFileId: file.id } }, select: { id: true, state: true } });
+  if (!given) await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes, added: true } });
+  else if (given.state === 'failed' || given.state === 'removed') await tx.computerJobInput.update({ where: { id: given.id }, data: { state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true } });
 }
 
 /** Cancels exactly one turn of the agent on a Brick's machine. Best effort: a turn already over, or a machine that does not answer, is not an error. Never throws. */

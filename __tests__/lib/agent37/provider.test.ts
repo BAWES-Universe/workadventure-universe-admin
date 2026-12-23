@@ -347,6 +347,56 @@ describe('the Agent37 provider', () => {
     await expect(p.wake('m1')).rejects.toThrow('did not become ready');
   });
 
+  it('a start that got no answer while the machine is starting is waited for, not failed (23 Dec: the start was given 30 seconds)', async () => {
+    const w = world();
+    const p = provider(w);
+    await p.create('bot-1');
+    await p.rest('m1');
+    w.calls.length = 0;
+    (w.client as unknown as { startInstance: (id: string) => Promise<unknown> }).startInstance = async (id) => {
+      w.calls.push(`start:${id}`);
+      w.instances.get(id)!.status = 'starting' as Instance['status'];
+      throw new Agent37Unreached('TimeoutError');
+    };
+    const get = w.client.getInstance.bind(w.client);
+    let looks = 0;
+    (w.client as unknown as { getInstance: (id: string) => Promise<Instance> }).getInstance = async (id) => {
+      const instance = await get(id);
+      if (instance.status === ('starting' as Instance['status']) && ++looks >= 3) instance.status = 'running';
+      return instance;
+    };
+    await p.wake('m1');
+    expect(w.calls.filter((call) => call === 'start:m1')).toHaveLength(1);
+  });
+
+  it('one look with no answer while a machine is coming up is asked again, not a failed start', async () => {
+    const w = world();
+    const p = provider(w);
+    await p.create('bot-1');
+    await p.rest('m1');
+    const get = w.client.getInstance.bind(w.client);
+    let looks = 0;
+    (w.client as unknown as { getInstance: (id: string) => Promise<Instance> }).getInstance = async (id) => {
+      // The first look reads the sleeping machine; the next one, made while it comes up, gets no answer
+      if (++looks === 2) throw new Agent37Unreached('TimeoutError');
+      return get(id);
+    };
+    await p.wake('m1');
+    expect(looks).toBeGreaterThanOrEqual(3);
+    expect(w.instances.get('m1')!.status).toBe('running');
+  });
+
+  it('a start that got no answer and left the machine asleep is a failed start', async () => {
+    const w = world();
+    const p = provider(w);
+    await p.create('bot-1');
+    await p.rest('m1');
+    (w.client as unknown as { startInstance: (id: string) => Promise<unknown> }).startInstance = async () => {
+      throw new Agent37Unreached('TimeoutError');
+    };
+    await expect(p.wake('m1')).rejects.toBeInstanceOf(Agent37Unreached);
+  });
+
   it('waits for a machine that is stopping to be down, then starts it exactly once', async () => {
     const w = world();
     const p = provider(w);

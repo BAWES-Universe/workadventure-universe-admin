@@ -37,6 +37,10 @@ export interface LiveJobNow {
   stepLabel: string | null;
   askedAt: Date;
   startedAt: Date | null;
+  /** It has the computer on record but the computer is still waking: nothing of it has run yet. Only ever there when true. */
+  starting?: true;
+  /** The chat files this job was given, by name: empty when none was, so a Brick never says its computer has a file it was not sent. */
+  brought: string[];
 }
 
 export interface EndedJobNow {
@@ -72,7 +76,7 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       prisma.computerJob.findMany({
         where: { botId, personId, status: { in: LIVE } },
         orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
-        select: { id: true, continues: PREVIOUS_ATTEMPT, title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true },
+        select: { id: true, continues: PREVIOUS_ATTEMPT, title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true, stretchStarted: true, secondsRun: true, inputs: { where: { state: { in: ['pending', 'copying', 'copied'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
       }),
       prisma.computerJob.findMany({
         where: { botId, personId, status: { in: ['done', 'failed', 'stopped'] }, endedAt: { gte: new Date(now.getTime() - JOBS_NOW_ENDED_WITHIN_MS) } },
@@ -119,6 +123,9 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       stepLabel: cleanStepLabel(row.stepLabel),
       askedAt: row.createdAt,
       startedAt: row.startedAt,
+      // A job is put on the computer as `running` before the computer is up, and its stretch starts only once it is (`markReady`)
+      ...(row.status === 'running' && row.control !== 'person' && !row.stretchStarted && row.secondsRun === 0 && row.stepDone === 0 ? { starting: true as const } : {}),
+      brought: row.inputs.map((one) => fileNameOf(one.name)).filter((name): name is string => !!name),
     }));
   const handedRows =
     endedRows.length === 0

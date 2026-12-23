@@ -96,6 +96,18 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
     expect(jobs.live[2]).toMatchObject({ status: 'queued', queuedFor: 'paused' });
   });
 
+  it('a job whose computer is still waking is told as starting, and no longer once its time has begun', async () => {
+    const khalid = await person('k-waking');
+    const row = await job(khalid, 'Rave page', { status: 'running', startedAt: minutes(-1) });
+    // Nothing from the chat was sent with it, and it says so
+    expect((await look(khalid)).jobs.live[0]).toMatchObject({ status: 'running', starting: true, brought: [] });
+    await prisma.computerJob.update({ where: { id: row.id }, data: { stretchStarted: minutes(0) } });
+    expect((await look(khalid)).jobs.live[0]).not.toHaveProperty('starting');
+    // A job that had run before and is between two stretches is not one that never ran
+    await prisma.computerJob.update({ where: { id: row.id }, data: { stretchStarted: null, secondsRun: 30 } });
+    expect((await look(khalid)).jobs.live[0]).not.toHaveProperty('starting');
+  });
+
   it('a job waiting for the person says what for, and who has the screen', async () => {
     const khalid = await person('k-wait');
     await job(khalid, 'Visa form', { status: 'waiting', waitingFor: 'signin', control: 'person', startedAt: minutes(-4) });
