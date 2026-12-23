@@ -223,6 +223,12 @@ export async function takeItemForgets(botId: string, asker: BotServerAsker): Pro
   });
 }
 
+/**
+ * A manager's Forget and a move of late rows touch several people's rows in no fixed order: they take this first, so they
+ * take turns and Postgres never has to stop one of them.
+ */
+export const lockRowMoves = (tx: Pick<MemoryTx, '$executeRaw'>, botId: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bots_memory_move:${botId}`}))`;
+
 /** One memory row written under `sentAs` moves to `userUuid`, the saved id. */
 async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string): Promise<void> {
   const late = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
@@ -248,7 +254,15 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
     await tx.botsMemory.update({ where: { id: older.id }, data: { userUuid: taken ? `${history}-${older.id}` : history, userId, isGuest, updatedAt: older.updatedAt } });
     await tx.botsMemory.update({
       where: { id: newer.id },
-      data: { userUuid, userId, isGuest, userName: newer.userName ?? older.userName, emotions: (newer.emotions ?? older.emotions ?? Prisma.DbNull) as Prisma.InputJsonValue, updatedAt: newer.updatedAt },
+      data: {
+        userUuid,
+        userId,
+        isGuest,
+        userName: newer.userName ?? older.userName,
+        emotions: (newer.emotions ?? older.emotions ?? Prisma.DbNull) as Prisma.InputJsonValue,
+        lastEmotionUpdate: newer.lastEmotionUpdate ?? older.lastEmotionUpdate,
+        updatedAt: newer.updatedAt,
+      },
     });
     return;
   }
@@ -278,11 +292,14 @@ export async function adoptEmailRows(botId: string): Promise<void> {
   const email = '^[^@[:space:]]+@[^@[:space:]]+$';
   const found = await prisma.$queryRaw<{ id: string }[]>`SELECT "user_uuid" AS "id" FROM "bots_memory" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}
     UNION SELECT "user_uuid" FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}`;
-  if (!found?.length) return;
+  // Only what the routes take for an email: the database counts fewer kinds of space, and an id that is not moved must not fail the rest
+  const late = (found ?? []).filter(({ id }) => storedPlayerId(id) !== id);
+  if (late.length === 0) return;
   await prisma.$transaction(async (tx) => {
     if (await purgedUnderLock(tx, botId)) return;
-    await lockPeople(tx, botId, found.flatMap(({ id }) => [id, storedPlayerId(id)]));
-    for (const { id: sentAs } of found) {
+    await lockRowMoves(tx, botId);
+    await lockPeople(tx, botId, late.flatMap(({ id }) => [id, storedPlayerId(id)]));
+    for (const { id: sentAs } of late) {
       const userUuid = storedPlayerId(sentAs);
       // The newer Forget where both have one; told to the bot server again under the id in use
       await tx.$executeRaw`INSERT INTO "bot_memory_item_forgets" AS t ("id", "bot_id", "user_uuid", "item_key", "kind", "created_at", "dropped_at")

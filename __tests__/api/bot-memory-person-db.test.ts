@@ -448,6 +448,16 @@ run('what a bot remembers about a person (real database)', () => {
     expect(theirs.map((row) => JSON.stringify((row.memories as { personalInfo: unknown }).personalInfo)).join()).not.toContain(COFFEE);
   });
 
+  it('leaves an id with a space the database does not count, without failing the rest', async () => {
+    const odd = `no\u00a0break-${tag}@example.test`;
+    const email = `plain-${tag}@example.test`;
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: odd, memories: memoryOf() } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf() } });
+    await adoptEmailRows(melodyId);
+    expect(await rows(melodyId, odd)).not.toBeNull();
+    expect(await rows(melodyId, storedPlayerId(email))).not.toBeNull();
+  });
+
   it('hides what was forgotten under the saved id in a row still under the email', async () => {
     const email = `sara-${tag}@example.test`;
     await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: people.sara.uuid } });

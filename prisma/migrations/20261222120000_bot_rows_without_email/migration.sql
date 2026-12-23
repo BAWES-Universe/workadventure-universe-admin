@@ -8,6 +8,12 @@ BEGIN;
 -- The writers take these tables in different orders (a manager's Forget writes the whole Forget first, a person's own writes it
 -- last), so no one order is safe: all the locks are taken together or not at all. Giving up sooner than Postgres looks for a
 -- deadlock (1 s), with every lock given back, means neither side is ever stopped for one.
+-- First the lock an autovacuum holds, so none is in the way below: Postgres stops an autovacuum only for someone who has waited a
+-- second, which the all-together step never does. Writers do not conflict with this lock, so waiting for it stops nobody.
+SET LOCAL lock_timeout = '120s';
+LOCK TABLE "bot_memory_forgets", "bot_memory_item_forgets", "bots_memory", "bot_files", "bots_conversations_recent"
+  IN SHARE UPDATE EXCLUSIVE MODE;
+
 SET LOCAL lock_timeout = '150ms';
 DO $$
 BEGIN
@@ -44,7 +50,9 @@ FROM (
 LEFT JOIN LATERAL (
   SELECT "id" FROM "users" WHERE "email" = e."email" OR "uuid" = e."email" ORDER BY ("email" = e."email") DESC NULLS LAST LIMIT 1
 ) u ON true
-WHERE e."email" ~ '^[^@[:space:]]+@[^@[:space:]]+$';
+WHERE e."email" ~ '^[^@[:space:]]+@[^@[:space:]]+$'
+  -- Spaces Postgres does not count and the routes do (no-break spaces, U+FEFF): the routes do not take such an id for an email
+  AND e."email" !~ U&'[\00A0\2007\202F\FEFF]';
 
 -- Only one chat per bot and person can be open, and one saved under an email will not be added to again: it is closed where
 -- it started, so it can never stand in the way of the next one

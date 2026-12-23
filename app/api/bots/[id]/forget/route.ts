@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { adoptEmailRows } from '@/lib/bot-memory-person';
+import { adoptEmailRows, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
@@ -53,7 +53,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     if ('everyone' in parsed.data) {
-      const [, deleted] = await prisma.$transaction([
+      const [, , deleted] = await prisma.$transaction([
+        lockRowMoves(prisma, id),
         prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
         prisma.botsMemory.deleteMany({ where: { botId: id } }),
         prisma.botFile.deleteMany({ where: forgetFilesWhere(id, 'everyone') }),
@@ -70,7 +71,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // The id the row carried too, where it is not their saved id: a bot server from before #505 knows them by it
     const other = who === person.userUuid ? null : who;
     // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
-    const [, deleted] = await prisma.$transaction([
+    const [, , deleted] = await prisma.$transaction([
+      lockRowMoves(prisma, id),
       prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),
       prisma.botsMemory.deleteMany({ where: { id: person.id } }),
       prisma.botFile.deleteMany({ where: forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId }) }),
