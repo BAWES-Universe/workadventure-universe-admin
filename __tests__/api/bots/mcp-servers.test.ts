@@ -15,7 +15,6 @@ jest.mock('@/lib/db', () => {
     create: jest.fn(),
     update: jest.fn(),
     updateMany: jest.fn(),
-    delete: jest.fn(),
     deleteMany: jest.fn(),
     count: jest.fn(),
   };
@@ -43,7 +42,7 @@ jest.mock('@/lib/db', () => {
   };
   return {
     prisma: {
-      $transaction: jest.fn(async (cb: Function) => cb({
+      $transaction: jest.fn(async (cb: (tx: unknown) => unknown) => cb({
         botMcpServer: mockBotMcpServer,
         bot: mockBot,
         user: mockUser,
