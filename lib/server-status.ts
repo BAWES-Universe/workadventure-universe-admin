@@ -22,7 +22,10 @@ export async function workingNow(): Promise<ServerView['working']> {
     ['rooms', process.env.PLAY_URL, '/ping-backs'],
     ['maps', process.env.PUBLIC_MAP_STORAGE_URL, '/ping'],
   ];
-  return Promise.all(checks.map(async ([service, base, path]) => ({ service, state: await answers(base, path) })));
+  const working = await Promise.all(checks.map(async ([service, base, path]) => ({ service, state: await answers(base, path) })));
+  // The game is what answers for the rooms, so while it is down nothing is known about them
+  if (working[0].state === 'down') working[1] = { service: 'rooms', state: 'unchecked' };
+  return working;
 }
 
 export async function databaseBytes(): Promise<number | null> {

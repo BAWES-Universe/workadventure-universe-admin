@@ -35,6 +35,8 @@ export interface BackupItemView {
   bytes: number | null;
   files: number | null;
   restored: boolean;
+  /** Stored, but the restore test failed. */
+  restoreFailed: boolean;
 }
 
 export type BackupState = 'ok' | 'failed' | 'late';
@@ -46,6 +48,8 @@ export interface BackupCard {
   problem: BackupProblem | null;
   /** When it last ran, well or not. */
   lastTryAt: string | null;
+  /** Failed, and the job has been heard from recently enough to be trying again. */
+  retrying: boolean;
   lastGoodAt: string | null;
   items: BackupItemView[];
 }

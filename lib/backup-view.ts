@@ -9,21 +9,36 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 /** What is copied. The other kinds are steps of the run (the list of deletions, the check of the copies, removing old ones). */
 const COPIED = ['postgres', 'redis', 'dir', 'bucket'];
-const STEPS: Record<string, BackupProblemCode> = { check: 'copies_check', prune: 'old_copies', deletions: 'deletion_list', run: 'stopped' };
+const RETRY_WINDOW = 3 * HOUR;
 
-const UNREACHABLE = /could not connect|connection refused|could not translate host|connection timed out|timeout expired|no route to host|ECONNREFUSED|ENOTFOUND|ETIMEDOUT/i;
+const UNREACHABLE = /could not connect|connection refused|could not translate host|no such host|connection timed out|i\/o timeout|timeout expired|no route to host|ECONNREFUSED|ENOTFOUND|ETIMEDOUT/i;
+/** The restore test starts after the copy is stored: its own programs, or anything about the throwaway server it restores into. */
+const RESTORE = /restore test failed|\b(pg_restore|initdb|pg_ctl)\b|scratch-pg-/i;
+/** The database's own tools, by name or full path. */
+const DATABASE_TOOL = /^(\S*\/)?(psql|pg_dump|redis-cli)\b/;
 
-function causeOf(item: BackupItem): BackupProblemCode {
-  const error = item.error ?? '';
-  if (/restore test failed/i.test(error)) return 'restore_test';
+/** The cause the error itself names, or null. */
+function namedCause(error: string): BackupProblemCode | null {
   if (/no space left|disk full|quota exceeded/i.test(error)) return 'no_room';
   if (/wrong password|no key found/i.test(error)) return 'password';
   // Which program complained says which end did not answer: the database's own tools, or the one that keeps the copies
   if (UNREACHABLE.test(error)) {
-    if (/^(psql|pg_dump|pg_restore|redis-cli)\b/.test(error) || error.startsWith('psql stopped')) return 'database_unreachable';
+    if (DATABASE_TOOL.test(error) || error.startsWith('psql stopped')) return 'database_unreachable';
     return error.startsWith('restic ') ? 'store_unreachable' : 'unreachable';
   }
-  return STEPS[item.kind] ?? 'not_copied';
+  return null;
+}
+
+function causeOf(item: BackupItem): BackupProblemCode {
+  // A step of the run says which step failed: the copies may all be there
+  if (item.kind === 'deletions') return 'deletion_list';
+  if (item.kind === 'prune') return 'old_copies';
+  const error = item.error ?? '';
+  const named = namedCause(error);
+  if (item.kind === 'check') return named === 'password' || named === 'store_unreachable' ? named : 'copies_check';
+  if (item.kind === 'run') return named === 'password' || named === 'store_unreachable' || named === 'no_room' ? named : 'stopped';
+  if (item.kind === 'postgres' && RESTORE.test(error)) return 'restore_test';
+  return named ?? 'not_copied';
 }
 
 /** A name from the job's own settings, and nothing that is not one. */
@@ -36,6 +51,7 @@ const viewOf = (item: BackupItem): BackupItemView => ({
   bytes: item.bytes ?? null,
   files: item.files ?? null,
   restored: item.ok && item.tablesRestored !== undefined,
+  restoreFailed: !item.ok && causeOf(item) === 'restore_test',
 });
 
 /** The first thing that went wrong, a copy before a step of the run. */
@@ -56,7 +72,8 @@ export function backupCard(source: BackupSource, now: Date): BackupCard {
   let problem: BackupProblem | null = null;
   if (fullFailed || listFailed) {
     state = 'failed';
-    problem = firstProblem(fullFailed ? full.items : deletions!.items);
+    // Whatever went wrong in an hourly run, it is the list that was not saved: the nightly copy is its own matter
+    problem = fullFailed ? firstProblem(full.items) : { code: 'deletion_list', item: null };
   } else if (source.overdue) {
     state = 'late';
     problem = source.lastGoodFullAt ? { code: 'quiet', item: null, days: since(source.lastGoodFullAt, DAY) } : { code: 'never', item: null };
@@ -65,11 +82,14 @@ export function backupCard(source: BackupSource, now: Date): BackupCard {
     problem = { code: 'list_quiet', item: null, hours: since(source.lastGoodDeletionsAt, HOUR) };
   }
   const lastTry = [full?.finishedAt, deletions?.finishedAt].filter((at): at is string => !!at);
+  const lastTryAt = (fullFailed ? full.finishedAt : lastTry.sort().at(-1)) ?? null;
   return {
     source: source.source,
     state,
     problem,
-    lastTryAt: (fullFailed ? full.finishedAt : lastTry.sort().at(-1)) ?? null,
+    lastTryAt,
+    // The job tries a failed run again every hour, unless it has stopped saying anything
+    retrying: state === 'failed' && !!lastTryAt && now.getTime() - Date.parse(lastTryAt) <= RETRY_WINDOW,
     lastGoodAt: source.lastGoodFullAt ?? null,
     items: (full?.items ?? []).filter((item) => COPIED.includes(item.kind)).map(viewOf),
   };

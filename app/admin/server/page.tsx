@@ -66,6 +66,7 @@ function headline(view: ServerView, ar: boolean): string {
 }
 
 function itemWords(item: BackupItemView, ar: boolean): string {
+  if (item.restoreFailed) return ar ? 'فشل اختبار الاسترجاع' : 'Restore test failed';
   if (!item.ok) return ar ? 'لم يُنسخ' : 'Not copied';
   const parts = [
     item.bytes === null ? null : sizeWords(item.bytes),
@@ -95,13 +96,13 @@ function Backup({ card, ar }: { card: BackupCard; ar: boolean }) {
       {card.problem && <p className={styles.text}>{backupSentence(card.problem, ar)}</p>}
       {card.state === 'failed' && card.lastTryAt && (
         <p className={shared.note}>
-          {say('Last try', 'آخر محاولة')} {whenWords(card.lastTryAt, ar)}. {say('It tries again every hour.', 'تعاد المحاولة كل ساعة.')}
+          {say('Last try', 'آخر محاولة')} {whenWords(card.lastTryAt, ar)}. {card.retrying ? say('It tries again every hour.', 'تعاد المحاولة كل ساعة.') : say('Nothing has been heard since.', 'لم يصل شيء بعدها.')}
         </p>
       )}
       {card.state !== 'late' && card.items.length > 0 && (
         <>
           <div className={styles.sep} />
-          {card.items.map((item) => line(itemName(item, ar), itemWords(item, ar), !item.ok, `${item.database}-${item.name}`))}
+          {card.items.map((item, index) => line(itemName(item, ar), itemWords(item, ar), !item.ok, `${index}-${item.name}`))}
         </>
       )}
       {card.state !== 'ok' && (

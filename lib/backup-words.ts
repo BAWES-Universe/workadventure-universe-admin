@@ -33,7 +33,7 @@ export function backupSentence({ code, item, days = 0, hours = 0 }: BackupProble
     case 'password':
       return say('The password for the stored copies was turned down.', 'رُفضت كلمة مرور النسخ المحفوظة.');
     case 'restore_test':
-      return say(`${the} was copied, but the copy did not restore correctly.`, `نُسخت ${thing ?? 'البيانات'}، لكن النسخة لم تُسترجع بشكل صحيح.`);
+      return say(`${the} was copied, but its restore test failed.`, `نُسخت ${thing ?? 'البيانات'}، لكن اختبار الاسترجاع فشل.`);
     case 'copies_check':
       return say('The stored copies did not pass their check.', 'لم تجتز النسخ المحفوظة الفحص.');
     case 'old_copies':
@@ -41,7 +41,7 @@ export function backupSentence({ code, item, days = 0, hours = 0 }: BackupProble
     case 'deletion_list':
       return say('The hourly list of deleted items was not saved.', 'لم تُحفظ قائمة المحذوفات لكل ساعة.');
     case 'stopped':
-      return say('The backup stopped before it copied anything. No known cause was sent.', 'توقف النسخ الاحتياطي قبل نسخ أي شيء. لم يُرسل سبب معروف.');
+      return say('The backup stopped before it finished. No known cause was sent.', 'توقف النسخ الاحتياطي قبل أن يكتمل. لم يُرسل سبب معروف.');
     case 'quiet':
       return say(`No backup for ${days} ${days === 1 ? 'day' : 'days'}, and no reason was sent.`, `لا نسخة احتياطية منذ ${daysAr(days)}، ولم يُرسل سبب.`);
     case 'never':

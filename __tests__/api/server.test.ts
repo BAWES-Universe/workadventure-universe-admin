@@ -57,7 +57,12 @@ describe('what a backup is shown as', () => {
     ['psql exited 2: could not connect to server', 'postgres', 'The app database didn’t answer, so it was not copied.'],
     ['restic exited 1: dial tcp: connection refused', 'postgres', 'The place that keeps the copies didn’t answer.'],
     ['restic exited 1: write: no space left on device', 'postgres', 'There was no room left to make the copy.'],
-    ['Restore test failed, rows differ: "public"."users": 1 of 2', 'postgres', 'The app database was copied, but the copy did not restore correctly.'],
+    ['Restore test failed, rows differ: "public"."users": 1 of 2', 'postgres', 'The app database was copied, but its restore test failed.'],
+    ['/usr/libexec/postgresql16/pg_restore exited 1: bad archive', 'postgres', 'The app database was copied, but its restore test failed.'],
+    ['/usr/libexec/postgresql16/pg_dump exited 1: connection refused', 'postgres', 'The app database didn’t answer, so it was not copied.'],
+    ['restic exited 1: lookup store.example: no such host', 'run', 'The place that keeps the copies didn’t answer.'],
+    ['psql exited 2: could not connect to server', 'run', 'The backup stopped before it finished. No known cause was sent.'],
+    ['psql exited 2: could not connect to server', 'deletions', 'The hourly list of deleted items was not saved.'],
     ['restic exited 1: wrong password or no key found', 'postgres', 'The password for the stored copies was turned down.'],
     ['pg_dump exited 1: something new about secret_table', 'postgres', 'The app database was not copied. No known cause was sent.'],
     ['restic exited 1: pack is damaged', 'check', 'The stored copies did not pass their check.'],
@@ -77,8 +82,16 @@ describe('what a backup is shown as', () => {
 
   it('is failed when the hourly list failed after the last full run, and not when a later full run took the lists', () => {
     const deletions = { startedAt: at(1), finishedAt: at(1), ok: false, items: [{ kind: 'deletions', name: 'app', ok: false, error: 'x' }] };
-    expect(backupCard(source({ deletions }), NOW)).toMatchObject({ state: 'failed', problem: { code: 'deletion_list' } });
+    expect(backupCard(source({ deletions }), NOW)).toMatchObject({ state: 'failed', problem: { code: 'deletion_list' }, retrying: true });
+    // Also when the run fell over as a whole, or for a cause a copy would name
+    const fell = { ...deletions, items: [{ kind: 'run', name: 'orbit', ok: false, error: 'restic exited 1: no space left on device' }] };
+    expect(backupCard(source({ deletions: fell }), NOW).problem).toEqual({ code: 'deletion_list', item: null });
     expect(backupCard(source({ deletions: { ...deletions, finishedAt: at(20) } }), NOW).state).toBe('ok');
+  });
+
+  it('stops promising another try once the job has gone silent', () => {
+    const full = { startedAt: at(30), finishedAt: at(30), ok: false, items: [item({ ok: false, error: 'x' })] };
+    expect(backupCard(source({ full, lastGoodDeletionsAt: at(30) }), NOW)).toMatchObject({ state: 'failed', retrying: false });
   });
 
   it('is late when it has gone quiet, and says for how long', () => {
@@ -120,7 +133,10 @@ describe('GET /api/admin/server', () => {
       throw new Error('ECONNREFUSED');
     }) as typeof fetch;
     const view = await (await get()).json();
-    expect(view.working[0]).toEqual({ service: 'game', state: 'down' });
+    expect(view.working.slice(0, 2)).toEqual([
+      { service: 'game', state: 'down' },
+      { service: 'rooms', state: 'unchecked' },
+    ]);
   });
 
   it('lists Orbit’s backup first', async () => {
