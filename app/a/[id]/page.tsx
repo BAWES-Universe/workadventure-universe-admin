@@ -2,9 +2,11 @@ import type { Metadata } from 'next';
 import { cache } from 'react';
 import * as Sentry from '@sentry/nextjs';
 import { LinkNotAvailable, PublicArtifact } from '@/components/public-artifact';
+import { RememberSeenPage } from '@/components/public-artifact-gone';
 import { measurePublicPage } from '@/lib/artifact-analytics/public';
 import { artifactKindName } from '@/lib/artifact-labels';
 import { ArtifactError } from '@/lib/artifacts';
+import { seenProof } from '@/lib/artifact-seen';
 import { openByLink, type PublicView } from '@/lib/artifact-service';
 import { getPlayOrigin } from '@/lib/origin-policy';
 
@@ -17,7 +19,7 @@ const PRIVATE: Pick<Metadata, 'robots' | 'referrer'> = { robots: { index: false,
 /**
  * /a/:id — the page "Anyone with the link" opens (Orbit #650, #711). No sign-in: the latest version filling the window,
  * view only, and a small floating "Made with Universe" pill. Not shared by link, run out, deleted or never there: "This
- * link is not available".
+ * link is not available". A browser that was shown the page before is told when its owner has taken it back.
  */
 const load = cache(async (id: string): Promise<PublicView | 'gone' | 'broken'> => {
   try {
@@ -54,7 +56,13 @@ export default async function PublicArtifactPage({ params }: { params: Promise<{
   const universeUrl = getPlayOrigin();
   const found = await load(id);
   const opening = await measurePublicPage(id, typeof found === 'object' ? found.version : found);
-  if (found === 'gone') return <LinkNotAvailable universeUrl={universeUrl} />;
+  if (found === 'gone') return <LinkNotAvailable universeUrl={universeUrl} artifactId={id} />;
   if (found === 'broken') return <LinkNotAvailable universeUrl={universeUrl} tryAgain />;
-  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} opening={opening} />;
+  const proof = seenProof(id);
+  return (
+    <>
+      {proof ? <RememberSeenPage artifactId={id} proof={proof} /> : null}
+      <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} opening={opening} />
+    </>
+  );
 }
