@@ -121,6 +121,7 @@ CREATE TABLE "website_files" (
     "name" VARCHAR(255) NOT NULL,
     "type" VARCHAR(255) NOT NULL,
     "size" INTEGER NOT NULL,
+    "stored" BOOLEAN NOT NULL DEFAULT false,
     "ip_hash" VARCHAR(64) NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 

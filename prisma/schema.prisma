@@ -5617,6 +5617,8 @@ model WebsiteFile {
   name      String   @db.VarChar(255)
   type      String   @db.VarChar(255)
   size      Int
+  // Set once the bytes are in the bucket. Until then the row only holds the space of an upload that is running.
+  stored    Boolean  @default(false)
   // A keyed hash of the address it was sent from, only to limit abuse
   ipHash    String   @map("ip_hash") @db.VarChar(64)
   createdAt DateTime @default(now()) @map("created_at")

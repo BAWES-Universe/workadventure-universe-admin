@@ -43,7 +43,9 @@ import {
   openBytes,
   outbox,
   publicConfig,
+  removeQueuedFiles,
   reportDelivery,
+  reserveVisitorFile,
   sealBytes,
   startVisitor,
   sweepWebsiteChats,
@@ -59,6 +61,7 @@ import { POST as claimRoute } from '@/app/api/website-brick/turns/route';
 import { POST as reportUsage } from '@/app/api/bots/ai-usage/route';
 import { POST as fileRoute } from '@/app/api/website/[key]/files/route';
 import { visitorAddress } from '@/lib/website-http';
+import { lockSpeech } from '@/lib/speech-reserved';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -491,11 +494,8 @@ run('a Brick on its owner’s website, in a real database', () => {
 
   it('checks a file request before reading any of it, and refuses one that does not say its length', async () => {
     const token = await visitor('203.0.113.38');
-    const form = new FormData();
-    form.append('file', new Blob(['%PDF report'], { type: 'application/pdf' }), 'report.pdf');
-    const encoded = new Response(form);
-    const type = encoded.headers.get('content-type')!;
-    const body = Buffer.from(await encoded.arrayBuffer());
+    const type = 'application/pdf';
+    const body = Buffer.from('%PDF report');
     let read = false;
     const post = (headers: Record<string, string>, bytes: Buffer = body) => {
       read = false;
@@ -509,7 +509,7 @@ run('a Brick on its owner’s website, in a real database', () => {
         },
         { highWaterMark: 0 },
       );
-      return fileRoute(new NextRequest(`http://localhost/api/website/${siteKey}/files`, { method: 'POST', headers: { 'content-type': type, ...headers }, body: stream, duplex: 'half' } as never), params({ key: siteKey }));
+      return fileRoute(new NextRequest(`http://localhost/api/website/${siteKey}/files`, { method: 'POST', headers: { 'content-type': type, 'x-file-name': 'report.pdf', ...headers }, body: stream, duplex: 'half' } as never), params({ key: siteKey }));
     };
     const good = { authorization: `Bearer ${token}`, 'content-length': String(body.length) };
 
@@ -523,12 +523,21 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect((await post({ ...good, 'content-length': String(20 * 1024 * 1024) })).status).toBe(413);
     expect(read).toBe(false);
     expect((await post({ ...good, 'content-length': '10' })).status).toBe(413); // longer than it said
+    expect((await post({ ...good, 'x-file-name': '%E0%A4%A' })).status).toBe(400);
+    expect(read).toBe(false);
     expect(await prisma.websiteFile.count({ where: { visitor: { botId: brickId } } })).toBe(0);
 
     const stored = await post(good);
     expect(stored.status).toBe(200);
     expect(await stored.json()).toMatchObject({ name: 'report.pdf', type: 'application/pdf', size: 11 });
     expect(mockBucket.size).toBe(1);
+
+    // The body is the file itself, whatever type it says it is, and its name may be in any language
+    for (const sent of ['multipart/form-data; boundary=x', 'application/x-www-form-urlencoded']) {
+      const whole = Buffer.from('a=1&b=2&c=3');
+      const kept = await post({ ...good, 'content-type': sent, 'content-length': String(whole.length), 'x-file-name': encodeURIComponent('تقرير.txt') }, whole);
+      expect(await kept.json()).toMatchObject({ name: 'تقرير.txt', type: sent, size: whole.length });
+    }
 
     await prisma.websiteCount.createMany({ data: Array.from({ length: 20 }, (_, n) => ({ id: `file:${tag}-${n}`, botId: brickId, kind: 'file', visitorId: 'x', ipHash: hashIp('unknown') })) });
     expect((await post(good)).status).toBe(429);
@@ -576,6 +585,149 @@ run('a Brick on its owner’s website, in a real database', () => {
     await expect(askForPerson(handoff(next, { ip: '203.0.113.43' }))).rejects.toMatchObject({ code: 'slow_down' });
     await deleteVisitorChat(siteKey, one, store);
     await expect(askForPerson(handoff(next, { ip: '203.0.113.43' }))).rejects.toMatchObject({ code: 'slow_down' });
+  });
+
+  it('keeps a request id to one counted request, also after its chat is deleted', async () => {
+    await saveWebsite(brickId, sara.id, { perVisitorReplies: 1 });
+    const ip = '203.0.113.50';
+    // Chats are started elsewhere, so only the requests for a person share an address
+    const first = await visitor('198.51.100.50');
+    const asked = handoff(first, { ip });
+    expect((await askForPerson(asked)).state).toBe('deliver');
+    await deleteVisitorChat(siteKey, first, store);
+
+    const again = await visitor('198.51.100.51');
+    await expect(askForPerson({ ...asked, token: again })).rejects.toMatchObject({ status: 409 });
+    expect(await prisma.websiteHandoff.count({ where: { requestId: asked.requestId } })).toBe(0);
+    // The first request still counts against this address
+    await expect(askForPerson(handoff(again, { ip }))).rejects.toMatchObject({ code: 'slow_down' });
+
+    // Where the owner has no chat to get it in, another chat's count stays as it is
+    await prisma.user.update({ where: { id: sara.id }, data: { matrixChatId: null } });
+    const other = await visitor('203.0.113.51');
+    await expect(askForPerson({ ...asked, token: other, ip: '203.0.113.51' })).rejects.toMatchObject({ status: 409 });
+    expect(await prisma.websiteCount.count({ where: { id: `person:${asked.requestId}` } })).toBe(1);
+  });
+
+  it('records one request when two chats use the same id at once', async () => {
+    const [a, b] = [await visitor('203.0.113.52'), await visitor('203.0.113.53')];
+    const asked = handoff(a, { ip: '203.0.113.52' });
+    const both = await Promise.allSettled([askForPerson(asked), askForPerson({ ...asked, token: b, ip: '203.0.113.53' })]);
+    expect(both.map((one) => one.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(both.find((one) => one.status === 'rejected')).toMatchObject({ reason: { status: 409 } });
+    expect(await prisma.websiteCount.count({ where: { botId: brickId, kind: 'person' } })).toBe(1);
+  });
+
+  it('keeps the words and files the AI is given when a try is asked again', async () => {
+    await saveWebsite(brickId, sara.id, { filesOn: true, fileMbPerVisitor: 100, fileMbTotal: 500 });
+    const ip = '203.0.113.54';
+    const token = await visitor(ip);
+    const one = await addVisitorFile(report(token, ip), store);
+    const two = await addVisitorFile(report(token, ip), store);
+    const turnId = randomUUID();
+    for (const called of [true, false]) {
+      expect(await claimTurn(turn(token, ip, 'First words', turnId, [one.id]))).toMatchObject({ allowed: true, message: 'First words' });
+      await finishTurn(turnId, { failed: true, text: '', called });
+      expect(await claimTurn(turn(token, ip, 'Other words', turnId, [two.id]))).toMatchObject({ allowed: true, message: 'Other words' });
+      await finishTurn(turnId, { failed: true, text: '', called });
+      expect((await visitorChat(siteKey, token)).messages).toMatchObject([{ text: 'Other words', files: [{ id: two.id }] }]);
+    }
+    expect(await claimTurn(turn(token, ip, 'No file now', turnId))).toMatchObject({ allowed: true });
+    expect((await visitorChat(siteKey, token)).messages).toMatchObject([{ text: 'No file now', files: [] }]);
+  });
+
+  it('writes a visitor’s failed reply under the speech lock, as it counts as a reply', async () => {
+    let locked = () => {};
+    let release = () => {};
+    const isLocked = new Promise<void>((done) => (locked = done));
+    const held = new Promise<void>((done) => (release = done));
+    const holder = prisma.$transaction(
+      async (tx) => {
+        await lockSpeech(tx);
+        locked();
+        await held;
+      },
+      { timeout: 20_000 },
+    );
+    await isLocked;
+    const count = () => prisma.botsAiUsage.count({ where: { botId: brickId } });
+    await reportUsage(
+      request('POST', '/api/bots/ai-usage', { botId: brickId, userId: sara.uuid, isGuest: false, channel: 'website', providerId: serverProviderId, tokensUsed: 0, error: true }, { Authorization: `Bearer ${SERVICE_TOKEN}` }),
+    );
+    await new Promise((done) => setTimeout(done, 500));
+    expect(await count()).toBe(0);
+    release();
+    await holder;
+    for (let tries = 0; (await count()) === 0 && tries < 100; tries++) await new Promise((done) => setTimeout(done, 20));
+    expect(await count()).toBe(1);
+  });
+
+  it('gives back the space of an upload that never finished, after an hour', async () => {
+    await saveWebsite(brickId, sara.id, { filesOn: true, fileMbPerVisitor: 100, fileMbTotal: 500 });
+    const ip = '203.0.113.55';
+    const token = await visitor(ip);
+    const now = new Date();
+    const later = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
+    const stored = await addVisitorFile(report(token, ip), store, now);
+    // Cut off by a restart: the space is held and the bytes may be in the bucket, but nothing said they were stored
+    const cut = await reserveVisitorFile({ siteKey, token, declared: 6, ip }, now);
+    await store.put(cut.id, Buffer.alloc(6));
+    await sweepWebsiteChats(later(59), store);
+    expect(await prisma.websiteFile.count({ where: { visitor: { botId: brickId } } })).toBe(2);
+    await sweepWebsiteChats(later(61), store);
+    expect((await prisma.websiteFile.findMany({ where: { visitor: { botId: brickId } }, select: { id: true } })).map((one) => one.id)).toEqual([stored.id]);
+    expect([...files.keys()]).toEqual([stored.id]);
+  });
+
+  it('removes what lands in the bucket while a removal of it is already running', async () => {
+    await saveWebsite(brickId, sara.id, { filesOn: true, fileMbPerVisitor: 100, fileMbTotal: 500 });
+    const token = await visitor('203.0.113.56');
+    const quiet = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    let finishOther = () => {};
+    const otherMayEnd = new Promise<void>((done) => (finishOther = done));
+    let other: Promise<void> | undefined;
+    const racing: VisitorFiles = {
+      ...store,
+      async put(id, bytes) {
+        await prisma.websiteVisitor.deleteMany({ where: { botId: brickId } });
+        // Another remover takes the queue while there is nothing in the bucket yet
+        await new Promise<void>((ran) => {
+          other = removeQueuedFiles({
+            ...store,
+            async remove(ids) {
+              await store.remove(ids);
+              ran();
+              await otherMayEnd;
+            },
+          });
+        });
+        await store.put(id, bytes);
+      },
+      // And the upload's own removal does not get through
+      remove: async () => Promise.reject(new Error('bucket is away')),
+    };
+    await expect(addVisitorFile(report(token, '203.0.113.56'), racing)).rejects.toMatchObject({ code: 'chat_gone' });
+    finishOther();
+    await other;
+    await removeQueuedFiles(store);
+    expect(files.size).toBe(0);
+    quiet.mockRestore();
+  });
+
+  it('removes what reached the bucket when storing fails after the chat was deleted', async () => {
+    await saveWebsite(brickId, sara.id, { filesOn: true, fileMbPerVisitor: 100, fileMbTotal: 500 });
+    const token = await visitor('203.0.113.57');
+    const failing: VisitorFiles = {
+      ...store,
+      async put(id, bytes) {
+        await deleteVisitorChat(siteKey, token, store);
+        await store.put(id, bytes);
+        throw new Error('the answer was lost');
+      },
+    };
+    await expect(addVisitorFile(report(token, '203.0.113.57'), failing)).rejects.toThrow('the answer was lost');
+    expect(files.size).toBe(0);
+    expect(await prisma.websiteFileRemoval.count()).toBe(0);
   });
 
   it('puts what a visitor wrote in the owner’s chat as quoted words, with every address in full', () => {

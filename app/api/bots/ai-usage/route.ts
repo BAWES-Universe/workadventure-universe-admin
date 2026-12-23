@@ -135,10 +135,10 @@ export async function POST(request: NextRequest) {
         brickRunId: typeof sentRunId === 'string' && sentRunId ? sentRunId.slice(0, 36) : null,
         reportKey,
       };
-      // A row that counts as a reply (not an error, not a greeting, not a look at an image) is written under the lock every voice note reservation counts under
+      // A row that counts as a reply (not an error unless a website visitor asked for it, see COUNTS_AS_REPLY; not a greeting, not a look at an image) is written under the lock every voice note reservation counts under
       // (lib/voice-note-turns.ts): a reservation reads the notes on their way and then the replies used inside one hold of it, so a row is never
       // written between those two reads and a note that was answered is never missed by one of them. Other rows are written as before
-      if (error !== true && !data.greeting && !data.imageRead) {
+      if ((error !== true || data.channel === 'website') && !data.greeting && !data.imageRead) {
         try {
           return await prisma.$transaction(async (tx) => {
             await lockSpeech(tx);

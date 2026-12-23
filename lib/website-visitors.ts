@@ -35,8 +35,6 @@ import { quoted, withoutHidden } from '@/lib/visitor-words';
 export const FILES_MAX = 10;
 export const FILE_BYTES_MAX = 15 * 1024 * 1024;
 export const TURN_BYTES_MAX = 40 * 1024 * 1024;
-/** What a multipart form may add around one file. */
-export const FORM_BYTES_EXTRA = 64 * 1024;
 const MB = 1024 * 1024;
 /** The most messages of one chat that are read back at once, the newest ones. */
 const CHAT_MESSAGES = 500;
@@ -46,6 +44,8 @@ const TEAM_CHAT_BYTES = 20_000;
 
 const HOUR = 3_600_000;
 const SEND_LEASE_MS = 60_000;
+/** How old an upload that never finished is when the sweep gives its space back. Far longer than any one upload takes. */
+const UNFINISHED_UPLOAD_MS = HOUR;
 
 export type Lang = 'en' | 'ar';
 export const langOf = (value: unknown): Lang => (typeof value === 'string' && value.toLowerCase().startsWith('ar') ? 'ar' : 'en');
@@ -217,7 +217,7 @@ export async function visitorChat(siteKey: unknown, token: unknown) {
  */
 export async function removeQueuedFiles(files: VisitorFiles = bucketFiles, only?: string[]): Promise<void> {
   for (;;) {
-    const queued = await prisma.websiteFileRemoval.findMany({ where: only ? { fileId: { in: only } } : {}, orderBy: { queuedAt: 'asc' }, take: 1000, select: { fileId: true } });
+    const queued = await prisma.websiteFileRemoval.findMany({ where: only ? { fileId: { in: only } } : {}, orderBy: { queuedAt: 'asc' }, take: 1000, select: { fileId: true, queuedAt: true } });
     if (queued.length === 0) return;
     const ids = queued.map((one) => one.fileId);
     try {
@@ -227,9 +227,16 @@ export async function removeQueuedFiles(files: VisitorFiles = bucketFiles, only?
       await prisma.websiteFileRemoval.updateMany({ where: { fileId: { in: ids } }, data: { queuedAt: new Date() } });
       throw error;
     }
-    await prisma.websiteFileRemoval.deleteMany({ where: { fileId: { in: ids } } });
+    // Only the rows as they were read: one queued again meanwhile (its upload has just landed) is removed once more
+    await prisma.websiteFileRemoval.deleteMany({ where: { OR: queued.map(({ fileId, queuedAt }) => ({ fileId, queuedAt })) } });
     if (queued.length < 1000) return;
   }
+}
+
+/** Puts objects on the removal queue, or back at its end when they are there already, so a removal running now keeps them. */
+async function queueRemoval(id: string) {
+  const queuedAt = new Date();
+  await prisma.websiteFileRemoval.upsert({ where: { fileId: id }, create: { fileId: id, queuedAt }, update: { queuedAt } });
 }
 
 /** Removes now; a bucket that does not answer is left to the sweep. */
@@ -266,7 +273,7 @@ const tooBig = () => new WebsiteError('That file is too large.', 413, 'too_big')
 export async function reserveVisitorFile(input: { siteKey: unknown; token: unknown; declared: number; ip: string }, now: Date = new Date()) {
   const { website, visitor } = await websiteAndVisitor(input.siteKey, input.token);
   if (!takesFiles(website)) throw new WebsiteError('Files are off here.', 403, 'files_off');
-  if (input.declared <= 0 || input.declared > FILE_BYTES_MAX + FORM_BYTES_EXTRA) throw tooBig();
+  if (input.declared <= 0 || input.declared > FILE_BYTES_MAX) throw tooBig();
   const ipHash = hashIp(input.ip);
   const since = new Date(now.getTime() - website.perVisitorSeconds * 1000);
   const id = randomUUID();
@@ -277,9 +284,7 @@ export async function reserveVisitorFile(input: { siteKey: unknown; token: unkno
     const recent = await tx.websiteCount.count({ where: { botId: website.botId, kind: 'file', createdAt: { gt: since }, OR: [{ visitorId: visitor.id }, { ipHash }] } });
     if (recent >= Math.max(FILES_MAX, website.perVisitorReplies)) throw new WebsiteError('Try again later.', 429, 'slow_down');
     const used = await fileSpace(tx, website.botId, visitor.id, ipHash, id);
-    // The form around the file is not the file: the exact size is checked again once it is read
-    const atLeast = Math.max(1, input.declared - FORM_BYTES_EXTRA);
-    if (used.mine + atLeast > space.visitor || used.all + atLeast > space.all) throw noRoom();
+    if (used.mine + input.declared > space.visitor || used.all + input.declared > space.all) throw noRoom();
     await tx.websiteFile.create({ data: { id, visitorId: visitor.id, ipHash, name: 'file', type: 'application/octet-stream', size: input.declared, createdAt: now } });
     await tx.websiteCount.create({ data: { id: `file:${id}`, botId: website.botId, kind: 'file', visitorId: visitor.id, ipHash, createdAt: now } });
   });
@@ -288,9 +293,10 @@ export async function reserveVisitorFile(input: { siteKey: unknown; token: unkno
 
 export type FileHold = Awaited<ReturnType<typeof reserveVisitorFile>>;
 
-/** A file that never made it: its row goes. */
+/** A file that never made it: its row goes, and whatever of it reached the bucket. */
 export async function releaseVisitorFile(id: string, files: VisitorFiles = bucketFiles) {
   await prisma.websiteFile.deleteMany({ where: { id } });
+  await queueRemoval(id);
   await removeSoon(files, [id]);
 }
 
@@ -320,8 +326,8 @@ export async function storeVisitorFile(hold: FileHold, input: { name: string; ty
     throw error;
   }
   // The chat may have been deleted while the bytes were on their way: then what was just stored goes too
-  if (!(await prisma.websiteFile.findUnique({ where: { id }, select: { id: true } }))) {
-    await prisma.websiteFileRemoval.createMany({ data: [{ fileId: id }], skipDuplicates: true });
+  if (!(await prisma.websiteFile.updateMany({ where: { id }, data: { stored: true } })).count) {
+    await queueRemoval(id);
     await removeSoon(files, [id]);
     throw new WebsiteError('That chat is gone.', 404, 'chat_gone');
   }
@@ -523,12 +529,11 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
     }
 
     await tx.websiteReply.create({ data: { turnId: input.turnId, botId: website.botId, visitorId: visitor.id, ipHash, ownerId, payer, createdAt: now } });
-    const said = await tx.websiteMessage.findFirst({ where: { visitorId: visitor.id, turnId: input.turnId, sender: 'visitor' } });
-    if (!said) {
-      await tx.websiteMessage.create({
-        data: { visitorId: visitor.id, turnId: input.turnId, sender: 'visitor', text: message, ...(attached.length ? { files: attached.map((file) => ({ id: file.id, name: file.name })) } : {}), createdAt: now },
-      });
-    }
+    // The chat keeps what the AI is given: a try asked again with other words or files replaces what was kept for it
+    const said = await tx.websiteMessage.findFirst({ where: { visitorId: visitor.id, turnId: input.turnId, sender: 'visitor' }, select: { id: true } });
+    const words = { text: message, files: attached.length ? attached.map((file) => ({ id: file.id, name: file.name })) : Prisma.DbNull };
+    if (said) await tx.websiteMessage.update({ where: { id: said.id }, data: words });
+    else await tx.websiteMessage.create({ data: { visitorId: visitor.id, turnId: input.turnId, sender: 'visitor', ...words, createdAt: now } });
     await tx.websiteVisitor.update({ where: { id: visitor.id }, data: { lastAt: now } });
     return null;
   });
@@ -722,21 +727,30 @@ export async function askForPerson(input: z.infer<typeof handoffSchema>, now: Da
     // A request the team's side turns down: the website is off, or the owner has no chat to get it in
     if (!(await liveWebsite(input.key))) return { state: 'refused' };
     await filesOfVisitor(visitor.id, input.files);
+    const taken = () => new WebsiteError('That request belongs to another chat.', 409);
     const ipHash = hashIp(input.ip);
     const since = new Date(now.getTime() - website.perVisitorSeconds * 1000);
     await prisma.$transaction(async (tx) => {
       await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:bot:${website.botId}`}))`);
-      if (await tx.websiteHandoff.findUnique({ where: { requestId: input.requestId }, select: { requestId: true } })) return;
+      const there = await tx.websiteHandoff.findUnique({ where: { requestId: input.requestId }, select: { visitorId: true } });
+      if (there) {
+        if (there.visitorId !== visitor.id) throw taken();
+        return;
+      }
+      // A request id stands for one request for as long as it is counted
+      if (await tx.websiteCount.findUnique({ where: { id: `person:${input.requestId}` }, select: { id: true } })) throw taken();
       const asked = { botId: website.botId, kind: 'person' };
       const mine = await tx.websiteCount.count({ where: { ...asked, createdAt: { gt: since }, OR: [{ visitorId: visitor.id }, { ipHash }] } });
       // And all visitors together: as many as the replies the owner allowed them, in the same hours, counted apart
       const all = website.totalReplies && website.totalHours ? await tx.websiteCount.count({ where: { ...asked, createdAt: { gt: new Date(now.getTime() - website.totalHours * HOUR) } } }) : 0;
       if (mine >= website.perVisitorReplies || (website.totalReplies && all >= website.totalReplies)) throw new WebsiteError('Try again later.', 429, 'slow_down');
-      await tx.websiteCount.createMany({ data: [{ id: `person:${input.requestId}`, ...asked, visitorId: visitor.id, ipHash, createdAt: now }], skipDuplicates: true });
-      await tx.websiteHandoff.createMany({
-        data: [{ requestId: input.requestId, visitorId: visitor.id, question: input.question, email: input.email || null, includeChat: input.includeChat, fileIds: input.files, createdAt: now }],
-        skipDuplicates: true,
+      // Another website's lock is not ours: of two that reach the same id at once, the second is turned away here
+      await tx.websiteCount.create({ data: { id: `person:${input.requestId}`, ...asked, visitorId: visitor.id, ipHash, createdAt: now } });
+      await tx.websiteHandoff.create({
+        data: { requestId: input.requestId, visitorId: visitor.id, question: input.question, email: input.email || null, includeChat: input.includeChat, fileIds: input.files, createdAt: now },
       });
+    }).catch((error) => {
+      throw error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002' ? taken() : error;
     });
   }
   if (!(await lease(input.requestId, now))) return { state: 'pending' };
@@ -851,6 +865,8 @@ export async function sweepWebsiteChats(now: Date = new Date(), files: VisitorFi
       failed('sweep one website')(error);
     }
   }
+  // An upload that a restart cut off never said it was stored: its space is given back, and anything of it in the bucket goes
+  await prisma.websiteFile.deleteMany({ where: { stored: false, createdAt: { lt: new Date(now.getTime() - UNFINISHED_UPLOAD_MS) } } }).catch(failed('sweep unfinished uploads'));
   const year = { createdAt: { lt: new Date(now.getTime() - 367 * 24 * HOUR) } };
   await prisma.websiteReply.deleteMany({ where: year }).catch(failed('sweep old counts'));
   await prisma.websiteCount.deleteMany({ where: year }).catch(failed('sweep old counts'));

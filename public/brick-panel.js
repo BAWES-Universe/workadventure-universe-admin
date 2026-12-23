@@ -457,9 +457,10 @@
       if (file.size > FILE_BYTES_MAX || total + file.size > TURN_BYTES_MAX) return (state.error = t.tooBig);
       total += file.size;
       state.uploading += 1;
-      var form = new FormData();
-      form.append('file', file);
-      call(api + '/files', { method: 'POST', headers: auth(), body: form })
+      var headers = auth();
+      headers['Content-Type'] = file.type || 'application/octet-stream';
+      headers['X-File-Name'] = encodeURIComponent(file.name);
+      call(api + '/files', { method: 'POST', headers: headers, body: file })
         .then(function (answer) {
           state.uploading -= 1;
           if (answer.ok) state.pending.push(answer.body);

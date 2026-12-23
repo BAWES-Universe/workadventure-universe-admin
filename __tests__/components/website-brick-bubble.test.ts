@@ -185,6 +185,23 @@ describe('the panel', () => {
   });
 });
 
+describe('adding a file', () => {
+  it('sends the file itself, with its type and name', async () => {
+    await panel({ filesOn: true });
+    await start();
+    answers['/files'] = [{ body: { id: 'f1', name: 'تقرير.txt', type: 'text/plain', size: 1 } }];
+    const picker = document.querySelector<HTMLInputElement>('input[type=file]')!;
+    const file = new File(['x'], 'تقرير.txt', { type: 'text/plain' });
+    Object.defineProperty(picker, 'files', { value: [file] });
+    picker.dispatchEvent(new Event('change'));
+    await settle();
+    const [, options] = (window.fetch as jest.Mock).mock.calls.at(-1)!;
+    expect(options.body).toBe(file);
+    expect(options.headers).toEqual({ Authorization: 'Bearer token-0123456789-0123456789', 'Content-Type': 'text/plain', 'X-File-Name': encodeURIComponent('تقرير.txt') });
+    expect(text()).toContain('تقرير.txt');
+  });
+});
+
 describe('a file there is no room for', () => {
   it('says no more can be added', async () => {
     await panel({ filesOn: true });
