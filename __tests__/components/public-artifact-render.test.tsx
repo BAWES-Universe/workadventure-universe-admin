@@ -5,7 +5,7 @@ import { PublicArtifact } from '@/components/public-artifact';
 import { SESSION_STORAGE_KEY } from '@/lib/client-auth';
 
 const url = 'https://assets.example.test/first/index.html';
-const view = { title: 'App', kind: 'app' as const, version: 2, content: null, makerName: 'Maker', url };
+const view = { title: 'App', kind: 'app' as const, version: 2, content: null, makerName: 'Maker', byName: null, url };
 const receipt = { renderToken: 'only-for-host', signedIn: false };
 const entry = { name: url, initiatorType: 'iframe', responseStatus: 200 };
 const sent = jest.fn();

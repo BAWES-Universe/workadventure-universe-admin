@@ -1103,7 +1103,7 @@ describe('artifacts', () => {
     };
     const page = (id: string) => openByLink(id, { files: fakeFiles, now: new Date() });
 
-    it('shows the latest version of what the owner shared by link, and nothing about the people', async () => {
+    it('shows the latest version of what the owner shared by link, and of the people only the owner’s name', async () => {
       const made = await makeApp();
       const id = made.artifact.id;
       await call(change, { botId: 'bot1', person: person('owner'), chat: NEARBY, content: '<p>2</p>' }, { id });
@@ -1111,7 +1111,40 @@ describe('artifacts', () => {
       const view = await page(id);
       expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'Scout', version: 2, content: null });
       expect(view.url).toContain(db.versions.find((v) => v.artifactId === id && v.number === 2)!.fileKey);
-      expect(Object.keys(view).sort()).toEqual(['content', 'kind', 'makerName', 'title', 'url', 'version']);
+      expect(Object.keys(view).sort()).toEqual(['byName', 'content', 'kind', 'makerName', 'title', 'url', 'version']);
+    });
+
+    it('names the owner beside the Brick until they turn it off in Share, and again when they turn it back on', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const owner = db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
+      owner.name = 'AH(Melon)';
+      await sharing(id, { openScope: 'link' });
+      expect((await page(id)).byName).toBe('AH(Melon)');
+      const off = await sharing(id, { nameOnLink: false });
+      expect(off.status).toBe(200);
+      expect(off.body.artifact).toMatchObject({ openScope: 'link', nameOnLink: false, owner: { name: 'AH(Melon)' } });
+      expect((await page(id)).byName).toBeNull();
+      await sharing(id, { nameOnLink: true });
+      expect((await page(id)).byName).toBe('AH(Melon)');
+    });
+
+    it('never puts an email address on the page as a name, and takes only true or false', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const owner = db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
+      owner.name = 'melon@example.com';
+      await sharing(id, { openScope: 'link' });
+      expect((await page(id)).byName).toBeNull();
+      expect((await sharing(id, { nameOnLink: 'no' })).status).toBeGreaterThanOrEqual(400);
+    });
+
+    it('keeps the choice when the page becomes Just you', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      await sharing(id, { nameOnLink: false });
+      await sharing(id, { openScope: 'me' });
+      expect(db.artifacts.find((a) => a.id === id)!.nameOnLink).toBe(false);
     });
 
     it('says the same for what is not shared by link, what is switched off again, what is deleted and what is not there', async () => {

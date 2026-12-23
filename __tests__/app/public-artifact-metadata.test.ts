@@ -6,7 +6,7 @@ jest.mock('@/lib/artifact-service', () => ({ openByLink: jest.fn() }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 
 const opened = openByLink as jest.MockedFunction<typeof openByLink>;
-const page: PublicView = { title: 'Dubai trip, day 3', kind: 'page', makerName: 'Laura', version: 4, url: 'https://artifacts.example/p.html', content: null };
+const page: PublicView = { title: 'Dubai trip, day 3', kind: 'page', makerName: 'Laura', byName: null, version: 4, url: 'https://artifacts.example/p.html', content: null };
 const metadataFor = (id: string) => generateMetadata({ params: Promise.resolve({ id }) });
 
 describe('what a pasted artifact link previews as', () => {
@@ -28,6 +28,11 @@ describe('what a pasted artifact link previews as', () => {
       opened.mockResolvedValue({ ...page, kind });
       expect((await metadataFor(`k-${kind}`)).description).toBe(`${name} by Laura`);
     }
+  });
+
+  it('names the person with their Brick when the link may show their name', async () => {
+    opened.mockResolvedValue({ ...page, byName: 'AH(Melon)', makerName: 'Brick' });
+    expect((await metadataFor('named')).description).toBe('Page by AH(Melon) with Brick');
   });
 
   it('keeps the plain "Universe" for a link that is not available or could not be loaded', async () => {

@@ -139,6 +139,8 @@ export interface ArtifactView {
   version: number;
   openScope: string;
   changeScope: string;
+  /** Whether the page its link opens names the owner beside the Brick (the owner's choice in Share). */
+  nameOnLink: boolean;
   /** The kind of chat it was made in; a copy has none. */
   chatKind: string | null;
   copiedFromId: string | null;
@@ -227,6 +229,7 @@ function viewOf(artifact: ArtifactRow, shown?: Shown): ArtifactView {
     version: shown?.pinned ? shown.number : artifact.latestVersion,
     openScope: artifact.openScope,
     changeScope: artifact.changeScope,
+    nameOnLink: artifact.nameOnLink,
     chatKind: artifact.chatKind,
     copiedFromId: artifact.copiedFromId,
     createdAt: artifact.createdAt.toISOString(),
@@ -951,6 +954,7 @@ export async function readVersionCode(id: string, number: number, viewer: Viewer
 export interface SharingInput {
   openScope?: unknown;
   changeScope?: unknown;
+  nameOnLink?: unknown;
 }
 
 export async function setSharing(id: string, viewer: Viewer, input: SharingInput, ctx: Context = defaultContext()): Promise<{ artifact: ArtifactView }> {
@@ -960,7 +964,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     const who = await whoIsLooking(artifact, viewer);
     requireOpen(artifact, who, now);
     requireOwner(artifact, who);
-    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean } = {};
+    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean; nameOnLink?: boolean } = {};
     if (input.openScope !== undefined) {
       if (!isOneOf(OPEN_SCOPES, input.openScope)) throw new ArtifactError('invalid_open_scope', 422, 'Who can open it is me, chat, link or public.');
       data.openScope = input.openScope;
@@ -971,7 +975,11 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       if (!isOneOf(CHANGE_SCOPES, input.changeScope)) throw new ArtifactError('invalid_change_scope', 422, 'Who can ask for changes is owner or openers.');
       data.changeScope = input.changeScope;
     }
-    if (Object.keys(data).length === 0) throw new ArtifactError('nothing_to_change', 422, 'Send who can open it, who can ask for changes, or both.');
+    if (input.nameOnLink !== undefined) {
+      if (typeof input.nameOnLink !== 'boolean') throw new ArtifactError('invalid_name_on_link', 422, 'Whether the link shows your name is true or false.');
+      data.nameOnLink = input.nameOnLink;
+    }
+    if (Object.keys(data).length === 0) throw new ArtifactError('nothing_to_change', 422, 'Send who can open it, who can ask for changes, or whether the link shows your name.');
     // What this request wrote, as read with the write's own condition (the write below lands only on the openScope read here)
     const wrote = () => observeCommit(artifact.id, {
       kind: 'share', version: artifact.latestVersion, fromScope: artifact.openScope, toScope: data.openScope ?? artifact.openScope,
@@ -980,7 +988,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // Becoming "Just you" is more than a word in a column: its files move first (see makeJustYou)
     if (data.openScope === 'me' && !isJustYou(artifact)) {
       try {
-        await makeJustYou(artifact, data.changeScope, ctx);
+        await makeJustYou(artifact, data.changeScope, ctx, data.nameOnLink);
       } catch (error) {
         // Only who may ask for changes or the published version moved between the read and the write: read it again, as the other ways of
         // sharing do. A new version or another sharing in that moment keeps the answer it always had (409, asked again by the person)
@@ -1185,10 +1193,10 @@ export function moveStepMs(versions: number): number {
  * until it is gone; the owner is told it is not finished, and asking again finishes it (see closeOldAddresses). A copy
  * that a browser or a network cache already holds cannot be taken back; nothing new is ever served from the old address.
  */
-async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | undefined, ctx: Context): Promise<void> {
+async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | undefined, ctx: Context, nameOnLink?: boolean): Promise<void> {
   // Asked first: without Orbit's own address its owner could not be shown it afterwards
   orbitAddress();
-  await moveFiles(artifact, ctx, { openScope: 'me', followsLatest: false, ...(changeScope ? { changeScope } : {}) });
+  await moveFiles(artifact, ctx, { openScope: 'me', followsLatest: false, ...(changeScope ? { changeScope } : {}), ...(nameOnLink === undefined ? {} : { nameOnLink }) });
 }
 
 /**
@@ -1501,6 +1509,8 @@ export interface PublicView {
   title: string;
   kind: ArtifactKind;
   makerName: string;
+  /** The owner's name, shown beside the Brick's; null when there is none to show, or the owner keeps it off the link. */
+  byName: string | null;
   version: number;
   /** Where the file is served from, for the locked box. Null for a "Just you" document, which is drawn from `content`. */
   url: string | null;
@@ -1535,12 +1545,22 @@ export async function openOwned(id: string, userId: string, ctx: Context = defau
   return viewOfVersion(artifact, shown, await findShown(artifact, shown), files, isJustYou(artifact) ? await issuePass(artifact, userId, now) : null);
 }
 
+/**
+ * The owner's name as the link may show it: the name they go by in Universe. Never something that reads as an email address
+ * (an account that never picked a name can carry one over from sign-in).
+ */
+function nameShownByLink(artifact: Pick<ArtifactRow, 'nameOnLink' | 'owner'>): string | null {
+  const name = artifact.nameOnLink ? artifact.owner?.name?.trim() : null;
+  return name && !/\S@\S+\.\S/.test(name) ? name : null;
+}
+
 async function viewOfVersion(artifact: ArtifactRow, shown: Shown, row: VersionRow, files: Context['files'], pass: Pass | null = null): Promise<PublicView> {
   const kind = artifact.kind as ArtifactKind;
   return {
     title: shown.title,
     kind,
     makerName: artifact.makerName,
+    byName: nameShownByLink(artifact),
     version: row.number,
     url: addressOf(artifact, row, files, pass),
     content: kind === 'markdown' ? await files.get(row.fileKey) : null,

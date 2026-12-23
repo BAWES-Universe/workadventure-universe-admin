@@ -37,7 +37,7 @@ export default function YourArtifactPage() {
       {view === 'failed' && <p className={passport.empty}>This artifact could not be loaded. Try again in a moment.</p>}
       {view !== null && typeof view === 'object' && (
         <div className="flex min-h-[70dvh] flex-col gap-4">
-          <ArtifactBox view={view} />
+          <ArtifactBox view={view} mine />
         </div>
       )}
     </div>

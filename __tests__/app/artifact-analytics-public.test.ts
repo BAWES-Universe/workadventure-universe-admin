@@ -21,7 +21,7 @@ const id = '74df9535-52ff-42ca-9031-e0887f84d409';
 const userId = '914dc795-0dd3-41dd-9fd6-346b59c0823b';
 const sessionId = 'orb_sess_v2_' + '8'.repeat(64);
 const params = Promise.resolve({ id });
-const view = { title: 'secret title', makerName: 'maker@example.test', kind: 'app' as const, version: 3, content: null, url: 'https://hidden.example.test/index.html' };
+const view = { title: 'secret title', makerName: 'maker@example.test', byName: null, kind: 'app' as const, version: 3, content: null, url: 'https://hidden.example.test/index.html' };
 const request = () => new Headers({ 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'user-agent': 'Mozilla/5.0', referer: 'https://example.test/chat-secret' });
 const pending: (() => Promise<void>)[] = [];
 const flush = async () => { for (const task of pending.splice(0)) await task(); };
