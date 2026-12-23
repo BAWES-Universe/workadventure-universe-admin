@@ -37,7 +37,7 @@ export function failureCode(error: unknown): string {
 }
 
 /** Where our code runs from, read from this file's own frame (not process.cwd, which the middleware's runtime refuses). */
-const ROOT = /(\/[^\s():]*?\/)(?:\.next|lib)\//.exec(new Error().stack ?? '')?.[1] ?? '/app/';
+const ROOT = /(?:file:\/\/)?(\/[^\s():]*?\/)(?:\.next|lib)\//.exec(new Error().stack ?? '')?.[1] ?? '/app/';
 
 /**
  * One frame: where it is and nothing else. A function's name can be set at run time, and a path without a root can be words that only look

@@ -26,7 +26,7 @@ const NOT_A_MODEL =
  * outside them is left out: the row still says why the call failed.
  */
 const MODEL_FAMILY =
-    /(?:^|[^a-z])(?:gpt|chatgpt|o[1-9](?![a-z0-9])|claude|sonnet|opus|haiku|gemini|gemma|llama|codellama|tinyllama|llava|mistral|mixtral|ministral|magistral|devstral|codestral|leanstral|pixtral|voxtral|deepseek|qwen|qwq|kimi|moonshot|glm|grok|command|phi|minimax|nova|sonar|nemotron|whisper|tts|orpheus|bulbul|flux|dall-e|embed|rerank|bge|hermes|jamba|mimo|doubao|hunyuan|ernie|granite|falcon|olmo|starcoder|smollm|minicpm|moondream|vicuna|zephyr|wizardlm|dolphin|mythomax|magnum|muse|reka|lfm|sarvam|allam|palmyra)/i;
+    /(?:^|[^a-z])(?:gpt|chatgpt|o[1-9](?![a-z0-9])|claude|sonnet|opus|haiku|gemini|gemma|llama|codellama|tinyllama|llava|mistral|mixtral|ministral|magistral|devstral|codestral|leanstral|pixtral|voxtral|deepseek|qwen|qwq|kimi|moonshot|glm|grok|command|compound|phi|minimax|nova|sonar|nemotron|whisper|tts|orpheus|bulbul|flux|dall-e|embed|rerank|bge|hermes|jamba|mimo|doubao|hunyuan|ernie|granite|falcon|olmo|starcoder|smollm|minicpm|moondream|vicuna|zephyr|wizardlm|dolphin|mythomax|magnum|muse|reka|lfm|sarvam|allam|palmyra)/i;
 
 function modelName(value: unknown): string | null {
   if (typeof value !== 'string') return null;
