@@ -8,6 +8,7 @@ import { discoverVoiceModels } from '@/lib/voice-discovery';
 import { fixedVoiceModel, modelDoes, talksLive, voicesTiedToModels } from '@/lib/voice-key-companies';
 import { lendModelId, readLendModels } from '@/lib/voice-keys';
 import { isOwnSpeechAdapter } from '@/lib/voice-own-server';
+import { offMatchFor, type OffMatch } from '@/lib/voice-off-matches';
 import { claimVoiceKeyTry, healthOf, tryIsDue } from '@/lib/voice-key-health';
 import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits, servedVoiceLimits } from '@/lib/voice-limits';
@@ -101,8 +102,12 @@ export function followUniverseAi(profile: VoiceProfile, providers: Map<string, V
  * key never borrows (the maker pays for that one), and nothing is borrowed when Universe AI has no usable default for the job, or
  * no starting voice to speak with: then the bot answers in text as before. `providers` must hold the server's defaults
  * (providersFor loads them).
+ *
+ * `match` is the voice picked for this Brick when its speaking company was turned off (item 63, lib/voice-match.ts): it speaks
+ * with that voice instead of the starting one, and answers in text when none matched (or the match was made for another company
+ * than Universe AI speaks with now). A company turned off before voices were matched has none, and borrows as above.
  */
-export function borrowUniverseAi(profile: VoiceProfile, providers: Map<string, VoiceProvider>): VoiceProfile {
+export function borrowUniverseAi(profile: VoiceProfile, providers: Map<string, VoiceProvider>, match?: OffMatch): VoiceProfile {
   const borrow = <P extends 'recognition' | 'speech'>(part: P): VoiceProfile[P] => {
     const choice = profile[part];
     const own = providers.get(choice.providerId);
@@ -111,6 +116,14 @@ export function borrowUniverseAi(profile: VoiceProfile, providers: Map<string, V
     const models = now && providerReady(now) ? readModels(now.models).filter((entry) => entry.kind === part) : [];
     if (!now || !models.length) return choice;
     if (part === 'recognition') return { providerId: now.id, model: models[0].id } as VoiceProfile[P];
+    if (match) {
+      const voice = match.toProviderId === now.id ? match.voice : null;
+      if (!voice) return choice;
+      const own = fixedVoiceModel(now.adapter, voice.voiceId) ?? voice.model;
+      // The model it was matched on; when that one is gone, the starting model, unless this company ties voices to models
+      const listed = models.find((entry) => entry.id === own) ?? (voicesTiedToModels(now.adapter) ? undefined : models[0]);
+      return (listed ? { providerId: now.id, model: listed.id, voiceId: voice.voiceId, voiceName: voice.voiceName } : choice) as VoiceProfile[P];
+    }
     if (!now.defaultVoiceId) return choice;
     // The starting voice speaks with its own model when the company names it (Groq's Orpheus); a voice Rime lists is offered
     // as the starting voice only when it speaks the starting model (listServerVoices), and a new starting model drops it
@@ -487,7 +500,9 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
   const { providers, lent } = await providersFor(parsed.data, brick ? { createdById: bot.ownerId, universeId: null } : { createdById: bot.createdById, universeId: room?.world.universeId ?? null });
   // A bot on Universe AI speaks with the models Universe AI uses now, not the ones it was turned on with, and a part on a
   // company a super admin turned off borrows what Universe AI uses now until it is on again
-  const profile = borrowUniverseAi(followUniverseAi(parsed.data, providers), providers);
+  const speaker = providers.get(parsed.data.speech.providerId);
+  const match = speaker && speaker.ownerId === null && !speaker.enabled ? await offMatchFor(speaker.id, botId) : undefined;
+  const profile = borrowUniverseAi(followUniverseAi(parsed.data, providers), providers, match);
   if (profileProblem(profile, providers, lent)) return result('provider', revision.number);
   if (!options.ignoreKeyHealth) {
     const ids = [...new Set([profile.recognition.providerId, profile.speech.providerId])];

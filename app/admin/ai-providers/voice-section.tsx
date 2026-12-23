@@ -5,7 +5,7 @@
  * companies people can add their own voice key for.
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { AudioLines, Ear, Info, Loader2, Pause, Play, Plus, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -17,6 +17,8 @@ import { EntityRow, LoadError, LoadingRows, SectionHeader, StatLine } from '../c
 import { ProviderLogo } from '../components/ds/provider-logo';
 import { FormSheet } from '../components/form-sheet';
 import { EnabledPill } from './components/provider-state';
+import { OffBody, useOffMatches } from './voice/voice-matches';
+import { useSamples } from './voice/voice-samples';
 import {
   Caption,
   DefaultPills,
@@ -27,7 +29,6 @@ import {
   callOrbit,
   companyLabel,
   defaultChangeLine,
-  OffJobRows,
   offJobs,
   doesLine,
   isOwnServer,
@@ -219,60 +220,6 @@ const languageName = (code: string) => {
 
 /** At most this many voices are drawn at once; searching narrows the rest. */
 const SHOWN_VOICES = 100;
-
-/** Plays one voice's free sample, one at a time. A sample that needs the key is fetched through Orbit. */
-function useSamples() {
-  const audio = useRef<HTMLAudioElement | null>(null);
-  const link = useRef<string | null>(null);
-  // Goes up with every start and stop: a sample that is still being fetched when it changes is dropped, never played
-  const turn = useRef(0);
-  const [playing, setPlaying] = useState<string | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
-  function stop() {
-    turn.current += 1;
-    audio.current?.pause();
-    audio.current = null;
-    if (link.current) URL.revokeObjectURL(link.current);
-    link.current = null;
-    setPlaying(null);
-  }
-  useEffect(() => stop, []);
-  async function play(voice: Voice) {
-    if (playing === voice.voiceId) return stop();
-    stop();
-    if (!voice.previewUrl) return;
-    const mine = turn.current;
-    setFailed(null);
-    setPlaying(voice.voiceId);
-    let fetched: string | null = null;
-    try {
-      let src = voice.previewUrl;
-      if (src.startsWith('/')) {
-        const { authenticatedFetch } = await import('@/lib/client-auth');
-        const response = await authenticatedFetch(src);
-        if (!response.ok) throw new Error('sample');
-        const blob = await response.blob();
-        if (mine !== turn.current) return;
-        fetched = URL.createObjectURL(blob);
-        src = fetched;
-      }
-      const element = new Audio(src);
-      element.onended = stop;
-      audio.current = element;
-      link.current = fetched;
-      await element.play();
-    } catch {
-      // Stopped, or another sample started, while this one was loading: nothing to say
-      if (mine !== turn.current) {
-        if (fetched && link.current !== fetched) URL.revokeObjectURL(fetched);
-        return;
-      }
-      stop();
-      setFailed(`Couldn’t play ${voice.name}’s sample.`);
-    }
-  }
-  return { playing, failed, play, stop };
-}
 
 function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
   const candidates = providers.filter((provider) => provider.speech);
@@ -467,11 +414,12 @@ function OffSheet({ provider, providers, onClose, onSaved }: { provider: ServerV
   const [failure, setFailure] = useState<string | null>(null);
   const { addToast } = useToast();
   const jobs = provider ? offJobs(provider, providers) : [];
+  const matches = useOffMatches(provider && provider.bots.speech > 0 ? provider.id : null);
   async function disable() {
     if (!provider) return;
     setBusy(true);
     setFailure(null);
-    const answer = await callOrbit('PATCH', `/api/admin/voice-providers/${encodeURIComponent(provider.id)}`, { enabled: false });
+    const answer = await callOrbit('PATCH', `/api/admin/voice-providers/${encodeURIComponent(provider.id)}`, { enabled: false, ...matches.body });
     setBusy(false);
     if (!answer.ok) {
       setFailure(answer.error);
@@ -483,9 +431,9 @@ function OffSheet({ provider, providers, onClose, onSaved }: { provider: ServerV
   }
   return (
     <FormSheet open={provider !== null} onOpenChange={(next) => !next && !busy && onClose()} title={provider ? `Disable ${provider.name}?` : 'Disable?'}>
-      <OffJobRows jobs={jobs} />
+      <OffBody name={provider?.name ?? ''} jobs={jobs} matches={matches} />
       {failure && <Refused>{failure}</Refused>}
-      <SheetButtons go="Disable" busy={busy} onClose={onClose} onGo={() => void disable()} />
+      <SheetButtons go="Disable" busy={busy} disabled={matches.loading} onClose={onClose} onGo={() => void disable()} />
     </FormSheet>
   );
 }

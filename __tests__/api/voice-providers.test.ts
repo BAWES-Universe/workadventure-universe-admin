@@ -19,6 +19,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(),
     $queryRaw: jest.fn(),
+    appSetting: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn(), deleteMany: jest.fn() },
     voiceProvider: { findMany: jest.fn(), findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn(), delete: jest.fn() },
   },
 }));

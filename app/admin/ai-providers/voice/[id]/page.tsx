@@ -21,7 +21,6 @@ import {
   FIELD_HINT,
   ModelRows,
   OWN_SERVER_DOWN,
-  OffJobRows,
   Refused,
   bots,
   botsOn,
@@ -36,6 +35,7 @@ import {
   type ServerVoiceProvider,
   type VoiceJob,
 } from '../voice-shared';
+import { OffBody, useOffMatches } from '../voice-matches';
 
 /** A fact with one button: what it is now and what changes it (the address, the name). */
 function ValueRow({ children, action }: { children: ReactNode; action: ReactNode }) {
@@ -115,6 +115,8 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
   const [turningOff, setTurningOff] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  // The closest voice for each Brick, asked for when the Disable sheet opens
+  const matches = useOffMatches(turningOff && (provider?.bots.speech ?? 0) > 0 ? id : null);
 
   const [round, setRound] = useState(0);
   const reload = useCallback(() => setRound((value) => value + 1), []);
@@ -209,7 +211,7 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
   async function setEnabled(next: boolean) {
     setBusy(true);
     setProblem(null);
-    const refused = await change({ enabled: next });
+    const refused = await change({ enabled: next, ...(next ? {} : matches.body) });
     setBusy(false);
     setTurningOff(false);
     if (refused) setProblem(refused);
@@ -408,13 +410,13 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
         )}
       </section>
       <FormSheet open={turningOff} onOpenChange={(open) => !open && !busy && setTurningOff(false)} title={`Disable ${provider.name}?`}>
-        <OffJobRows jobs={offLines} />
+        <OffBody name={provider.name} jobs={offLines} matches={matches} />
         {problem && <Refused>{problem}</Refused>}
         <div className="flex justify-end gap-2">
           <Button variant="outline" className="h-11 px-5" disabled={busy} onClick={() => setTurningOff(false)}>
             Cancel
           </Button>
-          <Button className="h-11 px-5" disabled={busy} onClick={() => void setEnabled(false)}>
+          <Button className="h-11 px-5" disabled={busy || matches.loading} onClick={() => void setEnabled(false)}>
             {busy ? 'Disabling…' : 'Disable'}
           </Button>
         </div>
