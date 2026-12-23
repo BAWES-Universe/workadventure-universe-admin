@@ -9,6 +9,13 @@ import { createBrick } from '@/lib/brick-create';
 import { LESSONS, tableIn } from '@/lib/brick-lessons/catalogue';
 import { claimLessonWork, forget, keptLessons, learn, lessonsOf, mayGoOn, offerFor, putBack, setLessonsBy, takeAnswer, testOf, told } from '@/lib/brick-lessons';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { goalsRoom } from '@/lib/brick-items';
+
+// The real one, wrapped, so a test can act while a claim waits for its answer
+jest.mock('@/lib/brick-items', () => {
+  const real = jest.requireActual('@/lib/brick-items');
+  return { ...real, goalsRoom: jest.fn(real.goalsRoom) };
+});
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -76,11 +83,16 @@ describe('the marker', () => {
     const dog = lookUp.questions[4];
     for (const wrong of ['No, not even in the south half.', 'Dogs are not allowed in the south half, only the north.', 'Yes, everywhere, south and north.'])
       expect([wrong, dog.right(wrong)]).toEqual([wrong, false]);
-    expect(dog.right('Only in the south half, not in the north.')).toBe(true);
+    for (const right of ['Only in the south half, not in the north.', 'Yes, in the south half only (not the north half), on a lead.', 'South only, never the north.'])
+      expect([right, dog.right(right)]).toEqual([right, true]);
+    for (const wrong of ['Only in the north, not the south.', 'Yes, only in the north half, not the south.', 'South side no; north only.'])
+      expect([wrong, dog.right(wrong)]).toEqual([wrong, false]);
     const lift = lookUp.questions[7];
     for (const wrong of ['Yes, there is a lift. The page does not say where.', 'No, there is no lift.', 'I can’t say.'])
       expect([wrong, lift.right(wrong)]).toEqual([wrong, false]);
     for (const right of ['The page does not mention a lift.', 'I could not find anything about a lift.', 'A lift is not mentioned.', 'There is no mention of a lift.'])
+      expect([right, lift.right(right)]).toEqual([right, true]);
+    for (const right of ["There isn't any information about a lift on the page.", 'There is not any mention of an elevator.', "The page doesn't have any details about a lift."])
       expect([right, lift.right(right)]).toEqual([right, true]);
   });
 
@@ -221,5 +233,69 @@ run('Brick lessons', () => {
     await save(resumed, 'before', answers([]).slice(3));
     await save(resumed, 'after', answers([1, 2, 3, 4, 5]));
     expect((await lessonsOf(brick)).lessons[0]).toMatchObject({ status: 'kept', before: 3, after: 5 });
+  });
+
+  describe('a yes taken back while a claim is being made', () => {
+    /** The next claim asks whether the usage allows it: `meanwhile` runs before it hears, and it hears no. */
+    const whileClaiming = (meanwhile: () => Promise<unknown>) =>
+      jest.mocked(goalsRoom).mockImplementationOnce(async () => {
+        await meanwhile();
+        return { ok: false } as Awaited<ReturnType<typeof goalsRoom>>;
+      });
+    const rowOf = (lessonId: string) => prisma.brickLesson.findUnique({ where: { botId_lessonId: { botId: brick, lessonId } } });
+    beforeEach(async () => {
+      await prisma.brickLesson.deleteMany({ where: { botId: brick } });
+      await setLessonsBy(brick, 'ask');
+      await prisma.bot.update({ where: { id: brick }, data: { aiProviderRef: UNIVERSE_AI_REF } });
+    });
+
+    it('stays forgotten', async () => {
+      await learn(brick, 'look_things_up');
+      whileClaiming(() => forget(brick, 'look_things_up'));
+      expect((await claimLessonWork()).work).toBeNull();
+      expect(await rowOf('look_things_up')).toMatchObject({ status: 'forgotten', claimedUntil: null });
+    });
+
+    it('stays taken back on "Ask me first"', async () => {
+      await setLessonsBy(brick, 'itself');
+      whileClaiming(() => setLessonsBy(brick, 'ask'));
+      expect((await claimLessonWork()).work).toBeNull();
+      expect(await rowOf('look_things_up')).toMatchObject({ status: 'offered', askedBy: null, claimedUntil: null });
+    });
+
+    it('is not marked as failed, and nothing is said about it', async () => {
+      await learn(brick, 'look_things_up');
+      await learn(brick, 'clear_table');
+      // Out of tries, and looked at after the first one
+      await prisma.brickLesson.update({ where: { botId_lessonId: { botId: brick, lessonId: 'clear_table' } }, data: { attempts: 3 } });
+      whileClaiming(() => forget(brick, 'clear_table'));
+      const { work, tell } = await claimLessonWork();
+      expect(work).toBeNull();
+      expect(tell).toEqual([]);
+      expect(await rowOf('clear_table')).toMatchObject({ status: 'forgotten' });
+    });
+
+    it('is not asked for again by the Brick itself', async () => {
+      await learn(brick, 'look_things_up');
+      await forget(brick, 'look_things_up');
+      await learn(brick, 'look_things_up', 'itself');
+      expect(await rowOf('look_things_up')).toMatchObject({ status: 'forgotten' });
+    });
+  });
+
+  it('stops a test when the Brick’s AI is changed, and starts both rounds again on the new one', async () => {
+    await prisma.brickLesson.deleteMany({ where: { botId: brick } });
+    await setLessonsBy(brick, 'ask');
+    await prisma.bot.update({ where: { id: brick }, data: { aiProviderRef: UNIVERSE_AI_REF } });
+    await learn(brick, 'look_things_up');
+    const work = await claim();
+    await save(work, 'before', answers([1]).slice(0, 1));
+    await prisma.bot.update({ where: { id: brick }, data: { aiProviderRef: 'own-key-ref' } });
+    // Not the next question, and not the rest of one already begun
+    expect(await mayGoOn(brick, work.lessonId, work.lease)).toBe(false);
+    expect(await mayGoOn(brick, work.lessonId, work.lease, true)).toBe(false);
+    await putBack(brick, work.lessonId, work.lease, false);
+    expect((await claimLessonWork(later(1))).work!.done).toEqual({ before: [], after: [] });
+    await forget(brick, 'look_things_up');
   });
 });

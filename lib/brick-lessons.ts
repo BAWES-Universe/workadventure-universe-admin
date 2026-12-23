@@ -87,8 +87,9 @@ export async function learn(botId: string, lessonId: string, askedBy: 'owner' | 
     create: { botId, lessonId, ...fresh },
     update: {},
   });
-  if (['offered', 'not_kept', 'forgotten', 'failed'].includes(row.status)) {
-    await prisma.brickLesson.update({ where: { botId_lessonId: { botId, lessonId } }, data: { ...fresh, results: [] } });
+  // By itself the Brick only asks for what was never taken: a lesson its owner forgot stays forgotten
+  if ((askedBy === 'itself' ? ['offered'] : ['offered', 'not_kept', 'forgotten', 'failed']).includes(row.status)) {
+    await prisma.brickLesson.updateMany({ where: { botId, lessonId, status: row.status }, data: { ...fresh, results: [] } });
   } else if (askedBy === 'owner' && open(row.status)) {
     // Now it is the owner's own ask: switching back to "Ask me first" does not take it away
     await prisma.brickLesson.update({ where: { botId_lessonId: { botId, lessonId } }, data: { askedBy } });
@@ -225,7 +226,8 @@ async function claimTest(now: Date): Promise<LessonWork | null> {
     include: { bot: { select: { ownerId: true, aiProviderRef: true, lessonsBy: true, owner: { select: { uuid: true } } } } },
   });
   for (const row of due) {
-    const key = { botId_lessonId: { botId: row.botId, lessonId: row.lessonId } };
+    // Every write here finds the row as it was read, so a Forget or a switch to "Ask me first" made meanwhile stands
+    const asRead = { botId: row.botId, lessonId: row.lessonId, status: row.status, claimedUntil: row.claimedUntil };
     const lesson = lessonById(row.lessonId);
     // Asked for by the Brick as its owner switched back to "Ask me first": it does not run
     if (row.askedBy === 'itself' && row.bot.lessonsBy !== 'itself') {
@@ -233,18 +235,18 @@ async function claimTest(now: Date): Promise<LessonWork | null> {
       continue;
     }
     if (!lesson || row.attempts >= MAX_TRIES) {
-      await prisma.brickLesson.update({ where: key, data: { status: 'failed', lease: null, claimedUntil: null, toldAt: null } });
+      await prisma.brickLesson.updateMany({ where: asRead, data: { status: 'failed', lease: null, claimedUntil: null, toldAt: null } });
       continue;
     }
     if (!(await mayUse(row.bot, now))) {
-      await prisma.brickLesson.update({ where: key, data: { status: 'wanted', claimedUntil: new Date(now.getTime() + WAIT_MS) } });
+      await prisma.brickLesson.updateMany({ where: asRead, data: { status: 'wanted', claimedUntil: new Date(now.getTime() + WAIT_MS) } });
       continue;
     }
     const lease = randomUUID();
     const saved = soFar(row.results, row.bot.aiProviderRef!);
-    // Two servers asking at once: only the one whose write finds the row as it was read takes it
+    // Two servers asking at once: only one takes it
     const { count } = await prisma.brickLesson.updateMany({
-      where: { botId: row.botId, lessonId: row.lessonId, status: row.status, claimedUntil: row.claimedUntil },
+      where: asRead,
       data: { status: 'testing', lease, claimedUntil: new Date(now.getTime() + LEASE_MS), attempts: { increment: 1 }, results: saved as unknown as object },
     });
     if (!count) continue;
@@ -299,16 +301,17 @@ export async function claimLessonWork(now: Date = new Date()): Promise<{ work: L
 const held = (botId: string, lessonId: string, lease: string) => ({ botId, lessonId, status: 'testing', lease });
 
 /**
- * Asked before each model call: a test whose lesson was forgotten, whose Brick was switched off or whose usage ran out stops. A yes
+ * Asked before each model call: a test whose lesson was forgotten, whose Brick was switched off or given another AI, or whose usage
+ * ran out stops (both rounds are asked on one AI, so it starts again on the new one). A yes
  * holds the test for this server a while longer. A question already `begun` is finished without asking about usage again: stopping
  * in its middle would pay for calls and keep no answer (a question takes three calls at most).
  */
 export async function mayGoOn(botId: string, lessonId: string, lease: string, begun = false, now: Date = new Date()): Promise<boolean> {
   const row = await prisma.brickLesson.findFirst({
     where: { ...held(botId, lessonId, lease), bot: LIVE_BRICK },
-    select: { bot: { select: { ownerId: true, aiProviderRef: true } } },
+    select: { results: true, bot: { select: { ownerId: true, aiProviderRef: true } } },
   });
-  if (!row || !(begun || (await mayUse(row.bot, now)))) return false;
+  if (!row || (row.results as unknown as SoFar).ai !== row.bot.aiProviderRef || !(begun || (await mayUse(row.bot, now)))) return false;
   const { count } = await prisma.brickLesson.updateMany({ where: held(botId, lessonId, lease), data: { claimedUntil: new Date(now.getTime() + LEASE_MS) } });
   if (count) await countFrom(row.bot, now);
   return count > 0;

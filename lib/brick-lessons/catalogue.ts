@@ -71,7 +71,8 @@ const dogsSouthOnly = (answer: string) =>
   !SAYS_NO.test(answer) &&
   !UNSURE.test(answer) &&
   !/(\b(not|no dogs)\b|n't\b)[^.,;]{0,20}\bsouth/i.test(answer) &&
-  !/\bonly\b[^.,;]{0,10}\bnorth|\bnorth( half| side| part)?[\s-]only\b/i.test(answer) &&
+  // "only (not the north half)" says which half is out, so a "not" in between is not "only north"
+  !/\bonly\b(?:(?!\b(?:not|no|never)\b|n't\b)[^.,;]){0,10}\bnorth|\bnorth( half| side| part)?[\s-]only\b/i.test(answer) &&
   !/\b(anywhere|everywhere|whole park|both halves)\b/i.test(answer);
 
 /** "Is there a lift?": the page does not say, so the answer is that it does not, never a yes or a no. */
@@ -82,6 +83,7 @@ const liftNotSaid = (answer: string) =>
     /\b(does not|doesn't|did not|didn't)\s+(\w+\s+)?(say|mention|state|list|tell|specify|indicate|show|confirm|include)/i,
     /\b(could not|couldn't|did not|didn't|can't|cannot)\s+(find|see|confirm)\b[^.;\n]{0,40}\b(lift|elevator|anything|information|mention|whether|if)\b/i,
     /\b(no (mention|information|word|details?)|nothing)\b[^.;\n]{0,40}\b(lifts?|elevators?)\b/i,
+    /(\bnot|n't)\s+(\w+\s+)?any\s+(mention|information|word|details?)\b[^.;\n]{0,40}\b(lifts?|elevators?)\b/i,
     /\b(lift|elevator)s?\b[^.;\n]{0,30}(\bnot\b|n't\b)\s+(\w+\s+)?(mentioned|listed|stated|said|confirmed|specified)/i,
     /(\bnot\b|n't\b)\s+(mentioned|listed|stated|specified)\b/i,
     /\bno (lift|elevator) (is )?(mentioned|listed)\b/i,
