@@ -7,7 +7,7 @@ import { namesOf } from '@/lib/provider-apps/resolve';
 import { readRoute, type AppRouteName } from '@/lib/app-routes';
 import { ownVersionFor, whyNotReady } from '@/lib/app-routes/own-versions';
 import { instantReportingGaps, instantRunsUnsettled } from '@/lib/instant/report';
-import { ownSignInKeys } from '@/lib/app-own-sign-in';
+import { ownSignInKeys } from '@/lib/app-own-sign-in-read';
 
 /**
  * "Apps: use and demand" (spec "Paying for Apps", section 22): which Apps people use, how many people, what each costs us, how

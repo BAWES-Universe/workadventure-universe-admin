@@ -1,4 +1,3 @@
-import type { AppConnection } from '@prisma/client';
 import type { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
@@ -24,38 +23,6 @@ import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/
 const NOT_OFFERED = new Set(['github']);
 
 const offered = (app: ResolvedApp | null): app is ResolvedApp => !!app && !NOT_OFFERED.has(app.key) && app.baseConnect !== 'none';
-
-export interface OwnSignIn {
-  on: boolean;
-  serverUrl: string;
-}
-
-/** Of these App keys, the ones that have their own sign-in now, or had it (`on: false`). */
-export async function ownSignIns(keys: readonly string[]): Promise<Map<string, OwnSignIn>> {
-  if (keys.length === 0) return new Map();
-  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, key: { in: [...keys] } }, select: { key: true, serverUrl: true, enabled: true } });
-  return new Map(entries.map((entry) => [entry.key, { on: entry.enabled, serverUrl: entry.serverUrl }]));
-}
-
-/** Every App that has its own sign-in on now. */
-export async function ownSignInKeys(): Promise<string[]> {
-  return (await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, enabled: true }, select: { key: true } })).map((entry) => entry.key);
-}
-
-/**
- * Which of a person's connections of one App counts, when the App has (or had) its own sign-in. A ready-made one they finished signing in
- * to stays theirs. Else the one made with the App's own sign-in. A ready-made sign-in that was never finished counts for nothing while the
- * App's own sign-in is on, so their next try goes the new way.
- */
-export function theirConnection<T extends AppConnection>(own: Pick<OwnSignIn, 'on'> | undefined, readyMade: T | undefined, ownMade: T | undefined): T | undefined {
-  if (!own) return readyMade;
-  if (readyMade?.providerConfirmedAt) return readyMade;
-  if (ownMade) {
-    const state = connectedState(ownMade);
-    if (own.on || state.connected || state.reconnectRequired) return ownMade;
-  }
-  return own.on ? undefined : readyMade;
-}
 
 export interface OwnSignInView {
   /** False for an App that needs no sign-in, and for GitHub. */

@@ -5,7 +5,7 @@ import { GROUPS } from '@/lib/provider-apps/groups';
 import { closeNames, likeEscape, queryWords } from '@/lib/provider-apps/search';
 import { effectiveConnect, type Connect } from '@/lib/provider-apps/values';
 import { ensureProviderApps, forgetAfterRefresh } from '@/lib/provider-apps/refresh';
-import { ownSignInKeys, ownSignIns, theirConnection, type OwnSignIn } from '@/lib/app-own-sign-in';
+import { ownSignInKeys, ownSignIns, theirConnection, type OwnSignIn } from '@/lib/app-own-sign-in-read';
 
 /**
  * What a person sees of the Apps: one directory of every App on the provider's list (cached in `provider_apps`), searched, grouped and

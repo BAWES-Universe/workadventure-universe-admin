@@ -7,7 +7,7 @@ import { getGitHubApp } from '@/lib/github/app';
 import { GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
 import { brickOwnRowsOf, ownCopyWorks, sameApp } from '@/lib/app-same';
 import { topicKey } from '@/lib/brick-offers';
-import { ownSignIns, theirConnection } from '@/lib/app-own-sign-in';
+import { ownSignIns, theirConnection } from '@/lib/app-own-sign-in-read';
 
 /** One app on the list as the bot server needs it to tell a Brick what it may offer its owner. Never the link or the sign-in. */
 export interface OfferableApp {

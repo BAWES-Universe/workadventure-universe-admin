@@ -1,0 +1,48 @@
+import type { AppConnection } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { decryptApiKey } from '@/lib/encryption';
+import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
+
+/**
+ * What the lists of Apps read about Apps that have their own sign-in (lib/app-own-sign-in.ts). Kept apart from the saving and the signing
+ * in: the lists are themselves read by lib/app-connections.ts, so nothing here may import it.
+ */
+
+export interface OwnSignIn {
+  on: boolean;
+  serverUrl: string;
+}
+
+/** Of these App keys, the ones that have their own sign-in now, or had it (`on: false`). */
+export async function ownSignIns(keys: readonly string[]): Promise<Map<string, OwnSignIn>> {
+  if (keys.length === 0) return new Map();
+  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, key: { in: [...keys] } }, select: { key: true, serverUrl: true, enabled: true } });
+  return new Map(entries.map((entry) => [entry.key, { on: entry.enabled, serverUrl: entry.serverUrl }]));
+}
+
+/** Every App that has its own sign-in on now. */
+export async function ownSignInKeys(): Promise<string[]> {
+  return (await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, enabled: true }, select: { key: true } })).map((entry) => entry.key);
+}
+
+/** The person finished its sign-in at some time, whether or not it still works. */
+function signedInOnce(connection: AppConnection): boolean {
+  if (!connection.authConfig) return false;
+  try {
+    return !!parseOAuthConfig(decryptApiKey(connection.authConfig))?.accessToken;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Which of a person's connections of one App counts, when the App has (or had) its own sign-in. A ready-made one they finished signing in
+ * to stays theirs. Else the one made with the App's own sign-in. A ready-made sign-in that was never finished counts for nothing while the
+ * App's own sign-in is on, so their next try goes the new way.
+ */
+export function theirConnection<T extends AppConnection>(own: Pick<OwnSignIn, 'on'> | undefined, readyMade: T | undefined, ownMade: T | undefined): T | undefined {
+  if (!own) return readyMade;
+  if (readyMade?.providerConfirmedAt) return readyMade;
+  if (ownMade && (own.on || signedInOnce(ownMade))) return ownMade;
+  return own.on ? undefined : readyMade;
+}
