@@ -17,15 +17,21 @@ export const AI_FAILURE_REASONS = [
 export type AiFailureReason = (typeof AI_FAILURE_REASONS)[number];
 
 /** A model's name and nothing else: an address or a key typed where a model goes is dropped. */
-const MODEL_NAME = /^[\w.\-:/@+]{1,100}$/;
+const MODEL_NAME = /^~?[\w.\-:/@+]{1,99}$/;
 /** An address, a path, a host, an email, `user:password@host`, or the way the common providers start a key. */
 const NOT_A_MODEL =
-    /:\/\/|@[\w-]+\.[a-z]{2,}|:[^/]*@|^(?:sk|pk|rk|gh[pousr])[-_]|^AIza|^[./~]|\.\.|^localhost\b|^\d{1,3}(?:\.\d{1,3}){3}|^[\w-]+(?:\.[\w-]+)+:\d{2,5}(?:\/|$)|^[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|io|ai|dev|app|co|cloud|local|internal|lan)(?:[/:]|$)|^(?:gsk|xai|hf|r8|pplx|nvapi)[-_]|^(?:AKIA|ASIA)[A-Z0-9]{12}|^eyJ|[a-z0-9]{24,}|^[\w-]+:\d{2,5}(?:\/|$)|^[a-z]:\/|^[^/]*\.[^/]*\/|(?:^|\/)(?:home|Users)\//i;
+    /:\/\/|@[\w-]+\.[a-z]{2,}|:[^/]*@|^(?:sk|pk|rk|gh[pousr])[-_]|^AIza|^[./]|^~[./]|\.\.|^localhost\b|^\d{1,3}(?:\.\d{1,3}){3}|^[\w-]+(?:\.[\w-]+)+:\d{2,5}(?:\/|$)|^[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|io|ai|dev|app|co|cloud|local|internal|lan)(?:[/:]|$)|^(?:gsk|xai|hf|r8|pplx|nvapi)[-_]|^(?:AKIA|ASIA)[A-Z0-9]{12}|^eyJ|[a-z0-9]{24,}|^[\w-]+:\d{2,5}(?:\/|$)|^[a-z]:\/|^[^/]*\.[^/]*\/|(?:^|\/)(?:home|Users)\/|\.[a-z]{2,}$/i;
+/**
+ * The families of model the providers sell. A name must hold one, so that a key or a host no rule above knows is dropped too. A name
+ * outside them is left out: the row still says why the call failed.
+ */
+const MODEL_FAMILY =
+    /(?:^|[^a-z])(?:gpt|chatgpt|o[1-9](?![a-z0-9])|claude|sonnet|opus|haiku|gemini|gemma|llama|codellama|tinyllama|llava|mistral|mixtral|ministral|magistral|devstral|codestral|leanstral|pixtral|voxtral|deepseek|qwen|qwq|kimi|moonshot|glm|grok|command|phi|minimax|nova|sonar|nemotron|whisper|tts|orpheus|bulbul|flux|dall-e|embed|rerank|bge|hermes|jamba|mimo|doubao|hunyuan|ernie|granite|falcon|olmo|starcoder|smollm|minicpm|moondream|vicuna|zephyr|wizardlm|dolphin|mythomax|magnum|muse|reka|lfm|sarvam|allam|palmyra)/i;
 
 function modelName(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const name = value.trim();
-  return MODEL_NAME.test(name) && !NOT_A_MODEL.test(name) ? name : null;
+  return MODEL_NAME.test(name) && !NOT_A_MODEL.test(name) && MODEL_FAMILY.test(name) ? name : null;
 }
 
 /**

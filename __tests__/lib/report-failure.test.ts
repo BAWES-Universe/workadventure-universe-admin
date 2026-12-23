@@ -86,10 +86,11 @@ it('keeps the place of a frame and nothing else, and no frame of a dependency', 
     `    at handler (${process.cwd()}/node_modules/next/dist/server.js:1:1)`,
     '    at /chat/sara-lives-at-12-main-street-0551234567.js:1:1',
     '    at node:internal/process/task_queues:95:5',
+    '    at node:sara-lives-at-12-main-street-0551234567:1:1',
   ].join('\n');
   reportFailure('api/test', 'Places', error);
   expect(everything().sent.stack).toBe(
-    `OurFailure: api/test: Places (Error)\n    at ${process.cwd()}/.next/server/chunks/[root-of-the-server]__0a~1._.js:3:14\n    at node:internal/process/task_queues:95:5`,
+    `OurFailure: api/test: Places (Error)\n    at ${process.cwd()}/.next/server/chunks/[root-of-the-server]__0a~1._.js:3:14`,
   );
 });
 

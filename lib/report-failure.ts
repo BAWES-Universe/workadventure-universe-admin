@@ -36,14 +36,14 @@ export function failureCode(error: unknown): string {
   return typeof name === 'string' && CLASS_NAME.test(name) ? name : 'unnamed';
 }
 
-/** Where our code runs from: a path from anywhere else is not one of ours. */
-const ROOT = `${process.cwd()}/`;
+/** Where our code runs from, read from this file's own frame (not process.cwd, which the middleware's runtime refuses). */
+const ROOT = /(\/[^\s():]*?\/)(?:\.next|lib)\//.exec(new Error().stack ?? '')?.[1] ?? '/app/';
 
 /**
  * One frame: where it is and nothing else. A function's name can be set at run time, and a path without a root can be words that only look
  * like a frame, so it takes a whole path or a part of Node.
  */
-const FRAME = /^\s+at (?:async )?(?:.*? \()?((?:file:\/\/)?\/[\w.\-/[\]()%~]+\.[cm]?[jt]sx?:\d+:\d+|node:[\w./-]+:\d+:\d+)\)?$/;
+const FRAME = /^\s+at (?:async )?(?:.*? \()?((?:file:\/\/)?\/[\w.\-/[\]()%~]+\.[cm]?[jt]sx?:\d+:\d+)\)?$/;
 
 /**
  * The "at ..." lines of a stack. They are taken only from what follows the whole message, and only when a frame comes straight after it,
@@ -61,7 +61,7 @@ function framesOf(error: unknown): string[] {
   if (!/^\n\s+at /.test(rest)) return [];
   return rest.split('\n').flatMap((line) => {
     const at = FRAME.exec(line)?.[1];
-    const ours = at?.startsWith('node:') || at?.replace(/^file:\/\//, '').startsWith(ROOT);
+    const ours = at?.replace(/^file:\/\//, '').startsWith(ROOT);
     return ours && !at?.includes('/node_modules/') ? [`    at ${at}`] : [];
   });
 }
