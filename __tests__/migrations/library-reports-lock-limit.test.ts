@@ -12,9 +12,9 @@ describe('the Library reports migration (252)', () => {
     expect(statements.slice(1, -1).filter((statement) => /lock_timeout|^(SET|RESET)\b/i.test(statement))).toEqual([]);
   });
 
-  it('adds one new table and alters nothing that already exists', () => {
-    expect(statements.filter((statement) => /^CREATE TABLE/i.test(statement))).toHaveLength(1);
-    expect(statements.filter((statement) => /^ALTER TABLE/i.test(statement) && !/^ALTER TABLE "library_reports" ADD CONSTRAINT/.test(statement))).toEqual([]);
+  it('adds two new tables and alters nothing that already exists', () => {
+    expect(statements.filter((statement) => /^CREATE TABLE/i.test(statement))).toHaveLength(2);
+    expect(statements.filter((statement) => /^ALTER TABLE/i.test(statement) && !/^ALTER TABLE "library(_platform)?_reports" ADD CONSTRAINT/.test(statement))).toEqual([]);
   });
 
   it('tells the deployer how to roll it back', () => {

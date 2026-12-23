@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { ArtifactError } from '@/lib/artifacts';
 import { libraryAccess, shutOut, loadForMember, resolveUser } from '@/lib/library-service';
@@ -93,12 +94,26 @@ export async function listLibraryTeams(input: { person: Person; artifactId?: str
   return { teams, left };
 }
 
-/** Tells the team's admins about a copy. One report per member and copy: saying it again changes nothing. */
+/**
+ * Tells the team's admins about a copy, and Universe: each keeps its own record. One report per member and copy: saying it again
+ * changes nothing; saying it again after the admins cleared it opens Universe's again.
+ */
 export async function reportTeamCopy(itemId: string, person: Person, now: Date = new Date()): Promise<{ reported: true }> {
   const { item, who } = await loadForMember(itemId, person, now);
   if (item.withdrawnAt) throw new ArtifactError('not_found', 404, 'No such Library item.');
+  let fresh = false;
   try {
-    await prisma.libraryReport.upsert({ where: { itemId_reporterId: { itemId: item.id, reporterId: who.id } }, create: { itemId: item.id, reporterId: who.id }, update: {} });
+    await prisma.$transaction(async (tx) => {
+      const key = { itemId_reporterId: { itemId: item.id, reporterId: who.id } };
+      if (await tx.libraryReport.findUnique({ where: key })) return;
+      await tx.libraryReport.create({ data: { itemId: item.id, reporterId: who.id } });
+      await tx.libraryPlatformReport.upsert({
+        where: key,
+        create: { itemId: item.id, universeId: item.universeId, reporterId: who.id, title: item.title },
+        update: { title: item.title, createdAt: now, closedAt: null, closedBy: null },
+      });
+      fresh = true;
+    });
   } catch (error) {
     // Two taps at the same moment: one is stored, which is all that was asked
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return { reported: true };
@@ -106,6 +121,8 @@ export async function reportTeamCopy(itemId: string, person: Person, now: Date =
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new ArtifactError('not_found', 404, 'No such Library item.');
     throw error;
   }
+  // No title, team or person leaves in the alert: it only says that one is waiting
+  if (fresh) Sentry.captureMessage('A Library report is waiting for Universe', 'warning');
   return { reported: true };
 }
 

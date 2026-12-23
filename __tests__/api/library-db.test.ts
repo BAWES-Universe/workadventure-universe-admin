@@ -45,6 +45,8 @@ import {
 } from '@/lib/library-service';
 import { clearTeamCopyReports, listLibraryTeams, reportTeamCopy } from '@/lib/library-game';
 import { POST as teamsRoute } from '@/app/api/library/teams/route';
+import { closePlatformReport, openPlatformReports } from '@/lib/library-platform-reports';
+import { GET as reportsRoute, PATCH as closeRoute } from '@/app/api/admin/library-reports/route';
 import { POST as reportRoute } from '@/app/api/library/items/[id]/report/route';
 import { servePassFile } from '@/lib/pass-files';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
@@ -61,7 +63,7 @@ import { POST as createShelfRoute } from '@/app/api/library/shelves/route';
 import { DELETE as deleteUniverseRoute } from '@/app/api/admin/universes/[id]/route';
 import { db as store, fakeFiles } from '../helpers/artifacts-db';
 
-jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn(), captureMessage: jest.fn() }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -2598,6 +2600,57 @@ run('the team Library (real database)', () => {
       expect(await refused(clearTeamCopyReports(itemId, personOf('member')))).toBe('organize_required');
       await clearTeamCopyReports(itemId, personOf('editor'));
       expect(await seen('owner')).not.toHaveProperty('reports');
+    });
+
+    test('a report reaches Universe too, and nothing the team does takes it away', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      await reportTeamCopy(copy.id, personOf('member'));
+      const mine = async () => (await openPlatformReports()).reports.filter((row) => row.title === copy.title);
+      expect(await mine()).toMatchObject([{ universe: 'Team screens', reporterId: people.member.id, addedBy: 'maker', copy: 'there' }]);
+
+      await clearTeamCopyReports(copy.id, personOf('editor'));
+      expect(await mine()).toHaveLength(1);
+      // Universe looked and closed it; a second tap changes nothing until the team's own record is gone
+      const number = (await mine())[0].number;
+      expect(await closePlatformReport(number, people.root.id)).toBe(true);
+      expect(await closePlatformReport(number, people.root.id)).toBe(false);
+      expect(await mine()).toEqual([]);
+      await reportTeamCopy(copy.id, personOf('member'));
+      expect(await mine()).toHaveLength(1);
+      await closePlatformReport(number, people.root.id);
+      await reportTeamCopy(copy.id, personOf('member'));
+      expect(await mine()).toEqual([]);
+      await clearTeamCopyReports(copy.id, personOf('editor'));
+      await reportTeamCopy(copy.id, personOf('member'));
+
+      await withdrawTeamCopy(copy.id, personOf('owner'), ctx());
+      expect(await mine()).toMatchObject([{ copy: 'removed' }]);
+      await deleteTeamCopy(copy.id, personOf('owner'), ctx());
+      expect(await mine()).toMatchObject([{ copy: 'deleted' }]);
+    });
+
+    test('only a super admin reads or closes Universe’s reports', async () => {
+      const before = process.env.SUPER_ADMINS;
+      process.env.SUPER_ADMINS = `root-${tag}@example.test`;
+      const get = () => reportsRoute(new NextRequest('http://orbit.test/api/admin/library-reports'));
+      const patch = (body: unknown) => closeRoute(new NextRequest('http://orbit.test/api/admin/library-reports', { method: 'PATCH', body: JSON.stringify(body) }));
+      try {
+        for (const session of [null, { id: people.owner.id, email: `owner-${tag}@example.test` }]) {
+          mockedSession.current = session as typeof mockedSession.current;
+          expect((await get()).status).toBe(403);
+          expect((await patch({ number: 1 })).status).toBe(403);
+        }
+        mockedSession.current = { id: people.root.id, email: `root-${tag}@example.test` } as unknown as typeof mockedSession.current;
+        const listed = await get();
+        expect(listed.status).toBe(200);
+        expect((await listed.json()).reports.length).toBeGreaterThan(0);
+        expect((await patch({ number: 2_000_000_000 })).status).toBe(404);
+        expect((await patch({ number: 1, extra: true })).status).toBe(400);
+      } finally {
+        mockedSession.current = null;
+        process.env.SUPER_ADMINS = before;
+      }
     });
 
     test('nobody outside the team can report, and reports go with the copy', async () => {
