@@ -174,6 +174,34 @@ describe('what the bot server reports', () => {
       expect(rows[0].downSince).toBeNull();
     });
 
+    it('does not put a refusal back into the run when the job works while its company is asked', async () => {
+      jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
+        await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(0));
+        return new Response('{}', { status: 200 });
+      });
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(1));
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(2));
+      expect(rows[0].downSince).toBeNull();
+    });
+
+    it('starts the run again when the key’s server address changes', async () => {
+      asked(200);
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));
+      rows[0].endpoint = 'https://new.example.com';
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(2));
+      expect(rows[0].downSince).toBeNull();
+    });
+
+    it('leaves a replaced key its own check when a late report was read before the change', async () => {
+      const fetched = asked(200);
+      const stale = { ...rows[0], apiKeyEncrypted: 'enc-old' };
+      const findFirst = prisma.voiceProvider.findFirst.bind(prisma.voiceProvider);
+      jest.spyOn(prisma.voiceProvider, 'findFirst').mockImplementationOnce((async () => stale) as never).mockImplementation(findFirst as never);
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));
+      expect(rows[0].healthCheckedAt).toBeNull();
+      expect(fetched).not.toHaveBeenCalled();
+    });
+
     it('only restarts the wait of a key that is already Down', async () => {
       const fetched = asked(200);
       rows[0] = row({ downSince: THEN, downReason: 'credit', healthCheckedAt: THEN });

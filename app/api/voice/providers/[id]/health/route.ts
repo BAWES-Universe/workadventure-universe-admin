@@ -17,7 +17,7 @@ const outcomeSchema = z.union([
  * POST /api/voice/providers/:id/health { part, ok: true, botId? } | { part, ok: false, status?, rejected?, botId? }
  * What the bot server saw when it used a person's voice key for one job, `part` "recognition" or "speech" (#749): it worked, or it failed with the HTTP status the provider
  * answered (`status` left out for a dropped connection or a timeout; `rejected` when the provider refused the key itself).
- * A rejected key, or one (on listening) without its model, is Down at once; a 402 or 403 only when the company turns the key away or after several in a row; a 404 on speaking is a voice that bot named, never the key; two other failures in a row of the same job mark it Down
+ * A rejected key, or one (on listening) without its model, is Down at once; a 402 or 403, even one marked `rejected`, only when the company turns the key away or after several in a row; a 404 on speaking is a voice that bot named, never the key; two other failures in a row of the same job mark it Down
  * (a call that works for the other job does not clear them); a call that works marks it Working again (for the job that failed,
  * when only that job did). Answers with { status: "working" | "down", downSince, downReason }. A server provider, which
  * has no owner and no health, and a key that doesn't exist are "not found".

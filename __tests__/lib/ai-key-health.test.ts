@@ -485,6 +485,37 @@ describe('recordReply', () => {
       expect(downWrites()).toHaveLength(0);
     });
 
+    it('never brings a key back on a check a reply asked for: it may have gone Down while the check ran', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      await recordReply('key-1', { ok: false, status: 402 });
+      expect(db.updateMany.mock.calls.filter(([call]) => call.data.downSince === null)).toHaveLength(0);
+      expect(clear).not.toHaveBeenCalled();
+    });
+
+    it('does not put a 402 back into the run when a reply works while its check is waited for', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      chat.mockImplementationOnce(async () => {
+        await recordReply('key-1', { ok: true });
+        return { ok: true };
+      });
+      for (let n = 0; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
+      expect(downWrites()).toHaveLength(0);
+    });
+
+    it('starts that run again when the key’s address changes', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
+      db.findFirst.mockResolvedValue(withModel({ endpoint: 'https://new.example.com' }));
+      await recordReply('key-1', { ok: false, status: 402 });
+      expect(downWrites()).toHaveLength(0);
+    });
+
     it.each(['unreachable', 'busy', 'other'])('does not take the key Down on one check that came to nothing ("%s")', async (reason) => {
       db.findFirst.mockResolvedValue(withModel());
       probe.mockResolvedValue(list);
@@ -969,10 +1000,25 @@ describe('checkKey and checkAndRecord', () => {
       expect(await checkKey(downNow(withModel(hosted)))).toMatchObject({ ok: false, reason: 'rejected' });
     });
 
-    it('a key with no saved model is checked by its list as before', async () => {
+    it('a Working key with no saved model is checked by its list as before', async () => {
       probe.mockResolvedValue({ ok: true, models: ['m'] });
-      expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
+      expect(await checkKey(hosted)).toEqual({ ok: true });
       expect(chat).not.toHaveBeenCalled();
+    });
+
+    it('a Down key with no saved model is asked on a listed one, and is not given it as its check model', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['m'] });
+      chat.mockResolvedValue({ ok: true });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
+      expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'm', withTool: true }));
+    });
+
+    it('a Down key with no saved model stays Down while no listed model replies', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['m'] });
+      chat.mockResolvedValue({ ok: false, reason: 'credit', message: 'no credit' });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: false, reason: 'credit', message: 'no credit' });
+      chat.mockResolvedValue({ ok: false, reason: 'request', message: 'refused' });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: false, busy: true, message: 'refused' });
     });
 
     it('a failed check on a Down key keeps a better reason, but a rejection, no credit or a missing model replaces it', async () => {
@@ -997,6 +1043,7 @@ describe('checkKey and checkAndRecord', () => {
 
   it('a passing check brings a Down key back', async () => {
     probe.mockResolvedValue({ ok: true, models: ['m'] });
+    chat.mockResolvedValue({ ok: true });
     await checkAndRecord(downNow(own));
     expect(clear).toHaveBeenCalledWith('owner', 'ai-key-down', 'down:key-2:');
   });

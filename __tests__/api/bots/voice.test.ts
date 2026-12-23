@@ -510,6 +510,8 @@ describe('a bot whose key stopped working', () => {
   it('replies in text, with since when and why, and keeps voice turned on', async () => {
     // The company still takes the key: a 402 marks it Down only after several in a row
     jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
+    // A saved key always names its company
+    providers[1].adapter = 'elevenlabs';
     expect(await active()).toMatchObject({ speaks: true, down: null });
     for (let n = 0; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await report('mouth', { part: 'speech', ok: false, status: 402 });
     expect(await active()).toMatchObject({ speaks: false, reason: 'key-down', profile: null, down: { since: NOW.toISOString(), reason: 'credit' } });

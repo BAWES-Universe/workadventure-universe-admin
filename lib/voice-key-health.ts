@@ -86,20 +86,25 @@ async function turnedAway(row: SavedKey): Promise<boolean> {
   return !checked.ok && checked.reason === 'refused';
 }
 
-const voiceRun = (id: string, part: VoicePart, row: Pick<SavedKey, 'apiKeyEncrypted'>) => `voice:${id}:${part}:${row.apiKeyEncrypted}`;
+const voiceRun = (id: string, part: VoicePart, row: SavedKey) => `voice:${id}:${part}:${JSON.stringify([row.adapter, row.apiKeyEncrypted, row.endpoint, row.region])}`;
 
 /**
- * A Working key's call answered 402 or 403, which may be about the words that were to be spoken or heard. The key is asked about,
- * at most once in RECHECK_MS, and goes Down if it is turned away. Otherwise the refusal counts toward a run for this job.
+ * A Working key's call answered 402 or 403, which may be about the words that were to be spoken or heard. The refusal counts
+ * toward a run for this job, and a long enough run marks the key Down. Until then the key is asked about, at most once in
+ * RECHECK_MS, and goes Down if it is turned away.
  */
 async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, status: number, now: Date) {
-  const asRead = { apiKeyEncrypted: row.apiKeyEncrypted, endpoint: row.endpoint, region: row.region };
+  const asRead = { adapter: row.adapter, apiKeyEncrypted: row.apiKeyEncrypted, endpoint: row.endpoint, region: row.region };
+  // Counted before the company is waited for, so a call that works meanwhile clears this one with the rest
+  if (countRefused(voiceRun(id, part, row))) {
+    await markDown(id, status === 402 ? 'credit' : 'errors', part, now, asRead);
+    return;
+  }
   const claimed = await prisma.voiceProvider.updateMany({
-    where: { ...personal(id), downSince: null, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
+    where: { ...personal(id), ...asRead, downSince: null, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
     data: { healthCheckedAt: now },
   });
   if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, asRead);
-  else if (countRefused(voiceRun(id, part, row))) await markDown(id, status === 402 ? 'credit' : 'errors', part, now, asRead);
 }
 
 /**
