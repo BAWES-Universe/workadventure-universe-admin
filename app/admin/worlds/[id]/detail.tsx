@@ -100,10 +100,10 @@ function WorldDetail({ view }: { view: WorldView }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
-  const [analytics, setAnalytics] = useState<any>(null);
+  const [analytics, setAnalytics] = useState<{ totalAccesses: number } | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [currentUser, setCurrentUser] = useState<any>(null);
+  const [currentUser, setCurrentUser] = useState<{ id: string } | null>(null);
   // The game can open Orbit straight on a world's members (`?tab=members`, see lib/orbit-bridge.ts); the home's
   // report card opens its Safety tab (`?tab=safety`).
   const activeTab = view === 'visitors' ? 'analytics' : view;

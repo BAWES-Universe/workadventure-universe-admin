@@ -524,7 +524,7 @@ export default function MyMembershipsPage() {
               <li><strong className="text-foreground">The whole universe becomes yours:</strong> {whatMovesCount(accepting.universe.worldCount)}. A world or room can’t be owned on its own.</li>
               <li><strong className="text-foreground">You get every permission</strong> in {accepting.universe.name}, and Admin in every world so the game gives the same.</li>
               <li><strong className="text-foreground">{accepting.owner.name || 'The owner'} stays as Admin.</strong> You rank above them and can change that.</li>
-              <li><strong className="text-foreground">Bots, AI keys and artifacts stay with their people.</strong> Bots on {accepting.owner.name || 'the owner'}’s key keep running while they’re Admin.</li>
+              <li><strong className="text-foreground">Bricks, AI keys and artifacts stay with their people.</strong> Bricks on {accepting.owner.name || 'the owner'}’s key keep running while they’re Admin.</li>
             </ul>
             <div className="flex justify-end gap-2">
               <Button variant="outline" className="h-11 px-5" onClick={() => setAccepting(null)}>

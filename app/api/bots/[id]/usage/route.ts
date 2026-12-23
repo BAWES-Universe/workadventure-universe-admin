@@ -33,6 +33,6 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-usage' } });
     console.error('Error reading bot usage:', error);
-    return json(request, { error: 'Failed to read bot usage' }, 500);
+    return json(request, { error: 'Failed to read Brick usage' }, 500);
   }
 }

@@ -85,7 +85,7 @@ describe('the Voice part', () => {
     expect(within(screen.getByTestId('default-speak')).getByText('Aria · ElevenLabs · Flash v2.5')).toBeTruthy();
     expect(screen.getByText('Default for listening')).toBeTruthy();
     expect(screen.getByText('Default for speaking')).toBeTruthy();
-    expect(screen.getByText(/Listens · Real-time v3 · key ••••9f3c · 14 bots/)).toBeTruthy();
+    expect(screen.getByText(/Listens · Real-time v3 · key ••••9f3c · 14 Bricks/)).toBeTruthy();
     // Every company in the catalog is offered to people, whatever is on here (lib/voice-keys.ts voiceKeyCompanies)
     expect(screen.getByTestId('people-line').textContent).toBe('People can add their own voice key for any company, whatever is on here.');
     // A default has no Disable; one that isn't the default has Disable (on) or Enable (off)
@@ -119,7 +119,7 @@ describe('the Voice part', () => {
     expect(speak.textContent).toContain('They speak as Aria on ElevenLabs');
     expect(speak.textContent).toContain('What Universe AI speaks with now');
     expect(speak.textContent).toContain(
-      '2 bots speak with Cartesia. While it’s off, they speak as Aria on ElevenLabs, so none goes quiet. Turn Cartesia on again and they get their own voices back. A maker can pick another voice any time.'
+      '2 Bricks speak with Cartesia. While it’s off, they speak as Aria on ElevenLabs, so none goes quiet. Turn Cartesia on again and they get their own voices back. A maker can pick another voice any time.'
     );
     expect(within(sheet).queryByTestId('off-recognition')).toBeNull();
     // People can add a Cartesia key whatever is on here, so the sheet doesn't say they can't
@@ -135,7 +135,7 @@ describe('the Voice part', () => {
     render(<VoiceSection />);
     fireEvent.click(await screen.findByRole('button', { name: 'Disable Cartesia' }));
     const speak = within(await screen.findByRole('dialog')).getByTestId('off-speech');
-    expect(speak.textContent).toBe('2 bots speak with Cartesia. They answer in text until it’s on again, or until their makers pick another voice.');
+    expect(speak.textContent).toBe('2 Bricks speak with Cartesia. They answer in text until it’s on again, or until their makers pick another voice.');
   });
 
   it('says a listening company\'s bot listens with Universe AI\'s current company while it is off', async () => {
@@ -144,7 +144,7 @@ describe('the Voice part', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Disable Deepgram' }));
     const listen = within(await screen.findByRole('dialog')).getByTestId('off-recognition');
     expect(listen.textContent).toContain('It listens with Soniox');
-    expect(listen.textContent).toContain('1 bot listens with Deepgram. While it’s off, it listens with Soniox. Turn Deepgram on again and it listens with it again.');
+    expect(listen.textContent).toContain('1 Brick listens with Deepgram. While it’s off, it listens with Soniox. Turn Deepgram on again and it listens with it again.');
   });
 
 });
@@ -161,9 +161,9 @@ describe('Change what Universe AI listens with', () => {
     expect((within(sheet).getByRole('radio', { name: /Soniox/ }) as HTMLButtonElement).getAttribute('aria-checked')).toBe('true');
     expect(within(sheet).getByRole('button', { name: 'Save' }).hasAttribute('disabled')).toBe(true);
     // Nothing changes yet, and no bot listens with another company, so the line names only new bots
-    expect(screen.getByTestId('default-listen').textContent).toContain('A bot that turns voice on starts with this. Bots on Soniox listen with this model too.');
-    expect(screen.getByTestId('default-speak').textContent).toContain('A bot that turns voice on starts with this voice. Bots on ElevenLabs speak with this model too, in their own voices.');
-    expect(within(sheet).getByTestId('listen-change-line').textContent).toBe('Bots that turn voice on from now listen with it.');
+    expect(screen.getByTestId('default-listen').textContent).toContain('A Brick that turns voice on starts with this. Bricks on Soniox listen with this model too.');
+    expect(screen.getByTestId('default-speak').textContent).toContain('A Brick that turns voice on starts with this voice. Bricks on ElevenLabs speak with this model too, in their own voices.');
+    expect(within(sheet).getByTestId('listen-change-line').textContent).toBe('Bricks that turn voice on from now listen with it.');
     // Every company that can listen is offered the same way: none is marked Recommended
     expect(within(sheet).queryByText('Recommended')).toBeNull();
   });
@@ -193,7 +193,7 @@ describe('Change what Universe AI speaks with', () => {
     // A voice with a sample has a Play button; one without has none
     expect(within(list).getByRole('button', { name: 'Play Aria' })).toBeTruthy();
     expect(within(list).queryByRole('button', { name: 'Play Sarah' })).toBeNull();
-    expect(within(sheet).getByTestId('speak-change-line').textContent).toBe('Bots that turn voice on from now start with it. The 2 bots speaking with Cartesia stay on Cartesia.');
+    expect(within(sheet).getByTestId('speak-change-line').textContent).toBe('Bricks that turn voice on from now start with it. The 2 Bricks speaking with Cartesia stay on Cartesia.');
     expect(within(sheet).queryByText('Recommended')).toBeNull();
   });
 
@@ -217,7 +217,7 @@ describe('Change what Universe AI speaks with', () => {
     fireEvent.click(within(await screen.findByTestId('default-speak')).getByRole('button', { name: 'Change' }));
     const sheet = await screen.findByRole('dialog');
     fireEvent.click(within(sheet).getByRole('radio', { name: /Cartesia/ }));
-    expect(within(sheet).getByTestId('speak-change-line').textContent).toBe('Bots that turn voice on from now start with it. The 12 bots speaking with ElevenLabs stay on ElevenLabs.');
+    expect(within(sheet).getByTestId('speak-change-line').textContent).toBe('Bricks that turn voice on from now start with it. The 12 Bricks speaking with ElevenLabs stay on ElevenLabs.');
   });
 
   it('saves a new starting voice with its name, and only then', async () => {
@@ -286,8 +286,8 @@ describe('Change what Universe AI speaks with', () => {
     await pickModel(sheet, /Multilingual v2/);
     await waitFor(() => expect(calls.some((call) => call.url.endsWith('?model=eleven_multilingual_v2'))).toBe(true));
     await within(sheet).findByTestId('voice-list');
-    expect((await within(sheet).findByTestId('voice-not-listed')).textContent).toBe('Multilingual v2 doesn\u2019t speak the voice picked. Pick one here, or bots start with the first voice ElevenLabs lists.');
-    expect(within(sheet).queryByText('No voice picked: bots start with the first voice ElevenLabs lists.')).toBeNull();
+    expect((await within(sheet).findByTestId('voice-not-listed')).textContent).toBe('Multilingual v2 doesn\u2019t speak the voice picked. Pick one here, or Bricks start with the first voice ElevenLabs lists.');
+    expect(within(sheet).queryByText('No voice picked: Bricks start with the first voice ElevenLabs lists.')).toBeNull();
     // Picking one of its voices clears it
     fireEvent.click(within(within(sheet).getByTestId('voice-list')).getByRole('radio', { name: /Sarah/ }));
     expect(within(sheet).queryByTestId('voice-not-listed')).toBeNull();
@@ -313,7 +313,7 @@ describe('Change what Universe AI speaks with', () => {
     const sheet = await screen.findByRole('dialog');
     fireEvent.click(within(sheet).getByRole('radio', { name: /Cartesia/ }));
     await waitFor(() => expect(sheet.textContent).toContain('Couldn’t reach Cartesia. Try again in a moment.'));
-    expect(sheet.textContent).toContain('bots start with the first voice Cartesia lists');
+    expect(sheet.textContent).toContain('Bricks start with the first voice Cartesia lists');
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(patches()).toHaveLength(1));
     expect(patches()[0].url).toBe('/api/admin/voice-providers/v-cartesia');
@@ -339,28 +339,28 @@ describe('what a change of Universe AI\u2019s company or model does to bots', ()
   const rows = [soniox(), { ...deepgram(), bots: { recognition: 3, speech: 0, total: 3 } }, eleven(), cartesia()].map(as);
   it('moves the bots already on the picked provider to a new model, and says they keep their voices', () => {
     expect(defaultChangeLine(rows, as(eleven()), 'speech', true)).toBe(
-      'Bots that turn voice on from now start with it. The 12 bots speaking with ElevenLabs move to this model and keep their voices. The 2 bots speaking with Cartesia stay on Cartesia.'
+      'Bricks that turn voice on from now start with it. The 12 Bricks speaking with ElevenLabs move to this model and keep their voices. The 2 Bricks speaking with Cartesia stay on Cartesia.'
     );
     // Deepgram is off, so its bots borrow Universe AI's default: the new one
-    expect(defaultChangeLine(rows, as(soniox()), 'recognition', true)).toBe('Bots that turn voice on from now listen with it. The 14 bots listening with Soniox move to this model. The 3 bots on Deepgram listen with it while Deepgram is off.');
+    expect(defaultChangeLine(rows, as(soniox()), 'recognition', true)).toBe('Bricks that turn voice on from now listen with it. The 14 Bricks listening with Soniox move to this model. The 3 Bricks on Deepgram listen with it while Deepgram is off.');
   });
   it('says the bots keep their model and voice on a company that ties each voice to its models (Polly, Rime, Together)', () => {
     for (const [adapter, name] of [['aws', 'AWS'], ['rime', 'Rime'], ['together', 'Together AI']]) {
       const tied = as({ ...eleven(), id: `v-${adapter}`, adapter, name });
       expect(defaultChangeLine([tied], tied, 'speech', true)).toBe(
-        `Bots that turn voice on from now start with it. The 12 bots speaking with ${name} keep their models and voices, since each ${name} voice speaks only in its own models.`
+        `Bricks that turn voice on from now start with it. The 12 Bricks speaking with ${name} keep their models and voices, since each ${name} voice speaks only in its own models.`
       );
     }
     const one = as({ ...eleven(), adapter: 'rime', name: 'Rime', bots: { recognition: 0, speech: 1, total: 1 } });
-    expect(defaultChangeLine([one], one, 'speech', true)).toBe('Bots that turn voice on from now start with it. The 1 bot speaking with Rime keeps its model and voice, since each Rime voice speaks only in its own models.');
+    expect(defaultChangeLine([one], one, 'speech', true)).toBe('Bricks that turn voice on from now start with it. The 1 Brick speaking with Rime keeps its model and voice, since each Rime voice speaks only in its own models.');
   });
   it('says nothing moves when the model stays, and counts one bot as a bot', () => {
-    expect(defaultChangeLine(rows, as(eleven()), 'speech', false)).toBe('Bots that turn voice on from now start with it. The 2 bots speaking with Cartesia stay on Cartesia.');
-    expect(defaultChangeLine([as({ ...cartesia(), bots: { recognition: 0, speech: 1, total: 1 } })], as(eleven()), 'speech', false)).toBe('Bots that turn voice on from now start with it. The 1 bot speaking with Cartesia stays on Cartesia.');
+    expect(defaultChangeLine(rows, as(eleven()), 'speech', false)).toBe('Bricks that turn voice on from now start with it. The 2 Bricks speaking with Cartesia stay on Cartesia.');
+    expect(defaultChangeLine([as({ ...cartesia(), bots: { recognition: 0, speech: 1, total: 1 } })], as(eleven()), 'speech', false)).toBe('Bricks that turn voice on from now start with it. The 1 Brick speaking with Cartesia stays on Cartesia.');
   });
   it('says the bots on a provider that is off use the new default while it is off', () => {
-    expect(defaultChangeLine([as({ ...cartesia(), enabled: false })], as(eleven()), 'speech', false)).toBe('Bots that turn voice on from now start with it. The 2 bots on Cartesia speak with it while Cartesia is off.');
-    expect(defaultChangeLine([as({ ...cartesia(), enabled: false, bots: { recognition: 0, speech: 1, total: 1 } })], as(eleven()), 'speech', false)).toBe('Bots that turn voice on from now start with it. The 1 bot on Cartesia speaks with it while Cartesia is off.');
+    expect(defaultChangeLine([as({ ...cartesia(), enabled: false })], as(eleven()), 'speech', false)).toBe('Bricks that turn voice on from now start with it. The 2 Bricks on Cartesia speak with it while Cartesia is off.');
+    expect(defaultChangeLine([as({ ...cartesia(), enabled: false, bots: { recognition: 0, speech: 1, total: 1 } })], as(eleven()), 'speech', false)).toBe('Bricks that turn voice on from now start with it. The 1 Brick on Cartesia speaks with it while Cartesia is off.');
   });
 });
 
@@ -737,12 +737,12 @@ describe('a voice provider\u2019s page, after CodeRabbit\u2019s findings on the 
 
   it('says where its bots borrow a voice while it is off, as the list does, and turns it off only on Disable', async () => {
     await open('v-cartesia');
-    expect(screen.getByText('Bots and people’s own keys can use it. Off, its bots borrow Universe AI’s current default until it’s on again.')).toBeTruthy();
+    expect(screen.getByText('Bricks and people’s own keys can use it. Off, its Bricks borrow Universe AI’s current default until it’s on again.')).toBeTruthy();
     fireEvent.click(screen.getByRole('switch', { name: 'On' }));
     const sheet = await screen.findByRole('dialog');
     expect(within(sheet).getByRole('heading', { name: 'Disable Cartesia?' })).toBeTruthy();
     expect(within(sheet).getByTestId('off-speech').textContent).toContain(
-      '2 bots speak with Cartesia. While it’s off, they speak as Aria on ElevenLabs, so none goes quiet. Turn Cartesia on again and they get their own voices back.',
+      '2 Bricks speak with Cartesia. While it’s off, they speak as Aria on ElevenLabs, so none goes quiet. Turn Cartesia on again and they get their own voices back.',
     );
     expect(sheet.textContent).not.toContain('answer in text');
     expect(sheet.textContent).not.toContain('People can’t add');

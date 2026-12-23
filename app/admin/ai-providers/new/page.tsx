@@ -78,7 +78,7 @@ export default function NewProviderPage() {
       <PageHeader
         kind="provider"
         title="New AI provider"
-        context={<span className="text-sm text-muted-foreground">A model endpoint bots can talk through.</span>}
+        context={<span className="text-sm text-muted-foreground">A model endpoint Bricks can talk through.</span>}
       />
 
       <div className="rounded-2xl border bg-card p-4 sm:p-5">
@@ -102,7 +102,7 @@ export default function NewProviderPage() {
                 required
               />
               <p className="text-xs text-muted-foreground">
-                Lowercase, no spaces. Bots refer to the provider by this; it can’t change later.
+                Lowercase, no spaces. Bricks refer to the provider by this; it can’t change later.
               </p>
             </div>
 
@@ -211,7 +211,7 @@ export default function NewProviderPage() {
                 value={formData.maxTokens}
                 onChange={(e) => setFormData({ ...formData, maxTokens: e.target.value })}
               />
-              <p className="text-xs text-muted-foreground">For image descriptions and checks. Bot replies follow Limits on the Universe AI page.</p>
+              <p className="text-xs text-muted-foreground">For image descriptions and checks. Brick replies follow Limits on the Universe AI page.</p>
             </div>
           </div>
 
@@ -226,7 +226,7 @@ export default function NewProviderPage() {
             <SettingSwitch
               id="enabled"
               label="Enabled"
-              hint="Bots can use this provider. Off: it stays saved but no bot can use it."
+              hint="Bricks can use this provider. Off: it stays saved but no Brick can use it."
               checked={formData.enabled}
               onChange={(checked) => setFormData({ ...formData, enabled: checked })}
             />

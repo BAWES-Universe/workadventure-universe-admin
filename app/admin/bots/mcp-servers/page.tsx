@@ -93,7 +93,7 @@ export default function McpServersPage() {
         title="Apps"
         context={
           <span>
-            An app gives a bot more it can do. These are every bot’s apps; open one to manage them.
+            An app gives a Brick more it can do. These are every Brick’s apps; open one to manage them.
           </span>
         }
       />
@@ -105,7 +105,7 @@ export default function McpServersPage() {
               id="mcpSearch"
               type="search"
               className="h-11"
-              placeholder="App name, link or bot"
+              placeholder="App name, link or Brick"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
@@ -143,7 +143,7 @@ export default function McpServersPage() {
             No apps match these filters.
           </p>
         ) : (
-          <EmptyCard kind="bot" title="No apps yet." text="Add one from a bot’s page to give it more it can do." />
+          <EmptyCard kind="bot" title="No apps yet." text="Add one from a Brick’s page to give it more it can do." />
         ))
       ) : (
         <div className="grid min-w-0 gap-0.5">
