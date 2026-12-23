@@ -93,6 +93,9 @@ async function run(userId: string, now: Date): Promise<Erased> {
 
   const waiting: string[] = [];
   await stopComputers(userId, now);
+  // Before their own Bricks and universes go, as well as below: the database takes a bot's file rows with the bot, and with
+  // them the only word on which stored files are theirs (a file a Brick made for them, above all)
+  await eraseSentFiles(person, request.messages);
   await eraseBricks(userId, now, waiting);
   await eraseUniverses(userId);
   await eraseChatsAndMemory(person);

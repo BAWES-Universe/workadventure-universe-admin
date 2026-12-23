@@ -22,6 +22,8 @@ export type Erase =
   | 'with'
   /** lib/account/erase.ts has a step of its own for them. */
   | 'step'
+  /** A timer of their own drops them shortly after. */
+  | 'expires'
   /** The row stays (totals, other people's records) with the person cut out of it. */
   | ((p: Person) => Record<string, unknown>);
 
@@ -178,8 +180,9 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   BotsMemory: { parts: [{ mine: (p) => ({ OR: [{ userId: p.userId }, { userUuid: { in: p.refs }, userId: null }] }), erase: 'step' }], names_nobody: ['userName'] },
   // Marks the bot server reads so it cannot save the memory back. It removes each one once it has dropped the person
   BotMemoryForget: { parts: [{ mine: ref('userUuid'), erase: 'step', file: false }] },
-  // The note that one was reported, kept an hour (lib/forget-notes-sweep.ts): one written after the account went goes that way too
-  BotMemoryForgetDone: { parts: [{ mine: ref('userUuid'), erase: 'delete', file: false }] },
+  // The note that one was reported. Not deleted with the account: a save from before the report may still be running, and the
+  // note holds it back. A timer drops it within the hour (lib/forget-notes-sweep.ts)
+  BotMemoryForgetDone: { parts: [{ mine: ref('userUuid'), erase: 'expires', file: false }] },
   BotMemoryItemForget: { parts: [{ mine: ref('userUuid'), erase: 'delete', file: false }] },
   BotsMetric: nothing('Numbers per Brick.'),
   BotsTestResult: nothing('Test results per Brick.'),

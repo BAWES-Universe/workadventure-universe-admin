@@ -465,6 +465,26 @@ run('a person’s data file and account deletion', () => {
     expect(await prisma.botFileRemoval.findMany({ where: { fileId: { in: [alone, both] } }, select: { bucket: true, fileId: true } })).toEqual([{ bucket: 'link', fileId: alone }]);
   });
 
+  it('takes the same files from their own Brick and from a bot in their own universe, which go with the account', async () => {
+    for (const [messages, gone] of [['keep', ['made', 'own']], ['erase', ['made', 'own', 'shown']]] as const) {
+      const s = await seed();
+      const soloBot = await prisma.bot.findFirstOrThrow({ where: { roomId: s.solo.room.id } });
+      let number = 20;
+      for (const botId of [s.brick.id, soloBot.id]) {
+        const where = botId === s.brick.id ? 'brick' : 'solo';
+        const add = (name: string, source: string, chatKind: string) =>
+          prisma.botFile.create({ data: { botId, number: ++number, ownerId: s.leaver.id, personRef: s.leaver.uuid, source, kind: 'image', name: `${name}.png`, chatKind, chatRef: 'c', bucket: 'chat', fileId: `${name}-${where}-${s.tag}`, uploadProven: true, seenBy: [s.leaver.uuid] } });
+        await add('own', 'person', 'dm');
+        await add('made', 'bot', 'dm');
+        await add('shown', 'person', 'nearby');
+      }
+      await requestDeletion(s.leaver.id, messages, longAgo());
+      expect(await eraseAccount(s.leaver.id)).toBe('erased');
+      const listed = await prisma.botFileRemoval.findMany({ where: { OR: ['brick', 'solo'].map((where) => ({ fileId: { endsWith: `-${where}-${s.tag}` } })) }, select: { fileId: true } });
+      expect([messages, listed.map((row) => row.fileId.split('-').slice(0, 2).join('-')).sort()]).toEqual([messages, gone.flatMap((name) => [`${name}-brick`, `${name}-solo`]).sort()]);
+    }
+  });
+
   it('takes private files always, and files others saw only when they chose erase', async () => {
     for (const [messages, gone] of [['keep', ['cat', 'plan']], ['erase', ['cat', 'plan', 'tree']]] as const) {
       const s = await seed();

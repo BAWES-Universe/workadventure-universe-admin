@@ -98,7 +98,7 @@ async function fullBrick(owner: { id: string; uuid: string }, name: string, over
   await prisma.botFile.create({ data: { botId, number: 2, ownerId: owner.id, source: 'bot', kind: 'image', name: 'logo.png', bucket: 'chat', fileId: `made-${tag}-${botId}`, chatKind: 'dm', chatRef: 'r1' } });
   // One kept as a link (a bucket with a public address): it is listed by the id the link ends in
   await prisma.botFile.create({ data: { botId, number: 3, ownerId: owner.id, source: 'person', kind: 'document', name: 'visa.pdf', url: linkOf(botId), chatKind: 'dm', chatRef: 'r1' } });
-  // Sent in a nearby chat: the others there saw it, so it stays, proof or not
+  // Sent in a nearby chat: taken only when the uploader's receipt showed they uploaded it
   await prisma.botFile.create({ data: { botId, number: 4, ownerId: owner.id, source: 'person', kind: 'image', name: 'mine.png', bucket: 'chat', fileId: `proven-${tag}-${botId}`, uploadProven: true, chatKind: 'nearby', chatRef: 'b1' } });
   await prisma.botFile.create({ data: { botId, number: 5, ownerId: owner.id, source: 'person', kind: 'image', name: 'shown.png', bucket: 'chat', fileId: `shown-${tag}-${botId}`, chatKind: 'nearby', chatRef: 'b1' } });
   await prisma.taskReceipt.create({ data: { botId, personId: owner.id, taskKey: `job-${randomUUID()}`, title: 'Renew my passport', category: 'computer', state: 'done', chargedMicros: BigInt(1_250_000), payerKind: 'sponsor', payerName: 'Acme Universe' } });
@@ -255,7 +255,7 @@ run('purging a deleted Brick, in a real database', () => {
       expect(await confirmChatPurges([brick.id], later(8))).toBe(1);
       expect(await prisma.brickPurge.findUniqueOrThrow({ where: { botId: brick.id } })).toMatchObject({ machinePending: false, copyPending: false, chatPending: false, doneAt: expect.any(Date), providerRef: null });
       // A file a person sent is taken out of the uploader by the bot server (the list that already exists for it); what the Brick made is the person's
-      expect((await prisma.botFileRemoval.findMany({ where: { botId: brick.id } })).map((row) => row.fileId).sort()).toEqual([linkOf(brick.id).split('/').pop(), `up-${tag}-${brick.id}`].sort());
+      expect((await prisma.botFileRemoval.findMany({ where: { botId: brick.id } })).map((row) => row.fileId).sort()).toEqual([linkOf(brick.id).split('/').pop(), `proven-${tag}-${brick.id}`, `up-${tag}-${brick.id}`].sort());
 
       // What a person owns stays, and the Brick's name on it is a neutral line
       expect(await prisma.artifact.findUniqueOrThrow({ where: { id: brick.artifactId } })).toMatchObject({ ownerId: sara.id, title: 'Menu', makerName: DELETED_MAKER_NAME });

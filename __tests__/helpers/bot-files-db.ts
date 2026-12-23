@@ -141,16 +141,13 @@ const client: Row = {
   },
   $executeRaw: async () => 0,
   // The one raw question asked of this database: where a kept link still ends in one of these uploader ids (lib/brick-files)
-  // Which of the ids (the query's last value) a file row or a shared list names, as a stored file or at the end of a link
-  $queryRaw: async (_strings: unknown, ...parts: { values: string[] }[]) => {
-    const ids = parts[parts.length - 1].values;
+  $queryRaw: async (_strings: unknown, ids: { values: string[] }) => {
     const last = (value: unknown) => String(value).split('?')[0].replace(/^.*\//, '');
     const named = [
-      ...db.files.filter((file) => file.fileId).map((file) => String(file.fileId)),
-      ...db.files.filter((file) => file.url).map((file) => last(file.url)),
-      ...db.shared.map(last),
+      ...db.files.filter((file) => file.url).map((file) => ({ id: last(file.url), user_id: null })),
+      ...db.shared.map((fileId) => ({ id: last(fileId), user_id: 'someone-else' })),
     ];
-    return named.filter((id) => ids.includes(id)).map((id) => ({ id }));
+    return named.filter((one) => ids.values.includes(one.id));
   },
   $transaction: async (steps: Promise<unknown>[] | ((tx: Row) => Promise<unknown>)) => (typeof steps === 'function' ? steps(client) : Promise.all(steps)),
 };
