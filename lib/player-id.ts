@@ -46,9 +46,10 @@ export interface BotServerAsker {
 }
 
 /**
- * The name a bot server is told to forget somebody by, or undefined when it cannot be told yet. One from before #505 reports a
+ * The name a bot server is told to forget somebody by, or undefined when it cannot be told yet. One that matches saved ids is
+ * always told the saved id, also for a Forget written under an email by the release before. One from before #505 reports a
  * Forget as done whether or not it found anybody, and it finds nobody by an id made from their email. It is told about such a
  * person only by the address it sent; without one the Forget waits for a bot server that matches saved ids.
  */
 export const nameForBotServer = (userUuid: string, asker: BotServerAsker): string | undefined =>
-  asker.savedIds || !isMadeFromEmail(userUuid) ? userUuid : asker.emails?.get(userUuid);
+  asker.savedIds ? storedPlayerId(userUuid) : !isMadeFromEmail(userUuid) ? userUuid : asker.emails?.get(userUuid);

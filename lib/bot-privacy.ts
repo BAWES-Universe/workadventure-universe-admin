@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { nameForBotServer, type BotServerAsker } from './player-id';
+import { isEmailId, nameForBotServer, storedPlayerId, type BotServerAsker } from './player-id';
 
 /**
  * Bot chat telemetry (#435, stored as hide-conversations). A universe can switch its bots' chat telemetry off: Orbit
@@ -146,6 +146,10 @@ function isStaleLegacyForget(row: { reportedAt: Date | null }, now: number): boo
   return !!row.reportedAt && now - row.reportedAt.getTime() > FORGET_GRACE_MS;
 }
 
+/** Who these rows name: as written, and by saved id, since the release before #505 may write one under an email. */
+const namedBy = (rows: { userUuid: string | null }[]): Set<string> =>
+  new Set(rows.flatMap(({ userUuid }) => (userUuid === null ? [] : [userUuid, storedPlayerId(userUuid)])));
+
 /**
  * The people this bot has been asked to forget (#435). The bot server asks every 30 seconds (the privacy answer) and
  * hears it again with each memory save, and every save skips these people. A row stays until the bot server reports
@@ -167,18 +171,23 @@ export async function takeForgets(botId: string): Promise<Forgetting> {
   const live = rows.filter((row) => !stale.includes(row));
   return {
     everyone: live.some((row) => row.userUuid === null),
-    userUuids: new Set(live.flatMap((row) => (row.userUuid === null ? [] : [row.userUuid]))),
+    userUuids: namedBy(live),
     rows: live.map((row) => ({ id: row.id, userUuid: row.userUuid })),
   };
 }
 
 /**
  * The bot server reports the Forgets it dropped from memory, by row id. Only then is a row removed. Ids of other bots
- * or rows that are already gone are ignored, so a repeated report is harmless. Returns how many rows it removed.
+ * or rows that are already gone are ignored, so a repeated report is harmless. Returns how many of those rows it removed.
+ * One Forget may be kept under an email and under the saved id made from it (#505). A bot server that reports the email one
+ * has done both, so the saved id's goes too, unless that one was asked for later.
  */
 export async function acknowledgeForgets(botId: string, ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
+  const told = (await prisma.botMemoryForget.findMany({ where: { botId, id: { in: ids } }, select: { userUuid: true, createdAt: true } })) ?? [];
   const { count } = await prisma.botMemoryForget.deleteMany({ where: { botId, id: { in: ids } } });
+  const twins = told.flatMap(({ userUuid, createdAt }) => (userUuid && isEmailId(userUuid) ? [{ userUuid: storedPlayerId(userUuid), createdAt: { lte: createdAt } }] : []));
+  if (twins.length > 0) await prisma.botMemoryForget.deleteMany({ where: { botId, OR: twins } });
   return count;
 }
 
@@ -193,7 +202,7 @@ export async function dropForgottenFrom(botId: string, written: string[]): Promi
   const rows = await prisma.botMemoryForget.findMany({ where: { botId }, select: { userUuid: true, reportedAt: true } });
   const live = rows.filter((row) => !isStaleLegacyForget(row, now));
   const everyone = live.some((row) => row.userUuid === null);
-  const forgotten = new Set(live.flatMap((row) => (row.userUuid === null ? [] : [row.userUuid])));
+  const forgotten = namedBy(live);
   const drop = written.filter((userUuid) => everyone || forgotten.has(userUuid));
   if (drop.length === 0) return 0;
   await prisma.botsMemory.deleteMany({ where: { botId, userUuid: { in: drop } } });
@@ -211,7 +220,7 @@ export function forgetNotice(
 ): { everyone: boolean; userUuids: string[]; rows: Forgetting['rows'] } | undefined {
   // A person who cannot be named to this bot server yet keeps their Forget, and their saves stay refused until then
   const nameFor = (userUuid: string) => nameForBotServer(userUuid, asker);
-  const userUuids = [...forgetting.userUuids].flatMap((userUuid) => nameFor(userUuid) ?? []);
+  const userUuids = [...new Set([...forgetting.userUuids].flatMap((userUuid) => nameFor(userUuid) ?? []))];
   const rows = forgetting.rows.flatMap((row) => {
     if (row.userUuid === null) return [row];
     const userUuid = nameFor(row.userUuid);

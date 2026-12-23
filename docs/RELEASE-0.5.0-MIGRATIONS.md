@@ -417,6 +417,10 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261222120000_bot_rows_without_email`
 <!-- migrations:end -->
 
+### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
+
+The release before looks Brick memory, Forgets and files up by email, so once this migration has run it no longer finds them and may write them again under the email. Deploy Orbit first and the game right after. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving. After the deploy, check that no old Orbit instance is still running.
+
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
 
 An earlier head of that migration (`1befb20d`, only ever on the open PR #1094) also added `copying_at`. The file is back to its first form, and `20261210170000_computer_job_input_claim` adds `copying_at` and `claim_id` with `IF NOT EXISTS`, so every database reaches the same schema. `migrate deploy` (dev, production, CI) checks no schema drift and never resets; at most it warns that an applied migration file was modified, which is a checksum warning and not drift. A local database that applied the earlier head meets the same change in `npm run db:migrate` (`migrate dev`), which treats a modified applied migration as a reason to offer a reset. Do not reset it: keep the data by writing the file's current checksum on its row, then migrate as usual:

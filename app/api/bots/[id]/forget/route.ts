@@ -74,16 +74,24 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // Their address too, where the release before #505 may know them by it: what it wrote under it since the move above
       // goes as well, and a save it finishes after this checks for that name
       const addresses = [...(await addressesStillKept(tx, id, [who])), ...[account?.email, account?.uuid].filter((ref): ref is string => !!ref && ref !== who && storedPlayerId(ref) === who)];
+      // Their row under the saved id or an address, and any kept as history
+      const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid }))];
+      // Two accounts that had one address share these ids, and picking one person is never a Forget of the other
+      const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { userUuid: true, userId: true } }) : [];
+      const accounts = new Set(family.flatMap((row) => row.userId ?? []));
+      const holder = family.find((row) => row.userUuid === who)?.userId;
+      // The saved id is in use by the other account: the bot server is not told to drop whoever it holds under it
+      const shared = !!holder && (person.userId ? holder !== person.userId : accounts.size > 1);
+      const ownRows = person.userId ? { OR: [{ userId: null }, { userId: person.userId }] } : accounts.size > 1 ? { userId: null } : {};
+      const ownFiles = person.userId ? { OR: [{ ownerId: null }, { ownerId: person.userId }] } : accounts.size > 1 ? { ownerId: null } : {};
       // The id the row carried, their saved id and those addresses
-      const names = [...new Set([person.userUuid, who, ...addresses])];
+      const names = shared ? [person.userUuid] : [...new Set([person.userUuid, who, ...addresses])];
       await lockPeople(tx, id, names);
       for (const userUuid of names) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
-      // Their row under the saved id or an address, and any kept as history
-      const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid }))];
-      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, OR: theirs } }) : { count: 0 };
+      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
       for (const name of names) {
-        if (name) await tx.botFile.deleteMany({ where: forgetFilesWhere(id, { userUuid: name, userId: person.userId }) });
+        if (name) await tx.botFile.deleteMany({ where: { AND: [forgetFilesWhere(id, { userUuid: name, userId: person.userId }), ownFiles] } });
         // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
         // people still named on it
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;

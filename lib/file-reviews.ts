@@ -184,7 +184,7 @@ export async function beginReview(botId: string, personId: string, ref: unknown,
     await lockPeople(tx, botId, who?.refs ?? []);
     // A Forget that the bot server has not reported dropping yet is still going on: nothing is begun under it (the Brick has not forgotten the person yet, and what it would keep now is what they asked to be forgotten).
     // Once it is reported, a review the person asks for again is a new one
-    if (who && (await tx.botMemoryForget.count({ where: { botId, OR: [{ userUuid: null }, { userUuid: { in: who.refs } }] } })) > 0) return { ok: false as const, reason: 'forgetting' as const };
+    if (who && (await tx.botMemoryForget.count({ where: { botId, OR: [{ userUuid: null }, { userUuid: { in: [...who.refs, ...(who.address ? [who.address] : [])] } }] } })) > 0) return { ok: false as const, reason: 'forgetting' as const };
     // One review of one file at a time: whoever holds the file's row decides
     await tx.$queryRaw`SELECT id FROM bot_files WHERE id = ${file.id} FOR UPDATE`;
     let before = await tx.fileReview.findFirst({ where: { botId, personId, botFileId: file.id }, orderBy: { createdAt: 'desc' }, include: INCLUDE });

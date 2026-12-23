@@ -2,7 +2,7 @@ import { clearOwnerCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
-import { currentIdOf, earlierIdOf, nameForBotServer, storedPlayerId, type BotServerAsker } from '@/lib/player-id';
+import { currentIdOf, earlierIdOf, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, type BotServerAsker } from '@/lib/player-id';
 import { memoryItemsOf, withoutForgotten, withoutItems, MEMORY_ITEM_KINDS, type ForgottenKey, type MemoryItem, type MemoryItemKind } from '@/lib/bot-memory-items';
 
 /**
@@ -16,16 +16,26 @@ export interface Remembering {
   userId: string;
   /** The ids they may be saved under: their account's, and the guest id a sign-in that could not be checked is saved under. */
   refs: string[];
+  /** Their address, which the release before #505 may still write a Forget under. */
+  address?: string;
 }
 
 export async function rememberingOf(userId: string): Promise<Remembering | null> {
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, uuid: true, email: true, isGuest: true } });
   if (!user || user.isGuest) return null;
-  return { userId: user.id, refs: [...new Set([user.uuid, storedPlayerId(user.uuid), ...(user.email ? [storedPlayerId(user.email)] : [])])] };
+  return { userId: user.id, refs: [...new Set([user.uuid, storedPlayerId(user.uuid), ...(user.email ? [storedPlayerId(user.email)] : [])])], ...(user.email ? { address: user.email } : {}) };
 }
 
+// One of their ids never gives them a row that names another account
 function rowsWhere(botId: string, who: Remembering): Prisma.BotsMemoryWhereInput {
-  return { botId, OR: [{ userId: who.userId }, { userUuid: { in: who.refs } }] };
+  return { botId, OR: [{ userId: who.userId }, { userUuid: { in: who.refs }, userId: null }] };
+}
+
+/** Their ids, less any under which the Brick keeps another account's memory: nothing is forgotten in that one's name. */
+async function refsNotHeldByOthers(db: Pick<MemoryTx, 'botsMemory'>, botId: string, who: Remembering): Promise<string[]> {
+  const held = await db.botsMemory.findMany({ where: { botId, userUuid: { in: who.refs }, AND: [{ userId: { not: null } }, { userId: { not: who.userId } }] }, select: { userUuid: true } });
+  const taken = new Set(held.map((row) => row.userUuid));
+  return who.refs.filter((ref) => !taken.has(ref));
 }
 
 /** What was forgotten for these people of this bot, by who. */
@@ -51,6 +61,8 @@ export interface MyMemory {
 
 /** What the bot remembers about this person, from every row it keeps for them, without what they forgot. */
 export async function listMyMemory(botId: string, who: Remembering): Promise<MyMemory> {
+  // What the release before #505 wrote under their email since the move is theirs to see too; a read still answers without it
+  await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
   const rows = await prisma.botsMemory.findMany({ where: rowsWhere(botId, who), select: { userUuid: true, memories: true } });
   const forgotten = await forgottenFor(botId, rows.map((row) => row.userUuid));
   const seen = new Set<string>();
@@ -100,7 +112,7 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
  * after that is theirs to keep, so a late report must not make the Forget newer than it was. A Forget already kept as
  * newer stays as it is.
  */
-export async function forgetKeys(botId: string, userUuids: string[], keys: Map<string, MemoryItemKind>, at?: Date): Promise<void> {
+export async function forgetKeys(botId: string, userUuids: string[], keys: Map<string, MemoryItemKind>, at?: Date, owner?: string): Promise<void> {
   const ids = new Set(keys.keys());
   const people = [...new Set(userUuids)];
   await prisma.$transaction(async (tx) => {
@@ -110,7 +122,9 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     // Rows kept as history lose the thing too
     const history = people.flatMap((userUuid) => earlierIdOf(userUuid) ?? []);
     const theirs = history.length === 0 ? { userUuid: { in: people } } : { OR: [{ userUuid: { in: people } }, ...history.map((id) => ({ userUuid: { startsWith: id } }))] };
-    const fresh = await tx.botsMemory.findMany({ where: { botId, ...theirs }, select: { id: true, userUuid: true, memories: true } });
+    // A person's own Forget never rewrites a row that names another account
+    const mine: Prisma.BotsMemoryWhereInput = owner ? { AND: [{ OR: [{ userId: null }, { userId: owner }] }] } : {};
+    const fresh = await tx.botsMemory.findMany({ where: { botId, ...theirs, ...mine }, select: { id: true, userUuid: true, memories: true } });
     // With a time (a late report), a thing said after the Forget stays in the rows too; without one, every match goes
     const asked = new Map<string, Map<string, Date>>();
     for (const userUuid of people) {
@@ -139,6 +153,7 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
  * Every row of theirs that holds it loses it, and the bot server is told to drop it from what it keeps in memory.
  */
 export async function forgetMyItem(botId: string, who: Remembering, itemId: string): Promise<boolean> {
+  await adoptEmailRows(botId);
   const rows = await prisma.botsMemory.findMany({ where: rowsWhere(botId, who), select: { id: true, userUuid: true, memories: true } });
   const forgotten = await forgottenFor(botId, rows.map((row) => row.userUuid));
   const holding = rows.filter((row) => memoryItemsOf(withoutForgotten(row.memories, forgotten.get(row.userUuid) ?? [])).some((item) => item.id === itemId));
@@ -146,7 +161,7 @@ export async function forgetMyItem(botId: string, who: Remembering, itemId: stri
   const kind = memoryItemsOf(holding[0].memories).find((item) => item.id === itemId)?.kind ?? 'fact';
   // For every name the bot server may know them by, not only the rows that hold it: it may hold the thing under a name Orbit has no row for
   // yet, and a save under that name must not bring it back
-  await forgetKeys(botId, [...who.refs, ...rows.map((row) => row.userUuid)], new Map([[itemId, kind]]));
+  await forgetKeys(botId, [...(await refsNotHeldByOthers(prisma, botId, who)), ...rows.map((row) => row.userUuid)], new Map([[itemId, kind]]), undefined, who.userId);
   return true;
 }
 
@@ -157,6 +172,7 @@ export async function forgetMyItem(botId: string, who: Remembering, itemId: stri
  * does for a Forget a manager pressed (see lib/bot-privacy.ts). Returns how many things were in the list.
  */
 export async function forgetMyEverything(botId: string, who: Remembering): Promise<number> {
+  await adoptEmailRows(botId);
   const found = await prisma.botsMemory.findMany({ where: rowsWhere(botId, who), select: { id: true, userUuid: true } });
   return prisma.$transaction(async (tx) => {
     // Locked (with every save of theirs) and read again here, so what a save wrote a moment ago is forgotten too
@@ -181,7 +197,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     }
     // The person as a whole, by every id the bot server may name them by, saved or not: it drops them from memory, and
     // Orbit skips their saves until it says it did. A row's own id is one of them too.
-    for (const userUuid of new Set([...who.refs, ...rows.map((row) => row.userUuid)])) {
+    for (const userUuid of new Set([...(await refsNotHeldByOthers(tx, botId, who)), ...rows.map((row) => row.userUuid)])) {
       await tx.botMemoryForget.create({ data: { botId, userUuid } });
     }
     // What the Brick kept of a long file review (notes it wrote about their files) is something it remembers about them too: it goes with the rest. The files themselves stay
@@ -237,29 +253,35 @@ async function accountAddressesFor(savedIds: string[]): Promise<Map<string, stri
   return new Map(found.map(({ address }) => [storedPlayerId(address), address]));
 }
 
-/** The waiting Forgets of this Brick that name somebody by an id made from an address it was not sent: saved id to account address. */
-async function unnamedAccountsFor(botId: string, sent: ReadonlyMap<string, string>): Promise<Map<string, string>> {
-  const where = { botId, userUuid: { startsWith: 'unverified-' } };
+/**
+ * The waiting Forgets of this Brick that name somebody by an id made from an address it was not sent: saved id to address. From
+ * the Brick's own Forgets kept under an address, or else the account that holds it.
+ */
+async function addressesForUnnamed(botId: string, sent: ReadonlyMap<string, string>): Promise<Map<string, string>> {
   const [whole, items] = await Promise.all([
-    prisma.botMemoryForget.findMany({ where, select: { userUuid: true }, distinct: ['userUuid'] }),
-    prisma.botMemoryItemForget.findMany({ where: { ...where, droppedAt: null }, select: { userUuid: true }, distinct: ['userUuid'] }),
+    prisma.botMemoryForget.findMany({ where: { botId }, select: { userUuid: true }, distinct: ['userUuid'] }),
+    prisma.botMemoryItemForget.findMany({ where: { botId, droppedAt: null }, select: { userUuid: true }, distinct: ['userUuid'] }),
   ]);
-  return accountAddressesFor([...new Set([...whole, ...items].flatMap(({ userUuid }) => (userUuid && !sent.has(userUuid) ? [userUuid] : [])))]);
+  const named = [...(whole ?? []), ...(items ?? [])].flatMap(({ userUuid }) => userUuid ?? []);
+  const kept = new Map(named.filter(isEmailId).map((address) => [storedPlayerId(address), address]));
+  const unnamed = [...new Set(named.filter((id) => isMadeFromEmail(id) && !sent.has(id) && !kept.has(id)))];
+  return new Map([...(await accountAddressesFor(unnamed)), ...kept]);
 }
 
 /**
  * Who is asking for what to forget. A bot server from before #505 knows some people only by their address, and asks about
- * some without sending it (the privacy check, a mood save): where an account holds the address, it is named by it.
+ * some without sending it (the privacy check, a mood save): where the Brick's Forgets or an account hold the address, it is
+ * named by it.
  * `sent` is what it sent in this very request, by saved id.
  */
 export async function botServerAsker(botId: string, savedIds: boolean, sent: ReadonlyMap<string, string> = new Map()): Promise<BotServerAsker> {
   if (savedIds) return { savedIds };
   // Only extra names: a failed look-up leaves those Forgets waiting and never fails the save or the check that asked
-  const accounts = await unnamedAccountsFor(botId, sent).catch((error: unknown) => {
-    console.error('Error looking up accounts for a Forget:', error instanceof Error ? error.message : 'unknown');
+  const known = await addressesForUnnamed(botId, sent).catch((error: unknown) => {
+    console.error('Error looking up addresses for a Forget:', error instanceof Error ? error.message : 'unknown');
     return new Map<string, string>();
   });
-  return { savedIds, emails: new Map([...accounts, ...sent]) };
+  return { savedIds, emails: new Map([...known, ...sent]) };
 }
 
 /**

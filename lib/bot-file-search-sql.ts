@@ -144,7 +144,7 @@ export function fileSearchSql(scope: SearchScope, filters: SearchFilters, page: 
           f.seen_by @> $14::text[]
           -- A reader recorded by email, by the release before #505, is the same reader (storedPlayerId)
           OR ARRAY(
-            SELECT CASE WHEN s ~ '^[^@[:space:]]+@[^@[:space:]]+$' THEN 'unverified-' || left(encode(sha256(convert_to(s, 'UTF8')), 'hex'), 32) ELSE s END
+            SELECT CASE WHEN s ~ '^[^@[:space:]]+@[^@[:space:]]+$' AND s !~ U&'[\\00A0\\2007\\202F\\FEFF]' THEN 'unverified-' || left(encode(sha256(convert_to(s, 'UTF8')), 'hex'), 32) ELSE s END
             FROM unnest(f.seen_by) s
           ) @> $14::text[]
         )))
