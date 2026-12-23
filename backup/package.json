@@ -1,0 +1,7 @@
+{
+  "name": "orbit-backup",
+  "private": true,
+  "type": "module",
+  "description": "Nightly encrypted backups with restore tests. No dependencies: Node's standard library plus pg_dump, psql, restic, rclone and redis-cli.",
+  "scripts": { "test": "node --test test/e2e.test.mjs" }
+}

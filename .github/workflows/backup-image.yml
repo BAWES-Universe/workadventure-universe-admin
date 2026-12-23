@@ -1,0 +1,56 @@
+name: Backup job
+
+on:
+  push:
+    branches: [main, develop]
+    paths: ['backup/**', '.github/workflows/backup-image.yml']
+  pull_request:
+    branches: [main, develop]
+    paths: ['backup/**', '.github/workflows/backup-image.yml']
+  workflow_dispatch:
+
+jobs:
+  test-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build the image
+        run: docker build -t backup:test backup
+
+      # A backup, a restore and a failure, with the programs the image ships, on every database version it carries
+      - name: Test it end to end
+        run: |
+          for major in 16 17 18; do
+            docker run --rm -e TEST_PG_MAJOR=$major -v "$PWD/backup/test:/app/test:ro" backup:test node --test test/e2e.test.mjs
+          done
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Name the image
+        if: github.event_name != 'pull_request'
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}-backup
+          tags: |
+            type=ref,event=branch
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Publish the image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v7
+        with:
+          context: backup
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
