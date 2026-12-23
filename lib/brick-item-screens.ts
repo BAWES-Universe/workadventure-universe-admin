@@ -126,7 +126,7 @@ export async function didByBrick(ownerId: string, brickId: string, before?: { at
       late: run.late,
       fresh: run.fresh,
       eventId: run.toldEventId ?? run.deliveredEventId,
-      told: run.toldAt !== null,
+      told: run.toldEventId !== null,
       manual: run.manual,
     })),
     next: rows.length > PAGE ? `${page[page.length - 1].claimedAt.toISOString()}|${page[page.length - 1].id}` : null,

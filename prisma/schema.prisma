@@ -1426,8 +1426,6 @@ model BrickItemRun {
   deliveredReport  Json?     @map("delivered_report")
   /// The chat event of the message that told the person about this failed run (the `told` call). Null for a run nobody was told about.
   toldEventId      String?   @map("told_event_id") @db.VarChar(255)
-  /// When the bot server confirmed that the person was told this run failed, whether or not it named the message.
-  toldAt           DateTime? @map("told_at")
   /// What the run's message was, in a few words, for its row in "Everything Brick did".
   headline         String?   @db.VarChar(120)
   /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.

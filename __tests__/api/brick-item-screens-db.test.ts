@@ -167,7 +167,7 @@ run('goals and tasks screens, in a real database', () => {
     expect((await did(req(`/api/bricks/${eli.brickId}/did?before=soon`), idParams(eli.brickId))).status).toBe(400);
   });
 
-  it('keeps that a failure was told when the bot server names no message, refuses a wrong name, and keeps the words of a message whose run was dropped', async () => {
+  it('claims no message when the bot server names none, refuses a wrong name, and keeps the words of a message whose run was dropped', async () => {
     const nada = await person('nada');
     const watch = await set(nada, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
     const [one] = (await claimDueRuns(at(HOUR + 60_000))).filter((run) => run.itemId === watch.id);
@@ -179,11 +179,11 @@ run('goals and tasks screens, in a real database', () => {
     const tell = (body?: unknown) =>
       told(new NextRequest(`http://localhost/api/bricks/items/runs/${one.runId}/told`, { method: 'POST', headers: { authorization: 'Bearer test-bot-token', 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }), { params: Promise.resolve({ runId: one.runId }) });
     expect((await tell({ eventId: 7 })).status).toBe(400);
-    expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: one.runId } })).toldAt).toBeNull();
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).failureTold).toBe(false);
     expect((await tell()).status).toBe(200);
     signedInAs(nada.id);
     const page = await (await did(req(`/api/bricks/${nada.brickId}/did`), idParams(nada.brickId))).json();
-    expect(page.runs.map((row: { headline: string | null; eventId: string | null; told: boolean }) => [row.headline, row.eventId, row.told])).toEqual([['Told you the price', '$sent:example.test', false], [null, null, true]]);
+    expect(page.runs.map((row: { headline: string | null; eventId: string | null; told: boolean }) => [row.headline, row.eventId, row.told])).toEqual([['Told you the price', '$sent:example.test', false], [null, null, false]]);
   });
 
   it('gives what a goal found when it asks its owner, and only once the question went out', async () => {

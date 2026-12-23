@@ -1529,9 +1529,8 @@ export async function markDelivered(runId: string, eventId: string, now: Date = 
 export async function markTold(runId: string, eventId?: string): Promise<{ ok: true; told: boolean } | { ok: false; status: 404; error: string }> {
   const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { itemId: true } });
   if (!run) return { ok: false, status: 404, error: 'Run not found' };
-  // That the person was told, and where the message went, are kept on the run, apart from `deliveredEventId`: that one is what the check last
-  // said, and a failure is not that. An older bot server names no message, so the two are kept each on its own
-  await prisma.brickItemRun.updateMany({ where: { id: runId, toldAt: null }, data: { toldAt: new Date() } });
+  // Where the message went is kept on the run, apart from `deliveredEventId`: that one is what the check last said, and a failure is not that.
+  // A call that names no message proves no message: the bot server also makes it for a person it could never say this to
   if (eventId) await prisma.brickItemRun.updateMany({ where: { id: runId, toldEventId: null }, data: { toldEventId: eventId } });
   // Only the run that was asked to tell, and only while its row of failures is still the item's: a late confirmation from a row that has
   // since started over (a run worked, or the item was reopened) matches nothing and marks nothing
