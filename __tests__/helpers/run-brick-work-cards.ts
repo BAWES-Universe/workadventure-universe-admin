@@ -71,6 +71,10 @@ async function main() {
         assert.equal(notice.roomId, roomId);
         assert.equal(notice.fromId, fromId);
         assert.equal(notice.answer, reason === null ? 'Looks good.' : null);
+        // What the bot server words the end line from and keeps it under: the helper's name, the request and the owner's own id.
+        const card = await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: notice.id }, select: { toName: true, ask: true } });
+        assert.deepEqual({ toName: notice.toName, ask: notice.ask, userId: notice.userId }, { toName: card.toName, ask: card.ask, userId });
+        assert(notice.toName && notice.ask);
         const { id, claim } = notice;
         assert.deepEqual(await send({ op: 'deliver', id, claim }), { ok: true, notice });
         await mustPass({ op: 'delivered', id, claim, eventId: '$sent' });
