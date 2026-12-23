@@ -104,6 +104,7 @@ function outlookWords(outlook: Outlook, renewsAt: string | null): string {
   if (outlook.why === 'refills') return 'Tops up by itself, so nothing runs out';
   if (outlook.why === 'not_set') return 'Not set';
   if (outlook.why === 'paused') return 'Set to 0, so it is stopped';
+  if (outlook.why === 'unpriced') return 'Some use has no price yet';
   return 'Not enough data yet';
 }
 
@@ -171,25 +172,33 @@ function Month({ report }: { report: BudgetReport }) {
       <div className="grid gap-4 rounded-[18px] border border-border bg-card p-4">
         <div>
           <p className="text-3xl font-bold tabular-nums" data-testid="budget-spent">
-            <Money>{usd(month.spentMicros)}</Money>
+            {month.spentMicros === null ? (
+              'Unknown'
+            ) : (
+              <Words>
+                {month.incomplete ? 'at least ' : ''}
+                <Money>{usd(month.spentMicros)}</Money>
+              </Words>
+            )}
           </p>
           <p className="text-xs text-muted-foreground">
             <Words>
               spent so far{month.estimated ? ', part estimated' : ''}
-              {month.incomplete ? '. Some of it has no price yet, so the true total is higher' : ''}
+              {month.incomplete ? '. Some of it has no price yet' : ''}
             </Words>
           </p>
         </div>
         <div>
           {month.forecastMicros === null ? (
             <p className="text-sm text-muted-foreground" data-testid="budget-forecast">
-              Not enough data yet to say where the month ends.
+              {month.spentMicros === null ? 'Where the month ends is unknown until there is a price.' : 'Not enough data yet to say where the month ends.'}
             </p>
           ) : (
             <>
               <p className="text-3xl font-bold tabular-nums" data-testid="budget-forecast">
                 <Words>
-                  about <Money>{usd(month.forecastMicros)}</Money>
+                  {month.forecastPartial ? 'at least ' : 'about '}
+                  <Money>{usd(month.forecastMicros)}</Money>
                 </Words>
               </p>
               <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -229,19 +238,19 @@ function Month({ report }: { report: BudgetReport }) {
 function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onKey: () => void }) {
   const name = ITEM_NAMES[row.item][0];
   if (row.state === 'read') {
-    const value = row.percentLeft !== null ? <Money>{row.percentLeft}%</Money> : row.remaining !== null && row.unit ? <Money>{amountOf(row.remaining, row.unit)}</Money> : 'Unknown';
+    const value = row.percentLeft !== null ? <Money>{row.percentLeft === 0 && row.remaining ? '<1' : row.percentLeft}%</Money> : row.remaining !== null && row.unit ? <Money>{amountOf(row.remaining, row.unit)}</Money> : 'Unknown';
     return (
       <Row testId={`budget-service-${row.item}`}>
         <div className={styles.rowText}>
           <Title>{name}</Title>
-          <Sub warn={warn}>
-            <Words>{outlookWords(row.outlook, row.renewsAt)}</Words>
+          <Sub warn={warn || row.blocked}>
+            <Words>{row.blocked ? 'Stopped until its billing is sorted' : outlookWords(row.outlook, row.renewsAt)}</Words>
             {estimated(row.outlook) && <SurePill how="Estimated" />}
             {row.checkedAt && <bdi className="font-normal text-muted-foreground">Checked {when(row.checkedAt)}</bdi>}
           </Sub>
         </div>
         <Aside value={value} under={row.percentLeft !== null ? <Words>of the plan</Words> : undefined} />
-        {row.item === 'listening' || row.item === 'voice' ? <KeyButton row={row} onKey={onKey} /> : null}
+        <KeyButton row={row} onKey={onKey} />
       </Row>
     );
   }
@@ -290,7 +299,7 @@ function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onK
           ) : undefined
         }
       />
-      {(row.item === 'listening' || row.item === 'voice') && row.topUpUrl?.includes('soniox') ? <KeyButton row={row} onKey={onKey} /> : null}
+      <KeyButton row={row} onKey={onKey} />
     </Row>
   );
 }

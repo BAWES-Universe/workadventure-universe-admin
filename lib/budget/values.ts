@@ -69,6 +69,7 @@ export type WhyNoDays =
   | 'not_enough' // too little history
   | 'no_use' // nothing used lately, so nothing runs out
   | 'refills' // the service tops itself up or bills after use
+  | 'unpriced' // some recent use has no price, so the pace is not known
   | 'unknown' // could not be read
   | 'not_set' // the limit has no number
   | 'paused'; // the limit is set to 0 on purpose
@@ -112,10 +113,22 @@ export function levelOf(outlook: Outlook, settings: WarnSettings): Level | null 
  */
 export function recovered(outlook: Outlook, settings: WarnSettings, now: Date, resetsAt: Date | null): boolean {
   if (outlook.out) return false;
-  if (outlook.why) return outlook.why === 'no_use' || outlook.why === 'refills' || outlook.why === 'paused';
+  // A limit that was emptied or paused, or a key that was taken away, leaves nothing to warn about
+  if (outlook.why) return outlook.why === 'no_use' || outlook.why === 'refills' || outlook.why === 'paused' || outlook.why === 'not_set';
   if (outlook.days === null) return false;
   if (outlook.days > settings.warnDays + Math.max(2, Math.ceil(settings.warnDays / 2))) return true;
   return outlook.lasts !== null && !!resetsAt && outlook.days >= (resetsAt.getTime() - now.getTime()) / DAY_MS + 1;
+}
+
+/**
+ * Whether what is left has grown enough to end an urgent warning: money was added, a billing block was lifted or a limit was raised, and
+ * there is real room above the urgent line. The next fall is then a new warning and is said again. A pace that only slowed never does this.
+ */
+export function toppedUp(outlook: Outlook, settings: WarnSettings, before: { room?: number | null; blocked?: boolean }, after: { room?: number | null; blocked?: boolean }): boolean {
+  if (outlook.out) return false;
+  if (before.blocked && !after.blocked) return true;
+  if (typeof before.room !== 'number' || typeof after.room !== 'number' || after.room <= before.room) return false;
+  return outlook.lasts !== null || (outlook.days !== null && outlook.days > settings.urgentDays + Math.max(2, Math.ceil(settings.urgentDays / 2)));
 }
 
 // ---------- Words ----------
@@ -159,9 +172,13 @@ export interface WarningFacts {
   renewsAt: string | null;
   runsOutAt: string | null;
   resetsAt: string | null;
+  /** What was left when this was worked out, in the row's own measure: a rise means something was added. */
+  room?: number | null;
+  /** The service is refusing work whatever it has left (an unpaid bill, a used up account). */
+  blocked?: boolean;
 }
 
-export type ItemId = 'speaking' | 'listening' | 'voice' | 'chat_ai' | 'machines' | 'apps_service' | 'files_service' | 'limit_computers' | 'limit_apps' | 'limit_speech';
+export type ItemId = 'speaking' | 'listening' | 'voice' | 'chat_ai' | 'chat_ai_other' | 'speaking_other' | 'listening_other' | 'machines' | 'apps_service' | 'files_service' | 'limit_computers' | 'limit_apps' | 'limit_speech';
 
 /** Names are the jobs, never the companies behind them. */
 export const ITEM_NAMES: Record<ItemId, [string, string]> = {
@@ -169,6 +186,9 @@ export const ITEM_NAMES: Record<ItemId, [string, string]> = {
   listening: ['Listening', 'الاستماع'],
   voice: ['Speaking and listening', 'التحدث والاستماع'],
   chat_ai: ['Chat and computer AI', 'الدردشة وذكاء الكمبيوتر'],
+  chat_ai_other: ['Other chat AI', 'ذكاء دردشة آخر'],
+  speaking_other: ['Other speaking service', 'خدمة تحدث أخرى'],
+  listening_other: ['Other listening service', 'خدمة استماع أخرى'],
   machines: ['Computer machines', 'أجهزة الكمبيوتر السحابية'],
   apps_service: ['Apps', 'التطبيقات'],
   files_service: ['File storage', 'تخزين الملفات'],
@@ -179,6 +199,7 @@ export const ITEM_NAMES: Record<ItemId, [string, string]> = {
 
 export function warningTitle(facts: WarningFacts, lang: Lang = 'en'): string {
   const name = ITEM_NAMES[facts.item][lang === 'ar' ? 1 : 0];
+  if (facts.blocked) return lang === 'ar' ? `${name}: متوقفة` : `${name}: stopped`;
   if (facts.out || facts.days === null) return lang === 'ar' ? `${name}: نفد الرصيد` : `${name}: used up`;
   return `${name}: ${daysWords(facts.days, lang)}`;
 }
@@ -196,7 +217,10 @@ export function warningBody(facts: WarningFacts, lang: Lang = 'en', timeZone?: s
     return ar ? `بهذه الوتيرة تنفد ${what}${when ? ` قرابة ${when}` : ''}.` : `At this pace the ${what} is used up${when ? ` around ${when}` : ' soon'}.`;
   }
   const renews = facts.renewsAt ? (ar ? ` تتجدد في ${day(facts.renewsAt)}.` : ` It renews on ${day(facts.renewsAt)}.`) : '';
+  if (facts.blocked) return ar ? `ترفض الخدمة العمل حتى تُسوّى فاتورتها.${renews}` : `The service is refusing work until its billing is sorted.${renews}`;
   if (facts.out) return ar ? `لم يبقَ شيء لدى الخدمة.${renews}` : `Nothing is left at the service.${renews}`;
+  // A share that rounds to nothing is not nothing
+  if (facts.percentLeft === 0) return ar ? `بقي أقل من 1% من باقة الخدمة.${renews}` : `Less than 1% of the service’s plan is left.${renews}`;
   if (facts.percentLeft !== null) return ar ? `بقي ${facts.percentLeft}% من باقة الخدمة.${renews}` : `${facts.percentLeft}% of the service’s plan is left.${renews}`;
   const left = facts.remaining !== null && facts.unit ? amountOf(facts.remaining, facts.unit) : null;
   return ar ? `بقي ${left ?? ''} لدى الخدمة.${renews}` : `${left} is left at the service.${renews}`;

@@ -5466,6 +5466,8 @@ model LimitStop {
 model BudgetReading {
   id        String    @id @default(uuid())
   source    String    @db.VarChar(20)
+  /// A mark of the key and address read, so two accounts' balances are never read as one.
+  account   String    @db.VarChar(20)
   readAt    DateTime  @map("read_at")
   ok        Boolean
   unit      String?   @db.VarChar(12)
@@ -5473,8 +5475,9 @@ model BudgetReading {
   capacity  BigInt?
   renewsAt  DateTime? @map("renews_at")
   refills   Boolean   @default(false)
+  blocked   Boolean   @default(false)
 
-  @@index([source, readAt])
+  @@index([source, account, readAt])
   @@map("budget_readings")
 }
 

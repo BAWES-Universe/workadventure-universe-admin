@@ -3,6 +3,7 @@
 CREATE TABLE "budget_readings" (
     "id" TEXT NOT NULL,
     "source" VARCHAR(20) NOT NULL,
+    "account" VARCHAR(20) NOT NULL,
     "read_at" TIMESTAMP(3) NOT NULL,
     "ok" BOOLEAN NOT NULL,
     "unit" VARCHAR(12),
@@ -10,9 +11,10 @@ CREATE TABLE "budget_readings" (
     "capacity" BIGINT,
     "renews_at" TIMESTAMP(3),
     "refills" BOOLEAN NOT NULL DEFAULT false,
+    "blocked" BOOLEAN NOT NULL DEFAULT false,
     CONSTRAINT "budget_readings_pkey" PRIMARY KEY ("id")
 );
-CREATE INDEX "budget_readings_source_read_at_idx" ON "budget_readings"("source", "read_at");
+CREATE INDEX "budget_readings_source_account_read_at_idx" ON "budget_readings"("source", "account", "read_at");
 
 CREATE TABLE "budget_warnings" (
     "id" TEXT NOT NULL,

@@ -1,11 +1,12 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getMeterSettingsStrict } from '@/lib/meter';
-import { envelopeIn } from '@/lib/meter-allowance';
 import { INSTANT_ROUTE, sureOf, type Sure } from '@/lib/meter-costs';
 import { monthOf, type MeterSettings } from '@/lib/meter-values';
-import { getAppUseReport } from '@/lib/app-use-report';
-import { TOP_UP_URLS, readBalance, servicesInUse, type FetchLike, type Service, type Source } from './providers';
+import { getAppLimitPace, getAppUseReport } from '@/lib/app-use-report';
+import { USUAL_CALL_ROOM_MICROS, envelopeIn } from '@/lib/meter-allowance';
+import { servedVoiceLimits } from '@/lib/voice-limits';
+import { TOP_UP_URLS, accountOf, readBalance, servicesInUse, type FetchLike, type Service, type Source } from './providers';
 import { DAY_MS, MIN_FORECAST_DAYS, PACE_DAYS, noOutlook, outlookOf, paceOfReadings, paceOfUse, type ItemId, type Outlook, type Unit, type WarningFacts } from './values';
 
 /**
@@ -15,6 +16,8 @@ import { DAY_MS, MIN_FORECAST_DAYS, PACE_DAYS, noOutlook, outlookOf, paceOfReadi
 
 /** A balance is read again once its last reading is this old, by the scheduled check or by someone opening the page. */
 export const READ_EVERY_MS = 55 * 60 * 1000;
+/** A reading older than this is no longer what is there: it is read about once an hour. */
+export const STALE_MS = 3 * 60 * 60 * 1000;
 /** Readings are kept this long: the pace only ever looks back a week. */
 export const READINGS_KEPT_DAYS = 35;
 
@@ -27,6 +30,8 @@ export interface ServiceRow {
   renewsAt: string | null;
   checkedAt: string | null;
   outlook: Outlook;
+  /** The service is refusing work until its billing is sorted. */
+  blocked?: boolean;
   /** Our own count, for a service that shares no balance. Null when nothing could be priced. */
   ourMicros: number | null;
   topUpUrl: string | null;
@@ -41,6 +46,8 @@ export interface LimitRow {
   ceiling: number | null;
   outlook: Outlook;
   runsOutAt: string | null;
+  /** What is left as the warning sees it: room a running job only holds is not counted as gone. */
+  room?: number | null;
 }
 
 export type AreaKey = 'chat' | 'computers' | 'apps' | 'instant' | 'speech' | 'files';
@@ -57,9 +64,12 @@ export interface AreaRow {
 export interface MonthState {
   start: string;
   end: string;
-  spentMicros: number;
+  /** Null when nothing used could be priced: unknown, which is not nothing. */
+  spentMicros: number | null;
   /** Likely total by the end of the month; null while there is too little history to say. */
   forecastMicros: number | null;
+  /** Some recent use has no price, so the likely total is the least it will be. */
+  forecastPartial?: boolean;
   /** Something in the total was worked out rather than given. */
   estimated: boolean;
   /** Something could not be priced and is not in the total. */
@@ -76,23 +86,37 @@ export interface BudgetState {
   settings: MeterSettings;
 }
 
-type Reading = { source: string; readAt: Date; ok: boolean; unit: string | null; remaining: bigint | null; capacity: bigint | null; renewsAt: Date | null; refills: boolean };
+type Reading = { readAt: Date; ok: boolean; unit: string | null; remaining: bigint | null; capacity: bigint | null; renewsAt: Date | null; refills: boolean; blocked: boolean };
+
+/** The account a service reads, or null when its key cannot be opened: then there is nothing current to show for it. */
+function readableAccount(service: Service): string | null {
+  try {
+    return service.key ? accountOf(service) : null;
+  } catch (error) {
+    console.error(`[Budget] The ${service.source} key could not be opened:`, error instanceof Error ? error.name : 'unknown');
+    return null;
+  }
+}
 
 /** Reads what is due and keeps the reading with its time. */
 export async function takeReadings(services: Service[], now: Date, fetchImpl?: FetchLike, force: Source | null = null): Promise<void> {
-  const due = new Map<Source, Service>();
-  for (const service of services) if (service.kind === 'balance' && service.source && service.key) due.set(service.source, service);
+  const due = new Map<string, { service: Service; account: string }>();
+  for (const service of services) {
+    if (service.kind !== 'balance' || !service.source) continue;
+    const account = readableAccount(service);
+    if (account) due.set(`${service.source}:${account}`, { service, account });
+  }
   await Promise.all(
-    [...due.values()].map(async (service) => {
+    [...due.values()].map(async ({ service, account }) => {
       const source = service.source as Source;
       try {
-        const last = await prisma.budgetReading.findFirst({ where: { source }, orderBy: { readAt: 'desc' }, select: { readAt: true } });
+        const last = await prisma.budgetReading.findFirst({ where: { source, account }, orderBy: { readAt: 'desc' }, select: { readAt: true } });
         if (force !== source && last && now.getTime() - last.readAt.getTime() < READ_EVERY_MS) return;
         const balance = await readBalance(source, service.base, (service.key as () => string)(), fetchImpl);
         await prisma.budgetReading.create({
           data: balance.ok
-            ? { source, readAt: now, ok: true, unit: balance.unit, remaining: BigInt(balance.remaining), capacity: balance.capacity === null ? null : BigInt(balance.capacity), renewsAt: balance.renewsAt, refills: balance.refills }
-            : { source, readAt: now, ok: false },
+            ? { source, account, readAt: now, ok: true, unit: balance.unit, remaining: balance.remaining === null ? null : BigInt(balance.remaining), capacity: balance.capacity === null ? null : BigInt(balance.capacity), renewsAt: balance.renewsAt, refills: balance.refills, blocked: balance.blocked }
+            : { source, account, readAt: now, ok: false },
         });
         await prisma.budgetReading.deleteMany({ where: { source, readAt: { lt: new Date(now.getTime() - READINGS_KEPT_DAYS * DAY_MS) } } });
       } catch (error) {
@@ -106,22 +130,33 @@ async function serviceRow(service: Service, now: Date, appsMicros: number | null
   const blank = { item: service.item, unit: null, remaining: null, percentLeft: null, renewsAt: null, checkedAt: null, ourMicros: null, topUpUrl: service.source ? TOP_UP_URLS[service.source] : null };
   if (service.kind === 'after_use') return { ...blank, state: 'after_use', outlook: noOutlook('refills') };
   if (service.kind === 'counted') return { ...blank, state: 'counted', ourMicros: appsMicros, outlook: noOutlook('unknown') };
-  if (service.kind === 'needs_key') return { ...blank, state: 'needs_key', outlook: noOutlook('unknown') };
-  if (service.kind !== 'balance' || !service.source) return { ...blank, state: 'unknown', outlook: noOutlook('unknown') };
-  const rows: Reading[] = await prisma.budgetReading.findMany({ where: { source: service.source, readAt: { gte: new Date(now.getTime() - (PACE_DAYS + 1) * DAY_MS) } }, orderBy: { readAt: 'asc' } });
+  if (service.kind === 'needs_key') return { ...blank, state: 'needs_key', outlook: noOutlook('not_set') };
+  const account = service.kind === 'balance' && service.source ? readableAccount(service) : null;
+  if (!account) return { ...blank, state: 'unknown', outlook: noOutlook('unknown') };
+  const rows: Reading[] = await prisma.budgetReading.findMany({ where: { source: service.source as Source, account, readAt: { gte: new Date(now.getTime() - (PACE_DAYS + 1) * DAY_MS) } }, orderBy: { readAt: 'asc' } });
   const latest = rows[rows.length - 1];
-  // The last try failed: what was read before is not what is there now
-  if (!latest?.ok || latest.remaining === null) return { ...blank, state: 'unknown', checkedAt: latest?.readAt.toISOString() ?? null, outlook: noOutlook('unknown') };
-  const remaining = Number(latest.remaining);
+  const unread = () => ({ ...blank, state: 'unknown' as const, checkedAt: latest?.readAt.toISOString() ?? null, outlook: noOutlook('unknown') });
+  // The last try failed, or nothing has been read for hours: what was read before is not what is there now
+  if (!latest?.ok || now.getTime() - latest.readAt.getTime() > STALE_MS) return unread();
+  if (latest.remaining === null && !latest.blocked) {
+    return latest.refills ? { ...blank, state: 'after_use', checkedAt: latest.readAt.toISOString(), outlook: noOutlook('refills') } : unread();
+  }
+  const remaining = latest.remaining === null ? null : Number(latest.remaining);
   const capacity = latest.capacity === null ? null : Number(latest.capacity);
   const history = rows.flatMap((row) => (row.ok && row.remaining !== null && row.unit === latest.unit ? [{ at: row.readAt, remaining: Number(row.remaining) }] : []));
-  const outlook = latest.refills ? noOutlook('refills') : outlookOf({ remaining, pace: paceOfReadings(history, now), now, resetsAt: latest.renewsAt, resetKind: 'renews' });
+  const outlook: Outlook =
+    latest.blocked || remaining === null
+      ? { days: 0, out: true, why: null, lasts: null }
+      : latest.refills
+        ? noOutlook('refills')
+        : outlookOf({ remaining, pace: paceOfReadings(history, now), now, resetsAt: latest.renewsAt, resetKind: 'renews' });
   return {
     ...blank,
     state: 'read',
     unit: latest.unit as Unit,
     remaining,
-    percentLeft: capacity ? Math.floor((remaining / capacity) * 100) : null,
+    blocked: latest.blocked,
+    percentLeft: capacity && remaining !== null ? Math.floor((remaining / capacity) * 100) : null,
     renewsAt: latest.renewsAt?.toISOString() ?? null,
     checkedAt: latest.readAt.toISOString(),
     outlook,
@@ -140,7 +175,9 @@ const AREA = Prisma.sql`CASE
   WHEN pool = 'computer' THEN 'computers'
   ELSE 'chat' END`;
 
-async function monthState(now: Date, settings: MeterSettings): Promise<{ month: MonthState; paceByArea: Map<AreaKey, { used: number; firstAt: Date | null }> }> {
+type Pace = { used: number; unpriced: number; firstAt: Date | null };
+
+async function monthState(now: Date, settings: MeterSettings): Promise<{ month: MonthState; paceByArea: Map<AreaKey, Pace> }> {
   const month = monthOf(now);
   const since = new Date(now.getTime() - PACE_DAYS * DAY_MS);
   const [groups, recent, firsts, guests, guestRecent, guestFirst, kept] = await Promise.all([
@@ -153,8 +190,8 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
       FROM meter_events
       WHERE payer_kind = 'universe' AND kind <> 'stored_bytes' AND occurred_at >= ${month.start} AND occurred_at < ${month.end}
       GROUP BY 1`),
-    prisma.$queryRaw<{ area: AreaKey; used: bigint }[]>(Prisma.sql`
-      SELECT ${AREA} AS area, COALESCE(SUM(cost_micros), 0)::bigint AS used
+    prisma.$queryRaw<{ area: AreaKey; used: bigint; unpriced: number }[]>(Prisma.sql`
+      SELECT ${AREA} AS area, COALESCE(SUM(cost_micros), 0)::bigint AS used, (COUNT(*) FILTER (WHERE cost_micros IS NULL))::int AS unpriced
       FROM meter_events WHERE payer_kind = 'universe' AND kind <> 'stored_bytes' AND occurred_at >= ${since} AND occurred_at <= ${now}
       GROUP BY 1`),
     prisma.$queryRaw<{ area: AreaKey; first: Date }[]>(Prisma.sql`
@@ -192,7 +229,7 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
       : { key: 'files', micros: Math.ceil((bytes * perGb) / 1_000_000_000), sure: 'Estimated', unpriced: 0 },
   );
 
-  const paceByArea = new Map<AreaKey, { used: number; firstAt: Date | null }>();
+  const paceByArea = new Map<AreaKey, Pace>();
   for (const key of ['chat', 'computers', 'apps', 'instant', 'speech'] as const) {
     let used = num(recent.find((row) => row.area === key)?.used);
     let firstAt = firsts.find((row) => row.area === key)?.first ?? null;
@@ -201,37 +238,44 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
       const guest = guestFirst[0]?.first ?? null;
       if (guest && (!firstAt || guest < firstAt)) firstAt = guest;
     }
-    paceByArea.set(key, { used, firstAt });
+    // Speech is stopped on seconds, not money, and has no price of its own to miss here
+    paceByArea.set(key, { used, unpriced: recent.find((row) => row.area === key)?.unpriced ?? 0, firstAt });
   }
 
-  const spentMicros = areas.reduce((sum, area) => sum + (area.micros ?? 0), 0);
+  const known = areas.reduce((sum, area) => sum + (area.micros ?? 0), 0);
+  const incomplete = areas.some((area) => area.micros === null || area.unpriced > 0);
+  const spentMicros = incomplete && known === 0 ? null : known;
   // The pace of everything that adds up; kept files are already in the month's figure whole
   const firstEver = [...paceByArea.values()].reduce<Date | null>((first, area) => (area.firstAt && (!first || area.firstAt < first) ? area.firstAt : first), null);
   const pace = paceOfUse([...paceByArea.values()].reduce((sum, area) => sum + area.used, 0), firstEver, now, MIN_FORECAST_DAYS);
-  const forecastMicros = pace === null ? null : Math.round(spentMicros + pace * ((month.end.getTime() - now.getTime()) / DAY_MS));
+  const forecastMicros = pace === null || spentMicros === null ? null : Math.round(spentMicros + pace * ((month.end.getTime() - now.getTime()) / DAY_MS));
   return {
     month: {
       start: month.start.toISOString(),
       end: month.end.toISOString(),
       spentMicros,
       forecastMicros,
+      forecastPartial: incomplete || [...paceByArea.values()].some((area) => area.unpriced > 0),
       estimated: areas.some((area) => area.sure === 'Estimated' && (area.micros ?? 0) > 0),
-      incomplete: areas.some((area) => area.micros === null || area.unpriced > 0),
+      incomplete,
       areas,
     },
     paceByArea,
   };
 }
 
-function limitRow(item: LimitRow['item'], input: { used: number; counted: number; ceiling: number | null; pace: number | null; now: Date; out?: boolean }): LimitRow {
+function limitRow(item: LimitRow['item'], input: { used: number; counted: number; held?: number; ceiling: number | null; pace: number | null; unpriced?: boolean; now: Date; out?: boolean }): LimitRow {
   const { ceiling, now } = input;
   const base = { item, used: input.used, counted: input.counted, ceiling, runsOutAt: null as string | null };
   if (ceiling === null) return { ...base, outlook: noOutlook('not_set') };
   // 0 is a super admin's own choice to stop it, not something running out
   if (ceiling === 0) return { ...base, outlook: noOutlook('paused') };
-  const outlook = outlookOf({ remaining: input.out ? 0 : ceiling - input.counted, pace: input.pace, now, resetsAt: monthOf(now).end, resetKind: 'resets' });
+  const room = input.out ? 0 : ceiling - (input.counted - (input.held ?? 0));
+  const worked = outlookOf({ remaining: room, pace: input.pace, now, resetsAt: monthOf(now).end, resetKind: 'resets' });
+  // Use with no price would read as no use at all
+  const outlook = input.unpriced && !worked.out ? noOutlook('unpriced') : worked;
   const runsOutAt = outlook.days !== null && !outlook.out && !outlook.lasts ? new Date(now.getTime() + outlook.days * DAY_MS).toISOString() : null;
-  return { ...base, outlook, runsOutAt };
+  return { ...base, outlook, runsOutAt, room };
 }
 
 export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLike; env?: NodeJS.ProcessEnv; services?: Service[] } = {}): Promise<BudgetState> {
@@ -240,12 +284,15 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
   await takeReadings(services, now, options.fetchImpl);
   // A money page never shows unreadable settings as limits that were never set
   const settings = await getMeterSettingsStrict();
-  const [{ month, paceByArea }, envelope, apps, speechFirst, speechRecent] = await Promise.all([
+  const since = new Date(now.getTime() - PACE_DAYS * DAY_MS);
+  const [{ month, paceByArea }, envelope, apps, speechFirst, speechRecent, appPace, voice] = await Promise.all([
     monthState(now, settings),
     envelopeIn(prisma, now, settings),
     getAppUseReport(now),
     prisma.meterEvent.findFirst({ where: { kind: 'speech', payerKind: 'universe' }, orderBy: { occurredAt: 'asc' }, select: { occurredAt: true } }),
-    prisma.meterEvent.aggregate({ where: { kind: 'speech', payerKind: 'universe', occurredAt: { gte: new Date(now.getTime() - PACE_DAYS * DAY_MS), lte: now } }, _sum: { quantity: true } }),
+    prisma.meterEvent.aggregate({ where: { kind: 'speech', payerKind: 'universe', occurredAt: { gte: since, lte: now } }, _sum: { quantity: true } }),
+    getAppLimitPace(since, now),
+    servedVoiceLimits(),
   ]);
   const appsArea = month.areas.filter((area) => area.key === 'apps' || area.key === 'instant');
   const appsMicros = appsArea.some((area) => area.micros === null) ? null : appsArea.reduce((sum, area) => sum + (area.micros ?? 0), 0);
@@ -253,16 +300,27 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
 
   const computerPace = paceByArea.get('computers')!;
   const computerSpent = month.areas.find((area) => area.key === 'computers')?.micros ?? 0;
-  const appPace = paceByArea.get('apps')!;
   const limits: LimitRow[] = [
-    limitRow('limit_computers', { used: computerSpent, counted: envelope.totalMicros, ceiling: settings.poolCeilingMicros, pace: paceOfUse(computerPace.used, computerPace.firstAt, now), now }),
-    limitRow('limit_apps', { used: apps.everyone.usedMicros, counted: apps.everyone.usedMicros, ceiling: apps.everyone.limitMicros, pace: paceOfUse(appPace.used, appPace.firstAt, now), now, out: apps.everyone.atLimit }),
+    limitRow('limit_computers', {
+      used: computerSpent,
+      counted: envelope.totalMicros,
+      held: envelope.reservedMicros,
+      ceiling: settings.poolCeilingMicros,
+      pace: paceOfUse(computerPace.used, computerPace.firstAt, now),
+      unpriced: computerPace.unpriced > 0,
+      now,
+      // Too little left for a call of the usual size: the same test that turns new work away
+      out: settings.poolCeilingMicros !== null && envelope.totalMicros - envelope.reservedMicros + USUAL_CALL_ROOM_MICROS > settings.poolCeilingMicros,
+    }),
+    limitRow('limit_apps', { used: apps.everyone.usedMicros, counted: apps.everyone.usedMicros, ceiling: apps.everyone.limitMicros, pace: paceOfUse(appPace.used, appPace.firstAt, now), unpriced: appPace.unpriced > 0, now, out: apps.everyone.atLimit }),
     limitRow('limit_speech', {
       used: apps.speech.usedSeconds,
       counted: apps.speech.usedSeconds,
       ceiling: settings.speechCeilingSeconds,
       pace: paceOfUse(Number(speechRecent._sum.quantity ?? 0), speechFirst?.occurredAt ?? null, now),
       now,
+      // No room for one more spoken reply
+      out: settings.speechCeilingSeconds !== null && apps.speech.usedSeconds + voice.limits.replySeconds > settings.speechCeilingSeconds,
     }),
   ];
   return {
@@ -291,7 +349,9 @@ export function factsOf(row: ServiceRow | LimitRow, now: Date): WarningFacts {
       renewsAt: row.renewsAt,
       runsOutAt: days !== null && !out ? new Date(now.getTime() + days * DAY_MS).toISOString() : null,
       resetsAt: null,
+      room: row.remaining,
+      blocked: row.blocked ?? false,
     };
   }
-  return { item: row.item, fix: 'limit', days, out, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: row.runsOutAt, resetsAt: monthOf(now).end.toISOString() };
+  return { item: row.item, fix: 'limit', days, out, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: row.runsOutAt, resetsAt: monthOf(now).end.toISOString(), room: row.room ?? null };
 }

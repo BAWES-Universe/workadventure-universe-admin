@@ -1,3 +1,4 @@
+import { createHmac } from 'crypto';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
@@ -16,13 +17,15 @@ export type Balance =
   | {
       ok: true;
       unit: Unit;
-      /** Millionths of a dollar (or yuan), or characters left in a plan. */
-      remaining: number;
+      /** Millionths of a dollar (or yuan), or characters left in a plan. Null when the service gives no figure (billed after use). */
+      remaining: number | null;
       /** The plan's size, for a plan. */
       capacity: number | null;
       renewsAt: Date | null;
       /** The service tops itself up or bills after use: nothing here runs out. */
       refills: boolean;
+      /** The service is refusing work whatever is left. Kept apart from the figure, so a block is never counted as use. */
+      blocked: boolean;
     }
   | { ok: false };
 
@@ -48,6 +51,9 @@ export interface Service {
 }
 
 export const SONIOX_KEY_SETTING = 'budget-soniox-key';
+
+/** Which account a reading belongs to: a mark of the key and address, so two accounts' balances are never read as one. Throws when the key cannot be opened. */
+export const accountOf = (service: Pick<Service, 'base' | 'key'>): string => createHmac('sha256', 'budget-reading-account').update(`${service.base}|${(service.key as () => string)()}`).digest('hex').slice(0, 16);
 
 const host = (address: string | null | undefined): string => {
   try {
@@ -104,15 +110,35 @@ export async function servicesInUse(env: NodeJS.ProcessEnv = process.env): Promi
   const both = !!speaker && !!listener && speaker.id === listener.id;
   if (speaker) services.push(voiceRow(both ? 'voice' : 'speaking', speaker));
 
-  const deepseek = universeAi && isDeepSeek(universeAi) ? universeAi : textProviders.find(isDeepSeek);
-  if (deepseek?.apiKeyEncrypted) {
-    const encrypted = deepseek.apiKeyEncrypted;
-    services.push({ item: 'chat_ai', source: 'deepseek', key: () => decryptApiKey(encrypted), base: 'https://api.deepseek.com', kind: 'balance' });
-  } else if (universeAi) services.push({ item: 'chat_ai', source: null, key: null, base: '', kind: 'unknown' });
+  const deepSeekRow = (item: ItemId, encrypted: string): Service => ({ item, source: 'deepseek', key: () => decryptApiKey(encrypted), base: 'https://api.deepseek.com', kind: 'balance' });
+  // The row is the provider Universe AI really runs on; another paid account that is switched on has a row of its own
+  const spare = textProviders.find((provider) => isDeepSeek(provider) && provider.apiKeyEncrypted && provider.providerId !== universeAi?.providerId);
+  if (universeAi) {
+    const own = isDeepSeek(universeAi) ? universeAi.apiKeyEncrypted : null;
+    services.push(own ? deepSeekRow('chat_ai', own) : { item: 'chat_ai', source: null, key: null, base: '', kind: 'unknown' });
+    if (!isDeepSeek(universeAi) && spare?.apiKeyEncrypted) services.push(deepSeekRow('chat_ai_other', spare.apiKeyEncrypted));
+  } else if (spare?.apiKeyEncrypted) services.push(deepSeekRow('chat_ai', spare.apiKeyEncrypted));
 
   const agent37 = env.AGENT37_API_KEY?.trim();
   if (agent37) services.push({ item: 'machines', source: 'agent37', key: () => agent37, base: AGENT37_API, kind: 'balance' });
   if (listener && !both) services.push(voiceRow('listening', listener));
+  // A Brick may be set to another of the server's voice services, so another paid account that is switched on has its own row
+  const markOf = (row: Service) => {
+    try {
+      return `${row.source}:${row.key ? accountOf(row) : ''}`;
+    } catch {
+      return `${row.source}:unreadable`;
+    }
+  };
+  const paid = new Set(services.filter((row) => row.source).map(markOf));
+  for (const voice of voices) {
+    const taken = services.some((row) => row.item === 'speaking_other');
+    if (taken && services.some((row) => row.item === 'listening_other')) break;
+    const row = voiceRow(voice.speech && !taken ? 'speaking_other' : 'listening_other', voice);
+    if (!row.source || paid.has(markOf(row))) continue;
+    paid.add(markOf(row));
+    services.push(row);
+  }
   if (env.COMPOSIO_API_KEY?.trim()) services.push({ item: 'apps_service', source: null, key: null, base: '', kind: 'counted' });
   if (env.ARTIFACTS_S3_BUCKET?.trim()) {
     const storage = host(env.ARTIFACTS_S3_ENDPOINT);
@@ -144,17 +170,25 @@ export function balanceFrom(source: Source, body: unknown): Balance {
   if (!data) return { ok: false };
   if (source === 'deepseek') {
     const infos = Array.isArray(data.balance_infos) ? (data.balance_infos as Record<string, unknown>[]) : [];
-    const info = infos.find((entry) => entry?.currency === 'USD') ?? infos.find((entry) => entry?.currency === 'CNY');
-    const total = micros(info?.total_balance);
-    if (!info || total === null) return { ok: false };
+    const entries = infos.flatMap((entry) => {
+      const total = micros(entry?.total_balance);
+      return (entry?.currency === 'USD' || entry?.currency === 'CNY') && total !== null ? [{ currency: entry.currency, total }] : [];
+    });
+    const funded = entries.filter((entry) => entry.total > 0);
+    // Money in two currencies: which one is spent is not said, so neither is shown as what is left
+    if (!entries.length || funded.length > 1) return { ok: false };
+    // Nothing in any currency while the company says it is available: the two contradict each other
+    if (!funded.length && data.is_available === true) return { ok: false };
+    const info = funded[0] ?? entries.find((entry) => entry.currency === 'USD') ?? entries[0];
     // "not available" is the company saying the balance no longer covers a call, whatever small figure is left
-    return { ok: true, unit: info.currency === 'CNY' ? 'cny' : 'usd', remaining: data.is_available === false ? 0 : total, capacity: null, renewsAt: null, refills: false };
+    return { ok: true, unit: info.currency === 'CNY' ? 'cny' : 'usd', remaining: info.total, capacity: null, renewsAt: null, refills: false, blocked: data.is_available === false };
   }
   if (source === 'agent37') {
     const balance = micros(data.balance_usd);
     if (balance === null) return { ok: false };
     const auto = data.auto_top_up as { enabled?: unknown } | null | undefined;
-    return { ok: true, unit: 'usd', remaining: data.past_due === true ? 0 : balance, capacity: null, renewsAt: null, refills: data.past_due !== true && auto?.enabled === true };
+    const blocked = data.past_due === true;
+    return { ok: true, unit: 'usd', remaining: balance, capacity: null, renewsAt: null, refills: !blocked && auto?.enabled === true, blocked };
   }
   if (source === 'elevenlabs') {
     const used = whole(data.character_count);
@@ -162,15 +196,17 @@ export function balanceFrom(source: Source, body: unknown): Balance {
     if (used === null || limit === null || limit <= 0) return { ok: false };
     const reset = whole(data.next_character_count_reset_unix);
     const extension = data.max_credit_limit_extension;
-    // Usage-based billing past the plan: the service does not stop when the plan is used up
-    const beyond = extension === 'unlimited' || (typeof extension === 'number' && extension > 0);
-    return { ok: true, unit: 'characters', remaining: Math.max(0, limit - used), capacity: limit, renewsAt: reset ? new Date(reset * 1000) : null, refills: beyond };
+    // Usage-based billing past the plan: a number is how far past it goes and counts as room; only "unlimited" never runs out
+    const allowance = limit + (typeof extension === 'number' && Number.isSafeInteger(extension) && extension > 0 ? extension : 0);
+    return { ok: true, unit: 'characters', remaining: Math.max(0, allowance - used), capacity: allowance, renewsAt: reset ? new Date(reset * 1000) : null, refills: extension === 'unlimited', blocked: false };
   }
   const available = micros(data.available_balance_usd);
   const invoiced = data.invoice_billing_enabled === true;
-  if (available === null && !invoiced) return { ok: false };
-  const refills = invoiced || (data.autopay_enabled === true && data.has_payment_method === true && data.has_payment_error !== true);
-  return { ok: true, unit: 'usd', remaining: data.balance_exhausted === true ? 0 : (available ?? 0), capacity: null, renewsAt: null, refills };
+  const exhausted = data.balance_exhausted === true;
+  if (available === null && !invoiced && !exhausted) return { ok: false };
+  // Exhausted wins over anything that would otherwise top it up
+  const refills = !exhausted && (invoiced || (data.autopay_enabled === true && data.has_payment_method === true && data.has_payment_error !== true));
+  return { ok: true, unit: 'usd', remaining: available, capacity: null, renewsAt: null, refills, blocked: exhausted };
 }
 
 const PATHS: Record<Source, string> = {

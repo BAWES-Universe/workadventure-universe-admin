@@ -15,7 +15,8 @@ import { checkBudget, superAdmins } from '@/lib/budget/check';
 import { claimMessages, LEASE_MS, messageSent } from '@/lib/budget/chat';
 import { recentChanges } from '@/lib/budget/changes';
 import { readBudgetState } from '@/lib/budget/state';
-import type { Service } from '@/lib/budget/providers';
+import { accountOf, balanceFrom, servicesInUse, type Service } from '@/lib/budget/providers';
+import { warningBody, type WarningFacts } from '@/lib/budget/values';
 
 const mockUser: { current: { id: string; email: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
@@ -40,7 +41,7 @@ run('the Budget page and its warnings', () => {
   const service: Service = { item: 'machines', source: 'agent37', key: () => 'secret-key', base: 'https://api.agent37.com', kind: 'balance' };
   const fetchImpl = async () => new Response(JSON.stringify({ balance_usd: left }), { status: 200 });
   const check = (when: Date) => checkBudget({ now: when, force: true, read: (options) => readBudgetState({ ...options, services: [service], fetchImpl }) });
-  const reading = (when: Date, dollars: number) => prisma.budgetReading.create({ data: { source: 'agent37', readAt: when, ok: true, unit: 'usd', remaining: BigInt(dollars * 1_000_000) } });
+  const reading = (when: Date, dollars: number) => prisma.budgetReading.create({ data: { source: 'agent37', account: accountOf(service), readAt: when, ok: true, unit: 'usd', remaining: BigInt(Math.round(dollars * 1_000_000)) } });
   const notices = (userId: string) => prisma.userNotice.findMany({ where: { userId, kind: 'budget' }, orderBy: { createdAt: 'asc' } });
   const openNotices = async (userId: string) => (await notices(userId)).filter((notice) => !notice.dismissedAt);
 
@@ -50,6 +51,7 @@ run('the Budget page and its warnings', () => {
     await prisma.budgetWarning.deleteMany();
     await prisma.budgetReading.deleteMany();
     await prisma.meterEvent.deleteMany();
+    await prisma.meterReservation.deleteMany();
     await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'budget-check', 'budget-soniox-key'] } } });
     await prisma.appSetting.upsert({ where: { key: 'budget-warnings' }, create: { key: 'budget-warnings', value: { warnDays: 7, urgentDays: 2 } }, update: { value: { warnDays: 7, urgentDays: 2 } } });
     await prisma.budgetChange.deleteMany();
@@ -228,7 +230,7 @@ run('the Budget page and its warnings', () => {
     const rows = Object.fromEntries(state.month.areas.map((area) => [area.key, area.micros]));
     expect(rows).toEqual({ chat: 1_000_000, computers: 3_000_000, apps: 2_000_000, instant: 500_000, speech: 700_000, files: 0 });
     expect(state.month.spentMicros).toBe(7_200_000);
-    expect(state.month.forecastMicros).toBeGreaterThan(state.month.spentMicros);
+    expect(state.month.forecastMicros).toBeGreaterThan(state.month.spentMicros as number);
   });
 
   it('writes down every saved limit change, with who made it, whatever saved it', async () => {
@@ -242,5 +244,208 @@ run('the Budget page and its warnings', () => {
     const changes = await recentChanges();
     expect(changes).toHaveLength(2);
     expect(changes[0]).toMatchObject({ setting: 'meter', by: 'boss', before: { poolCeilingMicros: 25_000_000 }, after: { poolCeilingMicros: 30_000_000 } });
+  });
+
+  // ---------- From the independent money read (23 Dec): each of these once said or did the wrong thing ----------
+
+  const meter = (value: object) => prisma.appSetting.upsert({ where: { key: 'meter' }, create: { key: 'meter', value }, update: { value } });
+  const used = (kind: string, pool: string, route: string | null, costMicros: number | null, when: Date, more: Record<string, unknown> = {}) =>
+    prisma.meterEvent.create({
+      data: {
+        eventId: randomUUID(), kind, pool, occurredAt: when, personKey: `person:${people.other.id}`, personId: people.other.id, botId: 'brick-1', brick: true,
+        payerKind: 'universe', route, quantity: 60, unit: kind === 'speech' ? 'second' : 'use', costMicros, basis: costMicros === null ? 'unknown' : 'measured', detail: {}, ...more,
+      } as never,
+    });
+  const look = (when: Date, services: Service[] = []) => checkBudget({ now: when, force: true, read: (options) => readBudgetState({ ...options, services }) });
+  const openWarnings = async () => (await prisma.budgetWarning.findMany({ where: { closedAt: null } })).map((warning) => `${warning.item}:${warning.urgentAt ? 'urgent' : 'soon'}`);
+  const say = async (when: Date) => {
+    const messages = await claimMessages(when);
+    for (const message of messages) await messageSent(message.key, when);
+    return messages.map((message) => message.text.split('\n')[0]);
+  };
+
+  it('says it again when a topped-up service runs short again', async () => {
+    await reading(at(-3), 25);
+    await reading(at(-0.1), 10.5);
+    left = 10;
+    await check(now);
+    expect(await openWarnings()).toEqual(['machines:urgent']);
+    expect(await say(now)).toHaveLength(1);
+    // About 8 days: past the line, so nothing is running out and nothing is left open
+    left = 40;
+    await check(at(0.1));
+    expect(await openWarnings()).toEqual([]);
+    const said: string[] = [];
+    for (let day = 1; day <= 7; day++) {
+      left = 40 - day * 5;
+      await check(at(0.1 + day));
+      said.push(...(await say(at(0.1 + day))));
+    }
+    expect(said.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('does not say anything again when only the pace slowed', async () => {
+    await reading(at(-3), 25);
+    await reading(at(-0.1), 10.5);
+    left = 10;
+    await check(now);
+    await say(now);
+    // The same money, days later with no use: the days left rise, but nothing was added
+    await check(at(3));
+    expect(await openWarnings()).toEqual(['machines:urgent']);
+    expect(await say(at(3))).toEqual([]);
+  });
+
+  it('starts a limit afresh each month', async () => {
+    const april = new Date('2031-04-01T06:00:00.000Z');
+    const from = (days: number) => new Date(april.getTime() + days * day);
+    await meter({ poolCeilingMicros: 30_000_000, memberAllowanceMicros: 5_000_000 });
+    for (let index = -10; index < 0; index++) await used('computer_time', 'computer', null, 3_000_000, from(index));
+    await look(from(-0.4));
+    expect(await openWarnings()).toEqual(['limit_computers:urgent']);
+    expect(await say(from(-0.4))).toHaveLength(1);
+    await look(april);
+    expect(await openWarnings()).toEqual([]);
+    const said: string[] = [];
+    for (let index = 0; index < 10; index++) {
+      await used('computer_time', 'computer', null, 3_000_000, from(index + 0.4));
+      await look(from(index + 0.5));
+      said.push(...(await say(from(index + 0.5))));
+    }
+    expect(said.length).toBeGreaterThanOrEqual(1);
+    expect((await openWarnings()).join()).toContain('limit_computers');
+  });
+
+  it('calls a month with no prices unknown, and closes nothing on it', async () => {
+    await meter({ poolCeilingMicros: 30_000_000 });
+    await used('computer_time', 'computer', null, null, at(-4));
+    let state = await readBudgetState({ now, services: [] });
+    expect(state.month).toMatchObject({ spentMicros: null, forecastMicros: null, incomplete: true });
+    expect(state.limits[0].outlook).toMatchObject({ days: null, why: 'unpriced' });
+    const facts: WarningFacts = { item: 'limit_computers', fix: 'limit', days: 5, out: false, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: null, resetsAt: null };
+    await prisma.budgetWarning.create({ data: { item: 'limit_computers', openedAt: at(-1), facts: facts as object } });
+    await look(now);
+    expect(await openWarnings()).toEqual(['limit_computers:soon']);
+    // With some of it priced, both figures are the least they can be
+    await used('model_call', 'chat', 'key', 1_000_000, at(-4));
+    state = await readBudgetState({ now, services: [] });
+    expect(state.month).toMatchObject({ spentMicros: 1_000_000, incomplete: true, forecastPartial: true });
+  });
+
+  it('paces the Apps limit on the same uses it counts', async () => {
+    await meter({ appUseCeilingMicros: 20_000_000, appUseMemberCeilingMicros: 5_000_000 });
+    for (let index = -6; index < 0; index++) {
+      await used('app_use', 'chat', 'app', 100_000, at(index));
+      await used('app_use', 'chat', 'app', 4_000_000, at(index), { detail: { capExempt: true } });
+    }
+    const state = await readBudgetState({ now, services: [] });
+    expect(state.limits[1]).toMatchObject({ counted: 600_000, outlook: { lasts: 'resets' } });
+    await look(now);
+    expect(await openWarnings()).toEqual([]);
+  });
+
+  it('keeps a billing block apart from what is left, so it is not counted as use', async () => {
+    for (let index = 7; index > 0; index--) await reading(at(-index), 60 + index * 0.1);
+    let body: object = { balance_usd: 60, past_due: true };
+    const answer = async () => new Response(JSON.stringify(body), { status: 200 });
+    const read = (when: Date) => checkBudget({ now: when, force: true, read: (options) => readBudgetState({ ...options, services: [service], fetchImpl: answer }) });
+    await read(at(-0.2));
+    const blocked = await prisma.budgetWarning.findFirstOrThrow({ where: { closedAt: null } });
+    expect(warningBody(blocked.facts as unknown as WarningFacts)).toContain('refusing work');
+    body = { balance_usd: 60 };
+    await read(now);
+    const state = await readBudgetState({ now: at(0.01), services: [service], fetchImpl: answer });
+    expect(state.services[0].outlook.days).toBeGreaterThan(100);
+    expect(await openWarnings()).toEqual([]);
+  });
+
+  it('reads each provider answer without inventing or hiding a zero', () => {
+    const deepseek = (infos: object[], available = true) => balanceFrom('deepseek', { is_available: available, balance_infos: infos });
+    expect(deepseek([{ currency: 'CNY', total_balance: '500.00' }, { currency: 'USD', total_balance: '0.00' }])).toMatchObject({ unit: 'cny', remaining: 500_000_000 });
+    expect(deepseek([{ currency: 'CNY', total_balance: '5' }, { currency: 'USD', total_balance: '5' }])).toEqual({ ok: false });
+    expect(deepseek([{ currency: 'USD', total_balance: '0.00' }])).toEqual({ ok: false });
+    expect(deepseek([{ currency: 'USD', total_balance: '0.01' }], false)).toMatchObject({ remaining: 10_000, blocked: true });
+    expect(balanceFrom('soniox', { available_balance_usd: null, invoice_billing_enabled: true })).toMatchObject({ remaining: null, refills: true, blocked: false });
+    expect(balanceFrom('soniox', { available_balance_usd: 0, balance_exhausted: true, autopay_enabled: true, has_payment_method: true })).toMatchObject({ refills: false, blocked: true });
+    expect(balanceFrom('elevenlabs', { character_count: 100_000, character_limit: 100_000, max_credit_limit_extension: 1000 })).toMatchObject({ remaining: 1000, capacity: 101_000, refills: false });
+    expect(balanceFrom('elevenlabs', { character_count: 100_000, character_limit: 100_000, max_credit_limit_extension: 'unlimited' })).toMatchObject({ refills: true });
+    const facts: WarningFacts = { item: 'speaking', fix: 'topup', days: 1, out: false, percentLeft: 0, remaining: 500, unit: 'characters', renewsAt: null, runsOutAt: null, resetsAt: null };
+    expect(warningBody(facts)).toContain('Less than 1%');
+  });
+
+  it('shows nothing old as current: a key that cannot be opened, or a reading hours old', async () => {
+    await reading(at(-3), 40);
+    const broken: Service = { ...service, key: () => { throw new Error('cannot open'); } };
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect((await readBudgetState({ now, services: [broken], fetchImpl })).services[0]).toMatchObject({ state: 'unknown', remaining: null });
+    // Another account's readings are not this one's
+    const other: Service = { ...service, key: () => 'another-key' };
+    expect((await readBudgetState({ now, services: [other], fetchImpl })).services[0].outlook).toMatchObject({ why: 'not_enough' });
+  });
+
+  it('says used up when there is no room for one more use, and not because a running job holds the room', async () => {
+    await meter({ poolCeilingMicros: 30_000_000 });
+    await used('computer_time', 'computer', null, 29_990_000, at(-8));
+    expect((await readBudgetState({ now, services: [] })).limits[0].outlook).toMatchObject({ out: true });
+    await prisma.meterEvent.deleteMany();
+    for (let index = -8; index < 0; index++) await used('computer_time', 'computer', null, 500_000, at(index));
+    await prisma.meterReservation.create({ data: { reservationKey: randomUUID(), personKey: `person:${people.other.id}`, personId: people.other.id, botId: 'brick-1', amountMicros: 26_000_000, state: 'held', expiresAt: at(0.01) } as never });
+    const state = await readBudgetState({ now, services: [] });
+    expect(state.limits[0].outlook.out).toBe(false);
+    await look(now);
+    expect(await openWarnings()).toEqual([]);
+  });
+
+  it('takes the notice off a removed super admin, and closes a warning whose limit was emptied', async () => {
+    await meter({ poolCeilingMicros: 30_000_000 });
+    for (let index = -8; index < 0; index++) await used('computer_time', 'computer', null, 3_000_000, at(index));
+    await look(now);
+    expect(await openNotices(people.quiet.id)).toHaveLength(1);
+    const admins = process.env.SUPER_ADMINS;
+    try {
+      process.env.SUPER_ADMINS = people.boss.email;
+      await look(at(0.05));
+      expect(await openNotices(people.quiet.id)).toHaveLength(0);
+      expect(await openNotices(people.boss.id)).toHaveLength(1);
+    } finally {
+      process.env.SUPER_ADMINS = admins;
+    }
+    await meter({ poolCeilingMicros: null });
+    await look(at(0.1));
+    expect(await openWarnings()).toEqual([]);
+    expect(await openNotices(people.boss.id)).toHaveLength(0);
+  });
+
+  it('closes the Listening warning when its key is taken away', async () => {
+    await prisma.budgetWarning.create({ data: { item: 'listening', openedAt: at(-1), facts: {} } });
+    await look(now, [{ item: 'listening', source: 'soniox', key: null, base: 'https://api.soniox.com', kind: 'needs_key' }]);
+    expect(await openWarnings()).toEqual([]);
+  });
+
+  it('gives another switched-on voice service a row of its own', async () => {
+    const voice = (name: string, adapter: string, more: object) =>
+      prisma.voiceProvider.create({ data: { name: `${name}-${tag}`, adapter, enabled: true, ownerId: null, speech: true, recognition: false, apiKeyEncrypted: null, ...more } as never });
+    const made = await Promise.all([voice('default', 'elevenlabs', { defaultSpeech: true }), voice('second', 'soniox', {})]);
+    try {
+      const rows = (await servicesInUse({} as NodeJS.ProcessEnv)).filter((entry) => entry.source === 'soniox' || entry.source === 'elevenlabs');
+      expect(rows.map((entry) => [entry.item, entry.source, entry.kind])).toEqual([['speaking', 'elevenlabs', 'unknown'], ['speaking_other', 'soniox', 'needs_key']]);
+    } finally {
+      await prisma.voiceProvider.deleteMany({ where: { id: { in: made.map((provider) => provider.id) } } });
+    }
+  });
+
+  it('shows the balance of the provider Universe AI runs on, and another paid account on a row of its own', async () => {
+    const made = await Promise.all(
+      [
+        { name: `a-${tag}`, type: 'openai', endpoint: 'https://api.openai.com/v1', isDefault: true, apiKeyEncrypted: null },
+        { name: `b-${tag}`, type: 'openai', endpoint: 'https://api.deepseek.com/v1', isDefault: false, apiKeyEncrypted: 'x:y:z' },
+      ].map((data) => prisma.botsAiProvider.create({ data: { ...data, providerId: data.name, enabled: true, ownerId: null } as never })),
+    );
+    try {
+      const rows = (await servicesInUse({} as NodeJS.ProcessEnv)).filter((entry) => entry.item.startsWith('chat_ai'));
+      expect(rows.map((entry) => [entry.item, entry.source])).toEqual([['chat_ai', null], ['chat_ai_other', 'deepseek']]);
+    } finally {
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: made.map((provider) => provider.providerId) } } });
+    }
   });
 });

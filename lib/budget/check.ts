@@ -1,9 +1,10 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { monthOf } from '@/lib/meter-values';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { factsOf, readBudgetState, type BudgetState } from './state';
-import { levelOf, readWarnSettings, recovered, warningBody, warningTitle, type WarnSettings, type WarningFacts } from './values';
+import { levelOf, readWarnSettings, recovered, toppedUp, warningBody, warningTitle, type WarnSettings, type WarningFacts } from './values';
 
 /**
  * The warnings. The scheduled check opens one when something is running out, moves it to urgent once, and closes it when there is room
@@ -56,7 +57,15 @@ function noticeWords(facts: WarningFacts) {
 
 async function close(warningId: string, now: Date): Promise<void> {
   await prisma.budgetWarning.updateMany({ where: { id: warningId, closedAt: null }, data: { closedAt: now } });
-  for (const admin of await superAdmins()) await clearNotices(admin.id, NOTICE_KIND, `budget:${warningId}:`);
+  // Off everyone's home, not only today's super admins': whoever was one when it was said must not keep its figures
+  await prisma.userNotice.updateMany({ where: { kind: NOTICE_KIND, dedupeKey: { startsWith: `budget:${warningId}:` }, dismissedAt: null }, data: { dismissedAt: now } });
+}
+
+/** Whether the month a limit's warning was about, or the plan period a service's was about, has ended since. */
+function periodOver(warning: { item: string; openedAt: Date; facts: unknown }, row: { renewsAt?: string | null }, now: Date): boolean {
+  if (warning.item.startsWith('limit_')) return warning.openedAt < monthOf(now).start;
+  const before = (warning.facts as unknown as WarningFacts).renewsAt;
+  return !!before && new Date(before) <= now && !!row.renewsAt && row.renewsAt !== before;
 }
 
 /** Opens, raises and closes warnings to match the figures. */
@@ -65,8 +74,14 @@ export async function settleWarnings(state: BudgetState, settings: WarnSettings,
   const open = await prisma.budgetWarning.findMany({ where: { closedAt: null } });
   for (const row of rows) {
     const level = levelOf(row.outlook, settings);
-    const current = open.find((warning) => warning.item === row.item);
-    const facts = factsOf(row, now) as unknown as Prisma.InputJsonValue;
+    let current = open.find((warning) => warning.item === row.item);
+    const worked = factsOf(row, now);
+    const facts = worked as unknown as Prisma.InputJsonValue;
+    // A new month, a new plan period or money added ends the old warning: running short again is news again
+    if (current && (periodOver(current, 'renewsAt' in row ? row : {}, now) || (current.urgentAt && toppedUp(row.outlook, settings, current.facts as unknown as WarningFacts, worked)))) {
+      await close(current.id, now);
+      current = undefined;
+    }
     if (current && recovered(row.outlook, settings, now, new Date(row.outlook.lasts === 'renews' && 'renewsAt' in row && row.renewsAt ? row.renewsAt : state.month.end))) {
       await close(current.id, now);
       continue;
@@ -93,6 +108,8 @@ export async function settleWarnings(state: BudgetState, settings: WarnSettings,
 /** Puts each open warning on every super admin's Orbit home: once when it opens, once more when it turns urgent. */
 export async function tellOnHome(): Promise<void> {
   const [open, admins] = await Promise.all([prisma.budgetWarning.findMany({ where: { closedAt: null } }), superAdmins()]);
+  // Someone who is no longer a super admin stops seeing the figures
+  await prisma.userNotice.updateMany({ where: { kind: NOTICE_KIND, dismissedAt: null, userId: { notIn: admins.map((admin) => admin.id) } }, data: { dismissedAt: new Date() } });
   for (const warning of open) {
     const level = warning.urgentAt ? 'urgent' : 'soon';
     const words = noticeWords(warning.facts as unknown as WarningFacts);
