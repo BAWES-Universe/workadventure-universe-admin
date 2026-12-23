@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
@@ -227,7 +228,7 @@ export async function PATCH(
       }
     }
     
-    const updateData: any = {};
+    const updateData: Prisma.WorldUpdateInput = {};
     if (data.slug !== undefined) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import type { BotsMetric } from '@prisma/client';
 import { useRouter } from 'next/navigation';
 import AuthLink from '@/app/admin/auth-link';
 import { Button } from '@/components/ui/button';
@@ -23,7 +24,7 @@ interface GroupedResponse {
   responseId: string | null;
   timestamp: Date | string;
   botId: string;
-  metadata: any;
+  metadata: BotsMetric['metadata'];
   metrics: {
     responseTime?: number;
     repetitionScore?: number;
@@ -86,7 +87,7 @@ export default function MetricsBrowsePage() {
   useEffect(() => {
     if (filters.timeRange !== 'custom') {
       const now = new Date();
-      let startDate = new Date();
+      const startDate = new Date();
       
       switch (filters.timeRange) {
         case '1h':
