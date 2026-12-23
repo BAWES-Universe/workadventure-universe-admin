@@ -5,7 +5,7 @@ import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-
 import { whereIsBrick } from '@/lib/brick-visit';
 import { isTakenOff, standingMeeting } from '@/lib/brick-met';
 import { activeMember } from '@/lib/brick-people';
-import { lentUniverseFor } from '@/lib/brick-lend';
+import { imageKeyLent, lentUniverseFor, visitorUniverse } from '@/lib/brick-lend';
 import { addNotice } from '@/lib/notices';
 import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
@@ -151,9 +151,11 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       // never with the holder's apps, files or computer
       member = asker ? await activeMember(bot.id, asker.id) : null;
       const met = !member && !here && asker && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
-      if (member) others = { universeId: await lentUniverseFor(bot, { id: asker!.id, member: true }, { roomUrl: options.roomUrl, nearby: options.nearby }) };
-      else if (here) others = { universeId: here.universeId };
-      else if (met) others = { universeId: met.place?.universeId ?? null };
+      const where = { roomUrl: options.roomUrl, nearby: options.nearby };
+      if (member) {
+        const pick = readVisionPick(bot.behaviorConfig);
+        others = { universeId: await lentUniverseFor(bot, { id: asker!.id, member: true }, where, pick?.choice === 'another' ? pick : null) };
+      } else if (here || met) others = { universeId: await visitorUniverse(asker?.id ?? null, here ? here.place : met!.place, where) };
       // Someone named, and not its owner, while it is not visiting anywhere and they never met it (or were taken off): nobody to serve. Nothing named at all (no person,
       // no room) and not visiting is the Brick's own business, as it always was. A call that names a room is not that: the Brick is not visiting that room, so it is
       // answered for nobody, and the owner's key is never served to a call from a room the Brick is not in. The room is judged by the one lookup above, never looked up
@@ -192,9 +194,7 @@ export async function visionPlan(bot: BotForCredentials, main: ServedProvider, o
   // key. Otherwise the pick can't be used, and an image never goes to a place the owner did not pick (the model that answers, or
   // Universe AI): nobody looks, as for any pick that can't be used
   if (others && picked?.choice === 'another') {
-    const allowed = main.source === 'own-key' && others.universeId ? await prisma.aiKeyLend.findUnique({ where: { providerId_universeId: { providerId: picked.keyId, universeId: others.universeId } }, select: { models: true } }) : null;
-    const models = lendModels(allowed?.models);
-    if (!allowed || (models && !models.includes(picked.model))) return { choice: 'this', problem: 'key' };
+    if (main.source !== 'own-key' || !others.universeId || !(await imageKeyLent(picked, others.universeId))) return { choice: 'this', problem: 'key' };
   }
   const own = main.source === 'own-key';
   // Another model on the same key only when the lend there allows it (#575). A Brick stands in no universe: its

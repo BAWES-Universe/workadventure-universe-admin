@@ -3,6 +3,7 @@ import { whereIsBrick } from '@/lib/brick-visit';
 import { standingMeeting } from '@/lib/brick-met';
 import { universesOf } from '@/lib/brick-people';
 import { checkKeyForOthers } from '@/lib/ai-key-pay';
+import { lendModels } from '@/lib/ai-key-model-list';
 
 /** Where a chat with a Brick happens: said in the room the Brick stands in (`nearby`, with that room), or anywhere else. */
 export interface SaidWhere {
@@ -17,6 +18,36 @@ export interface NotHolder {
   member: boolean;
 }
 
+type BrickPlace = { universeId: string; room: { world: { id: string } } } | null | undefined;
+
+/**
+ * Picks the universe of a place for this person: null when the place is unknown or they are banned there, so a universe
+ * or world they are banned from never counts for a lend.
+ */
+async function openTo(personId: string | null): Promise<(place: BrickPlace) => string | null> {
+  const bans = personId
+    ? await prisma.ban.findMany({ where: { userId: personId, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }, select: { universeId: true, worldId: true } })
+    : [];
+  return (place) =>
+    place && !bans.some((ban) => (ban.worldId ? ban.worldId === place.room.world.id : ban.universeId === null || ban.universeId === place.universeId)) ? place.universeId : null;
+}
+
+/**
+ * The universe whose lend can answer a visitor's reply: that of the place they are judged by, unless they are banned
+ * there, or they are said to be nearby in a room nobody named.
+ */
+export async function visitorUniverse(personId: string | null, place: BrickPlace, where: SaidWhere = {}): Promise<string | null> {
+  if (where.nearby && !where.roomUrl) return null;
+  return (await openTo(personId))(place);
+}
+
+/** Whether the key picked to look at images, with its model, is lent to this universe too. */
+export async function imageKeyLent(pick: { keyId: string; model: string }, universeId: string): Promise<boolean> {
+  const lent = await prisma.aiKeyLend.findUnique({ where: { providerId_universeId: { providerId: pick.keyId, universeId } }, select: { models: true } });
+  const models = lendModels(lent?.models);
+  return !!lent && (!models || models.includes(pick.model));
+}
+
 /**
  * The universes whose lends of the holder's keys can answer someone who is not the holder (Khalid 23 Dec: a lent key
  * covers everyone the Brick there talks to, so whoever lends, manages or uses it has nothing to tick or check; the lender
@@ -29,11 +60,7 @@ export interface NotHolder {
  */
 export async function lendUniversesFor(botId: string, person: NotHolder, where: SaidWhere = {}): Promise<string[]> {
   if (where.nearby && !where.roomUrl) return [];
-  const bans = person.id
-    ? await prisma.ban.findMany({ where: { userId: person.id, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }, select: { universeId: true, worldId: true } })
-    : [];
-  const shut = (universeId: string, worldId?: string) => bans.some((ban) => (ban.worldId ? ban.worldId === worldId : ban.universeId === null || ban.universeId === universeId));
-  const open = (place: { universeId: string; room: { world: { id: string } } } | null | undefined) => (place && !shut(place.universeId, place.room.world.id) ? place.universeId : null);
+  const open = await openTo(person.id);
 
   if (where.nearby) {
     const here = open((await whereIsBrick(botId, where.roomUrl!))?.place);
@@ -52,18 +79,26 @@ export async function lendUniversesFor(botId: string, person: NotHolder, where: 
     universesOf(person.id),
   ]);
   const inTheirs = new Set(theirs.map((universe) => universe.id));
-  const joined = [row?.universeId, ...teams.map((team) => team.universeId).filter((id) => inTheirs.has(id))].map((id) => (id && !shut(id) ? id : null));
+  // No world to ask here: only a ban from that universe, or from everywhere, shuts one they joined through
+  const joined = [row?.universeId, ...teams.map((team) => team.universeId).filter((id) => inTheirs.has(id))].map((id) => (id ? open({ universeId: id, room: { world: { id: '' } } }) : null));
   return [...new Set([open(standsIn?.place), joined[0], open(met?.place), ...joined.slice(1)].filter((id): id is string => !!id))];
 }
 
-/** The universe whose lend of the Brick's AI key answers this person, or null: then they are on their own allowance. */
+/**
+ * The universe whose lend of the Brick's AI key answers this person, or null: then they are on their own allowance.
+ * With a key picked to look at images, a universe both are lent to comes first.
+ */
 export async function lentUniverseFor(
   bot: { id: string; ownerId: string | null; aiProviderRef: string | null },
   person: NotHolder,
   where: SaidWhere = {},
+  images: { keyId: string; model: string } | null = null,
 ): Promise<string | null> {
+  let first: string | null = null;
   for (const universeId of await lendUniversesFor(bot.id, person, where)) {
-    if ((await checkKeyForOthers(bot.id, universeId, bot)).ok) return universeId;
+    if (!(await checkKeyForOthers(bot.id, universeId, bot)).ok) continue;
+    if (!images || (await imageKeyLent(images, universeId))) return universeId;
+    first ??= universeId;
   }
-  return null;
+  return first;
 }

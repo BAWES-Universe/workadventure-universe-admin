@@ -422,6 +422,13 @@ run('a Brick a team shares, in a real database', () => {
       expect(await served(omar, { nearby: true })).toMatchObject(onOwn);
       // Said in a room the Brick is not in: never taken as said where the key is lent
       expect(await served(omar, { roomUrl: awayUrl, nearby: true })).toMatchObject(onOwn);
+      // A visitor is held to the same: no room known, or banned from that universe, and no lend answers them
+      expect(await served(stranger, { roomUrl, nearby: true })).toMatchObject(onKey);
+      expect(await served(stranger, { nearby: true })).toMatchObject(onOwn);
+      const barred = await prisma.ban.create({ data: { userId: stranger.id, universeId } });
+      expect(await served(stranger)).toMatchObject(onOwn);
+      expect(await served(stranger, { roomUrl, nearby: true })).toMatchObject(onOwn);
+      await prisma.ban.delete({ where: { id: barred.id } });
 
       // Walking with its holder in a universe the key is not lent to, still shared with everyone in the one it is lent to
       await prisma.brickHome.deleteMany({ where: { botId } });
@@ -450,6 +457,28 @@ run('a Brick a team shares, in a real database', () => {
       await prisma.brickVisit.deleteMany({ where: { botId } });
       await prisma.universe.delete({ where: { id: elsewhere.id } });
       await prisma.world.delete({ where: { id: world.id } });
+    }
+  });
+
+  it('answers a teammate on the lend that also covers the key picked for images', async () => {
+    const botId = await newBrick(`Lent eyes ${tag}`);
+    const eyes = `key-eyes-${tag}`;
+    const club = await prisma.universe.create({ data: { slug: `club-${botId}`, name: 'Club', ownerId: lina.id, members: { create: [{ userId: omar.id }] } } });
+    try {
+      await prisma.botsAiProvider.create({ data: { providerId: eyes, name: 'Sara eyes', type: 'openai', enabled: true, ownerId: sara.id, model: 'gpt-4o', supportsVision: true } });
+      await prisma.bot.update({ where: { id: botId }, data: { aiProviderRef: keyId, behaviorConfig: { vision: { choice: 'another', keyId: eyes, model: 'gpt-4o' } } } });
+      await join(botId, omar, 'uses');
+      // Shared with the first before the second
+      await prisma.brickTeam.create({ data: { botId, universeId, createdAt: new Date(Date.now() - 60_000) } });
+      await prisma.brickTeam.create({ data: { botId, universeId: club.id } });
+      // The main key is lent to both; the image key only to the second
+      await prisma.aiKeyLend.createMany({ data: [{ providerId: keyId, universeId }, { providerId: keyId, universeId: club.id }, { providerId: eyes, universeId: club.id }] });
+      const served = await credentialsForBot(botId, { asker: omar.uuid });
+      expect(served).toMatchObject({ status: 200, body: { source: 'own-key', vision: { choice: 'another', credentials: { keyOwnerId: sara.id } } } });
+    } finally {
+      await prisma.aiKeyLend.deleteMany({ where: { providerId: { in: [keyId, eyes] } } });
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: eyes } });
+      await prisma.universe.delete({ where: { id: club.id } });
     }
   });
 
