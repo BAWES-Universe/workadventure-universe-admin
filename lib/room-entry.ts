@@ -104,9 +104,15 @@ export async function lockedRooms(
  * act inside either, by placing or keeping a Brick there.
  */
 export async function isLockedOut(userId: string, roomId: string): Promise<boolean> {
-  if ((await lockedRooms({ id: userId }, { id: roomId })).size === 0) return false;
+  return (await lockedRoomsOfAccount(userId, { id: roomId })).size > 0;
+}
+
+/** As lockedRooms, where only the account's id is known: whether it is a super admin is looked up when it matters. */
+export async function lockedRoomsOfAccount(userId: string, where: Prisma.RoomWhereInput): Promise<Set<string>> {
+  const locked = await lockedRooms({ id: userId }, where);
+  if (locked.size === 0) return locked;
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
-  return !isSuperAdmin(user?.email ?? null);
+  return isSuperAdmin(user?.email ?? null) ? new Set() : locked;
 }
 
 /** Whether their tags there let them edit the world's rooms: the same check the room's own save makes. */

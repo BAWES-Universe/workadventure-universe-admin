@@ -49,7 +49,10 @@ beforeEach(() => {
   jest.clearAllMocks();
   process.env.PLAY_URL = 'https://play.test';
   process.env.ADMIN_API_TOKEN = 'token';
-  global.fetch = jest.fn(async () => new Response(JSON.stringify({ userUuids: ['u-ali', 'u-omar', 'u-sara'] }))) as unknown as typeof fetch;
+  global.fetch = jest.fn(async (_url: unknown, init: RequestInit) => {
+    const { roomUrls } = JSON.parse(init.body as string) as { roomUrls: string[] };
+    return new Response(JSON.stringify({ people: Object.fromEntries(roomUrls.map((url) => [url, ['u-ali', 'u-omar', 'u-sara']])) }));
+  }) as unknown as typeof fetch;
   jest.mocked(getViewer).mockResolvedValue({ kind: 'user', user: { id: 'owner', isSuperAdmin: false } } as never);
   db.room.findUnique.mockResolvedValue(room);
   db.role.findMany.mockResolvedValue([

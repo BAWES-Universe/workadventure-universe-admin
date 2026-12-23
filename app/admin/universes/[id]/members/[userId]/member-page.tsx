@@ -89,6 +89,7 @@ export function MemberPage() {
   const [removing, setRemoving] = useState(false);
   // Taking a role that keeps them in the room they are in now is asked about first
   // A change that would put them out of a room they are in now: `where` is the narrower reach, null to remove the role
+  const checking = useRef(new Set<string>());
   const [closing, setClosing] = useState<{ role: UniverseRole; where: Parameters<typeof save>[1]; rooms: string[] } | null>(null);
   const [viewerId, setViewerId] = useState<string | null>(null);
   // Passing the universe on: the sheet, the name typed to confirm, and a request on its way
@@ -202,12 +203,16 @@ export function MemberPage() {
 
   /** Takes the role away, or narrows where it works (`where`), saying first which room that would put them out of. */
   async function takeAway(role: UniverseRole, where: Parameters<typeof save>[1] = null) {
+    // A second tap while the first is still being checked would be worked out from the old list, and could give it back
+    if (checking.current.has(role.id)) return;
+    checking.current.add(role.id);
     setError(null);
     setPending((current) => new Set(current).add(role.id));
     const keep = where && !where.allWorlds ? `?keepWorlds=${where.worldIds.map(encodeURIComponent).join(',')}` : '';
     const found = await authenticatedFetch(`/api/admin/universes/${id}/members/${userId}/roles/${role.id}${keep}`)
       .then(async (response) => (response.ok ? ((await response.json()) as { rooms?: string[]; others?: number }) : null))
       .catch(() => null);
+    checking.current.delete(role.id);
     setPending((current) => {
       const copy = new Set(current);
       copy.delete(role.id);
@@ -220,6 +225,7 @@ export function MemberPage() {
   }
 
   function toggle(role: UniverseRole, on: boolean) {
+    if (checking.current.has(role.id)) return;
     // Only a role the server holds can be keeping them somewhere
     if (!on) return confirmed.current.has(role.id) ? void takeAway(role) : void save(role, null);
     // Administrator always works in every world, so it is only sent that way (the row is off when you can't give it there).
@@ -228,6 +234,7 @@ export function MemberPage() {
   }
 
   function setWhere(role: UniverseRole, where: 'all' | 'some') {
+    if (checking.current.has(role.id)) return;
     // Already there: nothing to save, and the worlds picked so far stay
     const current = held.get(role.id);
     if (current && current.allWorlds === (where === 'all')) return;
@@ -236,6 +243,7 @@ export function MemberPage() {
   }
 
   function toggleWorld(role: UniverseRole, worldId: string) {
+    if (checking.current.has(role.id)) return;
     const current = held.get(role.id);
     if (!current || current.allWorlds) return;
     const has = current.worldIds.includes(worldId);

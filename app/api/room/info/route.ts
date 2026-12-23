@@ -75,16 +75,19 @@ export async function GET(request: NextRequest) {
       },
     });
     
-    // Anyone may ask this, so a room open to chosen roles only is not named at all
-    if (!roomData || isRestricted(roomData)) {
+    if (!roomData) {
       return NextResponse.json(
         { error: 'Room not found' },
         { status: 404 }
       );
     }
     
+    // Anyone may ask this, so a room open to chosen roles only is not named. `restricted` tells the caller to say
+    // nothing of who is in it either.
+    const restricted = isRestricted(roomData);
     return NextResponse.json({
-      roomName: roomData.name,
+      ...(restricted ? { restricted: true } : {}),
+      roomName: restricted ? 'Private room' : roomData.name,
       worldName: roomData.world.name,
       universeName: roomData.world.universe.name,
       universeColour: universeColour(roomData.world.universe.id),

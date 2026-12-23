@@ -158,6 +158,7 @@ export async function startVisit(brickId: string, ownerId: string, roomUrl: stri
   if (standing && !(await canManageBots(standing.placedById, standing.roomId))) {
     await prisma.brickHome.deleteMany({ where: { botId: brickId, placedById: standing.placedById, roomId: standing.roomId } });
   }
+  const closed = !!standing && (await isLockedOut(standing.placedById, standing.roomId));
   // Two taps together can both clear the old row before either adds the new one; the one that loses the race to add it
   // tries once more, so it ends as the one visit the person has instead of failing
   for (let attempt = 0; ; attempt++) {
@@ -168,7 +169,7 @@ export async function startVisit(brickId: string, ownerId: string, roomUrl: stri
         const held = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${brickId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
         if (held.length === 0) return { gone: true as const };
         const home = await tx.brickHome.findUnique({ where: { botId: brickId }, select: { room: { select: { name: true } } } });
-        if (home) return { room: home.room.name };
+        if (home) return { room: closed ? 'a private room' : home.room.name };
         await tx.brickVisit.deleteMany({ where: { OR: [{ userId: ownerId }, { botId: brickId }] } });
         await tx.brickVisit.create({ data: { userId: ownerId, botId: brickId, roomId: place.roomId, startedAt: now, seenAt: now } });
         return null;

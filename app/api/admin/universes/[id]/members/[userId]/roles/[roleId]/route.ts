@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { lockedRooms, RESTRICTED_ROOMS } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 import { EVERYONE_KEY, MEMBER_KEY, syncWorldMembers } from '@/lib/roles';
-import { CLOSED_ROOM_SELECT, hiddenFrom, peopleInside, turnAwayAfterRoleChange, whoCannotStay } from '@/lib/room-turn-away';
+import { CLOSED_ROOM_SELECT, hiddenFrom, peopleInsideRooms, turnAwayAfterRoleChange, whoCannotStay } from '@/lib/room-turn-away';
 import { allows, isAdministratorRole, ranksAbove, reachOf, scopeChange, type Access } from '@/lib/role-access';
 import { badRequest, checkScope, failed, needs, scopeSchema, universeContext } from '@/lib/universe-route';
 import { notifyRoleGiven } from '@/lib/push-messages';
@@ -105,9 +105,10 @@ export async function GET(request: NextRequest, { params }: Params) {
           orderBy: { name: 'asc' },
         })
       : [];
+    const inside = await peopleInsideRooms(rooms);
     const closing = await Promise.all(
       rooms.map(async (room) => {
-        const here = (await peopleInside(room))?.filter((inside) => inside === person?.uuid || inside === person?.email) ?? [];
+        const here = inside?.get(room.id)?.filter((id) => id === person?.uuid || id === person?.email) ?? [];
         return (await whoCannotStay(room, here, roleId)).length > 0 ? room : null;
       }),
     );

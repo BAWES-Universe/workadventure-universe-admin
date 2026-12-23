@@ -17,6 +17,7 @@ const state = {
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: {
+      findMany: jest.fn(async () => []),
       findUnique: jest.fn(async ({ where }: { where: { id: string } }) => {
         const room = state.rooms.get(where.id);
         return room
@@ -196,6 +197,14 @@ describe('canManageBotMcpServers', () => {
     member('ed', [everywhere(EDITOR_NO_BOTS)]);
     expect(await canManageBotMcpServers('keeper', null, orphan)).toBe(true);
     expect(await canManageBotMcpServers('ed', null, orphan)).toBe(false);
+  });
+
+  it('keeps out whoever the room is closed to, its Bricks included, even with Manage bots', async () => {
+    const { prisma } = jest.requireMock('@/lib/db') as { prisma: { room: { findMany: jest.Mock }; worldMember: object; user?: unknown } };
+    prisma.room.findMany.mockResolvedValueOnce([{ id: bot.roomId, isPublic: false, enterRoleIds: ['r-accountant'], world: { id: 'hq', universe: { ownerId: 'owner' } } }]);
+    Object.assign(prisma, { user: { findUnique: jest.fn(async () => ({ email: 'k@x.test' })) } });
+    Object.assign(prisma.worldMember, { findMany: jest.fn(async () => []) });
+    expect(await canManageBotMcpServers('keeper', null, bot)).toBe(false);
   });
 
   it('lets a super admin in', async () => {

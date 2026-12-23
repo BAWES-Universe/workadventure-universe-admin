@@ -97,7 +97,9 @@ export async function homeOfBrick(brickId: string, ownerId: string): Promise<Hom
     await prisma.brickHome.deleteMany({ where: { botId: brickId, roomId: home.roomId, placedById: home.placedById, updatedAt: home.updatedAt } });
     return null;
   }
-  return homeCardOf(home.roomId);
+  const card = await homeCardOf(home.roomId);
+  // The home is kept while the room is closed to them, without saying what it is called now
+  return card && (await isLockedOut(home.placedById, home.roomId)) ? { ...card, roomName: 'A private room' } : card;
 }
 
 export type TakeOutAnswer = 'taken_out' | 'not_found';
@@ -249,9 +251,10 @@ export async function homedBricksForRoom(roomUrl: string) {
   const place = await placeOfRoomUrl(roomUrl);
   if (!place) return [];
   await dropHomesWithoutAccess(place.roomId);
-  return prisma.brickHome.findMany({
+  const homes = await prisma.brickHome.findMany({
     where: { roomId: place.roomId, bot: { enabled: true, deletedAt: null, roomId: null } },
     select: {
+      placedById: true,
       behaviorType: true,
       behaviorConfig: true,
       placedBy: { select: { uuid: true, name: true } },
@@ -263,4 +266,10 @@ export async function homedBricksForRoom(roomUrl: string) {
       },
     },
   });
+  // A Brick whose person the room is closed to stays theirs to place there again, but is not in it meanwhile
+  const out = new Map<string, boolean>();
+  for (const { placedById } of homes) {
+    if (!out.has(placedById)) out.set(placedById, await isLockedOut(placedById, place.roomId));
+  }
+  return homes.filter((home) => !out.get(home.placedById)).map(({ placedById: _placedById, ...home }) => home);
 }

@@ -1,3 +1,4 @@
+import { lockedRoomsOfAccount } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 
 /**
@@ -71,6 +72,10 @@ export async function loadActivity(userId: string, { all = false }: { all?: bool
     }),
   ]);
 
+  // A room since closed to them is not named, even by its own star
+  const starred = stars.flatMap((star) => (star.room ? [star.room.id] : []));
+  const locked = starred.length > 0 ? await lockedRoomsOfAccount(userId, { id: { in: starred } }) : new Set<string>();
+
   const events: ActivityEvent[] = [];
   for (const invitation of invitations) {
     events.push({
@@ -98,7 +103,7 @@ export async function loadActivity(userId: string, { all = false }: { all?: bool
         : star.universe
           ? { name: star.universe.name, href: `/admin/universes/${star.universe.id}` }
           : null;
-    if (!target) continue;
+    if (!target || (star.room && locked.has(star.room.id))) continue;
     events.push({ id: `star-${star.id}`, kind: 'star', text: `You starred ${target.name}`, at: star.favoritedAt.toISOString(), href: target.href });
   }
   for (const universe of universes) {

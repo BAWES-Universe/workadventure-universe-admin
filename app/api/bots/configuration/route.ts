@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { isLockedOut } from '@/lib/room-entry';
 import { requireAuth } from '@/lib/auth';
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
@@ -374,7 +375,7 @@ export async function POST(request: NextRequest) {
       // Yes on "Manage this bot" works here too. Creating a bot, or moving one to another room, needs Manage bots in
       // the room it lands in.
       const staysInItsRoom = existingBot !== null && existingBot.roomId === roomId;
-      if (!staysInItsRoom && !(await canManageBots(userId, roomId))) {
+      if (!staysInItsRoom && (!(await canManageBots(userId, roomId)) || (await isLockedOut(userId, roomId)))) {
         const response = NextResponse.json(
           { error: 'You do not have permission to manage Bricks in this room' },
           { status: 403 }

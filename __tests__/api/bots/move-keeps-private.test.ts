@@ -10,7 +10,7 @@ import { getSessionUser } from '@/lib/auth-session';
 jest.mock('@/lib/db', () => ({
   prisma: {
     bot: { findUnique: jest.fn(), update: jest.fn() },
-    room: { findUnique: jest.fn() },
+    room: { findUnique: jest.fn(), findMany: jest.fn(async () => []) },
     user: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn() },
   },
 }));

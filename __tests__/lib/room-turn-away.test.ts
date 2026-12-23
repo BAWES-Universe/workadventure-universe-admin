@@ -86,6 +86,18 @@ describe('the screen', () => {
   });
 });
 
+/** A game with these people at each address. */
+const gameWith = (at: (roomUrl: string) => string[]) =>
+  fetchMock.mockImplementation(async (url: URL, init: RequestInit) =>
+    url.pathname === '/room/people'
+      ? new Response(JSON.stringify({ people: Object.fromEntries((JSON.parse(init.body as string).roomUrls as string[]).map((room) => [room, at(room)])) }))
+      : new Response('ok'),
+  );
+const asked = () =>
+  fetchMock.mock.calls
+    .filter(([url]) => (url as URL).pathname === '/room/people')
+    .map(([, init]) => JSON.parse((init as RequestInit).body as string).roomUrls);
+
 /** What the game was asked to do. */
 const sent = () =>
   fetchMock.mock.calls
@@ -111,11 +123,7 @@ describe('turning away the people inside', () => {
   });
 
   it('sends out those who may no longer enter, guests included, and nobody else', async () => {
-    fetchMock.mockImplementation(async (url: URL) =>
-      url.pathname === '/room/people'
-        ? new Response(JSON.stringify({ userUuids: ['u-ali', 'u-omar', 'u-owner', 'guest-1'] }))
-        : new Response('ok'),
-    );
+    gameWith(() => ['u-ali', 'u-omar', 'u-owner', 'guest-1']);
     await turnAwayThoseInside({ id: 'finance' });
     expect(sent()).toEqual([
       { roomUrl: 'https://play.test/@/acme/hq/finance', userUuids: ['u-omar'], screen: expect.objectContaining({ subtitle: 'It’s open only to Accountant' }) },
@@ -125,9 +133,7 @@ describe('turning away the people inside', () => {
 
   it('looks again shortly after, for somebody who arrived just after the first look', async () => {
     let inside = ['u-ali'];
-    fetchMock.mockImplementation(async (url: URL) =>
-      url.pathname === '/room/people' ? new Response(JSON.stringify({ userUuids: inside })) : new Response('ok'),
-    );
+    gameWith(() => inside);
     await turnAwayThoseInside({ id: 'finance' });
     expect(sent()).toEqual([]);
     inside = ['u-ali', 'u-omar'];
@@ -137,19 +143,23 @@ describe('turning away the people inside', () => {
 
   it('also asks at the address the room was opened at before a rename, unless another room has it now', async () => {
     db.roomAccess.groupBy.mockResolvedValue([
-      { playUri: 'https://play.test/@/acme/hq/money' },
-      { playUri: 'https://play.test/@/acme/hq/taken' },
+      { roomId: 'finance', playUri: 'https://play.test/@/acme/hq/money', _max: { accessedAt: new Date(2) } },
+      { roomId: 'finance', playUri: 'https://play.test/@/acme/hq/taken', _max: { accessedAt: new Date(1) } },
     ]);
-    db.room.findFirst.mockImplementation(async ({ where }: { where: { slug: string } }) => (where.slug === 'taken' ? { id: 'other' } : null));
-    fetchMock.mockImplementation(async (url: URL) =>
-      url.pathname === '/room/people'
-        ? new Response(JSON.stringify({ userUuids: url.searchParams.get('roomUrl')?.endsWith('/money') ? ['u-omar'] : [] }))
-        : new Response('ok'),
-    );
+    db.room.findMany.mockImplementation(async ({ where }: { where: { OR?: unknown } }) =>
+      where.OR ? [{ id: 'other', slug: 'taken', world: { slug: 'hq', universe: { slug: 'acme' } } }] : [room]);
+    gameWith((url) => (url.endsWith('/money') ? ['u-omar'] : []));
     await turnAwayThoseInside({ id: 'finance' });
-    const asked = fetchMock.mock.calls.filter(([url]) => (url as URL).pathname === '/room/people').map(([url]) => (url as URL).searchParams.get('roomUrl'));
-    expect(asked).toEqual(['https://play.test/@/acme/hq/finance', 'https://play.test/@/acme/hq/money']);
+    expect(asked()).toEqual([['https://play.test/@/acme/hq/finance', 'https://play.test/@/acme/hq/money']]);
     expect(sent()).toMatchObject([{ roomUrl: 'https://play.test/@/acme/hq/money', userUuids: ['u-omar'] }]);
+  });
+
+  it('asks the game once however many rooms a change can close', async () => {
+    db.room.findMany.mockResolvedValue([room, { ...room, id: 'board', slug: 'board' }, { ...room, id: 'hr', slug: 'hr' }]);
+    gameWith(() => []);
+    await turnAwayThoseInside({ world: { universeId: 'u' } });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(asked()[0]).toHaveLength(3);
   });
 
   it('says it does not know who is inside when the game cannot say, rather than nobody', async () => {
@@ -159,7 +169,7 @@ describe('turning away the people inside', () => {
   });
 
   it('looks only at rooms that are not open to just anyone', async () => {
-    fetchMock.mockResolvedValue(new Response(JSON.stringify({ userUuids: [] })));
+    gameWith(() => []);
     await turnAwayThoseInside({ id: 'finance' });
     expect(db.room.findMany.mock.calls[0][0]).toMatchObject({
       where: { AND: [{ id: 'finance' }, { OR: [{ isPublic: false }, { world: { isPublic: false } }, { world: { universe: { isPublic: false } } }] }] },

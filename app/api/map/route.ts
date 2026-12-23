@@ -204,7 +204,8 @@ export async function GET(request: NextRequest) {
           where: { OR: [{ uuid: signedIn.sub }, ...(typeof signedIn.email === 'string' ? [{ email: signedIn.email }] : [])] },
           select: { id: true },
         });
-        if (account && (await isLockedOut(account.id, roomData.id))) {
+        // Somebody with no account yet holds none of the roles either
+        if (!account || (await isLockedOut(account.id, roomData.id))) {
           return NextResponse.json(getSignInBootstrap(request));
         }
       }

@@ -15,7 +15,9 @@ import { buildPlayUri, parsePlayUri } from '@/lib/utils';
 /** The game takes at most this many people in one request. */
 const BATCH = 500;
 const TIMEOUT_MS = 5000;
-/** How many rooms are asked about at once. */
+/** The game is asked about at most this many rooms in one request. */
+const ROOMS_PER_ASK = 1000;
+/** How many rooms people are sent out of at once. */
 const ROOMS_AT_ONCE = 10;
 /** A second look, for somebody who was let in just before the change and arrived just after the first one. */
 export const LOOK_AGAIN_MS = 10_000;
@@ -86,67 +88,91 @@ function roomUrlOf(playUrl: string, room: ClosedRoom): string {
   return buildPlayUri(playUrl, room.world.universe.slug, room.world.slug, room.slug);
 }
 
+type Game = { playUrl: string; token: string };
+type Slugs = { universe: string; world: string; room: string };
+
 /**
- * Every address people in this room may be connected at: today's, and the ones its recent visits came through, so
+ * For each room, every address people in it may be connected at: today's, and the ones its visits came through, so
  * renaming a room, world or universe leaves nobody behind. An address another room has since taken is left alone.
  */
-async function addressesOf(playUrl: string, room: ClosedRoom): Promise<string[]> {
-  const current = roomUrlOf(playUrl, room);
-  const paths = new Set([new URL(current).pathname]);
-  const addresses = [current];
+async function addressesOf(playUrl: string, rooms: ClosedRoom[]): Promise<Map<string, string[]>> {
+  const addresses = new Map(rooms.map((room) => [room.id, [roomUrlOf(playUrl, room)]]));
+  const paths = new Map([...addresses].map(([id, [current]]) => [id, new Set([new URL(current).pathname])]));
   const seen = await prisma.roomAccess.groupBy({
-    by: ['playUri'],
-    where: { roomId: room.id },
+    by: ['roomId', 'playUri'],
+    where: { roomId: { in: [...addresses.keys()] } },
     _max: { accessedAt: true },
-    orderBy: { _max: { accessedAt: 'desc' } },
-    take: OLD_ADDRESSES,
   });
-  for (const { playUri } of seen) {
-    let slugs: { universe: string; world: string; room: string };
-    let path: string;
+  const newest = [...seen].sort((a, b) => (b._max.accessedAt?.getTime() ?? 0) - (a._max.accessedAt?.getTime() ?? 0));
+  const old: { roomId: string; playUri: string; slugs: Slugs }[] = [];
+  for (const { roomId, playUri } of newest) {
+    const known = paths.get(roomId);
+    if (!known || known.size > OLD_ADDRESSES) continue;
     try {
-      path = new URL(playUri).pathname;
-      slugs = parsePlayUri(playUri);
+      const path = new URL(playUri).pathname;
+      const slugs = parsePlayUri(playUri);
+      if (known.has(path)) continue;
+      known.add(path);
+      old.push({ roomId, playUri, slugs });
     } catch {
       continue;
     }
-    if (paths.has(path)) continue;
-    paths.add(path);
-    const now = await prisma.room.findFirst({
-      where: { slug: slugs.room, world: { slug: slugs.world, universe: { slug: slugs.universe } } },
-      select: { id: true },
-    });
-    if (!now || now.id === room.id) addresses.push(playUri);
+  }
+  if (old.length === 0) return addresses;
+  const holders = await prisma.room.findMany({
+    where: { OR: old.map(({ slugs }) => ({ slug: slugs.room, world: { slug: slugs.world, universe: { slug: slugs.universe } } })) },
+    select: { id: true, slug: true, world: { select: { slug: true, universe: { select: { slug: true } } } } },
+  });
+  for (const { roomId, playUri, slugs } of old) {
+    const holder = holders.find((room) =>
+      room.slug === slugs.room && room.world.slug === slugs.world && room.world.universe.slug === slugs.universe);
+    if (!holder || holder.id === roomId) addresses.get(roomId)!.push(playUri);
   }
   return addresses;
 }
 
-/** The ids of the people the game has at one address. Throws when the game can't tell. */
-async function peopleAt(game: { playUrl: string; token: string }, roomUrl: string): Promise<string[]> {
-  const url = new URL('/room/people', game.playUrl);
-  url.searchParams.set('roomUrl', roomUrl);
-  const response = await fetch(url, { headers: { Authorization: game.token }, signal: AbortSignal.timeout(TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`The game answered ${response.status} to who is in a room`);
-  const body = (await response.json()) as { userUuids?: unknown };
-  if (!Array.isArray(body.userUuids)) throw new Error('The game did not say who is in a room');
-  return body.userUuids.filter((id): id is string => typeof id === 'string');
+/** The ids of the people the game has at each of these addresses. Throws when the game can't tell. */
+async function peopleAt(game: Game, roomUrls: string[]): Promise<Map<string, string[]>> {
+  const inside = new Map<string, string[]>();
+  for (let from = 0; from < roomUrls.length; from += ROOMS_PER_ASK) {
+    const asked = roomUrls.slice(from, from + ROOMS_PER_ASK);
+    const response = await fetch(new URL('/room/people', game.playUrl), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: game.token },
+      body: JSON.stringify({ roomUrls: asked }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`The game answered ${response.status} to who is in a room`);
+    const body = (await response.json()) as { people?: Record<string, unknown> };
+    for (const url of asked) {
+      const ids = body.people?.[url];
+      if (!Array.isArray(ids)) throw new Error('The game did not say who is in a room');
+      inside.set(url, ids.filter((id): id is string => typeof id === 'string'));
+    }
+  }
+  return inside;
 }
 
 /**
- * The ids of the people (not Bricks) in the room right now. Empty where there is no game to ask. Null when the game
- * could not be asked, which is not the same as nobody.
+ * The ids of the people (not Bricks) in each of these rooms right now, asked in one go. Empty where there is no game to
+ * ask. Null when the game could not be asked, which is not the same as nobody.
  */
-export async function peopleInside(room: ClosedRoom): Promise<string[] | null> {
+export async function peopleInsideRooms(rooms: ClosedRoom[]): Promise<Map<string, string[]> | null> {
   const game = gameAddress();
-  if (!game) return [];
+  if (!game || rooms.length === 0) return new Map(rooms.map((room) => [room.id, []]));
   try {
-    const addresses = await addressesOf(game.playUrl, room);
-    const inside = await Promise.all(addresses.map((address) => peopleAt(game, address)));
-    return [...new Set(inside.flat())];
+    const addresses = await addressesOf(game.playUrl, rooms);
+    const inside = await peopleAt(game, [...addresses.values()].flat());
+    return new Map([...addresses].map(([id, urls]) => [id, [...new Set(urls.flatMap((url) => inside.get(url) ?? []))]]));
   } catch (error) {
     console.error('Could not ask the game who is in a room:', error);
     return null;
   }
+}
+
+export async function peopleInside(room: ClosedRoom): Promise<string[] | null> {
+  const inside = await peopleInsideRooms([room]);
+  return inside && (inside.get(room.id) ?? []);
 }
 
 export interface Leaving {
@@ -229,33 +255,39 @@ export async function hiddenFrom(viewerId: string | null, userIds: string[]): Pr
   );
 }
 
-async function turnAwayFrom(room: ClosedRoom): Promise<void> {
-  const game = gameAddress();
-  if (!game) return;
-  for (const roomUrl of await addressesOf(game.playUrl, room)) {
-    const inside = await peopleAt(game, roomUrl);
-    if (inside.length === 0) continue;
-    const leaving = await whoCannotStay(room, inside);
-    for (const member of [true, false]) {
-      const people = leaving.filter((person) => person.member === member);
-      if (people.length === 0) continue;
-      const screen = await closedRoomScreen(room, true, member);
-      for (let from = 0; from < people.length; from += BATCH) {
-        const response = await fetch(new URL('/room/turn-away', game.playUrl), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: game.token },
-          body: JSON.stringify({ roomUrl, userUuids: people.slice(from, from + BATCH).map((person) => person.userUuid), screen }),
-          signal: AbortSignal.timeout(TIMEOUT_MS),
-        });
-        if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
-      }
+/** Sends out of one room, at one address, those of the people there who may no longer be in it. */
+async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, inside: string[]): Promise<void> {
+  const leaving = await whoCannotStay(room, inside);
+  for (const member of [true, false]) {
+    const people = leaving.filter((person) => person.member === member);
+    if (people.length === 0) continue;
+    const screen = await closedRoomScreen(room, true, member);
+    for (let from = 0; from < people.length; from += BATCH) {
+      const response = await fetch(new URL('/room/turn-away', game.playUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: game.token },
+        body: JSON.stringify({ roomUrl, userUuids: people.slice(from, from + BATCH).map((person) => person.userUuid), screen }),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
     }
   }
 }
 
 async function onePass(rooms: ClosedRoom[]): Promise<void> {
-  for (let from = 0; from < rooms.length; from += ROOMS_AT_ONCE) {
-    const results = await Promise.allSettled(rooms.slice(from, from + ROOMS_AT_ONCE).map(turnAwayFrom));
+  const game = gameAddress();
+  if (!game || rooms.length === 0) return;
+  const addresses = await addressesOf(game.playUrl, rooms);
+  const inside = await peopleAt(game, [...addresses.values()].flat());
+  const occupied = rooms.flatMap((room) =>
+    (addresses.get(room.id) ?? []).flatMap((url) => {
+      const people = inside.get(url) ?? [];
+      return people.length > 0 ? [{ room, url, people }] : [];
+    }));
+  for (let from = 0; from < occupied.length; from += ROOMS_AT_ONCE) {
+    const results = await Promise.allSettled(
+      occupied.slice(from, from + ROOMS_AT_ONCE).map(({ room, url, people }) => turnAwayFrom(game, room, url, people)),
+    );
     for (const result of results) {
       if (result.status === 'rejected') {
         console.error('Could not turn people away from a room:', result.reason);
@@ -281,11 +313,12 @@ export async function turnAwayThoseInside(where: Prisma.RoomWhereInput): Promise
     const find = () => prisma.room.findMany({ where: { AND: [where, CLOSABLE] }, select: CLOSED_ROOM_SELECT });
     const rooms = await find();
     if (rooms.length === 0) return;
-    await onePass(rooms);
-    // The rules are read again, so a change undone meanwhile turns nobody away
+    // The second look reads the rules again, so a change undone meanwhile turns nobody away. It is set first, so a
+    // game that fails the first look is still asked again.
     setTimeout(() => {
       void find().then(onePass).catch((error) => Sentry.captureException(error));
     }, LOOK_AGAIN_MS).unref?.();
+    await onePass(rooms);
   } catch (error) {
     console.error('Could not turn people away after a change:', error);
     Sentry.captureException(error);
