@@ -21,7 +21,8 @@ const CLASS_NAME = /^(?=.{1,40}$)[A-Z][A-Za-z]*\d{0,3}[A-Za-z]*$/;
 /** A sign-in that was turned away is not our failure. */
 function isExpected(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return /^(Unauthorized|Forbidden)\b/.test(error.message);
+  // An address this server refused to use is a setup fault, though its message starts the same way
+  return /^(Unauthorized|Forbidden)\b(?! Resource URL)/.test(error.message);
 }
 
 export function failureCode(error: unknown): string {
@@ -35,9 +36,18 @@ export function failureCode(error: unknown): string {
   return typeof name === 'string' && CLASS_NAME.test(name) ? name : 'unnamed';
 }
 
+/** Where our code runs from: a path from anywhere else is not one of ours. */
+const ROOT = `${process.cwd()}/`;
+
+/**
+ * One frame: where it is and nothing else. A function's name can be set at run time, and a path without a root can be words that only look
+ * like a frame, so it takes a whole path or a part of Node.
+ */
+const FRAME = /^\s+at (?:async )?(?:.*? \()?((?:file:\/\/)?\/[\w.\-/[\]()%~]+\.[cm]?[jt]sx?:\d+:\d+|node:[\w./-]+:\d+:\d+)\)?$/;
+
 /**
  * The "at ..." lines of a stack. They are taken only from what follows the whole message, and only when a frame comes straight after it,
- * so that no line of a message can pass for one. A frame names a source file or a part of Node.
+ * so that no line of a message can pass for one. A frame names a source file or a part of Node; a dependency's files are left out.
  */
 function framesOf(error: unknown): string[] {
   if (!(error instanceof Error) || typeof error.stack !== 'string') return [];
@@ -49,7 +59,11 @@ function framesOf(error: unknown): string[] {
     rest = stack.slice(head.length + message.length);
   }
   if (!/^\n\s+at /.test(rest)) return [];
-  return rest.split('\n').filter((line) => /^\s+at (?:async )?(?:.+ \()?(?:node:[^()\s]+|[^()\s]+\.[cm]?[jt]sx?):\d+:\d+\)?$/.test(line));
+  return rest.split('\n').flatMap((line) => {
+    const at = FRAME.exec(line)?.[1];
+    const ours = at?.startsWith('node:') || at?.replace(/^file:\/\//, '').startsWith(ROOT);
+    return ours && !at?.includes('/node_modules/') ? [`    at ${at}`] : [];
+  });
 }
 
 export function reportFailure(area: string, step: string, error?: unknown): void {
@@ -99,9 +113,9 @@ export function keepAllowlisted<E extends object>(event: E): E {
   for (const key of Object.keys(sent)) if (!KEPT.has(key)) delete (sent as Record<string, unknown>)[key];
   sent.tags = Object.fromEntries(KEPT_TAGS.filter((key) => tags[key] !== undefined).map((key) => [key, tags[key]]));
   sent.extra = { heldSinceLast: sent.extra?.heldSinceLast ?? 0 };
-  const { runtime, os, trace } = sent.contexts ?? {};
-  const { trace_id, span_id } = (trace ?? {}) as { trace_id?: unknown; span_id?: unknown };
-  sent.contexts = { ...(runtime ? { runtime } : {}), ...(os ? { os } : {}), ...(trace ? { trace: { trace_id, span_id } } : {}) };
+  // No trace ids: they would tie a report to one request, and so to whoever made it
+  const { runtime, os } = sent.contexts ?? {};
+  sent.contexts = { ...(runtime ? { runtime } : {}), ...(os ? { os } : {}) };
   for (const value of sent.exception?.values ?? []) for (const frame of value.stacktrace?.frames ?? []) delete frame.vars;
   return event;
 }

@@ -90,18 +90,22 @@ describe('why a failed reply failed', () => {
     expect(await saved({ error: true, errorReason: 'model_not_found', model: 'deepseek-chat' })).toMatchObject({ errorReason: 'model_not_found', model: 'deepseek-chat' });
   });
 
+  it('keeps the cause on a counted reply whose follow-up call failed, and leaves it counted', async () => {
+    expect(await saved({ error: false, errorReason: 'busy', model: 'deepseek-chat' })).toMatchObject({ error: false, errorReason: 'busy', model: 'deepseek-chat' });
+  });
+
   it('keeps neither on a call that worked, and neither from a bot server that does not say', async () => {
-    expect(await saved({ errorReason: 'busy', model: 'deepseek-chat' })).toMatchObject({ errorReason: null, model: null });
+    expect(await saved({ model: 'deepseek-chat' })).toMatchObject({ errorReason: null, model: null });
     expect(await saved({ error: true })).toMatchObject({ errorReason: null, model: null });
   });
 
   it('never keeps words it does not know, or a model that is really an address', async () => {
     expect(await saved({ error: true, errorReason: 'the key sk-123 was refused', model: 'https://user:pw@host/v1' })).toMatchObject({ errorReason: 'other', model: null });
     expect(await saved({ error: true, errorReason: 42, model: 'x'.repeat(101) })).toMatchObject({ errorReason: null, model: null });
-    for (const model of ['sara@example.com', 'user:pw@host/v1', 'sk-live-abcdefgh123', 'the key is here']) {
+    for (const model of ['gsk_abcdEFGH1234567890', 'xai-abcdEFGH1234', 'hf_abcdEFGH', 'nvapi-abc', 'AKIAABCDEFGHIJKLMNOP', 'eyJhbGci.eyJzdWIi.abc', 'Zq8wK2mN5pR7tY4uB6vC9xD3', 'ollama:11434', 'my-server:11434/v1', 'api.example.de/v1', 'models.example.sa/llama', 'C:/Users/sara/model.gguf', 'home/sara/model.gguf', 'sara@example.com', 'user:pw@host/v1', 'sk-live-abcdefgh123', 'the key is here', 'localhost:11434', '10.0.0.5/v1', '/home/sara/model.gguf', 'models.example.com/llama']) {
       expect(await saved({ error: true, model })).toMatchObject({ model: null });
     }
-    for (const model of ['@cf/meta/llama-3', 'claude-3-5-sonnet@20240620', 'openai/gpt-4o:free']) {
+    for (const model of ['@cf/meta/llama-3', 'claude-3-5-sonnet@20240620', 'openai/gpt-4o:free', 'llama3.1:8b', 'qwen2.5:72b', 'meta-llama/Llama-3.1-8B-Instruct', 'accounts/fireworks/models/llama-v3p1-70b-instruct', 'anthropic.claude-3-sonnet-20240229-v1:0', 'gemini-2.5-flash']) {
       expect(await saved({ error: true, model })).toMatchObject({ model });
     }
   });
