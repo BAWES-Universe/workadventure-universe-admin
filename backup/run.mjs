@@ -7,7 +7,7 @@ import { withTempDir } from './lifecycle.mjs';
 import { linesOf, writeList } from './lists.mjs';
 import { databaseBytes, dump, keyList, restoreTest } from './postgres.mjs';
 import { redisCopy } from './redis.mjs';
-import { bucketFiles, checkRepository, folderFiles, keepFile, keepFolder, mirrorBucket, openRepository, prune, sealedRemote, snapshots, takeFile } from './store.mjs';
+import { bucketFiles, checkRepository, folderFiles, keepFile, keepFolder, mirrorBucket, openRepository, prune, sealedRemote, setAside, snapshots, takeFile } from './store.mjs';
 
 async function attempt(item, work) {
   try {
@@ -62,7 +62,13 @@ async function folder(config, source, settings) {
   // Held first: a folder that could not all be read ends here, and is never what a restore picks
   const result = await keepFolder(config.name, { ...copy, state: 'held' }, source.value);
   // Only read to the end is it a good copy. Unchanged files are not read or stored again
-  if (!why) await keepFolder(config.name, { ...copy, state: 'good' }, source.value);
+  if (!why) {
+    await keepFolder(config.name, { ...copy, state: 'good' }, source.value).catch(async (error) => {
+      // Something could not be read this time: what was stored under `good` is not one
+      await setAside(config.name, 'dir', source.name, takenAt);
+      throw error;
+    });
+  }
   return unless(why, takenAt, result);
 }
 
@@ -130,7 +136,12 @@ export async function fullBackup(config, settings, { defaults, only, previous = 
     items.push(await attempt({ kind: source.kind, name: source.name }, () => COPY[source.kind](config, source, limits, sealed)));
   }
   // Listed after the copies: only a list newer than a copy may remove anything from it
-  items.push(...(await exportDeletions(config, limits, chosen)));
+  const lists = await exportDeletions(config, limits, chosen);
+  // A bucket is judged on its lists, so its held time is that of the list: an accept up to then covers it
+  for (const item of items.filter((i) => i.kind === 'bucket' && i.held)) {
+    item.at = lists.find((list) => list.of === 'bucket' && list.name === item.name && list.held)?.at ?? item.at;
+  }
+  items.push(...lists);
   if (only) {
     const redone = new Set(chosen.map(sourceKey));
     items.unshift(...previous.filter((item) => itemKey(item) && !redone.has(itemKey(item))));

@@ -157,17 +157,24 @@ async function bucket() {
     for (const file of kept) if (!out.write(`${file}\n`)) await once(out, 'drain');
     out.end();
     await finished(out);
+    // Which listed files the copy holds at all: one added after the copy was made was never in it
+    const inCopy = new Set();
+    const part = join(dir, 'part');
     for (const source of from) {
+      await run('rclone', ['lsf', '-R', '--files-only', source], { env, stdoutFile: part }).catch(nothingThere);
+      for await (const file of linesOf(part)) if (kept.has(file)) inCopy.add(file);
       await run('rclone', ['copy', source, target, '--files-from-raw', names, '--ignore-existing'], { env }).catch(nothingThere);
     }
     // Copying nothing is no error to rclone: what is there afterwards is what says it worked
     const there = join(dir, 'there');
     await run('rclone', ['lsf', '-R', '--files-only', target], { stdoutFile: there }).catch(nothingThere);
-    let found = 0;
-    for await (const file of linesOf(there)) if (kept.has(file)) found++;
-    if (found < kept.size) {
-      throw new Safe(`only ${found} of ${kept.size} listed files are in ${name}'s restore. The others are not in the copy: they were added after it was made, or BACKUP_FILES_DEST or BACKUP_NAME is not what it was made with`);
+    const back = new Set();
+    for await (const file of linesOf(there)) if (kept.has(file)) back.add(file);
+    const lost = [...inCopy].filter((file) => !back.has(file)).length;
+    if (!back.size || lost) {
+      throw new Safe(`only ${back.size} of ${kept.size} listed files of ${name} came back. Check that BACKUP_FILES_DEST and BACKUP_NAME are what the copy was made with`);
     }
+    if (back.size < kept.size) console.log(`WARNING: ${kept.size - back.size} listed files were added after the copy was made, are not in it and did not come back.`);
     console.log(`Restored the files of ${name}`);
   });
 }
