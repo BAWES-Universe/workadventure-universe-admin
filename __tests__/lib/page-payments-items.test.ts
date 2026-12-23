@@ -85,4 +85,15 @@ describe('buying from a page with items', () => {
     expect(line().basket).toMatchObject({ note: 'Ring twice', contact: 'maya@example.test' });
     host.destroy();
   });
+
+  it('shows what went with the order after paying, and sends a contact cleared then as empty', async () => {
+    const { say, sent, host } = setUp();
+    await say({ request: 'r1', items: [{ id: 'i1', qty: 1 }] });
+    host.confirmBasket('Reception', 'maya@example.test');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(host.savedWords()).toEqual({ note: 'Reception', contact: 'maya@example.test' });
+    await host.leaveContact('', 'Reception');
+    expect(sent.at(-1)).toMatchObject({ reach: { contact: '', note: 'Reception' } });
+    host.destroy();
+  });
 });

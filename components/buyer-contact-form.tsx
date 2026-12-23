@@ -32,28 +32,40 @@ export const CONTACT_WORDS = {
 const languageNow = () => (navigator.language.toLowerCase().startsWith('ar') ? 'ar' : 'en');
 const noChange = () => () => undefined;
 
-export function BuyerContactForm({ send }: { send: (contact: string, note: string) => Promise<boolean> }) {
+export function BuyerContactForm({ saved, send }: { saved: () => { contact: string; note: string }; send: (contact: string, note: string) => Promise<boolean> }) {
   const language = useSyncExternalStore(noChange, languageNow, () => 'en' as const);
   const words = CONTACT_WORDS[language];
   const [step, setStep] = useState<'closed' | 'open' | 'sending' | 'sent' | 'failed'>('closed');
   const [contact, setContact] = useState('');
   const [note, setNote] = useState('');
+  // The seller was given something: emptying both fields is then a thing to send (it removes it)
+  const [given, setGiven] = useState(false);
+  const nothing = !contact.trim() && !note.trim() && !given;
+  const open = () => {
+    const words = saved();
+    setContact(words.contact);
+    setNote(words.note);
+    setGiven(!!(words.contact || words.note));
+    setStep('open');
+  };
   const dir = language === 'ar' ? 'rtl' : 'ltr';
   const field = 'h-11 w-full min-w-0 rounded-full border border-white/[.12] bg-white/[.06] px-4 text-[14px] text-[#f3f1fa]';
   const button = 'inline-flex h-11 items-center justify-center rounded-full border border-white/[.12] bg-white/[.06] px-[18px] text-[14px] font-bold text-white';
 
-  if (step === 'closed') {
-    return (
-      <button type="button" dir={dir} className={`mt-1 justify-self-center ${button}`} onClick={() => setStep('open')} data-testid="buyerContactOpen">
-        {words.open}
-      </button>
-    );
-  }
+  const opener = (
+    <button type="button" dir={dir} className={`mt-1 justify-self-center ${button}`} onClick={open} data-testid="buyerContactOpen">
+      {words.open}
+    </button>
+  );
+  if (step === 'closed') return opener;
   if (step === 'sent') {
     return (
-      <p dir={dir} className="m-0 text-[13px] text-[#b3acc7]" data-testid="buyerContactSent">
-        {words.sent}
-      </p>
+      <>
+        <p dir={dir} className="m-0 text-[13px] text-[#b3acc7]" data-testid="buyerContactSent">
+          {words.sent}
+        </p>
+        {opener}
+      </>
     );
   }
   return (
@@ -63,9 +75,10 @@ export function BuyerContactForm({ send }: { send: (contact: string, note: strin
       data-testid="buyerContactForm"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!contact.trim() && !note.trim()) return;
+        if (nothing) return;
         setStep('sending');
-        void send(contact.trim(), note.trim()).then((ok) => setStep(ok ? 'sent' : 'failed'));
+        // With everything removed there is nothing the seller sees, so no "Sent" line: the form just closes
+        void send(contact.trim(), note.trim()).then((ok) => setStep(!ok ? 'failed' : contact.trim() || note.trim() ? 'sent' : 'closed'));
       }}
     >
       <label className="grid gap-1 text-[13px] text-[#b3acc7]">
@@ -82,7 +95,7 @@ export function BuyerContactForm({ send }: { send: (contact: string, note: strin
           {words.failed}
         </p>
       ) : null}
-      <button type="submit" className={button} disabled={step === 'sending' || (!contact.trim() && !note.trim())}>
+      <button type="submit" className={button} disabled={step === 'sending' || nothing}>
         {words.send}
       </button>
     </form>

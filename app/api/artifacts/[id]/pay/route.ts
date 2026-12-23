@@ -44,7 +44,7 @@ const schema = z
  *    409 `page_changed` when `shownVersion` (the version the window has open) is older than the one the terms were set on, or a new order is asked for without it: nothing was made.
  *  - `order`: where an order stands { status, checkoutUrl, testPayment, orderId, pollAfterMs, buyer }; `pollAfterMs` is how long to wait before asking again.
  *  - `check: true` + `intentId`: the same, for the order that wish made (found with the buyer, so no one else's). 404 when there is none.
- *  - `reach: { contact?, note? }`: the buyer's own newest paid order of this page keeps it for the seller. { saved }. 404 when there is none.
+ *  - `reach: { contact?, note? }`: the buyer's own newest paid order of this page keeps it for the seller. A field left out stays as it is; one sent empty is removed. { saved }. 404 when there is none.
  *  - `restore: true`: { status: paid | checking | none, testPayment, orderId, pollAfterMs, paidAt, checkoutUrl, via, buyer } for this buyer's order for the page's offer.
  *    `via` is `own` (their account or recovery code) or `receipt` (only a `receiptCode` found it; it finds and never starts a payment). An open order
  *    whose start never finished is carried on first, for its own buyer only.
