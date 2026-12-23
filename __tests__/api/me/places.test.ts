@@ -1,7 +1,8 @@
 import { NextRequest } from 'next/server';
 
 const mockUser = jest.fn();
-const places = { myPlaces: jest.fn(), placeAt: jest.fn(), placesOfUniverse: jest.fn(), searchPlaces: jest.fn(), starRoom: jest.fn(), starUniverse: jest.fn() };
+const places = { myPlaces: jest.fn(), placeAt: jest.fn(), placesOfUniverse: jest.fn(), searchPlaces: jest.fn(), starRoom: jest.fn(), starUniverse: jest.fn(), starWorld: jest.fn() };
+const open = { openPlaces: jest.fn(), openPlacesAtAGlance: jest.fn() };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: () => mockUser() }));
 jest.mock('@/lib/my-places', () => ({
   myPlaces: (...args: unknown[]) => places.myPlaces(...args),
@@ -10,8 +11,13 @@ jest.mock('@/lib/my-places', () => ({
   searchPlaces: (...args: unknown[]) => places.searchPlaces(...args),
   starRoom: (...args: unknown[]) => places.starRoom(...args),
   starUniverse: (...args: unknown[]) => places.starUniverse(...args),
+  starWorld: (...args: unknown[]) => places.starWorld(...args),
 }));
 
+jest.mock('@/lib/open-places', () => ({
+  openPlaces: (...args: unknown[]) => open.openPlaces(...args),
+  openPlacesAtAGlance: (...args: unknown[]) => open.openPlacesAtAGlance(...args),
+}));
 import { GET, OPTIONS } from '@/app/api/me/places/route';
 import { DELETE, PUT } from '@/app/api/me/places/stars/[roomId]/route';
 import { DELETE as UNSTAR_UNIVERSE, PUT as STAR_UNIVERSE } from '@/app/api/me/universes/[universeId]/star/route';
@@ -33,7 +39,8 @@ it('answers your places, one universe or a search, by what was asked', async () 
   places.myPlaces.mockResolvedValue({ universes: [], starred: [], recent: [] });
   places.placesOfUniverse.mockResolvedValue({ universe: { id: 'u1' }, worlds: [] });
   places.searchPlaces.mockResolvedValue({ universes: [], rooms: [], people: [] });
-  expect(await (await ask()).json()).toEqual({ universes: [], starred: [], recent: [] });
+  open.openPlacesAtAGlance.mockResolvedValue({ popular: [], open: { rooms: 389, worlds: 142, universes: 64 } });
+  expect(await (await ask()).json()).toEqual({ universes: [], starred: [], recent: [], popular: [], open: { rooms: 389, worlds: 142, universes: 64 } });
   expect(await (await ask('?universe=u1')).json()).toEqual({ universe: { id: 'u1' }, worlds: [] });
   expect(places.placesOfUniverse).toHaveBeenCalledWith(ME, 'u1');
   await ask(`?q=${'a'.repeat(300)}`);
@@ -83,4 +90,13 @@ it('refuses someone who is not signed in, and a page of another site', async () 
   expect((await star(PUT)).status).toBe(401);
   expect((await starOfUniverse(STAR_UNIVERSE)).status).toBe(401);
   expect(places.starRoom).not.toHaveBeenCalled();
+});
+
+it('pages through the places open to everyone', async () => {
+  open.openPlaces.mockResolvedValue({ kind: 'worlds', total: 0, places: [] });
+  expect(await (await ask('?open=worlds&sort=new&page=2')).json()).toEqual({ kind: 'worlds', total: 0, places: [] });
+  expect(open.openPlaces).toHaveBeenLastCalledWith(ME, 'worlds', 'new', 2);
+  await ask('?open=rooms&sort=best&page=-3');
+  expect(open.openPlaces).toHaveBeenLastCalledWith(ME, 'rooms', 'popular', 1);
+  expect((await ask('?open=people')).status).toBe(400);
 });

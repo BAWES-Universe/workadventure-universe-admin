@@ -8,6 +8,7 @@ jest.mock('@/lib/db', () => ({
     universeMember: { findMany: jest.fn(), count: jest.fn() },
     worldMember: { findMany: jest.fn() },
     room: { findMany: jest.fn(), findFirst: jest.fn(), findUnique: jest.fn() },
+    world: { findUnique: jest.fn() },
     roomAccess: { findMany: jest.fn() },
     favorite: { findMany: jest.fn(), findFirst: jest.fn(), groupBy: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), count: jest.fn() },
     user: { findMany: jest.fn() },
@@ -29,10 +30,14 @@ jest.mock('@/lib/friends', () => ({
   searchPeople: (...args: unknown[]) => mockSearchPeople(...args),
 }));
 const mockReachableBy = jest.fn();
+const mockSummaries = jest.fn();
+jest.mock('@/lib/activity-summaries', () => ({ MAX_SUMMARY_IDS: 100, activitySummaries: (...args: unknown[]) => mockSummaries(...args) }));
+const mockRank = jest.fn();
+jest.mock('@/lib/universe-rank', () => ({ rankThisWeek: (...args: unknown[]) => mockRank(...args) }));
 jest.mock('@/lib/contact', () => ({ reachableBy: (...args: unknown[]) => mockReachableBy(...args) }));
 
 import { prisma } from '@/lib/db';
-import { myPlaces, placeAt, placesOfUniverse, RECENT_ROOMS, searchPlaces, starRoom, starUniverse } from '@/lib/my-places';
+import { myPlaces, placeAt, placesOfUniverse, RECENT_ROOMS, searchPlaces, starRoom, starUniverse, starWorld } from '@/lib/my-places';
 
 const db = prisma as unknown as Record<string, Record<string, jest.Mock>> & { $transaction: jest.Mock; $executeRaw: jest.Mock };
 const ME = { id: 'me', uuid: 'me-uuid', email: null, name: 'Me', tags: [], isSuperAdmin: false };
@@ -66,6 +71,8 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockHidden.mockResolvedValue(null);
   mockFindAccount.mockResolvedValue(null);
+  mockSummaries.mockResolvedValue({});
+  mockRank.mockResolvedValue(null);
   for (const [table, methods] of Object.entries(db)) {
     if (table.startsWith('$')) continue;
     for (const method of Object.values(methods)) method.mockResolvedValue([]);
@@ -91,11 +98,12 @@ describe('myPlaces', () => {
       ),
     );
     db.favorite.findMany.mockImplementation(({ where }: { where: { universeId?: unknown } }) => Promise.resolve(where.universeId ? [{ universeId: 'plain' }] : []));
+    db.favorite.groupBy.mockResolvedValue([{ universeId: 'plain', _count: { _all: 7 } }]);
     const { universes } = await myPlaces(ME);
     expect(universes).toEqual([
-      { id: 'mine', name: 'Universe mine', roles: ['Owner'], owner: true, rooms: 2, members: 4, starred: false },
-      { id: 'joined', name: 'Universe joined', roles: ['Admin', 'Editor'], owner: false, rooms: 3, members: 5, starred: false },
-      { id: 'plain', name: 'Universe plain', roles: ['Member'], owner: false, rooms: 1, members: 5, starred: true },
+      { id: 'mine', name: 'Universe mine', roles: ['Owner'], owner: true, rooms: 2, members: 4, stars: 0, starred: false, open: true },
+      { id: 'joined', name: 'Universe joined', roles: ['Admin', 'Editor'], owner: false, rooms: 3, members: 5, stars: 0, starred: false, open: true },
+      { id: 'plain', name: 'Universe plain', roles: ['Member'], owner: false, rooms: 1, members: 5, stars: 7, starred: true, open: true },
     ]);
   });
 
@@ -117,6 +125,23 @@ describe('myPlaces', () => {
     const { recent } = await myPlaces(ME);
     expect(recent.map(({ id }) => id)).toEqual(['r3', 'r1', 'r2', 'r4', 'r5', 'r6']);
     expect(recent).toHaveLength(RECENT_ROOMS);
+  });
+
+  it('says how busy a room is and when you were last there, asking once for a room in several lists', async () => {
+    db.favorite.findMany.mockImplementation(({ select }: { select: { room?: unknown } }) => Promise.resolve(select?.room ? [{ room: room('a') }] : []));
+    db.room.findMany.mockResolvedValue([room('a', { owner: 'me' }), room('b', { owner: 'me' })]);
+    mockSummaries.mockResolvedValue({
+      a: {
+        totalAccesses: 356,
+        peakTimes: [{ hour: 11, count: 40 }, { hour: 9, count: 12 }],
+        lastVisitedByUser: { accessedAt: new Date('2026-12-22T10:00:00Z'), userId: 'me', userUuid: null },
+        lastVisitedOverall: { accessedAt: new Date('2026-12-23T07:00:00Z') },
+      },
+    });
+    const { starred, yours } = await myPlaces(ME);
+    expect(mockSummaries.mock.calls.map(([kind, ids]) => [kind, ids])).toEqual([['rooms', ['a', 'b']]]);
+    expect(starred[0]).toMatchObject({ visits: 356, peakHourUtc: 11, yourLastVisit: '2026-12-22T10:00:00.000Z', lastVisit: '2026-12-23T07:00:00.000Z' });
+    expect(yours[1]).toMatchObject({ visits: 0, peakHourUtc: null, yourLastVisit: null, lastVisit: null });
   });
 
   it('lists the rooms you may change, and says who works for Universe itself', async () => {
@@ -142,15 +167,42 @@ describe('myPlaces', () => {
 });
 
 describe('placesOfUniverse', () => {
-  const world = (id: string, tags?: string[]) => ({ id, name: `World ${id}`, description: null, isPublic: true, members: tags ? [{ tags }] : [] });
-  const found = { id: 'u1', name: 'Harbour', isPublic: true, ownerId: 'someone', worlds: [world('w1'), world('w2')], members: [] as unknown[], _count: { members: 2 } };
+  const world = (id: string, tags?: string[]) => ({ id, name: `World ${id}`, description: null, isPublic: true, members: tags ? [{ tags }] : [], _count: { members: 3 } });
+  const found = { id: 'u1', name: 'Harbour', description: 'By the water', owner: { name: 'Layla' }, isPublic: true, ownerId: 'someone', worlds: [world('w1'), world('w2')], members: [] as unknown[], _count: { members: 2 } };
 
   it('gives the rooms you can enter, by world', async () => {
     db.universe.findFirst.mockResolvedValue(found);
     db.room.findMany.mockResolvedValue([room('a'), room('b', { world: 'w2', worldPublic: false }), room('c')]);
     const places = await placesOfUniverse(ME, 'u1');
-    expect(places?.universe).toEqual({ id: 'u1', name: 'Harbour', roles: [], owner: false, rooms: 2, members: 3, starred: false });
+    expect(places?.universe).toEqual({
+      id: 'u1',
+      name: 'Harbour',
+      roles: [],
+      owner: false,
+      rooms: 2,
+      members: 3,
+      stars: 0,
+      starred: false,
+      open: true,
+      description: 'By the water',
+      runBy: 'Layla',
+      visitsThisWeek: 0,
+      rank: null,
+    });
     expect(places?.worlds.map((world) => [world.id, world.rooms.map(({ id }) => id)])).toEqual([['w1', ['a', 'c']]]);
+  });
+
+  it('says how busy the universe and each of its worlds is', async () => {
+    db.universe.findFirst.mockResolvedValue(found);
+    db.room.findMany.mockResolvedValue([room('a')]);
+    db.favorite.groupBy.mockImplementation(({ by }: { by: string[] }) => Promise.resolve(by[0] === 'worldId' ? [{ worldId: 'w1', _count: { _all: 5 } }] : []));
+    mockSummaries.mockImplementation((kind: string) =>
+      Promise.resolve(kind === 'worlds' ? { w1: { totalAccesses: 9, peakTimes: [{ hour: 14, count: 9 }] } } : kind === 'universes' ? { u1: { visitsThisWeek: 94 } } : {}),
+    );
+    mockRank.mockResolvedValue({ position: 3, of: 64 });
+    const places = await placesOfUniverse(ME, 'u1');
+    expect(places?.universe).toMatchObject({ visitsThisWeek: 94, rank: { position: 3, of: 64 } });
+    expect(places?.worlds[0]).toMatchObject({ members: 3, stars: 5, peakHourUtc: 14 });
   });
 
   it('says where you may make a room, and shows an empty world to who can fill it', async () => {
@@ -277,5 +329,27 @@ describe('starUniverse', () => {
     expect(db.favorite.deleteMany).toHaveBeenCalledWith({ where: mine });
     db.universe.findUnique.mockResolvedValue({ ...seen, isPublic: false, members: [{ id: 'm1' }] });
     expect(await starUniverse(ME, 'u1', true)).toEqual({ starred: true });
+  });
+});
+
+describe('starWorld', () => {
+  const open = { id: 'w1', isPublic: true, universe: { id: 'u1', isPublic: true, ownerId: 'someone' } };
+
+  it('stars a world once, and takes the star back', async () => {
+    db.world.findUnique.mockResolvedValue(open);
+    db.favorite.findFirst.mockResolvedValue(null);
+    expect(await starWorld(ME, 'w1', true)).toEqual({ starred: true });
+    expect(db.favorite.create).toHaveBeenCalledWith({ data: { userId: 'me', worldId: 'w1', universeId: 'u1' } });
+    db.favorite.findFirst.mockResolvedValue({ id: 'there' });
+    await starWorld(ME, 'w1', true);
+    expect(db.favorite.create).toHaveBeenCalledTimes(1);
+    expect(await starWorld(ME, 'w1', false)).toEqual({ starred: false });
+    expect(db.favorite.deleteMany).toHaveBeenCalledWith({ where: { userId: 'me', worldId: 'w1', roomId: null } });
+  });
+
+  it('does not tell someone outside a private world that it exists', async () => {
+    db.world.findUnique.mockResolvedValue({ ...open, isPublic: false });
+    expect(await starWorld(ME, 'w1', true)).toBeNull();
+    expect(db.favorite.create).not.toHaveBeenCalled();
   });
 });
