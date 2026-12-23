@@ -7,10 +7,14 @@
  * the month.
  *
  * **What is in it is decided once per copy**, by reading the whole copy: which paths are plain files that may be shown (lib/computer-file-secrets:
- * no sign-ins, no keys, nothing hidden). Only what is on that list can be listed or downloaded. What someone asks for is only ever compared with
- * the list: no path of theirs, and no name out of the copy, touches a file system of ours. Links are never followed or listed.
+ * hidden files are left out, and so are the sign-ins and keys it recognises). Only what is on that list can be listed or downloaded. What someone
+ * asks for is only ever compared with the list: no path of theirs, and no name out of the copy, touches a file system of ours. Links are not
+ * followed or listed.
+ *
+ * **Reading a copy and sending from it are heavy**, so only so many happen at once, for each person and on each server (`Gate`); the rest are told
+ * it is being prepared.
  */
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { PassThrough, Readable, pipeline } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import { prisma } from '@/lib/db';
@@ -173,10 +177,59 @@ export async function indexCopy(stream: Readable): Promise<CopyIndex> {
   return { files, cut };
 }
 
+/**
+ * How much heavy work runs at once. For one person: 2, what HTTP/1.1 asks of a single-user client towards one server (RFC 2616, 8.1.4). For one
+ * server: 4, the size of libuv's thread pool (docs.libuv.org, "Thread pool work scheduling"), which is what unpacks the copies.
+ */
+export const PER_PERSON = 2;
+export const PER_SERVER = 4;
+
+export class Gate {
+  private readonly held = new Map<string, number>();
+  private all = 0;
+  private readonly waiting: { who: string; go: (done: () => void) => void }[] = [];
+
+  free(who: string): boolean {
+    return this.all < PER_SERVER && (this.held.get(who) ?? 0) < PER_PERSON;
+  }
+
+  /** A place now: what gives it back, or null when there is none. */
+  take(who: string): (() => void) | null {
+    if (!this.free(who)) return null;
+    this.all++;
+    this.held.set(who, (this.held.get(who) ?? 0) + 1);
+    let back = false;
+    return () => {
+      if (back) return;
+      back = true;
+      this.all--;
+      const left = (this.held.get(who) ?? 1) - 1;
+      if (left > 0) this.held.set(who, left);
+      else this.held.delete(who);
+      // The longest waiting of those who may go now
+      const next = this.waiting.findIndex((one) => this.free(one.who));
+      if (next < 0) return;
+      const [one] = this.waiting.splice(next, 1);
+      one.go(this.take(one.who)!);
+    };
+  }
+
+  /** A place in turn. */
+  wait(who: string): Promise<() => void> {
+    const now = this.take(who);
+    if (now) return Promise.resolve(now);
+    return new Promise((go) => this.waiting.push({ who, go }));
+  }
+}
+
+/** Copies being read for their list, and downloads being sent. */
+export const readings = new Gate();
+export const downloads = new Gate();
+
 const indexes = new Map<string, { botId: string; index: Promise<CopyIndex>; count: number }>();
 
 /** The list of one copy, read once and kept in memory; asked again while it is being read, the same reading is waited for. */
-function indexOf(botId: string, copy: Pick<Copy, 'key' | 'version'>): Promise<CopyIndex> {
+function indexOf(botId: string, copy: Pick<Copy, 'key' | 'version'>, who: string): Promise<CopyIndex> {
   const name = `${copy.key}@${copy.version}`;
   const held = indexes.get(name);
   if (held) {
@@ -189,12 +242,25 @@ function indexOf(botId: string, copy: Pick<Copy, 'key' | 'version'>): Promise<Co
   for (const [key, value] of indexes) if (value.botId === botId) indexes.delete(key);
   const made = { botId, count: 0, index: Promise.resolve(null as unknown as CopyIndex) };
   made.index = (async () => {
-    const opened = await source.open(copy.key);
-    if (opened.version !== copy.version) {
-      opened.stream.destroy();
-      throw new CopyChanged();
+    const done = await readings.wait(who);
+    let index: CopyIndex;
+    try {
+      const opened = await source.open(copy.key);
+      if (opened.version !== copy.version) {
+        opened.stream.destroy();
+        throw new CopyChanged();
+      }
+      // A reading that never ends would keep its place for good: it is given as long as a download waits for one
+      const late = setTimeout(() => opened.stream.destroy(new Error('Reading the copy took too long')), READ_MAX_MS);
+      late.unref?.();
+      try {
+        index = await indexCopy(opened.stream);
+      } finally {
+        clearTimeout(late);
+      }
+    } finally {
+      done();
     }
-    const index = await indexCopy(opened.stream);
     made.count = index.files.size;
     let kept = 0;
     for (const value of indexes.values()) kept += value.count;
@@ -213,6 +279,9 @@ function indexOf(botId: string, copy: Pick<Copy, 'key' | 'version'>): Promise<Co
   return made.index;
 }
 
+/** The longest one reading of a copy takes, and the longest a download waits for one. */
+export const READ_MAX_MS = 10 * 60_000;
+
 /** The copy was replaced between being looked up and being opened: looked up again. */
 class CopyChanged extends Error {}
 
@@ -221,8 +290,8 @@ export type Read = { state: 'none' } | { state: 'preparing'; savedAt: Date } | {
 /** How long an answer waits for a copy to be read before it says "preparing" (well inside the 60 s a proxy commonly allows a request, nginx `proxy_read_timeout`). */
 export const WAIT_MS = 15_000;
 
-/** The newest copy of this Brick's files and what may be shown of it. */
-export async function readCopy(botId: string, waitMs: number = WAIT_MS): Promise<Read> {
+/** The newest copy of this Brick's files and what may be shown of it, read for `who` (their turn is waited for). */
+export async function readCopy(botId: string, waitMs: number = WAIT_MS, who: string = botId): Promise<Read> {
   for (let attempt = 0; ; attempt++) {
     const copy = await source.latest(botId);
     if (!copy) return { state: 'none' };
@@ -232,7 +301,7 @@ export async function readCopy(botId: string, waitMs: number = WAIT_MS): Promise
       timer.unref?.();
     });
     try {
-      const index = await Promise.race([indexOf(botId, copy), late]);
+      const index = await Promise.race([indexOf(botId, copy, who), late]);
       return index ? { state: 'ready', copy, index } : { state: 'preparing', savedAt: copy.savedAt };
     } catch (error) {
       if (!(error instanceof CopyChanged) || attempt >= 2) throw error;
@@ -366,9 +435,9 @@ export function zipStream(copy: Copy, files: IndexedFile[], folder: string): Rea
   const zip = new ZipStream(out);
   const top = folder ? folder.slice(0, folder.lastIndexOf('/') + 1).length : 0;
   const taken = new Set<string>();
-  /** A backslash is a folder to some unzip tools: it is not let through as one. */
+  /** A backslash is a folder to some unzip tools, and a colon names a drive on Windows: neither is let through as one. */
   const inside = (path: string): string => {
-    const plain = path.slice(top).replace(/\\/g, '_');
+    const plain = path.slice(top).replace(/[\\:]/g, '_');
     let name = plain;
     for (let times = 2; taken.has(name); times++) name = `${plain} (${times})`;
     taken.add(name);
@@ -386,6 +455,8 @@ export function zipStream(copy: Copy, files: IndexedFile[], folder: string): Rea
       }
       const opened = await source.open(copy.key);
       const read = entriesOf(opened.stream);
+      // A download that was stopped stops the reading too
+      out.once('close', read.stop);
       try {
         if (opened.version !== copy.version) throw new Error('The saved copy changed');
         let entry = -1;
@@ -399,6 +470,7 @@ export function zipStream(copy: Copy, files: IndexedFile[], folder: string): Rea
         }
         if (wanted.size > 0) throw new Error('A file is not in the saved copy');
       } finally {
+        out.off('close', read.stop);
         read.stop();
       }
       left = later;
@@ -412,8 +484,26 @@ export function zipStream(copy: Copy, files: IndexedFile[], folder: string): Rea
   return out;
 }
 
+/** How long a download may move nothing before it is stopped: nginx's default between two writes to a client (`proxy_send_timeout`). */
+export const STALL_MS = 60_000;
+
+/** A download's bytes for the response, stopped (and its place given back) when nobody takes any of them for `stallMs`. */
+export function untilStalled(stream: Readable, stallMs: number = STALL_MS): ReadableStream<Uint8Array> {
+  const timer = setTimeout(() => stream.destroy(new Error('The download stopped moving')), stallMs);
+  timer.unref?.();
+  stream.once('close', () => clearTimeout(timer));
+  return (Readable.toWeb(stream) as ReadableStream<Uint8Array>).pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(piece, out) {
+        timer.refresh();
+        out.enqueue(piece);
+      },
+    }),
+  );
+}
+
 /**
- * How long a download's ticket works: five minutes, as long as GitHub's own download links for a repository's archive
+ * How long a download's ticket can be used: five minutes, as long as GitHub's own download links for a repository's archive
  * (docs.github.com, "Download a repository archive": the redirect URL expires after five minutes).
  */
 export const TICKET_LIFE_MS = 5 * 60 * 1000;
@@ -428,9 +518,13 @@ export interface Ticket {
 
 const sign = (body: string) => createHmac('sha256', derivedKey(PURPOSE)).update(body).digest('base64url');
 
-/** A ticket for one download of one person: the browser hands it back to fetch the bytes itself, without their sign-in in an address. */
+/**
+ * A ticket for one download of one person: the browser hands it back to fetch the bytes itself, without their sign-in in an address. A server
+ * takes each ticket once (`spendTicket`); it keeps that in memory, so another server would take it once too, within the same five minutes.
+ */
 export function mintTicket(ticket: Ticket, now: number = Date.now()): string {
-  const body = Buffer.from(JSON.stringify([ticket.botId, ticket.userId, ticket.kind, ticket.path, now + TICKET_LIFE_MS])).toString('base64url');
+  // The last part makes two tickets for the same thing two tickets
+  const body = Buffer.from(JSON.stringify([ticket.botId, ticket.userId, ticket.kind, ticket.path, now + TICKET_LIFE_MS, randomBytes(9).toString('base64url')])).toString('base64url');
   return `${body}.${sign(body)}`;
 }
 
@@ -444,4 +538,18 @@ export function readTicket(value: unknown, now: number = Date.now()): Ticket | n
   const [botId, userId, kind, path, expires] = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as [string, string, DownloadKind, string, number];
   if (expires < now || (kind !== 'file' && kind !== 'folder')) return null;
   return { botId, userId, kind, path };
+}
+
+/** Tickets already used here, and when each runs out (they are added in about that order). */
+const spent = new Map<string, number>();
+
+/** Uses a ticket that `readTicket` accepted: false when this server has used it already. */
+export function spendTicket(value: string, now: number = Date.now()): boolean {
+  for (const [ticket, until] of spent) {
+    if (until >= now) break;
+    spent.delete(ticket);
+  }
+  if (spent.has(value)) return false;
+  spent.set(value, now + TICKET_LIFE_MS);
+  return true;
 }

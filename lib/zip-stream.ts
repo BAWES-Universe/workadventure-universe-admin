@@ -24,9 +24,9 @@ interface Kept {
   big: boolean;
 }
 
-/** MS-DOS date and time, which is what a zip holds: from 1980 on. */
+/** MS-DOS date and time, which is what a zip holds: from 1980 to 2107. */
 function dosTime(seconds: number): { time: number; date: number } {
-  const at = new Date(Math.max(seconds * 1000, Date.UTC(1980, 0, 1)));
+  const at = new Date(Math.min(Math.max(seconds * 1000, Date.UTC(1980, 0, 1)), Date.UTC(2107, 11, 31, 23, 59, 58)));
   return {
     time: (at.getUTCHours() << 11) | (at.getUTCMinutes() << 5) | (at.getUTCSeconds() >> 1),
     date: ((at.getUTCFullYear() - 1980) << 9) | ((at.getUTCMonth() + 1) << 5) | at.getUTCDate(),

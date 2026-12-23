@@ -1,17 +1,20 @@
 /**
- * What is never listed and never downloadable from a Brick computer's files (item 55, approved 23 Dec: "leave out sign-ins and keys").
+ * What is left out of the list and the downloads of a Brick computer's files (item 55, approved 23 Dec: "leave out sign-ins and keys").
  * Pure: paths and bytes in, yes or no out. Three layers, because none is enough alone:
  *
  *  1. **Where the computer keeps them.** Everything hidden (a name that starts with a dot): the agent's settings and keys (`.hermes`), the browser's
  *     profile with its sign-ins (`.config`), the job keys (`.universe`), `.ssh`, `.aws`, `.netrc`, `.git-credentials`, `.env`, `.git`.
  *  2. **What they are called.** Key files, cookie and password stores, credential files, and a browser profile wherever it was put.
- *  3. **What is in them.** A private key, a service's key or token, a signed-in cookie, or a written-down password, under any name.
+ *  3. **What is in them.** A private key, a service's key or token, a signed-in cookie, or a written-down password, under any name. A tar, a zip
+ *     and a gzip file are known by their first bytes and opened; one of these that cannot be checked is left out.
  *
- * What this cannot see, said plainly: a secret inside a packed or locked format it does not open (7z, rar, xz, a locked zip, an office document, a
- * picture or a PDF of a password), and a random string with nothing about it that says it is a key.
+ * What this cannot see, said plainly: a secret inside a format it does not open (7z, rar, bzip2, xz, zstd, the text of a PDF or a picture), one
+ * written in words this does not know, and a random string with nothing about it that says it is a key. So the screen tells the person to check a
+ * file before they share it.
  */
-import { createGunzip } from 'node:zlib';
-import { readTar } from '@/lib/tar-reader';
+import { promisify } from 'node:util';
+import { createGunzip, inflateRaw } from 'node:zlib';
+import { looksLikeTar, readTar } from '@/lib/tar-reader';
 
 /** Folders that are built again by their tools and are never the person's own files: left out, as the list of files already does. */
 const REBUILT = new Set(['node_modules', '__pycache__']);
@@ -110,7 +113,8 @@ const KEY_SHAPES: readonly RegExp[] = [
   new RegExp(String.raw`\b1\/\/0${WITH_DIGIT}[0-9A-Za-z_-]{30,}`),
   /\bnpm_[A-Za-z0-9]{36}/,
   /\bSG\.[A-Za-z0-9_-]{20,100}\.[A-Za-z0-9_-]{30}/,
-  /\beyJ[A-Za-z0-9_-]{10,1000}\.eyJ[A-Za-z0-9_-]{6,3000}\.[A-Za-z0-9_-]{10}/,
+  // Only at the start of a run of token characters: a long run of "eyJ-eyJ-" is then looked at once, not once for each
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,1000}\.eyJ[A-Za-z0-9_-]{6,3000}\.[A-Za-z0-9_-]{10}/,
   /\bcjt_[A-Za-z0-9_-]{16,}/,
   /\bglpat-[A-Za-z0-9_-]{20,}/,
   new RegExp(String.raw`\bhf_${WITH_DIGIT}[A-Za-z0-9]{30,}`),
@@ -127,8 +131,61 @@ const ADDRESS_LOGIN = /\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s/@:"'<>]{1,100}:(?=[^\s/
 /** In settings, notes and tables (not in program code, where the same words are ordinary) a password or key written as a value. */
 const WRITTEN_IN = /\.(json|ya?ml|toml|ini|cfg|conf|properties|txt|md|csv|tsv|env|sh|log|xml)$|^[^.]*$/i;
 const WRITTEN_SECRET =
-  /(?:password|passwd|passphrase|client[_-]?secret|secret[_-]?key|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|token|\bpwd)["']?[ \t]*[:=][ \t]*["']?([^\s"',;)(\]}{<>]{8,200})/gi;
+  /(?:password|passwd|passphrase|client[_-]?secret|secret[_-]?key|secret|api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|token|\bpwd)["']?[ \t]*[:=][ \t]*["']?([^\s"',;)(\]}{<>]{8,200})/gi;
+/** In program code, and anywhere else, a password or key written out as a quoted value: `apiKey: "…"`, `PASSWORD = '…'`, `password: str = "…"`. */
+const QUOTED_SECRET =
+  /(?:password|passwd|passphrase|(?<![a-z])pwd|client[_-]?secret|secret[_-]?key|secret|api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|token)["'`]?\]?[ \t]{0,8}(?::[ \t]{0,8}[A-Za-z_][\w.[\]]{0,40}[ \t]{0,8})?(?:===?|!==?|=>|:=|=|:)[ \t]{0,8}["'`]([^"'`\s]{8,200})["'`]/gi;
 const PLACEHOLDER = /x{3,}|\*{3,}|\.{3,}|your|example|change[_-]?me|placeholder|dummy|redacted|^\$|^env\.|^process\./i;
+
+/** Notes and settings, where a password needs no digit to be one. Not JSON: an app keeps the words of its screens there. */
+const NOTES_OR_SETTINGS = /\.(txt|md|markdown|text|rtf|org|ya?ml|toml|ini|cfg|conf|properties|env)$|^[^.]*$/i;
+/** `Password: …`, `pwd = …` */
+const NAMED_PASSWORD = /(?<![a-z])(?:pass(?:word|wd|code|phrase)|pwd)[*_"'`]{0,4}[ \t]{0,8}(?::=?|=|：)[ \t]{0,8}[*_"'`]{0,4}[ \t]{0,8}([^\s*"'`]{4,200})/giu;
+/** `The password is …`, `the password for the office wifi is …` */
+const SAID_PASSWORD =
+  /(?<![a-z])(?:pass(?:word|wd|code|phrase)|pwd)(?:[ \t]{1,8}(?:for|to|of|on)(?:[ \t]{1,8}[^\s:=]{1,30}){1,4}?)?[ \t]{1,8}is[ \t]{0,8}:?[ \t]{0,8}[*_"'`]{0,4}[ \t]{0,8}([^\s*"'`]{4,200})/giu;
+/** The same in Arabic: كلمة المرور، كلمة السر، الرقم السري، followed by a colon or by هي / هو. */
+const ARABIC_PASSWORD =
+  /(?:كلم[ةه][ \t]{1,4}(?:ال)?(?:مرور|سر)|الرقم[ \t]{1,4}السري|الباسورد)[*_]{0,4}(?:[ \t]{1,8}[^\s:=：]{1,30}){0,4}?(?:[ \t]{0,8}[:=：]|[ \t]{1,8}(?:هي|هو))[ \t]{0,8}[*_"'`]{0,4}[ \t]{0,8}([^\s*"'`]{4,200})/gu;
+/** Words that follow "password" in a sentence about passwords, and are not one. */
+const NOT_A_PASSWORD = new Set(
+  (
+    'required optional string text type field hidden empty none null true false here same below above saved stored hashed encrypted protected needed ' +
+    'incorrect wrong invalid correct valid reset forgot forgotten change changed update updated enter leave must should minimum maximum least ' +
+    'case sensitive secure strong weak missing expired shared sent kept what that this with from when where will have been your their ' +
+    'مطلوبة مطلوب خاطئة صحيحة مخفية اختيارية محفوظة التي الخاصة'
+  ).split(' '),
+);
+
+/** Whether this whole value, written where a password goes, reads as one. A plain word said in a sentence counts only when the sentence ends on it. */
+function looksLikePassword(value: string, ends: boolean, said: boolean): boolean {
+  const word = value.replace(/[.,;:!?،؛؟]+$/u, '');
+  if ([...word].length < 4 || PLACEHOLDER.test(word) || NOT_A_PASSWORD.has(word.toLowerCase())) return false;
+  // Code and markup, not a value: `<password>`, `request.body.password`, `z.string()`
+  if (/^[<[({$%#|>\\/-]|[()[\]{}<>]/.test(word) || /^[A-Za-z_]+(\.[A-Za-z_]+)+$/.test(word)) return false;
+  return /[\p{N}!@#$%^&*+=~]/u.test(word) || !said || ends || word !== value;
+}
+
+/** A password written down in notes or settings. `final` says no more of the file follows, so a word at the end of `text` is whole. */
+function notedPassword(text: string, final: boolean): boolean {
+  for (const [shape, said] of [
+    [NAMED_PASSWORD, false],
+    [SAID_PASSWORD, true],
+    [ARABIC_PASSWORD, true],
+  ] as const) {
+    for (const found of text.matchAll(shape)) {
+      const end = found.index + found[0].length;
+      // Cut off by the edge of a piece: it is looked at again, whole, with the next one
+      if (end === text.length && !final) continue;
+      const after = text.slice(end, end + 9);
+      const ends = /^[*_"'`]{0,4}[ \t]{0,4}[\r\n.,;!?)،؛؟]/u.test(after) || (final && /^[*_"'`]{0,4}[ \t]{0,4}$/u.test(after));
+      // Only the Arabic colon form is a label; هي and هو make it a sentence
+      const sentence = shape === ARABIC_PASSWORD ? /[ \t](هي|هو)[ \t]/u.test(found[0]) : said;
+      if (looksLikePassword(found[1], ends, sentence)) return true;
+    }
+  }
+  return false;
+}
 
 function writtenSecret(text: string): boolean {
   for (const found of text.matchAll(WRITTEN_SECRET)) {
@@ -138,16 +195,30 @@ function writtenSecret(text: string): boolean {
   return false;
 }
 
-/** True when the text holds a key, a token, a signed-in cookie, or (in a settings or notes file called `name`) a written-down password. */
-export function textHoldsSecret(text: string, name: string): boolean {
+function quotedSecret(text: string): boolean {
+  for (const found of text.matchAll(QUOTED_SECRET)) {
+    const value = found[1];
+    // An address or a path, and a value still to be filled in, are not secrets (a login inside an address is found on its own)
+    if (/^([<{[%]|\.{0,2}\/|https?:\/\/)/.test(value)) continue;
+    if (/\p{L}/u.test(value) && /[\d!@^&*+~]/.test(value) && !PLACEHOLDER.test(value)) return true;
+  }
+  return false;
+}
+
+/** True when the text holds a key, a token, a signed-in cookie, or a password or key written out in a file called `name`. */
+export function textHoldsSecret(text: string, name: string, final = true): boolean {
   if (MAYBE.test(text) && (KEY_SHAPES.some((shape) => shape.test(text)) || ADDRESS_LOGIN.test(text))) return true;
-  return WRITTEN_IN.test(name) && writtenSecret(text);
+  if (quotedSecret(text)) return true;
+  if (WRITTEN_IN.test(name) && writtenSecret(text)) return true;
+  return NOTES_OR_SETTINGS.test(name) && notedPassword(text, final);
 }
 
 /** A cookie or saved-password database under another name. */
 const BROWSER_TABLES = /CREATE TABLE ["'`]?(cookies|moz_cookies|logins|moz_logins)\b/i;
 /** How much of one piece is carried into the next, so nothing is missed at the seam: longer than any shape above. */
 const SEAM = 4096;
+/** How much is looked at in one go, so one big piece never holds the server up for long. */
+const STEP = 64 * 1024;
 
 /** How much of a file's start says what kind of file it is. */
 const HEAD = 512;
@@ -158,133 +229,323 @@ export class ContentScan {
   private head = '';
   private database = false;
   private passwordTable = false;
-  /** UTF-16 text (some Windows tools export it): its zero bytes are dropped, so the same shapes are found. */
-  private wide = false;
+  /** UTF-16 text (some Windows tools export it), read as such. */
+  private wide: TextDecoder | null = null;
   found = false;
-  constructor(private readonly name: string) {}
+  /** `words` false for a packed file's own bytes: keys are looked for in them, written passwords in what is unpacked from it. */
+  constructor(
+    private readonly name: string,
+    private readonly words = true,
+  ) {}
 
   push(piece: Buffer): void {
-    if (this.found || piece.length === 0) return;
+    for (let at = 0; at < piece.length && !this.found; at += STEP) this.look(piece.subarray(at, at + STEP));
+  }
+
+  private look(piece: Buffer): void {
     if (this.head.length < HEAD) {
+      const first = this.head.length === 0;
       this.head = (this.head + piece.toString('latin1', 0, HEAD)).slice(0, HEAD);
       this.database = this.head.startsWith('SQLite format 3\u0000');
-      this.wide = this.head.startsWith('\u00ff\u00fe') || this.head.startsWith('\u00fe\u00ff');
+      if (first && (this.head.startsWith('\u00ff\u00fe') || this.head.startsWith('\u00fe\u00ff'))) this.wide = new TextDecoder(this.head[0] === '\u00ff' ? 'utf-16le' : 'utf-16be');
       // A password export: a table whose first line names a user and a password
-      const first = (this.wide ? this.head.replace(/\u0000/g, '') : this.head).split('\n')[0].toLowerCase();
-      this.passwordTable = /\.(csv|tsv)$/i.test(this.name) && /(user|login|email)/.test(first) && first.includes('password');
+      const line = (this.wide ? this.head.replace(/\u0000/g, '') : this.head).split('\n')[0].toLowerCase();
+      this.passwordTable = /\.(csv|tsv)$/i.test(this.name) && /(user|login|email)/.test(line) && line.includes('password');
     }
     // latin1: one character for one byte, so a key in the middle of other bytes is still the same characters
-    let added = piece.toString('latin1');
-    if (this.wide) added = added.replace(/\u0000/g, '');
-    const text = this.carry + added;
-    if (this.passwordTable || (this.database && BROWSER_TABLES.test(text)) || textHoldsSecret(text, this.name)) this.found = true;
+    const text = this.carry + (this.wide ? this.wide.decode(piece, { stream: true }) : piece.toString('latin1'));
+    if (this.passwordTable || (this.database && BROWSER_TABLES.test(text)) || this.holds(text, false)) this.found = true;
     this.carry = text.slice(-SEAM);
   }
-}
 
-/** The names in a zip's own directory (they are never compressed). */
-class ZipNames {
-  private carry = Buffer.alloc(0);
-  found = false;
+  private holds(text: string, final: boolean): boolean {
+    if (!this.words) return MAYBE.test(text) && (KEY_SHAPES.some((shape) => shape.test(text)) || ADDRESS_LOGIN.test(text));
+    // Arabic is read as UTF-8; the shapes of keys are plain ASCII either way
+    const read = this.wide || !NOTES_OR_SETTINGS.test(this.name) ? text : Buffer.from(text, 'latin1').toString('utf8');
+    return textHoldsSecret(read, this.name, final);
+  }
 
-  push(piece: Buffer): void {
-    if (this.found) return;
-    const data = Buffer.concat([this.carry, piece]);
-    for (let at = data.indexOf('PK\u0001\u0002'); at >= 0 && at + 46 <= data.length; at = data.indexOf('PK\u0001\u0002', at + 4)) {
-      const length = data.readUInt16LE(at + 28);
-      if (at + 46 + length > data.length) break;
-      if (secretInsidePack(data.toString('utf8', at + 46, at + 46 + length))) {
-        this.found = true;
-        return;
-      }
-    }
-    this.carry = Buffer.from(data.subarray(Math.max(0, data.length - SEAM)));
+  /** No more of the file follows. */
+  end(): boolean {
+    if (!this.found && this.holds(this.carry, true)) this.found = true;
+    return this.found;
   }
 }
 
 /**
- * How far a packed file may swell and still be opened: 100 times its size, once past 100 KiB (Apache POI's guard against packed bombs,
- * `ZipSecureFile` MIN_INFLATE_RATIO 0.01 and GRACE_ENTRY_SIZE). Past it, what is in it cannot be checked, so the file is not shown.
+ * How far a packed file is opened to be checked. Past any of these, what is in it cannot be checked, so the file is left out. The sizes and depth
+ * are ClamAV's own defaults (`clamd.conf`: MaxFileSize 100M, MaxScanSize 400M, MaxRecursion 17); the swelling is Apache POI's guard against packed
+ * bombs (`ZipSecureFile`: MIN_INFLATE_RATIO 0.01, so 100 times, once past a GRACE_ENTRY_SIZE of 100 KiB).
  */
+const HELD_MAX = 100 * 1024 * 1024;
+const UNPACKED_MAX = 400 * 1024 * 1024;
+const DEPTH_MAX = 17;
 const SWELL_MAX = 100;
 const SWELL_GRACE = 100 * 1024;
 
-/** A gzip file is opened as it streams, and what is in it is looked at: the files of a tar, or the one file it is. */
-class GzipScan {
-  private readonly gunzip = createGunzip();
-  private readonly done: Promise<boolean>;
-  private packed = 0;
-  private opened = 0;
-  private swollen = false;
-  constructor(name: string) {
-    this.done = this.look(name).catch(() => this.swollen);
-    this.gunzip.on('error', () => undefined);
-  }
+/** What one file's packs have used so far. */
+interface Budget {
+  /** Bytes of zips held in memory right now. */
+  held: number;
+  /** Bytes unpacked in all. */
+  unpacked: number;
+}
 
-  private async *unpacked(): AsyncGenerator<Buffer> {
-    for await (const piece of this.gunzip) {
-      this.opened += (piece as Buffer).length;
-      if (this.opened > SWELL_GRACE && this.opened > this.packed * SWELL_MAX) {
-        this.swollen = true;
-        throw new Error('swells too far');
-      }
-      yield piece as Buffer;
+class CannotCheck extends Error {}
+
+function spend(budget: Budget, unpacked: number, size: number, packed: number): void {
+  budget.unpacked += unpacked;
+  if (budget.unpacked > UNPACKED_MAX || (size > SWELL_GRACE && size > packed * SWELL_MAX)) throw new CannotCheck();
+}
+
+type Bytes = AsyncIterator<Buffer>;
+
+const inflate = promisify(inflateRaw);
+
+interface ZipEntry {
+  /** As the zip's directory has it, and as the file's own header has it. */
+  names: [string, string];
+  at: number;
+  method: number;
+  /** Its sizes follow its bytes. */
+  described: boolean;
+  start: number;
+  packed: number;
+  size: number;
+}
+
+/**
+ * The entries of a zip (PKWARE APPNOTE 6.3), or null when it is not one whose every byte is accounted for: damaged, locked, packed some other way,
+ * or carrying bytes its directory does not name.
+ */
+function zipEntries(zip: Buffer): ZipEntry[] | null {
+  let end = -1;
+  for (let at = zip.length - 22; at >= 0 && at >= zip.length - 22 - 0xffff; at--) {
+    if (zip.readUInt32LE(at) === 0x06054b50 && at + 22 + zip.readUInt16LE(at + 20) === zip.length) {
+      end = at;
+      break;
     }
   }
-
-  private async look(name: string): Promise<boolean> {
-    if (/\.(tar\.gz|tgz|tar\.gzip)$/i.test(name)) {
-      for await (const entry of readTar(this.unpacked())) {
-        if (secretInsidePack(entry.name)) return true;
-        const scan = new ContentScan(entry.name);
-        for await (const piece of entry.content()) scan.push(piece);
-        if (scan.found) return true;
-      }
-      return false;
-    }
-    const scan = new ContentScan(name.replace(/\.gz$/i, ''));
-    for await (const piece of this.unpacked()) scan.push(piece);
-    return scan.found;
+  if (end < 0) return null;
+  let count = zip.readUInt16LE(end + 10);
+  let length = zip.readUInt32LE(end + 12);
+  let from = zip.readUInt32LE(end + 16);
+  let after = end;
+  if (end >= 20 && zip.readUInt32LE(end - 20) === 0x07064b50) {
+    after = Number(zip.readBigUInt64LE(end - 12));
+    if (after + 56 > end || zip.readUInt32LE(after) !== 0x06064b50) return null;
+    count = Number(zip.readBigUInt64LE(after + 32));
+    length = Number(zip.readBigUInt64LE(after + 40));
+    from = Number(zip.readBigUInt64LE(after + 48));
   }
-
-  async push(piece: Buffer): Promise<void> {
-    if (this.gunzip.destroyed || this.gunzip.writableEnded) return;
-    this.packed += piece.length;
-    if (!this.gunzip.write(piece)) {
-      await Promise.race([new Promise<void>((resolve) => this.gunzip.once('drain', resolve)), this.done]);
+  if (from + length !== after) return null;
+  const entries: ZipEntry[] = [];
+  let at = from;
+  for (let index = 0; index < count; index++) {
+    if (at + 46 > after || zip.readUInt32LE(at) !== 0x02014b50) return null;
+    const flags = zip.readUInt16LE(at + 8);
+    const method = zip.readUInt16LE(at + 10);
+    let packed = zip.readUInt32LE(at + 20);
+    let size = zip.readUInt32LE(at + 24);
+    const nameLength = zip.readUInt16LE(at + 28);
+    const extraLength = zip.readUInt16LE(at + 30);
+    let offset = zip.readUInt32LE(at + 42);
+    const next = at + 46 + nameLength + extraLength + zip.readUInt16LE(at + 32);
+    if (next > after) return null;
+    // Zip64: the values too big for their fields, in this order
+    for (let extra = at + 46 + nameLength; extra + 4 <= at + 46 + nameLength + extraLength; extra += 4 + zip.readUInt16LE(extra + 2)) {
+      if (zip.readUInt16LE(extra) !== 1) continue;
+      let value = extra + 4;
+      const wide = () => {
+        const read = Number(zip.readBigUInt64LE(value));
+        value += 8;
+        return read;
+      };
+      if (size === 0xffffffff) size = wide();
+      if (packed === 0xffffffff) packed = wide();
+      if (offset === 0xffffffff) offset = wide();
+      break;
     }
+    // Bit 0: locked with a password. 0 is stored, 8 is deflate
+    if (flags & 1 || (method !== 0 && method !== 8)) return null;
+    if (offset + 30 > from || zip.readUInt32LE(offset) !== 0x04034b50) return null;
+    const localName = zip.readUInt16LE(offset + 26);
+    const start = offset + 30 + localName + zip.readUInt16LE(offset + 28);
+    if (start + packed > from) return null;
+    entries.push({
+      names: [zip.toString('utf8', at + 46, at + 46 + nameLength), zip.toString('utf8', offset + 30, offset + 30 + localName)],
+      at: offset,
+      method,
+      described: !!(flags & 8),
+      start,
+      packed,
+      size,
+    });
+    at = next;
   }
+  if (at !== after) return null;
+  // Entry follows entry from the first byte to the directory: nothing sits between them that the directory does not name
+  let reached = 0;
+  let described = false;
+  for (const entry of [...entries].sort((a, b) => a.at - b.at)) {
+    const gap = entry.at - reached;
+    if (gap < 0 || gap > (described ? 24 : 0)) return null;
+    reached = entry.start + entry.packed;
+    described = entry.described;
+  }
+  const rest = from - reached;
+  // An Android app's signing block sits there
+  const signed = rest >= 16 && zip.toString('latin1', from - 16, from) === 'APK Sig Block 42';
+  return rest <= (described ? 24 : 0) || signed ? entries : null;
+}
 
-  async end(): Promise<boolean> {
-    if (!this.gunzip.destroyed && !this.gunzip.writableEnded) this.gunzip.end();
-    const found = await this.done;
-    this.gunzip.destroy();
-    return found;
+const one = (data: Buffer): Bytes =>
+  (async function* () {
+    yield data;
+  })();
+
+async function zipRefused(bytes: Bytes, depth: number, budget: Budget): Promise<boolean> {
+  const pieces: Buffer[] = [];
+  let length = 0;
+  try {
+    for (let next = await bytes.next(); !next.done; next = await bytes.next()) {
+      length += next.value.length;
+      budget.held += next.value.length;
+      if (budget.held > HELD_MAX) throw new CannotCheck();
+      pieces.push(next.value);
+    }
+    const zip = Buffer.concat(pieces);
+    const entries = zipEntries(zip);
+    if (!entries) throw new CannotCheck();
+    for (const entry of entries) {
+      if (entry.names.some(secretInsidePack)) return true;
+      if (entry.size > HELD_MAX) throw new CannotCheck();
+      spend(budget, entry.size, entry.size, entry.packed);
+      const stored = zip.subarray(entry.start, entry.start + entry.packed);
+      const data = entry.method === 0 ? stored : await inflate(stored, { maxOutputLength: Math.max(1, entry.size) });
+      if (data.length !== entry.size) throw new CannotCheck();
+      if (await refused(baseName(entry.names[0]), one(data), depth + 1, budget)) return true;
+    }
+    return false;
+  } finally {
+    budget.held -= length;
   }
 }
 
-/** Whether the bytes of one file (its path from home, and its content as it streams) say it must not be listed or downloaded. Reads the content whole. */
-export async function contentHoldsSecret(path: string, content: AsyncIterable<Buffer>): Promise<boolean> {
-  const name = path.slice(path.lastIndexOf('/') + 1);
-  const scan = new ContentScan(name);
-  const zip = /\.(zip|jar|apk|war|ipa|xpi|crx|whl)$/i.test(name) ? new ZipNames() : null;
-  const gzip = /\.(gz|tgz|gzip)$/i.test(name) ? new GzipScan(name) : null;
-  // A .key file is a key, unless it is a Keynote presentation, which is a zip
-  const keyName = /\.key$/i.test(name);
-  let zipStart = false;
-  let seen = false;
-  try {
-    for await (const piece of content) {
-      if (!seen && piece.length > 0) {
-        seen = true;
-        zipStart = piece.subarray(0, 4).toString('latin1') === 'PK\u0003\u0004';
-      }
-      scan.push(piece);
-      zip?.push(piece);
-      if (gzip) await gzip.push(piece);
+async function gzipRefused(name: string, bytes: Bytes, depth: number, budget: Budget): Promise<boolean> {
+  const gunzip = createGunzip();
+  gunzip.on('error', () => undefined);
+  let packed = 0;
+  let opened = 0;
+  let over = false;
+  /** Room in the unpacker, or the end of it. */
+  const room = () =>
+    new Promise<void>((resolve) => {
+      const go = () => {
+        gunzip.off('drain', go);
+        gunzip.off('close', go);
+        resolve();
+      };
+      gunzip.on('drain', go);
+      gunzip.on('close', go);
+    });
+  // Fed by hand, so that nothing is still being read from the file when this returns
+  const fed = (async () => {
+    while (!over && !gunzip.destroyed) {
+      const next = await bytes.next();
+      if (next.done) break;
+      packed += next.value.length;
+      if (!over && !gunzip.destroyed && !gunzip.write(next.value)) await room();
     }
+    if (!gunzip.destroyed) gunzip.end();
+  })();
+  fed.catch((error: Error) => gunzip.destroy(error));
+  const unpacked = (async function* () {
+    for await (const piece of gunzip) {
+      opened += (piece as Buffer).length;
+      spend(budget, (piece as Buffer).length, opened, packed);
+      yield piece as Buffer;
+    }
+  })();
+  try {
+    return await refused(name.replace(/\.tgz$/i, '.tar').replace(/\.(gz|gzip)$/i, ''), unpacked, depth + 1, budget);
   } finally {
-    if (gzip && (await gzip.end())) scan.found = true;
+    over = true;
+    gunzip.destroy();
+    await fed.catch(() => undefined);
   }
-  return scan.found || !!zip?.found || (keyName && !zipStart);
+}
+
+async function tarRefused(bytes: Bytes, depth: number, budget: Budget): Promise<boolean> {
+  for await (const entry of readTar({ [Symbol.asyncIterator]: () => bytes })) {
+    if (secretInsidePack(entry.name)) return true;
+    if (await refused(baseName(entry.name), entry.content(), depth + 1, budget)) return true;
+  }
+  return false;
+}
+
+const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+const ZIP_NAMES = /\.(zip|jar|apk|war|ipa|xpi|crx|whl)$/i;
+
+/** What a file is, by its first bytes. A name that says zip is taken at its word too: some zips carry other bytes before them. */
+function packOf(head: Buffer, name: string): 'zip' | 'gzip' | 'tar' | null {
+  if (head.length === 0) return null;
+  if (head[0] === 0x1f && head[1] === 0x8b) return 'gzip';
+  if (/^PK(\u0003\u0004|\u0005\u0006|\u0007\u0008)/.test(head.toString('latin1', 0, 4))) return 'zip';
+  if (looksLikeTar(head)) return 'tar';
+  return ZIP_NAMES.test(name) ? 'zip' : null;
+}
+
+/** True when this file must be left out: it holds a secret, or it is a packed file that cannot be checked. */
+async function refused(name: string, content: AsyncIterable<Buffer> | Bytes, depth: number, budget: Budget): Promise<boolean> {
+  const source = Symbol.asyncIterator in content ? content[Symbol.asyncIterator]() : content;
+  const first: Buffer[] = [];
+  let length = 0;
+  while (length < HEAD) {
+    const next = await source.next();
+    if (next.done) break;
+    first.push(next.value);
+    length += next.value.length;
+  }
+  const head = Buffer.concat(first);
+  const pack = packOf(head, name);
+  const scan = new ContentScan(name, !pack);
+  /** A failure of the file's own reading, kept apart from a pack that will not open. */
+  let broken: { error: unknown } | null = null;
+  const bytes = (async function* () {
+    if (head.length > 0) {
+      scan.push(head);
+      yield head;
+    }
+    try {
+      for (let next = await source.next(); !next.done; next = await source.next()) {
+        scan.push(next.value);
+        yield next.value;
+      }
+    } catch (error) {
+      broken = { error };
+      throw error;
+    }
+  })();
+  if (pack) {
+    try {
+      if (depth >= DEPTH_MAX) return true;
+      const found = pack === 'zip' ? await zipRefused(bytes, depth, budget) : pack === 'gzip' ? await gzipRefused(name, bytes, depth, budget) : await tarRefused(bytes, depth, budget);
+      if (found) return true;
+    } catch {
+      if (broken) throw (broken as { error: unknown }).error;
+      // Damaged, locked, too big or swelling too far: it cannot be checked
+      return true;
+    }
+    if (broken) throw (broken as { error: unknown }).error;
+  }
+  // What is left of its own bytes
+  for (let next = await bytes.next(); !next.done && !scan.found; next = await bytes.next());
+  // A .key file is a key, unless it is a Keynote presentation, which is a zip
+  return scan.end() || (/\.key$/i.test(name) && pack !== 'zip');
+}
+
+/** Whether the bytes of one file (its path from home, and its content as it streams) say it must be left out of the list and the downloads. */
+export function contentHoldsSecret(path: string, content: AsyncIterable<Buffer>): Promise<boolean> {
+  return refused(baseName(path), content, 0, { held: 0, unpacked: 0 });
 }

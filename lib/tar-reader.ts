@@ -79,8 +79,9 @@ const text = (block: Buffer, from: number, length: number): string => {
   return slice.toString('utf8', 0, end < 0 ? slice.length : end);
 };
 
-/** An octal number, or the base-256 form GNU uses for a big one. */
+/** An octal number, or the base-256 form GNU uses for a big one. A negative one (GNU, a leading 0xff) reads as -1: only dates can be. */
 function number(block: Buffer, from: number, length: number): number {
+  if (block[from] === 0xff) return -1;
   if (block[from] & 0x80) {
     let value = block[from] & 0x7f;
     for (let at = from + 1; at < from + length; at++) value = value * 256 + block[at];
@@ -98,6 +99,30 @@ function checked(block: Buffer): boolean {
   let sum = 0;
   for (let at = 0; at < BLOCK; at++) sum += at >= 148 && at < 156 ? 32 : block[at];
   return sum === said;
+}
+
+/** Whether a file's first block is a tar header: its checksum adds up (ustar, GNU and the older form without their mark). */
+export function looksLikeTar(head: Buffer): boolean {
+  if (head.length < BLOCK || head[0] === 0) return false;
+  try {
+    return checked(head);
+  } catch {
+    return false;
+  }
+}
+
+/** The last second of the year 9999: past it a date cannot be written out. */
+const DATE_MAX = 253402300799;
+
+/** A file's date in seconds since 1970; 0 for one before that, too far ahead or not a number at all. A bad date never stops the reading. */
+function dateOf(said: string | undefined, header: Buffer): number {
+  let seconds = 0;
+  try {
+    seconds = said === undefined ? number(header, 136, 12) : Number(said);
+  } catch {
+    // Not a number: no date
+  }
+  return seconds > 0 && seconds <= DATE_MAX ? Math.floor(seconds) : 0;
 }
 
 /** pax records: "<length> <key>=<value>\n". */
@@ -137,6 +162,7 @@ export async function* readTar(input: AsyncIterable<Buffer | Uint8Array>): Async
     if (!checked(header)) throw new TarBroken('a header does not add up');
     const type = String.fromCharCode(header[156]);
     let size = number(header, 124, 12);
+    if (size < 0) throw new TarBroken('a bad size');
     if (type === 'L') {
       longName = (await body(size)).toString('utf8').replace(/\0+$/, '');
       continue;
@@ -175,7 +201,7 @@ export async function* readTar(input: AsyncIterable<Buffer | Uint8Array>): Async
     let kind: TarKind = sparse ? 'other' : KINDS[type] ?? 'other';
     // Old archives mark a folder only by the slash at the end of its name
     if (kind === 'file' && name.endsWith('/')) kind = 'directory';
-    const mtime = Number(extended.get('mtime') ?? number(header, 136, 12));
+    const mtime = dateOf(extended.get('mtime'), header);
     const linkName = extended.get('linkpath') ?? longLink ?? text(header, 157, 100);
     longName = null;
     longLink = null;
@@ -189,7 +215,7 @@ export async function* readTar(input: AsyncIterable<Buffer | Uint8Array>): Async
       name,
       kind,
       size: kind === 'file' ? size : 0,
-      mtime: Number.isFinite(mtime) && mtime > 0 ? Math.floor(mtime) : 0,
+      mtime,
       linkName,
       content: async function* () {
         if (taken) throw new TarBroken('a file was read twice');

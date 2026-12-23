@@ -22,7 +22,7 @@ import { Readable } from 'node:stream';
 import { openSealedStream, savedCopyKey, sealedInfo } from '@/lib/agent37/saved-copies';
 import { listBrickFiles } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
-import { setCopySourceForTests, mintTicket } from '@/lib/computer-browse';
+import { downloads, setCopySourceForTests, mintTicket } from '@/lib/computer-browse';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { GET as browse } from '@/app/api/bricks/[id]/computer/files/route';
 import { POST as link } from '@/app/api/bricks/[id]/computer/files/link/route';
@@ -184,6 +184,40 @@ run('a Brick computer’s files (real database)', () => {
     expect((await fetchWith(mintTicket({ botId: brickId, userId: people.sara.id, kind: 'file', path: 'notes.md' }, Date.now() - 6 * 60_000))).status).toBe(401);
     // Someone else's ticket for this Brick is no key to it
     expect((await fetchWith(mintTicket({ botId: brickId, userId: people.omar.id, kind: 'file', path: 'notes.md' }))).status).toBe(404);
+  });
+
+  it('takes a ticket once', async () => {
+    const ticket = (await ask('sara', { kind: 'file', path: 'notes.md' })).body.ticket as string;
+    expect((await fetchWith(ticket)).status).toBe(200);
+    expect((await fetchWith(ticket)).status).toBe(401);
+  });
+
+  it('asks a person to wait while as many of their downloads run as it takes, and gives a place back after each', async () => {
+    const waiting = (await ask('sara', { kind: 'file', path: 'notes.md' })).body.ticket as string;
+    const held = [downloads.take(people.sara.id)!, downloads.take(people.sara.id)!];
+    expect((await ask('sara', { kind: 'file', path: 'notes.md' })).body).toEqual({ state: 'preparing' });
+    const busy = await fetchWith(waiting);
+    expect(busy.status).toBe(503);
+    expect(busy.headers.get('retry-after')).toBe('30');
+    held.forEach((done) => done());
+    // Turned away, the ticket is not used up
+    expect((await fetchWith(waiting)).status).toBe(200);
+    for (let at = 0; at < 4; at++) {
+      expect((await fetchWith((await ask('sara', { kind: 'folder', path: '' })).body.ticket)).status).toBe(200);
+      expect((await fetchWith(mintTicket({ botId: brickId, userId: people.sara.id, kind: 'file', path: 'gone.txt' }))).status).toBe(404);
+    }
+    expect(downloads.free(people.sara.id)).toBe(true);
+    // A download the browser drops gives its place back too
+    session.mockResolvedValue(null);
+    for (let at = 0; at < 4; at++) {
+      const ticket = mintTicket({ botId: brickId, userId: people.sara.id, kind: 'folder', path: '' });
+      const request = new NextRequest(`http://localhost/api/bricks/${brickId}/computer/files/download`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ ticket }).toString() });
+      const answer = await download(request, params(brickId));
+      expect(answer.status).toBe(200);
+      await answer.body!.cancel();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(downloads.free(people.sara.id)).toBe(true);
   });
 
   it('stops a ticket the moment the Brick is not theirs, or is deleted', async () => {

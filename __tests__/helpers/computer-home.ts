@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Copy, CopySource } from '@/lib/computer-browse';
 
 /**
@@ -19,7 +19,8 @@ export function writeHome(root: string, files: Record<string, string | Buffer>, 
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, content);
     const at = mtimes[name] ?? 1_760_000_000;
-    fs.utimesSync(full, at, at);
+    // As dates: a bare negative number would be taken as "now"
+    fs.utimesSync(full, new Date(at * 1000), new Date(at * 1000));
   }
 }
 
@@ -113,3 +114,16 @@ export function unzip(zip: Buffer): Record<string, string> {
   const out = JSON.parse(String(done.stdout)) as Record<string, string>;
   return Object.fromEntries(Object.entries(out).map(([name, data]) => [name, Buffer.from(data, 'base64').toString('utf8')]));
 }
+
+/** A real zip made by Python's own writer: names to bytes, deflated or stored. */
+export function zipOf(files: Record<string, string | Buffer>, method: 'deflated' | 'stored' = 'deflated'): Buffer {
+  const script =
+    'import base64,io,json,sys,zipfile\nout=io.BytesIO()\nwith zipfile.ZipFile(out,"w",zipfile.ZIP_STORED if sys.argv[1]=="stored" else zipfile.ZIP_DEFLATED) as z:\n  for n,d in json.load(sys.stdin): z.writestr(n,base64.b64decode(d))\nsys.stdout.buffer.write(out.getvalue())';
+  const input = JSON.stringify(Object.entries(files).map(([name, data]) => [name, Buffer.from(data).toString('base64')]));
+  const done = spawnSync('python3', ['-I', '-c', script, method], { input, maxBuffer: 512 * 1024 * 1024 });
+  if (done.status !== 0) throw new Error(String(done.stderr));
+  return done.stdout;
+}
+
+/** The same tar, not gzipped. */
+export const plainTar = (entries: RawEntry[]): Buffer => gunzipSync(rawTar(entries));

@@ -1,6 +1,9 @@
 import { gzipSync } from 'node:zlib';
 import { contentHoldsSecret, profileFolderOf, shownPath, textHoldsSecret } from '@/lib/computer-file-secrets';
-import { rawTar } from '../helpers/computer-home';
+import { randomBytes } from 'node:crypto';
+import { PassThrough, Readable } from 'node:stream';
+import { ZipStream } from '@/lib/zip-stream';
+import { collect, plainTar, rawTar, zipOf } from '../helpers/computer-home';
 
 const holds = (path: string, content: string | Buffer, pieces = 0) =>
   contentHoldsSecret(
@@ -19,7 +22,7 @@ const GITHUB = ['ghp_', digits.slice(0, 36)].join('');
 const OPENAI = ['sk-', 'proj-', digits].join('');
 const PRIVATE_KEY = `-----BEGIN ${'OPENSSH PRIVATE'} KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END ${'OPENSSH PRIVATE'} KEY-----\n`;
 
-describe('paths that are never shown', () => {
+describe('paths that are left out', () => {
   it.each([
     '.ssh/id_rsa',
     '.hermes/.env',
@@ -112,7 +115,7 @@ describe('paths that are never shown', () => {
   });
 });
 
-describe('contents that are never shown, whatever the file is called', () => {
+describe('contents that are left out, whatever the file is called', () => {
   it.each([
     ['a private key', 'notes.txt', PRIVATE_KEY],
     ['a PuTTY key', 'x.dat', 'PuTTY-User-Key-File-3: ssh-ed25519\n'],
@@ -150,23 +153,116 @@ describe('contents that are never shown, whatever the file is called', () => {
     ['an address with no login', 'a.md', 'see https://example.com:8080/path@2x.png\n'],
     ['a token count', 'usage.json', '{"total_tokens": 123456789, "max_token": 4096}'],
     ['plain notes', 'notes.md', 'Bring the passport. The secret is good flour.\n'],
-    ['a Keynote presentation', 'deck.key', Buffer.from('PK\u0003\u0004 slides')],
+    ['a Keynote presentation', 'deck.key', zipOf({ 'Index/Document.iwa': 'slides' })],
+    ['a guide that talks about passwords', 'guide.md', 'Password: required\nThe password is incorrect? Reset it.\nYour password is kept in the vault.\nPassword: <your password>\npassword: str\nكلمة المرور مطلوبة\nكلمة المرور هي أساس الأمان في كل مكان\n'],
+    ['code with screen words and field names', 'form.tsx', 'const t = { password: "Password", token: "csrf_token", secret: "Enter your secret" };\n<input type="password" autoComplete="current-password">\nif (password === confirm) {}\n'],
+    ['words of an app’s screens', 'es.json', '{"password": "Contraseña"}'],
     ['the word bearer', 'a.txt', 'the bearer of this letter may pass'],
     ['a table of people', 'people.csv', 'name,email,city\na,b@c.d,e\n'],
   ])('keeps %s', async (_what, path, content) => expect(await holds(path, content)).toBe(false));
 
-  it('looks inside a zip’s list of names', async () => {
-    const zipWith = (name: string) => {
-      const head = Buffer.alloc(46);
-      head.writeUInt32LE(0x02014b50, 0);
-      head.writeUInt16LE(Buffer.byteLength(name), 28);
-      return Buffer.concat([Buffer.from('PK\u0003\u0004'), Buffer.alloc(40), head, Buffer.from(name)]);
-    };
+  it.each([
+    ['a password with no digit', 'notes.md', 'Login\nPassword: correcthorse\n'],
+    ['one in bold', 'notes.md', '**Password:** sunflower\n'],
+    ['one said in a sentence', 'notes.txt', 'The password is Sunshine.\n'],
+    ['one said about something', 'todo', 'the password for the office wifi is bluewhale\n'],
+    ['one at the very end', 'a.txt', 'pwd = letmein'],
+    ['one in Arabic with a colon', 'notes.md', 'كلمة المرور: زهرةالربيع\n'],
+    ['one said in Arabic', 'ملاحظات.txt', 'كلمة السر للواي فاي هي bluewhale\n'],
+    ['one in Arabic, in UTF-16', 'out.txt', Buffer.from('\ufeffكلمة المرور: sunflower\n', 'utf16le')],
+    ['one in settings', 'app.yaml', 'db:\n  password: correcthorse\n'],
+    ['a quoted password in code', 'db.py', 'PASSWORD = "Hunter2abc"\n'],
+    ['one with a type', 'db.ts', "const password: string = 'sup3rSecretValue';\n"],
+    ['a quoted key in code', 'client.js', 'const client = new Client({ apiKey: "9f8e7d6c5b4a3928" });\n'],
+    ['one in a map', 'config.php', "<?php return ['password' => 'Tr0ub4dor&3'];\n"],
+    ['one set by key', 'settings.py', 'config["client_secret"] = "s3cr3tv4lue99"\n'],
+    ['one compared in code', 'check.go', 'if pwd == "Hunter2abc" {\n'],
+    ['a quoted access key in code', 'aws.py', 'aws_secret_access_key = "wJalrXUtnF3MI/K7MDENG"\n'],
+    ['one in UTF-16, high byte first', 'out.txt', Buffer.from('\ufeffPassword: sunflower\n', 'utf16le').swap16()],
+  ])('leaves out %s', async (_what, path, content) => {
+    expect(await holds(path, content)).toBe(true);
+    expect(await holds(path, content, 7)).toBe(true);
+  });
+
+  it('does not take a word cut by the edge of a piece for a password', async () => {
+    for (let size = 1; size < 24; size++) expect(await holds('guide.md', 'the password is required by the form\n', size)).toBe(false);
+  });
+
+  it('looks inside a zip, at names and at what each file holds', async () => {
     for (const name of ['app/.env', 'home/.ssh/id_rsa', 'x/.hermes/config.yaml', 'x/credentials.json', 'x/.npmrc', 'profile/Login Data']) {
-      expect(await holds('backup.zip', zipWith(name))).toBe(true);
-      expect(await holds('backup.zip', zipWith(name), 11)).toBe(true);
+      expect(await holds('backup.zip', zipOf({ [name]: 'x' }))).toBe(true);
+      expect(await holds('backup.zip', zipOf({ [name]: 'x' }), 11)).toBe(true);
     }
-    for (const name of ['app/.gitignore', '__MACOSX/._photo.jpg', 'app/index.js']) expect(await holds('backup.zip', zipWith(name))).toBe(false);
+    for (const method of ['deflated', 'stored'] as const) {
+      expect(await holds('backup.zip', zipOf({ 'a.txt': 'fine', 'app/settings.py': `k="${AWS}"` }, method))).toBe(true);
+      expect(await holds('backup.zip', zipOf({ 'app/notes.md': 'password: correcthorse' }, method))).toBe(true);
+      expect(await holds('backup.zip', zipOf({ 'app/.gitignore': 'x', '__MACOSX/._photo.jpg': 'x', 'app/index.js': 'x', 'empty/': '' }, method), 700)).toBe(false);
+    }
+    // A zip written as it streams (sizes after each file), as this server's own folder downloads are
+    const sink = new PassThrough();
+    const written = collect(sink);
+    const writer = new ZipStream(sink);
+    for (const name of ['a.txt', 'b.bin']) await writer.add(name, 200_000, 0, Readable.from([randomBytes(200_000)]));
+    await writer.finish();
+    expect(await holds('made.zip', await written, 9000)).toBe(false);
+    // ...and a big packed file of plain work is opened to the end
+    expect(await holds('big.tar.gz', rawTar([{ name: 'a.bin', data: randomBytes(3_000_000) }, { name: 'b.txt', data: 'words' }]), 65536)).toBe(false);
+    expect(await holds('big.tar.gz', rawTar([{ name: 'a.bin', data: randomBytes(3_000_000) }, { name: 'b.txt', data: AWS }]), 65536)).toBe(true);
+    // ...and at what is packed inside what is packed
+    expect(await holds('outer.zip', zipOf({ 'inner.zip': zipOf({ 'a.py': `k="${AWS}"` }) }))).toBe(true);
+    expect(await holds('outer.zip', zipOf({ 'inner.tar.gz': rawTar([{ name: 'app/.env', data: 'A=1' }]) }))).toBe(true);
+    expect(await holds('outer.zip', zipOf({ 'inner.zip': zipOf({ 'a.py': 'x = 1' }) }))).toBe(false);
+  });
+
+  it('leaves out a zip it cannot check', async () => {
+    const whole = zipOf({ 'a.txt': 'fine words' });
+    expect(await holds('ok.zip', whole)).toBe(false);
+    // Cut short, not a zip at all, bytes before or between what its directory names
+    expect(await holds('cut.zip', whole.subarray(0, whole.length - 5))).toBe(true);
+    expect(await holds('fake.zip', 'not a zip')).toBe(true);
+    expect(await holds('front.zip', Buffer.concat([Buffer.from('MZ self extracting'), whole]))).toBe(true);
+    expect(await holds('two.zip', Buffer.concat([zipOf({ 'hidden.txt': 'x' }), whole]))).toBe(true);
+    // Locked with a password, or packed some other way
+    const directory = whole.indexOf('PK\u0001\u0002');
+    const locked = Buffer.from(whole);
+    locked.writeUInt16LE(locked.readUInt16LE(directory + 8) | 1, directory + 8);
+    expect(await holds('locked.zip', locked)).toBe(true);
+    const other = Buffer.from(whole);
+    other.writeUInt16LE(99, directory + 10);
+    expect(await holds('other.zip', other)).toBe(true);
+    // It says it is smaller than it is, or swells too far
+    const lying = Buffer.from(whole);
+    lying.writeUInt32LE(3, directory + 24);
+    expect(await holds('lying.zip', lying)).toBe(true);
+    expect(await holds('bomb.zip', zipOf({ 'zeros.bin': Buffer.alloc(20 * 1024 * 1024) }))).toBe(true);
+  });
+
+  it('knows a packed file by its first bytes, whatever it is called', async () => {
+    const tar = plainTar([{ name: 'app/index.js', data: 'x' }, { name: 'app/.env', data: 'A=1' }]);
+    const zip = zipOf({ 'app/settings.py': `k="${AWS}"` });
+    const gz = gzipSync(`token ${GITHUB}\n`);
+    for (const name of ['photo.jpg', 'notes.md', 'data', 'backup.tar']) {
+      for (const packed of [tar, zip, gz, gzipSync(tar), gzipSync(zip)]) expect(await holds(name, packed, 300)).toBe(true);
+    }
+    expect(await holds('backup.tar', plainTar([{ name: 'app/settings.py', data: `k="${AWS}"` }]))).toBe(true);
+    expect(await holds('backup.tar', plainTar([{ name: 'app/index.js', data: 'console.log(1)' }]))).toBe(false);
+    expect(await holds('photo.jpg', zipOf({ 'a.txt': 'fine' }))).toBe(false);
+    // A tar that stops being one part way through cannot be checked
+    expect(await holds('half.tar', tar.subarray(0, 700))).toBe(true);
+    expect(await holds('half.tar.gz', gzipSync(tar).subarray(0, 40))).toBe(true);
+  });
+
+  it('fails when the file itself cannot be read, and does not call that a secret', async () => {
+    for (const start of [gzipSync(Buffer.alloc(5000, 'a ')), plainTar([{ name: 'a', data: 'x'.repeat(5000) }]), zipOf({ a: 'x' }), Buffer.alloc(5000, 'a ')]) {
+      const broken = contentHoldsSecret(
+        'a.bin',
+        (async function* () {
+          yield start.subarray(0, 600);
+          throw new Error('the copy broke');
+        })(),
+      );
+      await expect(broken).rejects.toThrow('the copy broke');
+    }
   });
 
   it('opens a tar.gz and a .gz and looks at what is in them', async () => {
@@ -174,9 +270,16 @@ describe('contents that are never shown, whatever the file is called', () => {
     expect(await holds('backup.tgz', rawTar([{ name: 'app/settings.py', data: `k="${AWS}"` }]), 100)).toBe(true);
     expect(await holds('old.log.gz', gzipSync(`token ${GITHUB}\n`))).toBe(true);
     expect(await holds('backup.tar.gz', rawTar([{ name: 'app/index.js', data: 'console.log(1)' }]))).toBe(false);
+    expect(await holds('backup.tar.gz', rawTar([{ name: 'app/login.py', data: 'password = request.form["password"]' }]))).toBe(false);
     expect(await holds('old.log.gz', gzipSync('nothing to see'))).toBe(false);
     // Not a gzip at all: nothing is found in it, and nothing hangs
     expect(await holds('broken.gz', Buffer.alloc(200_000, 1), 65536)).toBe(false);
+  });
+
+  it.each([['eyJ-'], ['eyJaaaaaaaaaa.eyJ'], ['password: '], ['the password for '], ['كلمة المرور '], ['password="'], ['sk-']])('stays quick on a big file of %j repeated', async (unit) => {
+    const from = Date.now();
+    await holds('notes.txt', unit.repeat(Math.ceil((1024 * 1024) / unit.length)));
+    expect(Date.now() - from).toBeLessThan(5000);
   });
 
   it.each([['eyJ-'], ['sk-'], ['x://a:'], ['1//0-'], ['password=password='], ['-----BEGIN '], ['SG.'], ['bearer ']])('stays quick on a file made to slow it down (%j repeated)', (unit) => {

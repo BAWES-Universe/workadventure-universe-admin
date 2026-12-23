@@ -4,7 +4,7 @@ process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   PAGE,
   fileStream,
@@ -16,6 +16,13 @@ import {
   readCopy,
   readTicket,
   setCopySourceForTests,
+  spendTicket,
+  downloads,
+  readings,
+  Gate,
+  untilStalled,
+  PER_PERSON,
+  PER_SERVER,
   zipStream,
   downloadName,
   TICKET_LIFE_MS,
@@ -163,6 +170,90 @@ describe('what a copy shows', () => {
   });
 });
 
+describe('a file’s date', () => {
+  it.each(['gnu', 'posix'])('one from before 1970 does not stop the copy being read (%s)', async (format) => {
+    const root = tempDir();
+    writeHome(root, { 'old.txt': 'x', 'new.txt': 'y' }, { 'old.txt': -86_400 * 400 });
+    const index = await indexOfTar(tarOf(root, 'relative', format));
+    expect(index.files.get('old.txt')!.mtime).toBe(0);
+    expect(index.files.get('new.txt')!.mtime).toBe(1_760_000_000);
+    expect(folderOf(index, '')!.files.map((file) => file.name)).toEqual(['new.txt', 'old.txt']);
+  });
+
+  it.each([
+    ['a negative one', Buffer.from('ffffffffffffffffffff0000', 'hex')],
+    ['one too big to hold', Buffer.from('807fffffffffffffffffffff', 'hex')],
+    ['one past any calendar', Buffer.from('800000000000ffffffffffff', 'hex')],
+    ['one that is no number', Buffer.from('yesterday   ')],
+  ])('%s is read as no date', async (_what, field) => {
+    const tar = Buffer.from(gunzipSync(rawTar([{ name: 'a.txt', data: 'x' }])));
+    field.copy(tar, 136);
+    tar.fill(' ', 148, 156);
+    let sum = 0;
+    for (const byte of tar.subarray(0, 512)) sum += byte;
+    tar.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148);
+    const index = await indexOfTar(gzipSync(tar));
+    expect(index.files.get('a.txt')!.mtime).toBe(0);
+    expect(folderOf(index, '')!.files[0].modifiedAt).toBe('1970-01-01T00:00:00.000Z');
+  });
+});
+
+describe('heavy work', () => {
+  it('runs only so much at once, for one person and for the server', async () => {
+    const gate = new Gate();
+    const mine = [gate.take('me')!, gate.take('me')!];
+    expect(PER_PERSON).toBe(2);
+    expect(gate.take('me')).toBeNull();
+    let got = false;
+    const waiting = gate.wait('me').then((done) => {
+      got = true;
+      return done;
+    });
+    const others = Array.from({ length: PER_SERVER - PER_PERSON }, (_, at) => gate.take(`other${at}`)!);
+    expect(gate.take('new')).toBeNull();
+    // Someone else's place coming free does not let me past my own two
+    others[0]();
+    await Promise.resolve();
+    expect(got).toBe(false);
+    mine[0]();
+    mine[0]();
+    (await waiting)();
+    expect(got).toBe(true);
+    mine[1]();
+    others[1]();
+    expect(gate.free('me')).toBe(true);
+  });
+
+  it('says a copy is being prepared while the reader has no free place', async () => {
+    const copies = memoryCopies();
+    copies.save('brick', rawTar([{ name: 'a.txt', data: '1' }]));
+    setCopySourceForTests(copies.source);
+    const held = [readings.take('me')!, readings.take('me')!];
+    expect((await readCopy('brick', 20, 'me')).state).toBe('preparing');
+    expect(copies.opened).toHaveLength(0);
+    held.forEach((done) => done());
+    expect((await readCopy('brick', 5000, 'me')).state).toBe('ready');
+    expect(downloads.free('me')).toBe(true);
+  });
+
+  it('stops a download nobody is taking, and not one that moves', async () => {
+    const pieces = () => Readable.from([Buffer.from('a'), Buffer.from('b'), Buffer.from('c')], { objectMode: false, highWaterMark: 1 });
+    const left = pieces();
+    untilStalled(left, 20);
+    await new Promise((resolve) => left.once('error', () => undefined).once('close', resolve));
+    expect(left.destroyed).toBe(true);
+    const taken = pieces();
+    expect(await new Response(untilStalled(taken, 1000)).text()).toBe('abc');
+  });
+
+  it('takes a ticket once', () => {
+    const ticket = { botId: 'b', userId: 'u', kind: 'file' as const, path: 'a.txt' };
+    const [first, second] = [mintTicket(ticket, 1000), mintTicket(ticket, 1000)];
+    expect(first).not.toBe(second);
+    expect([spendTicket(first, 1000), spendTicket(first, 2000), spendTicket(second, 2000)]).toEqual([true, false, true]);
+  });
+});
+
 describe('browsing', () => {
   it('lists folders (the last changed first) and then files (the newest first)', async () => {
     const index = await indexOfTar(tarOf(makeHome()));
@@ -254,6 +345,13 @@ describe('downloading', () => {
     copies.save('odd', rawTar([{ name: 'a\\b.txt', data: '1' }, { name: 'a_b.txt', data: '2' }]));
     const { copy, index } = await ready('odd');
     expect(Object.keys(unzip(await collect(zipStream(copy, filesFor(index, 'folder', ''), '')))).sort()).toEqual(['a_b.txt', 'a_b.txt (2)']);
+  });
+
+  it('writes no name that names a drive', async () => {
+    copies.save('drive', rawTar([{ name: 'x/C:/Windows/a.txt', data: '1' }, { name: 'x/b:c.txt', data: '2' }]));
+    const { copy, index } = await ready('drive');
+    expect(Object.keys(unzip(await collect(zipStream(copy, filesFor(index, 'folder', 'x'), 'x')))).sort()).toEqual(['x/C_/Windows/a.txt', 'x/b_c.txt']);
+    expect(Object.keys(unzip(await collect(zipStream(copy, filesFor(index, 'folder', 'x/C:'), 'x/C:')))).sort()).toEqual(['C_/Windows/a.txt']);
   });
 
   it('takes nothing from a newer copy on an older list’s word', async () => {
