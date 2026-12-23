@@ -1,7 +1,7 @@
 # Universe AI "Decisions": the automatic check engine
 
 What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check and the Picture check). It lives in
-`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins can open the Decisions screen at `/admin/decisions` or use these routes.
+`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins see the **Decision models** section of the Universe AI page or use these routes.
 
 ## How a setting changes
 
@@ -126,42 +126,46 @@ first one, and how a replay is told from a new decision:
 ## Runtime and provider setup
 
 Orbit instrumentation starts one non-overlapping timer per process. The engine claims the work in PostgreSQL.
-The runner exits each pass before reading a submission if both slots have neither a Live route nor a Candidate.
+The runner exits each pass before reading a submission if both slots have neither a Live route nor a watching Candidate.
 An outage leaves a version in Checking through the engine retries. When retries are exhausted, the runner
 records `cant_verify` only for a still-open question with no applied verdict. The listing core sets the retry delay.
 Missing coverage waits for a changed route. A settled handover retries delivery without another provider call.
+
+A version the check refused stays off Discover for that version and title. Its maker can ask for a review (`POST /api/discover/review`), and a super
+admin then lists it or keeps it off on the cases page. Listing it moves the listing to a new epoch, so a late answer to the old question is stale.
+
+A page with a script, canvas or SVG has pictures the engine cannot read yet, so it waits (`lib/decisions/content.ts`).
 
 A collection is reviewed as one ordered selection. The runner reads the revision through O2's
 `collectionCheckSubject` and hands the verdict to `acceptCollectionCheck` in the fenced transaction.
 The collection path needs O2's module, generated client and tables. An absent prerequisite cannot publish a collection.
 
-Use an enabled, ownerless Universe AI provider. Its settings may include a `decisionRoutes` array whose entries
-specify `protocol`, `model`, the effective `provider`, optional `upstreamModel` and explicit `image` capability.
-Only configure `maxCostMicros` if the provider guarantees that upper bound for every validation probe, including
-its entire input and permitted output. Both protocols require effective provider and model metadata, precise
-coverage and usage reporting for validation. A changed route must be validated again.
+A super admin adds a model in Orbit, on the Universe AI page under **Decision models** (`lib/decisions/connections.ts`). It is kept in its own
+table, `decision_connections`, never as a chat provider a Brick can pick. The add sheet shows what the company does with the words before anything
+is added, asks for the key and the most the test may cost, sends two made-up lines, saves the model and tries it on both jobs (community pages:
+text and pictures; voice) on made-up examples only. "Use" makes what was just tried the one that decides. A model that cannot read pictures is
+never tried on them, and pages with pictures then wait.
 
-Saving a setting makes no provider call. A super admin enters a fresh limit for a single validation run.
-The server reserves the upper bound before each call across both routes. An unknown charge, an overrun or
-insufficient balance stops further calls. An estimate cannot guarantee an external bill. In-process test
-fixtures never contact a provider. The limit covers only the synthetic validation run. Passing validation
-starts Candidate watching on real content as described below. Watching and Live work have separate usage.
+Companies and their wire formats are in `lib/decisions/companies.ts` and `wire.ts`. TypeSafe's direct Jev is treated as text only: its image input is
+documented as not production ready (https://docs.typesafe.ai/images). Saving a setting makes no provider call. A company never gets a real item or
+line until "Use", except that a Discover or picture model being tried may also see real published items after a second yes (`watch`). The voice
+model being tried only ever sees made-up lines.
 
-## What real checks may spend (the budget and the retries are a super admin's to type)
+## What checks may spend
 
-Watching and Live checks on a real route cost money, and **no number for them lives in code or is pre-filled**. Per slot the Decisions screen
-has two fields, both empty at first (`decision_spend`, migration `20261217131000`):
+**No money number lives in code or is pre-filled.** A super admin types two amounts:
 
-- **Budget** (US dollars). Empty: no real check is ever made. Listings wait in Checking and a job only waits (no attempt used, no log row, no
-  verdict). Before every call, including the fallback, the route's own guaranteed maximum (`maxCostMicros`) is reserved against the budget in one
-  conditional update; afterwards the reservation is replaced by the measured charge (an unreported charge, or a crash, leaves it counted at the
-  maximum). A route that states no maximum, a budget that would be passed, or a ledger that cannot be read refuses the call, so the check fails closed.
-  The budget is ONE lifetime total per slot, shared by the Live and the watching Candidate checks: it is not per day or month, what is counted never resets, and raising the budget is how more is allowed (whether it should reset each period is Khalid's call). A real route with no budget (or none left) is not even read: the version is not loaded while the job waits. Lowering the budget below what is counted only means it is reached. The maximum is also passed to the call, so a charge above it is refused by the adapter.
-- **Retries after a paid answer was rejected.** An answer that was paid for and then rejected (`bad_schema`, `route_mismatch`, `provider_http_*`) is asked
-  for again only that many times; empty (or 0) means never. The runner's retry loops for `cant_verify` listings and collections skip a subject that used
-  them up.
+- **The most a test may cost.** Typed for each test; empty means no test runs. A test that could cost more is refused before anything is sent.
+  Test spending is booked but does not count against the month.
+- **The most it may cost in a month** (`decision_month`, one row, UTC calendar month). One amount for community pages and voice together. Before
+  every paid Live or watching call its most possible cost is reserved in one conditional update, and settled to the charge afterwards (an unreported
+  charge, or a crash, stays counted at the most). Empty, reached, or unreadable: no call. Pages wait; voice answers `unavailable` and the speaker is asked.
 
-Synthetic adapters (only tests register them) are not metered. The validation run keeps its own limit, typed for each run.
+**Retries after a paid answer was rejected** (`bad_schema`, `route_mismatch`, `provider_http_*`): 2 unless another number is saved. That is the
+default `max_retries` of the OpenAI client libraries (https://github.com/openai/openai-python#retries). The runner's retry loops skip a subject that
+used them up.
+
+Synthetic adapters (only tests register them) are not metered.
 
 ## What the engine will not do
 

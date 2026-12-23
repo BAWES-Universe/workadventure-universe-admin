@@ -235,7 +235,7 @@ describe('a bot that has never had voice', () => {
   });
 
   it('does not speak, because voice is off', async () => {
-    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toEqual({ speaks: false, reason: 'off', paidBy: 'universe-ai', parts: { recognition: 'universe-ai', speech: 'universe-ai' }, revision: null, profile: null, down: null, limits: expect.objectContaining({ turnSeconds: 180 }) });
+    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toEqual({ speaks: false, reason: 'off', sideTalkCheck: false, paidBy: 'universe-ai', parts: { recognition: 'universe-ai', speech: 'universe-ai' }, revision: null, profile: null, down: null, limits: expect.objectContaining({ turnSeconds: 180 }) });
   });
 
   it('can\'t be switched on until a profile is published', async () => {
@@ -329,7 +329,7 @@ describe('turning voice on and off', () => {
     const on = await call(putVoice, 'PUT', { enabled: true });
     expect(on.status).toBe(200);
     expect((await on.json()).enabled).toBe(true);
-    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toEqual({ speaks: true, reason: null, paidBy: 'universe-ai', parts: { recognition: 'universe-ai', speech: 'universe-ai' }, revision: 1, profile: FINISHED, down: null, limits: expect.objectContaining({ turnSeconds: 180 }) });
+    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toEqual({ speaks: true, reason: null, sideTalkCheck: false, paidBy: 'universe-ai', parts: { recognition: 'universe-ai', speech: 'universe-ai' }, revision: 1, profile: FINISHED, down: null, limits: expect.objectContaining({ turnSeconds: 180 }) });
   });
 
   it('is refused when the universe doesn\'t allow voice bots, and off always works', async () => {
@@ -411,6 +411,7 @@ describe('a bot that speaks on a key its maker lent', () => {
     await call(putVoice, 'PUT', { enabled: true });
     expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toMatchObject({
       speaks: true,
+      sideTalkCheck: false,
       reason: null,
       paidBy: 'mixed',
       parts: { recognition: 'universe-ai', speech: 'owner' },
