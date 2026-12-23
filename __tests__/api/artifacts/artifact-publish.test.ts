@@ -1056,5 +1056,24 @@ describe('artifact Publish', () => {
       }
       expect((await takenBack('00000000-0000-4000-8000-000000000000', { seen })).body).toEqual({ takenBack: false });
     });
+
+    it('stops reading a body that is too long even when it states no length', async () => {
+      const id = await published();
+      const seen = (await openWith(guest, id, false)).body.seen as string;
+      await unpublishIt(id);
+      let pulled = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += 1;
+          controller.enqueue(new TextEncoder().encode(pulled === 1 ? JSON.stringify({ seen }) : ' '.repeat(400)));
+          if (pulled > 50) controller.close();
+        },
+      });
+      const request = new NextRequest(`https://orbit.test/api/artifacts/${id}/taken-back`, { method: 'POST', body, duplex: 'half' } as never);
+      expect(request.headers.get('content-length')).toBeNull();
+      const response = await takenBackRoute(request, { params: Promise.resolve({ id }) });
+      expect(await response.json()).toEqual({ takenBack: false });
+      expect(pulled).toBeLessThan(10);
+    });
   });
 });

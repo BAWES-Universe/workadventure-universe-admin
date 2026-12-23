@@ -43,6 +43,15 @@ describe('Discover transport', () => {
     }
   });
 
+  it.each(['artifacts/a1/open', 'artifacts/a1/taken-back'])('sends no body of %s, which holds a page proof', (route) => {
+    const path = '/api/' + route;
+    const event = scrubKeyRequest({
+      request: { url: path, data: '{"seen":"proof"}', headers: {}, cookies: {}, query_string: '' },
+      breadcrumbs: [{ data: { url: path, request_body: '{"seen":"proof"}' } }],
+    });
+    expect(event).toEqual({ request: { url: path }, breadcrumbs: [{ data: { url: path } }] });
+  });
+
   it.each(['discover/page', 'discover/report', 'admin/discover/cases', 'collections/add', 'makers/profile'])('scrubs errors and does not trace %s', (route) => {
     const path = '/api/' + route;
     const event = scrubKeyRequest({
