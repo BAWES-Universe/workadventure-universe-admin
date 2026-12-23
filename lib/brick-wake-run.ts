@@ -11,7 +11,10 @@ const DAY = 24 * 60 * 60 * 1000;
 export interface RunWake {
   app: string;
   eventName: string | null;
+  /** When what woke it arrived; null when nothing is known to have arrived, also for a catch-up look. */
   arrivedAt: string | null;
+  /** A catch-up look (nothing is known to have arrived): owed since when, so one that fails is owed again. */
+  catchUpAt?: string;
   /** The App could not tell us between these two times, and this run is the look after. */
   away: { from: string; to: string } | null;
   /** This is the last wake of the day's most: when it can be woken again, and the most. */
@@ -37,7 +40,8 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
     });
     if (counted.length >= wake.maxPerDay) {
       // What was waiting to be looked at is still owed: it is looked at once after the rest
-      await tx.brickWake.update({ where: { itemId }, data: { restingUntil: new Date(counted[counted.length - wake.maxPerDay].claimedAt.getTime() + DAY), arrivedAt: wake.arrivedAt ?? now } });
+      const restingUntil = new Date(counted[counted.length - wake.maxPerDay].claimedAt.getTime() + DAY);
+      await tx.brickWake.update({ where: { itemId }, data: { restingUntil, arrivedAt: wake.arrivedAt ?? now, catchUp: wake.arrivedAt ? wake.catchUp : true } });
       return { hold: true, wake: null };
     }
     if (counted.length + 1 >= wake.maxPerDay) {
@@ -46,10 +50,19 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
     }
   }
   const away = wake.awaySince && wake.awayUntil ? { from: wake.awaySince.toISOString(), to: wake.awayUntil.toISOString() } : null;
-  await tx.brickWake.update({ where: { itemId }, data: { ...rest, arrivedAt: null, ...(away ? { awaySince: null, awayUntil: null } : {}) } });
+  await tx.brickWake.update({ where: { itemId }, data: { ...rest, arrivedAt: null, catchUp: false, ...(away ? { awaySince: null, awayUntil: null } : {}) } });
+  const owedSince = wake.arrivedAt?.toISOString() ?? null;
   return {
     hold: false,
-    wake: { app: wake.appName, eventName: wake.eventName, arrivedAt: wake.arrivedAt?.toISOString() ?? null, away, restsUntil: restsUntil?.toISOString() ?? null, maxPerDay: wake.maxPerDay },
+    wake: {
+      app: wake.appName,
+      eventName: wake.eventName,
+      arrivedAt: wake.catchUp ? null : owedSince,
+      ...(wake.catchUp && owedSince ? { catchUpAt: owedSince } : {}),
+      away,
+      restsUntil: restsUntil?.toISOString() ?? null,
+      maxPerDay: wake.maxPerDay,
+    },
   };
 }
 
@@ -59,13 +72,15 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
  */
 export async function owedAgain(tx: Prisma.TransactionClient, itemId: string, runWake: unknown, retryAt: Date | null): Promise<void> {
   const run = runWake as RunWake | null | undefined;
-  const arrivedAt = run?.arrivedAt ?? run?.away?.to;
-  if (!run || !arrivedAt) return;
+  const owed = run?.arrivedAt ?? run?.catchUpAt ?? run?.away?.to;
+  if (!run || !owed) return;
   const wake = await tx.brickWake.findUnique({ where: { itemId } });
   if (!wake?.event) return;
+  // Something that arrived while the run was out stays an arrival
+  const arrived = run.arrivedAt ?? (wake.arrivedAt && !wake.catchUp ? wake.arrivedAt.toISOString() : null);
   await tx.brickWake.update({
     where: { itemId },
-    data: { arrivedAt: new Date(arrivedAt), ...(run.away && !wake.awaySince ? { awaySince: new Date(run.away.from), awayUntil: new Date(run.away.to) } : {}) },
+    data: { arrivedAt: new Date(arrived ?? owed), catchUp: arrived === null, ...(run.away && !wake.awaySince ? { awaySince: new Date(run.away.from), awayUntil: new Date(run.away.to) } : {}) },
   });
   if (retryAt) await tx.brickItem.updateMany({ where: { id: itemId, state: 'on' }, data: { nextDueAt: retryAt } });
 }

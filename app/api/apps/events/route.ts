@@ -3,6 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { MAX_BODY_BYTES, verifyDelivery } from '@/lib/app-events/signature';
 import { readEventSecret } from '@/lib/app-events/secret';
 import { receiveEvent } from '@/lib/app-events/receive';
+import { AccountBusy } from '@/lib/brick-wake';
 
 export const runtime = 'nodejs';
 
@@ -47,6 +48,8 @@ export async function POST(request: NextRequest) {
     await receiveEvent(id, payload);
     return new NextResponse(null, { status: 204 });
   } catch (error) {
+    // Another step for the same account is under way: nothing was taken, and the sender tries again
+    if (error instanceof AccountBusy) return new NextResponse(null, { status: 503, headers: { 'retry-after': '5' } });
     // The sender tries again. Nothing of the body is logged
     Sentry.captureException(error, { tags: { area: 'app-events' } });
     console.error('[AppEvents] Could not take an event:', error instanceof Error ? error.name : 'unknown');

@@ -417,7 +417,7 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261223180000_app_wakes`
 <!-- migrations:end -->
 
-`20261223180000_app_wakes` (an App can wake a Brick) only adds two tables and one nullable column on `brick_item_runs`; nothing existing changes.
+`20261223180000_app_wakes` (an App can wake a Brick) only adds three tables and one nullable column on `brick_item_runs`; nothing existing changes.
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
 

@@ -1466,6 +1466,8 @@ model BrickWake {
   // There was a time it was on and could not hear (the day's paid events used up, or the provider would not subscribe it):
   // it looks once when it can again
   unheard      Boolean   @default(false)
+  // arrivedAt stands for a catch-up look: nothing is known to have arrived, and the run is not told that something did
+  catchUp      Boolean   @default(false) @map("catch_up")
   createdAt    DateTime  @default(now()) @map("created_at")
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
@@ -1486,6 +1488,20 @@ model AppEventReceipt {
   @@index([receivedAt])
   @@index([itemId, receivedAt])
   @@map("app_event_receipts")
+}
+
+// The one call to the provider under way for an account (a subscription being made or ended), so no database connection is
+// held while it is made. A mark older than the longest call was left by a process that stopped, and is taken over
+model AppAccountCall {
+  accountId String   @id @map("account_id") @db.VarChar(255)
+  // making | ending
+  kind      String   @db.VarChar(8)
+  itemId    String?  @map("item_id")
+  token     String   @db.VarChar(36)
+  startedAt DateTime @default(now()) @map("started_at")
+
+  @@index([itemId])
+  @@map("app_account_calls")
 }
 
 // What a check has already raised with its person, one row per thing (mock "tell once" 6 Dec, step 2): the source's own stable id for it,
