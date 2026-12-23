@@ -4212,9 +4212,9 @@ export async function requestHandoverAs(
   waitingFor: WaitingFor,
   now: Date = new Date(),
   ready?: { what: string; where: string } | null,
-  /** Who asks: the epoch the worker owns the job by, the control generation it acts under and the turn it was on (`responseId`: when named, the write lands only while that is the job's turn). Left out, as a worker that knows none (only for a job nobody claimed). */
+  /** Who asks: the epoch the worker owns the job by, the control generation it acts under and the turn it was on (`responseId`: when named, the write lands only while no OTHER turn is the job's). Left out, as a worker that knows none (only for a job nobody claimed). */
   owner: { epoch?: EpochSaid; generation?: number | null; responseId?: string | null } = {},
-): Promise<{ job: JobView | null; /** `superseded`: another worker owns the job; `stale`: the control generation moved; `not_current`: the turn named is not the job's. Nothing was written. */ refused: 'superseded' | 'stale' | 'not_current' | null }> {
+): Promise<{ job: JobView | null; /** `superseded`: another worker owns the job; `stale`: the control generation moved; `not_current`: another turn than the one named is the job's. Nothing was written. */ refused: 'superseded' | 'stale' | 'not_current' | null }> {
   const readyData = waitingFor === 'details' && ready ? { readyWhat: cleanDetail(ready.what) || null, readyWhere: cleanDetail(ready.where) || null } : { readyWhat: null, readyWhere: null };
   // A wait at a step where something of the person's goes out or is paid is remembered for good: the report says whether anything was sent or paid only for such a job
   const outwardData = outwardWait(waitingFor) ? { outwardStep: true } : {};
@@ -4222,7 +4222,9 @@ export async function requestHandoverAs(
   const acts = {
     ...ownerWhere(owner.epoch),
     ...(owner.generation !== undefined && owner.generation !== null ? { controlGeneration: owner.generation } : {}),
-    ...(typeof owner.responseId === 'string' ? { agentResponseId: owner.responseId } : {}),
+    // A hand-over is sent after the runner read the turn to its end, and by then Orbit has let go of the id (`keeping` in computer-broker.ts): no turn kept is
+    // as good as the one named. Another id kept is a newer turn, and the hand-over is an old one
+    ...(typeof owner.responseId === 'string' ? { OR: [{ agentResponseId: owner.responseId }, { agentResponseId: null }] } : {}),
     ...noEndingWhere,
   };
   // The job's row is locked FIRST and everything is read and written under that lock: a finish intent that was kept while this waited for the row is seen by the write (it refuses), and the stretch read here is the
@@ -4255,8 +4257,10 @@ export async function requestHandoverAs(
   if (landed === 0 && after && (after.status === 'running' || after.status === 'waiting')) {
     if (!epochMatches(after.ownerEpoch, owner.epoch)) refused = 'superseded';
     else if (owner.generation !== undefined && owner.generation !== null && owner.generation !== after.controlGeneration) refused = 'stale';
-    else if (typeof owner.responseId === 'string' && owner.responseId !== after.agentResponseId) refused = 'not_current';
+    else if (typeof owner.responseId === 'string' && after.agentResponseId !== null && owner.responseId !== after.agentResponseId) refused = 'not_current';
   }
+  // The runner says nothing when this is refused, and a person who is never asked sees nothing either: leave a trace
+  if (refused === 'not_current') Sentry.captureMessage('Computer hand-over refused: another turn holds the job', { level: 'warning', tags: { area: 'computer', step: 'handover' } });
   return { job: after ? jobView(after) : null, refused };
 }
 
