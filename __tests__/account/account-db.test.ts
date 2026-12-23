@@ -51,7 +51,7 @@ import { reserveRoom } from '@/lib/meter-allowance';
 import { GET as roomAccess } from '@/app/api/room/access/route';
 import { GET as bootstrap } from '@/app/api/admin/bootstrap/route';
 import { GET as myAccount } from '@/app/api/me/account/route';
-import { GET as stuck } from '@/app/api/admin/account-deletions/route';
+import { GET as stuck, PATCH as unstick } from '@/app/api/admin/account-deletions/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const stored = (storage as unknown as { stored: Map<string, Uint8Array> }).stored;
@@ -417,5 +417,52 @@ run('a person’s data file and account deletion', () => {
     expect(await reserveRoom({ key, personId: s.leaver.id, amountMicros: 5 })).toMatchObject({ ok: true, created: false });
     expect(await reserveRoom({ key: `new-${s.tag}`, personId: s.leaver.id, amountMicros: 5 })).toMatchObject({ ok: false });
     await keepAccount(s.leaver.id);
+  });
+
+  it('lets an admin end a held account’s shared Brick: hand it to someone joined, or delete it, also one with a computer', async () => {
+    process.env.ADMIN_API_TOKEN = 'admin-token';
+    const act = async (body: object) => {
+      const response = await unstick(new NextRequest('http://localhost:3333/api/admin/account-deletions', { method: 'PATCH', headers: { authorization: 'Bearer admin-token', 'content-type': 'application/json' }, body: JSON.stringify(body) }));
+      return [response.status, await response.json()] as const;
+    };
+    const heldWith = async (part: 'runs' | 'uses', computer: boolean) => {
+      const s = await seed();
+      await prisma.brickMember.create({ data: { botId: s.brick.id, userId: s.other.id, part, state: 'joined', joinedAt: new Date() } });
+      if (computer) await prisma.brickComputer.create({ data: { botId: s.brick.id } });
+      erasedList.set(accountCode(s.leaver.id), 'erase');
+      await reapplyErasures();
+      erasedList.delete(accountCode(s.leaver.id));
+      expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 1000))).toBe('held');
+      return s;
+    };
+    const erasedNext = async (id: string) => eraseAccount(id, new Date(Date.now() + 2 * 24 * 60 * 60 * 1000));
+
+    const handed = await heldWith('runs', false);
+    const ids = { userId: handed.leaver.id, brickId: handed.brick.id };
+    expect((await act({ ...ids, brickId: handed.otherBrick.id, delete: true }))[0]).toBe(404);
+    expect(await act({ ...ids, handTo: handed.other.uuid })).toEqual([200, { handedOn: true, asked: null }]);
+    expect(await erasedNext(handed.leaver.id)).toBe('erased');
+    expect((await prisma.bot.findUniqueOrThrow({ where: { id: handed.brick.id } })).ownerId).toBe(handed.other.id);
+
+    const withComputer = await heldWith('runs', true);
+    const mine = { userId: withComputer.leaver.id, brickId: withComputer.brick.id };
+    expect(await act({ ...mine, handTo: withComputer.other.uuid })).toMatchObject([409, { code: 'has_computer' }]);
+    expect(await act({ ...mine, delete: true })).toEqual([200, { deleted: true }]);
+    expect(await erasedNext(withComputer.leaver.id)).toBe('erased');
+    expect(await prisma.bot.findUnique({ where: { id: withComputer.brick.id } })).toBeNull();
+
+    // Someone who only uses it is asked first, and nothing is erased until they answer
+    const asked = await heldWith('uses', false);
+    expect(await act({ userId: asked.leaver.id, brickId: asked.brick.id, handTo: asked.other.uuid })).toEqual([200, { handedOn: false, asked: `Omar ${asked.tag}` }]);
+    expect(await erasedNext(asked.leaver.id)).toBe('held');
+    await prisma.accountDeletion.delete({ where: { userId: asked.leaver.id } });
+  });
+
+  it('never leaves a data file unlisted when two asks overlap', async () => {
+    const s = await seed();
+    await requestFile(s.leaver.id);
+    await makeFile(s.leaver.id);
+    await Promise.all([requestFile(s.leaver.id), requestFile(s.leaver.id)]);
+    expect((await prisma.accountFile.findUniqueOrThrow({ where: { userId: s.leaver.id } })).status).toBe('making');
   });
 });

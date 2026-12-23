@@ -116,17 +116,19 @@ export async function fileState(userId: string, now: Date = new Date()): Promise
 
 /** "Make my file". Asked while one is being made: that one. A ready one is made again. The sweep does the making. */
 export async function requestFile(userId: string, now: Date = new Date()): Promise<void> {
-  const row = await prisma.accountFile.findUnique({ where: { userId } });
-  if (row?.status === 'making') return;
-  // The earlier file is listed to be removed with the same write that forgets it, so it cannot be left behind
-  await prisma.$transaction([
-    ...(row?.storageKey ? [prisma.artifactRetiredFile.createMany({ data: [{ key: row.storageKey }], skipDuplicates: true })] : []),
-    prisma.accountFile.upsert({
+  await prisma.$transaction(async (tx) => {
+    // Read and written under the person's row, so two asks at once cannot forget a file that the other never saw
+    await tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${userId} FOR UPDATE`;
+    const row = await tx.accountFile.findUnique({ where: { userId } });
+    if (row?.status === 'making') return;
+    // The earlier file is listed to be removed with the same write that forgets it, so it cannot be left behind
+    if (row?.storageKey) await tx.artifactRetiredFile.createMany({ data: [{ key: row.storageKey }], skipDuplicates: true });
+    await tx.accountFile.upsert({
       where: { userId },
       create: { userId, status: 'making', requestedAt: now },
       update: { status: 'making', requestedAt: now, storageKey: null, bytes: null, madeAt: null, expiresAt: null, attempts: 0, nextTryAt: null },
-    }),
-  ]);
+    });
+  });
 }
 
 /** After this many failed tries the person is told it did not work, and can ask again. */
