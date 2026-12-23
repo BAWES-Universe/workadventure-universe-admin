@@ -733,7 +733,7 @@ export function brickLimits(values: BrickLimits): Limit[] {
     {
       id: 'browserIdleMinutes',
       label: 'When an owner’s open browser closes by itself',
-      hint: 'An owner can open their Brick’s browser and use it themselves. The time counts as computer time. After this long with nothing typed, clicked or pointed it closes and the computer rests. It also closes when they close its screen.',
+      hint: 'An owner can open their Brick’s browser and use it themselves. The time counts as computer time. After this long with nothing typed, clicked or pointed it closes and the computer rests. It also closes when they close its screen. OWASP’s guidance for an idle signed-in session in a low-risk app is 15 to 30 minutes.',
       unit: 'minutes',
       value: values.browserIdleMinutes,
       recommended: recommended.browserIdleMinutes,

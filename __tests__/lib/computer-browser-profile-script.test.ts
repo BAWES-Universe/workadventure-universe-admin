@@ -1076,6 +1076,38 @@ runWithBrowser('a real browser’s sign-ins and open pages', () => {
     expect(existsSync(file)).toBe(false);
     expect(() => ownerSignInsCommand('keep', '../x')).toThrow();
   });
+
+  it('the owner’s own sign-ins, forgotten: the file, the parked browsers and the running browser’s cookies are all gone; a drop takes the file alone', async () => {
+    const owner = { root: join(root, 'var', 'lib', 'universe', 'owner-signins'), devtools: places.devtools, answerWait: 20, parkRoot: places.parkRoot };
+    const run = (action: 'keep' | 'drop' | 'forget') => {
+      const done = spawnSync('sh', ['-c', ownerSignInsCommand(action, 'person-1', owner)], { encoding: 'utf8', timeout: 60_000 });
+      return readOwnerSignInsAnswer(done.status ?? 1, done.stdout);
+    };
+    const file = join(owner.root, 'person-1.json');
+    const leftovers = () => {
+      mkdirSync(owner.root, { recursive: true, mode: 0o700 });
+      chownSync(owner.root, 0, 0);
+      writeFileSync(file, '{"cookies":[]}', { mode: 0o600 });
+      mkdirSync(parked(JOB_A), { recursive: true });
+      writeFileSync(join(parked(JOB_A), 'session.json'), '{}');
+    };
+    startBrowser();
+    const live = await browser();
+    const context = live.contexts()[0];
+    await (await context.newPage()).goto(`${site}/sign-in`);
+    leftovers();
+    expect(run('drop')).toEqual({ cookies: 0 });
+    expect([existsSync(file), existsSync(parked(JOB_A)), (await context.cookies()).length]).toEqual([false, true, 2]);
+    leftovers();
+    expect(run('forget')).toEqual({ cookies: 0 });
+    expect([existsSync(file), existsSync(parked(JOB_A)), (await context.cookies()).length]).toEqual([false, false, 0]);
+    await live.close().catch(() => undefined);
+    // With no browser running there is nothing to clear, and the files still go
+    killBrowsers();
+    leftovers();
+    expect(run('forget')).toEqual({ cookies: 0 });
+    expect([existsSync(file), existsSync(parked(JOB_A))]).toEqual([false, false]);
+  }, 120_000);
 });
 
 run('the dirty mark and the restore note (CodeRabbit on #1025: F1, F2, I4)', () => {

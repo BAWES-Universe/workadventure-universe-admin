@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { brickJson } from '@/lib/brick-api';
 import { asOwner, notFound, optionsFor } from '@/lib/computer-api';
-import { browserPage, openBrowser, type BrowserRefusal } from '@/lib/computer';
+import { browserPage, forgetSignIns, openBrowser, type BrowserRefusal } from '@/lib/computer';
 
 export const runtime = 'nodejs';
 export const OPTIONS = optionsFor;
@@ -35,4 +35,11 @@ export const GET = (request: NextRequest, { params }: { params: Promise<{ id: st
   asOwner(request, params, async (id, ownerId) => {
     const page = await browserPage(id, ownerId);
     return page === 'not_found' ? notFound(request) : brickJson(request, { page });
+  });
+
+/** DELETE /api/bricks/:id/computer/browser - "Forget sign-ins": what the owner signed in to with "Open browser" is thrown away. Answers with the computer. */
+export const DELETE = (request: NextRequest, { params }: { params: Promise<{ id: string }> }) =>
+  asOwner(request, params, async (id, ownerId) => {
+    const view = await forgetSignIns(id, ownerId);
+    return view ? brickJson(request, { computer: view }) : notFound(request);
   });

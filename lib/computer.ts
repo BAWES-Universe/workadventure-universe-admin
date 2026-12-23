@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
+import { after } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
@@ -47,7 +48,7 @@ import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
 import { computersArePaused } from '@/lib/capability-pause';
 import { BRICK_SHAPE } from '@/lib/agent37/rates';
-import { keepOwnerSignIns, loadOwnerSignIns } from '@/lib/computer-owner-signins';
+import { deleteDueSignIns, discardSignIns, keepOwnerSignIns, loadOwnerSignIns } from '@/lib/computer-owner-signins';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
 import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles } from '@/lib/computer-file-cards';
 import { cleanEndNote } from '@/lib/computer-report';
@@ -120,7 +121,7 @@ import { claimCommandIn, commandRow, keepOutcome, recordResumeDecision, seenComm
  *  - Choosing a route wakes nothing, and neither does watching: only starting a job calls `create` or `wake`.
  *  - Brick hands over before it sends the person's details, signs in, uploads, pays or submits, and never pays or submits itself.
  *  - The owner may open the Brick's browser themselves. That is a job of route `browser`: it is counted and limited as computer time like any job, is theirs from the start
- *    (no runner ever takes it up), and ends when they hand back, close its screen, or leave it idle past the Limits value.
+ *    (no runner ever takes it up), and ends when they hand back, close its screen, or leave it idle past the Limits value. Their time starts when the screen is handed to them.
  *  - An effect outside the computer is written before it is tried and once per key, so a retry never does it twice.
  */
 
@@ -172,6 +173,8 @@ export interface ComputerView {
   on: boolean;
   /** Present when the owner can open the Brick's browser themselves; `idleMinutes` is the Limits value (0: it is not closed for being idle), `size` the machine every Brick gets (what its Home page says of itself). */
   browser?: { idleMinutes: number; size: { cpu: number; memoryGb: number; diskGb: number } };
+  /** Sign-ins the owner made with "Open browser" are kept for their later jobs, until they forget them. Left out when none are. */
+  signInsKept?: true;
   machine: MachineState;
   /** The job that has the machine (running, or waiting for its person); null when it rests. */
   job: ViewedJob | null;
@@ -331,6 +334,7 @@ export async function computerView(botId: string, ownerId: string, now: Date = n
     available,
     on: !!row && row.enabled,
     ...(available && row?.enabled ? { browser: { idleMinutes: (await getBrickLimits()).browserIdleMinutes, size: { cpu: BRICK_SHAPE.cpu, memoryGb: BRICK_SHAPE.memory, diskGb: BRICK_SHAPE.disk } } } : {}),
+    ...(row?.signInsKeptFor === ownerId ? { signInsKept: true as const } : {}),
     ...(row?.controlState === 'returning' || (row?.controlState === 'fencing' && row.takeOverCheck !== 'blocked') ? { screenChangingHands: true } : {}),
     machine: (row?.machine ?? 'none') as MachineState,
     job: holding ? viewed(holding) : null,
@@ -1844,6 +1848,19 @@ async function settleAsleepPark(botId: string, provider: Provider, markJobId: st
   return false;
 }
 
+/** Another job is on the machine: one that is at work, or one that took it before this one did (which puts the sign-ins in itself, so two jobs starting together do it once). */
+async function othersOnMachine(job: { id: string; botId: string }, claimedAt: Date): Promise<boolean> {
+  const others = await prisma.computerJob.count({
+    where: {
+      botId: job.botId,
+      id: { not: job.id },
+      status: { in: ['running', 'waiting'] },
+      OR: [{ status: 'waiting' }, { stretchStarted: { not: null } }, { awakeProvedAt: { not: null } }, { startedAt: { lt: claimedAt } }, { startedAt: claimedAt, id: { lt: job.id } }],
+    },
+  });
+  return others > 0;
+}
+
 type Tried = 'running' | 'queued' | 'failed' | 'not_set' | 'gone' | { rule: string };
 
 /** One try to put a queued job on the machine. Safe to ask again: a job that is no longer queued is left as it is. */
@@ -2153,8 +2170,11 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   }
   // The machine is up: a job with no browser to bring back is ready now, and its stretch starts here. The clock is the try's own plus the time it really spent (a wake takes minutes, and none of it is the customer's). A job that is restoring is
   // made ready, and its stretch started, by the write that clears its `prep_state` below
-  // The sign-ins the owner made with "Open browser" are in the browser before any job of theirs is listed for a runner (their own session loads them itself, in `openBrowser`)
-  if (job.pauses === 0 && job.route !== 'browser' && !(await loadOwnerSignIns(job.botId, job.personId))) console.error('[Computer] The owner’s kept sign-ins were not put into the browser for a job');
+  // Sign-ins that were thrown away while the machine could not delete them are deleted first, before anything on it is worked on or brought back
+  await deleteDueSignIns(job.botId);
+  // The sign-ins the owner made with "Open browser" are in the browser before any job of theirs is listed for a runner (their own session loads them itself, in `openBrowser`). Never beside a job already on the
+  // machine: the browser is one, and the kept copy would be written over the cookies that job has renewed since
+  if (job.pauses === 0 && job.route !== 'browser' && !(await othersOnMachine(job, now)) && !(await loadOwnerSignIns(job.botId, job.personId))) console.error('[Computer] The owner’s kept sign-ins were not put into the browser for a job');
   if (job.pauses === 0 && !(await markReady(job.id, key, elapsed()))) {
     // The ready write did not land (CodeRabbit on #1025, I9): a fresh job is workable only once it has, so this one is never `running` without a stretch started (its time would never be booked). Looked at again:
     // still this try's, with nothing written (the write failed): back in line with nothing held, on the same path as a pack-away that took the machine, and the machine is put to rest if nothing holds it
@@ -3238,6 +3258,8 @@ interface EndGuard {
   note?: string | null;
   /** The person's own Cancel of one job, or their Stop, of a job that HOLDS the machine: written under the cutoff lock, and an ending already committed governs instead of theirs (GPT round 6, finding 2): a decided pool cutoff ends the job as ours, and a kept finish intent ends it as the runner's committed word said. The person's ending of a job still in line is untouched. */
   personStop?: boolean;
+  /** Called once, right after this ending is written and before what follows it (the keys, the files, the machine, the next job): for a person whose request is waiting. */
+  written?: () => void;
   /** When the job that comes next in line STARTS, if that is not the time of this ending (a sweep that completes a finish intent ends the job as of the intent's time, its own accounting, but the next job starts now: its room, lease and checks begin at its real start). */
   startNextAt?: Date;
   /** One start's own room key: an ending decided while bringing the machine up lands only while that try's room is still the job's (GPT round 6, finding 3b). A pause and resume in between gave the job another room, so the old try's outcome lands on nothing and the job that runs now is left alone. */
@@ -3336,7 +3358,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     }
     const held = job.status === 'running' || job.status === 'waiting';
     const stretch = held && job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
-    seconds = job.secondsRun + stretch;
+    // The owner's own browser costs them nothing until its screen was handed to them (`openBrowser`): whatever ends it before that, no time of theirs is booked
+    seconds = neverHandedOver(job) ? 0 : job.secondsRun + stretch;
     // Post-0.5.0 B, an `unanswered` ending (the sweep's): the machine is read once, as a renewal reads it. Found asleep (a stop that landed late and nothing renewed since), the stretch ends at the last proof of awake and only those
     // seconds are priced, never the time up to this ending. A look that does not answer is priced the same way (second GPT audit, O3, Opus): what a person is charged is only ever what was proved, so an hour of waiting is never billed to them
     // on a provider that did not answer. The provider's own bill for the rest is not hidden: the daily check of the books against the provider's bill (`unbooked_time`) reports it. Read after the guards above, so a sweep that defers never asks the provider; asked once
@@ -3524,6 +3547,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   // Someone else ended it between the read and the write: that one counts and settles
   if (!job || ended.count === 0) return;
   report.ended = true;
+  guard.written?.();
   const held = job.status === 'running' || job.status === 'waiting';
   // The job's computer holds no key from here on: a call it makes after this is refused
   await revokeJobTokens(jobId, now).catch((error) => console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'));
@@ -3542,7 +3566,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
 
   try {
     if (job.reservationKey) {
-      if (held) {
+      if (held && !neverHandedOver(job)) {
         // What ran is written to the books first, and a write that fails is written again by the next sweep (same event id, so never twice)
         const cost = await recordComputerTime({ id: job.id, botId: job.botId, personId: job.personId, runId: job.runId, startedAt: job.startedAt, reservationKey: job.reservationKey }, seconds, now, { endedBy, status }, undefined, pricedUntil);
         await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now);
@@ -4071,6 +4095,7 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
     console.error('[Computer] Open browsers could not be looked at:', error instanceof Error ? error.message : 'unknown');
     return 0;
   });
+  await sweepDueSignIns(batch).catch((error) => console.error('[Computer] Sign-ins that were thrown away could not be deleted:', error instanceof Error ? error.message : 'unknown'));
   // Jobs the person's month or a limit paused carry on by themselves once more arrived (one per person per sweep, oldest first), or Brick asks first when something about them changed (piece 3)
   started += await (await import('@/lib/computer-limit-pause')).carryOnPaused(now, batch);
   // One try per Brick: the oldest job in line has the turn. Bricks tried and blocked are skipped by the next page, so a long run of
@@ -5000,7 +5025,12 @@ export async function handBack(botId: string, ownerId: string): Promise<Control>
   // The owner's own open browser is not given back to Brick: there is nothing for it to carry on with, so it closes
   const browsing = await prisma.computerJob.findFirst({ where: { botId, route: 'browser', status: { in: ['running', 'waiting'] } }, select: { id: true } });
   if (browsing) {
-    await endJob(browsing.id, 'stopped', 'person', new Date());
+    // Answered once the ending is written (the game waits 20 s): listing and clearing the files, the copy, resting the machine and the next job go on after the answer
+    let written = (): void => undefined;
+    const saved = new Promise<void>((resolve) => (written = resolve));
+    const ending = endJob(browsing.id, 'stopped', 'person', new Date(), true, undefined, true, null, false, { written });
+    await Promise.race([saved, ending]);
+    afterAnswer(ending);
     return { ok: true, job: jobView(await prisma.computerJob.findUniqueOrThrow({ where: { id: browsing.id }, include: JOB_INCLUDE })) };
   }
   const deadline = Date.now() + CONTROL_TIMING.joinMs;
@@ -5051,6 +5081,7 @@ export type BrowserOpened = { ok: true; job: JobView } | { ok: false; reason: Br
  * Asked again while it is open, it is the same session. A refusal leaves nothing behind.
  */
 export async function openBrowser(botId: string, ownerId: string, title: string, now: Date = new Date()): Promise<BrowserOpened> {
+  const began = Date.now();
   if (!(await brickOf(botId, ownerId))) return { ok: false, reason: 'not_found' };
   const row = await prisma.brickComputer.findUnique({ where: { botId } });
   if (!row || !row.enabled) return { ok: false, reason: 'off' };
@@ -5093,7 +5124,14 @@ export async function openBrowser(botId: string, ownerId: string, title: string,
   if (!session.used) {
     // Their sign-ins go in before anything they do can be kept over them: a browser without them is not handed over (closing it then keeps nothing)
     if (!(await loadOwnerSignIns(botId, ownerId))) return give('failed');
-    await prisma.computerJob.updateMany({ where: { id: session.id, browserUsedAt: null }, data: { browserUsedAt: new Date() } });
+    // The screen is theirs from here, and so is the time: what waking, securing and loading took is not booked against them
+    const at = new Date(now.getTime() + (Date.now() - began));
+    const handed = await prisma.computerJob.updateMany({
+      where: { id: session.id, browserUsedAt: null, status: { in: ['running', 'waiting'] } },
+      data: { browserUsedAt: at, stretchStarted: at, secondsRun: 0, leaseVersion: { increment: 1 } },
+    });
+    // It ended while it was being opened (and no other tap handed it over either)
+    if (handed.count === 0 && (await prisma.computerJob.count({ where: { id: session.id, status: { in: ['running', 'waiting'] }, NOT: { browserUsedAt: null } } })) === 0) return give('failed');
   }
   return { ok: true, job: control.job };
 }
@@ -5122,15 +5160,64 @@ export async function browserPage(botId: string, ownerId: string): Promise<{ hos
 }
 
 /**
+ * "Forget sign-ins": the sign-ins the owner made with "Open browser" are thrown away. From this call on they are put back for no job. The machine deletes its copy (and the
+ * cookies its running and parked browsers hold) now when it is awake; a resting one is woken for that after the answer, and put back to rest. One that cannot be reached
+ * deletes them as it next comes up, before anything runs on it.
+ */
+export async function forgetSignIns(botId: string, ownerId: string, now: Date = new Date()): Promise<ComputerView | null> {
+  if (!(await brickOf(botId, ownerId))) return null;
+  await discardSignIns(botId, 'all');
+  if (!(await deleteDueSignIns(botId))) afterAnswer(wakeToDeleteSignIns(botId, now));
+  return computerView(botId, ownerId, now);
+}
+
+async function wakeToDeleteSignIns(botId: string, now: Date): Promise<void> {
+  const row = await prisma.brickComputer.findUnique({ where: { botId } });
+  const provider = providerFor(row);
+  if (!row?.providerRef || !provider || (row.machine !== 'resting' && row.machine !== 'stopped') || (await isWindingDown()) || (await computersArePaused())) return;
+  try {
+    await bringUp(botId, provider, now);
+    await deleteDueSignIns(botId);
+  } finally {
+    // A computer that is turned off goes back to being stopped
+    if (row.enabled) await restIfUnheld(botId, new Date());
+    else if ((await prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } })) === 0) await stopMachine(botId, row.providerRef, provider);
+  }
+}
+
+/** Sign-ins thrown away that an awake machine has not deleted yet (its browser did not answer, or the command failed). Never wakes one. */
+async function sweepDueSignIns(batch: number): Promise<void> {
+  const due = await prisma.brickComputer.findMany({ where: { signInsDeleteDue: { not: null }, machine: 'working' }, select: { botId: true }, take: batch });
+  for (const { botId } of due) await deleteDueSignIns(botId);
+}
+
+/** Work the answer does not wait for. It is started already; `after` keeps the server's request alive until it is done. */
+function afterAnswer(work: Promise<unknown>): void {
+  const done = work.catch((error) => console.error('[Computer] Work after an answer failed:', error instanceof Error ? error.message : 'unknown'));
+  try {
+    after(() => done);
+  } catch {
+    // Outside a request (a test) there is no answer to wait behind
+  }
+}
+
+/** The owner's own browser whose screen was never handed to them. */
+const neverHandedOver = (job: { route: string; browserUsedAt: Date | null }): boolean => job.route === 'browser' && job.browserUsedAt === null;
+
+/**
  * The sweep's look at open browsers: one that never started is removed, one nobody holds is closed, and one left with nothing typed, clicked or pointed for longer than the Limits
- * value is closed (0: never for that; a screen that was closed is handled with every other screen that is gone, `handBackWhenScreenGone`). Returns how many it closed.
+ * value is closed (0: never for that; a screen that was closed is handled with every other screen that is gone, `handBackWhenScreenGone`). Nothing is closed while its computer is
+ * changing hands (a slow opening is one). Returns how many it closed.
  */
 export async function sweepBrowserSessions(now: Date = new Date(), batch: number = SWEEP_BATCH): Promise<number> {
   const stray = new Date(now.getTime() - BROWSER_STRAY_MS);
   await prisma.computerJob.deleteMany({ where: { route: 'browser', status: 'queued', startedAt: null, createdAt: { lte: stray } } });
   const { browserIdleMinutes } = await getBrickLimits();
+  // A change of hands that is being led (its lease, read against the clock, still runs): the sweep's `recoverControl` finishes one whose leader is gone
+  const changing = await prisma.brickComputer.findMany({ where: { controlState: { in: ['fencing', 'returning'] }, controlLeaseUntil: { gt: new Date() } }, select: { botId: true } });
   const open = await prisma.computerJob.findMany({
     where: {
+      botId: { notIn: changing.map((one) => one.botId) },
       route: 'browser',
       status: { in: ['running', 'waiting'] },
       OR: [{ control: 'brick', stretchStarted: { lte: stray } }, ...(browserIdleMinutes > 0 ? [{ browserUsedAt: { lte: new Date(now.getTime() - browserIdleMinutes * 60 * 1000) } }] : [])],

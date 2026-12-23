@@ -3861,6 +3861,10 @@ model BrickComputer {
   olderCopyUsed Boolean   @default(false) @map("older_copy_used")
   /// Whose own sign-ins (made with "Open browser") are kept in a root-only file on this machine, and put back for their jobs (lib/computer-owner-signins). Null: none are kept.
   signInsKeptFor String?  @map("signins_kept_for")
+  /// The last time kept sign-ins were thrown away (the owner's "Forget sign-ins", or a save that did not reach the machine): a save or a load that was under way then does not count.
+  signInsForgottenAt DateTime? @map("signins_forgotten_at")
+  /// The machine still has to delete what was thrown away (`file`: the kept cookies; `all`: the owner forgot them, so the running and parked browsers too). Null: nothing is left to delete.
+  signInsDeleteDue String? @map("signins_delete_due") @db.VarChar(8)
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
 

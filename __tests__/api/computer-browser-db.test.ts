@@ -20,7 +20,7 @@ import { checkScreen, openScreen, screenTicket } from '@/lib/computer-screen';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { cancelJob, pauseJob } from '@/lib/computer-job-controls';
 import { jobsNow } from '@/lib/computer-jobs-now';
-import { browserPage, claimJob, computerView, giveComputer, handBack, openBrowser, recoverControl, runnableJobs, startJob, stopJobFor, sweepBrowserSessions, sweepComputers } from '@/lib/computer';
+import { browserPage, claimJob, computerView, forgetSignIns, giveComputer, handBack, openBrowser, recoverControl, runnableJobs, startJob, stopJobFor, sweepBrowserSessions, sweepComputers } from '@/lib/computer';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -34,6 +34,9 @@ let provider: FakeComputerProvider;
 let cookies = 0;
 let asked: string[] = [];
 let loadFails = false;
+let keepFails = false;
+/** Run as a command reaches the machine, before it is answered: a test holds one back, or changes something under it. */
+let during: (command: string) => Promise<void> = async () => undefined;
 let pageUrl = 'https://museum.example/tickets?ref=private';
 const env = process.env.COMPUTER_PROVIDER;
 
@@ -58,7 +61,19 @@ const wipe = async () => {
 };
 
 const jobsOf = (brickId: string) => prisma.computerJob.findMany({ where: { botId: brickId }, orderBy: { createdAt: 'asc' } });
-const signIns = () => asked.filter((one) => one === 'keep' || one === 'load');
+const signIns = () => [...asked];
+const computerOf = (brickId: string) => prisma.brickComputer.findUniqueOrThrow({ where: { botId: brickId } });
+
+async function until(done: () => Promise<boolean>): Promise<void> {
+  for (let tries = 0; tries < 400; tries++) {
+    if (await done()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error('Did not happen in time');
+}
+/** A hand back is answered once the ending is written: this waits for what follows it. */
+const settled = (brickId: string) => until(async () => (await prisma.computerJob.count({ where: { botId: brickId, status: { in: ['done', 'stopped', 'failed'] }, endClosedAt: null } })) === 0);
+const timeOf = async (jobId: string) => prisma.meterEvent.findUnique({ where: { eventId: `computer:${jobId}:time` } });
 
 run('“Open browser”, in a real database', () => {
   beforeAll(() => {
@@ -73,13 +88,16 @@ run('“Open browser”, in a real database', () => {
     cookies = 0;
     asked = [];
     loadFails = false;
+    keepFails = false;
+    during = async () => undefined;
     provider = new FakeComputerProvider();
     const machine = provider.execAnswer;
-    provider.execAnswer = (command: string) => {
-      const action = /^ACTION="(keep|load)"$/m.exec(command)?.[1];
+    provider.execAnswer = async (command: string) => {
+      const action = /^ACTION="(keep|load|drop|forget)"$/m.exec(command)?.[1];
+      await during(command);
       if (action && command.includes('owner-signins')) {
         asked.push(action);
-        if (action === 'load' && loadFails) return { exitCode: 1, stdout: '' };
+        if ((action === 'load' && loadFails) || (action === 'keep' && keepFails)) return { exitCode: 1, stdout: '' };
         return { stdout: `signins=1 cookies=${cookies}\n` };
       }
       if (command.includes('/json/list')) return { stdout: JSON.stringify([{ type: 'page', url: pageUrl }]) };
@@ -135,6 +153,7 @@ run('“Open browser”, in a real database', () => {
     expect(await browserPage(sara.brickId, sara.id)).toBeNull();
     pageUrl = 'https://museum.example/tickets?ref=private';
     await handBack(sara.brickId, sara.id);
+    await settled(sara.brickId);
     expect(await browserPage(sara.brickId, sara.id)).toBeNull();
   });
 
@@ -145,6 +164,8 @@ run('“Open browser”, in a real database', () => {
     expect(next.ok && next.job).toMatchObject({ status: 'queued', queuedFor: 'turn' });
     const back = await handBack(sara.brickId, sara.id);
     expect(back.ok && back.job).toMatchObject({ kind: 'browser', status: 'stopped', endedBy: 'person' });
+    await settled(sara.brickId);
+    await until(async () => (await jobsOf(sara.brickId))[1].status === 'running');
     const [browser, visa] = await jobsOf(sara.brickId);
     expect(browser.secondsRun).toBeGreaterThanOrEqual(299);
     expect(browser.endToldAt).not.toBeNull();
@@ -228,6 +249,7 @@ run('“Open browser”, in a real database', () => {
     expect(signIns()).toEqual([]);
     cookies = 3;
     await handBack(sara.brickId, sara.id);
+    await settled(sara.brickId);
     expect(signIns()).toEqual(['keep']);
     expect((await prisma.brickComputer.findUnique({ where: { botId: sara.brickId } }))?.signInsKeptFor).toBe(sara.id);
     asked = [];
@@ -241,6 +263,7 @@ run('“Open browser”, in a real database', () => {
     cookies = 0;
     await openBrowser(sara.brickId, sara.id, 'Browser');
     await handBack(sara.brickId, sara.id);
+    await settled(sara.brickId);
     expect(signIns()).toEqual(['load', 'keep']);
     expect((await prisma.brickComputer.findUnique({ where: { botId: sara.brickId } }))?.signInsKeptFor).toBeNull();
   });
@@ -252,5 +275,176 @@ run('“Open browser”, in a real database', () => {
     expect(await openBrowser(sara.brickId, sara.id, 'Browser', NOW)).toEqual({ ok: false, reason: 'failed' });
     expect(signIns()).toEqual(['load']);
     expect((await prisma.brickComputer.findUnique({ where: { botId: sara.brickId } }))?.signInsKeptFor).toBe(sara.id);
+  });
+
+  /** A Brick whose owner signed in with the browser and handed back: three cookies are kept. */
+  async function signedIn(name: string) {
+    const one = await person(name);
+    await openBrowser(one.brickId, one.id, 'Browser', NOW);
+    cookies = 3;
+    await handBack(one.brickId, one.id);
+    await settled(one.brickId);
+    expect((await computerOf(one.brickId)).signInsKeptFor).toBe(one.id);
+    asked = [];
+    return one;
+  }
+
+  it('books no time for an opening that fails before the screen is handed over', async () => {
+    const sara = await person('sara');
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { signInsKeptFor: sara.id } });
+    loadFails = true;
+    let id = '';
+    during = async (command) => {
+      if (command.includes('owner-signins')) id = (await jobsOf(sara.brickId))[0].id;
+    };
+    expect(await openBrowser(sara.brickId, sara.id, 'Browser', new Date(Date.now() - 5 * 60_000))).toEqual({ ok: false, reason: 'failed' });
+    expect((await jobsOf(sara.brickId))[0]).toMatchObject({ id, status: 'stopped', secondsRun: 0 });
+    expect(await timeOf(id)).toBeNull();
+    expect(await prisma.meterReservation.count({ where: { personId: sara.id, state: { not: 'released' }, reservationKey: { contains: id } } })).toBe(0);
+    expect((await computerView(sara.brickId, sara.id))?.month?.leftFraction).toBe(1);
+    // Nor when the sweep writes what is missing from the books
+    await sweepComputers(minutes(60));
+    expect(await timeOf(id)).toBeNull();
+  });
+
+  it('books no time for an opening the sweep or a Stop ends before the hand-over', async () => {
+    for (const how of ['sweep', 'stop']) {
+      const sara = await person(how);
+      await openBrowser(sara.brickId, sara.id, 'Browser', new Date(Date.now() - 5 * 60_000));
+      // As an opening that died half way left it: claimed and awake, the screen never theirs
+      await prisma.computerJob.updateMany({ where: { botId: sara.brickId }, data: { status: 'running', control: 'brick', browserUsedAt: null } });
+      if (how === 'sweep') expect(await sweepBrowserSessions(minutes(3))).toBe(1);
+      else await stopJobFor(sara.brickId, sara.id);
+      const [job] = await jobsOf(sara.brickId);
+      expect(job).toMatchObject({ status: 'stopped', secondsRun: 0 });
+      expect(await timeOf(job.id)).toBeNull();
+    }
+  });
+
+  it('starts the time when the screen is handed over, not while it is being made ready', async () => {
+    const sara = await person('sara');
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { signInsKeptFor: sara.id } });
+    during = async (command) => {
+      if (command.includes('owner-signins')) await new Promise((resolve) => setTimeout(resolve, 700));
+    };
+    const at = new Date();
+    await openBrowser(sara.brickId, sara.id, 'Browser', at);
+    const [job] = await jobsOf(sara.brickId);
+    expect(job.secondsRun).toBe(0);
+    expect(job.stretchStarted!.getTime() - at.getTime()).toBeGreaterThanOrEqual(700);
+    expect(job.stretchStarted).toEqual(job.browserUsedAt);
+  });
+
+  it('is not closed by the sweep while its computer is changing hands', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    await prisma.computerJob.updateMany({ where: { botId: sara.brickId }, data: { status: 'running', control: 'brick', browserUsedAt: null } });
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'fencing', controlLeaseUntil: new Date(Date.now() + 60_000) } });
+    expect(await sweepBrowserSessions(minutes(3))).toBe(0);
+    // Its leader is gone and nothing finished it: closed
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlLeaseUntil: new Date(Date.now() - 1000) } });
+    expect(await sweepBrowserSessions(minutes(3))).toBe(1);
+  });
+
+  it('answers a hand back once the ending is written, before the files, the clean-up and the rest', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    during = async (command) => {
+      if (command === 'universe-clean') await held;
+    };
+    const back = await handBack(sara.brickId, sara.id);
+    expect(back.ok && back.job.status).toBe('stopped');
+    expect((await jobsOf(sara.brickId))[0].endClosedAt).toBeNull();
+    release();
+    await settled(sara.brickId);
+    await until(async () => (await computerOf(sara.brickId)).machine === 'resting');
+  });
+
+  it('puts kept sign-ins in only when no other job is on the machine', async () => {
+    const sara = await signedIn('sara');
+    const one = await startJob({ botId: sara.brickId, personId: sara.id, title: 'look one', writes: false });
+    expect(one.ok && one.job.status).toBe('running');
+    expect(signIns()).toEqual(['load']);
+    const two = await startJob({ botId: sara.brickId, personId: sara.id, title: 'look two', writes: false });
+    expect(two.ok && two.job.status).toBe('running');
+    expect(signIns()).toEqual(['load']);
+  });
+
+  it('forgets the sign-ins when the owner says so: the machine deletes them and no job gets them again', async () => {
+    const sara = await signedIn('sara');
+    await startJob({ botId: sara.brickId, personId: sara.id, title: 'look', writes: false });
+    expect((await computerView(sara.brickId, sara.id))?.signInsKept).toBe(true);
+    const omar = await person('omar');
+    expect(await forgetSignIns(sara.brickId, omar.id)).toBeNull();
+    asked = [];
+    const view = await forgetSignIns(sara.brickId, sara.id);
+    expect(view?.signInsKept).toBeUndefined();
+    expect(signIns()).toEqual(['forget']);
+    expect(await computerOf(sara.brickId)).toMatchObject({ signInsKeptFor: null, signInsDeleteDue: null });
+    await stopJobFor(sara.brickId, sara.id);
+    asked = [];
+    await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+    expect(signIns()).toEqual([]);
+  });
+
+  it('wakes a resting computer to delete them, and rests it again', async () => {
+    const sara = await signedIn('sara');
+    await until(async () => (await computerOf(sara.brickId)).machine === 'resting');
+    await forgetSignIns(sara.brickId, sara.id);
+    await until(async () => (await computerOf(sara.brickId)).signInsDeleteDue === null);
+    await until(async () => (await computerOf(sara.brickId)).machine === 'resting');
+    expect(signIns()).toEqual(['forget']);
+  });
+
+  it('deletes what a computer could not be reached for before anything runs on it, and leaves a turned-off one stopped', async () => {
+    const sara = await signedIn('sara');
+    await until(async () => (await computerOf(sara.brickId)).machine === 'resting');
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { machine: 'broken' } });
+    await forgetSignIns(sara.brickId, sara.id);
+    expect(await computerOf(sara.brickId)).toMatchObject({ signInsKeptFor: null, signInsDeleteDue: 'all' });
+    expect(signIns()).toEqual([]);
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { machine: 'resting' } });
+    await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+    expect(signIns()).toEqual(['forget']);
+    expect((await computerOf(sara.brickId)).signInsDeleteDue).toBeNull();
+  });
+
+  it('throws away the older copy when a save does not reach the machine, or is refused by it', async () => {
+    for (const how of ['refused', 'asleep']) {
+      const sara = await signedIn(how);
+      await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+      asked = [];
+      if (how === 'refused') keepFails = true;
+      else await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { machine: 'resting' } });
+      await handBack(sara.brickId, sara.id);
+      await settled(sara.brickId);
+      expect((await computerOf(sara.brickId)).signInsKeptFor).toBeNull();
+      if (how === 'refused') expect(signIns()).toEqual(['keep', 'drop']);
+      else {
+        // Deleted as the computer next comes up
+        await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { machine: 'resting' } });
+        await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+        expect(signIns()).toEqual(['drop']);
+      }
+      expect((await computerOf(sara.brickId)).signInsDeleteDue).toBeNull();
+      keepFails = false;
+    }
+  });
+
+  it('does not keep sign-ins that were forgotten while they were being saved', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    cookies = 3;
+    during = async (command) => {
+      if (!/^ACTION="keep"$/m.test(command)) return;
+      during = async () => undefined;
+      await forgetSignIns(sara.brickId, sara.id);
+    };
+    await handBack(sara.brickId, sara.id);
+    await settled(sara.brickId);
+    expect(await computerOf(sara.brickId)).toMatchObject({ signInsKeptFor: null, signInsDeleteDue: null });
+    expect(signIns()).toEqual(['forget', 'keep', 'drop']);
   });
 });
