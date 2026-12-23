@@ -32,7 +32,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!allowKeyAttempt(user.id)) return respond(request, { error: 'Too many tries. Wait a minute and try again.' }, 429);
     const result = await checkAndRecord(key);
     if (!result.ok && 'busy' in result) return respond(request, { status: 'busy', message: `${result.message} ${key.name} stays as it is.` });
-    return respond(request, result.ok ? { status: 'working' } : { status: 'down', message: result.message });
+    if (!result.ok) return respond(request, { status: 'down', message: result.message });
+    // A check never revives a key that went Down while it ran, so the answer is the key's state now, not only what the check saw
+    const now = await prisma.botsAiProvider.findFirst({ where: { providerId: id, ownerId: user.id }, select: { downSince: true } });
+    return respond(request, now?.downSince ? { status: 'down', message: `${key.name} went down while it was being checked. Check it again.` } : { status: 'working' });
   } catch (error) {
     console.error('[AiKeys] Check failed:', error instanceof Error ? error.message : 'unknown');
     return respond(request, { error: 'Internal server error' }, 500);

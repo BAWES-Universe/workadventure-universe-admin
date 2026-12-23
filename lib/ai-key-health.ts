@@ -289,9 +289,13 @@ export async function checkKey(key: KeyRow, { askChat = false }: { askChat?: boo
     const listed = models.ok ? models.models.filter((model) => known?.[model]?.tools !== false) : [];
     // Its owner's Bricks may be on a model that is not among the few listed ones that get asked, so theirs go first
     const own = (await ownBrickModels(key, info.kind)).filter((model) => known?.[model]?.tools !== false);
+    // ...but never all the tries: one is left for the list, the provider's suggested model first
+    const first = own.slice(0, ANSWER_TRIES - 1);
+    const spare = info.suggestedModel && listed.includes(info.suggestedModel) ? [info.suggestedModel] : [];
     const facts = { ...known };
-    for (const model of own) facts[model] = { ...facts[model], tools: true };
-    const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true }, [...new Set([...own, ...listed])], own[0] ?? info.suggestedModel, undefined, facts);
+    for (const model of first.length > 0 ? [...first, ...spare] : []) facts[model] = { ...facts[model], tools: true };
+    const candidates = [...new Set([...first, ...spare, ...listed, ...own])];
+    const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true }, candidates, first[0] ?? info.suggestedModel, undefined, facts);
     if (!found.ok && found.reason !== 'request') return failed(found);
     // A refused request is no reply, so a Down key is left as it is
     if (!found.ok && key.downSince) return { ok: false, busy: true, message: found.message };

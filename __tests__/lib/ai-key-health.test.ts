@@ -1048,6 +1048,17 @@ describe('checkKey and checkAndRecord', () => {
       expect(db.updateMany.mock.calls.filter(([call]) => call.data.downSince === null)).toHaveLength(0);
     });
 
+    it('a Down key with no saved model keeps one try for the list when its owner’s Bricks name four or more', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['a', 'b', 'deepseek-v4-flash'], facts: { a: { tools: true } } });
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'm1' }, { aiModel: 'm2' }, { aiModel: 'm3' }, { aiModel: 'm4' }]);
+      chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
+      await checkKey(downNow(hosted));
+      const asked = chat.mock.calls.map(([call]) => call.model);
+      expect(asked.slice(0, 3)).toEqual(['m1', 'm2', 'm3']);
+      expect(asked).toHaveLength(4);
+      expect(['a', 'b', 'deepseek-v4-flash']).toContain(asked[3]);
+    });
+
     it.each([
       ['lists no models', { ok: true, models: [], facts: {} }],
       ['has no model list', { ok: false, noList: true, reason: 'other', message: 'no list' }],
