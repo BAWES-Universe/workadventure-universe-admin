@@ -112,7 +112,7 @@ export async function checkReplyAllowance(
     throw new ReplyAllowanceError('source must be universe-ai, provider or own-key', 400);
   }
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, dailyReplyCap: true, createdById: true } });
-  if (!bot) throw new ReplyAllowanceError('Bot not found', 404);
+  if (!bot) throw new ReplyAllowanceError('Brick not found', 404);
 
   const userId = typeof input.userId === 'string' && input.userId ? input.userId.slice(0, 255) : null;
   if (!userId) return { allowed: true };

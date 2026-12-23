@@ -27,7 +27,7 @@ export async function PATCH(
       WHERE id = ${id} AND room_id IS NOT NULL
       RETURNING id
     `);
-    if (updated.length === 0) return NextResponse.json({ error: 'Bot not found' }, { status: 404 });
+    if (updated.length === 0) return NextResponse.json({ error: 'Brick not found' }, { status: 404 });
     return NextResponse.json({ showToolCalls });
   } catch (error) {
     if (error instanceof z.ZodError || error instanceof SyntaxError) {
@@ -110,7 +110,7 @@ export async function GET(
 
     // A Brick (game #1992) is its owner's: its page is not opened here, by a super admin either
     if (bot && bot.roomId === null) {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404 });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404 });
     }
 
     // Build where clause for usage history (always fetch usage, even if bot was deleted)

@@ -116,7 +116,7 @@ export async function maxAppsPerBot(db?: Pick<Prisma.TransactionClient, 'appSett
 /** The line a person reads when a bot is full of Apps; every way of adding one says it the same. */
 export class AppsFull extends Error {
   constructor(readonly max: number) {
-    super(`Maximum of ${max} apps per bot reached`);
+    super(`Maximum of ${max} apps per Brick reached`);
   }
 }
 

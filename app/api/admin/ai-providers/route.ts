@@ -171,8 +171,8 @@ export async function POST(request: NextRequest) {
     });
 
     return NextResponse.json(provider, { status: 201 });
-  } catch (error: any) {
-    if (error.message?.includes('ENCRYPTION_KEY')) {
+  } catch (error) {
+    if ((error as Error).message?.includes('ENCRYPTION_KEY')) {
       return NextResponse.json(
         { error: 'Encryption key not configured' },
         { status: 500 }

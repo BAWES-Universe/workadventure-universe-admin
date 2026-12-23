@@ -115,7 +115,7 @@ export async function GET(request: NextRequest) {
             oldestKept: null,
             newestKept: null,
           },
-          note: 'Preview is approximate. Actual cleanup may vary per bot.',
+          note: 'Preview is approximate. Actual cleanup may vary per Brick.',
         },
         { headers: corsHeaders(request) }
       );

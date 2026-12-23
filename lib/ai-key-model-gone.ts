@@ -197,9 +197,9 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
           userId: key.ownerId,
           kind: 'ai-key-moved',
           dedupeKey: `models-gone:${key.providerId}:${elsewhere.id}:${names.length === 1 ? elsewhere.botIds[0] : 'many'}:${new Date().toISOString()}`,
-          title: names.length === 1 ? `${names[0]} moved to Universe AI` : `${names.length} bots moved to Universe AI`,
+          title: names.length === 1 ? `${names[0]} moved to Universe AI` : `${names.length} Bricks moved to Universe AI`,
           body: `${label} no longer has any of the models ${key.name} may use in ${elsewhere.name}, so ${
-            names.length === 1 ? `${names[0]} now replies` : `the ${names.length} bots there now reply`
+            names.length === 1 ? `${names[0]} now replies` : `the ${names.length} Bricks there now reply`
           } on Universe AI.`,
           href: '/admin/you/ai-keys',
         });
@@ -243,7 +243,7 @@ async function tellBrickMoved(
       title: `${bot.name} now replies with ${moved.next}`,
       // A Brick is in no universe, and its own model picker comes with Bricks: neither is named for it
       body: `${moved.label} ${moved.listed ? 'doesn’t answer with' : 'no longer has'} ${moved.gone}, so ${bot.name}${moved.universe ? ` in ${moved.universe.name}` : ''} moved to ${moved.next} on ${key.name}.${
-        moved.universe ? ' Pick another model for it on its bot page if you like.' : ''
+        moved.universe ? ' Pick another model for it on its Brick page if you like.' : ''
       }`,
       href: '/admin/you/ai-keys',
     });

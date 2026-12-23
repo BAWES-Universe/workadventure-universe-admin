@@ -225,7 +225,7 @@ export async function GET(
       // Someone who is not signed in gets the same answer for a bot that does not exist as for a members-only
       // one, so the answer does not tell them which bots exist
       const response = isAuthenticated
-        ? NextResponse.json({ error: 'Bot not found' }, { status: 404 })
+        ? NextResponse.json({ error: 'Brick not found' }, { status: 404 })
         : NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
         response.headers.set(key, value);
@@ -240,7 +240,7 @@ export async function GET(
       const response = isAdminToken || ownsBrick(bot, userId)
         ? NextResponse.json(transformBot(bot))
         : isAuthenticated
-          ? NextResponse.json({ error: 'Bot not found' }, { status: 404 })
+          ? NextResponse.json({ error: 'Brick not found' }, { status: 404 })
           : NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
         response.headers.set(key, value);
@@ -267,7 +267,7 @@ export async function GET(
     if (!isPublic && !isAdminToken && userId && !(await mayReadRoomBots(room, userId))) {
       // The same answer as for a bot that does not exist, so a stranger learns nothing about it
       const response = NextResponse.json(
-        { error: 'Bot not found' },
+        { error: 'Brick not found' },
         { status: 404 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -349,7 +349,7 @@ export async function PUT(
 
     if (!existingBot) {
       const response = NextResponse.json(
-        { error: 'Bot not found' },
+        { error: 'Brick not found' },
         { status: 404 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -378,7 +378,7 @@ export async function PUT(
       const hasPermission = await canManageThisBot(userId, null, existingBot, { creatorPasses: false });
       if (!hasPermission) {
         const response = NextResponse.json(
-          { error: 'You do not have permission to manage bots in this room' },
+          { error: 'You do not have permission to manage Bricks in this room' },
           { status: 403 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -467,7 +467,7 @@ export async function PUT(
         const hasPermission = await canManageBots(userId, resolvedRoomId);
         if (!hasPermission) {
           const response = NextResponse.json(
-            { error: 'You do not have permission to manage bots in the target room' },
+            { error: 'You do not have permission to manage Bricks in the target room' },
             { status: 403 }
           );
           Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -703,7 +703,7 @@ export async function DELETE(
 
     if (!bot) {
       const response = NextResponse.json(
-        { error: 'Bot not found' },
+        { error: 'Brick not found' },
         { status: 404 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -730,7 +730,7 @@ export async function DELETE(
       const hasPermission = await canManageThisBot(userId, null, bot, { creatorPasses: false });
       if (!hasPermission) {
         const response = NextResponse.json(
-          { error: 'You do not have permission to manage bots in this room' },
+          { error: 'You do not have permission to manage Bricks in this room' },
           { status: 403 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -747,7 +747,7 @@ export async function DELETE(
     if (count > 0) await syncToolSignInNotices(id);
     if (count === 0) {
       const response = NextResponse.json(
-        { error: 'Bot not found' },
+        { error: 'Brick not found' },
         { status: 404 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {

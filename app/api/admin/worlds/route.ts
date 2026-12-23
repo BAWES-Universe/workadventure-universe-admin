@@ -1,22 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { ADMIN_KEY, syncNewWorld } from '@/lib/roles';
 import { joinUniverse, roleIdsForTags } from '@/lib/universe-members';
 import { z } from 'zod';
+import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
 import { reportFailure } from '@/lib/report-failure';
 
 const createWorldSchema = z.object({
   universeId: z.string().uuid(),
-  slug: z.string().min(1).max(100),
+  slug: z.string().min(1).max(100).refine(validWamSegment, 'Invalid address.'),
   name: z.string().min(1).max(200),
   description: z.string().nullable().optional(),
   isPublic: z.boolean().default(true),
   featured: z.boolean().default(false),
   thumbnailUrl: z.string().url().nullable().optional(),
 });
+
+type ListedWorld = Prisma.WorldGetPayload<{
+  include: {
+    universe: { select: { id: true; name: true; slug: true } };
+    _count: { select: { rooms: true; members: true } };
+  };
+}>;
 
 // GET /api/admin/worlds - List all worlds
 export async function GET(request: NextRequest) {
@@ -51,7 +60,7 @@ export async function GET(request: NextRequest) {
     // System's worlds, when they are hidden from lists (the start room is elsewhere); null otherwise
     const hidden = await hiddenSystemOwnerId();
 
-    const where: any = {};
+    const where: Prisma.WorldWhereInput = {};
     
     if (search) {
       where.OR = [
@@ -111,7 +120,7 @@ export async function GET(request: NextRequest) {
     
     // For discover scope, featured first (super admins pin them), then by total accesses (descending)
     // Otherwise, sort by createdAt (descending)
-    let worlds: any[];
+    let worlds: ListedWorld[];
     let total: number;
     
     if (scope === 'discover' && userId && !isAdminToken) {
@@ -151,7 +160,7 @@ export async function GET(request: NextRequest) {
           `;
       
       const worldIdsWithCounts = await query;
-      const worldIds = worldIdsWithCounts.map((w: any) => w.world_id);
+      const worldIds = worldIdsWithCounts.map((w) => w.world_id);
       
       // Get total count
       const totalQuery = search
@@ -201,7 +210,7 @@ export async function GET(request: NextRequest) {
         
         // Maintain the order from the sorted query
         const worldMap = new Map(worlds.map(w => [w.id, w]));
-        worlds = worldIds.map(id => worldMap.get(id)).filter(Boolean) as any[];
+        worlds = worldIds.map(id => worldMap.get(id)).filter(Boolean) as ListedWorld[];
       } else {
         worlds = [];
       }
@@ -235,7 +244,7 @@ export async function GET(request: NextRequest) {
     
     // Calculate aggregated favorites counts for all worlds
     // Count favorites directly by worldId (much more efficient)
-    const worldIds = worlds.map((w: any) => w.id);
+    const worldIds = worlds.map((w) => w.id);
     const favoritesByWorld = worldIds.length > 0
       ? await prisma.favorite.groupBy({
           by: ['worldId'],
@@ -255,7 +264,7 @@ export async function GET(request: NextRequest) {
     );
 
     // Add favorites count to each world
-    const worldsWithFavorites = worlds.map((world: any) => ({
+    const worldsWithFavorites = worlds.map((world) => ({
       ...world,
       _count: {
         ...world._count,

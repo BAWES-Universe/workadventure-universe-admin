@@ -1,9 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { addCostRow, emptyCostTotals } from '@/lib/ai-usage-cost';
 import { reportFailure } from '@/lib/report-failure';
+import { addCostRow, emptyCostTotals, type CostTotals } from '@/lib/ai-usage-cost';
+
+type UsageTotals = CostTotals & {
+  calls: number;
+  tokens: number;
+  duration: number;
+  errors: number;
+};
 
 /**
  * GET /api/admin/ai-providers/usage
@@ -33,7 +41,7 @@ export async function GET(request: NextRequest) {
     const botId = searchParams.get('botId');
 
     // Build where clause
-    const where: any = {};
+    const where: Prisma.BotsAiUsageWhereInput = {};
     
     if (startDate || endDate) {
       where.timestamp = {};
@@ -100,8 +108,8 @@ export async function GET(request: NextRequest) {
       totalCost: 0,
       totalDuration: 0,
       errorCount: 0,
-      byProvider: {} as Record<string, any>,
-      byBot: {} as Record<string, any>,
+      byProvider: {} as Record<string, UsageTotals & { providerId: string; providerName: string; providerType: string }>,
+      byBot: {} as Record<string, UsageTotals & { botId: string; botName: string }>,
     };
 
     // Real prices, old estimates and calls with no price stay apart (game #1173): a flat-rate guess added to a real price tells nothing
