@@ -19,6 +19,7 @@ import { createBrick } from '@/lib/brick-create';
 import { memoryItemKey } from '@/lib/bot-memory-items';
 import { storedPlayerId } from '@/lib/player-id';
 import { passBotGate, seenByAll } from '@/lib/bot-files';
+import { dropForgottenFrom } from '@/lib/bot-privacy';
 import { adoptEmailRows, forgetKeys, ITEM_FORGET_BATCH, lockPeople, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
 import { findFiles } from '@/lib/bot-file-search';
 import { acknowledgeForgets, takeForgets } from '@/lib/bot-privacy';
@@ -488,8 +489,66 @@ run('what a bot remembers about a person (real database)', () => {
       await new Promise((resolve) => setTimeout(resolve, 500));
       if (!immediate) expect(await rows(melodyId, after)).not.toBeNull();
       expect(await rows(melodyId, saved)).toBeNull();
+      // The bot server is told to drop its copy, so it cannot come back as the next holder's
+      expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: saved, reportedAt: null } })).toBe(1);
+      const next = await prisma.user.create({ data: { uuid: `next-${immediate}-${tag}`, email, name: 'Next', isGuest: false } });
+      await save(asBotServer(`/api/bots/memory/${melodyId}`, body), params(melodyId));
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(await rows(melodyId, saved)).toBeNull();
+      await prisma.user.delete({ where: { id: next.id } });
+      await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId, userUuid: saved } });
     }
     await prisma.user.delete({ where: { id: user.id } });
+  });
+
+  it('writes nothing more in the same request once a save was turned away', async () => {
+    const email = `twice-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const user = await prisma.user.create({ data: { uuid: `twice-${tag}`, email, name: 'Twice', isGuest: false } });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const holding = prisma.$transaction(async (tx) => {
+      await lockPeople(tx, melodyId, [saved]);
+      await gate;
+    });
+    await settle();
+    // Both halves of the request carry the same copy: the list, then the one saved at once
+    const answered = save(asBotServer(`/api/bots/memory/${melodyId}`, { saveType: 'immediate', userUuid: email, emotions: { mood: 1 }, memories: [{ userUuid: email, isGuest: false, memories: memoryOf() }] }), params(melodyId));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await prisma.user.update({ where: { id: user.id }, data: { email: `twice-changed-${tag}@example.test` } });
+    release();
+    await holding;
+    await answered;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(await rows(melodyId, saved)).toBeNull();
+    await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId, userUuid: saved } });
+    await prisma.user.delete({ where: { id: user.id } });
+  });
+
+  it('keeps a fresh row saved after the Forget was reported, while the cleanup of an earlier save waited', async () => {
+    const saved = storedPlayerId(`fresh-${tag}@example.test`);
+    const notice = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: saved } });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Under the person's lock: the bot server reports the Forget, and someone new is saved
+    const holding = prisma.$transaction(async (tx) => {
+      await lockPeople(tx, melodyId, [saved]);
+      await gate;
+      await tx.botMemoryForget.delete({ where: { id: notice.id } });
+      await tx.botsMemory.create({ data: { botId: melodyId, userUuid: saved, isGuest: true, memories: memoryOf() } });
+    });
+    await settle();
+    const cleaning = dropForgottenFrom(melodyId, [saved]);
+    await settle();
+    release();
+    await holding;
+    expect(await cleaning).toBe(0);
+    expect(await rows(melodyId, saved)).not.toBeNull();
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
   });
 
   it('two Forgets that reach one moved-off row under different locks both hold', async () => {

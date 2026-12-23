@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { lockPeople } from '@/lib/bot-memory-person';
 import { isEmailId, nameForBotServer, storedPlayerId, type BotServerAsker } from './player-id';
 
 /**
@@ -217,15 +218,27 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
  */
 export async function dropForgottenFrom(botId: string, written: string[]): Promise<number> {
   if (written.length === 0) return 0;
+  if ((await forgottenAmong(prisma, botId, written)).length === 0) return 0;
+  // Looked at again under the lock a save takes: a Forget reported since, with a fresh save after it, leaves that row alone
+  return prisma.$transaction(
+    async (tx) => {
+      await lockPeople(tx, botId, written);
+      const drop = await forgottenAmong(tx, botId, written);
+      if (drop.length > 0) await tx.botsMemory.deleteMany({ where: { botId, userUuid: { in: drop } } });
+      return drop.length;
+    },
+    { timeout: 70_000, maxWait: 10_000 },
+  );
+}
+
+/** Which of these a Forget waits for right now. */
+async function forgottenAmong(db: Pick<Prisma.TransactionClient, 'botMemoryForget'>, botId: string, userUuids: string[]): Promise<string[]> {
   const now = Date.now();
-  const rows = await prisma.botMemoryForget.findMany({ where: { botId }, select: { userUuid: true, reportedAt: true } });
+  const rows = await db.botMemoryForget.findMany({ where: { botId }, select: { userUuid: true, reportedAt: true } });
   const live = rows.filter((row) => !isStaleLegacyForget(row, now));
   const everyone = live.some((row) => row.userUuid === null);
   const forgotten = namedBy(live);
-  const drop = written.filter((userUuid) => everyone || forgotten.has(userUuid));
-  if (drop.length === 0) return 0;
-  await prisma.botsMemory.deleteMany({ where: { botId, userUuid: { in: drop } } });
-  return drop.length;
+  return userUuids.filter((userUuid) => everyone || forgotten.has(userUuid));
 }
 
 /**
