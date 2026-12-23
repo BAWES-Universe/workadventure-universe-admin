@@ -8,9 +8,10 @@ import { monthOf } from '@/lib/meter-values';
  *
  * - Voice notes Universe AI hears (`voice_note_turns`): from the moment a note is reserved until its event is written. The event is written
  *   in the same transaction that sets `heard_seconds` (lib/voice-note-turns.ts), so `heard_seconds` being empty is exactly "no event yet".
+ *   A hearing that failed with a charge is written the same way.
  *   A note stays reserved after its worker's lease runs out (the lease only says who may run the next step): a late `heard` is still
- *   accepted, so only the note's end frees its seconds: heard (the event takes over), or given back (`released`: nothing was charged). A
- *   hearing that failed with a charge, or was lost, stays counted: nothing says it was free.
+ *   accepted, so only the note's end frees its seconds: its event takes over, or it is given back (`released`: nothing was charged). A
+ *   hearing that may have been charged, or was lost, stays counted here: nothing says it was free.
  * - Spoken replies admitted for a person (`voice_reply_uses`): the longest a reply may be, from admission until the usage of what was said
  *   has had time to arrive (`REPLY_HOLD_MS`), or the reply is given back (its row is deleted).
  *
