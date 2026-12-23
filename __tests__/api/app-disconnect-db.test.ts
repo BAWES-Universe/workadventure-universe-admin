@@ -18,9 +18,11 @@ import { noteChatSignIn, recordedSince, runAccountRemovals, searchAccounts } fro
 import { createConnection, disconnect as disconnectConnection, grantToBrick, removeGrant } from '@/lib/app-connections';
 import { connectReadyMade, linkReadyMade } from '@/lib/app-adapter/ready-made';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
+import { takeBack } from '@/lib/app-sharing';
 import { claim, createRequest, decide, endApprovalsForServers, finishAttempt, readRequest } from '@/lib/bot-actions';
 import { createBrick } from '@/lib/brick-create';
 import { DELETE as disconnectApp } from '@/app/api/me/apps/[connectionId]/route';
+import { DELETE as removeFromBrick } from '@/app/api/bots/[id]/mcp-servers/[serverId]/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -211,6 +213,40 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     await new Promise((resolve) => setTimeout(resolve, 500));
     expect(await queued()).toEqual([]);
   });
+
+  it('runs only a few removals at once while the company is slow, so the database stays free, and leaves the rest to the timer', async () => {
+    const adapter = fake();
+    const answers: (() => void)[] = [];
+    adapter.endConnectedAccount.mockImplementation(() => new Promise<boolean>((resolve) => answers.push(() => resolve(true))));
+    setAdapterForTests(adapter);
+    const connections = [];
+    for (let i = 0; i < 12; i += 1) connections.push(await connected(sara, account(`slow${i}`), `slow${i}-${tag}`));
+
+    const disconnecting = Promise.allSettled(connections.map((connection) => disconnectConnection(sara, connection.id)));
+    const pause = (ms: number) => new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms));
+    try {
+      await pause(2_000);
+      // More disconnects than the pool has connections, and an unrelated query is still answered
+      expect(await Promise.race([prisma.user.count().then(() => true), pause(2_000)])).toBe(true);
+      expect(adapter.endConnectedAccount).toHaveBeenCalledTimes(3);
+      // The timer adds none while those run
+      await runAccountRemovals(later(MINUTE));
+      expect(adapter.endConnectedAccount).toHaveBeenCalledTimes(3);
+      expect((await disconnecting).map((one) => one.status)).toEqual(Array(12).fill('fulfilled'));
+      // The others are as they were written down: not tried, and due
+      const rows = await queued();
+      expect(rows).toHaveLength(12);
+      expect(rows.filter((row) => row.attempts === 0 && row.nextTryAt <= new Date())).toHaveLength(9);
+    } finally {
+      adapter.endConnectedAccount.mockResolvedValue(true);
+      answers.forEach((answer) => answer());
+      await disconnecting;
+      await pause(500);
+    }
+    await runAccountRemovals(later(MINUTE));
+    expect(await queued()).toEqual([]);
+    expect(new Set(adapter.endConnectedAccount.mock.calls.map(([id]) => id)).size).toBe(12);
+  }, 30_000);
 
   it('keeps it written down while Apps are off on this Orbit, and removes it when they are on again', async () => {
     setAdapterForTests(null);
@@ -614,8 +650,13 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     return result;
   };
 
+  // A goal is a row under the Brick that taking an App away also holds
+  const aGoal = (botId: string) =>
+    prisma.brickItem.create({ data: { ownerId: sara, botId, kind: 'goal', words: 'Sell the car', outcome: 'Sold', cadence: { type: 'none' }, timeZone: 'Asia/Kuwait' } });
+
   const onASpareBrick = async (name: string) => {
     const botId = (await createBrick({ ownerId: sara, name })).id;
+    await aGoal(botId);
     const connection = await connected(sara, account(name));
     const grant = (await grantToBrick(sara, connection.id, botId))!;
     return { botId, connection, grant };
@@ -649,5 +690,34 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     await card(botId, grant.id, 'still waiting');
     const result = await whileBrickIsDeleted(botId, () => act(connection.id, botId));
     expect(result.error).toBeNull();
+  });
+
+  it('removes an App on the Brick’s own page and deletes the Brick at the same moment without either failing on the other', async () => {
+    setAdapterForTests(null);
+    const { botId, grant } = await onASpareBrick('page');
+    mockUser.current = { id: sara };
+    const result = await whileBrickIsDeleted(botId, async () => {
+      const request = new NextRequest(`http://localhost/api/bots/${botId}/mcp-servers/${grant.id}`, { method: 'DELETE' });
+      return (await removeFromBrick(request, { params: Promise.resolve({ id: botId, serverId: grant.id }) })).status;
+    });
+    expect(result).toEqual({ value: 204, error: null });
+  });
+
+  it('takes a lend back and deletes a Brick that used it at the same moment without either failing on the other', async () => {
+    setAdapterForTests(null);
+    const universe = await prisma.universe.create({ data: { slug: `lent-${tag}`, name: 'Lent', ownerId: sara } });
+    try {
+      const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
+      const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
+      const botId = (await prisma.bot.create({ data: { roomId: room.id, name: 'Guide', createdById: sara, behaviorConfig: {} } })).id;
+      await aGoal(botId);
+      const connection = await createConnection(sara, { name: 'Search', serverUrl: `https://search-${tag}.example/mcp`, authType: 'bearer', authConfig: 'secret', source: 'link' });
+      await prisma.appLend.create({ data: { connectionId: connection.id, universeId: universe.id, lentById: sara } });
+      await prisma.botMcpServer.create({ data: { botId, connectionId: connection.id, name: 'Tracker', serverUrl: '', authType: 'none', connectedById: sara } });
+      const result = await whileBrickIsDeleted(botId, () => takeBack(sara, connection.id, universe.id));
+      expect(result).toEqual({ value: true, error: null });
+    } finally {
+      await prisma.universe.delete({ where: { id: universe.id } });
+    }
   });
 });

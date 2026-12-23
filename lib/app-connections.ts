@@ -7,7 +7,7 @@ import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { endApprovalsForServers, forgetAppCardWords } from '@/lib/bot-actions';
+import { endApprovalsForServers, forgetAppCardWords, holdBricks } from '@/lib/bot-actions';
 import { removeAfterDisconnect, thisServer } from '@/lib/app-account-removal';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
@@ -508,6 +508,7 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
   const removed = await prisma.$transaction(async (tx) => {
     const row = await tx.botMcpServer.findFirst({ where: { botId, connectionId }, select: { id: true } });
     if (!row) return false;
+    await holdBricks(tx, Prisma.sql`${botId}`);
     await clearAppCheckReferences(tx, [{ id: row.id, botId }]);
     await endApprovalsForServers(tx, [row.id]);
     // Gone already when the Brick was deleted while this waited for it
@@ -539,6 +540,7 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
       // A concurrent grant must finish before we list the references to erase, or wait until its App is gone.
       await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${connectionId} FOR UPDATE`;
       const rows = await tx.botMcpServer.findMany({ where: { connectionId }, select: { id: true, botId: true } });
+      await holdBricks(tx, Prisma.sql`SELECT "bot_id" FROM "bot_mcp_servers" WHERE "connection_id" = ${connectionId}`);
       await clearAppCheckReferences(tx, rows);
       await endApprovalsForServers(tx, rows.map((row) => row.id));
       await forgetAppCardWords(tx, connectionId, rows.map((row) => row.id));

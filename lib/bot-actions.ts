@@ -223,7 +223,7 @@ const CLOSE_TRIES = 4;
  * Holds Bricks' rows against deletion until the transaction ends. Taken before any of the App rows under them: deleting a Brick takes
  * the Brick first and those rows after it, so the other order can leave each waiting for the other.
  */
-async function holdBricks(tx: Db, botIds: Prisma.Sql): Promise<void> {
+export async function holdBricks(tx: Db, botIds: Prisma.Sql): Promise<void> {
   await tx.$queryRaw`SELECT "id" FROM "bots" WHERE "id" IN (${botIds}) ORDER BY "id" FOR KEY SHARE`;
 }
 

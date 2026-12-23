@@ -1,13 +1,17 @@
 import * as Sentry from '@sentry/nextjs';
-import type { Prisma } from '@prisma/client';
+import type { AppAccountRemoval, Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { AdapterError, getAdapter } from '@/lib/app-adapter';
+import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 
 /**
  * A ready-made App's sign-in is stored by the App company, under an account id a connection row names. When no row names it any
  * more (disconnected, replaced by a new sign-in, the person deleted) the database writes the id to `app_account_removals`, and it
  * is removed here: at once where someone is waiting, and by a timer until the company says it is gone. An account another
  * connection still names is left alone.
+ *
+ * A removal holds a database connection while the company answers (30 seconds at most), so a process runs only a few at once.
+ * The others stay written down, still due, for the timer.
  *
  * An account is removed only by the server that made it. The connection records that server's public address
  * (`account_made_by`). Connections from before it was recorded, and accounts at the company older than that, count as made by
@@ -29,6 +33,10 @@ const LONGEST_WAIT = 24 * 60 * MINUTE;
 /** A failure is reported from this many failed tries on (at once when a person is needed). */
 const LOUD_AFTER = 5;
 const BATCH = 50;
+/** Removals one process runs at once: well under the database pool (node-postgres' default is 10), which everything else shares. */
+const REMOVALS_AT_ONCE = 3;
+const RUNNING = Symbol.for('universe.apps.account-removals-running');
+const counts = globalThis as unknown as Record<symbol, number | undefined>;
 /** How long someone who disconnects waits for the company before the timer takes over. */
 const NOW_WAIT_MS = 5_000;
 /** How far the company's clock and ours may differ: Kerberos' default allowed clock skew (RFC 4120, section 8.2). */
@@ -106,6 +114,18 @@ export async function removeQueuedAccount(providerAccountId: string, now: Date =
   const self = thisServer();
   // Apps are off on this Orbit (no key), or it does not know its own address: kept as it is until that changes
   if (!adapter?.endConnectedAccount || !self) return 'waiting';
+  // As many as may run are running: not claimed, so it is still due
+  if ((counts[RUNNING] ?? 0) >= REMOVALS_AT_ONCE) return 'waiting';
+  counts[RUNNING] = (counts[RUNNING] ?? 0) + 1;
+  try {
+    return await removeClaimed(row, adapter, self, now);
+  } finally {
+    counts[RUNNING] -= 1;
+  }
+}
+
+async function removeClaimed(row: AppAccountRemoval, adapter: ReadyMadeAdapter, self: string, now: Date): Promise<RemovalOutcome> {
+  const { providerAccountId } = row;
   const nextTryAt = nextTry(row.attempts, now);
   // Claimed by moving its next try on, so two processes do not make the same call
   const claimed = await prisma.appAccountRemoval.updateMany({ where: { providerAccountId, nextTryAt: row.nextTryAt }, data: { nextTryAt, attempts: { increment: 1 } } });

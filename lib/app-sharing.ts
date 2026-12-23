@@ -2,7 +2,7 @@ import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma, type AppConnection, type BotMcpServer } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { endApprovalsForServers } from '@/lib/bot-actions';
+import { endApprovalsForServers, holdBricks } from '@/lib/bot-actions';
 import { canManageBotMcpServers, preloadBotRules, type ManageMemo } from '@/lib/bot-permissions';
 import { lendAccess, lendAccessMany, lendableUniverses, type LendableUniverse } from '@/lib/ai-key-lend';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
@@ -104,6 +104,7 @@ export async function takeBack(ownerId: string, connectionId: string, universeId
     const lend = locked[0];
     if (!lend) return null;
     const rows = await tx.botMcpServer.findMany({ where: { connectionId, bot: { room: { world: { universeId } } } }, select: { id: true, botId: true } });
+    await holdBricks(tx, Prisma.sql`SELECT "bot_id" FROM "bot_mcp_servers" WHERE "connection_id" = ${connectionId}`);
     await clearAppCheckReferences(tx, rows);
     await endApprovalsForServers(tx, rows.map((row) => row.id));
     await tx.botMcpServer.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });
