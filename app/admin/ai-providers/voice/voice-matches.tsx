@@ -167,7 +167,9 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
                   {brick.name.trim().charAt(0).toUpperCase()}
                 </span>
                 <span className="grid min-w-0 flex-1">
-                  <strong className="truncate text-[15px] font-semibold" dir="auto">{brick.name}</strong>
+                  <strong className="truncate text-[15px] font-semibold">
+                    <bdi>{brick.name}</bdi>
+                  </strong>
                   <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-[13px] text-muted-foreground">
                     <bdi>{brick.from.name}</bdi>
                     <ArrowRight size={13} aria-hidden="true" className="rtl:rotate-180" />
