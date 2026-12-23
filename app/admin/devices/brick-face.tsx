@@ -16,3 +16,16 @@ export function BrickFace({ look }: { look: string | null }) {
     </span>
   );
 }
+
+/** A Brick's name and line. One that is switched off says so: the device can't reach it until it is on again. */
+export function BrickText({ brick }: { brick: { name: string; description: string | null; enabled: boolean } }) {
+  return (
+    <span className={styles.brickText}>
+      <span className={styles.brickName}>
+        <strong>{brick.name}</strong>
+        {!brick.enabled && <span className={styles.off}>Off</span>}
+      </span>
+      {brick.description && <span className={styles.brickLine}>{brick.description}</span>}
+    </span>
+  );
+}

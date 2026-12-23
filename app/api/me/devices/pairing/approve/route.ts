@@ -1,6 +1,6 @@
 import type { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { answer, answerOf, failed, linker, signedInLately } from '@/lib/brick-device/http';
+import { answer, answerOf, failed, linker, signInAgain, signedInLately } from '@/lib/brick-device/http';
 import { approvePairing } from '@/lib/brick-device/pairing';
 import { DEFAULT_DEVICE_NAME, MAX_SEATS, NAME_MAX } from '@/lib/brick-device/values';
 
@@ -22,7 +22,7 @@ export async function POST(request: NextRequest) {
     if (owner.response) return owner.response;
     const parsed = bodySchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return answer({ error: 'Invalid input data' }, 400);
-    if (!(await signedInLately(request))) return answer({ error: 'Sign in again to link a device.', code: 'sign_in_again' }, 403);
+    if (!(await signedInLately(request))) return signInAgain();
     const { secret, botIds, name } = parsed.data;
     return answerOf(await approvePairing(owner.who, secret, botIds, name || DEFAULT_DEVICE_NAME));
   } catch (error) {

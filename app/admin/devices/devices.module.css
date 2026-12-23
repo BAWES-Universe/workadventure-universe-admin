@@ -26,8 +26,10 @@ button.brick:hover { border-color: hsl(var(--foreground) / 0.25); }
 button.brick:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
 .brick[aria-pressed='true'] { border-color: #7c5cff; box-shadow: 0 0 0 1px #7c5cff inset; }
 .brickText { display: grid; gap: 2px; min-width: 0; flex: 1; }
-.brickText strong { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
-.brickText span { font-size: 12px; color: hsl(var(--muted-foreground)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brickName { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.brickName strong { min-width: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.off { flex: none; padding: 0 8px; border: 1px solid hsl(var(--foreground) / 0.2); border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 18px; color: hsl(var(--muted-foreground)); }
+.brickLine { font-size: 12px; color: hsl(var(--muted-foreground)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tick { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; border: 1px solid hsl(var(--foreground) / 0.25); color: #fff; }
 .brick[aria-pressed='true'] .tick { border: 0; background-image: var(--brand-gradient); }
 
@@ -35,6 +37,7 @@ button.brick:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset
 .faceBox { flex: none; display: grid; place-items: center; width: 40px; height: 40px; color: hsl(var(--muted-foreground)); }
 
 .device { display: grid; gap: 14px; scroll-margin-top: 80px; }
+.deviceHead { display: grid; gap: 8px; }
 .device + .device { border-top: 1px solid hsl(var(--border)); padding-top: 26px; }
 .status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; color: hsl(var(--muted-foreground)); }
 .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--status-live); }

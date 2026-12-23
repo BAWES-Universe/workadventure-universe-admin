@@ -2,15 +2,20 @@
 const mockOwner = jest.fn();
 const mockSession = jest.fn();
 const mockApprove = jest.fn();
+const mockOpen = jest.fn();
 jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn(async () => ({ email: 'a@example.test' })) } } }));
 jest.mock('@/lib/brick-api', () => ({ brickOwner: (...args: unknown[]) => mockOwner(...args) }));
 jest.mock('@/lib/auth-token', () => ({ getSessionId: () => 'session', getSessionData: (...args: unknown[]) => mockSession(...args) }));
-jest.mock('@/lib/brick-device/pairing', () => ({ approvePairing: (...args: unknown[]) => mockApprove(...args) }));
+jest.mock('@/lib/brick-device/pairing', () => ({
+  approvePairing: (...args: unknown[]) => mockApprove(...args),
+  openPairing: (...args: unknown[]) => mockOpen(...args),
+}));
 
 import { NextRequest } from 'next/server';
 import { fromGateway, gatewayRoute, answer } from '@/lib/brick-device/http';
 import { mayLinkDevice } from '@/lib/brick-device/allowed';
 import { POST as approve } from '@/app/api/me/devices/pairing/approve/route';
+import { POST as open } from '@/app/api/me/devices/pairing/open/route';
 import { scrubDeviceSecret, scrubKeyRequest } from '@/lib/sentry-private';
 
 const request = (headers: Record<string, string> = {}, body: unknown = {}) =>
@@ -22,7 +27,8 @@ beforeEach(() => {
   process.env.ADMIN_API_TOKEN = 'admin-secret';
   process.env.BOT_SERVICE_TOKEN = 'bot-secret';
   mockOwner.mockResolvedValue({ userId: 'user-1' });
-  mockApprove.mockResolvedValue({ ok: true, state: 'approved' });
+  mockApprove.mockReset().mockResolvedValue({ ok: true, state: 'approved' });
+  mockOpen.mockReset().mockResolvedValue({ ok: true, state: 'open' });
 });
 afterAll(() => {
   process.env = env;
@@ -73,6 +79,34 @@ describe('approving a link', () => {
     const response = await approve(request({}, body));
     expect(response.status).toBe(200);
     expect(mockApprove).toHaveBeenCalledWith(expect.objectContaining({ id: 'user-1' }), body.secret, ['brick-1'], 'Pocket Brick');
+  });
+});
+
+describe('opening a link', () => {
+  const body = { secret: 's'.repeat(43) };
+  const stale = { authTime: Math.floor(Date.now() / 1000) - 25 * 3600 };
+
+  it('asks an old sign-in to sign in again before anything is typed', async () => {
+    process.env.BRICK_DEVICE_TEST_ACCOUNTS = 'a@example.test';
+    mockSession.mockResolvedValue(stale);
+    const response = await open(request({}, body));
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: 'sign_in_again' });
+    expect(mockOpen).not.toHaveBeenCalled();
+  });
+
+  it('opens with a recent one', async () => {
+    process.env.BRICK_DEVICE_TEST_ACCOUNTS = 'a@example.test';
+    mockSession.mockResolvedValue({ authTime: Math.floor(Date.now() / 1000) - 60 });
+    expect((await open(request({}, body))).status).toBe(200);
+    expect(mockOpen).toHaveBeenCalled();
+  });
+
+  it('does not send someone who may not link off to sign in', async () => {
+    process.env.BRICK_DEVICE_TEST_ACCOUNTS = '';
+    mockSession.mockResolvedValue(stale);
+    await open(request({}, body));
+    expect(mockOpen).toHaveBeenCalled();
   });
 });
 

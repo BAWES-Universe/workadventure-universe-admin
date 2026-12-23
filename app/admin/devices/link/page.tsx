@@ -11,7 +11,7 @@ import { DEFAULT_DEVICE_NAME, NAME_MAX } from '@/lib/brick-device/values';
 import { timeAgo } from '@/lib/time-ago';
 import { LoadingRows } from '../../components/ds';
 import { useOrbitFrame } from '../../orbit-frame-context';
-import { BrickFace } from '../brick-face';
+import { BrickFace, BrickText } from '../brick-face';
 import styles from '../devices.module.css';
 
 /**
@@ -117,6 +117,7 @@ export default function LinkDevicePage() {
     setView({ step: 'loading' });
     const answer = await post('open', { secret: secret.current });
     if (answer.ok) follow(answer.data);
+    else if (answer.code === 'sign_in_again') end({ step: 'sign-in' });
     else if (answer.code === 'not_allowed') end({ step: 'blocked', message: answer.error });
     else if (answer.code === 'bad_code') end({ step: 'ended', message: answer.error });
     else setView({ step: 'blocked', message: answer.error, retry: true });
@@ -259,10 +260,7 @@ export default function LinkDevicePage() {
                 <li key={brick.id}>
                   <button type="button" className={styles.brick} aria-pressed={picked.includes(brick.id)} onClick={() => toggle(brick.id)}>
                     <BrickFace look={brick.look} />
-                    <span className={styles.brickText}>
-                      <strong>{brick.name}</strong>
-                      {brick.description && <span>{brick.description}</span>}
-                    </span>
+                    <BrickText brick={brick} />
                     <span className={styles.tick} aria-hidden="true">
                       {picked.includes(brick.id) && <Check size={14} />}
                     </span>

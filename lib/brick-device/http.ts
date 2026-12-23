@@ -42,7 +42,10 @@ export async function linker(request: NextRequest): Promise<{ response: NextResp
   return { who: { id: owner.userId, email: user?.email ?? null, address: address === 'unknown' ? null : address } };
 }
 
-/** Whether the person proved who they are recently enough to approve a new link. */
+/** The answer to a sign-in too old to link a device with. */
+export const signInAgain = () => answer({ error: 'Sign in again to link a device.', code: 'sign_in_again' }, 403);
+
+/** Whether the person proved who they are recently enough to link a new device. */
 export async function signedInLately(request: NextRequest, now: Date = new Date()): Promise<boolean> {
   const sessionId = getSessionId(request);
   const session = sessionId ? await getSessionData(sessionId) : null;

@@ -126,6 +126,9 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     if (!linked.ok || !linked.linked) return;
     expect(linked.seats).toHaveLength(2);
     expect(await pairingStatus(owner, started.secret)).toMatchObject({ ok: true, state: 'linked' });
+    // A device whose answer got lost sees "linked" and signs in with its key
+    expect(await pairingState(started.deviceCode)).toEqual({ state: 'linked' });
+    expect(await who.signIn()).toMatchObject({ ok: true, name: 'Desk' });
     expect((await listDevices(owner)).devices[0]).toMatchObject({ name: 'Desk', onNow: true, botIds: [second, first] });
     expect(await resolveSeat(linked.token, linked.seats[0].seat)).toMatchObject({ ok: true, botId: second });
     expect(await prisma.brickDeviceToken.count({ where: { digest: digestOf(linked.token) } })).toBe(1);

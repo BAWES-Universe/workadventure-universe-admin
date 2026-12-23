@@ -9,7 +9,7 @@ import { authenticatedFetch } from '@/lib/client-auth';
 import type { DeviceList } from '@/lib/brick-device/devices';
 import { NAME_MAX } from '@/lib/brick-device/values';
 import { EmptyCard, LoadError, LoadingRows } from '../components/ds';
-import { BrickFace } from './brick-face';
+import { BrickFace, BrickText } from './brick-face';
 import { seenText } from './seen';
 import styles from './devices.module.css';
 
@@ -104,7 +104,7 @@ function DeviceCard({ device, bricks, act }: { device: Device; bricks: Brick[]; 
 
   return (
     <section id={`device-${device.id}`} className={styles.device} aria-labelledby={`device-${device.id}-name`}>
-      <div>
+      <div className={styles.deviceHead}>
         {renaming ? (
           <form className={styles.rename} onSubmit={rename}>
             <Input aria-label="Device name" maxLength={NAME_MAX} value={name} onChange={(event) => setName(event.target.value)} autoFocus />
@@ -154,10 +154,7 @@ function DeviceCard({ device, bricks, act }: { device: Device; bricks: Brick[]; 
           return (
             <li key={brick.id} className={styles.brick}>
               <BrickFace look={brick.look} />
-              <span className={styles.brickText}>
-                <strong>{brick.name}</strong>
-                {brick.description && <span>{brick.description}</span>}
-              </span>
+              <BrickText brick={brick} />
               <Switch
                 checked={isOn}
                 disabled={busy || last}

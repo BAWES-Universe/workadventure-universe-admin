@@ -13,7 +13,7 @@ setting is removed with that step.
 1. The device asks for a challenge, signs it with its key and starts a link. It shows a QR code and six digits.
 2. The owner opens the link (the QR code), signed in. The secret is after the `#`, so it is in no server's address log.
 3. The owner types the six digits from the device's screen, picks Bricks and names the device. A sign-in older than a day
-   is asked to sign in again.
+   is asked to sign in again, when the link opens and again at approval.
 4. The device shows "Link to <name>?" with the Bricks. A press on the device, signed by its key, links it.
 
 A link lasts ten minutes, is used once, and ends after five wrong tries. Wrong, used and old codes get the same answer.
@@ -32,6 +32,9 @@ with `\n`:
 | `start`   | `universe-device:v1`, `start`, challenge, publicKey, model, firmwareVersion      |
 | `confirm` | `universe-device:v1`, `confirm`, deviceCode, answer (`link`/`refuse`), approval  |
 | `signin`  | `universe-device:v1`, `signin`, challenge, publicKey, firmwareVersion            |
+
+A device whose `confirm` answer got lost asks `state`, sees `linked`, and signs in with its key (`signin`), which gives
+it its token and seats. After the ten minutes `state` says `ended`; signing in still works if it was linked.
 
 `approval` comes from `state` and stands for what the screen shows. A token lasts an hour and carries the device's link
 number; it stops working when that number goes up (disconnect, a new link, a Brick leaving the device or its owner).
