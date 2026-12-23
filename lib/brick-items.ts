@@ -399,7 +399,7 @@ export async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
 const NOT_HELD = { heldSince: null, heldToldAt: null, heldNoticeAt: null } as const;
 
 /** Whatever takes an item out of "on", or sets its time afresh, ends a snoozed occurrence: nothing is snoozed and the recurrence stands alone. */
-const NOT_SNOOZED = { regularDueAt: null, snoozedUntil: null } as const;
+const NOT_SNOOZED = { regularDueAt: null, snoozedUntil: null, computerWaitSince: null } as const;
 
 /** What the person's answer, or the end of the goal, does to its open question: none is open, none is owed. */
 const NOT_ASKING = { askKind: null, askRunId: null, askToldAt: null } as const;
@@ -551,7 +551,7 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         if (row.state === 'paused') return { ok: true as const, item: viewOf(row) };
         if (row.state !== 'on') return wrongState(row.state);
         await moveChecks(tx, row.id, ['on'], { state: 'paused', pausedBy: 'goal' }, now, false);
-        return finish({ state: 'paused', pausedBy: 'owner', nextDueAt: null, computerWaitSince: null, ...NOT_SNOOZED, ...bump });
+        return finish({ state: 'paused', pausedBy: 'owner', nextDueAt: null, ...NOT_SNOOZED, ...bump });
       }
       case 'resume': {
         if (row.state === 'on') return { ok: true as const, item: viewOf(row) };
@@ -634,7 +634,7 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
           const from = row.state === 'on' && row.nextDueAt && row.nextDueAt > now ? row.nextDueAt : now;
           const later = new Date(from.getTime() + limits.snooze * MINUTE);
           const moved: Cadence = { type: 'once', at: later.toISOString() };
-          return finish({ state: 'on', pausedBy: null, timeZone: zone, doneAt: null, result: null, cadence: moved as unknown as Prisma.InputJsonValue, nextDueAt: later, regularDueAt: null, snoozedUntil: later, ...(row.state === 'done' ? { failuresInRow: 0, failureTold: false, tellRunId: null } : {}), ...bump });
+          return finish({ state: 'on', pausedBy: null, timeZone: zone, doneAt: null, result: null, cadence: moved as unknown as Prisma.InputJsonValue, nextDueAt: later, regularDueAt: null, snoozedUntil: later, computerWaitSince: null, ...(row.state === 'done' ? { failuresInRow: 0, failureTold: false, tellRunId: null } : {}), ...bump });
         }
         // A repeating one moves THIS occurrence, never the recurrence: the next regular one stays where the rule puts it (an hourly task due at
         // 8:00 and snoozed to 8:10 still runs at 9:00 after it). When the snooze would reach that next regular run, the two are one run at the
@@ -646,7 +646,7 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         if (!plan || !plan.snoozed) return { ok: true as const, item: viewOf(row) };
         // No new revision: snoozing one occurrence changes nothing a run already asked for or running is about (its words, its kind, its rule), so a
         // Run now that waits or is running goes on and reports as it would have. (A one-off moves its own time, which is a change, and does bump.)
-        return finish({ state: 'on', pausedBy: null, timeZone: zone, nextDueAt: plan.nextDueAt, regularDueAt: plan.regularDueAt, snoozedUntil: plan.nextDueAt });
+        return finish({ state: 'on', pausedBy: null, timeZone: zone, nextDueAt: plan.nextDueAt, regularDueAt: plan.regularDueAt, snoozedUntil: plan.nextDueAt, computerWaitSince: null });
       }
       case 'run': {
         return requestRun(tx, row, ownerId, input.key ?? null, now, roomSettings!, limits);
@@ -1232,7 +1232,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             ? nextDue(cadence, item.timeZone, dueAt, now)
             : null;
         // A run is being made, so nothing is waiting any more, and nothing is snoozed any more
-        await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, heldSince: null, heldToldAt: null, heldNoticeAt: null, computerWaitSince: null } });
+        await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, heldSince: null, heldToldAt: null, heldNoticeAt: null } });
         if (!made.length) return null;
         // A run on Universe AI is the person's first use of the window when none is running, exactly as their first chat reply is: it
         // starts the window, so what goals and tasks use is counted in it and held against their share, never left outside any window

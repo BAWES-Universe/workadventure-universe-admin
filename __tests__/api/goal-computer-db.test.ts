@@ -12,12 +12,16 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
-import { changeItem, claimDueRuns, createItem } from '@/lib/brick-items';
+import { changeItem, claimDueRuns, createItem, finishRun } from '@/lib/brick-items';
 import { allowComputerFromScreen, didByBrick } from '@/lib/brick-item-screens';
+import { memberUsage } from '@/lib/meter-usage';
+import { requestExtraUsage } from '@/lib/meter-ask';
+import { jobsNow } from '@/lib/computer-jobs-now';
 import { saveServerLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { finishJob, giveComputer, NOT_AGREED_WORDS, renewJob, startJob } from '@/lib/computer';
+import { finishJob, giveComputer, renewJob, startJob } from '@/lib/computer';
+import { GOAL_STOP_WORDS } from '@/lib/computer-values';
 import { keepReportTold, reportsToTell } from '@/lib/computer-report';
 import { checkResultOf, keepRunAnswer } from '@/lib/computer-run-answer';
 
@@ -44,6 +48,23 @@ async function goal(who: { uuid: string; brickId: string }) {
   const made = await createItem(who.brickId, { userId: who.uuid, kind: 'goal', words: 'Watch flight prices', outcome: 'Booked', cadence: { type: 'every', minutes: 60 } }, NOW);
   if (!made.ok) throw new Error(made.error);
   return made.item.id;
+}
+
+/** The owner's tap, on the item as it stands now. */
+async function allow(ownerId: string, brickId: string, itemId: string, allowed: boolean) {
+  const item = await prisma.brickItem.findUnique({ where: { id: itemId }, select: { revision: true } });
+  return allowComputerFromScreen(ownerId, brickId, itemId, allowed, item?.revision);
+}
+
+/** A goal that may use the computer, its check claimed and that check's job running. */
+async function checkJob(name: string) {
+  const who = await person(name);
+  const itemId = await goal(who);
+  await allow(who.id, who.brickId, itemId, true);
+  const first = (await claimed(itemId, minutes(61)))!;
+  const started = await startJob({ botId: who.brickId, personId: who.id, title: 'Prices', runId: first.runId }, minutes(61));
+  if (!started.ok) throw new Error(started.reason);
+  return { who, itemId, runId: first.runId, jobId: started.job.id };
 }
 
 const claimed = async (itemId: string, at: Date) => (await claimDueRuns(at)).find((one) => one.itemId === itemId);
@@ -86,8 +107,8 @@ run('goals and the computer', () => {
 
     // Someone else cannot say yes for it
     const omar = await person('omar');
-    expect((await allowComputerFromScreen(omar.id, sara.brickId, itemId, true)).ok).toBe(false);
-    expect((await allowComputerFromScreen(sara.id, sara.brickId, itemId, true)).ok).toBe(true);
+    expect((await allow(omar.id, sara.brickId, itemId, true)).ok).toBe(false);
+    expect((await allow(sara.id, sara.brickId, itemId, true)).ok).toBe(true);
     const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(62));
     expect(started.ok && started.job.status).toBe('running');
 
@@ -96,14 +117,14 @@ run('goals and the computer', () => {
     expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } })).computer).toBe(false);
     // and the job that yes started stops at its next renewal
     const jobId = started.ok ? started.job.id : '';
-    expect(await renewJob(jobId, minutes(64))).toMatchObject({ ok: false, reason: 'rule', words: NOT_AGREED_WORDS });
+    expect(await renewJob(jobId, minutes(64))).toMatchObject({ ok: false, reason: 'rule', words: GOAL_STOP_WORDS.not_agreed });
     expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).status).toBe('stopped');
   });
 
   it('keeps goals to their own share of the month, and leaves the rest for what the person asks', async () => {
     const sara = await person('sara');
     const itemId = await goal(sara);
-    await allowComputerFromScreen(sara.id, sara.brickId, itemId, true);
+    await allow(sara.id, sara.brickId, itemId, true);
     const first = (await claimed(itemId, minutes(61)))!;
     const before = await prisma.computerJob.create({ data: { botId: sara.brickId, personId: sara.id, title: 'Earlier', status: 'done', endedAt: NOW, endedBy: null, endToldAt: NOW, runId: randomUUID() } as never });
     await saveServerLimits({ bricks: { goalsComputerShare: 30 } }, 'admin');
@@ -128,7 +149,7 @@ run('goals and the computer', () => {
     };
     const early = await check('Flights');
     expect(await computerOf(early)).toBe(false);
-    expect((await allowComputerFromScreen(amal.id, amal.brickId, goalId, true)).ok).toBe(true);
+    expect((await allow(amal.id, amal.brickId, goalId, true)).ok).toBe(true);
     const later = await check('Hotels');
     expect(await computerOf(early)).toBe(true);
     expect(await computerOf(later)).toBe(true);
@@ -142,7 +163,7 @@ run('goals and the computer', () => {
   it('holds a due check while the owner has control of the computer, and says it waited', async () => {
     const sara = await person('sara');
     const itemId = await goal(sara);
-    await allowComputerFromScreen(sara.id, sara.brickId, itemId, true);
+    await allow(sara.id, sara.brickId, itemId, true);
     await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready' } });
     expect(await claimed(itemId, minutes(61))).toBeUndefined();
     expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } })).computerWaitSince).toEqual(minutes(61));
@@ -165,7 +186,7 @@ run('goals and the computer', () => {
   it('gives the job’s answer to the check that started it, without the worker’s markers', async () => {
     const sara = await person('sara');
     const itemId = await goal(sara);
-    await allowComputerFromScreen(sara.id, sara.brickId, itemId, true);
+    await allow(sara.id, sara.brickId, itemId, true);
     const first = (await claimed(itemId, minutes(61)))!;
     const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(61));
     const jobId = started.ok ? started.job.id : '';
@@ -188,7 +209,7 @@ run('goals and the computer', () => {
       await finishJob(jobId, 'done', minutes(at + 1));
       return jobId;
     };
-    const mine = async (jobId: string, at: number) => (await reportsToTell(200, minutes(at))).find((one) => one.jobId === jobId);
+    const mine = async (jobId: string, at: number) => (await reportsToTell(200, minutes(at), { accepts: ['time_warning'] })).find((one) => one.jobId === jobId);
     const first = await finished(1);
     await used(sara, first, 900_000);
     // Where it starts: never
@@ -200,5 +221,122 @@ run('goals and the computer', () => {
     await keepReportTold(first, 'done', null, { delivered: true }, minutes(23));
     const second = await finished(30);
     expect((await mine(second, 50))?.timeWarning).toBeUndefined();
+  });
+
+  it('puts a check’s answer in the job’s own report when the job outlasts the check', async () => {
+    const { runId, jobId, who } = await checkJob('lina');
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', result: 'Still working', finishedAt: minutes(70) } });
+    await keepRunAnswer(jobId, 'KWD 96 on Pegasus. [[done]]');
+    await finishJob(jobId, 'done', minutes(80));
+    expect((await reportsToTell(200, minutes(90))).find((one) => one.jobId === jobId)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
+    // A job asked for in chat carries none
+    const asked = await startJob({ botId: who.brickId, personId: who.id, title: 'For me' }, minutes(91));
+    const askedId = asked.ok ? asked.job.id : '';
+    await finishJob(askedId, 'done', minutes(92));
+    expect((await reportsToTell(200, minutes(99))).find((one) => one.jobId === askedId)).not.toHaveProperty('answer');
+  });
+
+  it('queues a goal’s job for a month that chat used up, rather than saying goals used their share', async () => {
+    const sara = await person('sara');
+    const itemId = await goal(sara);
+    await allow(sara.id, sara.brickId, itemId, true);
+    const first = (await claimed(itemId, minutes(61)))!;
+    const chat = await prisma.computerJob.create({ data: { botId: sara.brickId, personId: sara.id, title: 'Mine', status: 'done', endedAt: NOW, endToldAt: NOW } as never });
+    await used(sara, chat.id, 1_000_000);
+    const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(62));
+    expect(started.ok && started.job).toMatchObject({ status: 'queued', queuedFor: 'allowance' });
+  });
+
+  it.each(['pause', 'delete'] as const)('stops a check’s running job after %s, and says it was the goal', async (action) => {
+    const { who, itemId, jobId } = await checkJob(`stop-${action}`);
+    expect((await renewJob(jobId, minutes(62))).ok).toBe(true);
+    expect((await changeItem(who.brickId, itemId, { userId: who.uuid, action }, minutes(63))).ok).toBe(true);
+    expect(await renewJob(jobId, minutes(64))).toMatchObject({ ok: false, reason: 'rule', words: GOAL_STOP_WORDS.goal_stopped });
+    const report = (await reportsToTell(200, minutes(90))).find((one) => one.jobId === jobId);
+    expect(report).toMatchObject({ kind: 'rule', goalStop: 'goal_stopped', why: null });
+    expect((await jobsNow(who.brickId, who.id, minutes(90))).ended.find((one) => one.id === jobId)).toMatchObject({ endedBy: 'goal_stopped', why: null });
+    expect((await memberUsage(who.id, minutes(90))).activity.find((one) => one.title === 'Prices')?.outcomeText).not.toContain('spending rule');
+  });
+
+  it('stops a job waiting for its person once the goal is paused', async () => {
+    const { who, itemId, jobId } = await checkJob('noor');
+    await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'waiting', waitingFor: 'answer' } });
+    expect((await changeItem(who.brickId, itemId, { userId: who.uuid, action: 'pause' }, minutes(62))).ok).toBe(true);
+    expect(await renewJob(jobId, minutes(63))).toMatchObject({ ok: false, reason: 'rule' });
+  });
+
+  it('lets the job go on when the check’s own finish is what ends its item', async () => {
+    const huda = await person('huda');
+    const made = await createItem(huda.brickId, { userId: huda.uuid, kind: 'watch', words: 'Flight prices', condition: 'Under 100', cadence: { type: 'every', minutes: 60 } }, minutes(-10));
+    if (!made.ok) throw new Error(made.error);
+    await allow(huda.id, huda.brickId, made.item.id, true);
+    const first = (await claimed(made.item.id, minutes(61)))!;
+    const started = await startJob({ botId: huda.brickId, personId: huda.id, title: 'Prices', runId: first.runId }, minutes(61));
+    const jobId = started.ok ? started.job.id : '';
+    expect((await finishRun(first.runId, { attempt: first.attempt, state: 'done', outcome: 'spoke', result: 'Still looking' }, minutes(62))).ok).toBe(true);
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: made.item.id } })).state).toBe('done');
+    expect((await renewJob(jobId, minutes(63))).ok).toBe(true);
+  });
+
+  it('takes a yes only for the goal as it was shown', async () => {
+    const sara = await person('sara');
+    const itemId = await goal(sara);
+    const shown = (await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } })).revision;
+    expect((await changeItem(sara.brickId, itemId, { userId: sara.uuid, action: 'change', change: { words: 'Buy the flight' } }, NOW)).ok).toBe(true);
+    expect(await allowComputerFromScreen(sara.id, sara.brickId, itemId, true, shown)).toMatchObject({ ok: false, status: 409 });
+    expect(await allowComputerFromScreen(sara.id, sara.brickId, itemId, true)).toMatchObject({ ok: false, status: 409 });
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } })).computer).toBe(false);
+    // A no needs no reading
+    expect((await allowComputerFromScreen(sara.id, sara.brickId, itemId, false)).ok).toBe(true);
+  });
+
+  it.each([
+    ['pause and resume', [{ action: 'pause' }, { action: 'resume' }]],
+    ['Done and reopen', [{ action: 'done' }, { action: 'reopen' }]],
+    ['a new schedule', [{ action: 'change', change: { cadence: { type: 'every', minutes: 120 } } }]],
+  ] as const)('forgets that a check waited after %s', async (_name, actions) => {
+    const sara = await person('sara');
+    const itemId = await goal(sara);
+    await allow(sara.id, sara.brickId, itemId, true);
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready' } });
+    await claimed(itemId, minutes(61));
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } })).computerWaitSince).not.toBeNull();
+    for (const one of actions) expect((await changeItem(sara.brickId, itemId, { userId: sara.uuid, ...one } as never, minutes(62))).ok).toBe(true);
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } })).computerWaitSince).toBeNull();
+  });
+
+  it('lets a person ask for more when what is left is too little and a job waits for the month', async () => {
+    const sara = await person('sara');
+    const chat = await prisma.computerJob.create({ data: { botId: sara.brickId, personId: sara.id, title: 'Mine', status: 'done', endedAt: NOW, endToldAt: NOW } as never });
+    await used(sara, chat.id, 800_000);
+    expect((await memberUsage(sara.id, NOW)).computer?.canAskForMore).toBe(false);
+    const waiting = await prisma.computerJob.create({ data: { botId: sara.brickId, personId: sara.id, title: 'Next', status: 'queued', queuedFor: 'paused', pausedWhy: 'allowance', pausedAt: NOW } as never });
+    expect((await memberUsage(sara.id, NOW)).computer?.canAskForMore).toBe(true);
+    expect((await requestExtraUsage(sara.id, 'computer')).status).toBe('asked');
+    await prisma.computerJob.update({ where: { id: waiting.id }, data: { status: 'stopped', endedBy: 'allowance', endedAt: NOW, queuedFor: null, pausedWhy: null, pausedAt: null } });
+    expect((await memberUsage(sara.id, NOW)).computer?.canAskForMore).toBe(true);
+  });
+
+  it('keeps the month’s warning for a reader that says it, and passes it on when its job can never be told', async () => {
+    const sara = await person('sara');
+    const finished = async (at: number) => {
+      const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Chart' }, minutes(at));
+      const jobId = started.ok ? started.job.id : '';
+      await finishJob(jobId, 'done', minutes(at + 1));
+      return jobId;
+    };
+    const mine = async (jobId: string, at: number, accepts: string[] = ['time_warning']) => (await reportsToTell(200, minutes(at), { accepts })).find((one) => one.jobId === jobId);
+    await saveServerLimits({ bricks: { computerWarnPercent: 85 } }, 'admin');
+    const first = await finished(1);
+    await used(sara, first, 900_000);
+    // An older bot server: not offered, and not marked as said by its confirmation
+    expect((await mine(first, 20, []))?.timeWarning).toBeUndefined();
+    expect(await prisma.computerTimeWarning.count({ where: { personId: sara.id } })).toBe(0);
+    expect((await mine(first, 21))?.timeWarning).toBe(true);
+    const second = await finished(30);
+    // While the first can still be told, it alone carries the line
+    expect((await mine(second, 50))?.timeWarning).toBeUndefined();
+    await prisma.computerJob.delete({ where: { id: first } });
+    expect((await mine(second, 51))?.timeWarning).toBe(true);
   });
 });

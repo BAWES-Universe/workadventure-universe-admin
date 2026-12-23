@@ -990,7 +990,7 @@ run('rules said in chat and task receipts, in a real database', () => {
       expect(await prisma.computerJob.count({ where: { botId: sara.brickId } })).toBe(0);
       // Then the real thing, many times: two asks at once for one run are both the rule's refusal, whichever got there first
       for (let round = 0; round < 15; round++) {
-        const again = await prisma.brickItemRun.create({ data: { itemId: item.id, dueAt: new Date(NOW.getTime() + (round + 1) * 60_000), revision: round + 2, leaseUntil: new Date(NOW.getTime() + 600_000) } });
+        const again = await prisma.brickItemRun.create({ data: { itemId: item.id, dueAt: new Date(NOW.getTime() + (round + 1) * 60_000), revision: 1, leaseUntil: new Date(NOW.getTime() + 600_000) } });
         const ask = () => startJob({ botId: sara.brickId, personId: sara.id, title: 'Report', runId: again.id }, NOW);
         const answers = await Promise.all([ask(), ask(), ask()]);
         for (const answer of answers) expect(answer).toEqual({ ok: false, reason: 'rule', words: expect.stringContaining('No more than $0.01 a month') });

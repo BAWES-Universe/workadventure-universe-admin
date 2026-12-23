@@ -10,6 +10,7 @@ import { getMeterSettings } from '@/lib/meter';
 import { memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra } from '@/lib/meter-grants';
 import { monthOf } from '@/lib/meter-values';
+import type { GoalStop } from '@/lib/computer-values';
 
 /** What one person has of this month's computer time: the usual (raised while extra usage runs) and credit given for computers. */
 export async function computerMonth(personId: string, now: Date): Promise<{ totalMicros: number; leftMicros: number } | null> {
@@ -35,18 +36,34 @@ async function takenByGoals(personId: string, now: Date): Promise<number> {
   return Number(rows[0]?.micros ?? 0);
 }
 
-/** Whether goals and tasks still have computer time this month. */
+/** Whether goals and tasks are still inside their share. A month that is used up is the month's own check: it queues or pauses the job. */
 export async function goalsHaveComputerTime(personId: string, now: Date = new Date()): Promise<boolean> {
   const month = await computerMonth(personId, now);
   if (!month) return true;
-  if (month.leftMicros <= 0) return false;
   const { goalsComputerShare } = await getBrickLimits();
   return (await takenByGoals(personId, now)) < Math.floor((month.totalMicros * goalsComputerShare) / 100);
 }
 
-/** May this run start a computer job: `not_agreed` without the owner's yes for its goal, `goals_time` when the share is used up. */
-export async function runMayUseComputer(runId: string, personId: string, now: Date = new Date()): Promise<'ok' | 'not_agreed' | 'goals_time'> {
-  const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { item: { select: { computer: true } } } });
+type Run = { revision: number; manual: boolean; finishedAt: Date | null };
+type Item = { state: string; pausedBy: string | null; revision: number; doneAt: Date | null };
+
+/** Whether the goal or task is still the one the run was claimed for. */
+function stillWanted(run: Run, item: Item): boolean {
+  if (item.revision === run.revision) return item.state === 'on' || (run.manual && item.state === 'paused' && (item.pausedBy === 'owner' || item.pausedBy === null));
+  // The run's own finish can finish the item (a one-off that was sent, a watch that spoke, a goal reached): the job it left goes on
+  return item.state === 'done' && item.revision === run.revision + 1 && run.finishedAt !== null && item.doneAt?.getTime() === run.finishedAt.getTime();
+}
+
+/**
+ * May this run have a computer job: `not_agreed` without the owner's yes for its goal, `goal_stopped` once the goal or task was paused,
+ * changed or ended, `goals_time` when the share is used up.
+ */
+export async function runMayUseComputer(runId: string, personId: string, now: Date = new Date()): Promise<'ok' | GoalStop> {
+  const run = await prisma.brickItemRun.findUnique({
+    where: { id: runId },
+    select: { revision: true, manual: true, finishedAt: true, item: { select: { computer: true, state: true, pausedBy: true, revision: true, doneAt: true } } },
+  });
   if (!run?.item.computer) return 'not_agreed';
+  if (!stillWanted(run, run.item)) return 'goal_stopped';
   return (await goalsHaveComputerTime(personId, now)) ? 'ok' : 'goals_time';
 }

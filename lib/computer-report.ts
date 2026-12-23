@@ -8,7 +8,7 @@ import { hasMachineDetail, hasSecretShape } from '@/lib/computer-redact';
 import { readFilesList } from '@/lib/computer-files';
 import { refundStatesFor, type RefundState } from '@/lib/computer-refunds';
 import { markLateTold, tagLateBatch } from '@/lib/instant/executor';
-import { outwardWait, screenHeldByPerson, silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
+import { goalStopOf, type GoalStop, outwardWait, screenHeldByPerson, silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
 import { HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { TELLING_KINDS, keepTellingTold, tellingsToTell, type TellingKind } from '@/lib/computer-tellings';
 import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, madeInJob, type Card } from '@/lib/computer-file-cards';
@@ -34,9 +34,9 @@ export type ReportKind = 'done' | 'failed' | 'needs' | 'unanswered' | 'month' | 
  * Kinds a reader must say it understands before it is sent one (a reader that does not, an older game, is never sent them). `paused`, `carried_on` and `can_carry_on` are about a job the person's month or a limit
  * paused (lib/computer-tellings): each said once, under its own number (`seq`), confirmed by that number.
  */
-export type OptInKind = 'late' | 'screen_yours' | TellingKind;
+export type OptInKind = 'late' | 'screen_yours' | 'time_warning' | TellingKind;
 /** `screen_yours` is no kind of report: a reader that says it understands it is also told a wait whose screen is already the person's (`screenYours`), and says what to do on that screen. An older reader keeps today's behaviour: it is told a wait only while Brick holds the screen. */
-export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', ...TELLING_KINDS];
+export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', 'time_warning', ...TELLING_KINDS];
 
 export interface ReportEffect {
   kind: string;
@@ -104,6 +104,10 @@ export interface Report {
   timeWarning?: true;
   /** On a job the month's computer time paused or stopped: when the time starts again. */
   renewsAt?: string;
+  /** Only on `rule`: a goal or task's job Orbit stopped by its own rules, not by a limit the person set. */
+  goalStop?: GoalStop;
+  /** Only on `done`: what a goal or task's job answered, when its check ended before it did. */
+  answer?: string;
 }
 
 /**
@@ -308,7 +312,7 @@ export async function endingFacts(ended: readonly EndingRow[]): Promise<Map<stri
       const pendingRefund = kind === 'failed' && givenBack ? (owedBack.get(job.id)?.pendingMicros ?? 0) : 0;
       const why = kind === 'failed' && givenBack && pendingRefund === 0 && unreachable.has(job.id)
         ? UNREACHABLE_WORDS
-        : kind === 'failed' || kind === 'rule' ? plainFailureNote(job.endNote) : null;
+        : kind === 'failed' || (kind === 'rule' && !goalStopOf(job)) ? plainFailureNote(job.endNote) : null;
       facts.set(job.id, { why, givenBack, pendingRefund });
     }
     return facts;
@@ -691,6 +695,8 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       givenBack,
       ...(pendingRefund > 0 ? { refundPendingMicros: pendingRefund } : {}),
       ...(kind === 'month' ? { renewsAt: nextMonthStart(now).toISOString() } : {}),
+      ...(kind === 'rule' && goalStopOf(job) ? { goalStop: goalStopOf(job)! } : {}),
+      ...(kind === 'done' && job.runId && job.runAnswer ? { answer: job.runAnswer } : {}),
     });
   }
   for (const job of waiting) {
@@ -717,7 +723,8 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       ...(screenIsPersons.has(job.id) ? { screenYours: true as const } : {}),
     });
   }
-  await markTimeWarnings(reports, new Map(jobs.map((job) => [job.id, job.personId])), now);
+  // Only a reader that says it says the line (`time_warning`) is given it, so it is never marked as said by one that drops it
+  if (options.accepts?.includes('time_warning')) await markTimeWarnings(reports, new Map(jobs.map((job) => [job.id, job.personId])), now);
   return [...reports, ...late];
 }
 

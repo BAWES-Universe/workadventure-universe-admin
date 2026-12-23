@@ -142,12 +142,20 @@ export async function readFromScreen(ownerId: string, brickId: string, itemId: s
 
 /**
  * The owner's own yes (or no) to one goal or task using the computer. Only their tap sets it: it is not a change the Brick can make from
- * chat. Saying yes to a goal covers the checks it set for itself; so does taking it back.
+ * chat. A yes is for the item as they were shown it (`revision`): one that changed meanwhile is refused, to be read again. A no always
+ * holds. Saying yes to a goal covers the checks it set for itself; so does taking it back.
  */
-export async function allowComputerFromScreen(ownerId: string, brickId: string, itemId: string, allowed: boolean): Promise<{ ok: true; item: ItemView } | Refused> {
+export async function allowComputerFromScreen(ownerId: string, brickId: string, itemId: string, allowed: boolean, revision?: number): Promise<{ ok: true; item: ItemView } | Refused> {
   const item = await prisma.brickItem.findFirst({ where: { id: itemId, ownerId, botId: brickId, state: { not: 'deleted' }, kind: { not: 'reminder' } } });
   if (!item) return { ok: false, status: 404, error: 'Not found' };
   const data = { computer: allowed, ...(allowed ? {} : { computerWaitSince: null }) };
-  await prisma.brickItem.updateMany({ where: { OR: [{ id: item.id }, { parentId: item.id, kind: { not: 'reminder' } }], ownerId }, data });
-  return { ok: true, item: viewOf({ ...item, ...data }) };
+  const changed = { ok: false as const, status: 409 as const, error: 'This changed since you saw it' };
+  if (allowed && revision === undefined) return changed;
+  return prisma.$transaction(async (tx) => {
+    // The item first: a change to it holds its row, so the yes is checked against what that change saved
+    const moved = await tx.brickItem.updateMany({ where: { id: item.id, ownerId, ...(allowed ? { revision } : {}) }, data });
+    if (moved.count === 0) return changed;
+    await tx.brickItem.updateMany({ where: { parentId: item.id, ownerId, kind: { not: 'reminder' } }, data });
+    return { ok: true as const, item: viewOf({ ...item, ...data }) };
+  });
 }

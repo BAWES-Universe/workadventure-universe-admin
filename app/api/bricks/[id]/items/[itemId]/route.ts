@@ -32,7 +32,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 }
 
 const tapSchema = itemActionSchema.omit({ userId: true });
-const computerSchema = z.object({ action: z.literal('computer'), allowed: z.boolean() }).strict();
+const computerSchema = z.object({ action: z.literal('computer'), allowed: z.boolean(), revision: z.number().int().min(0).optional() }).strict();
 
 /**
  * PATCH /api/bricks/:id/items/:itemId   { action: pause | resume | done | reopen | snooze | run | delete, result?, key? (run) }
@@ -40,7 +40,8 @@ const computerSchema = z.object({ action: z.literal('computer'), allowed: z.bool
  * their Brick does it in chat: every change raises the item's revision, so nothing new starts once it is saved. Changing what it says or
  * when happens in the Brick's chat, in the person's own words (there is no form), so `change` is not taken here.
  * Run now (`run`, with the tap as its own `key`) starts one extra run and answers { item, run: { runId, state, replay } }; the item and its next time are not changed.
- * `{ action: 'computer', allowed }` is the owner's yes (or no) to this one goal or task using the computer: only this tap sets it.
+ * `{ action: 'computer', allowed, revision }` is the owner's yes (or no) to this one goal or task using the computer: only this tap sets it.
+ * A yes names the `revision` they were shown; 409 when it changed since (a no needs none).
  * Answers { item }, or a refusal with a `code` (wrong_state, off, needs_setup, needs_goal, busy, no_room with `until`, runs_a_day with `limit`).
  */
 export async function PATCH(request: NextRequest, { params }: { params: Promise<{ id: string; itemId: string }> }) {
@@ -51,7 +52,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const body = await request.json().catch(() => null);
     const computer = computerSchema.safeParse(body);
     if (computer.success) {
-      const allowed = await allowComputerFromScreen(owner.userId, id, itemId, computer.data.allowed);
+      const allowed = await allowComputerFromScreen(owner.userId, id, itemId, computer.data.allowed, computer.data.revision);
       return allowed.ok ? brickJson(request, { item: allowed.item }) : brickJson(request, { error: allowed.error }, allowed.status);
     }
     const parsed = tapSchema.safeParse(body);

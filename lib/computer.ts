@@ -56,7 +56,7 @@ import { epochMatches, leaseUntil, lockJob, lockJobRow, noEndingWhere, ownerWher
 import { POOL_BUSY_WORDS } from '@/lib/task-receipt-words';
 import { recordRefundObligationsForBrick, sweepRefundObligations } from '@/lib/computer-refunds';
 import { decidePendingForPurge, decideRunnerFinish, lockPerson, readGiveBackLimits, writeDecision, writeOrbitDecision, markDeliveredLate, noteEffectSettled, sweepGiveBackDecisions, sweepLateEvidence, type Verdict } from '@/lib/computer-giveback';
-import {
+import { GOAL_STOP_WORDS, type GoalStop,
   AFTER_TAKE_OVER,
   HOLDS_MACHINE,
   PERSON_ONLY,
@@ -675,8 +675,8 @@ export type Started =
   | { ok: true; job: JobView; restoredFrom: Date | null; continued?: true }
   /** Not the owner's Brick, or not theirs to ask: only the owner starts computer work on their Brick. */
   | { ok: false; reason: 'not_owner' | 'off' | 'not_open' | 'broken_start' | 'no_run' | 'paused' }
-  // A goal or task's run: its owner did not turn the computer on for it, or goals and tasks have used their share of this month's computer time
-  | { ok: false; reason: 'not_agreed' | 'goals_time' }
+  // A goal or task's run: its owner did not turn the computer on for it, it was paused, changed or ended, or goals and tasks have used their share of this month's computer time
+  | { ok: false; reason: GoalStop }
   /** The chat file the person named for this job cannot go (file reading, step 5): gone (removed, or never there), not theirs, over the biggest size, or not from their direct chat. Nothing is made or spent. */
   | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }
   /** A connected app would do this for less than the computer: nothing is started, and the Brick is told which app to use. */
@@ -702,10 +702,6 @@ export type Started =
    * (only the asker's own: never for not_found / not_theirs). Brick says so and offers "Start a new job" as its own choice: an ordinary start under a new key, with no continuation header.
    */
   | { ok: false; reason: 'cannot_continue'; why: FreshBecause; job?: NamedJob };
-
-/** Why a goal or task's job was stopped part way (kept on the job; its check reads it and tells the person). */
-export const NOT_AGREED_WORDS = 'the computer is no longer switched on for this goal or task';
-export const GOALS_TIME_WORDS = 'goals and tasks have used their share of this month\u2019s computer time';
 
 /** Room is asked for once for each try to run a job: room that was released stays closed, so a later try asks under a new key. */
 /** The longest a disk's room is kept for a job that is still starting its machine (the job's own room renews each few minutes, this one does not). */
@@ -1864,6 +1860,14 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   if (!job || job.status !== 'queued') return job ? (job.status === 'running' ? 'running' : 'gone') : 'gone';
   // A paused job is skipped until it is resumed: a repeated ask for it, the sweep and the line never start it
   if (job.queuedFor === 'paused') return 'queued';
+  // A goal or task's job in line never starts once its yes is taken back or the goal or task was stopped
+  if (job.runId) {
+    const may = await runMayUseComputer(job.runId, job.personId, now);
+    if (may === 'not_agreed' || may === 'goal_stopped') {
+      await endJob(job.id, 'stopped', 'rule', now, false, 'queued', true, null, false, { note: GOAL_STOP_WORDS[may] });
+      return 'gone';
+    }
+  }
   const row = await prisma.brickComputer.findUnique({ where: { botId: job.botId } });
   const provider = providerFor(row);
   if (!row || !row.enabled || !provider) {
@@ -2675,11 +2679,11 @@ export async function renewJob(
   if (!first.reservationKey) return { ok: false, reason: 'over' };
   const row = await prisma.brickComputer.findUnique({ where: { botId: first.botId } });
   const provider = providerFor(row);
-  // A goal or task's job stops once its owner's yes is taken back, or goals and tasks have used their share of the month. Never while the
-  // person has the screen.
-  const may = first.runId && first.status === 'running' && first.control === 'brick' && epochMatches(first.ownerEpoch, owner.epoch) ? await runMayUseComputer(first.runId, first.personId, now) : 'ok';
-  if (may !== 'ok') {
-    const words = may === 'not_agreed' ? NOT_AGREED_WORDS : GOALS_TIME_WORDS;
+  // A goal or task's job stops once its owner's yes is taken back, or the goal or task is paused, changed or ended (also while it waits for
+  // them), or goals and tasks have used their share of the month (while it works). Never while the person has the screen.
+  const may = first.runId && (first.status === 'running' || first.status === 'waiting') && first.control === 'brick' && epochMatches(first.ownerEpoch, owner.epoch) ? await runMayUseComputer(first.runId, first.personId, now) : 'ok';
+  if (may !== 'ok' && !(may === 'goals_time' && first.status === 'waiting')) {
+    const words = GOAL_STOP_WORDS[may];
     const report: EndReport = {};
     await endJob(jobId, 'stopped', 'rule', now, true, undefined, true, null, false, { owner: { epoch: first.ownerEpoch }, refusal: {}, note: words }, report);
     return refusedAnswer(report, { ok: false, reason: 'rule', words } as const);
