@@ -28,18 +28,18 @@ article,.collection{display:grid;align-content:start;gap:.35rem;min-width:0}
 `;
 type Words = typeof headings.en;
 
-function card(w: Words, kind: string, id: string, title: string, credit?: string | null) {
+function card(w: Words, kind: string, id: string, version: number, title: string, credit?: string | null) {
   const tile = kind === 'brick_template' || kind === 'app' || kind === 'markdown' || kind === 'svg' ? kind : 'page';
   const content = `<div class="tile ${tile}">${w[tile]}</div><strong dir="auto">${escape(title)}</strong>`;
-  // Public pages have the existing /a address. Templates open in the game's
-  // authenticated look-before-use flow, never via a running Brick's address.
-  const target = tile === 'brick_template' ? content : `<a href="/a/${encodeURIComponent(id)}">${content}</a>`;
+  // Public pages open at the version the card was approved at: the link opens that version, or says it is not available any more. The version
+  // is in the PATH so that an Orbit from before it answers 404 (a query it does not know it would ignore, and open another version). Templates open in the game's authenticated look-before-use flow, never via a running Brick's address.
+  const target = tile === 'brick_template' ? content : `<a href="/a/${encodeURIComponent(id)}/v/${encodeURIComponent(String(version))}">${content}</a>`;
   return `<article>${target}${credit ? `<small dir="auto">${escape(credit)}</small>` : ''}</article>`;
 }
 
 type Items = Awaited<ReturnType<typeof publicCollection>>['entries'];
 function grid(w: Words, items: Items) {
-  return `<section>${items.map(item => card(w, item.artifactKind ?? item.kind, item.subjectId, item.title,
+  return `<section>${items.map(item => card(w, item.artifactKind ?? item.kind, item.subjectId, item.version, item.title,
     [item.makerName, item.brickName].filter(Boolean).join(' · '))).join('')}</section>`;
 }
 
@@ -53,7 +53,7 @@ async function content(w: Words, page: { handle: string } | { id: string }) {
   const { name, bio, pin, picture, items, collections } = maker;
   const layers = picture.map(url => `<img alt="" src="${escape(url)}">`).join('');
   const top = `<header><div class="avatar">${layers}</div><div><h1 dir="auto">${escape(name)}</h1><p dir="auto">${escape(bio)}</p></div></header>`;
-  const pinned = pin ? `<h2>${w.pinned}</h2><section>${card(w, pin.kind, pin.artifactId, pin.title, pin.why)}</section>` : '';
+  const pinned = pin ? `<h2>${w.pinned}</h2><section>${card(w, pin.kind, pin.artifactId, pin.version, pin.title, pin.why)}</section>` : '';
   const work = items.length ? `<h2>${w.work}</h2>${grid(w, items)}` : '';
   const rows = collections.map(c => `<a class="collection" href="/collections/${encodeURIComponent(c.id)}">
     <strong dir="auto">${escape(c.title)}</strong><small dir="auto">${escape(c.intro)}</small></a>`).join('');

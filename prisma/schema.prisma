@@ -5455,6 +5455,16 @@ model DiscoverMaker {
   @@map("discover_makers")
 }
 
+// A handle an account gave up (changed, or deleted with the account). Only that account can claim it again. No foreign key on purpose.
+model DiscoverHandleReservation {
+  handle    String   @id @db.VarChar(39)
+  userId    String   @map("user_id")
+  retiredAt DateTime @default(now()) @map("retired_at")
+
+  @@index([userId, retiredAt])
+  @@map("discover_handle_reservations")
+}
+
 model DiscoverCollection {
   id        String   @id @default(uuid())
   ownerId   String   @map("owner_id")

@@ -9,8 +9,9 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { acceptCheckResult, reconcileDiscover, setOnDiscover, type ItemRef } from '@/lib/discover';
 import { createBrick } from '@/lib/brick-create';
+import { deleteArtifact, openByLink } from '@/lib/artifact-service';
 import { acceptCollectionCheck, collectionCheckSubject, COLLECTION_SIZE, MAX_COLLECTIONS } from '@/lib/discover-collections';
-import { handle } from '@/lib/discover-makers';
+import { handle, MAX_RESERVED_HANDLES } from '@/lib/discover-makers';
 import { POST as collectionRoute } from '@/app/api/collections/route';
 import { POST as makerRoute } from '@/app/api/makers/route';
 import { POST as adminRoute } from '@/app/api/admin/discover/collections/route';
@@ -25,6 +26,48 @@ it('keeps locking statements inside the 5 second migration window', () => {
   expect(sql).toMatch(/^SET lock_timeout = '5s';/);
   expect(sql).toMatch(/RESET lock_timeout;$/);
   expect(sql.match(/lock_timeout/g)).toHaveLength(2);
+});
+
+it('changes only the trigger function in migration 253, so it needs no lock window and touches no table', () => {
+  const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
+  expect(sql).toMatch(/^CREATE OR REPLACE FUNCTION "remove_discover_galleries"\(\)/);
+  expect(sql.match(/\b(ALTER|DROP|INSERT|UPDATE)\b/g)).toBeNull();
+  expect(sql).toContain('AND NOT "curated"');
+});
+
+it('states in the release guide that an Orbit from before 253 still hides a public curated shelf of a banned or deleted creator', () => {
+  const guide = readFileSync('docs/RELEASE-0.5.0-MIGRATIONS.md', 'utf8');
+  expect(guide).toContain('filters every collection by its owner\'s account, curated shelves too');
+  expect(guide).toContain('**in the public state** whose recorded creator is banned or deleted is hidden from visitors');
+  // A handle that was given up stays the account's own, and what an older Orbit does meanwhile is said
+  expect(guide).toContain('while a handle stays reserved for its account, its maker address must not show another account');
+  expect(guide).not.toContain('must never start to show another account');
+  expect(guide).toContain('it never takes a live page away from an account to give it back');
+  expect(guide).toContain('a claim of a handle that is kept for another account is refused (`handle_taken`)');
+  expect(guide).toContain('an Orbit from before 254 neither writes nor checks these rows');
+  // No manual undo that would let a deleted creator take their curated shelves with them
+  expect(guide).toContain('Do **not** put 252\'s function body back by hand while any curated shelf exists');
+  expect(guide).not.toMatch(/To undo it by hand, run the function body of 252/);
+});
+
+it('adds only a table nothing else points at and replaces the trigger function in migration 254, so it locks nothing in use', () => {
+  const sql = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+  // The only update is the reservation's own date, on conflict, in the new table
+  const upsert = /ON CONFLICT \("handle"\) DO UPDATE SET "retired_at" = EXCLUDED\."retired_at" WHERE "discover_handle_reservations"\."user_id" = EXCLUDED\."user_id"; /;
+  const flat = sql.replace(/\s+/g, ' ');
+  expect(flat).toMatch(upsert);
+  expect(flat.replace(upsert, '').match(/\b(ALTER|DROP|UPDATE|DELETE FROM "discover_handle)\b/g)).toBeNull();
+  expect(sql).not.toMatch(/REFERENCES|lock_timeout/i);
+  expect(sql.match(/CREATE TABLE "([a-z_]+)"/g)).toEqual(['CREATE TABLE "discover_handle_reservations"']);
+  // The function is the one of 253 with the reservation written first and the same limit applied, nothing else
+  const body = (text: string) => text.replace(/--[^\n]*/g, '').match(/\$\$([\s\S]*?)\$\$/)![1].replace(/\s+/g, ' ').trim();
+  const before = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8');
+  const withoutReservations = body(sql)
+    .replace(/INSERT INTO "discover_handle_reservations".*?= EXCLUDED\."user_id"; /, '')
+    .replace(/DELETE FROM "discover_handle_reservations".*?LIMIT \d+\); /, '');
+  expect(withoutReservations).toBe(body(before));
+  // The limit the function applies is the one the application applies
+  expect(Number(body(sql).match(/LIMIT (\d+)\)/)![1])).toBe(MAX_RESERVED_HANDLES);
 });
 
 it('keeps one full Discover page, with a database guard on positions', () => {
@@ -99,6 +142,16 @@ async function page(owner: Person, listed = true, makerBotId = 'not-public-' + t
   if (listed) await list({ kind: 'artifact', id: row.id }, owner);
   return row.id;
 }
+/** The maker chooses one of their published pages as their pin (what Orbit's daily publishing pin route stores). */
+async function choosePin(owner: Person, artifactId: string, why = 'An example') {
+  const page = await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } });
+  await prisma.dailyPublisher.upsert({ where: { userId: owner.id }, create: { userId: owner.id, timeZone: 'UTC' }, update: {} });
+  await prisma.dailyProfilePin.upsert({
+    where: { userId_artifactId: { userId: owner.id, artifactId } },
+    create: { userId: owner.id, artifactId, version: page.publishedVersion!, why, publishedAt: page.publishedAt },
+    update: { version: page.publishedVersion!, why, publishedAt: page.publishedAt },
+  });
+}
 async function publish(id: string, publishedVersion: number) {
   await prisma.$transaction(async tx => {
     await tx.artifact.update({ where: { id }, data: { publishedVersion, publishedTitle: 'Game ' + publishedVersion } });
@@ -120,6 +173,7 @@ run('Discover collections and makers', () => {
     process.env = before;
     await prisma.bot.deleteMany({ where: { id: { in: bots } } });
     await prisma.user.deleteMany({ where: { id: { in: people } } });
+    await prisma.discoverHandleReservation.deleteMany({ where: { OR: [{ userId: { in: people } }, { handle: { endsWith: tag } }] } });
     await prisma.discoverEvent.deleteMany({ where: { itemId: { in: itemIds } } });
     await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...subjects, ...bots] } } });
     await prisma.$disconnect();
@@ -184,7 +238,20 @@ run('Discover collections and makers', () => {
     expect((await mine(id)).entries[0]).toMatchObject({ title: 'Shared', version: 1 });
     const own = await page(sara);
     await answer(collection({ action: 'add', id, ...ref(own), version: 2 }));
-    expect((await mine(id)).entries[1].subjectId).toBe(own);
+    // The owner's own page is listed at version 1 and has a draft version 2. Saving version 2 keeps the draft the owner can open (its version
+    // and title), when it is read straight away and again later, and does not turn into the listed version 1 and its published title.
+    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
+    expect((await answer(collection({ action: 'get', id }))).collection.entries[1]).toMatchObject({ subjectId: own, version: 2, title: 'Draft title' });
+    // Saving the listed version 1 shows version 1 (the one recorded, and the one Make public would send), with the newer version the owner can open said next to it ...
+    await answer(collection({ action: 'remove', id, ...ref(own) }));
+    await answer(collection({ action: 'add', id, ...ref(own), version: 1 }));
+    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 1, title: 'Pixel Quiz', newerVersion: 2 });
+    expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(own) } } })).version).toBe(1);
+    // ... and when the page moves on to version 3, the same: the stored reference stays, and the newer version is the latest one.
+    await prisma.artifactVersion.create({ data: { artifactId: own, number: 3, fileKey: randomUUID(), sizeBytes: 10 } });
+    await prisma.artifact.update({ where: { id: own }, data: { latestVersion: 3 } });
+    expect((await mine(id)).entries[1]).toMatchObject({ subjectId: own, version: 1, title: 'Pixel Quiz', newerVersion: 3 });
+    expect((await answer(collection({ action: 'get', id }))).collection.entries[1]).toMatchObject({ version: 1, newerVersion: 3 });
   });
 
   it('refuses another maker’s listed work, unlisted work, empty publication and ordinary pinning', async () => {
@@ -244,8 +311,16 @@ run('Discover collections and makers', () => {
       where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } },
     });
     expect((await prisma.discoverListing.findUniqueOrThrow({ where: { id: old.listingId! } })).epoch).not.toBe(old.epoch);
-    await answer(collection({ action: 'replace', id, ...ref(first), version: 2 }), 409);
-    const result = await answer(collection({ action: 'replace', id, ...ref(first), version: 1 }));
+    const shown = (await mine(id)).entries.find((e: { subjectId: string }) => e.subjectId === first);
+    const same = { listingId: shown.listingId, epoch: shown.epoch };
+    expect(same).toEqual({ listingId: old.listingId, epoch: expect.any(Number) });
+    await answer(collection({ action: 'replace', id, ...ref(first), version: 2, ...same }), 409);
+    // The curator confirmed one exact listing: the listing as it stood before (same version, an older epoch), another listing, or no listing at all is refused
+    await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: old.listingId, epoch: shown.epoch + 1 }), 409);
+    await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: 'another-listing', epoch: shown.epoch }), 409);
+    await answer(collection({ action: 'replace', id, ...ref(first), version: 1 }), 409);
+    expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).epoch).toBe(old.epoch);
+    const result = await answer(collection({ action: 'replace', id, ...ref(first), version: 1, ...same }));
     expect(result.collection.state).toBe('checking');
     expect(await pass(id, await revision(id))).toBe(true);
     expect((await live(id)).entries.map((e: { title: string }) => e.title)).toEqual(['Game 1', 'Pixel Quiz']);
@@ -272,6 +347,563 @@ run('Discover collections and makers', () => {
     expect((await curated()).entries).toHaveLength(1);
     await answer(admin({ action: 'pin', id, pinned: false }));
     expect(await curated()).toBeUndefined();
+  });
+
+  it('keeps a curated shelf for Universe: a ban on, or the deletion of, the admin who made it neither hides nor removes it, and another admin keeps it', async () => {
+    const first = await makePerson('Curator1'), second = await makePerson('Curator2'), member = await makePerson('Member1');
+    const admins = process.env.SUPER_ADMINS;
+    process.env.SUPER_ADMINS = [admins, first.email, second.email].join(',');
+    const as = (person: Person) => jest.mocked(getSessionUser).mockResolvedValue({ ...person, isSuperAdmin: true, tags: [] } as never);
+    as(first);
+    const a = await page(omar);
+    const { id } = (await answer(admin({ action: 'create', title: 'Universe picks' }))).collection;
+    await answer(admin({ action: 'add', id, ...ref(a) }));
+    await answer(admin({ action: 'pin', id, pinned: true }));
+    expect(await pass(id, await revision(id))).toBe(true);
+    // The owner column only records who made it
+    expect(await prisma.discoverCollection.findUniqueOrThrow({ where: { id } })).toMatchObject({ ownerId: first.id, curated: true });
+    const curated = async () => (await answer(collection({ action: 'curated' }, null))).collections.find((c: { id: string }) => c.id === id);
+    expect((await curated()).entries).toHaveLength(1);
+    // A ban on the account that made it does not hide the shelf.
+    const ban = await prisma.ban.create({ data: { userId: first.id, worldId: null, universeId: null, isActive: true, reason: 'test' } });
+    try {
+      expect((await curated()).entries).toHaveLength(1);
+    } finally {
+      await prisma.ban.delete({ where: { id: ban.id } });
+    }
+    // Another admin maintains it, and it survives the creator's account being deleted, while a member's own collection goes with the member.
+    as(second);
+    await answer(admin({ action: 'rename', id, title: 'Universe picks, kept' }));
+    expect(await pass(id, await revision(id))).toBe(true);
+    const mineId = await createFor(member);
+    await prisma.user.delete({ where: { id: first.id } });
+    people.splice(people.indexOf(first.id), 1);
+    expect(await prisma.discoverCollection.findUnique({ where: { id } })).toMatchObject({ title: 'Universe picks, kept', ownerId: first.id });
+    expect((await curated()).entries).toHaveLength(1);
+    await prisma.user.delete({ where: { id: member.id } });
+    people.splice(people.indexOf(member.id), 1);
+    expect(await prisma.discoverCollection.findUnique({ where: { id: mineId } })).toBeNull();
+    await answer(admin({ action: 'delete', id }));
+    process.env.SUPER_ADMINS = admins;
+  });
+
+  it('migration 253 replaces the trigger function only: a deleted account keeps its curated shelf, loses its own collections, and a second run changes nothing', async () => {
+    const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+    const author = await makePerson('Gone'), shelf = randomUUID(), mineId = randomUUID();
+    const rollback = new Error('rollback');
+    await expect(prisma.$transaction(async tx => {
+      // The function migration 252 made: it deleted every collection of the account, curated ones too.
+      await tx.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION "remove_discover_galleries"() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN DELETE FROM "discover_makers" WHERE "user_id" = OLD."id"; DELETE FROM "discover_collections" WHERE "owner_id" = OLD."id"; RETURN OLD; END; $$`);
+      for (let run = 0; run < 2; run++) {
+        await tx.$executeRawUnsafe(sql);
+        await tx.$executeRaw`INSERT INTO discover_collections (id, owner_id, title, curated) VALUES (${shelf}, ${author.id}, 'Shelf', true), (${mineId}, ${author.id}, 'Mine', false)`;
+        await tx.$executeRaw`DELETE FROM users WHERE id = ${author.id}`;
+        expect(await tx.$queryRaw<{ id: string }[]>`SELECT id FROM discover_collections WHERE id IN (${shelf}, ${mineId})`).toEqual([{ id: shelf }]);
+        await tx.$executeRaw`DELETE FROM discover_collections WHERE id = ${shelf}`;
+        await tx.$executeRaw`INSERT INTO users (id, uuid, name, email, updated_at) VALUES (${author.id}, ${author.uuid}, ${author.name}, ${author.email}, NOW())`;
+      }
+      throw rollback;
+    })).rejects.toBe(rollback);
+  });
+
+  it('keeps the owner\u2019s saved listing through a withdrawal: publishing again asks for an explicit choice when it moved, and takes the first listing when there was none', async () => {
+    const author = await makePerson('Withdrawer');
+    const a = await page(author);
+    const id = await createFor(author);
+    await answer(collection({ action: 'add', id, ...ref(a) }, author));
+    await answer(collection({ action: 'publish', id }, author));
+    expect(await pass(id, await revision(id))).toBe(true);
+    const saved = await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(a) } } });
+    expect(saved.listingId).not.toBeNull();
+    await answer(collection({ action: 'private', id }, author)); // withdraw
+    await publish(a, 2); // the page moves on and is listed again, as a new listing
+    await list({ kind: 'artifact', id: a }, author);
+    await answer(collection({ action: 'publish', id }, author), 409);
+    const kept = await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(a) } } });
+    expect(kept).toMatchObject({ listingId: saved.listingId, epoch: saved.epoch, version: saved.version });
+    expect(await prisma.discoverCollection.findUniqueOrThrow({ where: { id } })).toMatchObject({ state: 'private' });
+    // An explicit choice of the listing that is there now, then publishing works.
+    await answer(collection({ action: 'replace', id, ...ref(a), version: 2 }, author));
+    expect((await answer(collection({ action: 'publish', id }, author))).collection.state).toBe('checking');
+    expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(a) } } })).version).toBe(2);
+    // A save made before the item had any listing takes the first listing that is there, when it is the version that was saved (the latest, 2).
+    const early = await page(author, false);
+    const other = await createFor(author);
+    await answer(collection({ action: 'add', id: other, ...ref(early) }, author));
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: other } })).listingId).toBeNull();
+    await prisma.artifact.update({ where: { id: early }, data: { openScope: 'link', publishedVersion: 2, publishedTitle: 'Now public' } });
+    await list({ kind: 'artifact', id: early }, author);
+    expect((await answer(collection({ action: 'publish', id: other }, author))).collection.state).toBe('checking');
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: other } })).listingId).not.toBeNull();
+  });
+
+  it('shows the owner the version they saved, and says when they can open a newer one', async () => {
+    const author = await makePerson('Rana');
+    const id = await createFor(author), pageId = await page(author);
+    const read = async () => (await answer(collection({ id, action: 'get' }, author))).collection.entries[0];
+    // Version 1 is listed and the owner can open their draft version 2; they save the listed one.
+    const added = (await answer(collection({ action: 'add', id, ...ref(pageId), version: 1 }, author))).collection.entries[0];
+    for (const shown of [added, await read()]) {
+      expect(shown).toMatchObject({ version: 1, title: 'Pixel Quiz', newerVersion: 2 });
+      expect(shown.savedVersion).toBeUndefined();
+    }
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } })).listingId).not.toBeNull();
+    // A draft the owner saved is shown as it is (no extra field) until they open another version.
+    const other = await createFor(author);
+    await answer(collection({ action: 'add', id: other, ...ref(pageId), version: 2 }, author));
+    const draft = (await answer(collection({ id: other, action: 'get' }, author))).collection.entries[0];
+    expect(draft).toMatchObject({ version: 2, title: 'Draft title' });
+    expect(draft.newerVersion).toBeUndefined();
+    expect(draft.savedVersion).toBeUndefined();
+    await prisma.artifact.update({ where: { id: pageId }, data: { latestVersion: 3, versions: { create: { number: 3, fileKey: randomUUID(), sizeBytes: 10 } } } });
+    const moved = (await answer(collection({ id: other, action: 'get' }, author))).collection.entries[0];
+    expect(moved).toMatchObject({ version: 3, savedVersion: 2 });
+  });
+
+  it('shows the saved version when its first listing appears after the save, with the newer draft said next to it', async () => {
+    const author = await makePerson('Samar');
+    const id = await createFor(author), pageId = await page(author, false);
+    // Unlisted version 2 is saved (a draft, no listing) ...
+    await answer(collection({ action: 'add', id, ...ref(pageId), version: 2 }, author));
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } })).listingId).toBeNull();
+    // ... then version 2 is listed ... and then the owner starts a draft version 3.
+    await prisma.artifact.update({ where: { id: pageId }, data: { openScope: 'link', publishedVersion: 2, publishedTitle: 'Listed two' } });
+    await list({ kind: 'artifact', id: pageId }, author);
+    await prisma.artifact.update({ where: { id: pageId }, data: { latestVersion: 3, versions: { create: { number: 3, fileKey: randomUUID(), sizeBytes: 10 } } } });
+    const shown = (await answer(collection({ id, action: 'get' }, author))).collection.entries[0];
+    expect(shown).toMatchObject({ version: 2, title: 'Listed two', newerVersion: 3 });
+    expect(shown.savedVersion).toBeUndefined();
+    // Make public sends exactly that version
+    expect((await answer(collection({ action: 'publish', id }, author))).collection.entries[0]).toMatchObject({ version: 2 });
+    expect(await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } })).toMatchObject({ version: 2 });
+  });
+
+  it('opens a page by link at the version a card names or not at all, and never another version', async () => {
+    const files = { urlFor: (fileKey: string) => 'https://bucket.test/' + fileKey, get: async () => '' } as never;
+    const pageId = await page(sara);
+    const at = (version: number | null) => openByLink(pageId, { files, now: new Date() }, version);
+    expect((await at(null)).version).toBe(1);
+    expect((await at(1)).version).toBe(1);
+    // Version 2 exists as a draft, but the link shows version 1: asking for 2 is not a way to see it
+    await expect(at(2)).rejects.toMatchObject({ code: 'not_found' });
+    await publish(pageId, 2);
+    await expect(at(1)).rejects.toMatchObject({ code: 'not_found' });
+    expect((await at(2)).version).toBe(2);
+    await expect(at(3)).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('keeps the draft version the owner saved: publishing never swaps it for the listed version, and an explicit choice works', async () => {
+    const author = await makePerson('Dana');
+    const id = await createFor(author), pageId = await page(author);
+    // Version 1 is listed; the owner saves their draft version 2, which has no listing.
+    await answer(collection({ action: 'add', id, ...ref(pageId), version: 2 }, author));
+    const saved = () => prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } });
+    expect(await saved()).toMatchObject({ version: 2, listingId: null });
+    await answer(collection({ action: 'publish', id }, author), 409);
+    expect(await saved()).toMatchObject({ version: 2, listingId: null });
+    expect((await prisma.discoverCollection.findUniqueOrThrow({ where: { id } })).state).toBe('private');
+    // Choosing the listed version is an explicit step, and then publishing works.
+    await answer(collection({ action: 'remove', id, ...ref(pageId) }, author));
+    await answer(collection({ action: 'add', id, ...ref(pageId), version: 1 }, author));
+    expect((await answer(collection({ action: 'publish', id }, author))).collection.state).toBe('checking');
+    expect(await saved()).toMatchObject({ version: 1 });
+    expect((await saved()).listingId).not.toBeNull();
+  });
+
+  /**
+   * Runs `work` in a transaction that stays open, starts `request`, and reports whether the request's own database session was waiting
+   * for that transaction (pg_blocking_pids names the writer's backend) before the transaction was allowed to end.
+   */
+  async function waitsFor(work: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<void>, request: () => Promise<Response>) {
+    let release!: () => void, started!: () => void, pid = 0;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const writer = prisma.$transaction(async tx => {
+      pid = Number((await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0].pid);
+      await work(tx);
+      started();
+      await hold;
+    }, { timeout: 30000 });
+    await ready;
+    let settled = false, waited = false;
+    const pending = request().finally(() => { settled = true; });
+    try {
+      for (let i = 0; i < 200 && !settled && !waited; i++) {
+        const blocked = await prisma.$queryRaw<unknown[]>`
+          SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND ${pid} = ANY(pg_blocking_pids(pid))`;
+        waited = blocked.length > 0;
+        if (!waited) await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    } finally {
+      release();
+      await writer;
+    }
+    return { waited, response: await pending };
+  }
+
+  async function replacement() {
+    const id = await create(), first = await page(sara), second = await page(sara);
+    await add(id, first);
+    await add(id, second);
+    await answer(collection({ action: 'publish', id }));
+    expect(await pass(id, await revision(id))).toBe(true);
+    await publish(first, 2);
+    await list({ kind: 'artifact', id: first }, sara);
+    const shown = (await mine(id)).entries.find((e: { subjectId: string }) => e.subjectId === first);
+    expect(shown).toMatchObject({ reviewReplacement: true, version: 2 });
+    return { id, first, replace: () => collection({ action: 'replace', id, ...ref(first), version: 2, listingId: shown.listingId, epoch: shown.epoch }) };
+  }
+
+  it('waits for the publication row of the item it replaces, even when nobody holds the item\u2019s own lock', async () => {
+    const { first, replace } = await replacement();
+    // Only the publication row is held (the row an older Orbit changes to end or restore a publication).
+    const { waited, response } = await waitsFor(async tx => {
+      await tx.artifact.update({ where: { id: first }, data: { publishedTitle: 'Held row' } });
+    }, replace);
+    expect(waited).toBe(true);
+    await response.json();
+  });
+
+  it('waits for the item\u2019s own lock, even when nobody holds its publication row', async () => {
+    const { first, replace } = await replacement();
+    // Only the item's lock is held (a listing step is in progress).
+    const { waited, response } = await waitsFor(async tx => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + first})) IS NULL AS held`;
+    }, replace);
+    expect(waited).toBe(true);
+    expect(response.status).toBe(200);
+  });
+
+  it('holds the publication and the listing still between validating a replacement and writing it', async () => {
+    const { id, first, replace } = await replacement();
+    // The page is published at version 1 again in a transaction that has not committed yet; the replacement reviewed at version 2 meets it.
+    const { waited, response } = await waitsFor(async tx => {
+      await tx.artifact.update({ where: { id: first }, data: { publishedVersion: 1, publishedTitle: 'Game 1' } });
+      await reconcileDiscover(tx, { kind: 'artifact', id: first }, { now: new Date() });
+    }, replace);
+    expect(waited).toBe(true);
+    await answer(Promise.resolve(response), 409);
+    expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).version).toBe(1);
+  });
+
+  const deadlocks = async () => Number((await prisma.$queryRaw<{ n: bigint }[]>`SELECT deadlocks AS n FROM pg_stat_database WHERE datname = current_database()`)[0].n);
+  /** Waits until another session is blocked by the one with this backend id (false when nobody was within five seconds). */
+  async function blockedBy(pid: number) {
+    for (let i = 0; i < 200; i++) {
+      const rows = await prisma.$queryRaw<unknown[]>`
+        SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND ${pid} = ANY(pg_blocking_pids(pid))`;
+      if (rows.length) return true;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    return false;
+  }
+  /** A private collection with a page and a copy of it that an older Orbit saved (it names its source and has no list of ancestors). */
+  async function legacyCopy() {
+    const id = await create(), original = await page(sara), copy = await page(sara);
+    await prisma.artifact.update({ where: { id: copy }, data: { copiedFromId: original, copyAncestors: [] } });
+    await add(id, copy);
+    await add(id, original);
+    return { id, original, copy };
+  }
+  // The database ends the transaction that waited LONGEST for its deadlock (the one whose deadlock_timeout runs out first). Each test lets the
+  // side it is about wait a good while before the other side asks for its second lock, so that side is the one that is ended.
+  const later400 = () => new Promise(resolve => setTimeout(resolve, 400));
+
+  it('makes the edit again when it is the one the database ends in a deadlock with a legacy copy\u2019s deletion', async () => {
+    const { id, original, copy } = await legacyCopy();
+    const before = await deadlocks();
+    // What retireDiscoverOf does for a page being deleted: the original's lock first, then the pages that name it as their source.
+    let locked!: () => void;
+    const taken = new Promise<void>(resolve => { locked = resolve; });
+    const deleting = prisma.$transaction(async tx => {
+      const pid = Number((await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0].pid);
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + original})) IS NULL AS held`;
+      locked();
+      // The publication holds the copy's row and waits for the original's lock; only then is the copy's row asked for.
+      expect(await blockedBy(pid)).toBe(true);
+      await later400();
+      await tx.artifact.updateMany({ where: { id: copy }, data: { copyAncestors: [original] } });
+    }, { timeout: 30000 });
+    // A rejection of the deletion is looked at below, never left unhandled (and never waited for in vain).
+    const deletion = deleting.then(() => null, (error: unknown) => error);
+    await taken;
+    const publishing = collection({ action: 'publish', id });
+    const ended = await deletion;
+    const result = await answer(publishing);
+    expect(ended).toBeNull();
+    expect(result.collection.state).toBe('checking');
+    expect(await deadlocks()).toBe(before + 1);
+  });
+
+  it('makes the deletion of a page again when it is the one the database ends in a deadlock with a collection that selects the page and its legacy copy', async () => {
+    const { original, copy } = await legacyCopy();
+    const before = await deadlocks();
+    // What a publication does: the copy's row first, then the original's.
+    let locked!: () => void, proceed!: () => void;
+    const taken = new Promise<void>(resolve => { locked = resolve; });
+    const go = new Promise<void>(resolve => { proceed = resolve; });
+    let pid = 0;
+    const holding = prisma.$transaction(async tx => {
+      pid = Number((await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0].pid);
+      await tx.$queryRaw`SELECT 1 AS one FROM artifacts WHERE id = ${copy} FOR SHARE`;
+      locked();
+      await go;
+      await tx.$queryRaw`SELECT 1 AS one FROM artifacts WHERE id = ${original} FOR SHARE`;
+    }, { timeout: 30000 });
+    const holder = holding.then(() => null, (error: unknown) => error);
+    await taken;
+    const viewer = { person: { signedIn: true as const, identifier: sara.uuid, name: sara.uuid }, inChat: false };
+    const deleting = deleteArtifact(original, viewer, { files: { remove: async () => undefined } as never, now: new Date() });
+    const deletion = deleting.then(value => value, (error: unknown) => error);
+    // The deletion has the original's row and waits for the copy's row (held by the publication); only then does the publication ask for the original's.
+    expect(await blockedBy(pid)).toBe(true);
+    await later400();
+    proceed();
+    expect(await holder).toBeNull();
+    expect(await deletion).toEqual({ deleted: true });
+    expect(await prisma.artifact.findUnique({ where: { id: original } })).toBeNull();
+    expect(await deadlocks()).toBe(before + 1);
+  });
+
+  it('reserves a handle an account gave up for that account: a rename or a deletion cannot hand a shared address to someone else', async () => {
+    const owner = await makePerson('Reserve1'), other = await makePerson('Reserve2');
+    const save = (name: string, person: Person) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, person);
+    await answer(save('old', owner));
+    await answer(save('new', owner));
+    // The old address shows nobody, and another account cannot claim it (a different account's own handle is still refused as before)
+    await answer(maker({ action: 'get', handle: 'old-' + tag }, null), 404);
+    await answer(save('old', other), 409);
+    await answer(save('new', other), 409);
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'old-' + tag } })).toMatchObject({ userId: owner.id });
+    // The account that gave it up takes it back, and then it is the other handle that is kept
+    await answer(save('old', owner));
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'old-' + tag } })).toBeNull();
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'new-' + tag } })).toMatchObject({ userId: owner.id });
+    await answer(maker({ action: 'get', handle: 'old-' + tag }, null));
+    // A deleted account's handle stays reserved for it, so nobody else can take the address
+    await prisma.user.delete({ where: { id: owner.id } });
+    people.splice(people.indexOf(owner.id), 1);
+    expect(await prisma.discoverMaker.findUnique({ where: { userId: owner.id } })).toBeNull();
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'old-' + tag } })).toMatchObject({ userId: owner.id });
+    await answer(save('old', other), 409);
+    await answer(maker({ action: 'get', handle: 'old-' + tag }, null), 404);
+    await answer(save('free', other));
+  });
+
+  it('keeps only the latest few handles an account gave up, so renaming over and over cannot hold unlimited names', async () => {
+    const owner = await makePerson('Reserve3'), other = await makePerson('Reserve4');
+    const save = (name: string, person: Person) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, person);
+    const names = Array.from({ length: MAX_RESERVED_HANDLES + 2 }, (_, i) => 'cap' + i);
+    for (const name of names) await answer(save(name, owner));
+    // The last one is in use; of the others the latest MAX_RESERVED_HANDLES are kept, so the oldest is free again
+    const kept = (await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id } })).map(r => r.handle).sort();
+    expect(kept).toEqual(names.slice(1, -1).map(name => name + '-' + tag).sort());
+    await answer(save(names[1], other), 409);
+    await answer(save(names[0], other));
+    // Deleting the account reserves its active handle too, and the same limit applies: the oldest one that was kept is free again
+    await prisma.user.delete({ where: { id: owner.id } });
+    people.splice(people.indexOf(owner.id), 1);
+    const afterDeletion = (await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id } })).map(r => r.handle).sort();
+    expect(afterDeletion).toEqual(names.slice(2).map(name => name + '-' + tag).sort());
+    await answer(save(names[2], other), 409);
+    await answer(save(names[1], other));
+  });
+
+  it('puts the handle given up last as the newest, even when an earlier save was stamped later by the clock', async () => {
+    const owner = await makePerson('Reserve5');
+    const save = (name: string) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, owner);
+    // Kept handles that look newer than the clock (as the effect of a save that began earlier and finished later would be)
+    const far = new Date(Date.now() + 86_400_000);
+    await answer(save('ord0'));
+    await answer(save('ord1'));
+    await prisma.discoverHandleReservation.update({ where: { handle: 'ord0-' + tag }, data: { retiredAt: far } });
+    await answer(save('ord2'));
+    const rows = await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id }, orderBy: { retiredAt: 'asc' } });
+    expect(rows.map(r => r.handle)).toEqual(['ord0-' + tag, 'ord1-' + tag]);
+    expect(rows[1].retiredAt.getTime()).toBeGreaterThan(rows[0].retiredAt.getTime());
+    // With the limit reached, the handle given up now is the newest, and the oldest by that order (ord0, which looked newest by the clock) is the one released
+    for (const name of ['ord3', 'ord4', 'ord5', 'ord6']) await answer(save(name));
+    const kept = (await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id } })).map(r => r.handle).sort();
+    expect(kept).toEqual(['ord1', 'ord2', 'ord3', 'ord4', 'ord5'].map(name => name + '-' + tag));
+    // The same when the account is deleted: its active handle (ord6) is stamped as the newest, and the oldest by that order is released
+    await prisma.user.delete({ where: { id: owner.id } });
+    people.splice(people.indexOf(owner.id), 1);
+    const rest = await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id }, orderBy: { retiredAt: 'asc' } });
+    expect(rest.map(r => r.handle)).toEqual(['ord2', 'ord3', 'ord4', 'ord5', 'ord6'].map(name => name + '-' + tag));
+  });
+
+  it('migration 254 writes the reservation of a deleted account\u2019s handle and keeps the rest of the trigger function as it was', async () => {
+    const earlier = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+    const full = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+    const replacing = full.slice(full.indexOf('CREATE OR REPLACE FUNCTION'));
+    const author = await makePerson('Gone2'), shelf = randomUUID(), mineId = randomUUID(), name = 'gone-' + tag;
+    const rollback = new Error('rollback');
+    await expect(prisma.$transaction(async tx => {
+      await tx.$executeRawUnsafe(earlier);
+      for (let run = 0; run < 2; run++) {
+        await tx.$executeRawUnsafe(replacing);
+        await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, enabled) VALUES (${author.id}, ${name}, 'Gone', true)`;
+        await tx.$executeRaw`INSERT INTO discover_collections (id, owner_id, title, curated) VALUES (${shelf}, ${author.id}, 'Shelf', true), (${mineId}, ${author.id}, 'Mine', false)`;
+        // A handle this account kept earlier that looks newer than the clock: the one given up by the deletion is still stamped after it
+        await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${'seed' + run + '-' + tag}, ${author.id}, NOW() + interval '1 day')`;
+        await tx.$executeRaw`DELETE FROM users WHERE id = ${author.id}`;
+        // The handle is reserved for the account, the maker row and the account's own collection are gone, the curated shelf stays
+        expect(await tx.$queryRaw`SELECT handle, user_id FROM discover_handle_reservations WHERE handle = ${name}`).toEqual([{ handle: name, user_id: author.id }]);
+        expect(await tx.$queryRaw`SELECT (SELECT retired_at FROM discover_handle_reservations WHERE handle = ${name}) > (SELECT retired_at FROM discover_handle_reservations WHERE handle = ${'seed' + run + '-' + tag}) AS later`).toEqual([{ later: true }]);
+        await tx.$executeRaw`DELETE FROM discover_handle_reservations WHERE user_id = ${author.id}`;
+        expect(await tx.$queryRaw`SELECT 1 FROM discover_makers WHERE user_id = ${author.id}`).toEqual([]);
+        expect((await tx.$queryRaw<{ id: string }[]>`SELECT id FROM discover_collections WHERE id IN (${shelf}, ${mineId})`).map(r => r.id)).toEqual([shelf]);
+        await tx.$executeRaw`DELETE FROM discover_collections WHERE id = ${shelf}`;
+        await tx.$executeRaw`INSERT INTO users (id, uuid, name, email, updated_at) VALUES (${author.id}, ${author.uuid}, ${author.name}, ${author.email}, NOW())`;
+      }
+      throw rollback;
+    })).rejects.toBe(rollback);
+  });
+
+  it('migration 254 stamps a deleted account\u2019s own already-reserved handle as given up now, so it is not the one released', async () => {
+    const full = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
+    const author = await makePerson('Back'), other = await makePerson('Holder'), live = 'back-' + tag, held = 'held-' + tag;
+    const rollback = new Error('rollback');
+    await expect(prisma.$transaction(async tx => {
+      await tx.$executeRawUnsafe(full.slice(full.indexOf('CREATE OR REPLACE FUNCTION')));
+      await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, enabled) VALUES (${author.id}, ${live}, 'Back', true)`;
+      // An Orbit that predates the reservations let the account take its handle back and left the old reservation, older than five newer ones
+      await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${live}, ${author.id}, NOW() - interval '10 days')`;
+      for (let n = 1; n <= MAX_RESERVED_HANDLES; n++) await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${'newer' + n + '-' + tag}, ${author.id}, NOW() - interval '1 day' * ${n}::int)`;
+      await tx.$executeRaw`DELETE FROM users WHERE id = ${author.id}`;
+      const kept = (await tx.$queryRaw<{ handle: string }[]>`SELECT handle FROM discover_handle_reservations WHERE user_id = ${author.id}`).map(r => r.handle);
+      expect(kept).toContain(live);
+      expect(kept).toHaveLength(MAX_RESERVED_HANDLES);
+      // Another account's reservation of a handle is never restamped or taken over
+      await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${held}, ${author.id}, NOW() - interval '10 days')`;
+      await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, enabled) VALUES (${other.id}, ${held}, 'Holder', true)`;
+      await tx.$executeRaw`DELETE FROM users WHERE id = ${other.id}`;
+      expect(await tx.$queryRaw`SELECT user_id, retired_at < NOW() - interval '9 days' AS old FROM discover_handle_reservations WHERE handle = ${held}`).toEqual([{ user_id: author.id, old: true }]);
+      throw rollback;
+    })).rejects.toBe(rollback);
+  });
+
+  it('refuses a person who cannot open the page before anyone is made to wait for the page\u2019s locks', async () => {
+    const hidden = await page(omar, false), id = await create();
+    // The page's owner is writing to it and has its listing step open: both locks are held
+    const { waited, response } = await waitsFor(async tx => {
+      await tx.artifact.update({ where: { id: hidden }, data: { publishedTitle: 'Held row' } });
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + hidden})) IS NULL AS held`;
+    }, () => collection({ action: 'add', id, ...ref(hidden) }));
+    expect(response.status).toBe(404);
+    expect(waited).toBe(false);
+  });
+
+  it('refuses publishing a saved page that can no longer be published before anyone is made to wait for the page\u2019s locks, and still waits for a page that can', async () => {
+    const gone = await page(sara), kept = await page(sara), id = await create();
+    await add(id, gone);
+    await add(id, kept);
+    // The first page is withdrawn from the link, so it can no longer be published
+    await prisma.artifact.update({ where: { id: gone }, data: { openScope: 'me' } });
+    const holding = (target: string) => async (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => {
+      // The page's owner has the page's row (as an update or a delete would) and its listing step open; nothing about the page changes
+      await tx.$queryRaw`SELECT 1 AS one FROM artifacts WHERE id = ${target} FOR NO KEY UPDATE`;
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + target})) IS NULL AS held`;
+    };
+    const refused = await waitsFor(holding(kept), () => collection({ action: 'publish', id }));
+    expect(refused.response.status).toBeGreaterThanOrEqual(400);
+    expect(refused.waited).toBe(false);
+    // A collection whose saved pages can all be published does wait for the locks of the page its owner is writing to
+    const second = await create('Second');
+    await add(second, kept);
+    const published = await waitsFor(holding(kept), () => collection({ action: 'publish', id: second }));
+    expect(published.waited).toBe(true);
+    expect(published.response.status).toBe(200);
+  });
+
+  it('refuses a person who may not edit a collection before its owner is made to wait for the write lock', async () => {
+    const id = await create();
+    const holding = async (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => {
+      await tx.$queryRaw`SELECT id FROM discover_collections WHERE id = ${id} FOR UPDATE`;
+    };
+    for (const action of [{ action: 'rename', id, title: 'Mine now' }, { action: 'delete', id }]) {
+      const stranger = await waitsFor(holding, () => collection(action, omar));
+      expect(stranger.response.status).toBe(404);
+      expect(stranger.waited).toBe(false);
+    }
+    // The owner's own edit does wait for it, and then succeeds
+    const owner = await waitsFor(holding, () => collection({ action: 'rename', id, title: 'Renamed' }));
+    expect(owner.waited).toBe(true);
+    expect(owner.response.status).toBe(200);
+    // A curated shelf is not a member's to edit either way
+    jest.mocked(getSessionUser).mockResolvedValue({ ...sara, isSuperAdmin: true, tags: [] } as never);
+    const shelf = (await answer(admin({ action: 'create', title: 'Universe picks' }))).collection.id as string;
+    const lockedShelf = async (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => {
+      await tx.$queryRaw`SELECT id FROM discover_collections WHERE id = ${shelf} FOR UPDATE`;
+    };
+    const member = await waitsFor(lockedShelf, () => collection({ action: 'rename', id: shelf, title: 'Mine' }));
+    expect(member.response.status).toBe(404);
+    expect(member.waited).toBe(false);
+    await answer(admin({ action: 'delete', id: shelf }));
+  });
+
+  it('lets an account that holds a reserved handle keep it, and leaves the reservation to the account it belongs to', async () => {
+    const first = await makePerson('Reserve6'), holder = await makePerson('Reserve7');
+    const save = (name: string, person: Person) => maker({ action: 'save', name: 'Artist ' + name, enabled: true, handle: name + '-' + tag }, person);
+    await answer(save('shared', first));
+    await answer(save('moved', first));
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'shared-' + tag } })).toMatchObject({ userId: first.id });
+    // An Orbit from before reservations let another account claim it: the row is written with no check, the reservation is still there
+    await prisma.discoverMaker.create({ data: { userId: holder.id, handle: 'shared-' + tag, name: 'Holder', enabled: true } });
+    // The account that holds it can still edit its page, and cannot be refused its own address
+    expect((await answer(save('shared', holder))).profile).toMatchObject({ handle: 'shared-' + tag, name: 'Artist shared' });
+    // The account it was kept for cannot take a handle another account serves
+    await answer(save('shared', first), 409);
+    // When the holder gives it up, the reservation stays the first account's (it does not pass to the holder), so the first account takes it back
+    await answer(save('holder-new', holder));
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'shared-' + tag } })).toMatchObject({ userId: first.id });
+    await answer(save('shared', first));
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'shared-' + tag } })).toBeNull();
+    // The same when the holder's account is deleted while it holds a handle that is kept for another account
+    const third = await makePerson('Reserve8'), fourth = await makePerson('Reserve9');
+    await answer(save('lent', third));
+    await answer(save('lent-moved', third));
+    await prisma.discoverMaker.create({ data: { userId: fourth.id, handle: 'lent-' + tag, name: 'Holder', enabled: true } });
+    await prisma.user.delete({ where: { id: fourth.id } });
+    people.splice(people.indexOf(fourth.id), 1);
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'lent-' + tag } })).toMatchObject({ userId: third.id });
+    await answer(save('lent', third));
+  });
+
+  it('counts a handle from the moment it is given up again, also when an older Orbit let the account hold it again without removing its reservation', async () => {
+    const owner = await makePerson('Reserve10'), other = await makePerson('Reserve11');
+    const save = (name: string, person: Person = owner) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, person);
+    for (let i = 0; i <= MAX_RESERVED_HANDLES; i++) await answer(save('own' + i));
+    // An older Orbit changes the handle back to the first one without touching the reservation (which stays)
+    await prisma.discoverMaker.update({ where: { userId: owner.id }, data: { handle: 'own0-' + tag } });
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'own0-' + tag } })).toMatchObject({ userId: owner.id });
+    await answer(save('own6'));
+    await answer(save('own7'));
+    // own0 was given up again after own1 to own4, so it is own1 that is released, not own0
+    const kept = (await prisma.discoverHandleReservation.findMany({ where: { userId: owner.id } })).map(r => r.handle).sort();
+    expect(kept).toEqual(['own0', 'own2', 'own3', 'own4', 'own6'].map(name => name + '-' + tag));
+    await answer(save('own0', other), 409);
+    await answer(save('own1', other));
+  });
+
+  it('does not make another maker\u2019s publication changes wait for a private save that stands for no listing', async () => {
+    const id = await create();
+    const open = await page(omar, false);
+    await prisma.artifact.update({ where: { id: open }, data: { openScope: 'link', publishedVersion: 1, publishedTitle: 'Open, not on Discover' } });
+    const holding = (target: string) => async (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => {
+      await tx.$queryRaw`SELECT 1 AS one FROM artifacts WHERE id = ${target} FOR NO KEY UPDATE`;
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover:artifact:' + target})) IS NULL AS held`;
+    };
+    const draft = await waitsFor(holding(open), () => collection({ action: 'add', id, ...ref(open) }));
+    expect(draft.response.status).toBe(200);
+    expect(draft.waited).toBe(false);
+    expect((await prisma.discoverCollectionEntry.findFirstOrThrow({ where: { collectionId: id } })).listingId).toBeNull();
+    // A save that stands for a listing still holds the listing still while it is written
+    const listedPage = await page(omar), other = await create('Other');
+    const listing = await waitsFor(holding(listedPage), () => collection({ action: 'add', id: other, ...ref(listedPage) }));
+    expect(listing.waited).toBe(true);
+    expect(listing.response.status).toBe(200);
   });
 
   it('keeps the handle on opt-out and serializes mixed-case claims', async () => {
@@ -311,20 +943,15 @@ run('Discover collections and makers', () => {
     } } } });
     subjects.push(tpl.id);
     await list({ kind: 'brick_template', id: tpl.id }, author);
-    process.env.ADMIN_API_URL = 'https://orbit.example.test';
     const pin = { artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: 'An example' };
-    const fetcher = jest.spyOn(global, 'fetch').mockImplementation(async () =>
-      Response.json({ pins: [{ ...pin, makerName: 'Private Brick' }, { ...pin, why: 'Not the first' }] }));
+    await choosePin(author, artifactId);
     const { maker: visitor } = await answer(maker(get, null));
-    expect(fetcher).toHaveBeenCalledWith(new URL('https://orbit.example.test/api/daily-publishing/profile'), expect.objectContaining({
-      method: 'POST', redirect: 'error', body: JSON.stringify({ userId: author.id }),
-    }));
     expect(Object.keys(visitor).sort()).toEqual(['bio', 'collections', 'handle', 'items', 'name', 'picture', 'pin']);
     expect(visitor.picture.length).toBeGreaterThan(0);
     expect(visitor.pin).toEqual(pin);
     expect(visitor.items).toHaveLength(2);
     expect(visitor.items.map((e: { brickName: string }) => e.brickName)).toEqual(['Public recipe', 'Public recipe']);
-    expect(Object.keys(visitor.items[0]).sort()).toEqual(['artifactKind', 'brickName', 'kind', 'listingId', 'makerHandle', 'makerName', 'reviewReplacement', 'subjectId', 'title', 'unavailable', 'version']);
+    expect(Object.keys(visitor.items[0]).sort()).toEqual(['artifactKind', 'brickName', 'epoch', 'kind', 'listingId', 'makerHandle', 'makerName', 'reviewReplacement', 'subjectId', 'title', 'unavailable', 'version']);
     expect(visitor.collections).toHaveLength(1);
     expect(Object.keys(visitor.collections[0]).sort()).toEqual(['curated', 'entries', 'id', 'intro', 'state', 'title']);
     for (const field of [author.id, author.uuid, author.email, secret, 'Private', 'Draft title', brick.id]) {
@@ -341,13 +968,14 @@ run('Discover collections and makers', () => {
     expect(html).toContain('dir="rtl"');
     expect(html).toContain('&lt;img onerror=');
     expect(html).not.toContain('<img onerror=');
+    // A card opens the version it was approved at (listed version 1), not whatever the link shows later; the version is in the path, which an older Orbit does not have
+    expect(html).toContain(`href="/a/${artifactId}/v/1"`);
     await prisma.brickTemplate.update({ where: { id: tpl.id }, data: { audience: 'link' } });
     expect((await answer(maker(get, null))).maker.items).toMatchObject([{ brickName: null }]);
     await prisma.artifact.update({ where: { id: artifactId }, data: { openScope: 'me' } });
     expect((await answer(maker(get, null))).maker).toMatchObject({ pin: null, items: [], collections: [{ entries: [] }] });
     await answer(maker({ action: 'disable' }, author));
     expect((await render()).status).toBe(404);
-    delete process.env.ADMIN_API_URL;
   });
 
   it('erases galleries on account deletion', async () => {
@@ -384,27 +1012,79 @@ run('Discover collections and makers', () => {
     expect((await live(id)).entries).toHaveLength(1);
   });
 
-  it('serves a pin only while it is the published version the maker still has open', async () => {
+  it('serves a pin only while it is the published version the maker still has open, chosen for this publication', async () => {
     const author = await makePerson('Pinner');
     const artifactId = await page(author);
     const name = 'pinner-' + tag;
     await answer(maker({ action: 'save', handle: name, name: 'Pinner', enabled: true }, author));
-    process.env.ADMIN_API_URL = 'https://orbit.example.test';
-    const pin = { artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: null };
-    jest.spyOn(global, 'fetch').mockImplementation(async () => Response.json({ pins: [pin] }));
+    const pin = { artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: 'An example' };
+    await choosePin(author, artifactId);
+    const get = { action: 'get', handle: name };
+    const shown = async () => (await answer(maker(get, null))).maker.pin;
+    expect(await shown()).toEqual(pin);
+    await publish(artifactId, 2); // the pin names version 1, which is no longer the published one
+    expect(await shown()).toBeNull();
+    await publish(artifactId, 1);
+    const republished = { ...pin, title: 'Game 1' }; // publishing again sets the published title
+    expect(await shown()).toEqual(republished);
+    // The same version withdrawn and published again is a new publication: the old pin stays withdrawn until the maker chooses again.
+    await prisma.artifact.update({ where: { id: artifactId }, data: { publishedAt: new Date('2027-01-02T00:00:00Z') } });
+    expect(await shown()).toBeNull();
+    await choosePin(author, artifactId);
+    expect(await shown()).toEqual(republished);
+    // A moderation hold on the page changes none of its fields, and takes the pin away; so does the maker unpinning it.
+    await prisma.discoverItem.update({ where: { artifactId }, data: { universeHold: 'policy' } });
+    expect(await shown()).toBeNull();
+    await prisma.discoverItem.update({ where: { artifactId }, data: { universeHold: null } });
+    expect(await shown()).toEqual(republished);
+    await prisma.dailyProfilePin.deleteMany({ where: { userId: author.id } });
+    expect(await shown()).toBeNull();
+    await choosePin(author, artifactId);
+    const stranger = await makePerson('Stranger');
+    await prisma.artifact.update({ where: { id: artifactId }, data: { ownerId: stranger.id } });
+    expect(await shown()).toBeNull();
+  });
+
+  it('decides the pin in the same snapshot as the rest of the page, so a withdrawal that lands between two reads cannot show an old pin', async () => {
+    const author = await makePerson('Racer');
+    const artifactId = await page(author);
+    const name = 'racer-' + tag;
+    await answer(maker({ action: 'save', handle: name, name: 'Racer', enabled: true }, author));
+    await choosePin(author, artifactId);
+    const get = { action: 'get', handle: name };
+    // Republish the same version right after the page's pin is first looked at: one snapshot gives one answer (the old publication's pin,
+    // whole, or none), never a pin that mixes the read from before with the page from after.
+    const original = prisma.$transaction.bind(prisma);
+    let republished = false;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((run: unknown, ...rest: unknown[]) => {
+      if (typeof run !== 'function' || republished) return (original as (...args: unknown[]) => unknown)(run, ...rest);
+      return (original as (...args: unknown[]) => unknown)(async (tx: { dailyProfilePin: { findMany: (...args: unknown[]) => Promise<unknown> } }) => {
+        const wrapped = new Proxy(tx, { get(target, property, receiver) {
+          const value = Reflect.get(target, property, receiver);
+          if (property !== 'dailyProfilePin') return value;
+          return new Proxy(value as object, { get(delegate, method) {
+            const call = Reflect.get(delegate, method);
+            if (method !== 'findMany') return call;
+            return async (...args: unknown[]) => {
+              const rows = await (call as (...a: unknown[]) => Promise<unknown>).apply(delegate, args);
+              if (!republished) {
+                republished = true;
+                await prisma.artifact.update({ where: { id: artifactId }, data: { publishedAt: new Date('2027-02-03T00:00:00Z') } });
+              }
+              return rows;
+            };
+          } });
+        } });
+        return (run as (tx: unknown) => Promise<unknown>)(wrapped);
+      }, ...rest);
+    }) as never);
     try {
-      const get = { action: 'get', handle: name };
-      expect((await answer(maker(get, null))).maker.pin).toEqual(pin);
-      await publish(artifactId, 2); // the pin names version 1, which is no longer the published one
-      expect((await answer(maker(get, null))).maker.pin).toBeNull();
-      await publish(artifactId, 1);
-      expect((await answer(maker(get, null))).maker.pin).toEqual(pin);
-      const stranger = await makePerson('Stranger');
-      await prisma.artifact.update({ where: { id: artifactId }, data: { ownerId: stranger.id } });
-      expect((await answer(maker(get, null))).maker.pin).toBeNull();
+      expect((await answer(maker(get, null))).maker.pin).toEqual({ artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: 'An example' });
     } finally {
-      delete process.env.ADMIN_API_URL;
+      spy.mockRestore();
     }
+    expect(republished).toBe(true);
+    expect((await answer(maker(get, null))).maker.pin).toBeNull();
   });
 
   it('credits a Brick template only when the same maker shared it', async () => {
@@ -456,24 +1136,19 @@ run('Discover collections and makers', () => {
     await page(author);
     const name = 'optout-' + tag;
     await answer(maker({ action: 'save', handle: name, name: 'Optout', enabled: false }, author));
-    process.env.ADMIN_API_URL = 'https://orbit.example.test';
     const get = { action: 'get', handle: name };
-    const fetcher = jest.spyOn(global, 'fetch').mockImplementation(async () => Response.json({ pins: [] }));
-    try {
-      // Not opted in: no request for the pin is even made.
-      await answer(maker(get, null), 404);
-      expect(fetcher).not.toHaveBeenCalled();
-      // Opted in, then out while the pin read is in flight: the page is not served.
-      await answer(maker({ action: 'save', handle: name, name: 'Optout', enabled: true }, author));
-      fetcher.mockImplementation(async () => {
-        await prisma.discoverMaker.update({ where: { userId: author.id }, data: { enabled: false } });
-        return Response.json({ pins: [] });
-      });
-      await answer(maker(get, null), 404);
-      expect(fetcher).toHaveBeenCalledTimes(1);
-    } finally {
-      delete process.env.ADMIN_API_URL;
-    }
+    // Not opted in: not served.
+    await answer(maker(get, null), 404);
+    // Opted in, then out after the opt-in was first read (while the picture is read): the page is not served.
+    await answer(maker({ action: 'save', handle: name, name: 'Optout', enabled: true }, author));
+    const lookup = prisma.discoverMaker.findUnique.bind(prisma.discoverMaker);
+    const spy = jest.spyOn(prisma.discoverMaker, 'findUnique').mockImplementationOnce(((args: never) =>
+      lookup(args).then(async (row: unknown) => {
+        await prisma.discoverMaker.updateMany({ where: { userId: author.id }, data: { enabled: false } });
+        return row;
+      })) as never);
+    await answer(maker(get, null), 404);
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 
   it('limits how many collections one member can make, but not another member or a curator', async () => {

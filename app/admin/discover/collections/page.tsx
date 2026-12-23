@@ -1,12 +1,12 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { galleryWords } from './words';
 
 type Item = {
   kind: string; subjectId: string; version: number; title: string; makerName: string | null;
-  reviewReplacement: boolean; unavailable: boolean;
+  listingId: string | null; epoch: number | null; reviewReplacement: boolean; unavailable: boolean;
 };
 type Row = {
   id: string; title: string; intro: string; entries: Item[]; pinned: boolean;
@@ -17,6 +17,13 @@ const button = 'rounded-full border border-current px-3 py-1.5 text-sm font-medi
 const input = 'min-w-0 w-full rounded-lg border bg-transparent p-2';
 const ref = ({ kind, subjectId }: Item) => ({ kind, subjectId });
 const key = (item: Item) => item.kind + ':' + item.subjectId;
+// What a curator reviewed: the work and the exact listing (its version, listing and epoch). A different listing needs a new review.
+const reviewed = (item: Item) => ({ ...ref(item), version: item.version, listingId: item.listingId, epoch: item.epoch });
+const reviewKey = (item: Item) => [key(item), item.version, item.listingId, item.epoch].join(':');
+const listen = (fn: () => void) => {
+  window.addEventListener('languagechange', fn);
+  return () => window.removeEventListener('languagechange', fn);
+};
 
 async function request(body: object) {
   const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -65,9 +72,9 @@ function Shelf({ row, items, words: w, send }: { row: Row; items: Item[]; words:
               <bdi>{item.unavailable ? w.unavailable : item.title}</bdi>
               {item.makerName && <> · <bdi>{item.makerName}</bdi></>}
             </strong>
-            {item.reviewReplacement && !item.unavailable && (review === key(item)
-              ? <button className={button} onClick={() => apply('replace', { ...ref(item), version: item.version })}>{w.use}</button>
-              : <button className={button} onClick={() => setReview(key(item))}>{w.review}</button>)}
+            {item.reviewReplacement && !item.unavailable && (review === reviewKey(item)
+              ? <button className={button} onClick={() => apply('replace', reviewed(item))}>{w.use}</button>
+              : <button className={button} onClick={() => setReview(reviewKey(item))}>{w.review}</button>)}
             <button className={button} disabled={!i} onClick={() => move(i, i - 1)}>{w.up}</button>
             <button className={button} disabled={i === row.entries.length - 1} onClick={() => move(i, i + 1)}>{w.down}</button>
             <button className={button} onClick={() => apply('remove', ref(item))}>{w.remove}</button>
@@ -106,7 +113,7 @@ export default function DiscoverCollections() {
   const [result, setResult] = useState<{ rows: Row[]; items: Item[] } | null>(null);
   const [pending, setPending] = useState(true);
   const [failed, setFailed] = useState(false);
-  const [arabic, setArabic] = useState(false);
+  const arabic = useSyncExternalStore(listen, () => navigator.language.startsWith('ar'), () => false);
   const w = arabic ? galleryWords.ar : galleryWords.en;
   const refresh = useCallback(async (body?: object) => {
     const call = ++serial.current;
@@ -127,7 +134,6 @@ export default function DiscoverCollections() {
   }, [replace]);
   const invalidate = useCallback(() => { serial.current++; }, []);
   useEffect(() => {
-    setArabic(navigator.language.startsWith('ar'));
     void refresh();
     return invalidate;
   }, [refresh, invalidate]);

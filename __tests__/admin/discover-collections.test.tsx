@@ -9,8 +9,8 @@ const fetcher = jest.fn();
 jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetcher(...args) }));
 
-const selected = { kind: 'artifact', subjectId: 'quiz', title: 'Pixel Quiz', version: 2, makerName: 'Sara' };
-const second = { kind: 'brick_template', subjectId: 'racer', title: 'Racer', version: 1, makerName: 'Omar' };
+const selected = { kind: 'artifact', subjectId: 'quiz', title: 'Pixel Quiz', version: 2, makerName: 'Sara', listingId: 'listing-a', epoch: 3 };
+const second = { kind: 'brick_template', subjectId: 'racer', title: 'Racer', version: 1, makerName: 'Omar', listingId: 'listing-b', epoch: 1 };
 const row = { id: 'arcade', title: 'Friday Arcade', intro: '', state: 'private', pinned: false, entries: [selected] };
 const ok = (data: object) => ({ ok: true, json: () => Promise.resolve(data) });
 
@@ -65,5 +65,30 @@ it('requires an explicit version choice before replacing a moved listing', async
   fireEvent.click(await screen.findByText('Review replacement'));
   expect(changes).toEqual([]);
   fireEvent.click(screen.getByText('Use this version'));
-  await waitFor(() => expect(changes).toEqual([{ action: 'replace', id: 'arcade', kind: 'artifact', subjectId: 'quiz', version: 2 }]));
+  await waitFor(() => expect(changes).toEqual([{ action: 'replace', id: 'arcade', kind: 'artifact', subjectId: 'quiz', version: 2, listingId: 'listing-a', epoch: 3 }]));
+});
+
+it('asks for a new review when the listing under a reviewed replacement changes (another version, listing or epoch)', async () => {
+  const changes: object[] = [];
+  let entry: object = { ...selected, reviewReplacement: true };
+  fetcher.mockImplementation(async (_url, options) => {
+    const command = JSON.parse(options.body);
+    if (command.action === 'mine') return ok({ collections: [{ ...row, entries: [entry] }] });
+    if (command.action === 'candidates') return ok({ items: [] });
+    changes.push(command);
+    return ok({});
+  });
+  for (const next of [{ version: 3 }, { listingId: 'listing-c' }, { epoch: 4 }]) {
+    entry = { ...selected, reviewReplacement: true };
+    const { unmount } = render(<DiscoverCollections />);
+    fireEvent.click(await screen.findByText('Review replacement'));
+    expect(screen.getByText('Use this version')).toBeTruthy();
+    entry = { ...selected, ...next, reviewReplacement: true };
+    await waitFor(() => expect((screen.getByText('Pin as a shelf') as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByText('Pin as a shelf')); // any change reloads the shelf
+    await waitFor(() => expect(screen.queryByText('Use this version')).toBeNull());
+    expect(await screen.findByText('Review replacement')).toBeTruthy();
+    unmount();
+  }
+  expect(changes.filter(change => (change as { action: string }).action === 'replace')).toEqual([]);
 });

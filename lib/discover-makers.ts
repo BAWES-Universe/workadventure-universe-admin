@@ -1,7 +1,9 @@
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { wokaLayersFor } from '@/lib/woka-avatar';
-import { activeAccount, description, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Viewer } from './discover-gallery';
+import { publicPins } from '@/lib/daily-publishing/read';
+import { activeAccount, description, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { entry, listed } from './discover-selection';
 import { publicCollections } from './discover-collections';
 
@@ -14,6 +16,9 @@ const reserved = new Set([
   'staff', 'static', 'support', 'system', 'team', 'terms', 'user', 'users', 'webmaster', 'www',
   'abuse', 'bawes', 'brick', 'bricks', 'collections', 'discover', 'library', 'makers', 'moderator', 'orbit', 'universe',
 ]);
+/** How many handles an account keeps for itself after giving them up (the latest ones). */
+export const MAX_RESERVED_HANDLES = 5;
+
 export const handle = z.string().trim().max(39).regex(/^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$/)
   .transform(value => value.toLowerCase()).refine(value => !reserved.has(value));
 
@@ -26,30 +31,13 @@ const requests = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('save'), handle, name: displayName, bio: description.optional(), enabled: z.boolean() }),
 ]);
 
-// #1138 owns permission, withdrawal and the pin. Its response is ordered by
-// artifact id. Keep one public pin, dropping all unrelated fields (including
-// the underlying Brick's private name). Never send a service token to a URL
-// derived from the request, and never follow a redirect with it.
-const publicPin = z.object({
-  artifactId: id, version: z.int32().positive(), title: z.string(), kind: z.string(), why: z.string().nullable(),
-});
-async function pinFor(userId: string) {
-  const configured = process.env.ADMIN_API_URL || process.env.NEXT_PUBLIC_API_URL;
-  if (!configured || !process.env.ADMIN_API_TOKEN) return null;
-  try {
-    const url = new URL('/api/daily-publishing/profile', configured);
-    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && process.env.NODE_ENV !== 'production')) return null;
-    const response = await fetch(url, {
-      method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(2_500), // live-presence.ts read budget
-      headers: { Authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId }),
-    });
-    if (!response.ok) return null;
-    const parsed = z.object({ pins: z.array(publicPin) }).safeParse(await response.json());
-    return parsed.success ? parsed.data.pins[0] ?? null : null;
-  } catch {
-    return null;
-  }
+// #1138 owns permission, withdrawal and the pin (publicPins). It is read here in the same snapshot as the rest of the page, so the pin shown
+// is the one Orbit's own eligibility decision gives at that moment: still chosen for the publication it was made for (a withdrawal and a new
+// publication drop it), not under a ban or a moderation hold, and open by link or publicly. Only the fields below leave this boundary; the
+// underlying Brick's private name never does.
+async function pinFor(tx: Tx, userId: string) {
+  const [pin] = (await publicPins(tx, userId)).pins;
+  return pin ? { artifactId: pin.artifactId, version: pin.version, title: pin.title, kind: pin.kind, why: pin.why ?? null } : null;
 }
 
 const safePicture = (layer: string) => {
@@ -60,9 +48,8 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
   const profile = await prisma.discoverMaker.findUnique({ where, select: { userId: true, enabled: true } });
   if (!profile || (!preview && !profile.enabled)) unavailable();
   const { userId } = profile;
-  // No open connection while waiting for Orbit's profile route. Re-read the
-  // opt-in and the handle after these requests, even in the visitor preview.
-  const [picture, pin] = await Promise.all([wokaLayersFor(userId), pinFor(userId)]);
+  // No open connection while the picture is read. Re-read the opt-in and the handle after it, even in the visitor preview.
+  const picture = await wokaLayersFor(userId);
   return snapshot(async tx => {
     const live = await tx.discoverMaker.findFirst({
       where: { ...where, userId, ...(preview ? {} : { enabled: true }) }, select: { handle: true, name: true, bio: true },
@@ -70,12 +57,8 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
     if (!live || !await activeAccount(tx, userId)) unavailable();
     const items = (await listed(tx, { maker: userId })).map(item => entry({ ...item, makerName: live.name, makerHandle: live.handle }));
     const collections = await publicCollections(tx, { maker: userId });
-    // A pin can be withdrawn from publication while its read is in flight.
-    const currentPin = pin && await tx.artifact.findFirst({
-      where: { id: pin.artifactId, ownerId: userId, publishedVersion: pin.version, openScope: { in: ['link', 'public'] },
-        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }, select: { id: true },
-    });
-    return { ...live, picture: picture.filter(safePicture), items, collections, pin: currentPin ? pin : null };
+    const pin = await pinFor(tx, userId);
+    return { ...live, picture: picture.filter(safePicture), items, collections, pin };
   });
 }
 
@@ -104,13 +87,39 @@ export async function makers(viewer: Viewer, input: unknown) {
     const where = { userId };
     const select = { handle: true, name: true, bio: true, enabled: true };
     if (command.action === 'save') {
-      // Serialize claims before checking, so neither a duplicate handle nor
-      // a losing request's private profile reaches a database error message.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle'), hashtext(${command.handle}))`;
+      // One person's saves one at a time (so the handle they hold is the one that is read below), then the handles this save touches (the new
+      // one, and the one it gives up) in one sorted order: serialized before checking, so neither a duplicate handle nor a losing request's
+      // private profile reaches a database error message.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle-owner'), hashtext(${userId}))`;
+      const current = await tx.discoverMaker.findUnique({ where, select: { handle: true } });
+      for (const name of [...new Set([command.handle, current?.handle ?? command.handle])].sort()) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle'), hashtext(${name}))`;
+      }
+      // The maker row is read before the reservation: a save that gives a handle up writes the reservation in the same transaction that frees
+      // the handle, so one of the two reads always sees it.
       const taken = await tx.discoverMaker.findUnique({ where: { handle: command.handle }, select: { userId: true } });
       if (taken && taken.userId !== userId) throw new GalleryError('handle_taken');
+      const kept = await tx.discoverHandleReservation.findUnique({ where: { handle: command.handle }, select: { userId: true } });
+      // A handle an account gave up is its own to take back, and nobody else's. An account that already holds the handle keeps holding it (an
+      // Orbit from before reservations can have let it claim a handle that was kept for another account): it can still edit its page, and the
+      // reservation stays as it is for the account it belongs to.
+      if (kept && kept.userId !== userId && current?.handle !== command.handle) throw new GalleryError('handle_taken');
+      if (kept) await tx.discoverHandleReservation.deleteMany({ where: { handle: command.handle, userId } });
       const data = { handle: command.handle, name: command.name, bio: command.bio ?? '', enabled: command.enabled };
-      return { profile: await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select }) };
+      const profile = await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select });
+      if (current && current.handle !== command.handle) {
+        // The order handles were given up in is explicit: each one is stamped later than every other this account kept (never earlier than the
+        // clock, never equal to another), under this account's lock, so a save that began earlier but finished later cannot be taken for older.
+        // A reservation this account already has for the handle (an older Orbit let it hold the handle again without removing it) is stamped again,
+        // so it counts from now; one that belongs to another account stays exactly as it is.
+        const stamp = Prisma.sql`GREATEST(clock_timestamp()::timestamp(3), COALESCE((SELECT max(retired_at) + interval '1 millisecond' FROM discover_handle_reservations WHERE user_id = ${userId}), '-infinity'::timestamp))`;
+        await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${current.handle}, ${userId}, ${stamp})
+          ON CONFLICT (handle) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE discover_handle_reservations.user_id = EXCLUDED.user_id`;
+        // An account keeps only its latest few given-up handles: renaming over and over cannot hold an unlimited number of names
+        await tx.$executeRaw`DELETE FROM discover_handle_reservations WHERE user_id = ${userId} AND handle NOT IN (
+          SELECT handle FROM discover_handle_reservations WHERE user_id = ${userId} ORDER BY retired_at DESC, handle LIMIT ${MAX_RESERVED_HANDLES})`;
+      }
+      return { profile };
     }
     if (command.action === 'disable') await tx.discoverMaker.updateMany({ where, data: { enabled: false } });
     return { profile: await tx.discoverMaker.findUnique({ where, select }) };
