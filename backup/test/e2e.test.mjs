@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_SETTINGS, readConfig } from '../config.mjs';
 import { cause } from '../errors.mjs';
 import { run } from '../exec.mjs';
-import { dropped, enoughSpace } from '../guard.mjs';
+import { dropped, enoughSpace, judge } from '../guard.mjs';
 import { readList, writeList } from '../lists.mjs';
 import { givingWay, pgEnv, scratchServer } from '../postgres.mjs';
 import { redisTarget } from '../redis.mjs';
@@ -272,6 +272,17 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
         if (previous.password === undefined) delete process.env.RESTIC_PASSWORD;
         else process.env.RESTIC_PASSWORD = previous.password;
       }
+    });
+
+    await t.test('accepting covers what was held at that moment, not a fall that comes after', () => {
+      const at = (hour, state, count) => ({ state, count, time: `2026-01-01T${hour}:00:00Z` });
+      const settings = { ...DEFAULT_SETTINGS, dropsAcceptedAt: '2026-01-01T12:00:00Z' };
+      const copies = [at('01', 'good', 100), at('11', 'held', 40)];
+      assert.equal(judge(copies, 40, settings), null);
+      assert.match(judge(copies, 0, settings), /held/);
+      // Nothing was held for this one when it was pressed: its later fall is held as usual
+      assert.match(judge([at('01', 'good', 100)], 40, settings), /held/);
+      assert.match(judge([at('01', 'good', 100), at('13', 'held', 40)], 40, settings), /held/);
     });
 
     await t.test('an emptied database is held, not copied over the good one, and a restore does not empty itself', async () => {

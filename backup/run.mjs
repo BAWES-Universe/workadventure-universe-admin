@@ -7,7 +7,7 @@ import { withTempDir } from './lifecycle.mjs';
 import { linesOf, writeList } from './lists.mjs';
 import { databaseBytes, dump, keyList, restoreTest } from './postgres.mjs';
 import { redisCopy } from './redis.mjs';
-import { bucketFiles, checkRepository, folderFiles, keepFile, keepFolder, mirrorBucket, newestGood, openRepository, prune, sealedRemote, takeFile } from './store.mjs';
+import { bucketFiles, checkRepository, folderFiles, keepFile, keepFolder, mirrorBucket, openRepository, prune, sealedRemote, snapshots, takeFile } from './store.mjs';
 
 async function attempt(item, work) {
   try {
@@ -25,7 +25,7 @@ async function database(config, source, settings) {
   return withTempDir(async (dir) => {
     const file = join(dir, 'dump');
     const taken = await dump(source.value, file);
-    const why = judge(await newestGood(config.name, 'db', source.name), taken.rows, settings);
+    const why = judge(await snapshots(config.name, 'db', source.name), taken.rows, settings);
     const copy = { kind: 'db', name: source.name, count: taken.rows, takenAt: taken.takenAt };
     const { bytes, id } = await keepFile(config.name, { ...copy, state: 'held' }, file);
     await rm(file);
@@ -44,9 +44,10 @@ async function redis(config, source, settings) {
     const file = join(dir, 'dump.rdb');
     const takenAt = new Date().toISOString();
     const keys = await redisCopy(source.value, file);
-    const last = await newestGood(config.name, 'redis', source.name);
+    const copies = await snapshots(config.name, 'redis', source.name);
+    const last = copies.filter((copy) => copy.state === 'good').at(-1);
     // Keys come and go all day; only losing all of them says something
-    const why = last?.count >= SMALL && keys === 0 ? judge(last, keys, settings) : null;
+    const why = last?.count >= SMALL && keys === 0 ? judge(copies, keys, settings) : null;
     const { bytes } = await keepFile(config.name, { kind: 'redis', name: source.name, state: why ? 'held' : 'good', count: keys, takenAt }, file);
     return unless(why, { bytes });
   });
@@ -55,13 +56,13 @@ async function redis(config, source, settings) {
 async function folder(config, source, settings) {
   const takenAt = new Date().toISOString();
   const count = (await folderFiles(source.value)).length;
-  const why = judge(await newestGood(config.name, 'dir', source.name), count, settings);
+  const why = judge(await snapshots(config.name, 'dir', source.name), count, settings);
   return unless(why, await keepFolder(config.name, { kind: 'dir', name: source.name, state: why ? 'held' : 'good', count, takenAt }, source.value));
 }
 
 async function bucket(config, source, settings, sealed) {
   const count = await withTempDir((dir) => bucketFiles(source.value, join(dir, 'files')));
-  const why = judge(await newestGood(config.name, 'keys-bucket', source.name), count, settings);
+  const why = judge(await snapshots(config.name, 'keys-bucket', source.name), count, settings);
   return unless(why, await mirrorBucket(config.name, source.name, source.value, sealed, { additive: Boolean(why) }));
 }
 
@@ -88,7 +89,7 @@ async function list(config, source, settings) {
       });
     }
     const kind = `keys-${source.kind}`;
-    const why = judge(await newestGood(config.name, kind, source.name), count, settings);
+    const why = judge(await snapshots(config.name, kind, source.name), count, settings);
     await keepFile(config.name, { kind, name: source.name, state: why ? 'held' : 'good', count, takenAt }, file);
     return unless(why, { rows: count });
   });

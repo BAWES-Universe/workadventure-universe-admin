@@ -1,6 +1,6 @@
 // A source that suddenly has far less than it had is more likely broken or emptied than tidied up. Its copy is held:
 // it does not count as a good one, nothing older is removed for it, and Orbit is told until it recovers or an admin
-// accepts it.
+// accepts it. Accepting covers what was held at that moment, never a fall that happens afterwards.
 import { statfs } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { Safe } from './errors.mjs';
@@ -14,10 +14,14 @@ export function dropped(before, now, percent) {
   return before >= SMALL && ((before - now) / before) * 100 > percent;
 }
 
-/** Why this count is held, or null. `last` is the newest good copy: { count, time }. */
-export function judge(last, count, settings) {
+/** Why this count is held, or null. `copies` are the source's earlier ones, oldest first: { state, count, time }. */
+export function judge(copies, count, settings) {
+  const last = copies.filter((copy) => copy.state === 'good').at(-1);
   if (!last || !dropped(last.count, count, settings.dropPercent)) return null;
-  if (settings.dropsAcceptedAt && Date.parse(settings.dropsAcceptedAt) > Date.parse(last.time)) return null;
+  // What was held when the admin accepted is the level they saw. NaN (never accepted) matches nothing
+  const acceptedAt = Date.parse(settings.dropsAcceptedAt);
+  const accepted = copies.filter((copy) => copy.state === 'held' && Date.parse(copy.time) > Date.parse(last.time) && Date.parse(copy.time) <= acceptedAt).at(-1);
+  if (accepted && !dropped(accepted.count, count, settings.dropPercent)) return null;
   return `held, far less than before: ${last.count} then, ${count} now`;
 }
 

@@ -56,8 +56,6 @@ export async function snapshots(host, kind, name, state) {
     .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
 }
 
-export const newestGood = async (host, kind, name) => (await snapshots(host, kind, name, 'good')).at(-1);
-
 export async function takeFile(id, kind, name, file) {
   await restic(['dump', id, `/${name}.${kind}`], { stdoutFile: file });
 }
