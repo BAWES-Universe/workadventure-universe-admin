@@ -15,6 +15,7 @@ import { prisma } from '@/lib/db';
 import { createInstantFunds, wireInstantFunds } from '@/lib/funding/instant-funds';
 import { pauseCapability, resumeCapability } from '@/lib/capability-pause';
 import { endRule, proposeRule } from '@/lib/spend-rules';
+import { getMeterSettings, saveMeterSettings } from '@/lib/meter';
 import { activityFor, closeReceipt, openReceipt } from '@/lib/task-receipts';
 import { setInstantFunds } from '@/lib/instant/funds';
 import { GET as listAdded, POST as addAdded } from '@/app/api/admin/added-apps/route';
@@ -79,6 +80,7 @@ function appAnswers() {
 }
 
 let sara = '';
+let budgetBefore: number | null = null;
 let boss = '';
 let brick = '';
 let appId = '';
@@ -132,9 +134,16 @@ run('Apps added from Orbit, in a real database', () => {
     boss = (await prisma.user.create({ data: { uuid: `boss-${tag}`, name: 'Boss', email: `boss-${tag}@example.test` }, select: { id: true } })).id;
     sara = (await prisma.user.create({ data: { uuid: `sara-${tag}`, name: 'Sara', email: `sara-${tag}@example.test` }, select: { id: true } })).id;
     brick = (await createBrick({ ownerId: sara, name: `Music Brick ${tag}` })).id;
+    // Credit is only given while a budget is set, and these files share one database: another one may have cleared it
+    budgetBefore = (await getMeterSettings()).rolloutBudgetMicros;
+    await saveMeterSettings({ rolloutBudgetMicros: 1_000_000_000 }, boss);
   });
 
   afterAll(async () => {
+    // Left as they were, even when a test stopped halfway: the files after this one use the same database
+    await resumeCapability('apps', boss);
+    await resumeCapability('instant', boss);
+    await saveMeterSettings({ rolloutBudgetMicros: budgetBefore }, boss);
     setInstantFunds(undefined);
     restore('ENCRYPTION_KEY', envBefore.key);
     restore('BOT_SERVICE_TOKEN', envBefore.service);
