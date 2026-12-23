@@ -17,6 +17,8 @@ export interface SessionData {
   email: string | null;
   name: string | null;
   tags: string[];
+  /** When the person last proved who they are to the sign-in service (its `auth_time`, seconds), when it says so. */
+  authTime?: number;
   createdAt: number;
   expiresAt: number;
 }

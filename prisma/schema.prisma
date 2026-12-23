@@ -98,6 +98,8 @@ model User {
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
+  brickDevices        BrickDevice[]
+  brickDevicePairings BrickDevicePairing[]
 
   @@map("users")
 }
@@ -1133,6 +1135,7 @@ model Bot {
 
   // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
   sideBySideToldAt DateTime? @map("side_by_side_told_at")
+  deviceSeats BrickDeviceSeat[]
 
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
@@ -5440,4 +5443,127 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// A small handheld device a person linked to their own account (device link contract: Orbit's records, never the
+// device's word). `linkNumber` goes up on a disconnect, on a new pairing and whenever a Brick leaves the device (the
+// database does that last one itself, in the same transaction, whatever took the Brick away). A token carries the
+// number it was made under, so raising it ends every token made before.
+model BrickDevice {
+  id                 String    @id @default(uuid())
+  ownerId            String    @map("owner_id")
+  // The device's own public key (SPKI DER, base64url). Its private half never leaves the device
+  publicKey          String    @unique @map("public_key") @db.VarChar(200)
+  algorithm          String    @db.VarChar(16)
+  // Given by the owner; a name the device gives itself is never shown
+  name               String    @db.VarChar(40)
+  model              String    @db.VarChar(80)
+  firmwareVersion    String    @map("firmware_version") @db.VarChar(32)
+  // Older firmware than this may not sign in; null lets any in
+  minFirmwareVersion String?   @map("min_firmware_version") @db.VarChar(32)
+  linkNumber         Int       @default(1) @map("link_number")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  lastSeenAt         DateTime? @map("last_seen_at")
+  revokedAt          DateTime? @map("revoked_at")
+
+  owner  User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  seats  BrickDeviceSeat[]
+  tokens BrickDeviceToken[]
+  events BrickDeviceEvent[]
+
+  @@index([ownerId])
+  @@map("brick_devices")
+}
+
+// One Brick on one device. The device names the seat (a random id), never the Brick.
+model BrickDeviceSeat {
+  id       String   @id @map("seat_id") @db.VarChar(64)
+  deviceId String   @map("device_id")
+  botId    String   @map("bot_id")
+  place    Int
+  addedAt  DateTime @default(now()) @map("added_at")
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  bot    Bot         @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceId, botId])
+  @@index([botId])
+  @@map("brick_device_seats")
+}
+
+// A link being made, for ten minutes at most. Only digests of what would let someone act are kept.
+model BrickDevicePairing {
+  id               String   @id @default(uuid())
+  secretDigest     String   @unique @map("secret_digest") @db.VarChar(64)
+  codeDigest       String   @map("code_digest") @db.VarChar(64)
+  deviceCodeDigest String   @unique @map("device_code_digest") @db.VarChar(64)
+  // One open pairing per device key
+  publicKey        String   @unique @map("public_key") @db.VarChar(200)
+  algorithm        String   @db.VarChar(16)
+  model            String   @db.VarChar(80)
+  firmwareVersion  String   @map("firmware_version") @db.VarChar(32)
+  wrongTries       Int      @default(0) @map("wrong_tries")
+  // open | claimed | approved | linked | refused | ended
+  state            String   @default("open") @db.VarChar(10)
+  // The account that typed the right digits: only they may go on
+  claimedById      String?  @map("claimed_by_id")
+  botIds           String[] @default([]) @map("bot_ids")
+  deviceName       String?  @map("device_name") @db.VarChar(40)
+  deviceId         String?  @map("device_id")
+  createdAt        DateTime @default(now()) @map("created_at")
+  expiresAt        DateTime @map("expires_at")
+
+  claimedBy User? @relation(fields: [claimedById], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@index([claimedById])
+  @@map("brick_device_pairings")
+}
+
+model BrickDeviceToken {
+  digest     String    @id @db.VarChar(64)
+  deviceId   String    @map("device_id")
+  linkNumber Int       @map("link_number")
+  expiresAt  DateTime  @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId])
+  @@map("brick_device_tokens")
+}
+
+// A short log per device: linked, disconnected, by whom, when.
+model BrickDeviceEvent {
+  id       String   @id @default(uuid())
+  deviceId String   @map("device_id")
+  kind     String   @db.VarChar(16)
+  byUserId String   @map("by_user_id")
+  at       DateTime @default(now())
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, at])
+  @@map("brick_device_events")
+}
+
+// A number a device signs to prove it holds its key now: used once, two minutes.
+model BrickDeviceChallenge {
+  digest    String   @id @db.VarChar(64)
+  publicKey String   @map("public_key") @db.VarChar(200)
+  expiresAt DateTime @map("expires_at")
+
+  @@index([expiresAt])
+  @@map("brick_device_challenges")
+}
+
+// How often something was tried in the current window, per account, device key or address (each stored as a digest).
+model BrickDeviceLimit {
+  bucket      String   @id @db.VarChar(80)
+  windowStart DateTime @map("window_start")
+  count       Int
+
+  @@index([windowStart])
+  @@map("brick_device_limits")
 }

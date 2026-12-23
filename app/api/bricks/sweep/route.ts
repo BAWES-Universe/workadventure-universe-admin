@@ -4,6 +4,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { recentlyRemovedBricks, removeGoneBricks } from '@/lib/brick-delete';
 import { endStaleVisits } from '@/lib/brick-visit';
 import { dropHomesWithoutAccess } from '@/lib/brick-home';
+import { tidyDeviceRows } from '@/lib/brick-device/devices';
 
 export const runtime = 'nodejs';
 
@@ -32,7 +33,7 @@ export async function POST(request: NextRequest) {
     // Visits nobody has seen for too long have ended (game #2005), and Bricks whose owner can no longer manage bots in their
     // room leave it (nothing of theirs is deleted); a visit that ran out is ignored whether or not this has run.
     // Failing here must not lose the ids just removed above: the bot server needs them to close those chats.
-    for (const [what, clear] of [['Ending stale visits', endStaleVisits], ['Taking Bricks out of rooms', dropHomesWithoutAccess]] as const) {
+    for (const [what, clear] of [['Ending stale visits', endStaleVisits], ['Taking Bricks out of rooms', dropHomesWithoutAccess], ['Tidying device rows', tidyDeviceRows]] as const) {
       try {
         await clear();
       } catch (error) {
