@@ -38,6 +38,7 @@ import { verifyJobToken } from '@/lib/computer-token';
 import { cutoffLockKey, lockCutoff, readFaultRows, recordFaults } from '@/lib/computer-faults';
 import { removeCommand, strayListCommand } from '@/lib/computer-job-files';
 import { cancelJobTurn, prepareJob, reattachJobTurn, startTurn } from '@/lib/computer-broker';
+import { addJobNote } from '@/lib/computer-job-notes';
 import { NextRequest } from 'next/server';
 import { POST as turnRoute } from '@/app/api/computer/jobs/[jobId]/turn/route';
 import { POST as jobRoute } from '@/app/api/bots/[id]/computer-jobs/[jobId]/route';
@@ -1057,6 +1058,16 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       const answer = await handover.json();
       expect(answer.reason).toBeUndefined();
       expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', waitingFor: 'signin', control: 'brick', handoverSeq: 1, handoverUntold: true });
+
+      // The answer to the runner is lost, the person replies in words, and only then does the runner ask again: the reply stands, no second wait
+      expect(await addJobNote(sara.brickId, sara.id, jobId, 'I am signed in already', NOW)).toMatchObject({ ok: true });
+      const again = await jobRoute(post({ action: 'handover', waitingFor: 'signin', epoch: claim.epoch, generation: 0, responseId: 'resp-1' }), { params: Promise.resolve({ id: sara.brickId, jobId }) });
+      expect((await again.json()).reason).toBeUndefined();
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'running', waitingFor: null, handoverSeq: 1 });
+      // A later turn of the same job hands over as any other
+      const next = await jobRoute(post({ action: 'handover', waitingFor: 'pay', epoch: claim.epoch, generation: 0, responseId: 'resp-2' }), { params: Promise.resolve({ id: sara.brickId, jobId }) });
+      expect((await next.json()).reason).toBeUndefined();
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', waitingFor: 'pay', handoverSeq: 2 });
     });
 
     it('keeps the turn’s id when the reader goes away before it ends, so it can be reconnected or cancelled', async () => {

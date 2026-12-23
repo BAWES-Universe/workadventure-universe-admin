@@ -4203,6 +4203,12 @@ async function windDownBrick(botId: string, now: Date): Promise<void> {
 
 // ---------- Watching, taking over and handing back ----------
 
+/** The command id of one turn's hand-over of a job (a uuid made from both, so it is the same however often it is asked). */
+function handoverCommandId(jobId: string, responseId: string): string {
+  const hex = createHash('sha256').update(`handover:${jobId}:${responseId}`).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 /**
  * The job needs its person: before it sends their details, signs in, uploads, pays or submits. It waits, holding the machine for
  * them, and the person's Take over appears. Asked by the bot server.
@@ -4229,11 +4235,15 @@ export async function requestHandoverAs(
   };
   // The job's row is locked FIRST and everything is read and written under that lock: a finish intent that was kept while this waited for the row is seen by the write (it refuses), and the stretch read here is the
   // stored one. The write names the very `secondsRun` and `stretchStarted` it read, so a delayed handover can never land over a newer one (a second asking, a note that put the job back to running) or count seconds twice
+  // One turn hands over once. Its answer can be lost on the way, and by the time the runner asks again the person may have replied in words (the job is Brick's
+  // again): that second ask must not put the wait back
+  const once = typeof owner.responseId === 'string' ? { id: handoverCommandId(jobId, owner.responseId) } : null;
   const found = await prisma.$transaction(async (tx) => {
     if (!(await lockJobRow(tx, jobId))) return null;
     const job = await tx.computerJob.findUniqueOrThrow({ where: { id: jobId } });
     let landed = 0;
-    if (job.status === 'running') {
+    const handedBefore = job.status === 'running' && !!once && !!(await tx.computerJobCommand.findUnique({ where: { commandId: once.id }, select: { commandId: true } }));
+    if (job.status === 'running' && !handedBefore) {
       // The stretch so far is counted, and the machine stays awake for them
       const stretch = job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
       const done = await tx.computerJob.updateMany({
@@ -4242,6 +4252,7 @@ export async function requestHandoverAs(
         data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
       });
       landed = done.count;
+      if (landed > 0 && once) await claimCommandIn(tx, once, commandRow(job.botId, job.personId, jobId, 'handover'), { ok: true });
     } else if (job.status === 'waiting') {
       const done = await tx.computerJob.updateMany({ where: { id: jobId, status: 'waiting', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts }, data: { waitingFor, ...readyData, ...outwardData } });
       landed = done.count;
