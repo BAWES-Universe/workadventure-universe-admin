@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 
 /**
  * Someone a Brick is shared with may answer their own chats with it on an AI key of theirs (Khalid 23 Dec, first
@@ -37,14 +38,5 @@ export async function memberKeyChoice(botId: string, userId: string): Promise<Me
   };
 }
 
-/** Whether any Brick answers this person on a key of their own: one they hold, or their choice on a shared one. */
-export async function answeredOnOwnKey(userId: string): Promise<boolean> {
-  const mine = await prisma.botsAiProvider.findMany({ where: { ownerId: userId }, select: { providerId: true } });
-  if (mine.length === 0) return false;
-  const ids = mine.map((key) => key.providerId);
-  const [held, chosen] = await Promise.all([
-    prisma.bot.findFirst({ where: { ownerId: userId, deletedAt: null, aiProviderRef: { in: ids } }, select: { id: true } }),
-    prisma.brickMember.findFirst({ where: { userId, state: 'joined', aiKeyId: { in: ids } }, select: { botId: true } }),
-  ]);
-  return !!held || !!chosen;
-}
+/** Whether a Brick's AI setting is one a teammate's own key can stand in for: Universe AI, or a person's key. A Brick set to a provider of its own stays on it. */
+export const takesMyKey = (ref: string | null): boolean => !ref || ref === UNIVERSE_AI_REF || ref.startsWith('key-');

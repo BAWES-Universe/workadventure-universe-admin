@@ -31,6 +31,8 @@ export interface AiKeySummary {
   /** The last four characters of a hosted key. */
   last4: string | null;
   month: { replies: number; tokens: number };
+  /** The shared Bricks of other people whose chats with the owner the owner chose to run on this key. */
+  yourChats: string[];
   /** The universes it is lent to, and the bots running on it there with their replies this month. */
   lentTo: {
     universeId: string;
@@ -110,7 +112,12 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
 
   // Where each key is lent, and which bots run on it there (a bot is on a key when its ref is the key's id)
   const ids = rows.map((row) => row.providerId);
-  const [lends, bots, perBot] = await Promise.all([
+  const [chosen, lends, bots, perBot] = await Promise.all([
+    prisma.brickMember.findMany({
+      where: { userId: ownerId, state: 'joined', aiKeyId: { in: ids }, bot: { deletedAt: null } },
+      orderBy: { botId: 'asc' },
+      select: { aiKeyId: true, bot: { select: { name: true } } },
+    }),
     prisma.aiKeyLend.findMany({
       where: { providerId: { in: ids } },
       orderBy: { lentAt: 'asc' },
@@ -151,6 +158,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       address: info?.group === 'own-computer' ? hostOf(row.endpoint) : null,
       last4: row.apiKeyLast4,
       month: { replies: Number(sum?.apiCalls ?? 0), tokens: Number(sum?.tokensUsed ?? 0) },
+      yourChats: chosen.filter((one) => one.aiKeyId === row.providerId).map((one) => one.bot.name),
       lentTo: lends
         .filter((lend) => lend.providerId === row.providerId)
         .map((lend) => {

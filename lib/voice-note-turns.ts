@@ -328,8 +328,10 @@ export async function reserveVoiceNote(
     let source: 'universe-ai' | 'provider' | 'own-key' = input.source;
     const mine = teammate ? await chosenKey(botId!, teammate) : null;
     if (mine) {
-      // On a key of their own, unless it is gone or down and Universe AI stands in
-      source = (await prisma.botsAiProvider.findFirst({ where: { providerId: mine.keyId, ownerId: mine.ownerId, downSince: null }, select: { providerId: true } })) ? 'own-key' : 'universe-ai';
+      // On a key of their own, unless it is gone, or down and set to let Universe AI stand in. One set to stop rests: nothing
+      // of the reply is Universe AI's, so it is never counted there or met with "Ask for more"
+      const key = await prisma.botsAiProvider.findFirst({ where: { providerId: mine.keyId, ownerId: mine.ownerId }, select: { downSince: true, ifDown: true } });
+      source = key && (!key.downSince || key.ifDown === 'stop') ? 'own-key' : 'universe-ai';
     } else if (teammate) {
       const bot = input.source === 'own-key' ? await prisma.bot.findUnique({ where: { id: botId! }, select: { id: true, ownerId: true, aiProviderRef: true } }) : null;
       source = bot && (await lentUniverseFor(bot, teammate, where)) ? 'own-key' : 'universe-ai';

@@ -28,7 +28,8 @@ export async function sharedBrickUse(personId: string, now: Date = new Date()): 
   if (bricks.length === 0) return [];
   const rows = await prisma.botsAiUsage.groupBy({
     by: ['botId', 'keyOwnerId'],
-    where: { talkedPersonId: personId, botId: { in: bricks.map((brick) => brick.id) }, error: false, greeting: false, imageRead: false, timestamp: { gte: new Date(now.getTime() - SHARED_USE_DAYS * 86_400_000) } },
+    // A task's model rounds are each a row of their own, and are not replies
+    where: { talkedPersonId: personId, botId: { in: bricks.map((brick) => brick.id) }, OR: [{ channel: null }, { channel: { not: 'task' } }], error: false, greeting: false, imageRead: false, timestamp: { gte: new Date(now.getTime() - SHARED_USE_DAYS * 86_400_000) } },
     _count: { _all: true },
   });
   return bricks.map(({ id, name }) => {

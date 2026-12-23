@@ -2438,7 +2438,8 @@ model AiKeyLend {
 model BotsAiUsage {
   id              Int      @id @default(autoincrement())
   botId           String   @map("bot_id") @db.VarChar(255)
-  providerId      String   @map("provider_id") @db.VarChar(50)
+  // Null once the key or provider it ran on was removed: the reply still happened, so its row stays
+  providerId      String?  @map("provider_id") @db.VarChar(50)
   tokensUsed      Int      @default(0) @map("tokens_used")
   apiCalls        Int      @default(1) @map("api_calls")
   durationSeconds Int?     @map("duration_seconds")
@@ -2490,7 +2491,7 @@ model BotsAiUsage {
   // older rows. Never taken from the request.
   reportKey       String?  @unique @map("report_key") @db.VarChar(36)
 
-  provider        BotsAiProvider @relation(fields: [providerId], references: [providerId], onDelete: Cascade)
+  provider        BotsAiProvider? @relation(fields: [providerId], references: [providerId], onDelete: SetNull)
   talkedPerson    User?          @relation("UsageTalkedPerson", fields: [talkedPersonId], references: [id], onDelete: SetNull)
 
   @@index([botId])

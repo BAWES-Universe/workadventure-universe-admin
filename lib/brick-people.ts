@@ -12,7 +12,7 @@ import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { reconcileDiscover } from '@/lib/discover';
 import { dropOthersVisionKey } from '@/lib/bot-vision';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { memberKeyChoice, type MemberKeyChoice } from '@/lib/brick-own-key';
+import { memberKeyChoice, takesMyKey, type MemberKeyChoice } from '@/lib/brick-own-key';
 
 /**
  * A Brick a team shares, step 1: the people and their two parts.
@@ -53,9 +53,11 @@ export type BrickPeopleCode =
   /** Instructions longer than a Brick takes. */
   | 'too_long'
   /** Not an AI key of the person asking, or removed since. */
-  | 'unknown_key';
+  | 'unknown_key'
+  /** The Brick is set to a provider of its own, which nobody's key stands in for. */
+  | 'fixed_provider';
 
-const STATUS: Record<BrickPeopleCode, number> = { not_found: 404, not_allowed: 403, holder: 403, needs_successor: 409, has_computer: 409, unknown_person: 400, taken_off: 403, changed: 409, too_long: 400, unknown_key: 400 };
+const STATUS: Record<BrickPeopleCode, number> = { not_found: 404, not_allowed: 403, holder: 403, needs_successor: 409, has_computer: 409, unknown_person: 400, taken_off: 403, changed: 409, too_long: 400, unknown_key: 400, fixed_provider: 409 };
 const WORDS: Record<BrickPeopleCode, string> = {
   not_found: 'Brick not found',
   not_allowed: 'Only someone who runs this Brick can do that',
@@ -67,6 +69,7 @@ const WORDS: Record<BrickPeopleCode, string> = {
   changed: 'This changed since you were asked. Look again',
   too_long: 'Instructions can be at most 4,000 characters',
   unknown_key: 'That AI key is not one of yours any more',
+  fixed_provider: 'This Brick is set to a provider of its own, so a key of yours can’t run it',
 };
 
 export class BrickPeopleError extends Error {
@@ -580,7 +583,7 @@ export async function peopleView(botId: string, viewerId: string): Promise<Peopl
     teams: bot.teams.map((team) => ({ universeId: team.universeId, name: team.universe.name })),
     needsSuccessor: !people.some((person) => !person.holder && !person.invited && person.part === 'runs'),
     keyLent: await isKeyLent(bot.aiProviderRef),
-    myKey: you === 'runs' || you === 'uses' ? await memberKeyChoice(botId, viewerId) : null,
+    myKey: (you === 'runs' || you === 'uses') && takesMyKey(bot.aiProviderRef) ? await memberKeyChoice(botId, viewerId) : null,
   };
 }
 
@@ -592,8 +595,10 @@ export async function setMyKey(botId: string, userId: string, keyId: string | nu
   const standing = await standingOf(botId, userId);
   if (standing === 'holder') throw new BrickPeopleError('holder');
   if (!standing) throw new BrickPeopleError('not_found');
-  if (keyId !== null && !(await prisma.botsAiProvider.findFirst({ where: { providerId: keyId, ownerId: userId }, select: { providerId: true } }))) {
-    throw new BrickPeopleError('unknown_key');
+  if (keyId !== null) {
+    if (!(await prisma.botsAiProvider.findFirst({ where: { providerId: keyId, ownerId: userId }, select: { providerId: true } }))) throw new BrickPeopleError('unknown_key');
+    const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { aiProviderRef: true } });
+    if (!takesMyKey(bot?.aiProviderRef ?? null)) throw new BrickPeopleError('fixed_provider');
   }
   await prisma.brickMember.update({ where: { botId_userId: { botId, userId } }, data: { aiKeyId: keyId } });
   return peopleView(botId, userId);
