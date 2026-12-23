@@ -4,6 +4,7 @@ import { requireMayOpen } from '@/lib/artifact-service';
 import { ArtifactError } from '@/lib/artifacts';
 import { askKeysOf, buyerKeysOf, checkPurchase, INTENT_ID, orderForArtifact, pageTakesPayments, restorePurchase, startCheckout } from '@/lib/app-direct/pay';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { CONTACT_CHARS, leaveContact, NOTE_CHARS } from '@/lib/app-direct/sales';
 
 export const runtime = 'nodejs';
 
@@ -25,6 +26,8 @@ const schema = z
     restore: z.boolean().optional(),
     /** The version the window has open: terms set on a newer one are never charged on it (the owner may have published since it opened), and a new order needs it. */
     shownVersion: z.number().int().positive().optional(),
+    /** A buyer who has paid tells the seller how to reach them (item 46). Only the page's owner ever sees it. */
+    reach: z.object({ contact: z.string().max(CONTACT_CHARS), note: z.string().max(NOTE_CHARS).optional() }).strict().optional(),
   })
   .strict();
 
@@ -38,6 +41,7 @@ const schema = z
  *    409 `page_changed` when `shownVersion` (the version the window has open) is older than the one the terms were set on, or a new order is asked for without it: nothing was made.
  *  - `order`: where an order stands { status, checkoutUrl, testPayment, orderId, pollAfterMs, buyer }; `pollAfterMs` is how long to wait before asking again.
  *  - `check: true` + `intentId`: the same, for the order that wish made (found with the buyer, so no one else's). 404 when there is none.
+ *  - `reach: { contact, note? }`: the buyer's own newest paid order of this page keeps it for the seller. { saved }. 404 when there is none.
  *  - `restore: true`: { status: paid | checking | none, testPayment, orderId, pollAfterMs, paidAt, checkoutUrl, via, buyer } for this buyer's order for the page's offer.
  *    `via` is `own` (their account or recovery code) or `receipt` (only a `receiptCode` found it; it finds and never starts a payment). An open order
  *    whose start never finished is carried on first, for its own buyer only.
@@ -65,6 +69,11 @@ export const POST = artifactRoute('POST /api/artifacts/:id/pay', 'game', schema,
   // the code, which proves their earlier orders are theirs, so everything is looked for under both
   const [buyerKey, ...alsoBuyerKeys] = buyerKeysOf({ accountId, recoveryCode: body.recoveryCode });
   const buyerKeys = buyerKey ? [buyerKey, ...alsoBuyerKeys] : [];
+  if (body.reach) {
+    if (!buyerKey) throw new ArtifactError('buyer_required', 400, 'Say who is asking.');
+    if (!(await leaveContact({ artifactId: params.id, buyerKeys, ...body.reach }))) throw new ArtifactError('not_found', 404, 'No such order.');
+    return { saved: true, buyer };
+  }
   if (body.restore) {
     if (!buyerKey) throw new ArtifactError('buyer_required', 400, 'Say who is asking.');
     return { ...(await restorePurchase({ artifactId: params.id, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys })), buyer };

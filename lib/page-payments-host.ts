@@ -144,6 +144,8 @@ export interface PagePaymentsHost {
   checkPayment: () => void;
   /** The buyer pressed Restore purchase. */
   restorePurchase: () => void;
+  /** After paying, the buyer tells the seller how to reach them (item 46). True when Orbit kept it. */
+  leaveContact: (contact: string, note: string) => Promise<boolean>;
   /** The buyer closed a line that can be closed (Restore purchase, or "no purchase found"). */
   dismiss: () => void;
   /** The shared page was opened with a receipt link: its code is kept for finding the purchases made under it, never for making new ones. False when it is not a code. */
@@ -766,6 +768,15 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     onMessage,
     checkPayment: () => askAgain(false),
     restorePurchase: () => askAgain(true),
+    async leaveContact(contact, note) {
+      if (destroyed) return false;
+      try {
+        const response = await bounded((signal) => post({ reach: { contact, ...(note.trim() ? { note } : {}) } }, signal));
+        return response.ok && response.body?.saved === true;
+      } catch {
+        return false;
+      }
+    },
     dismiss() {
       // Only a line that says nothing is going on can be closed: a payment on its way is never hidden
       if (destroyed || busy) return;
