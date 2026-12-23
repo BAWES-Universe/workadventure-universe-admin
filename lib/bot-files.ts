@@ -2,7 +2,7 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { deleteFileRows, dropRefusedCopy } from '@/lib/brick-files';
+import { deleteFileRows, dropRefusedCopy, UPLOADER_FILE_ID } from '@/lib/brick-files';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
 
@@ -49,7 +49,6 @@ export const MAX_TOOL_NAME_LENGTH = 100;
 export const PROMPT_SEARCH_CHARS = 20_000;
 
 /** What the uploader names a stored file: a UUID, with its extension kept (uploader MimeType.ts, up to 16 characters). */
-const UPLOADER_FILE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-z0-9]{1,16})?$/i;
 const BUCKET_NAME = /^[a-z0-9][a-z0-9._-]{0,254}$/i;
 /** Query parameters of a signed link. Such a link expires, so it is never kept. */
 const SIGNED_LINK_PARAMS = ['x-amz-signature', 'x-amz-credential', 'x-goog-signature', 'signature', 'sig', 'expires', 'se'];
@@ -355,7 +354,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const { hidden } = await passBotGate(input);
   const who = await resolvePerson(input.person);
   if (await isForgotten(input.botId, who)) {
-    if (input.chat.kind === 'dm' && 'bucket' in store) await dropRefusedCopy({ botId: input.botId, ...store });
+    if (input.chat.kind === 'dm') await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source });
     throw forgotten();
   }
 

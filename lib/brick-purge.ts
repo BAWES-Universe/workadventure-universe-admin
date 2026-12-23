@@ -6,6 +6,7 @@ import { recordKeptBytes } from '@/lib/computer-disk';
 import { coldHoldKey, coldProofPendingKey, deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
 import { clearBrickRefusals, KeyMoved, lockKeysOfRun, whileKeyMoves } from '@/lib/ai-key-refusals';
+import { linkedCopiesOf } from '@/lib/brick-files';
 
 /**
  * The final purge of a deleted Brick (audit F08, GPT 6.10; Khalid, 17 Nov: when a Brick is deleted, delete EVERYTHING, keep nothing).
@@ -79,6 +80,7 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${id} FOR UPDATE`;
       const computer = await tx.brickComputer.findUnique({ where: { botId: id }, select: { provider: true, providerRef: true, machine: true, makeTriedAt: true } });
       const sent = await tx.botFile.findMany({ where: { botId: id, source: 'person', bucket: { not: null }, fileId: { not: null } }, select: { bucket: true, fileId: true } });
+      const linked = await linkedCopiesOf(tx, id);
       // The delete itself decides: a Brick Undo took back at this moment is not touched (nothing below runs for it)
       const { count } = await tx.bot.deleteMany({ where });
       if (count === 0) return false;
@@ -113,6 +115,7 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       if (sent.length > 0) {
         await tx.botFileRemoval.createMany({ data: sent.map((file) => ({ botId: id, bucket: file.bucket as string, fileId: file.fileId as string })), skipDuplicates: true });
       }
+      await linked();
       // What is left outside Orbit. A computer record means a machine may exist (also one made and never written down) and a saved copy may be in the bucket;
       // a save under way (its row is written before it starts) means a copy may land whatever the record says
       const saving = (await tx.savedCopyWrite.count({ where: botId })) > 0;

@@ -56,6 +56,8 @@ const SERVICE_TOKEN = 'purge-service-secret';
 const tag = randomUUID().slice(0, 8);
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = new Date('2026-11-12T09:00:00Z');
+// A link as the uploader writes one: it ends in the file's id (the Brick's own id stands in for it here)
+const linkOf = (botId: string) => `https://cdn.test/${botId}.pdf`;
 const later = (days: number) => new Date(NOW.getTime() + days * DAY);
 const people: string[] = [];
 let provider: FakeComputerProvider;
@@ -94,6 +96,8 @@ async function fullBrick(owner: { id: string; uuid: string }, name: string, over
   await prisma.brickItem.create({ data: { ownerId: owner.id, botId, kind: 'goal', words: 'Send me the recipes', cadence: {}, timeZone: 'UTC' } });
   await prisma.botFile.create({ data: { botId, number: 1, ownerId: owner.id, source: 'person', kind: 'document', name: 'passport.pdf', bucket: 'chat', fileId: `up-${tag}-${botId}`, chatKind: 'dm', chatRef: 'r1' } });
   await prisma.botFile.create({ data: { botId, number: 2, ownerId: owner.id, source: 'bot', kind: 'image', name: 'logo.png', bucket: 'chat', fileId: `made-${tag}-${botId}`, chatKind: 'dm', chatRef: 'r1' } });
+  // One kept as a link (a bucket with a public address): it is listed by the id the link ends in
+  await prisma.botFile.create({ data: { botId, number: 3, ownerId: owner.id, source: 'person', kind: 'document', name: 'visa.pdf', url: linkOf(botId), chatKind: 'dm', chatRef: 'r1' } });
   await prisma.taskReceipt.create({ data: { botId, personId: owner.id, taskKey: `job-${randomUUID()}`, title: 'Renew my passport', category: 'computer', state: 'done', chargedMicros: BigInt(1_250_000), payerKind: 'sponsor', payerName: 'Acme Universe' } });
   await prisma.voiceNoteTurn.create({
     data: { scope: 'bot', personKey: `person:${owner.id}`, target: botId, botId, clientTurnId: `c-${randomUUID()}`, fingerprint: 'f'.repeat(64), payer: 'owner', seconds: 12, heardSeconds: 12, state: 'delivered', costMicros: 4000, buffer: 'encrypted words heard', bufferUntil: later(1), providerRefs: { file: 'prov-file-1' } },
@@ -173,11 +177,11 @@ run('purging a deleted Brick, in a real database', () => {
       const brick = await fullBrick(sara, 'Undo Brick', { computer: true });
       await deleteBrick(brick.id, sara.id, NOW);
       // While it waits everything is still there, off
-      expect(await owned(brick.id)).toMatchObject({ bot: 1, memory: 1, conversations: 1, goals: 1, files: 2, computer: 1 });
+      expect(await owned(brick.id)).toMatchObject({ bot: 1, memory: 1, conversations: 1, goals: 1, files: 3, computer: 1 });
       const calls = provider.calls.length;
       expect(await removeGoneBricks(later(3), sara.id)).toEqual([]);
       expect(await undoBrickDelete(brick.id, sara.id, later(4))).toMatchObject({ id: brick.id });
-      expect(await owned(brick.id)).toMatchObject({ bot: 1, memory: 1, conversations: 1, forgets: 2, metrics: 1, tests: 1, spendRules: 1, setups: 1, goals: 1, files: 2, computer: 1 });
+      expect(await owned(brick.id)).toMatchObject({ bot: 1, memory: 1, conversations: 1, forgets: 2, metrics: 1, tests: 1, spendRules: 1, setups: 1, goals: 1, files: 3, computer: 1 });
       expect(await prisma.brickPurge.count({ where: { botId: brick.id } })).toBe(0);
       expect(provider.calls.filter((call) => ['remove', 'removeAllFor', 'deleteSavedCopy'].includes(call.name))).toEqual([]);
       expect(provider.calls.length).toBeGreaterThanOrEqual(calls);
@@ -248,7 +252,7 @@ run('purging a deleted Brick, in a real database', () => {
       expect(await confirmChatPurges([brick.id], later(8))).toBe(1);
       expect(await prisma.brickPurge.findUniqueOrThrow({ where: { botId: brick.id } })).toMatchObject({ machinePending: false, copyPending: false, chatPending: false, doneAt: expect.any(Date), providerRef: null });
       // A file a person sent is taken out of the uploader by the bot server (the list that already exists for it); what the Brick made is the person's
-      expect(await prisma.botFileRemoval.findMany({ where: { botId: brick.id } })).toEqual([expect.objectContaining({ bucket: 'chat', fileId: `up-${tag}-${brick.id}` })]);
+      expect((await prisma.botFileRemoval.findMany({ where: { botId: brick.id } })).map((row) => row.fileId).sort()).toEqual([linkOf(brick.id).split('/').pop(), `up-${tag}-${brick.id}`].sort());
 
       // What a person owns stays, and the Brick's name on it is a neutral line
       expect(await prisma.artifact.findUniqueOrThrow({ where: { id: brick.artifactId } })).toMatchObject({ ownerId: sara.id, title: 'Menu', makerName: DELETED_MAKER_NAME });
@@ -262,7 +266,7 @@ run('purging a deleted Brick, in a real database', () => {
       expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId: brick.id } })).toMatchObject({ buffer: null, bufferUntil: null, providerRefs: null, seconds: 12, costMicros: 4000 });
 
       // Another Brick of the same person is not touched by any of it
-      expect(await owned(other.id)).toMatchObject({ bot: 1, memory: 1, conversations: 1, forgets: 2, metrics: 1, tests: 1, spendRules: 1, setups: 1, goals: 1, files: 2 });
+      expect(await owned(other.id)).toMatchObject({ bot: 1, memory: 1, conversations: 1, forgets: 2, metrics: 1, tests: 1, spendRules: 1, setups: 1, goals: 1, files: 3 });
       expect(await prisma.artifact.findUniqueOrThrow({ where: { id: other.artifactId } })).toMatchObject({ makerName: 'Bystander Brick' });
       expect(await prisma.botFileRemoval.count({ where: { botId: other.id } })).toBe(0);
       expect(await prisma.computerJobFile.findFirstOrThrow({ where: { botId: other.id } })).toMatchObject({ makerName: 'Bystander Brick', jobTitle: 'Renew passport' });
