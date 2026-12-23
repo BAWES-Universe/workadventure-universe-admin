@@ -20,7 +20,8 @@ import { syncToolSignInNotices, finishConnectionNotices } from '@/lib/tool-signi
 import { revokeAtApp } from '@/lib/mcp/revoke';
 import { holdRefreshLease } from '@/lib/mcp/oauth-refresh';
 import { checkSharedUse, isAppShareable, type OwnerNote } from '@/lib/app-share';
-import { revokeGitHub } from '@/lib/github/connection';
+import { GITHUB_ROW_KEY, GITHUB_SOURCE, revokeGitHub } from '@/lib/github/connection';
+import { logoPath } from '@/lib/provider-apps/directory';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
@@ -337,6 +338,11 @@ export interface ConnectionView {
   shareable: boolean;
   /** A super admin turned this App off in Universe for now: it is kept, and the game says so. Only ever true for an App from the list. */
   switchedOff: boolean;
+  /**
+   * Orbit's own address of the App's logo, or null when the list has none. Sent with the person's App so its picture never depends on which
+   * part of the list the game has read. An App added by its link has none: a name typed by a person never earns a company's logo.
+   */
+  logo: string | null;
   /** The Bricks of this person that use it, each with what it may do (the four headings) and whether other people can ask it for a job of this app. */
   bricks: { botId: string; botName: string; serverId: string; enabled: boolean; headings: Headings; shared: boolean }[];
 }
@@ -367,7 +373,22 @@ export function connectedState(connection: AppConnection): { connected: boolean;
 
 type ConnectionWithGrants = AppConnection & { grants: (BotMcpServer & { bot: { id: string; name: string; deletedAt: Date | null; roomId: string | null }; share: { id: string } | null })[] };
 
-function toView(connection: ConnectionWithGrants, off: ReadonlySet<string> = new Set()): ConnectionView {
+/**
+ * The key of the listed App a connection was made from: the ready-made one, else Universe's own GitHub App's, else the list entry's. None for an
+ * App added by its link.
+ */
+const listKeyOf = (connection: AppConnection): string | null => connection.providerToolkit ?? (connection.source === GITHUB_SOURCE ? GITHUB_ROW_KEY : connection.catalogKey);
+
+/** Of these connections' listed Apps, the keys the list has a logo for (one read for all of them). */
+async function keysWithLogo(connections: readonly AppConnection[]): Promise<Set<string>> {
+  const keys = [...new Set(connections.map(listKeyOf).filter((key): key is string => !!key))];
+  if (keys.length === 0) return new Set();
+  const rows = await prisma.providerApp.findMany({ where: { key: { in: keys }, logoUrl: { not: null } }, select: { key: true } });
+  return new Set(rows.map((row) => row.key));
+}
+
+function toView(connection: ConnectionWithGrants, off: ReadonlySet<string>, logos: ReadonlySet<string>): ConnectionView {
+  const listKey = listKeyOf(connection);
   const state = connectedState(connection);
   return {
     id: connection.id,
@@ -385,6 +406,7 @@ function toView(connection: ConnectionWithGrants, off: ReadonlySet<string> = new
     lendable: isAppLendable(connection),
     shareable: isAppShareable(connection),
     switchedOff: !!connection.providerToolkit && off.has(connection.providerToolkit),
+    logo: listKey && logos.has(listKey) ? logoPath(listKey) : null,
     bricks: connection.grants
       // A Brick that waits deleted for Undo uses nothing and is not listed; a room bot that uses it through a lend is listed under "Lent to"
       .filter((grant) => grant.bot.deletedAt === null && grant.bot.roomId === null)
@@ -412,7 +434,9 @@ const GRANTS = { grants: { include: { bot: { select: { id: true, name: true, del
 export async function listConnections(ownerId: string): Promise<ConnectionView[]> {
   const rows = await prisma.appConnection.findMany({ where: { ownerId }, include: GRANTS, orderBy: { createdAt: 'asc' } });
   const off = await appsSwitchedOff();
-  return (await Promise.all(rows.map(confirmIfPending))).map((row) => toView(row, off));
+  const confirmed = await Promise.all(rows.map(confirmIfPending));
+  const logos = await keysWithLogo(confirmed);
+  return confirmed.map((row) => toView(row, off, logos));
 }
 
 /** The keys of the Apps a super admin turned off (one small setting, kept in memory for a few seconds). */
@@ -422,7 +446,9 @@ async function appsSwitchedOff(): Promise<Set<string>> {
 
 export async function readConnection(connectionId: string, ownerId: string): Promise<ConnectionView | null> {
   const row = await prisma.appConnection.findFirst({ where: { id: connectionId, ownerId }, include: GRANTS });
-  return row ? toView(await confirmIfPending(row), await appsSwitchedOff()) : null;
+  if (!row) return null;
+  const confirmed = await confirmIfPending(row);
+  return toView(confirmed, await appsSwitchedOff(), await keysWithLogo([confirmed]));
 }
 
 /** The Bricks the person has, so the app's page can offer "Let it use Gmail" for each one that does not use it yet. */
