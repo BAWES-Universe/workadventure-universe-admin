@@ -158,13 +158,16 @@ type Choosing = Extract<Edit, { action: 'replace' | 'add' }>;
 async function decide(tx: Tx, row: DiscoverCollection, command: Choosing, viewer: Viewer): Promise<Choice> {
   const [item] = await listed(tx, { refs: [command] });
   const strict = row.curated || row.state !== 'private';
-  if (strict && (!item || !permitted(row, item))) failGate();
+  // A replacement that no longer matches what was reviewed is "changed", so the person is asked to review again, never told a rule they kept.
+  const stale = (): never => { if (command.action === 'replace') throw new GalleryError('changed'); return failGate(); };
+  if (strict && !item) stale();
+  if (strict && item && !permitted(row, item)) failGate();
   // What a curator confirmed is one exact listing: another listing, or a new epoch of the same one at the same version, is a new review.
-  if (strict && command.action === 'replace' && (!item || command.listingId !== item.listingId || command.epoch !== item.epoch)) failGate();
+  if (strict && command.action === 'replace' && (command.listingId !== item?.listingId || command.epoch !== item?.epoch)) stale();
   const selected = item && (strict || command.version === undefined || command.version === item.version)
     ? item : (await privateItems(tx, [command], row.ownerId, viewer))[0];
   if (!selected) unavailable();
-  if (command.version !== undefined && command.version !== selected.version) failGate();
+  if (command.version !== undefined && command.version !== selected.version) stale();
   return choice(selected);
 }
 

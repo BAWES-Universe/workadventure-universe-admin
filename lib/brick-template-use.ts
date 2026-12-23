@@ -5,6 +5,7 @@ import { ownsBrick } from '@/lib/brick';
 import { connectedState } from '@/lib/app-connections';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { publicMakerCredit } from '@/lib/discover-credit';
+import { ANONYMOUS_MAKER } from '@/lib/discover-maker-name';
 import { TIME_ZONE_KEY, isTimeZone, ownZone, repeatMinutes, type Cadence } from '@/lib/brick-item-time';
 import { makeBrick } from '@/lib/brick-make';
 import type { BrickCard } from '@/lib/brick-default';
@@ -16,7 +17,8 @@ import { NEVER_CARRIED, type Need, type Routine, type RoutineKind } from '@/lib/
  * "Use template" makes a NEW individual: its own name, its own memory (none), its own grants (none) and its own
  * identity. It starts from what the maker shared and nothing else, and says what it still needs. "Setup required" is said
  * before creating when the main job lacks something, and again on the new Brick's page, until it is set up: it never
- * pretends to be ready. The maker's name stays on it, even after the template stops being shared or goes.
+ * pretends to be ready. The maker's credit stays on it, even after the template stops being shared or goes: to anyone but
+ * the maker that is their maker page name or "A Universe member", never their account name.
  *
  * Routines the maker added arrive SWITCHED OFF and run only after the new owner sets them up (their time zone, and what the
  * template said the Brick needs) and turns them on. Nothing about a template ever reaches a Brick by itself: a new version
@@ -44,6 +46,12 @@ const asRoutines = (value: unknown): Routine[] => (Array.isArray(value) ? (value
 const slug = (name: string) => name.trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 100);
 const nameOf = (name: string | null | undefined) => (name?.trim() || 'Someone').slice(0, 100);
 
+/** `name` is what this person may be told (see `makerCredit`); `anonymous`: the maker has no public name. */
+export interface Maker {
+  name: string;
+  anonymous?: boolean;
+}
+
 /** A template as a card in a list or on a Brick: who made it and what it starts with, never how it is used or by how many. */
 export interface TemplateCard {
   id: string;
@@ -53,8 +61,7 @@ export interface TemplateCard {
   description: string | null;
   look: string | null;
   firstThing: string | null;
-  /** `anonymous`: opened from Discover and the maker has no public name. */
-  maker: { name: string; anonymous?: boolean };
+  maker: Maker;
   version: number;
   starred: boolean;
   /** The viewer made it. */
@@ -91,7 +98,18 @@ async function starredAmong(viewerId: string, templateIds: string[], db: Db): Pr
   return new Set(stars.map((star) => star.templateId));
 }
 
-function cardOf(template: Loaded, version: BrickTemplateVersion, viewerId: string, starred: boolean): TemplateCard {
+/**
+ * The credit someone else gets for a template's maker: the maker page name or "A Universe member", never the account name.
+ * It is decided here from who is asking, never from where they say they came from, so no list, card or link differs.
+ */
+async function makerCredit(makerId: string | null, db: Db): Promise<Maker> {
+  // A maker whose account is gone has no public name left
+  if (!makerId) return { name: ANONYMOUS_MAKER, anonymous: true };
+  const credit = await publicMakerCredit(makerId, null, db);
+  return { name: credit.name, ...(credit.anonymous ? { anonymous: true } : {}) };
+}
+
+function cardOf(template: Loaded, version: BrickTemplateVersion, viewerId: string, starred: boolean, maker: Maker): TemplateCard {
   return {
     id: template.id,
     brickId: template.botId,
@@ -99,7 +117,7 @@ function cardOf(template: Loaded, version: BrickTemplateVersion, viewerId: strin
     description: version.description,
     look: version.characterTextureId,
     firstThing: version.firstThing,
-    maker: { name: nameOf(template.maker.name) },
+    maker,
     version: template.currentVersion,
     starred,
     mine: template.makerId === viewerId,
@@ -110,9 +128,14 @@ const WITH_MAKER = { maker: { select: { name: true } }, bot: { select: { id: tru
 
 async function cards(templates: Loaded[], viewerId: string, db: Db = prisma): Promise<TemplateCard[]> {
   const [versions, starred] = await Promise.all([currentVersions(templates, db), starredAmong(viewerId, templates.map((template) => template.id), db)]);
+  // Once for each maker: a maker's own templates show their account name to them alone
+  const credits = new Map<string, Maker>();
+  for (const { makerId, maker } of templates) {
+    if (!credits.has(makerId)) credits.set(makerId, makerId === viewerId ? { name: nameOf(maker.name) } : await makerCredit(makerId, db));
+  }
   return templates.flatMap((template) => {
     const version = versions.get(template.id);
-    return version ? [cardOf(template, version, viewerId, starred.has(template.id))] : [];
+    return version ? [cardOf(template, version, viewerId, starred.has(template.id), credits.get(template.makerId)!)] : [];
   });
 }
 
@@ -154,26 +177,20 @@ const setupRequired = (needs: NeedView[]) => needs.some((need) => need.required 
 
 /* ------------------------------ looking and starring ------------------------------ */
 
-/** The credit on a template someone else opens from Discover: the maker page name or "A Universe member", never the account name. */
-async function discoverMaker(template: { makerId: string }, db: Db) {
-  const credit = await publicMakerCredit(template.makerId, null, db);
-  return { name: credit.name, ...(credit.anonymous ? { anonymous: true } : {}) };
-}
-
 /**
  * A template's look before creating, for anyone signed in who may open it (a shared link works for everyone signed in). Null when it is not
  * there to open.
  */
-export async function previewTemplate(templateId: string, viewerId: string, fromDiscover = false): Promise<TemplatePreview | null> {
+export async function previewTemplate(templateId: string, viewerId: string): Promise<TemplatePreview | null> {
   const template = await prisma.brickTemplate.findFirst({ where: { id: templateId, ...OPEN }, include: WITH_MAKER });
   if (!template) return null;
-  const version = await prisma.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: template.id, number: template.currentVersion } } });
+  const [card] = await cards([template], viewerId);
+  if (!card) return null;
+  const version = await prisma.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: template.id, number: card.version } } });
   if (!version) return null;
-  const starred = await starredAmong(viewerId, [template.id], prisma);
   const needs = await readyForPerson(viewerId, asNeeds(version.needs), prisma);
   return {
-    ...cardOf(template, version, viewerId, starred.has(template.id)),
-    ...(fromDiscover && template.makerId !== viewerId ? { maker: await discoverMaker(template, prisma) } : {}),
+    ...card,
     instructions: version.chatInstructions,
     needs,
     setupRequired: setupRequired(needs),
@@ -332,10 +349,10 @@ export const fromTemplateSchema = z
   })
   .strict();
 
-/** "Made from", for a Brick's page: who made the template it started from. The maker's name stays after the template goes. */
+/** "Made from", for a Brick's page: who made the template it started from. The maker's credit stays after the template goes. */
 export interface MadeFrom {
   templateName: string;
-  maker: { name: string };
+  maker: Maker;
   /** The version this Brick last took. */
   version: number;
   /** The template is still shared. */
@@ -365,8 +382,8 @@ export async function makeBrickFromTemplate(
   viewerId: string,
   templateId: string,
   input: z.infer<typeof fromTemplateSchema>,
-  /** `version`: the one the person read; anything newer is refused. `fromDiscover`: the Brick keeps only the maker's public name. */
-  opened: { version?: number; fromDiscover?: boolean } = {},
+  /** `version`: the one the person read; anything newer is refused. */
+  opened: { version?: number } = {},
 ): Promise<Used> {
   const limits = await getBrickLimits();
   return prisma.$transaction(async (tx) => {
@@ -385,14 +402,14 @@ export async function makeBrickFromTemplate(
       tx,
       limits.newPerHour,
     );
-    const makerName = opened.fromDiscover && template.makerId !== viewerId ? (await discoverMaker(template, tx)).name : nameOf(template.maker.name);
-    await tx.brickTemplateUse.create({ data: { botId: brick.id, templateId: template.id, versionNumber: version.number, makerId: template.makerId, makerName, templateName: version.name, needs: version.needs ?? [] } });
+    const maker = template.makerId === viewerId ? { name: nameOf(template.maker.name) } : await makerCredit(template.makerId, tx);
+    await tx.brickTemplateUse.create({ data: { botId: brick.id, templateId: template.id, versionNumber: version.number, makerId: template.makerId, makerName: maker.name, templateName: version.name, needs: version.needs ?? [] } });
     const routines = await bringRoutines(tx, brick.id, viewerId, asRoutines(version.routines), limits);
     const needs = await readyOnBrick(brick.id, asNeeds(version.needs), tx);
     return {
       ok: true as const,
       brick,
-      madeFrom: { templateName: version.name, maker: { name: makerName }, version: version.number, shared: true },
+      madeFrom: { templateName: version.name, maker, version: version.number, shared: true },
       setup: { needs, setupRequired: setupRequired(needs), routinesOff: routines.added },
       routines,
     };
@@ -474,8 +491,10 @@ export async function madeFromView(botId: string, ownerId: string): Promise<Made
   const off = await prisma.brickItem.count({ where: { botId, state: 'paused', pausedBy: 'template' } });
   const read = await readUpdate(botId, use, prisma);
   const offered = read && read.changes.length > 0 ? read : null;
+  // Read now, not from what the Brick stored: a Brick made before this rule kept the account name
+  const maker = use.makerId === ownerId ? { name: use.makerName } : await makerCredit(use.makerId, prisma);
   return {
-    madeFrom: { templateName: use.templateName, maker: { name: use.makerName }, version: use.versionNumber, shared: !!use.template && !use.template.stoppedAt && !use.template.bot.deletedAt },
+    madeFrom: { templateName: use.templateName, maker, version: use.versionNumber, shared: !!use.template && !use.template.stoppedAt && !use.template.bot.deletedAt },
     setup: { needs, setupRequired: setupRequired(needs), routinesOff: off },
     update: offered ? { version: offered.template.currentVersion, changes: offered.changes, needs: await readyOnBrick(botId, asNeeds(offered.latest.needs)) } : null,
   };

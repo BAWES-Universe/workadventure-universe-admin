@@ -33,6 +33,8 @@ import { PUT as putPickVersion } from '@/app/api/admin/brick-templates/[id]/pick
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
 const tag = randomUUID().slice(0, 8);
+/** What someone else is told about a maker who has no maker page. */
+const PUBLIC = { name: 'A Universe member', anonymous: true };
 const session = getSessionUser as jest.Mock;
 const superAdminsBefore = process.env.SUPER_ADMINS;
 
@@ -136,7 +138,7 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
         look: 'brick-red',
         instructions: 'You keep my family recipes. Send me one when I ask.',
         firstThing: 'Send me the first recipe',
-        maker: { name: 'Sara A.' },
+        maker: PUBLIC,
         version: 1,
         starred: false,
         mine: false,
@@ -211,7 +213,7 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
       expect(response.status).toBe(201);
       const body = await remember(response);
       expect(body.brick).toMatchObject({ name: 'Recipe Brick', description: 'Keeps the family recipes', characterTextureId: 'brick-red', hello: 'Send me the first recipe', enabled: true, isDefault: false });
-      expect(body.madeFrom).toEqual({ templateName: 'Recipe Brick', maker: { name: 'Sara A.' }, version: 1, shared: true });
+      expect(body.madeFrom).toEqual({ templateName: 'Recipe Brick', maker: PUBLIC, version: 1, shared: true });
       expect(body.setup.setupRequired).toBe(true);
       expect(body.routines).toEqual({ added: 0, leftOut: 0 });
 
@@ -226,35 +228,10 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
       expect(await prisma.botFile.count({ where: fresh })).toBe(0);
       expect(await prisma.brickItem.count({ where: fresh })).toBe(0);
       expect(await prisma.botActionGrant.count({ where: fresh })).toBe(0);
-      expect(await prisma.brickTemplateUse.findUnique({ where: { botId: row.id } })).toMatchObject({ templateId: id, versionNumber: 1, makerId: sara.id, makerName: 'Sara A.', templateName: 'Recipe Brick' });
+      expect(await prisma.brickTemplateUse.findUnique({ where: { botId: row.id } })).toMatchObject({ templateId: id, versionNumber: 1, makerId: sara.id, makerName: 'A Universe member', templateName: 'Recipe Brick' });
       // The original is as it was
       expect(await brickRow(brickId)).toMatchObject({ aiProviderRef: keyId, voiceEnabled: true, privateBot: true });
       expect(await prisma.botMcpServer.count({ where: { botId: brickId } })).toBe(1);
-    });
-
-    it('from Discover, credits a maker who has no public name as a Universe member, also on the Brick made from it', async () => {
-      const id = await share();
-      as(omar);
-      const from = `http://localhost/api/brick-templates/${id}`;
-      const seen = await json(await getPreview(call('GET', `/api/brick-templates/${id}?from=discover`), ids(id)));
-      expect(seen.template.maker).toEqual({ name: 'A Universe member', anonymous: true });
-      const used = await remember(await postUse(new NextRequest(`${from}/use?from=discover&version=1`, { method: 'POST' }), ids(id)));
-      expect(used.madeFrom.maker).toEqual({ name: 'A Universe member' });
-      expect(JSON.stringify([seen, used])).not.toContain('Sara A.');
-
-      // A maker page name is what she chose to be called
-      await prisma.discoverMaker.create({ data: { userId: sara.id, handle: `sara-${tag}`, name: 'Chef S', enabled: true } });
-      try {
-        const named = await json(await getPreview(call('GET', `/api/brick-templates/${id}?from=discover`), ids(id)));
-        expect(named.template.maker).toEqual({ name: 'Chef S' });
-        // Outside Discover, and to the maker herself, nothing changes
-        expect((await json(await preview(id))).template.maker).toEqual({ name: 'Sara A.' });
-        as(sara);
-        const own = await json(await getPreview(call('GET', `/api/brick-templates/${id}?from=discover`), ids(id)));
-        expect(own.template.maker).toEqual({ name: 'Sara A.' });
-      } finally {
-        await prisma.discoverMaker.deleteMany({ where: { userId: sara.id } });
-      }
     });
 
     it('makes nothing when the template is no longer at the version the person read', async () => {
@@ -696,6 +673,86 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
     });
   });
 
+  describe('someone else never gets the maker’s account name, by any way in', () => {
+    const list = async (which: 'starred' | 'picks' | 'met') => (await lists())[which] as { id: string; maker: unknown }[];
+    /** Shares, then does what puts the template on the one route under test, and says what Omar is answered there. */
+    const routes: [string, (id: string) => Promise<unknown>][] = [
+      ['the Starred list, with a star given on Discover', async (id) => {
+        as(omar);
+        await putStar(call('PUT', `/api/brick-templates/${id}/star`), ids(id));
+        return (await list('starred')).find((one) => one.id === id);
+      }],
+      ['Universe’s picks', async (id) => {
+        as({ id: sara.id, email: `team-${tag}@example.test` });
+        await prisma.brickTemplate.update({ where: { id }, data: { pickedAt: new Date() } });
+        as(omar);
+        return (await list('picks')).find((one) => one.id === id);
+      }],
+      ['the Bricks he has met', async (id) => {
+        await prisma.botsConversation.create({ data: { botId: brickId, userUuid: `omar-${tag}`, userId: omar.id, isGuest: false, messages: [], messageCount: 1, startedAt: new Date(), endedAt: new Date() } as never });
+        as(omar);
+        return (await list('met')).find((one) => one.id === id);
+      }],
+      ['the card of the Brick itself', async () => {
+        as(omar);
+        return (await json(await forBrick(call('GET', `/api/brick-templates/for-brick/${brickId}`), { params: Promise.resolve({ botId: brickId }) }))).template;
+      }],
+      ['the look, asked without from=discover', async (id) => {
+        as(omar);
+        return (await json(await preview(id))).template;
+      }],
+      ['Create Brick, asked without from=discover', async (id) => {
+        as(omar);
+        return (await remember(await makeFrom(id))).madeFrom;
+      }],
+      ['the page of the Brick made from it', async (id) => {
+        as(omar);
+        const botId = (await remember(await makeFrom(id))).brick.id;
+        return (await json(await madeFrom(botId))).madeFrom;
+      }],
+      ['the page of a Brick made before this, which stored the account name', async (id) => {
+        as(omar);
+        const botId = (await remember(await makeFrom(id))).brick.id;
+        await prisma.brickTemplateUse.update({ where: { botId }, data: { makerName: 'Sara A.' } });
+        return (await json(await madeFrom(botId))).madeFrom;
+      }],
+    ];
+
+    it.each(routes)('%s', async (_name, answered) => {
+      const id = await share();
+      const seen = await answered(id);
+      expect(seen).toMatchObject({ maker: PUBLIC });
+      expect(JSON.stringify(seen)).not.toContain('Sara A.');
+
+      // A maker page name is what she chose to be called
+      await prisma.bot.deleteMany({ where: { id: { in: made } } });
+      made.length = 0;
+      await prisma.botsConversation.deleteMany({ where: { botId: brickId } });
+      await prisma.discoverMaker.create({ data: { userId: sara.id, handle: `sara-${tag}`, name: 'Chef S', enabled: true } });
+      try {
+        expect(await answered(id)).toMatchObject({ maker: { name: 'Chef S' } });
+      } finally {
+        await prisma.discoverMaker.deleteMany({ where: { userId: sara.id } });
+        await prisma.botsConversation.deleteMany({ where: { botId: brickId } });
+      }
+    });
+
+    it('the maker herself still sees her own name, also when she passes from=discover', async () => {
+      const id = await share();
+      as(sara);
+      const own = await json(await getPreview(call('GET', `/api/brick-templates/${id}?from=discover`), ids(id)));
+      expect(own.template.maker).toEqual({ name: 'Sara A.' });
+    });
+
+    it('says a maker whose account is gone is a Universe member on a Brick made from the template', async () => {
+      const id = await share();
+      as(omar);
+      const botId = (await remember(await makeFrom(id))).brick.id;
+      await prisma.brickTemplateUse.update({ where: { botId }, data: { makerId: null, makerName: 'Sara A.' } });
+      expect((await json(await madeFrom(botId))).madeFrom.maker).toEqual(PUBLIC);
+    });
+  });
+
   describe('the card of a Brick someone meets', () => {
     it('has the template when it is shared with everyone, and none when it is shared by link only, stopped, or never shared', async () => {
       const card = async (viewer: Person) => {
@@ -704,8 +761,8 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
       };
       expect(await card(omar)).toBeNull();
       const id = await share();
-      expect(await card(omar)).toMatchObject({ id, brickId, name: 'Recipe Brick', maker: { name: 'Sara A.' }, mine: false });
-      expect(await card(sara)).toMatchObject({ id, mine: true });
+      expect(await card(omar)).toMatchObject({ id, brickId, name: 'Recipe Brick', maker: PUBLIC, mine: false });
+      expect(await card(sara)).toMatchObject({ id, maker: { name: 'Sara A.' }, mine: true });
       as(sara);
       await share({ audience: 'link' });
       expect(await card(omar)).toBeNull();
@@ -716,14 +773,14 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
   });
 
   describe('a Brick made from a template', () => {
-    it('says whose template it came from and what it still needs, to its owner only, and keeps the maker’s name when the template goes', async () => {
+    it('says whose template it came from and what it still needs, to its owner only, and keeps the maker’s credit when the template goes', async () => {
       const gmail = await connectGmail(sara);
       await prisma.botMcpServer.create({ data: { botId: brickId, name: 'Gmail', serverUrl: gmail.serverUrl, connectionId: gmail.id } });
       const id = await share();
       as(omar);
       const botId = (await remember(await makeFrom(id))).brick.id;
       const view = await json(await madeFrom(botId));
-      expect(view.madeFrom).toEqual({ templateName: 'Recipe Brick', maker: { name: 'Sara A.' }, version: 1, shared: true });
+      expect(view.madeFrom).toEqual({ templateName: 'Recipe Brick', maker: PUBLIC, version: 1, shared: true });
       expect(view.setup).toMatchObject({ setupRequired: true, routinesOff: 0, needs: [{ key: 'gmail', required: true, ready: false }] });
       expect(view.update).toBeNull();
 
@@ -738,14 +795,14 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
       as(omar);
       expect((await madeFrom(brickId)).status).toBe(404);
 
-      // The template stops, then goes for good: the Brick and the maker's name stay
+      // The template stops, then goes for good: the Brick and the maker's credit stay
       as(sara);
       await deleteTemplate(call('DELETE', `/api/bricks/${brickId}/template`), ids(brickId));
       as(omar);
-      expect((await json(await madeFrom(botId))).madeFrom).toMatchObject({ shared: false, maker: { name: 'Sara A.' } });
+      expect((await json(await madeFrom(botId))).madeFrom).toMatchObject({ shared: false, maker: PUBLIC });
       await prisma.bot.delete({ where: { id: brickId } });
       const gone = await json(await madeFrom(botId));
-      expect(gone.madeFrom).toMatchObject({ templateName: 'Recipe Brick', maker: { name: 'Sara A.' }, shared: false });
+      expect(gone.madeFrom).toMatchObject({ templateName: 'Recipe Brick', maker: PUBLIC, shared: false });
       // What it needs stays with the Brick: the template going does not make "Setup required" disappear
       expect(gone.setup.needs.map((need: { label: string }) => need.label)).toEqual(['Gmail']);
       brickId = (await createBrick({ ownerId: sara.id, name: 'Recipe Brick', description: 'Keeps the family recipes', characterTextureId: 'brick-red', chatInstructions: 'You keep my family recipes. Send me one when I ask.', hello: 'Send me the first recipe' })).id;

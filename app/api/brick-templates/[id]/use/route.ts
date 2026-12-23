@@ -16,9 +16,8 @@ export async function OPTIONS(request: NextRequest) {
 /**
  * POST /api/brick-templates/:id/use  { name? }
  * "Create Brick" (game #2008): the signed-in person's own new Brick from a template. It is a new individual with its own
- * name and identity, no memory, grants or history, and the maker's name stays on it. Routines the maker added arrive switched
- * off. `?version=N` refuses with 409 "changed" when the template is no longer at the version the person read, and
- * `?from=discover` keeps only the maker's public name on the new Brick. 429 when they have made too many new Bricks this hour (same answer as POST /api/bricks). Answers 201 with its card, where it came from, what it still needs ("Setup required") and how many routines came.
+ * name and identity, no memory, grants or history, and the maker's credit stays on it (their public one for anyone else). Routines the maker added arrive switched
+ * off. `?version=N` refuses with 409 "changed" when the template is no longer at the version the person read. 429 when they have made too many new Bricks this hour (same answer as POST /api/bricks). Answers 201 with its card, where it came from, what it still needs ("Setup required") and how many routines came.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   let ownerId: string | undefined;
@@ -42,10 +41,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const query = new URL(request.url).searchParams;
     const version = query.get('version');
     if (version !== null && !/^[1-9][0-9]{0,8}$/.test(version)) return brickJson(request, { error: 'Invalid input data' }, 400);
-    const used = await makeBrickFromTemplate(owner.userId, id, parsed.data, {
-      ...(version === null ? {} : { version: Number(version) }),
-      fromDiscover: query.get('from') === 'discover',
-    });
+    const used = await makeBrickFromTemplate(owner.userId, id, parsed.data, version === null ? {} : { version: Number(version) });
     if (!used.ok) return brickJson(request, { error: used.error, ...(used.code ? { code: used.code } : {}) }, used.status);
     recordTemplateUse(id, used.madeFrom.version, owner.userId, request.headers);
     return brickJson(request, { brick: used.brick, madeFrom: used.madeFrom, setup: used.setup, routines: used.routines }, 201);

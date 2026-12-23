@@ -71,6 +71,13 @@ it('adds only a table nothing else points at and replaces the trigger function i
   expect(Number(body(sql).match(/LIMIT (\d+)\)/)![1])).toBe(MAX_RESERVED_HANDLES);
 });
 
+it('cleans up older copies with a data change only in migration 255', () => {
+  const sql = readFileSync('prisma/migrations/20261217123000_discover_copy_credit/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
+  expect(sql).toMatch(/^UPDATE "artifacts" AS c\s+SET "maker_name" = 'A Universe member'/);
+  expect(sql.match(/;/g)).toHaveLength(1);
+  expect(sql).not.toMatch(/\b(ALTER|CREATE|DROP|INSERT|DELETE)\b/);
+});
+
 it('keeps one full Discover page, with a database guard on positions', () => {
   expect(COLLECTION_SIZE).toBe(100);
   expect(readFileSync('prisma/migrations/20261217120000_discover_collections/migration.sql', 'utf8'))
@@ -179,6 +186,34 @@ run('Discover collections and makers', () => {
     await prisma.discoverEvent.deleteMany({ where: { itemId: { in: itemIds } } });
     await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...subjects, ...bots] } } });
     await prisma.$disconnect();
+  });
+
+  it('migration 255 takes the Brick’s name off a copy of someone else’s page, and leaves the copier’s own', async () => {
+    const author = await makePerson('Nadia'), copier = await makePerson('Ziad');
+    const own = (await createBrick({ ownerId: copier.id, name: 'Ziad Brick', description: null, characterTextureId: 'brick-red', chatInstructions: null, hello: null })).id;
+    bots.push(own);
+    const artifact = async (owner: Person, data: { makerBotId?: string; makerName?: string; copiedFromId?: string } = {}) => {
+      const row = await prisma.artifact.create({ data: { ownerId: owner.id, makerBotId: 'gone-' + tag, makerName: 'Private Brick', title: 'Page', kind: 'app', openScope: 'me', ...data } });
+      subjects.push(row.id);
+      return row.id;
+    };
+    const original = await artifact(author);
+    const taken = await artifact(copier, { copiedFromId: original });
+    const again = await artifact(copier, { copiedFromId: taken });
+    const mineFirst = await artifact(copier);
+    const mineCopy = await artifact(copier, { copiedFromId: mineFirst });
+    const byMyBrick = await artifact(copier, { copiedFromId: original, makerBotId: own, makerName: 'Ziad Brick' });
+    const deleted = await artifact(copier, { copiedFromId: original, makerName: 'A deleted Brick' });
+
+    await prisma.$executeRawUnsafe(readFileSync('prisma/migrations/20261217123000_discover_copy_credit/migration.sql', 'utf8'));
+    const name = async (id: string) => (await prisma.artifact.findUniqueOrThrow({ where: { id } })).makerName;
+    expect(await name(taken)).toBe('A Universe member');
+    expect(await name(again)).toBe('A Universe member');
+    expect(await name(original)).toBe('Private Brick');
+    expect(await name(mineFirst)).toBe('Private Brick');
+    expect(await name(mineCopy)).toBe('Private Brick');
+    expect(await name(byMyBrick)).toBe('Ziad Brick');
+    expect(await name(deleted)).toBe('A deleted Brick');
   });
 
   it('authenticates the game and refuses guests, forged ownership and forged approval', async () => {
@@ -316,9 +351,9 @@ run('Discover collections and makers', () => {
     const shown = (await mine(id)).entries.find((e: { subjectId: string }) => e.subjectId === first);
     const same = { listingId: shown.listingId, epoch: shown.epoch };
     expect(same).toEqual({ listingId: old.listingId, epoch: expect.any(Number) });
-    await answer(collection({ action: 'replace', id, ...ref(first), version: 2, ...same }), 409);
+    expect(await answer(collection({ action: 'replace', id, ...ref(first), version: 2, ...same }), 409)).toMatchObject({ error: 'changed' });
     // The curator confirmed one exact listing: the listing as it stood before (same version, an older epoch), another listing, or no listing at all is refused
-    await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: old.listingId, epoch: shown.epoch + 1 }), 409);
+    expect(await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: old.listingId, epoch: shown.epoch + 1 }), 409)).toMatchObject({ error: 'changed' });
     await answer(collection({ action: 'replace', id, ...ref(first), version: 1, listingId: 'another-listing', epoch: shown.epoch }), 409);
     await answer(collection({ action: 'replace', id, ...ref(first), version: 1 }), 409);
     expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).epoch).toBe(old.epoch);
@@ -658,7 +693,8 @@ run('Discover collections and makers', () => {
       await reconcileDiscover(tx, { kind: 'artifact', id: first }, { now: new Date() });
     }, replace);
     expect(waited).toBe(true);
-    await answer(Promise.resolve(response), 409);
+    // The page moved on between her review and "Use this version": the reason says so, not the public-collection rule
+    expect(await answer(Promise.resolve(response), 409)).toMatchObject({ error: 'changed' });
     expect((await prisma.discoverCollectionEntry.findUniqueOrThrow({ where: { collectionId_kind_subjectId: { collectionId: id, ...ref(first) } } })).version).toBe(1);
   });
 
