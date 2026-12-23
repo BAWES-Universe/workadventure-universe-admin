@@ -1,0 +1,194 @@
+/**
+ * A Brick looks at its own computer to answer its owner (Khalid, 23 Dec; lib/computer-look), against a real database: GET /api/bots/:id/computer-look. The pretend provider
+ * runs Orbit's real commands with `sh` against a throwaway home folder. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database:
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/computer-look-db.test.ts --runInBand
+ */
+/** @jest-environment node */
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
+jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), captureException: jest.fn(), addBreadcrumb: jest.fn(), withScope: jest.fn(), getClient: jest.fn(() => undefined), flush: jest.fn(async () => true) }));
+
+import { NextRequest } from 'next/server';
+import { prisma } from '@/lib/db';
+import { createBrick } from '@/lib/brick-create';
+import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
+import { finishJob, giveComputer, startJob } from '@/lib/computer';
+import { holdScreenWrites, readBesideJob, resetScreenHomeForTests, untilScreenWritten } from '@/lib/computer-screen-home';
+import { GET } from '@/app/api/bots/[id]/computer-look/route';
+import { saveMeterSettings } from '@/lib/meter';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+
+const tag = randomUUID().slice(0, 8);
+const NOW = new Date();
+const minutes = (n: number) => new Date(NOW.getTime() + n * 60_000);
+const people: string[] = [];
+let made = 0;
+let home: string;
+let provider: FakeComputerProvider;
+const env = process.env.COMPUTER_PROVIDER;
+
+async function person(name: string) {
+  const unique = `${name}-${tag}-${++made}`;
+  const user = await prisma.user.create({ data: { uuid: unique, email: `${unique}@example.test`, name } });
+  people.push(user.id);
+  const brick = await createBrick({ ownerId: user.id, name: `${name}'s Brick` });
+  await giveComputer(brick.id, user.id);
+  return { id: user.id, uuid: unique, brickId: brick.id };
+}
+type Who = { id: string; uuid: string; brickId: string };
+
+async function ask(brickId: string, userId: string, query = '') {
+  const response = await GET(new NextRequest(`http://orbit.test/api/bots/${brickId}/computer-look?userId=${encodeURIComponent(userId)}${query}`), { params: Promise.resolve({ id: brickId }) });
+  return { status: response.status, body: await response.json() };
+}
+const look = async (who: Who, query = '') => (await ask(who.brickId, who.uuid, query)).body;
+
+const looks = () => provider.commands.filter((entry) => entry.command.includes('python3 -I -')).length;
+
+async function working(who: Who, title = 'Make a remix') {
+  const started = await startJob({ botId: who.brickId, personId: who.id, title, brief: 'Remix my song at 92 bpm' }, NOW);
+  if (!started.ok) throw new Error('did not start');
+  return started.job;
+}
+
+run('a Brick looks at its own computer, in a real database', () => {
+  beforeAll(async () => {
+    process.env.COMPUTER_PROVIDER = 'fake';
+    await saveMeterSettings({ memberAllowanceMicros: 1_000_000, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+  });
+  beforeEach(() => {
+    resetScreenHomeForTests();
+    home = mkdtempSync(join(tmpdir(), 'look-db-'));
+    mkdirSync(join(home, 'Outputs'), { recursive: true });
+    mkdirSync(join(home, '.universe'), { recursive: true });
+    writeFileSync(join(home, '.universe/relay.json'), '{"key":"cjt_shouldneverbeseen"}');
+    writeFileSync(join(home, 'My Song.mp3'), Buffer.from([73, 68, 51, 0, 1, 2]));
+    writeFileSync(join(home, 'Outputs/notes.txt'), 'the tempo is 92\npassword: hunter22\n');
+    provider = new FakeComputerProvider();
+    provider.execAnswer = async (command: string) => {
+      if (command === 'universe-clean') return { stdout: 'cleaned=1\n' };
+      if (!command.includes('python3 -I -') && !command.startsWith('HOME_DIR=')) return {};
+      return { stdout: execFileSync('sh', ['-c', command], { env: { ...process.env, HOME: home }, encoding: 'utf8' }) };
+    };
+    setComputerProviderForTests(provider);
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+  afterAll(async () => {
+    await prisma.computerGiveBackDecision.deleteMany({ where: { personId: { in: people } } });
+    await prisma.computerRefundObligation.deleteMany({ where: { personId: { in: people } } });
+    await prisma.computerJobFile.deleteMany({ where: { ownerId: { in: people } } });
+    await prisma.computerStartMark.deleteMany({});
+    await prisma.computerJob.deleteMany({ where: { personId: { in: people } } });
+    await prisma.meterEvent.deleteMany({});
+    await prisma.meterReservation.deleteMany({});
+    await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
+    setComputerProviderForTests(null);
+    process.env.COMPUTER_PROVIDER = env;
+    await prisma.user.deleteMany({ where: { id: { in: people } } });
+    await prisma.$disconnect();
+  });
+
+  it('while a job has it awake: the files as they are now, what is installed, and what a file says, with a password line and every hidden file left out', async () => {
+    const khalid = await person('live');
+    await working(khalid);
+    const overview = await look(khalid);
+    expect(overview).toMatchObject({ mine: true, now: true, notNow: null, computer: { has: true, state: 'working' } });
+    expect(overview.files.source).toBe('now');
+    expect(overview.files.items.map((item: { path: string }) => item.path).sort()).toEqual(['My Song.mp3', 'Outputs/notes.txt']);
+    expect(overview.inventory).toMatchObject({ homeFiles: 2 });
+    expect(overview.jobs).toMatchObject([{ title: 'Make a remix', status: 'running' }]);
+
+    const file = await look(khalid, `&view=read&path=${encodeURIComponent('Outputs/notes.txt')}`);
+    expect(file.file.text).toBe('the tempo is 92\n[a line with a password or key is not shown]\n');
+    const hidden = await look(khalid, `&view=read&path=${encodeURIComponent('.universe/relay.json')}`);
+    expect(hidden.file).toEqual({ path: '.universe/relay.json', missing: true });
+    expect(JSON.stringify([overview, file, hidden])).not.toContain('cjt_');
+
+    const found = await look(khalid, '&view=search&query=tempo');
+    expect(found.matches).toEqual([{ path: 'Outputs/notes.txt', line: 1, text: 'the tempo is 92' }]);
+    const jobs = await look(khalid, '&view=jobs&query=remix');
+    expect(jobs.jobs[0].details.asked).toBe('Remix my song at 92 bpm');
+  });
+
+  it('asleep after the job: answered from what was kept when it ended, and nothing is sent to the computer', async () => {
+    const khalid = await person('asleep');
+    const job = await working(khalid);
+    await finishJob(job.id, 'done', minutes(1));
+    const sent = provider.commands.length;
+    const files = await look(khalid, '&view=files&query=mp3');
+    expect(files).toMatchObject({ now: false, notNow: 'asleep', files: { source: 'last_job', count: 1 } });
+    expect(files.files.items[0].path).toBe('My Song.mp3');
+    const overview = await look(khalid);
+    expect(overview.inventory).toMatchObject({ homeFiles: 2 });
+    const file = await look(khalid, `&view=read&path=${encodeURIComponent('My Song.mp3')}`);
+    expect(file.file).toMatchObject({ path: 'My Song.mp3', bytes: 6 });
+    expect(file.file.text).toBeUndefined();
+    expect(provider.commands.length).toBe(sent);
+  });
+
+  it('a computer the provider says is asleep is not sent a command (a command would wake it)', async () => {
+    const khalid = await person('dozed');
+    await working(khalid);
+    jest.spyOn(provider, 'awake').mockResolvedValue(false);
+    const before = looks();
+    expect(await look(khalid)).toMatchObject({ now: false, notNow: 'asleep' });
+    expect(looks()).toBe(before);
+  });
+
+  it.each(['fencing', 'returning'])('nothing is read while control is %s', async (controlState) => {
+    const khalid = await person(`c-${controlState}`);
+    await working(khalid);
+    await prisma.brickComputer.update({ where: { botId: khalid.brickId }, data: { controlState } });
+    const before = looks();
+    expect(await look(khalid)).toMatchObject({ now: false, notNow: 'changing_hands' });
+    expect(looks()).toBe(before);
+  });
+
+  it('the take-over fence starts no read, and waits for one that is running', async () => {
+    const khalid = await person('fence');
+    await working(khalid);
+    const release = holdScreenWrites(khalid.brickId);
+    const before = looks();
+    expect(await look(khalid)).toMatchObject({ now: false, notNow: 'changing_hands' });
+    expect(looks()).toBe(before);
+    release();
+
+    let finish: (value: string) => void = () => undefined;
+    const reading = readBesideJob(khalid.brickId, () => new Promise<string>((resolve) => { finish = resolve; }));
+    let waited = false;
+    const fence = untilScreenWritten(khalid.brickId).then(() => { waited = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(waited).toBe(false);
+    finish('done');
+    await Promise.all([reading, fence]);
+    expect(waited).toBe(true);
+  });
+
+  it('only the owner: another person and a guest get nothing, and nothing is sent', async () => {
+    const khalid = await person('owner');
+    const other = await person('other');
+    await working(khalid);
+    const before = looks();
+    expect((await ask(khalid.brickId, other.uuid)).body).toEqual({ mine: false });
+    expect((await ask(khalid.brickId, khalid.uuid.replace('owner', 'nobody'), '&isGuest=true')).body).toEqual({ mine: false });
+    expect(looks()).toBe(before);
+  });
+
+  it('refuses a view it does not know', async () => {
+    const khalid = await person('bad');
+    expect((await ask(khalid.brickId, khalid.uuid, '&view=run')).status).toBe(400);
+  });
+
+  it('a Brick with no computer yet says so', async () => {
+    const user = await person('none');
+    await prisma.brickComputer.deleteMany({ where: { botId: user.brickId } });
+    expect(await look(user)).toMatchObject({ mine: true, computer: { has: false }, now: false });
+  });
+});

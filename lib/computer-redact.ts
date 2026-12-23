@@ -105,3 +105,22 @@ export function cleanStepLabel(label: string | null | undefined): string | null 
   const letters = Array.from(shown);
   return letters.length > STEP_LABEL_MAX ? `${letters.slice(0, STEP_LABEL_MAX - 1).join('').trimEnd()}…` : shown;
 }
+
+/** A password or key written as a setting in a file (`password: x`, `API_KEY = "x"`, `"token": "x"`), which the shapes above do not catch outside a command. */
+const NAMED_SECRET = /(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)(?![a-z0-9])[A-Za-z0-9_-]*["']?\s*[:=]\s*["']?[^\s"']{4,}/i;
+const PRIVATE_KEY_BLOCK = /-----BEGIN[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*?(?:-----END[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|$)/g;
+
+/** What stands in place of a line that is not shown. */
+export const HIDDEN_LINE = '[a line with a password or key is not shown]';
+
+/**
+ * Text read from a file on a Brick's computer, with every line that carries a password or a key left out. Unlike a step's label, one such line never hides the rest:
+ * this is the owner's own file, and code full of plain assignments (`total=5`) stays readable.
+ */
+export function redactFileText(text: string): string {
+  return text
+    .replace(PRIVATE_KEY_BLOCK, HIDDEN_LINE)
+    .split('\n')
+    .map((line) => (SECRET_SHAPES.slice(1).some((shape) => shape.test(line)) || NAMED_SECRET.test(line) || basicCredential(line) ? HIDDEN_LINE : line))
+    .join('\n');
+}

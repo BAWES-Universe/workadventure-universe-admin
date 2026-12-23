@@ -1,0 +1,395 @@
+/**
+ * What a Brick runs on its own computer to look at it (lib/computer-look.ts). Text only, pure: nothing here reaches a machine.
+ *
+ * It is a FIXED program with four verbs (system, files, read, search). No command of the person's or of the model's is ever run: a folder, a file name or a word to
+ * search for travels as base64 data and is only ever compared or opened. It only reads. It runs as the computer's own user, never root, and keeps to the home folder:
+ * hidden files and folders (the agent's settings and keys, the browser's profile with its sign-ins) are never listed, read or searched, and a link that leads out of
+ * the home folder or into a hidden one is refused. It travels with the command, so computers made before it need no new image.
+ */
+
+export type LookAsk =
+  | { verb: 'system' }
+  | { verb: 'files'; path?: string; query?: string }
+  | { verb: 'read'; path: string; offset?: number }
+  | { verb: 'search'; query: string; path?: string };
+
+export const LOOK_SCRIPT = String.raw`import base64, glob, hashlib, json, os, shutil, stat, subprocess, sys, time, wave
+
+ask = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
+HOME = os.path.realpath(os.environ.get('HOME') or '/home/node')
+SKIP = ('node_modules', '__pycache__')
+UNTIL = time.time() + 8
+LISTED = 200
+READ_CHARS = 12000
+MATCHES = 40
+
+def inside(relative):
+    real = os.path.realpath(os.path.join(HOME, relative or '.'))
+    if real == HOME:
+        return real
+    if not real.startswith(HOME + os.sep):
+        return None
+    if any(part.startswith('.') for part in os.path.relpath(real, HOME).split(os.sep)):
+        return None
+    return real
+
+def walk(base, state):
+    seen = 0
+    for root, dirs, files in os.walk(base, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in SKIP)
+        for name in files:
+            seen += 1
+            if seen > 50000 or time.time() > UNTIL:
+                state['cut'] = True
+                return
+            if name.startswith('.'):
+                continue
+            full = os.path.join(root, name)
+            try:
+                info = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                yield full, os.path.relpath(full, HOME), info
+
+def clean(text):
+    return text.encode('utf-8', 'replace').decode('utf-8')
+
+MEDIA = ('.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.opus', '.mp4', '.mov', '.webm', '.mkv')
+BITRATES = {3: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320), 2: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
+RATES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+
+def mp3_seconds(data):
+    at = 0
+    if data[:3] == b'ID3' and len(data) > 10:
+        at = 10 + ((data[6] & 127) << 21 | (data[7] & 127) << 14 | (data[8] & 127) << 7 | (data[9] & 127))
+    total = 0.0
+    frames = 0
+    while at + 4 <= len(data):
+        version = (data[at + 1] >> 3) & 3
+        index = data[at + 2] >> 4
+        rate_index = (data[at + 2] >> 2) & 3
+        if data[at] != 255 or (data[at + 1] & 224) != 224 or version == 1 or (data[at + 1] >> 1) & 3 != 1 or index in (0, 15) or rate_index == 3:
+            at += 1
+            continue
+        rate = RATES[version][rate_index]
+        total += (1152 if version == 3 else 576) / rate
+        frames += 1
+        at += (144 if version == 3 else 72) * BITRATES[3 if version == 3 else 2][index] * 1000 // rate + ((data[at + 2] >> 1) & 1)
+    return total if frames > 3 else None
+
+def seconds_of(path, size):
+    name = path.lower()
+    if not name.endswith(MEDIA) or time.time() > UNTIL:
+        return None
+    try:
+        if shutil.which('ffprobe'):
+            done = subprocess.run(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', path], capture_output=True, text=True, timeout=3)
+            if done.returncode == 0:
+                return round(float(done.stdout.strip()), 1)
+        if name.endswith('.wav'):
+            with wave.open(path, 'rb') as handle:
+                return round(handle.getnframes() / handle.getframerate(), 1)
+        if name.endswith('.mp3') and size <= 30000000:
+            with open(path, 'rb') as handle:
+                found = mp3_seconds(handle.read())
+            return None if found is None else round(found, 1)
+    except Exception:
+        return None
+    return None
+
+def sha_of(handle):
+    total = hashlib.sha256()
+    handle.seek(0)
+    for piece in iter(lambda: handle.read(1048576), b''):
+        total.update(piece)
+    return total.hexdigest()
+
+def files(path, query, limit):
+    base = inside(path)
+    if base is None or not os.path.isdir(base):
+        return {'missing': True}
+    want = (query or '').lower()
+    state = {'cut': False}
+    found = []
+    total = 0
+    for full, relative, info in walk(base, state):
+        if want and want not in relative.lower():
+            continue
+        total += info.st_size
+        found.append((info.st_mtime, info.st_size, clean(relative)))
+    found.sort(reverse=True)
+    items = [{'path': r, 'bytes': s, 'modifiedAt': int(m)} for m, s, r in found[:limit]]
+    return {'items': items, 'count': len(found), 'bytes': total, 'more': len(found) > limit or state['cut']}
+
+def read(path, offset):
+    real = inside(path)
+    if real is None or real == HOME or not os.path.exists(real):
+        return {'missing': True}
+    if os.path.isdir(real):
+        return {'folder': True, 'listing': files(path, None, 100)}
+    descriptor = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return {'missing': True}
+        out = {'bytes': info.st_size, 'modifiedAt': int(info.st_mtime)}
+        length = seconds_of(real, info.st_size)
+        if length is not None:
+            out['seconds'] = length
+        head = handle.read(8192)
+        if info.st_size <= 100000000:
+            out['sha256'] = sha_of(handle)
+        if b'\0' in head or real.lower().endswith(MEDIA):
+            out['binary'] = True
+            return out
+        start = max(0, int(offset or 0))
+        handle.seek(start)
+        data = handle.read(READ_CHARS)
+        out['offset'] = start
+        out['next'] = start + len(data) if start + len(data) < info.st_size else None
+        out['text'] = data.decode('utf-8', 'replace')
+        return out
+
+def search(query, path):
+    base = inside(path)
+    want = (query or '').lower()
+    if base is None or not os.path.isdir(base) or not want:
+        return {'missing': True}
+    state = {'cut': False}
+    matches = []
+    for full, relative, info in walk(base, state):
+        if info.st_size > 2000000:
+            continue
+        try:
+            with open(full, 'rb') as handle:
+                data = handle.read()
+        except OSError:
+            continue
+        if b'\0' in data[:8192]:
+            continue
+        for number, line in enumerate(data.decode('utf-8', 'replace').split('\n'), 1):
+            at = line.lower().find(want)
+            if at < 0:
+                continue
+            matches.append({'path': clean(relative), 'line': number, 'text': line[max(0, at - 100):at + 140]})
+            if len(matches) >= MATCHES:
+                return {'matches': matches, 'more': True}
+    return {'matches': matches, 'more': state['cut']}
+
+def text_of(path):
+    try:
+        with open(path, 'r', errors='replace') as handle:
+            return handle.read()
+    except OSError:
+        return ''
+
+def version_of(command):
+    if not shutil.which(command):
+        return None
+    try:
+        done = subprocess.run([command, '--version'], capture_output=True, text=True, timeout=3)
+        return (done.stdout or done.stderr).strip().split('\n')[0][:80] or None
+    except Exception:
+        return None
+
+def added_packages():
+    built = set(text_of('/usr/local/share/universe/manual-packages.txt').split())
+    if not built:
+        return None
+    try:
+        done = subprocess.run(['apt-mark', 'showmanual'], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return None
+    if done.returncode != 0:
+        return None
+    return sorted(set(done.stdout.split()) - built)[:150]
+
+def python_packages():
+    names = []
+    for folder in glob.glob(os.path.join(HOME, '.local/lib/python*/site-packages/*.dist-info')):
+        parts = os.path.basename(folder)[:-len('.dist-info')].rsplit('-', 1)
+        names.append(' '.join(parts))
+    return sorted(set(names))[:150]
+
+def node_packages():
+    names = []
+    for root in ('.npm-global/lib/node_modules', '.local/lib/node_modules', 'node_modules'):
+        base = os.path.join(HOME, root)
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.startswith('.'):
+                continue
+            if entry.startswith('@'):
+                try:
+                    names.extend(entry + '/' + inner for inner in os.listdir(os.path.join(base, entry)))
+                except OSError:
+                    pass
+            else:
+                names.append(entry)
+    return sorted(set(names))[:150]
+
+def running():
+    counts = {}
+    mine = os.getuid()
+    for folder in glob.glob('/proc/[0-9]*'):
+        if folder == '/proc/' + str(os.getpid()):
+            continue
+        try:
+            if os.stat(folder).st_uid != mine:
+                continue
+        except OSError:
+            continue
+        name = text_of(folder + '/comm').strip()
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+    return [{'name': n, 'count': c} for n, c in sorted(counts.items())][:60]
+
+def system():
+    release = {}
+    for line in text_of('/etc/os-release').split('\n'):
+        key, _, value = line.partition('=')
+        release[key] = value.strip().strip('"')
+    state = {'cut': False}
+    count = 0
+    used = 0
+    media = []
+    for full, relative, info in walk(HOME, state):
+        count += 1
+        used += info.st_size
+        if relative.lower().endswith(MEDIA):
+            media.append((info.st_mtime, info.st_size, full, clean(relative)))
+    media.sort(reverse=True)
+    lengths = []
+    for _, size, full, relative in media[:30]:
+        length = seconds_of(full, size)
+        if length is not None:
+            lengths.append({'path': relative, 'bytes': size, 'seconds': length})
+    tools = {name: version_of(name) for name in ('chromium', 'python3', 'node', 'git', 'ffmpeg')}
+    return {
+        'os': release.get('PRETTY_NAME') or 'Linux',
+        'homeFiles': count,
+        'homeBytes': used,
+        'homeCounted': not state['cut'],
+        'programs': running(),
+        'media': lengths,
+        'tools': {k: v for k, v in tools.items() if v},
+        'added': {'system': added_packages(), 'python': python_packages(), 'node': node_packages()},
+    }
+
+verb = ask.get('verb')
+if verb == 'system':
+    answer = system()
+elif verb == 'files':
+    answer = files(ask.get('path'), ask.get('query'), LISTED)
+elif verb == 'read':
+    answer = read(ask.get('path'), ask.get('offset'))
+elif verb == 'search':
+    answer = search(ask.get('query'), ask.get('path'))
+else:
+    answer = {'missing': True}
+print('universe-look ' + json.dumps(answer))
+`;
+
+/** The command for one look. Both the program and what is asked travel as base64, so no word of the person's or the model's ever reaches the shell as words. `timeout` ends a look that hangs on the machine itself. */
+export function lookCommand(ask: LookAsk): string {
+  const script = Buffer.from(LOOK_SCRIPT, 'utf8').toString('base64');
+  const asked = Buffer.from(JSON.stringify(ask), 'utf8').toString('base64');
+  return `printf %s '${script}' | base64 -d | timeout 15 python3 -I - '${asked}'`;
+}
+
+/** The one line the program answers with; null for anything else (nothing from the machine is trusted as it comes). */
+export function parseLookAnswer(stdout: string): Record<string, unknown> | null {
+  const line = stdout.split('\n').find((one) => one.startsWith('universe-look '));
+  if (!line) return null;
+  try {
+    const value: unknown = JSON.parse(line.slice('universe-look '.length));
+    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+const LINE_MAX = 120;
+const LIST_MAX = 150;
+
+/** One name the computer gave (a program, a package, a version): on one line, short. Null for anything that is not words. */
+const word = (value: unknown, max: number = LINE_MAX): string | null => {
+  if (typeof value !== 'string') return null;
+  const one = value.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim();
+  return one ? Array.from(one).slice(0, max).join('') : null;
+};
+const words = (value: unknown): string[] | null => (Array.isArray(value) ? value.map((one) => word(one)).filter((one): one is string => one !== null).slice(0, LIST_MAX) : null);
+const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0);
+const record = (value: unknown): Record<string, unknown> => (value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
+
+/** What is on a computer besides its files, as the computer said it. */
+export interface Inventory {
+  os: string;
+  homeFiles: number;
+  homeBytes: number;
+  /** False when the home folder was too big to count whole: the two numbers are then a floor. */
+  homeCounted: boolean;
+  programs: { name: string; count: number }[];
+  tools: Record<string, string>;
+  /** Software added since the computer was made. `system` is null when it could not be told. */
+  added: { system: string[] | null; python: string[]; node: string[] };
+  /** How long the newest sound and video files play, in seconds. */
+  media: { path: string; bytes: number; seconds: number }[];
+  takenAt: string;
+}
+
+/** The inventory out of what the program answered (or out of what was kept), every field checked; null when it is none. */
+export function inventoryFrom(value: unknown, takenAt?: Date): Inventory | null {
+  const one = record(value);
+  const os = word(one.os);
+  const at = takenAt ? takenAt.toISOString() : word(one.takenAt);
+  if (!os || !at) return null;
+  const added = record(one.added);
+  const tools: Record<string, string> = {};
+  for (const [name, version] of Object.entries(record(one.tools)).slice(0, 10)) {
+    const told = word(version);
+    if (told) tools[name] = told;
+  }
+  return {
+    os,
+    homeFiles: count(one.homeFiles),
+    homeBytes: count(one.homeBytes),
+    homeCounted: one.homeCounted !== false,
+    programs: (Array.isArray(one.programs) ? one.programs : []).slice(0, 60).flatMap((program) => {
+      const name = word(record(program).name, 40);
+      return name ? [{ name, count: count(record(program).count) }] : [];
+    }),
+    tools,
+    added: { system: words(added.system), python: words(added.python) ?? [], node: words(added.node) ?? [] },
+    media: (Array.isArray(one.media) ? one.media : []).slice(0, 30).flatMap((entry) => {
+      const { path, bytes, seconds } = record(entry);
+      return typeof path === 'string' && path.length <= 300 && typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? [{ path, bytes: count(bytes), seconds }] : [];
+    }),
+    takenAt: at,
+  };
+}
+
+/** The inventory kept with a computer's list of files (`brick_computers.files_list`, key `inventory`): taken when its last job ended. */
+export function keptInventory(filesList: unknown): Inventory | null {
+  return inventoryFrom(record(filesList).inventory);
+}
+
+/**
+ * Takes the inventory of a computer a job has just left, before it rests, so the Brick can still say what is on it while it sleeps. Best effort and short:
+ * null when it could not be taken (the one from before then stays). The caller holds the machine awake.
+ */
+export async function takeInventory(run: (command: string) => Promise<{ exitCode: number; stdout: string; truncated: boolean }>, now: Date): Promise<Inventory | null> {
+  try {
+    const done = await run(lookCommand({ verb: 'system' }));
+    if (done.exitCode !== 0 || done.truncated) return null;
+    const answer = parseLookAnswer(done.stdout);
+    return answer ? inventoryFrom(answer, now) : null;
+  } catch (error) {
+    console.error('[Computer] Could not take the inventory of a computer:', error instanceof Error ? error.message : 'unknown');
+    return null;
+  }
+}

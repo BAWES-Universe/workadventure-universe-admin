@@ -1,0 +1,46 @@
+import { NextRequest, NextResponse } from 'next/server';
+import * as Sentry from '@sentry/nextjs';
+import { z } from 'zod';
+import { requireServiceToken } from '@/lib/service-tokens';
+import { resolveUsagePerson } from '@/lib/usage-person';
+import { LOOK_VIEWS, lookAtComputer } from '@/lib/computer-look';
+
+export const runtime = 'nodejs';
+
+const askSchema = z
+  .object({
+    userId: z.string().min(1).max(255),
+    isGuest: z.enum(['true', 'false']).optional(),
+    view: z.enum(LOOK_VIEWS).default('overview'),
+    path: z.string().max(300).optional(),
+    query: z.string().max(200).optional(),
+    offset: z.coerce.number().int().min(0).max(100_000_000).optional(),
+  })
+  .strict();
+
+/**
+ * GET /api/bots/:id/computer-look?userId=&isGuest=&view=&path=&query=&offset= - the Brick looks at its own computer to answer its owner (lib/computer-look):
+ * `view` is overview, files, read, search or jobs. Someone else's Brick or a guest: `{ mine: false }`. Who it is for could not be looked up: 503 `{ retry: true }`.
+ * Reads only: it never makes, wakes or changes a computer. Auth: service token only.
+ */
+export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  try {
+    requireServiceToken(request);
+  } catch {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  try {
+    const { id } = await params;
+    const asked = askSchema.safeParse(Object.fromEntries(request.nextUrl.searchParams));
+    if (!asked.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
+    const { userId, isGuest, ...input } = asked.data;
+    const person = await resolveUsagePerson(userId, isGuest === 'true');
+    if (person.lookupFailed) return NextResponse.json({ retry: true }, { status: 503 });
+    const look = person.personId ? await lookAtComputer(id, person.personId, input) : null;
+    return NextResponse.json(look ?? { mine: false }, { headers: { 'Cache-Control': 'no-store' } });
+  } catch (error) {
+    Sentry.captureException(error);
+    console.error('Error looking at a Brick computer:', error);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+  }
+}

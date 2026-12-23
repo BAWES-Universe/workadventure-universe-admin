@@ -45,6 +45,7 @@ import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
+import { keptInventory, takeInventory } from '@/lib/computer-look-script';
 import { computersArePaused } from '@/lib/capability-pause';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
 import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles } from '@/lib/computer-file-cards';
@@ -3129,7 +3130,10 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
       const listed = await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
       if (listed.exitCode === 0 && !listed.truncated) {
         taken = parseFilesList(listed.stdout, new Date());
-        await prisma.brickComputer.updateMany({ where: { botId, providerRef: row.providerRef }, data: { filesList: taken as unknown as Prisma.InputJsonValue } });
+        // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). A take that fails keeps the one before
+        const ref = row.providerRef;
+        const inventory = (await takeInventory((command) => provider.exec(ref, command, { timeoutMs: 15_000 }), new Date())) ?? keptInventory(row.filesList);
+        await prisma.brickComputer.updateMany({ where: { botId, providerRef: ref }, data: { filesList: { ...taken, ...(inventory ? { inventory } : {}) } as unknown as Prisma.InputJsonValue } });
       }
     } catch (error) {
       console.error('[Computer] Could not list the files after a job:', error instanceof Error ? error.message : 'unknown');
