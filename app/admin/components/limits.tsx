@@ -731,6 +731,20 @@ export function brickLimits(values: BrickLimits): Limit[] {
       ],
     },
     {
+      id: 'browserIdleMinutes',
+      label: 'When an owner’s open browser closes by itself',
+      hint: 'An owner can open their Brick’s browser and use it themselves. The time counts as computer time. After this long with nothing typed, clicked or pointed it closes and the computer rests. It also closes when they close its screen.',
+      unit: 'minutes',
+      value: values.browserIdleMinutes,
+      recommended: recommended.browserIdleMinutes,
+      note: 'Applies from the next check, to browsers already open too.',
+      options: [
+        { value: 0, label: 'Never', meaning: 'It stays open while its screen is open.' },
+        { value: 15, label: '15 minutes', meaning: 'Little time is counted for nothing.' },
+        { value: 60, label: '1 hour', meaning: 'Room to read without touching.' },
+      ],
+    },
+    {
       id: 'coldStorageDays',
       label: 'Days a computer sits unused before it is packed away',
       hint: 'A Brick’s computer that nobody has used for this long is packed into our own encrypted storage, tried out on a throwaway computer, and only then deleted. Its files, its Files list and its chat stay as they are. The next job that needs it brings it back first, which takes a few minutes.',

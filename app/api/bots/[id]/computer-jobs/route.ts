@@ -116,7 +116,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     // A continuation may have started between the earlier view/candidate and the jobs snapshot.
     // Use the live list we are returning (including waiting and queued), and never offer to repeat
     // an attempt whose successor is already in this very reply. The start still rechecks every ask.
-    const busy = extra.jobs ? extra.jobs.live.length > 0 : view.job !== null || view.queued.length > 0;
+    // (the owner's own open browser is no job of Brick's to list, but it holds the computer)
+    const busy = view.job?.kind === 'browser' || (extra.jobs ? extra.jobs.live.length > 0 : view.job !== null || view.queued.length > 0);
     const prior = extra.retry?.id;
     if (prior && extra.jobs && [...extra.jobs.live, ...extra.jobs.ended].some((job) => job.continuesJobId === prior)) extra.retry = null;
     return NextResponse.json({ available: view.available, on: view.on, busy, ...extra });

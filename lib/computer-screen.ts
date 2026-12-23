@@ -136,11 +136,13 @@ export async function openScreen(ticket: unknown, now: Date = new Date(), socket
 export type Checked = { ok: true; mode: ScreenMode } | { ok: false; reason: 'invalid' | 'too_long' | 'not_found' | 'resting' | 'not_taken_over' };
 
 /** Asked while a socket is open. A no closes it. The ticket's own 60 seconds do not apply any more: it was opened in time. */
-export async function checkScreen(ticket: unknown, now: Date = new Date(), socket?: string): Promise<Checked> {
+export async function checkScreen(ticket: unknown, now: Date = new Date(), socket?: string, /** The person typed, clicked or pointed since the last look. */ used = false): Promise<Checked> {
   const payload = unseal(ticket);
   if (!payload) return { ok: false, reason: 'invalid' };
   if (now.getTime() - payload.i > TICKET_OPEN_MS + SCREEN_MAX_MS) return { ok: false, reason: 'too_long' };
   const looked = await look(payload.b, payload.p, payload.m, payload.m === 'input' ? { epoch: payload.e as number } : undefined, payload.m === 'input' ? { leaseMs: CONTROL_TIMING.inputLeaseMs, socket } : undefined);
+  // Their own open browser is closed when idle (a Limits value): this is what says it is not
+  if (used && looked.ok && payload.m === 'input') await prisma.computerJob.updateMany({ where: { botId: payload.b, personId: payload.p, route: 'browser', status: { in: ['running', 'waiting'] } }, data: { browserUsedAt: now } });
   return looked.ok ? { ok: true, mode: payload.m } : looked;
 }
 

@@ -299,11 +299,11 @@ async function writeOnce(botId: string, final: boolean): Promise<boolean> {
   if (row.controlState === 'fencing' || row.controlState === 'returning') return false;
   const [bot, holding] = await Promise.all([
     prisma.bot.findUnique({ where: { id: botId }, select: { name: true } }),
-    prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: jobSelect }),
+    prisma.computerJob.findFirst({ where: { botId, route: { not: 'browser' }, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: jobSelect }),
   ]);
   // Nobody holds the machine: only the clean-up that closes the last job out writes then (it is already on the machine)
   if (!holding && !final) return false;
-  const last = holding ? null : await prisma.computerJob.findFirst({ where: { botId, endedAt: { not: null } }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], select: jobSelect });
+  const last = holding ? null : await prisma.computerJob.findFirst({ where: { botId, route: { not: 'browser' }, endedAt: { not: null } }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], select: jobSelect });
   const status = homeStatusOf({ name: bot?.name ?? null, holding, last });
   // The take-over fence may have started while the rows were read (it waits for a write that runs at most so long): a command begun now would overlap its tries
   if (held.has(botId)) return false;

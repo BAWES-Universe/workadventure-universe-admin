@@ -70,12 +70,12 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
   const [liveRows, endedRows, computer] = await prisma.$transaction(
     [
       prisma.computerJob.findMany({
-        where: { botId, personId, status: { in: LIVE } },
+        where: { botId, personId, status: { in: LIVE }, route: { not: 'browser' } },
         orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
         select: { id: true, continues: PREVIOUS_ATTEMPT, title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true },
       }),
       prisma.computerJob.findMany({
-        where: { botId, personId, status: { in: ['done', 'failed', 'stopped'] }, endedAt: { gte: new Date(now.getTime() - JOBS_NOW_ENDED_WITHIN_MS) } },
+        where: { botId, personId, route: { not: 'browser' }, status: { in: ['done', 'failed', 'stopped'] }, endedAt: { gte: new Date(now.getTime() - JOBS_NOW_ENDED_WITHIN_MS) } },
         orderBy: [{ endedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
         take: JOBS_NOW_ENDED_MAX,
         select: {

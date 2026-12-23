@@ -102,6 +102,11 @@ describe('opening and checking a socket', () => {
     expect(lib.openScreen).toHaveBeenLastCalledWith('t', expect.any(Date), 'abc-0');
     await checkRoute(call('/x', { ticket: 't', socket: 'abc-0' }, TOKEN));
     expect(lib.checkScreen).toHaveBeenLastCalledWith('t', expect.any(Date), 'abc-0');
+    // That the person used the keyboard or the pointer is passed on only when it was said so, exactly
+    await checkRoute(call('/x', { ticket: 't', socket: 'abc-0', used: true }, TOKEN));
+    expect(lib.checkScreen).toHaveBeenLastCalledWith('t', expect.any(Date), 'abc-0', true);
+    await checkRoute(call('/x', { ticket: 't', socket: 'abc-0', used: 'yes' }, TOKEN));
+    expect(lib.checkScreen).toHaveBeenLastCalledWith('t', expect.any(Date), 'abc-0');
     for (const bad of ['', 'x'.repeat(65), 7, null, {}]) {
       await openRoute(call('/x', { ticket: 't', socket: bad }, TOKEN));
       expect(lib.openScreen).toHaveBeenLastCalledWith('t', expect.any(Date), undefined);

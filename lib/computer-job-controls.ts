@@ -50,7 +50,8 @@ export const pauseEventId = (jobId: string, n: number): string => `computer:${jo
 
 /** The job on this Brick, or null. */
 async function jobOnBrick(botId: string, jobId: string) {
-  return prisma.computerJob.findFirst({ where: { id: jobId, botId }, select: { id: true, botId: true, status: true, queuedFor: true, pauses: true, stepDone: true } });
+  // The owner's own open browser is closed by handing it back (or by Stop), never paused, moved or cancelled as a job
+  return prisma.computerJob.findFirst({ where: { id: jobId, botId, route: { not: 'browser' } }, select: { id: true, botId: true, status: true, queuedFor: true, pauses: true, stepDone: true } });
 }
 
 /** The highest rank in the Brick's line now (0 when nobody is ahead). */
@@ -251,6 +252,8 @@ export async function decidePauseIn(tx: Prisma.TransactionClient, jobId: string,
   if (!row) return { kind: 'not_found' };
   if (isOver(row.status)) return { kind: 'over' };
   if (options.ownerEpoch !== undefined && row.ownerEpoch !== options.ownerEpoch) return { kind: 'superseded' };
+  // The owner's own open browser is never paused: a month or a limit that refuses it ends it (there is nothing to carry on)
+  if ((await tx.computerJob.count({ where: { id: jobId, route: 'browser' } })) > 0) return { kind: 'taken_over' };
   if (options.controlGeneration !== undefined && row.controlGeneration !== options.controlGeneration) return { kind: 'changed' };
   if (row.status === 'queued') {
     if (options.heldOnly) return { kind: 'already' };
