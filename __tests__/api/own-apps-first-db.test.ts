@@ -111,6 +111,38 @@ run('a person’s own copy of an App comes first, in a real database', () => {
       expect(later.tools[0]).toMatchObject({ heading: 'deletesOrSends' });
     });
 
+    /** An App connected before the release, with its tools as they were confirmed then. */
+    async function connectedBeforeRelease(tools: { name: string; heading: string; suggestedHeading?: string; suggestionSource?: string }[]) {
+      const serverId = await ownApp();
+      const { connectionId } = await prisma.botMcpServer.findUniqueOrThrow({ where: { id: serverId } });
+      await prisma.$executeRaw`INSERT INTO app_address_approvals (id, connection_id, approval, approved_at)
+        VALUES (${'before:' + connectionId}, ${connectionId}, '{"legacy":true}'::jsonb, now())`;
+      await prisma.botMcpServer.update({ where: { id: serverId }, data: { legacyText: false } });
+      for (const entry of tools) await prisma.botMcpTool.create({ data: { serverId, fingerprint: `old-${entry.name}`, confirmedById: sara, confirmedAt: new Date(), ...entry } });
+      return serverId;
+    }
+
+    it('asks again at that first read for a tool the App now labels as riskier than what was confirmed, and keeps a choice made over the same label', async () => {
+      const serverId = await connectedBeforeRelease([
+        { name: 'notes', heading: 'looksUp' },
+        { name: 'archive', heading: 'looksUp', suggestedHeading: 'deletesOrSends', suggestionSource: 'server' },
+      ]);
+      const first = await syncCatalog(saraBrick, serverId, { tools: [tool('notes', 'new-notes', 'deletesOrSends'), tool('archive', 'new-archive', 'deletesOrSends')] });
+      const tools = Object.fromEntries(first.tools.map((entry) => [entry.name, entry]));
+      expect(tools.notes).toMatchObject({ heading: 'deletesOrSends', suggestedHeading: 'deletesOrSends' });
+      expect(tools.archive).toMatchObject({ heading: 'looksUp', confirmedBy: { name: 'sara' } });
+    });
+
+    it('is not used up by a list read the old way, and a job shared with others follows its tool', async () => {
+      const serverId = await connectedBeforeRelease([{ name: 'notes', heading: 'looksUp' }]);
+      await prisma.appShare.create({ data: { serverId, usesPerDayEveryone: 5, usesPerDayPerson: 2, jobs: { create: { toolName: 'notes', fingerprint: 'old-notes', inputs: [] } } } });
+      // A bot server from before the release saves the list it read itself: nothing changed
+      await syncCatalog(saraBrick, serverId, { tools: [tool('notes', 'old-notes')] });
+      const first = await syncCatalog(saraBrick, serverId, { tools: [tool('notes', 'new-notes')] });
+      expect(first.tools[0]).toMatchObject({ heading: 'looksUp', confirmedBy: { name: 'sara' } });
+      expect(await prisma.appShareJob.findFirstOrThrow({ where: { share: { serverId } } })).toMatchObject({ fingerprint: 'new-notes' });
+    });
+
     it('never touches what a person decided: a tool they moved keeps their heading through later reads', async () => {
       const serverId = await ownApp();
       const synced = await syncCatalog(saraBrick, serverId, { tools: [tool('crawl', 'f1', 'looksUp')] });

@@ -319,9 +319,21 @@ export interface CatalogResult extends ServerToolsJson {
  * list is cut; a bot server that does not say leaves it "not cut".
  */
 /**
+ * The App's own label is new and stricter than the heading the tool sits under (it now says it deletes or sends, where the tool was
+ * confirmed as looking up). A label the tool already carried when a person decided is not new: what they chose over it stands.
+ */
+function relabelled(before: { heading: string | null; suggestedHeading: string | null; suggestionSource: string | null }, now: { suggestedHeading: Heading | null; suggestionSource: string | null }): boolean {
+  if (now.suggestionSource !== 'server' || !now.suggestedHeading) return false;
+  if (before.suggestionSource === 'server' && before.suggestedHeading === now.suggestedHeading) return false;
+  const sits = (before.heading ?? before.suggestedHeading) as Heading | null;
+  return !!sits && HEADINGS.indexOf(now.suggestedHeading) > HEADINGS.indexOf(sits);
+}
+
+/**
  * Orbit now connects to an added App itself, and the bot server fingerprints it without its address, account or headers: every
  * fingerprint of an App that was already connected changes once though nothing about the App did. True for the first list saved that
- * way for such an App, when a tool with the same name, title and description keeps what was decided about it.
+ * way for such an App, when a tool with the same name, title and description keeps what was decided about it (but see `relabelled`).
+ * Call it only for a list where no known tool kept its fingerprint: a bot server that still connects itself must not use this up.
  */
 async function firstListThroughOrbit(tx: Prisma.TransactionClient, server: ServerRow): Promise<boolean> {
   if (!usesOrbit(server as unknown as Parameters<typeof usesOrbit>[0])) return false;
@@ -348,7 +360,9 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
     // On the person's own App a tool Universe confirmed (no person) keeps following the bot server's suggestion, so it is sorted again when a
     // suggestion comes later (lib/app-own-tools.ts); one a person confirmed or moved keeps what they decided
     const universeSorts = await universeSortsTools(serverId, tx);
-    const carried = await firstListThroughOrbit(tx, server);
+    // Read through Orbit, no tool keeps the fingerprint it had: a list that keeps one was read the old way, or is an ordinary change
+    const refingerprintedAll = body.tools.every((tool) => byName.get(tool.name)?.fingerprint !== tool.fingerprint);
+    const carried = refingerprintedAll && (await firstListThroughOrbit(tx, server));
     const added: string[] = [];
     const changed: string[] = [];
     // Any tool whose fingerprint is different, confirmed or not: a list a person opened before it changed is out of date
@@ -361,7 +375,7 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
       };
       const suggestion = { suggestedHeading: tool.suggestedHeading ?? null, suggestionSource: tool.suggestionSource ?? null };
       const before = byName.get(tool.name);
-      const same = !!before && (before.fingerprint === tool.fingerprint || (carried && before.title === shown.title && before.description === shown.description));
+      const same = !!before && (before.fingerprint === tool.fingerprint || (carried && before.title === shown.title && before.description === shown.description && !relabelled(before, suggestion)));
       if (!before) {
         await tx.botMcpTool.create({ data: { serverId, name: tool.name, fingerprint: tool.fingerprint, ...shown, ...suggestion } });
         added.push(tool.name);
@@ -385,7 +399,11 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
       } else {
         // Carried over: the new fingerprint is kept, and a list opened before it is out of date
         const refingerprinted = before.fingerprint !== tool.fingerprint;
-        if (refingerprinted) reworded = true;
+        if (refingerprinted) {
+          reworded = true;
+          // A job shared with other people is tied to the fingerprint it was picked with: it follows the same tool
+          await tx.appShareJob.updateMany({ where: { share: { serverId }, toolName: tool.name, fingerprint: before.fingerprint }, data: { fingerprint: tool.fingerprint } });
+        }
         // Same tool: its words may be shown a little differently, but nothing a person decided moves. A suggestion only
         // follows the server while nobody has confirmed the tool; when it is what Confirm would use (no heading chosen), a
         // page that showed the old one is out of date
