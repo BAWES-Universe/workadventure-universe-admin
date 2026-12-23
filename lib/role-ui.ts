@@ -244,6 +244,7 @@ const SHORT: Record<PermissionKey, string> = {
   SUMMON_BOTS: 'summon Bricks',
   BOTS_CHANGE_THINGS: 'create and edit in Apps',
   BOTS_DELETE_OR_SEND: 'delete and send in Apps',
+  SEE_VISITORS: 'see visitors',
   ADMINISTRATOR: 'administrator',
 };
 

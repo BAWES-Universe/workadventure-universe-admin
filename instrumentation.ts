@@ -54,6 +54,14 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Visit records older than the time a super admin set are deleted by this timer (lib/visit-retention.ts). With no time set, which is
+    // how every server starts, it deletes nothing. A failure here never takes the server down.
+    try {
+      const { startVisitRetentionSweep } = await import("./lib/visit-retention");
+      startVisitRetentionSweep();
+    } catch (error) {
+      console.error("[Visits] Could not start the clean-up:", error instanceof Error ? error.message : "unknown");
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");

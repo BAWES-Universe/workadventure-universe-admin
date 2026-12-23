@@ -31,7 +31,8 @@ export const EVERYONE_POSITION = 0;
 
 /**
  * What the built-in Editor starts with: what the `editor` tag allows today (world, rooms, maps, bots), plus both
- * permissions to have bots change things and delete or send (#737), as Editors already manage bots.
+ * permissions to have bots change things and delete or send (#737), as Editors already manage bots, and See visitors,
+ * as Editors already saw who came to their worlds.
  */
 export const EDITOR_DEFAULT_PERMISSIONS = combine(
   flag('MANAGE_WORLDS'),
@@ -40,6 +41,7 @@ export const EDITOR_DEFAULT_PERMISSIONS = combine(
   flag('MANAGE_BOTS'),
   flag('BOTS_CHANGE_THINGS'),
   flag('BOTS_DELETE_OR_SEND'),
+  flag('SEE_VISITORS'),
 );
 
 /** What the built-in Member starts with (#737): have bots change things, not delete or send. */

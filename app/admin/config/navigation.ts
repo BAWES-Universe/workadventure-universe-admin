@@ -17,6 +17,7 @@ import {
   Sparkles,
   Github,
   Inbox,
+  History,
 } from 'lucide-react';
 import { LucideIcon } from 'lucide-react';
 import { Planet } from '@/app/admin/components/ds/planet-icon';
@@ -72,6 +73,8 @@ export const NAV_ITEMS: NavItem[] = [
   { href: '/admin/ai-providers/usage', label: 'AI usage', icon: BarChart3, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/bots/database', label: 'Brick database', icon: Database, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/bots/mcp-servers', label: 'Apps', icon: Server, requiresSuperAdmin: true, group: 'admin' },
+  // How long Orbit keeps who visited which room
+  { href: '/admin/visit-records', label: 'Visit records', icon: History, requiresSuperAdmin: true, group: 'admin' },
   // The one-time setup of Universe's GitHub App (game #2041): done once and forgotten, so it is only in the menu, never on home
   { href: '/admin/github-app', label: 'GitHub for Universe', icon: Github, requiresSuperAdmin: true, group: 'admin' },
 ];

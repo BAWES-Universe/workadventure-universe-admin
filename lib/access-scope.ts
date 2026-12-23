@@ -4,6 +4,10 @@ import { validateAdminToken } from '@/lib/auth';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { canManageThisBot } from '@/lib/bot-permissions';
 import { isBrick, ownsBrick } from '@/lib/brick';
+import { has } from '@/lib/permissions';
+import { accessFor, allows } from '@/lib/role-access';
+import { permissionsForWorld } from '@/lib/roles';
+import { canSeeRoom, canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 
 /**
  * Who is making a request to the admin API.
@@ -44,37 +48,6 @@ export function viewerUserId(viewer: Viewer | null): string | null {
   return viewer?.kind === 'user' ? viewer.user.id : null;
 }
 
-/** A universe is managed by its owner. */
-export async function canManageUniverse(userId: string, universeId: string): Promise<boolean> {
-  const universe = await prisma.universe.findUnique({
-    where: { id: universeId },
-    select: { ownerId: true },
-  });
-  return !!universe && universe.ownerId === userId;
-}
-
-/**
- * A world is managed by the owner of its universe, or by a world member
- * tagged `admin` or `editor`.
- */
-export async function canManageWorld(userId: string, worldId: string): Promise<boolean> {
-  const world = await prisma.world.findUnique({
-    where: { id: worldId },
-    select: { universe: { select: { ownerId: true } } },
-  });
-  if (!world) return false;
-  if (world.universe.ownerId === userId) return true;
-
-  const member = await prisma.worldMember.findFirst({
-    where: {
-      worldId,
-      userId,
-      tags: { hasSome: ['admin', 'editor'] },
-    },
-  });
-  return !!member;
-}
-
 /**
  * A world's members are managed by the owner of its universe, or by a world member tagged `admin` (the same rule
  * the members routes apply).
@@ -89,25 +62,6 @@ export async function canManageWorldMembers(userId: string, worldId: string): Pr
 
   const member = await prisma.worldMember.findFirst({
     where: { worldId, userId, tags: { has: 'admin' } },
-  });
-  return !!member;
-}
-
-/**
- * A room is managed by the owner of its universe, or by a world member tagged `admin` or `editor`. This is not the
- * Manage bots permission: who sees visitor details does not change with it.
- */
-export async function canManageRoom(userId: string, roomId: string): Promise<boolean> {
-  const room = await prisma.room.findUnique({
-    where: { id: roomId },
-    select: { worldId: true, world: { select: { universe: { select: { ownerId: true } } } } },
-  });
-  if (!room) return false;
-  if (room.world.universe.ownerId === userId) return true;
-
-  const member = await prisma.worldMember.findFirst({
-    where: { worldId: room.worldId, userId, tags: { hasSome: ['admin', 'editor'] } },
-    select: { id: true },
   });
   return !!member;
 }
@@ -129,6 +83,61 @@ export type AccessScope =
   | { worldId: string }
   | { roomId: string };
 
+type ScopeUser = Pick<SessionUser, 'id' | 'isSuperAdmin'>;
+
+/** Their roles in this world carry See visitors, and they may see the world at all. */
+async function seesVisitorsIn(
+  user: ScopeUser,
+  world: { id: string; universeId: string; isPublic: boolean; universe: { isPublic: boolean; ownerId: string } },
+): Promise<{ permitted: boolean; member: boolean }> {
+  const member = await prisma.worldMember.findUnique({
+    where: { userId_worldId: { userId: user.id, worldId: world.id } },
+    select: { tags: true },
+  });
+  const permissions = await permissionsForWorld({
+    userId: user.id,
+    worldId: world.id,
+    universeId: world.universeId,
+    worldTags: member?.tags ?? [],
+  });
+  return { permitted: has(permissions, 'SEE_VISITORS'), member: !!member };
+}
+
+/**
+ * Who may see who visited a place: the universe's owner, and anyone whose roles there have See visitors. A universe's
+ * visitors come from every world, so the universe page asks for it in every world. A permission somebody holds only
+ * through Everyone counts only where they may see the place at all.
+ */
+export async function canSeeVisitors(user: ScopeUser, scope: AccessScope): Promise<boolean> {
+  const WORLD = { id: true, universeId: true, isPublic: true, universe: { select: { isPublic: true, ownerId: true } } } as const;
+  if ('universeId' in scope) {
+    const universe = await prisma.universe.findUnique({
+      where: { id: scope.universeId },
+      select: { ownerId: true, isPublic: true },
+    });
+    if (!universe) return false;
+    if (universe.ownerId === user.id) return true;
+    const access = await accessFor(prisma, scope.universeId, user);
+    if (!access || !allows(access, 'SEE_VISITORS', { allWorlds: true })) return false;
+    return canSeeUniverse(universe, user, access.inUniverse);
+  }
+  if ('worldId' in scope) {
+    const world = await prisma.world.findUnique({ where: { id: scope.worldId }, select: WORLD });
+    if (!world) return false;
+    if (world.universe.ownerId === user.id) return true;
+    const { permitted, member } = await seesVisitorsIn(user, world);
+    return permitted && canSeeWorld(world, user, new Set(member ? [world.id] : []));
+  }
+  const room = await prisma.room.findUnique({
+    where: { id: scope.roomId },
+    select: { isPublic: true, world: { select: WORLD } },
+  });
+  if (!room) return false;
+  if (room.world.universe.ownerId === user.id) return true;
+  const { permitted, member } = await seesVisitorsIn(user, room.world);
+  return permitted && canSeeRoom(room, user, new Set(member ? [room.world.id] : []));
+}
+
 /**
  * How much per-visitor detail a viewer may see in room access records:
  * - `full`: everything, including email and IP address (privileged viewers).
@@ -142,18 +151,8 @@ export async function accessDetailFor(
   scope: AccessScope | null,
 ): Promise<AccessDetail> {
   if (isPrivileged(viewer)) return 'full';
-  const userId = viewerUserId(viewer);
-  if (!userId || !scope) return 'minimal';
-
-  let manages = false;
-  if ('universeId' in scope) {
-    manages = await canManageUniverse(userId, scope.universeId);
-  } else if ('worldId' in scope) {
-    manages = await canManageWorld(userId, scope.worldId);
-  } else {
-    manages = await canManageRoom(userId, scope.roomId);
-  }
-  return manages ? 'manager' : 'minimal';
+  if (viewer?.kind !== 'user' || !scope) return 'minimal';
+  return (await canSeeVisitors(viewer.user, scope)) ? 'manager' : 'minimal';
 }
 
 /**
