@@ -360,7 +360,7 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
   // Two accounts' rows are never made one: each keeps its own, the older as history
   const apart = !sameAccount(theirs, kept);
   if (apart || (newer.memories !== null && older.memories !== null)) {
-    const history = (apart ? apartIdOf(userUuid) : earlierIdOf(userUuid))!;
+    const history = (apart ? apartIdOf(userUuid, older.userId!) : earlierIdOf(userUuid))!;
     const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
     const setAside = taken ? `${history}-${older.id}` : history;
     // The older one first: it may be the one that holds the id in use
@@ -453,8 +453,8 @@ export async function adoptEmailRows(botId: string): Promise<Map<number, number>
       if (aside?.from !== sentAs) {
         // Where the saved id is another account's, these Forgets never reach it: they wait apart, and no bot server hears them
         const holder = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { userId: true } });
-        if (holder && !sameAccount({ userId: owner }, holder)) {
-          const apart = apartIdOf(userUuid)!;
+        if (owner && holder && !sameAccount({ userId: owner }, holder)) {
+          const apart = apartIdOf(userUuid, owner)!;
           await moveItemForgets(tx, botId, sentAs, apart, false);
           await stripForgotten(tx, botId, apart, { userUuid: apart, userId: owner });
         } else {

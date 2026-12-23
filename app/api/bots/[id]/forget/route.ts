@@ -71,8 +71,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const into = folded.get(person.id);
     const holds = !still && into !== undefined ? await prisma.botsMemory.findFirst({ where: { id: into }, select: { userUuid: true, userId: true } }) : null;
     const pickedAs = still?.userUuid ?? holds?.userUuid ?? person.userUuid;
-    // Folded into an account's row: the person picked is that account's
-    const pickedUserId = holds?.userId ?? person.userId;
+    // Moved onto an account, or folded into an account's row: the person picked is that account's
+    const pickedUserId = still?.userId ?? holds?.userId ?? person.userId;
     const who = storedPlayerId(currentIdOf(pickedAs));
     const history = earlierIdOf(who);
     const account = pickedUserId ? await prisma.user.findUnique({ where: { id: pickedUserId }, select: { email: true, uuid: true } }) : null;

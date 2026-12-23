@@ -114,11 +114,13 @@ WHERE k."id" = p."kept" AND m."id" = p."late";
 DELETE FROM "bots_memory" m USING "bot_memory_pairs" p WHERE m."id" = p."late";
 DROP TABLE "bot_memory_pairs";
 
--- Two accounts that had one address: where each has a row, the older is set aside under an "apart-" id. It takes the Forgets
+-- Two accounts that had one address: where each has a row, the older is set aside under an "apart-" id of its account. It takes the Forgets
 -- kept under the id it had with it, and nothing forgotten under the new id reaches it
 CREATE TEMPORARY TABLE "bot_memory_apart" AS
 SELECT CASE WHEN m."updated_at" > k."updated_at" THEN k."id" ELSE m."id" END AS "row_id", k."bot_id",
-  CASE WHEN m."updated_at" > k."updated_at" THEN e."id" ELSE e."email" END AS "from_id", e."apart_id",
+  CASE WHEN m."updated_at" > k."updated_at" THEN e."id" ELSE e."email" END AS "from_id",
+  -- One "apart-" id never serves two accounts: it ends in the account's own id
+  e."apart_id" || '-' || CASE WHEN m."updated_at" > k."updated_at" THEN k."user_id" ELSE COALESCE(m."user_id", e."user_id") END AS "apart_id",
   CASE WHEN m."updated_at" > k."updated_at" THEN k."user_id" ELSE COALESCE(m."user_id", e."user_id") END AS "user_id"
 FROM "bot_email_ids" e
 JOIN "bots_memory" m ON m."user_uuid" = e."email"
@@ -152,7 +154,7 @@ FROM "bot_email_ids" e WHERE m."user_uuid" = e."email";
 -- A thing forgotten stays forgotten: its Forget goes to the new id, the newer of the two where both have one. Where that id is
 -- now another account's, it goes to the "apart-" id instead, counted as dropped: it never reaches that account's memory
 INSERT INTO "bot_memory_item_forgets" AS t ("id", "bot_id", "user_uuid", "item_key", "kind", "created_at", "dropped_at")
-SELECT gen_random_uuid()::text, f."bot_id", CASE WHEN x."other" THEN e."apart_id" ELSE e."id" END, f."item_key", f."kind", f."created_at",
+SELECT gen_random_uuid()::text, f."bot_id", CASE WHEN x."other" THEN e."apart_id" || '-' || o."user_id" ELSE e."id" END, f."item_key", f."kind", f."created_at",
   CASE WHEN x."other" THEN COALESCE(f."dropped_at", f."created_at") ELSE f."dropped_at" END
 FROM "bot_memory_item_forgets" f
 JOIN "bot_email_ids" e ON f."user_uuid" = e."email"

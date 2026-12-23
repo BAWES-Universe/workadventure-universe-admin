@@ -125,7 +125,7 @@ run('bot rows without email ids', () => {
 
   it('never makes one row of two accounts’ rows', async () => {
     expect(await rows(`SELECT user_uuid, user_id, memories->>'n' AS n, emotions->>'mood' AS mood FROM bots_memory WHERE bot_id = 'b12' ORDER BY user_uuid`)).toEqual([
-      { user_uuid: `apart-${hex('ana@example.com')}`, user_id: 'u-bo', n: 'theirs', mood: null },
+      { user_uuid: `apart-${hex('ana@example.com')}-u-bo`, user_id: 'u-bo', n: 'theirs', mood: null },
       { user_uuid: ANA, user_id: 'u-ana', n: null, mood: '5' },
     ]);
   });
@@ -137,17 +137,17 @@ run('bot rows without email ids', () => {
   it('keeps each account’s Forgets with its own row when one is set aside', async () => {
     expect(await rows(`SELECT user_uuid, user_id FROM bots_memory WHERE bot_id = 'b15' ORDER BY user_id`)).toEqual([
       { user_uuid: ANA, user_id: 'u-ana' },
-      { user_uuid: `apart-${hex('ana@example.com')}`, user_id: 'u-bo' },
+      { user_uuid: `apart-${hex('ana@example.com')}-u-bo`, user_id: 'u-bo' },
     ]);
     expect(await rows(`SELECT user_uuid, item_key, dropped_at IS NOT NULL AS dropped FROM bot_memory_item_forgets WHERE bot_id = 'b15' ORDER BY item_key`)).toEqual([
-      { user_uuid: `apart-${hex('ana@example.com')}`, item_key: 'k3', dropped: true },
+      { user_uuid: `apart-${hex('ana@example.com')}-u-bo`, item_key: 'k3', dropped: true },
       { user_uuid: ANA, item_key: 'k4', dropped: false },
     ]);
   });
 
   it('keeps one person’s single Forget away from another account’s row when their own was removed', async () => {
     expect(await rows(`SELECT user_uuid, item_key, dropped_at IS NOT NULL AS dropped FROM bot_memory_item_forgets WHERE bot_id = 'b14'`)).toEqual([
-      { user_uuid: `apart-${hex('ana@example.com')}`, item_key: 'k9', dropped: true },
+      { user_uuid: `apart-${hex('ana@example.com')}-u-ana`, item_key: 'k9', dropped: true },
     ]);
   });
 

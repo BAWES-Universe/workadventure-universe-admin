@@ -599,7 +599,7 @@ run('what a bot remembers about a person (real database)', () => {
     await adoptEmailRows(melodyId);
     expect((await rows(melodyId, saved))?.userId).toBe(people.sara.id);
     expect((await rows(melodyId, saved))?.memories).toBeNull();
-    expect((await rows(melodyId, saved.replace('unverified-', 'apart-')))?.userId).toBe(people.omar.id);
+    expect((await rows(melodyId, `${saved.replace('unverified-', 'apart-')}-${people.omar.id}`))?.userId).toBe(people.omar.id);
   });
 
   const poll = async (saved = false) => {
@@ -644,7 +644,7 @@ run('what a bot remembers about a person (real database)', () => {
   it('keeps each account’s Forgets with its own row when one is set aside, and hands the set-aside one to no bot server', async () => {
     const email = `apart-${tag}@example.test`;
     const saved = storedPlayerId(email);
-    const apart = saved.replace('unverified-', 'apart-');
+    const apart = `${saved.replace('unverified-', 'apart-')}-${people.omar.id}`;
     const coffee = memoryItemKey('pref', null, COFFEE);
     const tea = 'f'.repeat(32);
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: memoryOf(), updatedAt: new Date('2026-12-01') } });
@@ -673,8 +673,8 @@ run('what a bot remembers about a person (real database)', () => {
     const answer = await managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: late.id }), params(melodyId));
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
     expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
-    expect((await prisma.botsMemory.findMany({ where: { botId: melodyId, OR: [{ userUuid: email }, { userUuid: saved }, { userUuid: saved.replace('unverified-', 'apart-') }] } })).map((one) => one.id)).toEqual([other.id]);
-    expect(await noticed()).toEqual([saved.replace('unverified-', 'apart-')]);
+    expect((await prisma.botsMemory.findMany({ where: { botId: melodyId, OR: [{ userUuid: email }, { userUuid: saved }, { userUuid: { startsWith: saved.replace('unverified-', 'apart-') } }] } })).map((one) => one.id)).toEqual([other.id]);
+    expect(await noticed()).toEqual([`${saved.replace('unverified-', 'apart-')}-${people.sara.id}`]);
   });
 
   it('keeps one account’s single Forgets from the other’s row when a waiting Forget removed its own', async () => {
@@ -686,7 +686,7 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
     await adoptEmailRows(melodyId);
     expect(JSON.stringify((await rows(melodyId, saved))?.memories)).toContain(COFFEE);
-    expect(await prisma.botMemoryItemForget.findMany({ where: { botId: melodyId }, select: { userUuid: true, droppedAt: true } })).toEqual([{ userUuid: saved.replace('unverified-', 'apart-'), droppedAt: expect.any(Date) }]);
+    expect(await prisma.botMemoryItemForget.findMany({ where: { botId: melodyId }, select: { userUuid: true, droppedAt: true } })).toEqual([{ userUuid: `${saved.replace('unverified-', 'apart-')}-${people.sara.id}`, droppedAt: expect.any(Date) }]);
   });
 
   it('keeps one account’s single Forgets from the other’s row when it has no row under the address', async () => {
@@ -706,7 +706,7 @@ run('what a bot remembers about a person (real database)', () => {
     const late = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf({ name: 'Later' }), updatedAt: new Date('2026-12-02') } });
     await adoptEmailRows(melodyId);
     expect(await prisma.botsMemory.findUnique({ where: { id: late.id }, select: { userId: true, userUuid: true } })).toEqual({ userId: people.sara.id, userUuid: saved });
-    expect((await rows(melodyId, saved.replace('unverified-', 'apart-')))?.userId).toBe(people.omar.id);
+    expect((await rows(melodyId, `${saved.replace('unverified-', 'apart-')}-${people.omar.id}`))?.userId).toBe(people.omar.id);
   });
 
   it('a manager’s Forget of a row that folds into its account’s row forgets that row', async () => {
@@ -721,6 +721,37 @@ run('what a bot remembers about a person (real database)', () => {
       await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
       expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
       expect(await prisma.botsMemory.count({ where: { botId: melodyId, userUuid: { in: [own, saved] } } })).toBe(0);
+    } finally {
+      await prisma.user.delete({ where: { id: user.id } });
+    }
+  });
+
+  it('keeps Forgets waiting apart away from another account’s row that is set aside later', async () => {
+    const email = `sara-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    await prisma.botMemoryItemForget.create({ data: { botId: melodyId, userUuid: email, itemKey: memoryItemKey('pref', null, COFFEE), kind: 'pref' } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: memoryOf(), updatedAt: new Date('2026-12-01') } });
+    await adoptEmailRows(melodyId);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, userId: people.sara.id, isGuest: false, memories: memoryOf(), updatedAt: new Date('2026-12-02') } });
+    await adoptEmailRows(melodyId);
+    const omars = await prisma.botsMemory.findFirst({ where: { botId: melodyId, userId: people.omar.id, userUuid: { startsWith: saved.replace('unverified-', 'apart-') } } });
+    expect(JSON.stringify(omars?.memories)).toContain(COFFEE);
+  });
+
+  it('a manager’s Forget of a row that the move puts on an account takes that account’s files and older row too', async () => {
+    const own = `moved-${tag}@example.test`;
+    const saved = storedPlayerId(own);
+    const user = await prisma.user.create({ data: { uuid: own, email: `moved-new-${tag}@example.test`, name: 'moved' } });
+    try {
+      const late = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: own, memories: memoryOf() } });
+      await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved.replace('unverified-', 'earlier-'), userId: user.id, isGuest: false, memories: memoryOf() } });
+      await prisma.botFile.create({ data: { botId: melodyId, number: 9777, source: 'sent', kind: 'file', name: 'mine.txt', chatKind: 'nearby', chatRef: 'room', personRef: saved, ownerId: user.id, seenBy: [saved] } });
+      await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: true } });
+      const answer = await managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: late.id }), params(melodyId));
+      await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
+      expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
+      expect(await prisma.botFile.count({ where: { botId: melodyId, number: 9777 } })).toBe(0);
+      expect(await prisma.botsMemory.count({ where: { botId: melodyId, userId: user.id } })).toBe(0);
     } finally {
       await prisma.user.delete({ where: { id: user.id } });
     }
