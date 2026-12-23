@@ -6,6 +6,8 @@ import { prisma } from '@/lib/db';
 import { issueDetail, listIssues, moveIssue } from '@/lib/issues';
 import { pauseCodeJobs, resumeCodeJobs } from '@/lib/workbench/state';
 import { prismaDecisionStore } from '@/lib/decisions/store-prisma';
+import { VOICE_CAUSES } from '@/lib/decisions/voice';
+import { issueWords } from '@/lib/issue-words';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -193,7 +195,7 @@ run('page and voice checks on the Issues page', () => {
     await job('gave-up', 'failed');
     const settled = await job('not-handed-on', 'queued');
     await prisma.decisionJob.update({ where: { id: settled.id }, data: { verdict: { kind: 'eligible' } } });
-    for (const reason of ['timeout', 'no_live_route', 'uncertain']) await prisma.voiceDecisionLog.create({ data: { outcome: 'review', reason, latencyMs: 5 } });
+    for (const reason of ['timeout', 'no_live_route', 'uncertain', 'no_credit']) await prisma.voiceDecisionLog.create({ data: { outcome: 'review', reason, latencyMs: 5 } });
   });
 
   afterAll(async () => {
@@ -217,7 +219,7 @@ run('page and voice checks on the Issues page', () => {
     expect(of('pages.unsaved')).toMatchObject({ times: 1 });
     expect(of('pages.no_answer')).toBeUndefined();
     expect(of('voice.timeout')).toMatchObject({ times: 1 });
-    expect(list.issues.filter((issue) => issue.source === 'voice')).toHaveLength(1);
+    expect(list.issues.filter((issue) => issue.source === 'voice').map((issue) => issue.key).sort()).toEqual(['voice.no_credit', 'voice.timeout']);
     expect(JSON.stringify(list)).not.toMatch(/private collection|Noor|example\.com|company sent/);
     const detail = await issueDetail('pages.key_refused');
     expect(detail?.each).toEqual([expect.objectContaining({ label: 'discover-check' }), expect.objectContaining({ label: 'discover-check' })]);
@@ -262,6 +264,11 @@ run('page and voice checks on the Issues page', () => {
     await prisma.discoverCollection.update({ where: { id: collectionId }, data: { state: 'private' } });
     expect(await issueDetail('pages.month_used')).toBeNull();
     await prisma.appSetting.deleteMany({ where: { key: 'decision-blocked:discover-check' } });
+  });
+
+  it('has its own words for every cause the voice log names', () => {
+    const said = (code: string) => issueWords({ source: 'voice', code, people: null }).cause;
+    for (const code of VOICE_CAUSES) expect({ code, cause: said(code) }).not.toEqual({ code, cause: said('unavailable') });
   });
 
   it('drops a try the check got over, and one the monthly amount held back', async () => {

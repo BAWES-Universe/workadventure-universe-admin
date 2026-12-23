@@ -16,6 +16,7 @@ import { getCodeJobPause } from '@/lib/workbench/state';
 import { issueDraft } from '@/lib/issue-words';
 import { backupCards } from '@/lib/backup-view';
 import { JOB_SLOTS, spendBlockedKey } from '@/lib/decisions/types';
+import { VOICE_CAUSES } from '@/lib/decisions/voice';
 import { reportFailure } from '@/lib/report-failure';
 import { leavesByItself, type Issue, type IssueDetail, type IssueEffect, type IssueList, type IssueSource, type IssueState, type IssueTab } from '@/lib/issue-types';
 
@@ -373,12 +374,13 @@ async function pageGroups(now: Date): Promise<Group[]> {
 
 // --- voice checks: voice_decision_logs rows that could not decide. A route that is not set up, or changed mid-check, is not a failure ----
 
-export const VOICE_CAUSES = ['timeout', 'invalid_result', 'unavailable', 'uncalibrated', 'limit'];
+/** The causes the log names (lib/decisions/voice.ts). `unavailable` and `limit` are rows that saved no more than that. */
+const VOICE_LOGGED: string[] = [...VOICE_CAUSES, 'timeout', 'invalid_result', 'uncalibrated', 'unavailable', 'limit'];
 
 const voiceWhere = (now: Date) => ({ outcome: 'review', createdAt: { gte: since(now) } });
 
 async function voiceGroups(now: Date): Promise<Group[]> {
-  const rows = await prisma.voiceDecisionLog.groupBy({ by: ['reason'], where: { ...voiceWhere(now), reason: { in: VOICE_CAUSES } }, _count: { _all: true }, _max: { createdAt: true } });
+  const rows = await prisma.voiceDecisionLog.groupBy({ by: ['reason'], where: { ...voiceWhere(now), reason: { in: VOICE_LOGGED } }, _count: { _all: true }, _max: { createdAt: true } });
   return rows.map((row) => ({ source: 'voice', code: row.reason, scope: '', effect: 'unfinished', times: row._count._all, people: null, bricks: null, lastAt: row._max.createdAt ?? now }));
 }
 
