@@ -159,7 +159,7 @@ describe('saving a pick', () => {
     const mine = { ...deepseekKey, ownerId: 'khalid' };
     db.findUnique.mockResolvedValueOnce(mine).mockResolvedValueOnce({ ownerId: 'sara' });
     expect(await checkVisionPick(PICK, ctx({ actorId: 'khalid', mainRef: 'sara-key' }))).toBe(
-      'This bot runs on someone else’s key, so its images can’t go to your key. Move it to your key first.',
+      'This Brick runs on someone else’s key, so its images can’t go to your key. Move it to your key first.',
     );
     // On your own key, Universe AI or a server provider, your key is fine
     db.findUnique.mockResolvedValueOnce(mine).mockResolvedValueOnce({ ownerId: 'khalid' }).mockResolvedValue(mine);
@@ -175,7 +175,7 @@ describe('saving a pick', () => {
     expect(await checkVisionPick(PICK, ctx())).toBe('That key is down right now. Pick it again when it’s back.');
     db.findUnique.mockResolvedValue(deepseekKey);
     verdict.mockResolvedValue({ ok: false, reason: 'not-lent' });
-    expect(await checkVisionPick(PICK, ctx())).toBe('That key isn’t lent to this bot’s universe. Lend it from AI keys first.');
+    expect(await checkVisionPick(PICK, ctx())).toBe('That key isn’t lent to this Brick’s universe. Lend it from AI keys first.');
   });
 
   it('lets a save carry the pick the bot already has without asking about the key again', async () => {

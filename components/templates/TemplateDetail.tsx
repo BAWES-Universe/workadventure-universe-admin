@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { ArrowLeft, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -47,25 +47,28 @@ interface TemplateDetailProps {
   hideBackButton?: boolean;
 }
 
-function MapCardWithImage({ map, isSelected, onSelectMap }: { map: TemplateMap; isSelected: boolean; onSelectMap: (mapId: string, mapUrl: string) => void }) {
-  const [imageReady, setImageReady] = useState(false);
-  const [imageError, setImageError] = useState(false);
-  const imageRef = useRef<HTMLImageElement | null>(null);
+// The parent keys this preview by URL. A new image starts hidden and a failed load leaves it hidden.
+function MapPreview({ url, children }: { url: string; children: ReactNode }) {
+  const [ready, setReady] = useState(false);
 
-  // Reset states when previewImageUrl changes
   useEffect(() => {
-    setImageReady(false);
-    setImageError(false);
-    
-    // Check if image is already cached
-    if (map.previewImageUrl) {
-      const img = new Image();
-      img.onload = () => setImageReady(true);
-      img.onerror = () => setImageError(true);
-      img.src = map.previewImageUrl;
-    }
-  }, [map.previewImageUrl]);
+    const img = new Image();
+    img.onload = () => setReady(true);
+    img.src = url;
+    return () => {
+      img.onload = null;
+    };
+  }, [url]);
 
+  if (!ready) return null;
+  return (
+    <div className="relative h-44 w-full overflow-hidden border-b bg-muted">
+      {children}
+    </div>
+  );
+}
+
+function MapCardWithImage({ map, isSelected, onSelectMap }: { map: TemplateMap; isSelected: boolean; onSelectMap: (mapId: string, mapUrl: string) => void }) {
   const sizeText = map.sizeLabel ? `${map.sizeLabel.charAt(0).toUpperCase()}${map.sizeLabel.slice(1).toLowerCase()} size` : null;
 
   return (
@@ -75,18 +78,15 @@ function MapCardWithImage({ map, isSelected, onSelectMap }: { map: TemplateMap; 
         isSelected ? 'border-foreground/60 ring-1 ring-foreground/40' : 'hover:-translate-y-px hover:border-foreground/20',
       )}
     >
-      {/* Preview Image - only show container after image successfully loaded
-          If no previewImageUrl or image errors, nothing renders (no grey area) */}
-      {map.previewImageUrl && imageReady && !imageError && (
-        <div className="relative h-44 w-full overflow-hidden border-b bg-muted">
+      {map.previewImageUrl && (
+        <MapPreview key={map.previewImageUrl} url={map.previewImageUrl}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            ref={imageRef}
             src={map.previewImageUrl}
             alt=""
             className="h-full w-full object-cover"
           />
-        </div>
+        </MapPreview>
       )}
 
       <div className="grid gap-3 p-4">

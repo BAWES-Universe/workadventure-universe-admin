@@ -525,7 +525,7 @@ export function TemplatesTab() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete template</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete "{deleteTemplate?.name}"? This action cannot be undone.
+              Are you sure you want to delete &quot;{deleteTemplate?.name}&quot;? This action cannot be undone.
               {deleteTemplate && deleteTemplate._count.maps > 0 && (
                 <span className="block mt-2 text-destructive">
                   This template has {deleteTemplate._count.maps} map(s) and cannot be deleted.

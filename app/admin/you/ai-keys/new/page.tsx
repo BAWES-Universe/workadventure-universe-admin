@@ -336,7 +336,7 @@ export default function AddAiKeyPage() {
   return (
     <div className="grid gap-6" data-testid="add-ai-key-page">
       <PageHeader icon={<KeyRound size={30} aria-hidden="true" />} title="Add a key">
-        <p className="max-w-[60ch] text-[15px] text-muted-foreground">Your own AI, hosted or on your own computer. Only you can put a bot on it.</p>
+        <p className="max-w-[60ch] text-[15px] text-muted-foreground">Your own AI, hosted or on your own computer. Only you can put a Brick on it.</p>
       </PageHeader>
 
       {step === 'pick' || !info ? (
@@ -378,7 +378,7 @@ export default function AddAiKeyPage() {
             </div>}
             {voice.length > 0 && <div className="grid gap-2" data-testid="kinds-voice">
               <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">For voice, with an API key</h3>
-              <p className={FIELD_HINT} data-testid="voice-one-key-hint">A company that listens and speaks needs one key for a bot’s whole voice. You can also mix: one company listens, another speaks.</p>
+              <p className={FIELD_HINT} data-testid="voice-one-key-hint">A company that listens and speaks needs one key for a Brick’s whole voice. You can also mix: one company listens, another speaks.</p>
               {voice.map((entry) => (
                 <KindCard key={entry.kind} info={entry} picked={voiceAdapter === entry.kind} onPick={() => pickVoice(entry.kind)} />
               ))}
@@ -444,7 +444,7 @@ export default function AddAiKeyPage() {
                   />
                 ))}
               </div>
-              <p className={FIELD_HINT}>{account?.regionHint ?? (account?.regions ? `Where ${info.label} runs your voice. Pick one near the people talking with your bots.` : 'A key only works in the region it was made in.')}</p>
+              <p className={FIELD_HINT}>{account?.regionHint ?? (account?.regions ? `Where ${info.label} runs your voice. Pick one near the people talking with your Bricks.` : 'A key only works in the region it was made in.')}</p>
             </Part>
           )}
 
@@ -563,13 +563,13 @@ export default function AddAiKeyPage() {
                     <Check size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-[#4ade80]" />
                     <span>
                       {splits
-                        ? `${ownSpeech ? 'This server listens and speaks' : 'This key listens and speaks'}, so it’s all a bot needs. On a bot’s Voice row you can still split: listen with one company, speak with another.`
+                        ? `${ownSpeech ? 'This server listens and speaks' : 'This key listens and speaks'}, so it’s all a Brick needs. On a Brick’s Voice row you can still split: listen with one company, speak with another.`
                         : // A talking model can't be split (lib/bot-voice.ts profileProblem): a bot names it for both jobs
-                          'This key talks live, so it’s all a bot needs. A bot on it listens and speaks with the same model.'}
+                          'This key talks live, so it’s all a Brick needs. A Brick on it listens and speaks with the same model.'}
                     </span>
                   </p>
                 )}
-                {unsure.length === 0 && <p className={FIELD_HINT}>Nothing to pick here. Each bot picks one of these on its own page. When you lend the key, you can limit which ones bots there may use.</p>}
+                {unsure.length === 0 && <p className={FIELD_HINT}>Nothing to pick here. Each Brick picks one of these on its own page. When you lend the key, you can limit which ones Bricks there may use.</p>}
                 {VOICE_JOB_TITLES.map(({ kind: job, title }) => {
                   const list = picked.filter((entry) => entry.kind === job);
                   return (
@@ -586,7 +586,7 @@ export default function AddAiKeyPage() {
                         </ul>
                         {ownSpeech && job === 'speech' && (
                           <p className={FIELD_HINT} data-testid="own-speech-voices">
-                            {models.voices ? `${models.voices} voices from your server. Each bot picks one on its Voice row.` : 'Your server doesn’t list its voices. Each bot types its voice’s name on its Voice row.'}
+                            {models.voices ? `${models.voices} voices from your server. Each Brick picks one on its Voice row.` : 'Your server doesn’t list its voices. Each Brick types its voice’s name on its Voice row.'}
                           </p>
                         )}
                       </div>
@@ -596,7 +596,7 @@ export default function AddAiKeyPage() {
                 {unsure.length > 0 && (
                   <div className="grid gap-1.5" data-testid="own-speech-unsure">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Listens or speaks?</h3>
-                    <p className={FIELD_HINT}>Your server lists these models without saying what they do. Pick for each one; bots pick between them later.</p>
+                    <p className={FIELD_HINT}>Your server lists these models without saying what they do. Pick for each one; Bricks pick between them later.</p>
                     <ul className="m-0 grid list-none gap-0 rounded-2xl border border-foreground/10 p-0">
                       {unsure.map((id) => (
                         <li key={id} className="grid gap-2 border-t border-foreground/10 px-3 py-2 text-[15px] first:border-t-0 sm:flex sm:items-center" data-testid="unsure-row">
@@ -620,7 +620,7 @@ export default function AddAiKeyPage() {
             )}
             {models.status === 'ready' && (
               <>
-                <p className={FIELD_HINT}>Nothing to pick here. Each bot picks one of these on its own page. When you lend the key, you can limit which ones bots there may use.</p>
+                <p className={FIELD_HINT}>Nothing to pick here. Each Brick picks one of these on its own page. When you lend the key, you can limit which ones Bricks there may use.</p>
                 <ModelPicker models={models.models} facts={models.facts} mode="browse" label={`${info.label} models`} />
               </>
             )}
@@ -630,7 +630,7 @@ export default function AddAiKeyPage() {
             <div className="grid gap-1.5">
               <Label htmlFor="ai-key-name" className="sr-only">Name</Label>
               <Input id="ai-key-name" maxLength={60} value={name} onChange={(event) => setTypedName(event.target.value)} className="h-11 rounded-xl" />
-              <p className={FIELD_HINT}>{voiceInfo ? 'Shown here, and under Voice for the bots that use it.' : 'Shown here, and in Runs on for the bots that use it.'}</p>
+              <p className={FIELD_HINT}>{voiceInfo ? 'Shown here, and under Voice for the Bricks that use it.' : 'Shown here, and in Runs on for the Bricks that use it.'}</p>
             </div>
           </Part>
 
