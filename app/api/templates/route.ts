@@ -56,7 +56,7 @@ export async function GET(request: NextRequest) {
         // The first map's picture is the template's picture on its card
         maps: {
           where: { isActive: true },
-          orderBy: { order: 'asc' },
+          orderBy: [{ order: 'asc' }, { slug: 'asc' }],
           take: 1,
           select: { previewImageUrl: true },
         },

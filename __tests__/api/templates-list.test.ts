@@ -15,7 +15,7 @@ it('takes the picture from the first active map, or none', async () => {
   expect(body.templates.map((t: { previewImageUrl: string | null }) => t.previewImageUrl)).toEqual(['https://maps.example/a.jpg', null]);
   expect((prisma.roomTemplate.findMany as jest.Mock).mock.calls[0][0].include.maps).toEqual({
     where: { isActive: true },
-    orderBy: { order: 'asc' },
+    orderBy: [{ order: 'asc' }, { slug: 'asc' }],
     take: 1,
     select: { previewImageUrl: true },
   });

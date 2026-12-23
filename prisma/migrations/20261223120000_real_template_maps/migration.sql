@@ -14,6 +14,10 @@ WHERE "description" = 'Stage with audience seating and broadcast focus.'
   AND "map_url" = 'https://bawes-universe.github.io/universe-maps/universe-empty.tmj';
 
 -- 2. The new maps, for each template that exists. A map already there under the same name is left as it is.
+-- 3. The placeholders these replace leave the list, only in a template that just got new maps: running this again by
+-- hand does not switch off a placeholder that someone has switched back on. The rows stay, so rooms made from them
+-- still say which map they started from. A placeholder that a super admin pointed at another map stays listed.
+WITH added AS (
 INSERT INTO "room_template_maps"
   ("id", "template_id", "slug", "name", "description", "map_url", "preview_image_url", "size_label",
    "recommended_world_tags", "author_id", "order", "created_at", "updated_at")
@@ -42,14 +46,14 @@ FROM (VALUES
    'Medium', ARRAY[]::text[], 'author-universe-core', 1)
 ) AS m(template_slug, slug, name, description, map_path, picture, size_label, tags, author_id, position)
 JOIN "room_templates" t ON t."slug" = m.template_slug
-ON CONFLICT ("template_id", "slug") DO NOTHING;
-
--- 3. The placeholders these replace leave the list. The rows stay, so rooms made from them still say which map they
--- started from. A placeholder that a super admin pointed at another map is not one any more, and stays listed.
+ON CONFLICT ("template_id", "slug") DO NOTHING
+RETURNING "template_id"
+)
 UPDATE "room_template_maps" AS old
 SET "is_active" = false, "updated_at" = now()
 FROM "room_templates" t
 WHERE old."template_id" = t."id"
+  AND old."template_id" IN (SELECT "template_id" FROM added)
   AND old."map_url" = 'https://bawes-universe.github.io/universe-maps/universe-empty.tmj'
   AND (t."slug", old."slug") IN (
     ('work-room', 'standard'), ('work-room', 'support-desk'), ('social-room', 'lounge'), ('knowledge-room', 'classroom'));

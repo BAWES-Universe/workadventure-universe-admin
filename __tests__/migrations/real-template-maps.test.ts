@@ -6,6 +6,8 @@
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/migrations/real-template-maps.test.ts --runInBand
  */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createThrowaway, deploy, dropThrowaway, manifest, stage, type Throwaway } from '../helpers/migration-upgrade';
 
 const run = process.env.ROLES_DB_TEST === 'yes' && process.env.DATABASE_URL ? describe : describe.skip;
@@ -63,6 +65,13 @@ run('the template maps after the upgrade', () => {
 
   it('leaves a map a super admin changed as it was', async () => {
     expect(await map('w2')).toMatchObject({ is_active: true, map_url: `${MAPS}my-own.tmj`, preview_image_url: `${MAPS}my-own.png` });
+  });
+
+  it('leaves a placeholder switched back on when the SQL is run again by hand', async () => {
+    await (db as Throwaway).client.query(`UPDATE room_template_maps SET is_active = true WHERE id = 's'`);
+    await (db as Throwaway).client.query(readFileSync(join(process.cwd(), 'prisma/migrations', MIGRATION, 'migration.sql'), 'utf8'));
+    expect(await map('s')).toMatchObject({ is_active: true });
+    expect(await listed('social')).toEqual(['lantern-souk', 'lounge', 'tea-garden']);
   });
 
   it('adds nothing for a template that is not there', async () => {
