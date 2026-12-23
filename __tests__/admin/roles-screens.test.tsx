@@ -50,7 +50,7 @@ const role = (over: Partial<RoleRow> & Pick<RoleRow, 'id' | 'key' | 'name'>): Ro
 const EVERYONE_DEFAULT_PERMISSIONS = fromKeys(['CHAT_BOTS_NEARBY', 'DM_BOTS', 'SUMMON_BOTS']);
 
 const ROLES: RoleRow[] = [
-  role({ id: 'admin', key: 'admin', name: 'Admin', builtIn: true, position: 1_000_000, permissions: '1048575', people: 1, color: '#F87171' }),
+  role({ id: 'admin', key: 'admin', name: 'Admin', builtIn: true, position: 1_000_000, permissions: '1572863', people: 1, color: '#F87171' }),
   role({ id: 'lead', key: 'lead', name: 'Lead', position: 40, people: 1, canEdit: false }),
   role({ id: 'mod', key: 'moderator', name: 'Moderator', position: 13, people: 1, permissions: toWire(fromKeys(['MODERATE_CALLS'])) }),
   role({ id: 'acc', key: 'accountant', name: 'Accountant', position: 12, people: 2 }),

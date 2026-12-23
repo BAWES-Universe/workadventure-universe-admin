@@ -156,6 +156,20 @@ export async function canSeeVisitors(user: ScopeUser, scope: AccessScope): Promi
 }
 
 /**
+ * Of the rooms `where` matches, the ids of those this viewer could not see, so no list of visits names them to them.
+ */
+export async function unseenRoomIds(viewer: Viewer, where: Prisma.RoomWhereInput): Promise<string[]> {
+  if (viewer.kind === 'admin-token' || viewer.user.isSuperAdmin) return [];
+  const rooms = await prisma.room.findMany({
+    where,
+    select: { id: true, isPublic: true, world: { select: { id: true, isPublic: true, universe: { select: { isPublic: true, ownerId: true } } } } },
+  });
+  if (rooms.length === 0) return [];
+  const memberWorldIds = await memberWorldIdsOf(viewer.user.id, [...new Set(rooms.map((room) => room.world.id))]);
+  return rooms.filter((room) => !canSeeRoom(room, viewer.user, memberWorldIds)).map((room) => room.id);
+}
+
+/**
  * How much per-visitor detail a viewer may see in room access records:
  * - `full`: everything, including email and IP address (privileged viewers).
  * - `manager`: who visited and how, without email or IP address.

@@ -489,4 +489,19 @@ describe('reading one bot\'s data', () => {
     const anon = await readBotMemory(req('/api/bots/memory/bot-other'), params('bot-other'));
     expect(anon.status).toBe(401);
   });
+
+  it('names no room the viewer cannot see in a world’s or universe’s visits, nor opens that room’s own', async () => {
+    db.room.findMany.mockResolvedValue([
+      { id: 'room-b', isPublic: false, world: { id: 'world-b', isPublic: true, universe: { isPublic: true, ownerId: 'u-owner' } } },
+    ]);
+    await worldAnalytics(req('/api/admin/analytics/worlds/world-b', 'alice'), params('world-b'));
+    await universeAnalytics(req('/api/admin/analytics/universes/uni-b', 'alice'), params('uni-b'));
+    const listed = db.roomAccess.findMany.mock.calls.map(([args]) => args?.where).filter((where) => where?.roomId);
+    expect(listed).toEqual([
+      { worldId: 'world-b', roomId: { notIn: ['room-b'] } },
+      { universeId: 'uni-b', roomId: { notIn: ['room-b'] } },
+    ]);
+    const room = await roomAnalytics(req('/api/admin/analytics/rooms/room-b', 'alice'), params('room-b'));
+    expect(room.status).toBe(404);
+  });
 });

@@ -50,6 +50,8 @@ beforeEach(() => {
     return SESSIONS[name] ?? null;
   });
   db.roomAccess.count.mockResolvedValue(3);
+  // No room here is one the viewer cannot see
+  db.room.findMany.mockResolvedValue([]);
   // The database's count per UTC hour for TIMES, in no particular order (COUNT(*) comes back as a bigint).
   (db.$queryRaw as unknown as jest.Mock).mockResolvedValue([
     { hour: 9, count: BigInt(1) },

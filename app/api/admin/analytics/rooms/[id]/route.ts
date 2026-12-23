@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getViewer, accessDetailFor, detailForRecord, redactAccess, unauthorizedResponse } from '@/lib/access-scope';
+import { getViewer, accessDetailFor, detailForRecord, redactAccess, unauthorizedResponse, unseenRoomIds } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { withWokas } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
@@ -17,6 +17,10 @@ export async function GET(
     }
     
     const { id } = await params;
+    // A room the viewer can't see does not exist for them, its visits included
+    if ((await unseenRoomIds(viewer, { id })).length > 0) {
+      return NextResponse.json({ error: 'Room not found' }, { status: 404 });
+    }
     const { searchParams } = new URL(request.url);
     const page = parseInt(searchParams.get('page') || '1');
     const limit = parseInt(searchParams.get('limit') || '50');

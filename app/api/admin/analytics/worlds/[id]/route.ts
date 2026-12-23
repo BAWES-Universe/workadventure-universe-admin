@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getViewer, accessDetailFor, detailForRecord, redactAccess, unauthorizedResponse } from '@/lib/access-scope';
+import { getViewer, accessDetailFor, detailForRecord, redactAccess, unauthorizedResponse, unseenRoomIds } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { withWokas } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
@@ -21,6 +21,9 @@ export async function GET(
     const page = parseInt(searchParams.get('page') || '1');
     const limit = parseInt(searchParams.get('limit') || '50');
     const skip = (page - 1) * limit;
+    // Totals count every visit; no room the viewer can't see is named to them
+    const unseen = await unseenRoomIds(viewer, { worldId: id });
+    const named = unseen.length > 0 ? { roomId: { notIn: unseen } } : {};
     
     // Get total accesses for this world
     const totalAccesses = await prisma.roomAccess.count({
@@ -61,7 +64,7 @@ export async function GET(
     // Get most active room
     const roomStats = await prisma.roomAccess.groupBy({
       by: ['roomId'],
-      where: { worldId: id },
+      where: { worldId: id, ...named },
       _count: { roomId: true },
       orderBy: { _count: { roomId: 'desc' } },
       take: 1,
@@ -91,7 +94,7 @@ export async function GET(
     
     // Get recent activity with pagination
     const recentActivity = await prisma.roomAccess.findMany({
-      where: { worldId: id },
+      where: { worldId: id, ...named },
       include: {
         room: {
           select: {
@@ -108,7 +111,7 @@ export async function GET(
     
     // Get total count for pagination
     const totalRecentActivity = await prisma.roomAccess.count({
-      where: { worldId: id },
+      where: { worldId: id, ...named },
     });
     
     // Get last visited by current user (if session user exists)

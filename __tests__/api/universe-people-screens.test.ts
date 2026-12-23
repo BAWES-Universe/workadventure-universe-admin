@@ -13,6 +13,8 @@ jest.mock('@/lib/db', () => ({
     universe: { findUnique: jest.fn() },
     role: { findMany: jest.fn(), findFirst: jest.fn() },
     roomAccess: { aggregate: jest.fn(), findMany: jest.fn(), groupBy: jest.fn() },
+    room: { findMany: jest.fn() },
+    worldMember: { findMany: jest.fn() },
     membershipInvitation: { findMany: jest.fn(), findFirst: jest.fn(), update: jest.fn(), count: jest.fn() },
     ownershipOffer: { findUnique: jest.fn() },
   },
@@ -284,6 +286,8 @@ describe('GET invite-candidates', () => {
     ]);
     db.universeMember.findMany.mockResolvedValue([{ userId: 'sara' }]);
     db.membershipInvitation.findMany.mockResolvedValue([{ invitedUserId: 'jana' }]);
+    // The inviter can see the room everyone was in
+    db.room.findMany.mockResolvedValue([]);
 
     const body = await (await candidates(request('/api/admin/universes/u1/invite-candidates'), params())).json();
     expect(body.visitors.map((person: { userId: string }) => person.userId)).toEqual(['hanan', 'reem']);
@@ -309,6 +313,21 @@ describe('GET invite-candidates', () => {
       { userId: 'jana', accessedAt: new Date('2026-10-16T08:00:00Z') },
       { userId: 'reem', accessedAt: new Date('2026-10-14T08:00:00Z') },
     ]);
+  });
+
+  it('says nothing of where a visitor was when the person inviting could not see that room', async () => {
+    asViewer('inviter');
+    db.roomAccess.groupBy.mockResolvedValueOnce([{ userId: 'hanan', _max: { accessedAt: new Date('2026-10-16T10:00:00Z') } }]);
+    db.roomAccess.findMany.mockResolvedValue([visit('hanan', 'Hanan', '2026-10-16T10:00:00Z', 'Board')]);
+    friends.mockResolvedValue({ friends: [], incoming: [], outgoing: [], blocked: [] });
+    db.user.findMany.mockResolvedValue([]);
+    db.universeMember.findMany.mockResolvedValue([]);
+    db.membershipInvitation.findMany.mockResolvedValue([]);
+    db.worldMember.findMany.mockResolvedValue([]);
+    db.room.findMany.mockResolvedValue([{ id: 'room-Board', isPublic: false, world: { id: 'w-HQ', isPublic: true, universe: { isPublic: true, ownerId: 'owner' } } }]);
+
+    const body = await (await candidates(request('/api/admin/universes/u1/invite-candidates'), params())).json();
+    expect(body.visitors[0]).toMatchObject({ userId: 'hanan', room: null, world: null });
   });
 
   it('searches by name with the friends search once two letters are typed, never listing members', async () => {

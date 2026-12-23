@@ -34,14 +34,15 @@ describe('role permissions', () => {
       SUMMON_BOTS: 16,
       BOTS_CHANGE_THINGS: 17,
       BOTS_DELETE_OR_SEND: 18,
-      SEE_VISITORS: 19,
+      SEE_VISITORS: 20,
       ADMINISTRATOR: 30,
     });
     expect(new Set(PERMISSIONS.map((info) => info.bit)).size).toBe(PERMISSIONS.length);
   });
 
   it('has 20 permissions plus Administrator, and Admin gets all 20', () => {
-    expect(ALL_PERMISSIONS).toBe(BigInt(1048575));
+    // Bits 0 to 18 and 20: bit 19 is "Call" in bot rules and never a role permission
+    expect(ALL_PERMISSIONS).toBe(BigInt(1572863));
     expect(has(ALL_PERMISSIONS, 'ADMINISTRATOR')).toBe(false);
   });
 

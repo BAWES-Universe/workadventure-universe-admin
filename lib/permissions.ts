@@ -50,7 +50,7 @@ export const PERMISSIONS: readonly PermissionInfo[] = [
   { key: 'MANAGE_ROLES', bit: 1, group: 'people', label: 'Manage roles', description: 'Create, edit and rank roles below their own.' },
   { key: 'INVITE_AND_REMOVE', bit: 2, group: 'people', label: 'Invite and remove people', description: 'Add people to {universe} or take them out.' },
   { key: 'BAN_AND_APPEALS', bit: 3, group: 'people', label: 'Ban and answer appeals', description: 'Keep someone out of a world or all of {universe}, and decide their appeal.' },
-  { key: 'SEE_VISITORS', bit: 19, group: 'people', label: 'See visitors', description: 'See who came to {universe}: names, avatars and when, never email or IP address. In the worlds this role works in; the whole universe needs every world.' },
+  { key: 'SEE_VISITORS', bit: 20, group: 'people', label: 'See visitors', description: 'See who came to {universe}: names, avatars and when, never email or IP address. In the worlds this role works in; the whole universe needs every world.' },
   { key: 'KICK_FROM_ROOM', bit: 4, group: 'people', label: 'Kick from a room', description: 'Send someone out of the room they are in. They can come back.' },
   { key: 'MANAGE_WORLDS', bit: 5, group: 'places', label: 'Create and edit worlds', description: 'Name, picture and visibility. If the role is limited to some worlds, only those worlds, and no new ones.' },
   { key: 'MANAGE_ROOMS', bit: 6, group: 'places', label: 'Create and edit rooms', description: 'Add rooms and change their settings.' },
