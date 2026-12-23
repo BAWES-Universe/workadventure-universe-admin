@@ -90,6 +90,37 @@ it('can be the default with no key, and is what Universe AI starts from', async 
   expect(await universeAiDefaults()).toMatchObject({ recognition: { providerId: 'p1', model: 'whisper' }, speech: { providerId: 'p1', model: 'kokoro', defaultVoice: { voiceId: 'af_heart' } } });
 });
 
+// A key and an address belong to what they were typed for
+describe('changing a provider’s type', () => {
+  const change = (body: Record<string, unknown>) => send(patchAdmin, body, 'PATCH');
+  const saved = () => db.voiceProvider.update.mock.calls[0][0].data;
+  const company = { adapter: 'elevenlabs', recognition: false, speech: true, models: [{ id: 'flash', kind: 'speech' }] };
+
+  it('from a company to a server of our own keeps neither its key nor its address', async () => {
+    db.voiceProvider.findUnique.mockResolvedValue(row({ ...company, endpoint: 'https://proxy.example.com', apiKeyEncrypted: 'iv:tag:company', apiKeyLast4: 'abcd' }));
+    const refused = await change({ adapter: 'openai-compatible' });
+    expect(await refused.json()).toEqual({ error: 'Paste the https address of your server.' });
+    expect(db.voiceProvider.update).not.toHaveBeenCalled();
+    expect((await change({ adapter: 'openai-compatible', endpoint: 'https://speech.example.com' })).status).toBe(200);
+    expect(saved()).toMatchObject({ endpoint: 'https://speech.example.com/v1', apiKeyEncrypted: null, apiKeyLast4: null });
+  });
+
+  it('from a server of our own to a company keeps neither', async () => {
+    db.voiceProvider.findUnique.mockResolvedValue(row({ apiKeyEncrypted: 'iv:tag:server' }));
+    expect((await change(company)).status).toBe(200);
+    expect(saved()).toMatchObject({ endpoint: null, apiKeyEncrypted: null, apiKeyLast4: null });
+  });
+
+  it('asks a default for the company’s key, and takes a new one', async () => {
+    db.voiceProvider.findUnique.mockResolvedValue(row({ ...company, adapter: 'openai-compatible', apiKeyEncrypted: 'iv:tag:server', defaultSpeech: true }));
+    expect((await change({ adapter: 'elevenlabs' })).status).toBe(409);
+    expect(db.voiceProvider.update).not.toHaveBeenCalled();
+    expect((await change({ adapter: 'elevenlabs', apiKey: 'a-new-company-key' })).status).toBe(200);
+    expect(saved()).toMatchObject({ endpoint: null, apiKeyLast4: '-key' });
+    expect(saved().apiKeyEncrypted).toEqual(expect.any(String));
+  });
+});
+
 it('“Load models” asks the server with the typed address and no key', async () => {
   answers(['tts-1']);
   const response = await send(checkAdmin, { adapter: 'openai-compatible', address: 'https://speech.example.com' });

@@ -381,13 +381,43 @@ async function lentKeysFor(botId: string, home: Home) {
   });
 }
 
+/**
+ * A profile as it is written: `aloud` and `words` only when they differ from what leaving them out means. The schema is strict,
+ * so an admin app from before them can't read a profile that holds them.
+ */
+function asStored<T extends { aloud?: VoiceProfile['aloud']; words?: VoiceProfile['words'] }>(profile: T) {
+  const { aloud: said, words: shown, ...rest } = profile;
+  return { ...rest, ...(said && said !== 'all' ? { aloud: said } : {}), ...(shown && shown !== 'chat' ? { words: shown } : {}) };
+}
+
+/**
+ * The first reason a profile can't become the one the Brick speaks with, or null. A part its live revision already names (the
+ * same company, and for speaking the same voice) on a company a super admin has turned off is held to what the Brick speaks
+ * with meanwhile (borrowUniverseAi, with its matched voice), so its other settings can still be changed. A part picked anew is
+ * held to the company it names.
+ */
+async function goingLiveProblem(botId: string, profile: VoiceProfile, providers: Map<string, VoiceProvider>, lent: Lends): Promise<string | null> {
+  const followed = followUniverseAi(profile, providers);
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } });
+  const revision = bot?.voiceRevision != null ? await prisma.botVoiceRevision.findUnique({ where: { botId_number: { botId, number: bot.voiceRevision } } }) : null;
+  const live = revision ? voiceProfileSchema.safeParse(revision.profile) : null;
+  if (!live?.success) return profileProblem(followed, providers, lent);
+  const sameListening = live.data.recognition.providerId === profile.recognition.providerId;
+  const sameSpeaking = live.data.speech.providerId === profile.speech.providerId && live.data.speech.voiceId === profile.speech.voiceId;
+  const speaker = providers.get(profile.speech.providerId);
+  const match = sameSpeaking && speaker && speaker.ownerId === null && !speaker.enabled ? await offMatchFor(speaker.id, botId) : undefined;
+  const meanwhile = borrowUniverseAi(followed, providers, match);
+  const checked = { ...followed, ...(sameListening ? { recognition: meanwhile.recognition } : {}), ...(sameSpeaking ? { speech: meanwhile.speech } : {}) };
+  return profileProblem(checked, providers, lent);
+}
+
 /** Saves the draft in place of the one there. It only has to be well formed: finishing it is for publishing. */
 export async function saveVoiceDraft(botId: string, profile: z.infer<typeof voiceDraftSchema>, userId: string) {
   await homeOf(botId);
   await prisma.botVoiceDraft.upsert({
     where: { botId },
-    create: { botId, profile: profile as Prisma.InputJsonValue, updatedById: userId },
-    update: { profile: profile as Prisma.InputJsonValue, updatedById: userId },
+    create: { botId, profile: asStored(profile) as Prisma.InputJsonValue, updatedById: userId },
+    update: { profile: asStored(profile) as Prisma.InputJsonValue, updatedById: userId },
   });
   return readBotVoice(botId);
 }
@@ -405,12 +435,12 @@ export async function publishVoiceDraft(botId: string, note: string | null, user
     throw new BotSettingsError(400, `The voice profile isn't finished: ${issue?.path.join('.') || 'profile'} is ${issue?.code === 'invalid_type' ? 'missing' : 'not valid'}`);
   }
   const { providers, lent } = await providersFor(parsed.data, await homeOf(botId));
-  const problem = profileProblem(followUniverseAi(parsed.data, providers), providers, lent);
+  const problem = await goingLiveProblem(botId, parsed.data, providers, lent);
   if (problem) throw new BotSettingsError(409, problem);
   await prisma.$transaction(async (tx) => {
     const last = await tx.botVoiceRevision.findFirst({ where: { botId }, orderBy: { number: 'desc' }, select: { number: true } });
     const number = (last?.number ?? 0) + 1;
-    await tx.botVoiceRevision.create({ data: { botId, number, profile: parsed.data as Prisma.InputJsonValue, note, publishedById: userId } });
+    await tx.botVoiceRevision.create({ data: { botId, number, profile: asStored(parsed.data) as Prisma.InputJsonValue, note, publishedById: userId } });
     await tx.bot.update({ where: { id: botId }, data: { voiceRevision: number } });
   });
   return readBotVoice(botId);
@@ -423,7 +453,7 @@ export async function rollBackVoice(botId: string, number: number) {
   const parsed = voiceProfileSchema.safeParse(revision.profile);
   if (!parsed.success) throw new BotSettingsError(409, 'That revision can\'t be read');
   const { providers, lent } = await providersFor(parsed.data, await homeOf(botId));
-  const problem = profileProblem(followUniverseAi(parsed.data, providers), providers, lent);
+  const problem = await goingLiveProblem(botId, parsed.data, providers, lent);
   if (problem) throw new BotSettingsError(409, problem);
   await prisma.bot.update({ where: { id: botId }, data: { voiceRevision: number } });
   return readBotVoice(botId);

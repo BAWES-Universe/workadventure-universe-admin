@@ -107,6 +107,31 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
+describe('a speech server that asks for no key', () => {
+  const server = (changes: Row = {}): Row => soniox({ id: 'ua-own', name: 'Ours', adapter: 'openai-compatible', endpoint: 'https://speech.example.com/v1', apiKeyEncrypted: null, models: [{ id: 'whisper', kind: 'recognition' }], ...changes });
+  const served = { id: 'ua-own', adapter: 'openai-compatible', name: 'Ours', endpoint: 'https://speech.example.com/v1', region: null, apiKeyEncrypted: null, keyless: true };
+
+  it('hears as Universe AI’s listening default, for a bot server that can send it a file', async () => {
+    providers = [server(), eleven()];
+    expect(await heard('soniox,openai-compatible')).toMatchObject({ route: 'universe-ai', reason: null, provider: served, model: 'whisper' });
+    // Named by the bot's own profile too
+    publish(profile('ua-own', 'whisper'));
+    expect(await heard('openai-compatible')).toMatchObject({ route: 'universe-ai', provider: served });
+  });
+
+  it('says the bot server has no file call for it, not that Universe AI is off', async () => {
+    providers = [server(), eleven()];
+    expect(await heard('soniox')).toMatchObject({ route: 'none', reason: 'no-file-hearer' });
+  });
+
+  it('hears on the maker’s own, and the maker pays', async () => {
+    providers = [soniox(), eleven(), server({ id: 'ua-own', ownerId: 'u-maker', defaultRecognition: false })];
+    lends = [{ providerId: 'ua-own', universeId: 'uni-1', models: null }];
+    publish(profile('ua-own', 'whisper'));
+    expect(await heard('soniox,openai-compatible')).toMatchObject({ route: 'owner-key', payer: 'owner', provider: served });
+  });
+});
+
 describe('who may ask', () => {
   it('is the bot server only', async () => {
     expect((await hearing('soniox', {})).status).toBe(401);

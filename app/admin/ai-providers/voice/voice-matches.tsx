@@ -35,7 +35,7 @@ interface Brick {
 }
 
 export interface OffPlan {
-  to: { id: string; name: string } | null;
+  to: { id: string; name: string; startingVoice?: string | null } | null;
   failure: string | null;
   bricks: Brick[];
   voices: MatchVoice[];
@@ -58,7 +58,8 @@ const SHOWN_VOICES = 100;
 
 /**
  * The plan for turning a speaking company off, and what was changed in it. `body` is what the PATCH sends beside
- * `enabled: false`, so what is saved is what was on screen.
+ * `enabled: false`: only what was changed here. The rest is matched as it is saved, so a voice list that couldn't be read for
+ * this screen never saves "text" for anyone.
  */
 export function useOffMatches(providerId: string | null) {
   const [loaded, setLoaded] = useState<{ id: string; plan: OffPlan | null; error: string | null } | null>(null);
@@ -81,7 +82,7 @@ export function useOffMatches(providerId: string | null) {
   const plan = mine?.plan ?? null;
   const body =
     plan?.to && plan.bricks.length > 0
-      ? { voiceMatches: { toProviderId: plan.to.id, voices: Object.fromEntries(plan.bricks.map((brick) => [brick.botId, Object.hasOwn(changes, brick.botId) ? changes[brick.botId] : brick.match])) } }
+      ? { voiceMatches: { toProviderId: plan.to.id, voices: changes } }
       : {};
   return {
     plan,
@@ -142,12 +143,18 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
   const list = plan.bricks.filter((brick) => brick.voiceOn);
   const one = list.length === 1;
   const byId = new Map(plan.voices.map((voice) => [voice.voiceId, voice]));
+  // While the voices can't be read, its Bricks borrow the starting voice, when there is one
+  const meanwhile = plan.failure ? (plan.to?.startingVoice ?? null) : null;
   return (
     <div className="grid min-w-0 gap-3" data-testid="off-matches">
       <p className="text-sm text-muted-foreground">
         {bots(list.length)} {one ? 'speaks' : 'speak'} with {name}. While it’s off, {one ? 'it' : 'each'} speaks with the closest voice on {to}.
       </p>
-      {plan.failure && <Refused>{plan.failure} Until they can be matched, these Bricks answer in text.</Refused>}
+      {plan.failure && (
+        <Refused>
+          {plan.failure} Until they can be matched, these Bricks {meanwhile ? `speak with ${to}’s starting voice` : 'answer in text'}.
+        </Refused>
+      )}
       <ul className="m-0 grid max-h-[46dvh] min-w-0 list-none overflow-auto rounded-2xl border border-foreground/10 p-0">
         {(all ? list : list.slice(0, SHOWN_BRICKS)).map((brick) => {
           const picked = Object.hasOwn(changes, brick.botId) ? changes[brick.botId] : brick.match;
@@ -174,7 +181,7 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
                     <bdi>{brick.from.name}</bdi>
                     <ArrowRight size={13} aria-hidden="true" className="rtl:rotate-180" />
                     <span className="sr-only">becomes</span>
-                    <bdi className="font-semibold text-foreground">{voice ? voice.name : 'Answers in text'}</bdi>
+                    <bdi className="font-semibold text-foreground">{voice ? voice.name : (meanwhile ?? 'Answers in text')}</bdi>
                   </span>
                   {said && <span className="text-[13px] text-muted-foreground">{said}</span>}
                 </span>

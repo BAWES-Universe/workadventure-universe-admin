@@ -10,10 +10,10 @@ import { talkingLive } from '@/lib/voice-live-choice';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/db', () => ({
-  prisma: { voiceProvider: { findMany: jest.fn(), findUnique: jest.fn() }, appSetting: { findUnique: jest.fn(), upsert: jest.fn(), deleteMany: jest.fn() } },
+  prisma: { $executeRaw: jest.fn(), voiceProvider: { findMany: jest.fn(), findUnique: jest.fn() }, appSetting: { findUnique: jest.fn(), upsert: jest.fn(), deleteMany: jest.fn() } },
 }));
 
-const db = prisma as unknown as { voiceProvider: Record<string, jest.Mock>; appSetting: Record<string, jest.Mock> };
+const db = prisma as unknown as { $executeRaw: jest.Mock; voiceProvider: Record<string, jest.Mock>; appSetting: Record<string, jest.Mock> };
 
 const row = (changes: Partial<VoiceProvider> & { id: string }) =>
   ({ adapter: 'elevenlabs', name: changes.id, recognition: false, speech: true, enabled: true, ownerId: null, apiKeyEncrypted: 'x', models: [], defaultRecognition: false, defaultSpeech: false, ...changes }) as unknown as VoiceProvider;
@@ -88,7 +88,8 @@ describe('picking one', () => {
   it('keeps the price the super admin typed, and picks with it', async () => {
     db.voiceProvider.findUnique.mockResolvedValue(xai);
     await setLiveVoice({ providerId: 'xai', model: 'grok-voice-latest', voiceId: 'eve', price: 'typed by them' }, 'u-root');
-    expect(db.appSetting.upsert.mock.calls.map((call) => call[0].create.key)).toEqual(['voice.livePrices', 'voice.universeAiTalk']);
-    expect(db.appSetting.upsert.mock.calls[0][0].create.value).toEqual({ 'xai:grok-voice-latest': 'typed by them' });
+    // The price is added to those typed before in one statement (voice-races-db.test.ts), then the choice is saved
+    expect(db.$executeRaw.mock.calls[0].slice(1, 3)).toEqual(['voice.livePrices', JSON.stringify({ 'xai:grok-voice-latest': 'typed by them' })]);
+    expect(db.appSetting.upsert.mock.calls.map((call) => call[0].create.key)).toEqual(['voice.universeAiTalk']);
   });
 });

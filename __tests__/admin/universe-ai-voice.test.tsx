@@ -144,7 +144,7 @@ describe('the Voice part', () => {
     expect(speak.textContent).toBe('2 Bricks speak with Cartesia. They answer in text until it’s on again, or until their makers pick another voice.');
   });
 
-  it('shows each Brick its closest voice, lets one be changed or left in text, and saves what was on screen (item 63)', async () => {
+  it('shows each Brick its closest voice, lets one be changed or left in text, and sends only what was changed (item 63)', async () => {
     const brick = (botId: string, name: string, from: string, match: string | null, language: string | null = 'en') => ({ botId, name, voiceOn: true, from: { voiceId: from, name: from }, want: { language }, match });
     matchesAnswer = {
       to: { id: 'v-eleven', name: 'ElevenLabs' },
@@ -176,7 +176,23 @@ describe('the Voice part', () => {
     fireEvent.click(within(sheet).getByRole('button', { name: 'Disable' }));
     await waitFor(() => expect(patches()).toHaveLength(1));
     // The Brick with voice off is matched too, so it has a voice if turned on meanwhile
-    expect(patches()[0].body).toEqual({ enabled: false, voiceMatches: { toProviderId: 'v-eleven', voices: { b1: null, b2: null, b3: 'sarah', b4: 'sarah', b5: 'sarah' } } });
+    // Nothing else is sent as picked: the matches are made again as it is saved, so a "none" on screen is never saved as their pick
+    expect(patches()[0].body).toEqual({ enabled: false, voiceMatches: { toProviderId: 'v-eleven', voices: { b1: null } } });
+  });
+
+  it('says they use the starting voice while the voices can’t be read, and sends no one as text', async () => {
+    const brick = (botId: string, name: string) => ({ botId, name, voiceOn: true, from: { voiceId: 'jessica', name: 'Jessica' }, want: { language: 'en' }, match: null });
+    matchesAnswer = { to: { id: 'v-eleven', name: 'ElevenLabs', startingVoice: 'Aria' }, failure: 'Couldn’t reach ElevenLabs.', bricks: [brick('b1', 'Mais')], voices: [] };
+    render(<VoiceSection />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Disable Cartesia' }));
+    const sheet = await screen.findByRole('dialog');
+    const list = await within(sheet).findByTestId('off-matches');
+    expect(list.textContent).toContain('Until they can be matched, these Bricks speak with ElevenLabs’s starting voice.');
+    expect(within(sheet).getByTestId('off-match').textContent).toContain('becomesAria');
+    expect(list.textContent).not.toContain('Answers in text');
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Disable' }));
+    await waitFor(() => expect(patches()).toHaveLength(1));
+    expect(patches()[0].body).toEqual({ enabled: false, voiceMatches: { toProviderId: 'v-eleven', voices: {} } });
   });
 
   it('says a listening company\'s bot listens with Universe AI\'s current company while it is off', async () => {

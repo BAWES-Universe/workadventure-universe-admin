@@ -269,6 +269,19 @@ describe('publishing', () => {
     expect((await (await call(getActive, 'GET', undefined, asGame)).json()).profile).toEqual({ ...FINISHED, aloud: 'short', words: 'above' });
   });
 
+  // The schema is strict, so an admin app from before these settings can't read a profile that holds them
+  it('writes neither when it is what leaving it out means, even when the page sends it', async () => {
+    expect((await call(putDraft, 'PUT', { ...FINISHED, aloud: 'all', words: 'chat' })).status).toBe(200);
+    expect(draft!.profile).toEqual(FINISHED);
+    // A draft saved before this is published without them too
+    draft!.profile = { ...FINISHED, aloud: 'all', words: 'chat' };
+    expect((await call(publish, 'POST', { note: 'First' })).status).toBe(200);
+    expect(revisions[0].profile).toEqual(FINISHED);
+    await call(putDraft, 'PUT', { ...FINISHED, aloud: 'short', words: 'chat' });
+    await call(publish, 'POST', {});
+    expect(revisions[1].profile).toEqual({ ...FINISHED, aloud: 'short' });
+  });
+
   it.each([{ aloud: 'some' }, { words: 'beside' }])('refuses %o', async (change) => {
     expect((await call(putDraft, 'PUT', { ...FINISHED, ...change })).status).toBe(400);
   });

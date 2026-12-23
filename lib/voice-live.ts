@@ -31,6 +31,15 @@ async function save(key: string, value: Prisma.InputJsonValue, userId: string) {
   await prisma.appSetting.upsert({ where: { key }, create: { key, value, updatedById: userId }, update: { value, updatedById: userId } });
 }
 
+/** Adds one price to those typed before, in one statement, so two typed at the same moment both stay. */
+async function savePrice(key: string, price: string, userId: string) {
+  const now = new Date();
+  await prisma.$executeRaw`
+    INSERT INTO "app_settings" ("key", "value", "updated_at", "updated_by_id")
+    VALUES (${PRICES}, ${JSON.stringify({ [key]: price })}::jsonb, ${now}, ${userId})
+    ON CONFLICT ("key") DO UPDATE SET "value" = "app_settings"."value" || EXCLUDED."value", "updated_at" = EXCLUDED."updated_at", "updated_by_id" = EXCLUDED."updated_by_id"`;
+}
+
 export interface LiveOption {
   providerId: string;
   adapter: string;
@@ -94,7 +103,7 @@ export async function setLiveVoice(input: z.infer<typeof liveChoiceSchema>, user
   if (!price) throw new VoiceProviderRefused('Price not set, so it can’t be picked yet.', 409);
   const voice = (await talkVoices(input.providerId)).find((entry) => entry.voiceId === input.voiceId);
   if (!voice) throw new VoiceProviderRefused(`${option.name} doesn’t list that voice`);
-  if (price !== model.price) await save(PRICES, { ...(await readPrices()), [priceKey(option.adapter, model.id)]: price }, userId);
+  if (price !== model.price) await savePrice(priceKey(option.adapter, model.id), price, userId);
   await save(LIVE_CHOICE, { providerId: input.providerId, model: input.model, voiceId: voice.voiceId, voiceName: voice.name, languages: voice.languages }, userId);
 }
 

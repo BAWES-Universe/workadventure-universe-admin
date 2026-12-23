@@ -1,8 +1,8 @@
-import type { VoiceProvider } from '@prisma/client';
+import type { Prisma, VoiceProvider } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { providerReady, readModels } from '@/lib/voice-providers';
 import { languageCode, matchVoices, VoiceListRefused, type MatchVoice } from '@/lib/voice-voices';
-import { providersWithOffMatches, readOffMatches, writeOffMatches, type OffMatches } from '@/lib/voice-off-matches';
+import { hasUndecided, providersWithOffMatches, readOffMatches, retryIsDue, withProviderHeld, writeOffMatches, type OffMatches } from '@/lib/voice-off-matches';
 
 /**
  * The closest voice for each Brick when a voice company is turned off (item 63): the same language first, then man or woman,
@@ -62,8 +62,8 @@ export function closestVoice(want: Want, voices: MatchVoice[], used: ReadonlyMap
 type Target = Pick<VoiceProvider, 'id' | 'adapter' | 'name'>;
 
 /** Universe AI's speaking provider other than the one going off: where its Bricks speak meanwhile (the rule borrowUniverseAi uses). */
-async function targetFor(providerId: string): Promise<VoiceProvider | null> {
-  const row = await prisma.voiceProvider.findFirst({ where: { ownerId: null, enabled: true, speech: true, defaultSpeech: true } });
+async function targetFor(providerId: string, db: Prisma.TransactionClient = prisma): Promise<VoiceProvider | null> {
+  const row = await db.voiceProvider.findFirst({ where: { ownerId: null, enabled: true, speech: true, defaultSpeech: true } });
   return row && row.id !== providerId && providerReady(row) && readModels(row.models).some((model) => model.kind === 'speech') ? row : null;
 }
 
@@ -99,7 +99,8 @@ export interface PlannedBrick {
 }
 
 export interface OffPlan {
-  to: Target | null;
+  /** `startingVoice` is what its Bricks borrow while its voices can't be read, or null when it has none. */
+  to: (Target & { startingVoice: string | null }) | null;
   /** Why the new company's voices couldn't be read, when they couldn't: then nothing is matched. */
   failure: string | null;
   bricks: PlannedBrick[];
@@ -132,7 +133,8 @@ function matchAll(wants: { key: string; want: Want }[], voices: MatchVoice[]): (
 /** What turning a speaking company off would give each of its Bricks. Saves nothing. */
 export async function planOffMatches(providerId: string): Promise<OffPlan> {
   const [to, bricks] = await Promise.all([targetFor(providerId), bricksSpeakingOn(providerId)]);
-  if (!to || bricks.length === 0) return { to: to && { id: to.id, adapter: to.adapter, name: to.name }, failure: null, bricks: [], voices: [] };
+  const shown = to && { id: to.id, adapter: to.adapter, name: to.name, startingVoice: to.defaultVoiceId ? (to.defaultVoiceName ?? to.defaultVoiceId) : null };
+  if (!to || bricks.length === 0) return { to: shown, failure: null, bricks: [], voices: [] };
   // The old company may be why it is going off: its voices unreadable, only a fixed language is known and the rest match nothing
   const [old, next] = await Promise.all([voicesOf(providerId), voicesOf(to.id)]);
   const wants = bricks.map((brick) => {
@@ -145,53 +147,97 @@ export async function planOffMatches(providerId: string): Promise<OffPlan> {
   });
   const matches = matchAll(wants, next.voices);
   return {
-    to: { id: to.id, adapter: to.adapter, name: to.name },
+    to: shown,
     failure: next.failure,
     bricks: wants.map(({ brick, from, want }, index) => ({ botId: brick.botId, name: brick.name, voiceOn: brick.voiceOn, from, want, match: matches[index]?.voiceId ?? null })),
     voices: next.voices.map((voice) => ({ ...voice, gender: genderOf(voice.gender, voice.description) ?? undefined, tone: toneOf(voice.description)[0] ?? '' })),
   };
 }
 
-/** What a super admin picked in the sheet, for the company it showed: a voice id, or null for text. */
+/** What a super admin changed in the sheet, for the company it showed: a voice id, or null for text. */
 export type Picks = { toProviderId: string; voices: Record<string, string | null> };
 
 const stored = (voice: MatchVoice | undefined | null) => (voice ? { voiceId: voice.voiceId, voiceName: voice.name, model: voice.model } : null);
 
 /**
- * Saves the voices a company's Bricks speak with while it is off, before it is turned off: the closest ones, with the super
- * admin's picks over them (those made for another company than the one they borrow now are left out).
+ * The voices a company's Bricks are to speak with while it is off, for turning it off: the closest ones, with the super admin's
+ * picks over them (those made for another company than the one they borrow now are left out). When the new company's voices
+ * can't be read, only a pick of text is decided: the rest is left for later. Null when there is nothing to save. The caller
+ * saves it while it holds the provider (writeOffMatches).
  */
-export async function saveOffMatches(providerId: string, picks: Picks | undefined, userId: string): Promise<void> {
+export async function offMatchesToSave(providerId: string, picks: Picks | undefined): Promise<OffMatches | null> {
   const row = await prisma.voiceProvider.findUnique({ where: { id: providerId } });
   // A default can't be turned off (the save refuses it), so nothing is matched for one
-  if (!row || row.ownerId !== null || !row.speech || !row.enabled || row.defaultSpeech || row.defaultRecognition) return;
+  if (!row || row.ownerId !== null || !row.speech || !row.enabled || row.defaultSpeech || row.defaultRecognition) return null;
   const plan = await planOffMatches(providerId);
-  if (!plan.to || plan.bricks.length === 0) return;
+  if (!plan.to || plan.bricks.length === 0) return null;
   const chosen = picks?.toProviderId === plan.to.id ? picks.voices : {};
   const byId = new Map(plan.voices.map((voice) => [voice.voiceId, voice]));
   const voices: OffMatches['voices'] = {};
   for (const brick of plan.bricks) {
     const pick = Object.hasOwn(chosen, brick.botId) ? chosen[brick.botId] : undefined;
+    if (plan.failure) {
+      voices[brick.botId] = pick === null ? { want: brick.want, voice: null } : { want: brick.want, ...(pick ? { pick } : {}) };
+      continue;
+    }
     // A pick the company doesn't list is ignored: the closest voice stands
     const voiceId = pick === null ? null : pick !== undefined && byId.has(pick) ? pick : brick.match;
     voices[brick.botId] = { want: brick.want, voice: stored(voiceId === null ? null : byId.get(voiceId)) };
   }
-  await writeOffMatches(providerId, { toProviderId: plan.to.id, voices }, userId);
+  return { toProviderId: plan.to.id, voices, ...(plan.failure ? { triedAt: new Date().toISOString() } : {}) };
 }
 
 /**
- * Universe AI moved its speaking company while others are off: their Bricks are matched again on the new one, from what their
- * own voices were like. A company whose voices can't be read now keeps what it had, and those Bricks answer in text.
+ * Matches an off company's Bricks on `to`, from what their own voices were like. Moved to another company, every Brick is
+ * matched anew; on the same one, only those with nothing decided. A list that can't be read decides nothing, so those Bricks
+ * borrow the starting voice until it can be. The list is read first; the write holds the provider and gives way to whatever
+ * changed meanwhile.
  */
+async function matchAgain(providerId: string, to: VoiceProvider, userId: string | null): Promise<void> {
+  const next = await voicesOf(to.id);
+  await withProviderHeld(providerId, async (tx, provider) => {
+    const saved = await readOffMatches(providerId, tx);
+    // Turned on again, or Universe AI moved on once more (that change matches again itself)
+    if (!saved || !provider || provider.enabled || (await targetFor(providerId, tx))?.id !== to.id) return;
+    const moved = saved.toProviderId !== to.id;
+    const open = Object.entries(saved.voices).filter(([, entry]) => moved || entry.voice === undefined);
+    const voices: OffMatches['voices'] = { ...saved.voices };
+    if (next.failure) {
+      // A pick was made among one company's voices: it doesn't carry to another
+      for (const [botId, entry] of open) voices[botId] = { want: entry.want, ...(!moved && entry.pick ? { pick: entry.pick } : {}) };
+    } else {
+      const matches = matchAll(open.map(([botId, entry]) => ({ key: JSON.stringify(entry.want) || botId, want: entry.want })), next.voices);
+      open.forEach(([botId, entry], index) => {
+        const picked = moved ? undefined : next.voices.find((voice) => voice.voiceId === entry.pick);
+        voices[botId] = { want: entry.want, voice: stored(picked ?? matches[index]) };
+      });
+    }
+    await writeOffMatches(providerId, { toProviderId: to.id, voices, ...(next.failure ? { triedAt: new Date().toISOString() } : {}) }, userId, tx);
+  });
+}
+
+/** Universe AI moved its speaking company while others are off: their Bricks are matched again on the new one. */
 export async function refreshOffMatches(userId: string): Promise<void> {
   for (const providerId of await providersWithOffMatches()) {
     const saved = await readOffMatches(providerId);
     const to = saved && (await targetFor(providerId));
     if (!saved || !to || saved.toProviderId === to.id) continue;
-    const next = await voicesOf(to.id);
-    if (next.failure) continue;
-    const entries = Object.entries(saved.voices);
-    const matches = matchAll(entries.map(([botId, entry]) => ({ key: JSON.stringify(entry.want) || botId, want: entry.want })), next.voices);
-    await writeOffMatches(providerId, { toProviderId: to.id, voices: Object.fromEntries(entries.map(([botId, entry], index) => [botId, { want: entry.want, voice: stored(matches[index]) }])) }, userId);
+    await matchAgain(providerId, to, userId);
   }
+}
+
+/**
+ * Asks again for a voice list that couldn't be read, for an off company with Bricks still undecided (lib/voice-off-matches.ts
+ * offMatchFor, when a Brick is about to speak). The try is claimed first, so the company is asked at most once per wait however
+ * many Bricks ask.
+ */
+export async function retryOffMatches(providerId: string): Promise<void> {
+  const claimed = await withProviderHeld(providerId, async (tx, provider) => {
+    const saved = await readOffMatches(providerId, tx);
+    if (!saved || !provider || provider.enabled || !hasUndecided(saved) || !retryIsDue(saved)) return false;
+    await writeOffMatches(providerId, { ...saved, triedAt: new Date().toISOString() }, null, tx);
+    return true;
+  });
+  const to = claimed ? await targetFor(providerId) : null;
+  if (to) await matchAgain(providerId, to, null);
 }

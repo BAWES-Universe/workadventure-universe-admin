@@ -25,6 +25,8 @@ describe('isPublicAddress', () => {
     '198.18.0.1', '224.0.0.1', '255.255.255.255', '192.0.2.1',
     '::', '::1', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'ff02::1', '2001:db8::1', '64:ff9b::7f00:1', '2002:7f00:1::1',
     '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:10.0.0.1', '::ffff:169.254.169.254',
+    // Other IPv6 forms that carry an IPv4 address: compatible (::/96), translated (::ffff:0:0:0/96) and local NAT64 (64:ff9b:1::/48)
+    '::127.0.0.1', '::a00:1', '::ffff:0:127.0.0.1', '::ffff:0:a9fe:a9fe', '64:ff9b:1::7f00:1', '64:ff9b:1:ffff::a00:1',
   ])('refuses the private, loopback or reserved address %s', (ip) => expect(isPublicAddress(ip)).toBe(false));
 
   it('refuses anything that is not an address', () => {

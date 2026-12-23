@@ -5,20 +5,21 @@
 import type { VoiceProvider } from '@prisma/client';
 import { borrowUniverseAi, type VoiceProfile } from '@/lib/bot-voice';
 import { prisma } from '@/lib/db';
-import { closestVoice, genderOf, planOffMatches, refreshOffMatches, saveOffMatches } from '@/lib/voice-match';
+import { closestVoice, genderOf, offMatchesToSave, planOffMatches, refreshOffMatches } from '@/lib/voice-match';
 import { matchVoices, VoiceListRefused, type MatchVoice } from '@/lib/voice-voices';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/voice-voices', () => ({ ...jest.requireActual('@/lib/voice-voices'), matchVoices: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
+    $transaction: jest.fn(),
     $queryRaw: jest.fn(),
     voiceProvider: { findFirst: jest.fn(), findUnique: jest.fn() },
     appSetting: { findUnique: jest.fn(), findMany: jest.fn(), upsert: jest.fn(), deleteMany: jest.fn() },
   },
 }));
 
-const db = prisma as unknown as { $queryRaw: jest.Mock; voiceProvider: Record<string, jest.Mock>; appSetting: Record<string, jest.Mock> };
+const db = prisma as unknown as { $transaction: jest.Mock; $queryRaw: jest.Mock; voiceProvider: Record<string, jest.Mock>; appSetting: Record<string, jest.Mock> };
 const listed = matchVoices as jest.Mock;
 
 const voice = (voiceId: string, changes: Partial<MatchVoice> = {}): MatchVoice => ({ voiceId, name: voiceId[0].toUpperCase() + voiceId.slice(1), description: '', languages: ['en'], previewUrl: null, model: 'sonic-3', ...changes });
@@ -49,6 +50,7 @@ const brick = (botId: string, voiceId: string, language?: string) => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  db.$transaction.mockImplementation(async (work: (tx: unknown) => unknown) => work(prisma));
   db.voiceProvider.findFirst.mockResolvedValue(cartesia);
   db.voiceProvider.findUnique.mockResolvedValue(eleven);
   db.$queryRaw.mockResolvedValue([brick('mais', 'jessica'), brick('concierge', 'george'), brick('salma', 'layla'), brick('louis', 'pierre')]);
@@ -93,12 +95,10 @@ describe('turning a company off', () => {
     expect((await planOffMatches('eleven')).bricks[0].match).toBe('hana');
   });
 
-  it('saves what was on screen, the super admin’s picks over the closest, and ignores a voice the company doesn’t list', async () => {
-    await saveOffMatches('eleven', { toProviderId: 'cart', voices: { mais: 'katie', concierge: null, salma: 'nobody' } }, 'u-root');
-    const saved = db.appSetting.upsert.mock.calls[0][0].create;
-    expect(saved.key).toBe('voice.offMatches.eleven');
-    expect(saved.value.toProviderId).toBe('cart');
-    expect(Object.fromEntries(Object.entries(saved.value.voices).map(([id, each]) => [id, (each as { voice: { voiceId: string } | null }).voice?.voiceId ?? null]))).toEqual({ mais: 'katie', concierge: null, salma: 'hana', louis: null });
+  it('saves the closest voices with the super admin’s picks over them, and ignores a voice the company doesn’t list', async () => {
+    const saved = await offMatchesToSave('eleven', { toProviderId: 'cart', voices: { mais: 'katie', concierge: null, salma: 'nobody' } });
+    expect(saved!.toProviderId).toBe('cart');
+    expect(Object.fromEntries(Object.entries(saved!.voices).map(([id, each]) => [id, each.voice?.voiceId ?? null]))).toEqual({ mais: 'katie', concierge: null, salma: 'hana', louis: null });
   });
 
   it('answers in text when the new company’s voices can’t be read', async () => {
@@ -113,16 +113,16 @@ describe('turning a company off', () => {
 
   it('saves nothing for a default, which can’t be turned off, or with no other company to speak', async () => {
     db.voiceProvider.findUnique.mockResolvedValue(row({ id: 'eleven', defaultSpeech: true }));
-    await saveOffMatches('eleven', undefined, 'u-root');
+    expect(await offMatchesToSave('eleven', undefined)).toBeNull();
     db.voiceProvider.findUnique.mockResolvedValue(eleven);
     db.voiceProvider.findFirst.mockResolvedValue(null);
-    await saveOffMatches('eleven', undefined, 'u-root');
-    expect(db.appSetting.upsert).not.toHaveBeenCalled();
+    expect(await offMatchesToSave('eleven', undefined)).toBeNull();
   });
 
   it('matches again, from what the old voice was like, when Universe AI moves its speaking company', async () => {
     db.appSetting.findMany.mockResolvedValue([{ key: 'voice.offMatches.eleven' }]);
     db.appSetting.findUnique.mockResolvedValue({ value: { toProviderId: 'was', voices: { mais: { want: { language: 'en', gender: 'woman', tone: ['warm'] }, voice: null } } } });
+    db.voiceProvider.findUnique.mockResolvedValue(row({ id: 'eleven', adapter: 'elevenlabs', enabled: false }));
     await refreshOffMatches('u-root');
     expect(db.appSetting.upsert.mock.calls[0][0].update.value).toMatchObject({ toProviderId: 'cart', voices: { mais: { voice: { voiceId: 'brooke', model: 'sonic-3' } } } });
   });
