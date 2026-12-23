@@ -1080,6 +1080,20 @@ run('goals and tasks, in a real database', () => {
       expect(mineIn(await claimWork(at(23 * HOUR + MIN)), watch.id)).toHaveLength(1);
     });
 
+    it('a notice kept back outside its hours never keeps another from being sent again', async () => {
+      // Only this test's waits, so the batch of one below is decided by them alone
+      await prisma.brickItem.deleteMany({ where: { ownerId: { in: people } } });
+      const rima = await person('gsrima-hours');
+      const night = await set(rima, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
+      const plain = await set(rima, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(rima, 9, 'task');
+      await claimWork(at(HOUR + 2 * MIN));
+      // The one with hours has waited longest
+      await prisma.brickItem.update({ where: { id: plain.id }, data: { heldSince: at(HOUR + 3 * MIN) } });
+      expect((await claimWork(at(HOUR + 13 * MIN), 1, 1)).held.map((one) => one.itemId)).toEqual([plain.id]);
+      expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: night.id } })).heldSince).not.toBeNull();
+    });
+
     it('holds a watch once its share is used, says so once with when it carries on, runs nothing meanwhile and carries on when the usage is back', async () => {
       const gsbea = await person('gsbea');
       const watch = await set(gsbea, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });

@@ -1244,38 +1244,49 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
 
   // A held notice handed out and never confirmed is handed out again once the retry interval is over: the item itself is not due until its
   // usage is back, so it is found here, not above
-  const owing = await prisma.$queryRaw<{ id: string; bot_id: string; owner_id: string }[]>(Prisma.sql`
-    SELECT i."id", i."bot_id", i."owner_id" FROM "brick_items" i
-    JOIN "bots" b ON b."id" = i."bot_id"
-    WHERE i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now}
-      AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
-      AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
-      ${ofKinds}
-    ORDER BY i."held_since" ASC, i."id" ASC
-    LIMIT ${limit}`);
-  for (const { id, bot_id: botId, owner_id: ownerId } of owing) {
-    try {
-      const notice = await prisma.$transaction(async (tx) => {
-        // The Brick is looked at again under a lock held to the end: it may have been switched off, deleted or handed over since it was chosen
-        if (!(await holdOwnBrick(tx, botId, ownerId))) return null;
-        const locked = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
-          SELECT i."id" FROM "brick_items" i
-          WHERE i."id" = ${id} AND i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now}
-            AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
-          FOR UPDATE OF i SKIP LOCKED`);
-        if (!locked.length) return null;
-        const item = await tx.brickItem.findUniqueOrThrow({ where: { id }, include: { owner: { select: { uuid: true, matrixChatId: true } } } });
-        if (!item.heldSince || !item.nextDueAt) return null;
-        // A check that keeps to hours is not spoken about outside them: the notice still owed goes out inside them
-        const cadence = readCadence(item.cadence);
-        if (cadence && hasHours(cadence) && !withinHours(cadence, item.timeZone, now)) return null;
-        await tx.brickItem.update({ where: { id }, data: { heldNoticeAt: now } });
-        return { itemId: item.id, brickId: item.botId, userId: item.owner.uuid, matrixUserId: item.owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: item.nextDueAt.toISOString(), waitId: item.heldSince.toISOString() } satisfies HeldNotice;
-      });
-      if (notice) held.push(notice);
-    } catch (error) {
-      console.error('[BrickItems] Could not hand a held notice out again:', error instanceof Error ? error.message : 'unknown');
+  // Read a page at a time by id: one kept back (outside its check's hours) is not marked, and never keeps a later one from being handed out
+  let resent = 0;
+  let afterOwed = '';
+  while (resent < limit) {
+    const owing = await prisma.$queryRaw<{ id: string; bot_id: string; owner_id: string }[]>(Prisma.sql`
+      SELECT i."id", i."bot_id", i."owner_id" FROM "brick_items" i
+      JOIN "bots" b ON b."id" = i."bot_id"
+      WHERE i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now} AND i."id" > ${afterOwed}
+        AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
+        AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
+        ${ofKinds}
+      ORDER BY i."id" ASC
+      LIMIT ${waitingPage}`);
+    for (const { id, bot_id: botId, owner_id: ownerId } of owing) {
+      if (resent >= limit) break;
+      try {
+        const notice = await prisma.$transaction(async (tx) => {
+          // The Brick is looked at again under a lock held to the end: it may have been switched off, deleted or handed over since it was chosen
+          if (!(await holdOwnBrick(tx, botId, ownerId))) return null;
+          const locked = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+            SELECT i."id" FROM "brick_items" i
+            WHERE i."id" = ${id} AND i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now}
+              AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
+            FOR UPDATE OF i SKIP LOCKED`);
+          if (!locked.length) return null;
+          const item = await tx.brickItem.findUniqueOrThrow({ where: { id }, include: { owner: { select: { uuid: true, matrixChatId: true } } } });
+          if (!item.heldSince || !item.nextDueAt) return null;
+          // A check that keeps to hours is not spoken about outside them: the notice still owed goes out inside them
+          const cadence = readCadence(item.cadence);
+          if (cadence && hasHours(cadence) && !withinHours(cadence, item.timeZone, now)) return null;
+          await tx.brickItem.update({ where: { id }, data: { heldNoticeAt: now } });
+          return { itemId: item.id, brickId: item.botId, userId: item.owner.uuid, matrixUserId: item.owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: item.nextDueAt.toISOString(), waitId: item.heldSince.toISOString() } satisfies HeldNotice;
+        });
+        if (notice) {
+          held.push(notice);
+          resent++;
+        }
+      } catch (error) {
+        console.error('[BrickItems] Could not hand a held notice out again:', error instanceof Error ? error.message : 'unknown');
+      }
     }
+    if (owing.length < waitingPage) break;
+    afterOwed = owing[owing.length - 1].id;
   }
 
   // A failure notice handed out and never confirmed is handed out again once the retry interval is over. Only the ones this call made up
