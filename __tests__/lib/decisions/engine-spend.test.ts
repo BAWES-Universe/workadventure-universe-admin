@@ -25,7 +25,7 @@ function install(meter: Metered): void {
     const adapter = {
       protocol: context.protocol,
       capabilities: { text: true },
-      prepare: async () => ({ provider: context.provider.name, model: context.model, maxCostMicros: meter.max, fingerprint: 'fp' }),
+      prepare: async () => ({ provider: context.provider.name, model: context.model, maxCostMicros: () => meter.max, fingerprint: 'fp' }),
       async decide(_input: unknown, options: { signal: AbortSignal; maxCostMicros?: number }): Promise<RawAnswer> {
         meter.calls.push({ model: context.model, maxCostMicros: options.maxCostMicros });
         const usage = { inputTokens: 5, outputTokens: 5, images: 0, costMicros: meter.cost };
@@ -50,7 +50,10 @@ async function live(meter: Metered, options?: Parameters<typeof makeWorld>[0]): 
   return world;
 }
 const later = (world: World, ms: number) => void (world.clock.now = new Date(world.clock.now.getTime() + ms));
-const budget = (world: World, micros: number | null, retries: number | null = null) => world.store.setSpend(SLOT, { limitMicros: micros, paidRejectRetries: retries });
+const budget = async (world: World, micros: number | null, retries: number | null = null) => {
+  await world.store.setMonthLimit(micros);
+  await world.store.setSpend(SLOT, { paidRejectRetries: retries });
+};
 const ask = (world: World, ref = 'v1') => world.engine.enqueue(SLOT, ref, `fp-${ref}-1`);
 const meter = (patch: Partial<Metered> = {}): Metered => ({ calls: [], max: 10, cost: 7, body: 'pass', ...patch });
 
@@ -203,7 +206,7 @@ describe('H1: no real call without a typed budget', () => {
     await world.goLive(SLOT, 'prov-a', 'model-a');
     await ask(world);
     expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed' });
-    expect(await world.store.getSpend(SLOT)).toMatchObject({ committedMicros: 0, limitMicros: null });
+    expect(await world.store.getSpend(SLOT)).toMatchObject({ committedMicros: 0 });
   });
 });
 

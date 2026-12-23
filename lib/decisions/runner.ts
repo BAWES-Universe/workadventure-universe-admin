@@ -9,6 +9,7 @@ import type { DecisionStore } from './store';
 import { prismaDecisionStore } from './store-prisma';
 import type { SubjectGate } from './subject-gate';
 import { JOB_SLOTS, isDecisionSlot } from './types';
+import { PAID_RETRIES } from '@/lib/decisions/types';
 
 // Match runDue's default page. The keyset cursors advance even over a refused item or a full queue, so e.g. a
 // pageful of images waiting for a Picture route cannot indefinitely hide a newer text-only version.
@@ -96,14 +97,14 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
   const budgetMs = options.producerBudgetMs ?? PRODUCER_BUDGET_MS;
 
   /**
-   * A paid answer that was rejected is asked for again only as often as was typed, and with nothing typed never. A subject that used that up stays
-   * as it is (it is not asked for again by the retry loops below). A budget or the log that cannot be read counts as used up.
+   * A paid answer that was rejected is asked for again only as often as the number of retries (typed, or the standard one). A subject that used that
+   * up stays as it is (it is not asked for again by the retry loops below). A number or a log that cannot be read counts as used up.
    */
   async function paidOut(ref: string): Promise<boolean> {
     try {
       for (const slot of JOB_SLOTS) {
         const { paidRejectRetries } = await store.getSpend(slot);
-        if ((await store.countPaidRejects(slot, ref)) > (paidRejectRetries ?? 0)) return true;
+        if ((await store.countPaidRejects(slot, ref)) > (paidRejectRetries ?? PAID_RETRIES)) return true;
       }
       return false;
     } catch {
@@ -121,7 +122,9 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
   return async function run(): Promise<void> {
     const slots = await prisma.decisionSlot.findMany({ where: { slot: { in: [...JOB_SLOTS] } } });
     const live = slots.some((s) => s.liveRevisionId);
-    const shadow = slots.some((s) => s.candidateRevisionId);
+    // A model being tried sees published items only after a super admin said so for it
+    const watched = (s: (typeof slots)[number]) => !!s.candidateRevisionId && s.watchRevisionId === s.candidateRevisionId;
+    const shadow = slots.some(watched);
     if (!live && !shadow) return; // Nothing to ask. Leave the queue in Checking, without reading content.
 
     const started = clock();
@@ -134,7 +137,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
         if (!current.eligible || current.held) return;
         for (const slot of JOB_SLOTS) {
           const route = slots.find((s) => s.slot === slot);
-          if (!route || (!route.candidateRevisionId && (watchingOnly || !route.liveRevisionId))) continue;
+          if (!route || (!watched(route) && (watchingOnly || !route.liveRevisionId))) continue;
           if (slot === 'picture-check') {
             // One time budget for all the preflights of this pass: past it, a picture preflight waits for the next pass and the text jobs go on
             const left = budgetMs - (clock() - started);
@@ -143,7 +146,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
             if (!loaded.ok || loaded.subject.held || loaded.subject.fingerprint !== current.fingerprint || !loaded.subject.contains.includes('image')) continue;
           }
           if (!watchingOnly && route.liveRevisionId) await engine.enqueue(slot, ref, current.fingerprint, 'live', automatic);
-          if (route.candidateRevisionId) await engine.enqueue(slot, ref, current.fingerprint, 'shadow', automatic);
+          if (watched(route)) await engine.enqueue(slot, ref, current.fingerprint, 'shadow', automatic);
         }
       });
     }

@@ -1,5 +1,5 @@
 import { registerAdapter } from '@/lib/decisions/adapters';
-import { VALIDATION_LEASE_MS, type ProviderChoice } from '@/lib/decisions/config';
+import { VALIDATION_LEASE_MS } from '@/lib/decisions/config';
 import { parseLimit, ValidationSpend } from '@/lib/decisions/spending';
 import type { Coverage, DecisionInput, Protocol, RawAnswer } from '@/lib/decisions/types';
 import { makeWorld } from '../../helpers/decisions-world';
@@ -12,10 +12,6 @@ const slot = 'discover-check';
 const primary = { providerId: 'prov-a', protocol: 'decision' as const, model: 'A' };
 const fallback = { providerId: 'prov-b', protocol: 'structured-chat' as const, model: 'B' };
 const dollars = (micros: number) => (micros / 1_000_000).toFixed(6);
-const menu: ProviderChoice[] = [primary, fallback].map((entry) => ({
-  id: entry.providerId, name: entry.model, routes: [{ model: entry.model, protocol: entry.protocol, maxCostMicros: 7 }],
-}));
-
 async function metered(second = false) {
   const world = makeWorld();
   const seen: Array<{ model: string; maxCostMicros?: number }> = [];
@@ -27,7 +23,7 @@ async function metered(second = false) {
       capabilities: { text: true, image: true },
       async prepare() {
         if (settings.unavailable) throw new Error('provider is unavailable');
-        return { provider: 'internal', model, maxCostMicros: model === 'A' ? settings.maximum : settings.secondaryMaximum,
+        return { provider: 'internal', model, maxCostMicros: () => (model === 'A' ? settings.maximum : settings.secondaryMaximum),
           fingerprint: model === 'A' ? settings.fingerprint : settings.other };
       },
       async decide(input: DecisionInput, options: { signal: AbortSignal; maxCostMicros?: number }): Promise<RawAnswer> {
@@ -90,13 +86,12 @@ describe('one explicit spending limit for one validation', () => {
 
   it('releases only the unused part and shows measured totals separately from the route upper bound', async () => {
     const w = await metered(true);
-    const before = await w.config.view(slot, menu);
-    expect(before.revisions[0]).toMatchObject({ estimatedValidationMicros: 28, measuredUsage: null, retryValidation: false });
-    expect((await w.config.view(slot, menu.slice(0, 1))).revisions[0].estimatedValidationMicros).toBeNull();
+    const before = await w.config.view(slot);
+    expect(before.revisions[0]).toMatchObject({ measuredUsage: null, retryValidation: false });
     expect((await w.check(22)).state).toBe('candidate');
     expect(w.seen).toHaveLength(4);
-    const after = await w.config.view(slot, menu);
-    expect(after.candidate).toMatchObject({ estimatedValidationMicros: 28, measuredUsage: { inputTokens: 12, outputTokens: 4, images: 0, costMicros: 20 } });
+    const after = await w.config.view(slot);
+    expect(after.candidate).toMatchObject({ measuredUsage: { inputTokens: 12, outputTokens: 4, images: 0, costMicros: 20 } });
     expect(after.candidate?.validation?.tests).toContainEqual({ name: 'fallback_route_identity', ok: true, code: 'second' });
     expect(after.candidate?.validation?.tests).toContainEqual({ name: 'route_identity', ok: true, code: 'first' });
     expect(after.candidate?.capabilities).toEqual({ text: true });

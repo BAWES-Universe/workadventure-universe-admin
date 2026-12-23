@@ -1,69 +1,57 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getSessionUser } from '@/lib/auth-session';
-import { isSuperAdmin } from '@/lib/super-admin';
-import { ownOrigin, requestOrigin } from '@/lib/origin-policy';
-import { listDecisionProviders } from '@/lib/decisions/provider';
-import { parseLimit } from '@/lib/decisions/spending';
 import { decisionConfig } from '@/lib/decisions';
-import { DecisionConfigError, LIMITS_BODY, PROMOTE_BODY, SAVE_BODY } from '@/lib/decisions/config';
+import { PRIVATE, decisionChange } from '@/lib/decisions/admin-request';
+import { DecisionConfigError, LIMITS_BODY, PROMOTE_BODY, SURE_RANGE } from '@/lib/decisions/config';
 import { isDecisionSlot } from '@/lib/decisions/types';
 
 export const runtime = 'nodejs';
 
+const id = z.string().min(1).max(100);
 const BODY = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('save') }).extend(SAVE_BODY.shape).strict(),
-  // Only real platform routes are available through the admin API. Synthetic fixtures
-  // call the service directly and need neither a request nor a spending limit.
-  z.object({ action: z.literal('validate'), revisionId: z.string().min(1).max(100), spendingLimit: z.string().refine((value) => parseLimit(value) !== null) }).strict(),
   z.object({ action: z.literal('promote') }).extend(PROMOTE_BODY.shape).strict(),
+  z.object({ action: z.literal('stop'), revisionId: id }).strict(),
+  z.object({ action: z.literal('watch'), revisionId: id }).strict(),
+  z.object({ action: z.literal('sure'), revisionId: id, sure: z.number().min(SURE_RANGE.min).max(SURE_RANGE.max) }).strict(),
   z.object({ action: z.literal('limits') }).extend(LIMITS_BODY.shape).strict(),
-  z.object({ action: z.literal('rollback'), revisionId: z.string().min(1).max(100), note: z.string().trim().max(500).optional() }).strict(),
+  z.object({ action: z.literal('rollback'), revisionId: id }).strict(),
 ]);
 
 /**
- * POST /api/admin/decisions/:slot { action }, for a slot named discover-check, picture-check or voice-check (super admins only):
- *  - save { providerId, protocol, model, policyVersion, fallback?, voiceCalibration? } adds a Saved setting (a Universe AI provider only)
- *  - validate { revisionId, spendingLimit } runs the route tests; a setting that passes becomes the Candidate and only watches
- *  - promote { evidence, revisionId } makes the validated Candidate Live and keeps the old one for Roll back
- *  - limits { budget, paidRejectRetries } types what real checks may spend: budget is US dollars (or null: no spending) and paidRejectRetries
- *    the retries after an answer that was paid for and rejected (or null: none). Nothing is pre-filled and no number lives in code
- *  - rollback { revisionId, note? } returns to the last validated setting
- * Every call is logged with who and when. Answers with the slot as it is now.
+ * POST /api/admin/decisions/:slot { action }, for a check named discover-check, picture-check or voice-check (super admins only):
+ *  - promote { revisionId } Use: the model being tried becomes the one in use, and the old one is kept for Go back
+ *  - stop { revisionId } Stop trying
+ *  - watch { revisionId } the second yes: the Discover or picture model being tried may also see real published items
+ *  - sure { revisionId, sure } how sure the model in use must be; saved beside the old value so Go back returns to it
+ *  - limits { paidRejectRetries } how often a rejected paid answer is asked for again (null: the standard number)
+ *  - rollback { revisionId } Go back to the last one
+ * Every change is logged with who and when. Answers with the job as it is now.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ slot: string }> }) {
-  const user = await getSessionUser(request);
-  if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
-  if (request.headers.has('origin') && requestOrigin(request) !== ownOrigin(request)) return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
-  if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') return NextResponse.json({ error: 'Invalid content type' }, { status: 415 });
+  const change = await decisionChange(request);
+  if (change instanceof NextResponse) return change;
   const { slot } = await params;
   if (!isDecisionSlot(slot)) return NextResponse.json({ error: 'Unknown slot' }, { status: 404 });
-  let json: unknown;
+  const parsed = BODY.safeParse(change.json);
+  if (!parsed.success) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
+  const actor = change.actorId;
   try {
-    json = await request.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
-  const body = BODY.safeParse(json);
-  if (!body.success) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
-  try {
-    const action = body.data;
-    if (action.action === 'save') {
-      const { action: _action, ...save } = action;
-      void _action;
-      await decisionConfig.save(slot, save, user.id);
-    } else if (action.action === 'validate') {
-      await decisionConfig.validate(slot, action.revisionId, user.id, action.spendingLimit);
-    } else if (action.action === 'limits') {
-      const { action: _action, ...limits } = action;
-      void _action;
-      await decisionConfig.setLimits(slot, limits, user.id);
-    } else if (action.action === 'promote') {
-      await decisionConfig.promote(slot, action.evidence, user.id, action.revisionId);
+    const body = parsed.data;
+    if (body.action === 'promote') {
+      await decisionConfig.promote(slot, body.evidence ?? '', actor, body.revisionId);
+    } else if (body.action === 'stop') {
+      await decisionConfig.stop(slot, body.revisionId, actor);
+    } else if (body.action === 'watch') {
+      await decisionConfig.watch(slot, body.revisionId, actor);
+    } else if (body.action === 'sure') {
+      await decisionConfig.setSure(slot, body.revisionId, body.sure, actor);
+    } else if (body.action === 'limits') {
+      const { action: _action, ...limits } = body;
+      await decisionConfig.setLimits(slot, limits, actor);
     } else {
-      await decisionConfig.rollback(slot, action.note ?? null, user.id, action.revisionId);
+      await decisionConfig.rollback(slot, null, actor, body.revisionId);
     }
-    return NextResponse.json({ slot: await decisionConfig.view(slot, await listDecisionProviders()) }, { headers: { 'Cache-Control': 'private, no-store' } });
+    return NextResponse.json({ slot: await decisionConfig.view(slot) }, { headers: PRIVATE });
   } catch (error) {
     if (error instanceof DecisionConfigError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     console.error('[Decisions] slot_change_failed', { slot });

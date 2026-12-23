@@ -1,29 +1,40 @@
 import { createConfigService } from '@/lib/decisions/config';
 import { createVoiceService } from '@/lib/decisions/voice-service';
-import { createVoiceAdapter, type AskVoice } from '@/lib/decisions/voice-routes';
+import { createVoiceAdapter, type AskVoice, type VoiceTarget } from '@/lib/decisions/voice-routes';
+import type { CompanyId } from '@/lib/decisions/companies';
 import { interpretVoice, type VoiceInput } from '@/lib/decisions/voice';
 import { MemoryDecisionStore } from '../../helpers/decisions-memory-store';
-import { makeWorld } from '../../helpers/decisions-world';
+import { PROBE_SAMPLES, makeWorld } from '../../helpers/decisions-world';
+
+jest.mock('@/lib/db', () => ({ prisma: {} }));
 
 const calibration = { clearAt: .18, sendAt: .87, reportId: 'fake-report', deadlineMs: 500 };
-const body = { providerId: 'server', protocol: 'decision' as const, model: 'pplx-decider-v1.3', policyVersion: 'synthetic', voiceCalibration: calibration };
+const body = { providerId: 'server', protocol: 'decision' as const, model: 'pplx-decider-v1.3', policyVersion: 'synthetic', calibration: calibration };
 const input: VoiceInput = { line: 'TEST_MARKER_LINE', brickName: 'TEST_MARKER_NAME', people: 2, askedQuestion: false, secondsSinceReply: null };
 const probes: AskVoice = async (_, data) => data.line.startsWith('Pip,') ? .99 : .01;
 const slot = 'voice-check';
+const target = (model = body.model, company: CompanyId = 'perplexity', url = 'https://api.perplexity.ai/v1/decisions'): VoiceTarget =>
+  ({ company, protocol: company === 'deepseek' ? 'structured-chat' : 'decision', model, url, inPerM: company === 'own' ? 0 : 0.02, outPerM: 0, key: 'fake' });
+/** The connection behind whichever setting is asking. */
+const connected = async () => target();
 
 function setup(askVoice: AskVoice = probes, allow = true) {
   const store = new MemoryDecisionStore();
   store.addProvider('server', 'Synthetic');
   const engine = { repinAfterChange: jest.fn() };
   // A paid call is counted before it is sent (lib/voice-spend.ts); here it is a stand-in that says yes or no
-  const spend = jest.fn<Promise<boolean>, [unknown]>().mockResolvedValue(allow);
-  const config = createConfigService({ store, engine, askVoice, spendVoice: spend });
+  const settle = jest.fn(async (_actual: number | null) => {});
+  const spend = jest.fn<Promise<typeof settle | null>, [unknown]>().mockResolvedValue(allow ? settle : null);
+  const config = createConfigService({ store, engine, askVoice, samples: PROBE_SAMPLES });
   const log = jest.fn<Promise<void>, [unknown]>().mockResolvedValue(undefined);
   const decide = (ask: AskVoice, caller = new AbortController().signal, start?: number) =>
     createVoiceService({ store, ask, log, spend })(input, caller, start);
   const candidate = async (model = body.model) => {
     const saved = await config.save(slot, { ...body, model }, 'admin');
-    return config.validate(slot, saved.id, 'admin');
+    await config.validate(slot, saved.id, 'admin', '1');
+    // The test sets its own thresholds; these tests are about what is done with given ones
+    await store.updateRevision(saved.id, { calibration });
+    return (await store.getRevision(saved.id))!;
   };
   const promote = async (model = body.model) => {
     const revision = await candidate(model);
@@ -40,42 +51,84 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
       const id = await promote();
       spend.mockClear();
       const order: string[] = [];
-      spend.mockImplementation(async () => { order.push('spend'); return true; });
+      spend.mockImplementation(async () => { order.push('spend'); return jest.fn(async () => {}); });
       const ask = jest.fn<ReturnType<AskVoice>, Parameters<AskVoice>>(async (_r, _i, _s, beforeSend) => {
-        await beforeSend();
+        await beforeSend(5);
         order.push('ask');
         return order.filter((step) => step === 'ask').length === 1 ? 'transient' : .95;
       });
       expect(await decide(ask)).toMatchObject({ outcome: 'send' });
       expect(order).toEqual(['spend', 'ask', 'spend', 'ask']);
-      expect(spend).toHaveBeenCalledWith({ revisionId: id, source: 'live' });
+      expect(spend).toHaveBeenCalledWith({ revisionId: id, source: 'live', maximumMicros: 5 });
       // The stop says no: the adapter stops before its request, the caller gets the plain failure and the log says why
-      spend.mockResolvedValue(false);
+      spend.mockResolvedValue(null);
       log.mockClear();
       const sent = jest.fn();
-      const stopped: AskVoice = async (_r, _i, _s, beforeSend) => ((await beforeSend()) ?? (sent(), .95));
+      const stopped: AskVoice = async (_r, _i, _s, beforeSend) => ((await beforeSend(5)) ?? (sent(), .95));
       expect(await decide(stopped)).toEqual({ outcome: 'review', reason: 'unavailable', addressed: null, score: null });
       expect(sent).not.toHaveBeenCalled();
       expect(log.mock.calls).toEqual([[{ revisionId: id, latencyMs: expect.any(Number), reason: 'limit', outcome: 'review', score: null }]]);
+    });
+
+    it('settles each sent call to what the company charged', async () => {
+      const { promote, decide, spend } = setup();
+      await promote();
+      const settle = jest.fn(async () => {});
+      spend.mockResolvedValue(settle);
+      await decide(async (_r, _i, _s, beforeSend, used) => (await beforeSend(5)) ?? (used?.(3), .95));
+      expect(settle).toHaveBeenCalledWith(3);
     });
 
     it('stops every call when nothing says it may spend (no stop wired is a stop)', async () => {
       const { promote, store } = setup();
       await promote();
       const sent = jest.fn();
-      const ask: AskVoice = async (_r, _i, _s, beforeSend) => ((await beforeSend()) ?? (sent(), .95));
+      const ask: AskVoice = async (_r, _i, _s, beforeSend) => ((await beforeSend(5)) ?? (sent(), .95));
       const bare = createVoiceService({ store, ask, log: jest.fn().mockResolvedValue(undefined) });
       expect(await bare(input, new AbortController().signal)).toMatchObject({ outcome: 'review', reason: 'unavailable' });
       expect(sent).not.toHaveBeenCalled();
     });
 
-    it('does not let a setting be validated, so none can go Live, while the stop says no (the validation names it)', async () => {
-      const { config, spend } = setup(async (_r, _i, _s, beforeSend) => ((await beforeSend()) ?? .5), false);
+    it('tries no model without a typed amount, and sends nothing past it', async () => {
+      const sent = jest.fn();
+      const { config } = setup(async (_r, _i, _s, beforeSend) => ((await beforeSend(5)) ?? (sent(), .5)));
       const saved = await config.save(slot, body, 'admin');
-      const validated = await config.validate(slot, saved.id, 'admin');
-      expect(validated.validation?.passed).toBe(false);
-      expect(validated.validation?.tests[0]).toMatchObject({ ok: false, code: 'limit' });
-      expect(spend).toHaveBeenCalledWith({ revisionId: saved.id, source: 'validate' });
+      await expect(config.validate(slot, saved.id, 'admin')).rejects.toMatchObject({ code: 'spending_limit_required' });
+      const validated = await config.validate(slot, saved.id, 'admin', '0.000004');
+      expect(validated.state).toBe('saved');
+      expect(validated.validation?.tests[0]).toMatchObject({ ok: false, code: 'spending_limit_reached' });
+      expect(sent).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('trying a model', () => {
+    const scored = (yes: number, no: number, cost: number | null = 2): AskVoice => async (_r, data, _s, beforeSend, used) => {
+      const stop = await beforeSend(5);
+      if (stop) return stop;
+      used?.(cost);
+      return data.line.startsWith('Pip,') ? yes : no;
+    };
+    async function tried(ask: AskVoice) {
+      const { config } = setup(ask);
+      const saved = await config.save(slot, { ...body, calibration: undefined }, 'admin');
+      return config.validate(slot, saved.id, 'admin', '1');
+    }
+
+    it('sets how sure it must be so that no test line would have been decided wrongly, and records the score', async () => {
+      const revision = await tried(scored(.9, .7));
+      expect(revision.state).toBe('candidate');
+      expect(revision.calibration).toMatchObject({ clearAt: .29, sendAt: .71, deadlineMs: 1000 });
+      expect(revision.validation?.score).toMatchObject({ right: 1, total: 2, costMicros: 4 });
+    });
+
+    it('does not pass a model that was almost certain about a line it got wrong', async () => {
+      const revision = await tried(scored(.9, .995));
+      expect(revision).toMatchObject({ state: 'saved', validation: { passed: false, tests: [{ code: 'not_sure_enough' }] } });
+    });
+
+    it('stops when the company does not say what a call cost', async () => {
+      const revision = await tried(scored(.9, .1, null));
+      expect(revision).toMatchObject({ state: 'saved', validation: { tests: [{ code: 'unknown_charge' }] } });
     });
   });
 
@@ -107,15 +160,15 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
     expect(JSON.stringify([store.events, log.mock.calls])).not.toContain('TEST_MARKER');
   });
 
-  it('requires a supported single route and a measured calibration', async () => {
+  it('takes one model and well formed thresholds only', async () => {
     const { config } = setup();
     for (const change of [
-      { voiceCalibration: undefined }, { voiceCalibration: { ...calibration, sendAt: .18 } },
-      { voiceCalibration: { ...calibration, deadlineMs: 0 } }, { model: 'invented' },
-      { protocol: 'structured-chat' as const }, { fallback: { model: body.model, protocol: body.protocol, providerId: 'server' } },
+      { calibration: { ...calibration, sendAt: .18 } }, { calibration: { ...calibration, deadlineMs: 0 } },
+      { fallback: { model: body.model, protocol: body.protocol, providerId: 'server' } },
     ]) {
       await expect(config.save(slot, { ...body, ...change }, 'admin')).rejects.toMatchObject({ code: 'invalid_voice_route' });
     }
+    await expect(config.save(slot, { ...body, providerId: 'someones-key' }, 'admin')).rejects.toMatchObject({ code: 'provider_not_allowed' });
     await expect(config.save('discover-check', body, 'admin')).rejects.toMatchObject({ code: 'invalid_calibration' });
   });
 
@@ -178,7 +231,7 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
     caller.abort();
     expect(await decide(ask, caller.signal)).toMatchObject({ reason: 'timeout' });
     expect(await decide(ask)).toMatchObject({ reason: 'invalid_result' });
-    store.revisions[0].voiceCalibration = null;
+    store.revisions[0].calibration = null;
     expect(await decide(ask)).toMatchObject({ reason: 'uncalibrated' });
     expect(ask).toHaveBeenCalledTimes(1);
   });
@@ -205,7 +258,7 @@ describe('fake transport only', () => {
         await promote('pplx-decider-flash-v1.3');
         await config.rollback(slot, null, 'admin'); // same pointer, different generation
       }
-      return { endpoint: 'https://api.perplexity.ai', key: 'fake' };
+      return target();
     };
     const request = jest.fn(async () => new Response(null, { status: 503 }));
     const result = await decide(createVoiceAdapter(credential, request));
@@ -225,7 +278,7 @@ describe('fake transport only', () => {
       const ask = createVoiceAdapter(async () => {
         // Advance monotonic time without firing the timer callback.
         jest.spyOn(performance, 'now').mockReturnValue(calibration.deadlineMs + 1);
-        return { endpoint: 'https://api.perplexity.ai', key: 'fake' };
+        return target();
       }, request);
       expect(await decide(ask)).toMatchObject({ reason: 'timeout' });
       expect(request).not.toHaveBeenCalled();
@@ -242,55 +295,61 @@ describe('fake transport only', () => {
     const request = jest.fn(async () => new Response(null, { status: 503 }));
     const ask = createVoiceAdapter(async () => {
       caller.abort();
-      return { endpoint: 'https://api.perplexity.ai', key: 'fake' };
+      return target();
     }, request);
     expect(await decide(ask, caller.signal)).toMatchObject({ reason: 'timeout' });
     expect(request).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['jev-1.16.0', 'https://api.typesafe.ai/v1/systemone'],
-    ['pplx-decider-v1.3', 'https://api.perplexity.ai/v1/decisions'],
-    ['pplx-decider-flash-v1.3', 'https://api.perplexity.ai/v1/decisions'],
-    ['celeris-1.1-decision', 'https://inference.celeris.ai/celeris-1-decision/v1/systemone'],
-    ['deepseek-flash', 'https://api.deepseek.com/chat/completions'],
-    ['in-house-decider-v1.3', 'https://decider.internal/v1/decisions'],
-  ])('sends the five fields to the pinned %s adapter and converts its response', async (model, url) => {
-    const revision = await setup().candidate();
-    const wireModel = model.startsWith('in-house') ? 'pplx-decider-v1.3' : model;
-    const chat = model === 'deepseek-flash';
+  it.each<[CompanyId, string, string]>([
+    ['typesafe', 'jev-1.16.0', 'https://api.typesafe.ai/v1/systemone'],
+    ['perplexity', 'pplx-decider-v1.3', 'https://api.perplexity.ai/v1/decisions'],
+    ['celeris', 'celeris-1.1-decision', 'https://inference.celeris.ai/celeris-1-decision/v1/systemone'],
+    ['openrouter', 'typesafe/jev-1.16', 'https://openrouter.ai/api/v1/decisions'],
+    ['deepseek', 'deepseek-flash', 'https://api.deepseek.com/chat/completions'],
+    ['own', 'our-decider', 'https://decider.example.test/v1/decisions'],
+  ])('sends %s the five fields and nothing else, and reads its answer', async (company, model, url) => {
+    const route = target(model, company, url);
+    const revision = { ...(await setup().candidate(model)), protocol: route.protocol };
+    const chat = company === 'deepseek';
     const request = jest.fn(async (_url: unknown, init?: RequestInit) => {
       const data = JSON.parse(String(init?.body));
-      expect(data.model).toBe(wireModel);
+      expect(data.model).toBe(model);
       expect(JSON.parse(chat ? data.messages[1].content : data.state)).toEqual(input);
       if (chat) expect(data.response_format.type).toBe('json_object');
       else expect(data.questions.addressed.type).toBe('noul');
+      // OpenRouter is told to use the model's own maker alone, and only if it keeps nothing
+      expect(data.provider).toEqual(company === 'openrouter' ? { zdr: true, allow_fallbacks: false, only: ['typesafe'] } : undefined);
       return Response.json(chat
-        ? { model: wireModel, choices: [{ finish_reason: 'stop', message: { content: '{"score":0.97}' } }] }
-        : { model: wireModel, answers: { addressed: { type: 'noul', noul: .97 } } });
+        ? { model, choices: [{ finish_reason: 'stop', message: { content: '{"score":0.97}' } }], usage: { prompt_tokens: 100, completion_tokens: 10 } }
+        : { model: company === 'openrouter' ? model + '-20260917' : model, ...(company === 'openrouter' && { provider: 'TypeSafe' }), answers: { addressed: { type: 'noul', noul: .97 } }, usage: { input_tokens: 100 } });
     });
-    const ask = createVoiceAdapter(async () => ({ endpoint: url, key: 'fake' }), request);
-    expect(await ask({ ...revision, model, protocol: chat ? 'structured-chat' : 'decision' }, input, new AbortController().signal, allowSend)).toBe(.97);
+    const used = jest.fn();
+    const ask = createVoiceAdapter(async () => route, request);
+    expect(await ask(revision, input, new AbortController().signal, allowSend, used)).toBe(.97);
     expect(request).toHaveBeenCalledWith(url, expect.objectContaining({ redirect: 'error', cache: 'no-store' }));
+    expect(used).toHaveBeenCalledWith(company === 'own' ? 0 : 2);
   });
 
-  it('stops if the provider is repointed and refuses mismatched or malformed replies', async () => {
+  it('stops if the connection is no longer the model that was tested, and refuses mismatched or malformed replies', async () => {
     const revision = await setup().candidate();
     const signal = new AbortController().signal;
     const request = jest.fn(async () => Response.json({ model: 'wrong', answers: { addressed: { type: 'noul', noul: 1 } } }));
-    const credential = async () => ({ endpoint: 'https://api.perplexity.ai', key: 'fake' });
-    const wrong = createVoiceAdapter(async () => ({ endpoint: 'https://malicious.invalid', key: 'fake' }), request);
-    expect(await wrong(revision, input, signal, allowSend)).toBe('unavailable');
+    const replaced = createVoiceAdapter(async () => target('another-model'), request);
+    expect(await replaced(revision, input, signal, allowSend)).toBe('unavailable');
     expect(request).not.toHaveBeenCalled();
-    expect(await createVoiceAdapter(credential, request)(revision, input, signal, allowSend)).toBe('invalid_result');
-    const invalid = createVoiceAdapter(credential, async () => new Response(input.line));
+    expect(await createVoiceAdapter(connected, request)(revision, input, signal, allowSend)).toBe('invalid_result');
+    const invalid = createVoiceAdapter(connected, async () => new Response(input.line));
     expect(await invalid(revision, input, signal, allowSend)).toBe('invalid_result');
+    // OpenRouter passing the words to anyone but the maker is not an answer
+    const elsewhere = createVoiceAdapter(async () => target('typesafe/jev-1.16', 'openrouter'), async () => Response.json({ model: 'typesafe/jev-1.16', provider: 'Other', answers: { addressed: { noul: 1 } } }));
+    expect(await elsewhere({ ...revision, model: 'typesafe/jev-1.16' }, input, signal, allowSend)).toBe('invalid_result');
   });
 
   it('never echoes vendor text in a response or the log', async () => {
     const { decide, promote, log } = setup();
     await promote();
-    const ask = createVoiceAdapter(async () => ({ endpoint: 'https://api.perplexity.ai', key: 'fake' }), async () => { throw new Error(input.line); });
+    const ask = createVoiceAdapter(connected, async () => { throw new Error(input.line); });
     const result = await decide(ask);
     expect(result.reason).toBe('unavailable');
     expect(JSON.stringify([result, log.mock.calls])).not.toContain('TEST_MARKER');

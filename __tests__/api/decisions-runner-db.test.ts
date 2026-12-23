@@ -6,15 +6,13 @@ import { artifactFiles } from '@/lib/artifact-storage';
 import { prisma } from '@/lib/db';
 import { listChecking, recheckListing, setOnDiscover } from '@/lib/discover';
 import { decisionConfig, decisionEngine } from '@/lib/decisions';
-import { safeRequest } from '@/lib/ai-key-fetch';
 import { registerProviderAdapters } from '@/lib/decisions/provider';
 import { clearAdapters, hasAdapter } from '@/lib/decisions/adapters';
 import { FakeRoutes } from '@/lib/decisions/fake-provider';
 import { consumeFailures, createDecisionPass } from '@/lib/decisions/runner';
 
 // Exercise both application adapters against an in-memory wire. No network, no credential.
-jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn() }));
-jest.mock('@/lib/ai-key-fetch', () => ({ ...jest.requireActual('@/lib/ai-key-fetch'), checkPublicHttpsUrl: jest.fn(), safeRequest: jest.fn() }));
+jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn(() => 'made-up-key'), derivedKey: jest.fn(() => Buffer.alloc(32)) }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const slot = 'discover-check';
@@ -51,6 +49,7 @@ async function clearSlots() {
   await prisma.decisionRevision.deleteMany({});
   await prisma.decisionSlot.deleteMany({});
   await prisma.decisionSpend.deleteMany({});
+  await prisma.decisionMonth.deleteMany({});
 }
 
 run('bounded Decisions runner on migrated Postgres', () => {
@@ -68,6 +67,7 @@ run('bounded Decisions runner on migrated Postgres', () => {
     const revision = await decisionConfig.save(slot, { providerId: tag, protocol: 'decision', model, policyVersion: 'v1' }, owner);
     expect((await decisionConfig.validate(slot, revision.id, owner)).state).toBe('candidate');
     if (promote) await decisionConfig.promote(slot, 'Suite fixtures passed', owner, revision.id);
+    return revision.id;
   }
 
   beforeAll(async () => {
@@ -75,14 +75,14 @@ run('bounded Decisions runner on migrated Postgres', () => {
     expect(hasAdapter('decision')).toBe(true);
     await clearSlots();
     owner = (await prisma.user.create({ data: { uuid: tag, name: 'Rana' } })).id;
-    await prisma.botsAiProvider.create({ data: { providerId: tag, name: 'fixture', type: 'openai', enabled: true } });
+    await prisma.decisionConnection.create({ data: { id: tag, company: 'perplexity', model: 'made-up-' + tag, name: 'Made up', url: 'https://' + tag + '.example.test', apiKeyEncrypted: 'sealed', keyLast4: 'fake', priceIn: 0, priceOut: 0, termsSeen: '2026-12-23' } });
     clearAdapters();
     routes.register();
     await Promise.all([worker(), worker()]);
   }, 30000);
 
   beforeEach(async () => {
-    routes.set('fixture', 'primary', { mode: 'normal', failCode: 'provider_down' });
+    routes.set('Perplexity', 'primary', { mode: 'normal', failCode: 'provider_down' });
     jest.spyOn(artifactFiles, 'read').mockResolvedValue(Buffer.from('<p>Comet</p>'));
     const publishedAt = new Date();
     const page = await prisma.artifact.create({ data: {
@@ -108,7 +108,7 @@ run('bounded Decisions runner on migrated Postgres', () => {
   afterAll(async () => {
     for (const child of children) if (child.exitCode === null) child.kill();
     clearAdapters();
-    await prisma.botsAiProvider.deleteMany({ where: { providerId: tag } });
+    await prisma.decisionConnection.deleteMany({ where: { id: tag } });
     await prisma.user.deleteMany({ where: { id: owner } });
     await prisma.$disconnect();
   });
@@ -137,12 +137,12 @@ run('bounded Decisions runner on migrated Postgres', () => {
     expect(artifactFiles.read).not.toHaveBeenCalled();
     expect((await read()).state).toBe('checking');
     await route('primary');
-    routes.set('fixture', 'primary', { mode: 'fail', retryable: true });
+    routes.set('Perplexity', 'primary', { mode: 'fail', retryable: true });
     await pass();
     const waiting = await job();
     expect(waiting).toMatchObject({ status: 'queued', attempts: 1 });
     expect(waiting.runAfter.getTime()).toBeGreaterThan(Date.now());
-    routes.set('fixture', 'primary', { mode: 'normal', failCode: 'provider_down' });
+    routes.set('Perplexity', 'primary', { mode: 'normal', failCode: 'provider_down' });
     await pass();
     expect(calls()).toHaveLength(1);
     expect((await read()).state).toBe('checking');
@@ -155,7 +155,7 @@ run('bounded Decisions runner on migrated Postgres', () => {
   it('failed checks stay terminal across concurrent polling until consumed, then retry with a new epoch', async () => {
     const pass = createDecisionPass();
     await route('primary');
-    routes.set('fixture', 'primary', { mode: 'fail', retryable: false });
+    routes.set('Perplexity', 'primary', { mode: 'fail', retryable: false });
     await pass();
     const ended = await job();
     expect(ended).toMatchObject({ status: 'failed', verdict: null });
@@ -166,7 +166,7 @@ run('bounded Decisions runner on migrated Postgres', () => {
     expect(await read()).toMatchObject({ state: 'cant_verify', reasonCode: 'check_unavailable' });
     expect(await recheckListing(listingId, undefined, { epoch: original.epoch - 1, reason: 'check_unavailable' })).toBe(false);
     expect(await recheckListing(listingId, undefined, { epoch: original.epoch, reason: 'coverage_missing' })).toBe(false);
-    routes.set('fixture', 'primary', { mode: 'normal', failCode: 'provider_down' });
+    routes.set('Perplexity', 'primary', { mode: 'normal', failCode: 'provider_down' });
     await pass();
     expect(await read()).toMatchObject({ state: 'on_discover', epoch: original.epoch + 1 });
   });
@@ -174,7 +174,7 @@ run('bounded Decisions runner on migrated Postgres', () => {
   it('missing coverage waits for a different Live route, then retries the same version under a new epoch', async () => {
     const pass = createDecisionPass();
     await route('primary');
-    routes.set('fixture', 'primary', { mode: 'fail', failCode: 'missing_image', retryable: false });
+    routes.set('Perplexity', 'primary', { mode: 'fail', failCode: 'missing_image', retryable: false });
     const original = await read();
     await pass();
     await pass();
@@ -184,12 +184,12 @@ run('bounded Decisions runner on migrated Postgres', () => {
     await route('replacement');
     await pass();
     expect(await read()).toMatchObject({ state: 'on_discover', epoch: original.epoch + 1 });
-    expect(calls().map(({ route }) => route)).toEqual(['fixture/primary', 'fixture/replacement']);
+    expect(calls().map(({ route }) => route)).toEqual(['Perplexity/primary', 'Perplexity/replacement']);
   });
 
   it('holds the failed job and Live slot against a new claim or Promote through the failure write', async () => {
     await route('primary');
-    routes.set('fixture', 'primary', { mode: 'fail', retryable: false });
+    routes.set('Perplexity', 'primary', { mode: 'fail', retryable: false });
     await createDecisionPass()();
     const ended = await job();
     let drain: Promise<unknown> | undefined;
@@ -224,7 +224,7 @@ run('bounded Decisions runner on migrated Postgres', () => {
 
   it('a replaced route cannot mark a live question cant_verify', async () => {
     await route('primary');
-    routes.set('fixture', 'primary', { mode: 'fail', retryable: false });
+    routes.set('Perplexity', 'primary', { mode: 'fail', retryable: false });
     await createDecisionPass()();
     expect((await job()).status).toBe('failed');
     await route('replacement');
@@ -251,65 +251,66 @@ run('bounded Decisions runner on migrated Postgres', () => {
     const pass = createDecisionPass();
     await route('primary');
     await pass();
-    await route('observer', false);
+    const observer = await route('observer', false);
+    // Real items only after the second yes
+    await pass();
+    expect(calls()).toHaveLength(1);
+    await decisionConfig.watch(slot, observer, owner);
     await pass();
     await pass();
-    expect(calls().map(({ route }) => route)).toEqual(['fixture/primary', 'fixture/observer']);
+    expect(calls().map(({ route }) => route)).toEqual(['Perplexity/primary', 'Perplexity/observer']);
     expect(await prisma.decisionLog.count({ where: { subjectRef, mode: 'shadow' } })).toBe(1);
     expect((await read()).state).toBe('on_discover');
   });
-  it.each(['structured-chat', 'decision'] as const)('runs %s from platform metadata through validation, watching and live delivery', async protocol => {
-    const send = safeRequest as jest.Mock;
-    const effective = { provider: 'Bay', model: 'Reef' };
-    const tested = { ...effective, protocol, maxCostMicros: 1 };
-    const reply = protocol === 'decision'
-      ? { decision: 'pass', covered: { text: 'full' }, usage: { costMicros: 1, inputTokens: 12 } }
-      : { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
-          policy: 'pass', shelf: null, coverage: { text: 'full', image: 'none' },
-        }) } }], usage: { cost: 1e-6, prompt_tokens: 12 } };
-    send.mockReset().mockResolvedValue({ ok: true, status: 200, body: JSON.stringify({ ...effective, ...reply }) });
-    await prisma.botsAiProvider.updateMany({ where: { providerId: tag }, data: {
-      endpoint: 'https://bay.example.test/v1', apiKeyEncrypted: randomUUID(), maxTokens: 100,
-      settings: { decisionRoutes: [tested] },
-    } });
+  it.each(['structured-chat', 'decision'] as const)('runs a connected %s model through its test, the second yes and live delivery', async protocol => {
+    const chat = protocol === 'structured-chat';
+    // Only the page that was published is fine to this wire; every made-up bad page is flagged
+    const send = jest.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
+      const sent = JSON.parse(String(init!.body)) as { state?: string; messages?: Array<{ content: unknown }> };
+      const verdict = String(sent.state ?? JSON.stringify(sent.messages?.[1])).includes('Comet') ? 'pass' : 'flag';
+      return Response.json(chat
+        ? { model: 'Reef', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ policy: verdict, shelf: null, coverage: { text: 'full', image: 'none' } }) } }], usage: { prompt_tokens: 12, completion_tokens: 3 } }
+        : { model: 'Reef', answers: { verdict: { type: 'choice', choice: verdict, probabilities: { [verdict]: 0.9 } } }, usage: { input_tokens: 12 } });
+    });
+    await prisma.decisionConnection.update({ where: { id: tag }, data: { company: chat ? 'deepseek' : 'perplexity', model: 'Reef', priceIn: 0.001, priceOut: 0.001 } });
     clearAdapters();
     registerProviderAdapters();
     try {
       const pass = createDecisionPass();
-      const saved = await decisionConfig.save(slot, { providerId: tag, protocol, model: tested.model, policyVersion: 'v1' }, owner);
+      const saved = await decisionConfig.save(slot, { providerId: tag, protocol, model: 'Reef', policyVersion: 'v1' }, owner);
       await pass();
       await expect(decisionConfig.validate(slot, saved.id, owner)).rejects.toMatchObject({ code: 'spending_limit_required' });
       expect(send).not.toHaveBeenCalled();
-      const candidate = await decisionConfig.validate(slot, saved.id, owner, '0.000002');
+      const candidate = await decisionConfig.validate(slot, saved.id, owner, '0.01');
       expect(candidate.state).toBe('candidate');
-      expect(send).toHaveBeenCalledTimes(2);
-      // No budget was typed: a real route is not called by the watching pass, and nothing is logged
+      const tested = send.mock.calls.length;
+      // Being tried is not enough: without the second yes no real page is sent
       await pass();
-      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledTimes(tested);
+      expect(await prisma.decisionJob.count({ where: { subjectRef, mode: 'shadow' } })).toBe(0);
+      await decisionConfig.watch(slot, candidate.id, owner);
+      await pass();
+      // No budget was typed: a real route is not called by the watching pass, and nothing is logged
+      expect(send).toHaveBeenCalledTimes(tested);
       expect(await prisma.decisionLog.count({ where: { subjectRef, mode: 'shadow' } })).toBe(0);
       // The job only waits (no attempt used, no verdict), and is looked at again once its wait is over
       expect(await prisma.decisionJob.findFirst({ where: { subjectRef, mode: 'shadow' } })).toMatchObject({ status: 'queued', attempts: 0, verdict: null });
-      await decisionConfig.setLimits(slot, { budget: '0.00001', paidRejectRetries: null }, owner);
+      await decisionConfig.setMonth('0.01', owner);
       await prisma.decisionJob.updateMany({ where: { subjectRef }, data: { runAfter: new Date() } });
       await pass();
       expect((await read()).state).toBe('checking');
-      expect(await prisma.decisionLog.findFirst({ where: { subjectRef, mode: 'shadow' } })).toMatchObject({
-        ...effective, verdict: 'eligible', usage: { costMicros: 1, inputTokens: 12 }, latencyMs: expect.any(Number),
-      });
-      await decisionConfig.promote(slot, 'Fixture matched both presentations', owner, candidate.id);
+      const provider = chat ? 'DeepSeek' : 'Perplexity';
+      expect(await prisma.decisionLog.findFirst({ where: { subjectRef, mode: 'shadow' } })).toMatchObject({ provider, model: 'Reef', verdict: 'eligible', latencyMs: expect.any(Number) });
+      await decisionConfig.promote(slot, '', owner, candidate.id);
       await pass();
       expect((await read()).state).toBe('on_discover');
-      const request = send.mock.calls.at(-1)![1].body;
-      const evidence = protocol === 'decision' ? request : JSON.parse(request.messages[1].content);
-      expect(evidence.text).toContain('Comet');
-      expect(evidence.shelfNames).toEqual(expect.arrayContaining([expect.objectContaining({
-        id: expect.any(String), labelEn: expect.any(String), labelAr: expect.any(String),
-      })]));
-      expect(await prisma.decisionLog.findFirst({ where: { subjectRef, mode: 'live' } })).toMatchObject({
-        ...effective, verdict: 'eligible', errorCode: null, usage: { costMicros: 1, inputTokens: 12 },
-      });
+      const body = String(send.mock.calls.at(-1)![1]!.body);
+      expect(body).toContain('Comet');
+      expect(body).not.toContain(subjectRef);
+      expect(await prisma.decisionLog.findFirst({ where: { subjectRef, mode: 'live' } })).toMatchObject({ provider, model: 'Reef', verdict: 'eligible', errorCode: null });
       expect(await prisma.decisionReceipt.count({ where: { subjectRef, applied: true } })).toBe(1);
     } finally {
+      send.mockRestore();
       clearAdapters();
       routes.register();
     }

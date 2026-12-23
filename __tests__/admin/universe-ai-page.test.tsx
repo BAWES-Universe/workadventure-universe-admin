@@ -24,11 +24,11 @@ function answer(providers: unknown[], patch: { ok: boolean; body?: unknown } = {
     if (url === '/api/auth/me') return Promise.resolve({ ok: true, json: () => Promise.resolve({ user: { isSuperAdmin: true } }) });
     if (url === '/api/admin/decisions') return Promise.resolve({
       ok: true,
-      json: async () => ({ slots: [
-        { slot: 'discover-check' },
-        { slot: 'picture-check' },
-        { slot: 'voice-check', live: { number: 2 }, candidate: { number: 3 }, rollbackTo: { number: 1 } },
-      ] }),
+      json: async () => ({
+        slots: [{ slot: 'discover-check' }, { slot: 'picture-check' }, { slot: 'voice-check', live: { providerId: 'conn', model: 'jev-1.16.0' } }],
+        connections: [{ id: 'conn', company: 'typesafe', name: 'Jev 1.16', keyLast4: '81fa' }],
+        today: { 'voice-check': 12 }, testMicros: {}, voiceLimits: { perMinute: null, perDay: null }, termsChecked: '2026-12-23',
+      }),
     });
     if (init?.method === 'PATCH') return Promise.resolve({ ok: patch.ok, status: patch.ok ? 200 : 400, json: () => Promise.resolve(patch.body) });
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(providers) });
@@ -50,22 +50,26 @@ describe('Universe AI page', () => {
     expect(screen.getByText(/People see one choice, Universe AI: it uses the default below/)).toBeTruthy();
   });
 
-  it('shows all three Decisions slots and the voice route revisions', async () => {
+  it('shows one Decision models section: the three jobs and what is connected', async () => {
     answer([deepseek]);
     render(<AiProvidersPage />);
-    expect(await screen.findByText('Voice check')).toBeTruthy();
-    for (const label of ['Discover check', 'Picture check', 'Live #2', 'Candidate #3', 'Roll back to #1']) {
-      expect(screen.getByText(label)).toBeTruthy();
+    const section = (await screen.findByRole('heading', { name: 'Decision models' })).closest('section')!;
+    for (const text of ['Is this meant for the Brick?', 'Is this page fine to list?', 'Is this picture fine to list?', '••••81fa', 'Add a decision model']) {
+      expect(await within(section).findByText(text)).toBeTruthy();
     }
+    expect(within(section).getByTestId('decision-job-voice-check').getAttribute('href')).toBe('/admin/ai-providers/decisions/voice-check');
+    expect(within(section).getByTestId('decision-job-voice-check').textContent).toContain('Jev 1.16');
+    expect(screen.queryByText('Voice check')).toBeNull();
   });
 
-  it('shows the Arabic voice check and revision status right to left', async () => {
+  it('shows the section right to left in Arabic, with names and keys kept apart', async () => {
     const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
     try {
       answer([deepseek]);
       render(<AiProvidersPage />);
-      expect((await screen.findByText('فحص الصوت')).closest('section')?.dir).toBe('rtl');
-      expect(screen.getByText('المسار الحالي #2')).toBeTruthy();
+      const question = await screen.findByText('هل هذا موجّه إلى Brick؟');
+      expect(question.closest('section')?.dir).toBe('rtl');
+      expect((await screen.findByText('••••81fa')).tagName).toBe('BDI');
     } finally {
       language.mockRestore();
     }

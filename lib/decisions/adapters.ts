@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type {
+  Calibration,
   Coverage,
   DecisionAdapter,
   DecisionInput,
@@ -44,6 +45,8 @@ export interface AdapterContext {
   /** A live or watching job carries its saved validation. Only the validation service calls with undefined. */
   validation?: ValidationReport | null;
   fallback?: boolean;
+  /** The live or watching setting's thresholds. Absent while a model is being tried: its raw answers set them. */
+  calibration?: Calibration | null;
 }
 
 export type AdapterFactory = (context: AdapterContext) => DecisionAdapter;

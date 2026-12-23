@@ -4957,11 +4957,50 @@ model DecisionSlot {
   candidateRevisionId String?  @map("candidate_revision_id")
   // The last live revision before the current one that passed its checks: where Roll back goes
   previousLiveRevisionId String? @map("previous_live_revision_id")
+  // The Candidate a super admin said yes to watching real items (a second yes, after its test). Any other Candidate reads nothing real
+  watchRevisionId     String?  @map("watch_revision_id")
   // Counts up on every change of the three pointers: a settings read compares it, so a change and its undoing between two reads cannot pass as no change
   generation          Int      @default(0)
   updatedAt           DateTime @updatedAt @map("updated_at")
 
   @@map("decision_slots")
+}
+
+// A decision model a super admin added: one company, one model, one key. Only the Decisions jobs use it (a Brick can never pick it)
+// The one amount all decision checks together may spend in a calendar month (UTC): a single row
+model DecisionMonth {
+  id              String   @id @db.VarChar(10)
+  limitMicros     BigInt?  @map("limit_micros")
+  // The month ("2026-12") the committed amount belongs to; another month starts from nothing
+  period          String?  @db.VarChar(7)
+  committedMicros BigInt   @default(0) @map("committed_micros")
+  updatedAt       DateTime @default(now()) @map("updated_at")
+
+  @@map("decision_month")
+}
+
+model DecisionConnection {
+  id              String   @id @default(uuid())
+  company         String   @db.VarChar(20)
+  model           String   @db.VarChar(200)
+  // The model's name as people read it
+  name            String   @db.VarChar(200)
+  // The one address the key is sent to
+  url             String   @db.Text
+  apiKeyEncrypted String   @map("api_key_encrypted") @db.Text
+  keyLast4        String   @map("key_last4") @db.VarChar(4)
+  // US dollars per million tokens when it was added, to enforce a typed spending limit
+  priceIn         Float    @map("price_in")
+  priceOut        Float    @map("price_out")
+  // Said to read pictures. A picture job still proves it in its test
+  image           Boolean  @default(false)
+  // The date of the company's terms the super admin saw before adding
+  termsSeen       String   @map("terms_seen") @db.VarChar(10)
+  createdById     String?  @map("created_by_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@unique([company, model, url])
+  @@map("decision_connections")
 }
 
 model DecisionRevision {
@@ -4978,7 +5017,8 @@ model DecisionRevision {
   policyVersion String    @map("policy_version") @db.VarChar(40)
   // Optional "when unsure, ask a second model": { providerId, protocol, model }
   fallback      Json?
-  voiceCalibration Json? @map("voice_calibration")
+  // What a test of made-up lines measured: how sure the answer must be (and, for voice, how long to wait)
+  calibration   Json?
   // What the route was proven to read (per modality), from its validation
   capabilities  Json?
   // The route tests: when, per test result. No content
@@ -5528,7 +5568,6 @@ model DiscoverCollectionEntry {
 // admin and empty until then (no row, or null: no paid check is made and a rejected paid answer is never asked for again). No code holds a number.
 model DecisionSpend {
   slot              String   @id @db.VarChar(30)
-  limitMicros       BigInt?  @map("limit_micros")
   committedMicros   BigInt   @default(0) @map("committed_micros")
   paidRejectRetries Int?     @map("paid_reject_retries")
   updatedAt         DateTime @default(now()) @map("updated_at")

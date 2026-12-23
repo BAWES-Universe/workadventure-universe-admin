@@ -1,12 +1,14 @@
 import type { DecisionStore } from './store';
-import type { RevisionRecord, ValidationReport } from './types';
+import type { RevisionRecord } from './types';
 import { VOICE_CALIBRATION, interpretVoice, review, type VoiceInput, type VoiceResult } from './voice';
-import { voiceRoute, type AskVoice } from './voice-routes';
+import type { AskVoice } from './voice-routes';
 
 export function usableVoiceRevision(revision: RevisionRecord) {
-  return revision.slot === 'voice-check' && !revision.fallback && !!voiceRoute(revision)
-    && VOICE_CALIBRATION.safeParse(revision.voiceCalibration).success;
+  return revision.slot === 'voice-check' && !revision.fallback && VOICE_CALIBRATION.safeParse(revision.calibration).success;
 }
+
+/** Told what a sent call cost. */
+export type Settle = (actualMicros: number | null) => Promise<void>;
 
 type Run = {
   ask: AskVoice;
@@ -15,14 +17,14 @@ type Run = {
   started: number;
   caller?: AbortSignal;
   current?: () => Promise<boolean>;
-  /** Counts and records one paid call BEFORE it is sent; false when a ceiling (or no ceiling) stops it (lib/voice-spend.ts). */
-  spend?: () => Promise<boolean>;
+  /** Reserves and records one paid call BEFORE it is sent (lib/voice-spend.ts). */
+  spend: (upperMicros: number) => Promise<Settle | null>;
   onLimit?: () => void;
 };
 
 /** One absolute deadline for provider lookup, attempts, decoding and pointer checks, even if a transport ignores abort. */
 async function run({ ask, revision, input, started, caller, current, spend, onLimit }: Run): Promise<VoiceResult> {
-  const calibration = VOICE_CALIBRATION.safeParse(revision.voiceCalibration);
+  const calibration = VOICE_CALIBRATION.safeParse(revision.calibration);
   if (!calibration.success) return review('uncalibrated');
   if (!usableVoiceRevision(revision)) return review('unavailable');
   const settings = calibration.data;
@@ -37,24 +39,29 @@ async function run({ ask, revision, input, started, caller, current, spend, onLi
   caller?.addEventListener('abort', cancel, { once: true });
   const timer = setTimeout(cancel, Math.ceil(end - performance.now()));
 
-  async function beforeSend() {
+  // What the call now in flight reserved; its charge is settled when the company says it
+  let settle: Settle | null = null;
+  const used = (costMicros: number | null) => { void settle?.(costMicros); };
+
+  async function beforeSend(upperMicros: number) {
     if (expired()) return 'timeout' as const;
     if (current && !(await current())) return 'route_changed' as const;
     if (expired()) return 'timeout' as const;
-    // The call is counted and written to the books before it goes out, each time one is sent (a retry is a second paid call)
-    if (spend && !(await spend())) return 'limit' as const;
+    // The call is reserved and written to the books before it goes out, each time one is sent (a retry is a second paid call)
+    settle = await spend(upperMicros);
+    if (!settle) return 'limit' as const;
     return expired() ? 'timeout' as const : null;
   }
 
   async function decide(): Promise<VoiceResult> {
     if (current && !(await current())) return review('route_changed');
     if (expired()) return review('timeout');
-    let result = await ask(revision, input, controller.signal, beforeSend);
+    let result = await ask(revision, input, controller.signal, beforeSend, used);
     // Only an explicit transient refusal may be tried once more. Never repeat a completed answer.
     if (result === 'transient' && !expired()) {
       if (current && !(await current())) return review('route_changed');
       if (expired()) return review('timeout');
-      result = await ask(revision, input, controller.signal, beforeSend);
+      result = await ask(revision, input, controller.signal, beforeSend, used);
     }
     if (expired()) return review('timeout');
     // A ceiling that stopped the call answers like any call that could not be made: for the caller it is `unavailable`, and the log says why
@@ -85,8 +92,8 @@ export function createVoiceService(deps: {
   store: Pick<DecisionStore, 'getSlot' | 'getRevision'>;
   ask: AskVoice;
   log: (row: LogRow) => Promise<unknown>;
-  /** Counts and records one paid call before it is sent. Absent: no call is ever sent (nothing is assumed). */
-  spend?: (call: { revisionId: string | null; source: 'live' }) => Promise<boolean>;
+  /** Reserves and records one paid call before it is sent; null stops it. Absent: no call is ever sent (nothing is assumed). */
+  spend?: (call: { revisionId: string | null; source: 'live'; maximumMicros: number }) => Promise<Settle | null>;
 }) {
   return async (input: VoiceInput, caller: AbortSignal, started = performance.now()): Promise<VoiceResult> => {
     let revisionId: string | null = null;
@@ -100,7 +107,7 @@ export function createVoiceService(deps: {
       if (!revision.validation?.passed) return review('unavailable');
       return run({
         revision, input, started, caller, ask: deps.ask,
-        spend: async () => !!deps.spend && await deps.spend({ revisionId, source: 'live' }),
+        spend: async (maximumMicros) => (deps.spend ? deps.spend({ revisionId, source: 'live', maximumMicros }) : null),
         onLimit: () => { limited = true; },
         current: async () => {
           const slot = await deps.store.getSlot('voice-check');
@@ -125,22 +132,4 @@ export function createVoiceService(deps: {
     void deps.log({ outcome, reason, score, revisionId, latencyMs }).catch(() => {});
     return result;
   };
-}
-
-const probes = [
-  { name: 'direct', expected: 'send', line: 'Pip, can you tell me the time?' },
-  { name: 'overheard', expected: 'clear', line: 'Tess, did you see Pip over there?' },
-] as const;
-
-export async function validateVoice(revision: RevisionRecord, ask: AskVoice, spend?: (call: { revisionId: string | null; source: 'validate' }) => Promise<boolean>) {
-  const tests: ValidationReport['tests'] = [];
-  for (const { name, line, expected } of probes) {
-    const input = { line, brickName: 'Pip', people: 2, askedQuestion: false, secondsSinceReply: null };
-    let limited = false;
-    const result = await run({ revision, input, ask, started: performance.now(), spend: async () => !!spend && await spend({ revisionId: revision.id, source: 'validate' }), onLimit: () => { limited = true; } });
-    tests.push({ name, ok: result.outcome === expected, code: limited ? 'limit' : result.reason });
-    if (result.outcome !== expected) break;
-  }
-  const passed = tests.every((test) => test.ok);
-  return { report: { tests, passed, at: new Date().toISOString() }, capabilities: passed ? { text: true } : null };
 }

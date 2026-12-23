@@ -150,27 +150,73 @@ describe('promote and roll back', () => {
     const world = makeWorld();
     await world.goLive('discover-check', 'prov-a', 'model-a');
     const view = await world.config.view('discover-check');
-    expect(Object.keys(view).sort()).toEqual(['candidate', 'chooseProvider', 'events', 'live', 'revisions', 'rollbackTo', 'slot', 'spend']);
+    expect(Object.keys(view).sort()).toEqual(['candidate', 'chooseProvider', 'events', 'live', 'revisions', 'rollbackTo', 'slot', 'spend', 'watching']);
     expect(view.revisions.map((revision) => revision.state).every((state) => ['saved', 'validating', 'candidate', 'live', 'retired'].includes(state))).toBe(true);
   });
 });
 
 describe('typing the spending for real checks', () => {
-  it('both numbers start empty (nothing is pre-filled), and typing them is logged with who and what', async () => {
+  it('the monthly amount starts empty, is one for every job, and typing it is logged with who and what', async () => {
     const world = makeWorld();
-    expect((await world.config.view('discover-check')).spend).toEqual({ budgetMicros: null, spentMicros: 0, paidRejectRetries: null });
-    const view = await world.config.setLimits('discover-check', { budget: '0.25', paidRejectRetries: 3 }, 'admin-1');
-    expect(view.spend).toEqual({ budgetMicros: 250_000, spentMicros: 0, paidRejectRetries: 3 });
-    expect(world.store.events.at(-1)).toMatchObject({ slot: 'discover-check', action: 'limits', actorId: 'admin-1', evidence: { budgetMicros: 250_000, paidRejectRetries: 3 } });
-    expect((await world.config.view('picture-check')).spend.budgetMicros).toBeNull(); // each slot has its own
+    expect(await world.store.getMonth()).toEqual({ limitMicros: null, spentMicros: 0 });
+    expect((await world.config.view('discover-check')).spend).toEqual({ spentMicros: 0, paidRejectRetries: null });
+    await world.config.setMonth('0.25', 'admin-1');
+    expect(await world.store.getMonth()).toMatchObject({ limitMicros: 250_000 });
+    expect(world.store.events.filter((event) => event.action === 'month').map((event) => event.slot)).toEqual(['discover-check', 'picture-check', 'voice-check']);
+    expect(world.store.events.at(-1)).toMatchObject({ actorId: 'admin-1', evidence: { limitMicros: 250_000 } });
+    await world.config.setMonth(null, 'admin-1');
+    expect(await world.store.getMonth()).toMatchObject({ limitMicros: null });
+    await expect(world.config.setMonth('0.0000001', 'admin-1')).rejects.toMatchObject({ code: 'invalid_limit', status: 400 });
   });
 
-  it('empty again means no spending and no retry, and an amount it cannot read is refused', async () => {
+  it('retries are a number that can be typed and put back to the standard one', async () => {
     const world = makeWorld();
-    await world.config.setLimits('discover-check', { budget: '1', paidRejectRetries: 1 }, 'admin-1');
-    const view = await world.config.setLimits('discover-check', { budget: null, paidRejectRetries: null }, 'admin-1');
-    expect(view.spend).toMatchObject({ budgetMicros: null, paidRejectRetries: null });
-    await expect(world.config.setLimits('discover-check', { budget: '0.0000001', paidRejectRetries: null }, 'admin-1')).rejects.toMatchObject({ code: 'invalid_limit', status: 400 });
-    expect(world.store.events.filter((event) => event.action === 'limits')).toHaveLength(2);
+    const view = await world.config.setLimits('discover-check', { paidRejectRetries: 3 }, 'admin-1');
+    expect(view.spend).toEqual({ spentMicros: 0, paidRejectRetries: 3 });
+    expect(world.store.events.at(-1)).toMatchObject({ slot: 'discover-check', action: 'limits', actorId: 'admin-1', evidence: { paidRejectRetries: 3 } });
+    expect((await world.config.setLimits('discover-check', { paidRejectRetries: null }, 'admin-1')).spend.paidRejectRetries).toBeNull();
+  });
+});
+
+describe('a model being tried and real items', () => {
+  async function tried() {
+    const world = makeWorld();
+    world.gate.put(subjectOf('v1', 'A word search game.'));
+    await world.goLive('discover-check', 'prov-a', 'model-a');
+    const next = await save(world, 'prov-b', 'model-b', 'structured-chat');
+    await world.config.validate('discover-check', next.id, 'admin-1');
+    return { world, next };
+  }
+
+  it('sees no published item until a super admin says so for that very model, and not after Stop trying', async () => {
+    const { world, next } = await tried();
+    expect((await world.config.view('discover-check')).watching).toBe(false);
+    expect(await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow')).toEqual({ status: 'refused', reason: 'no_candidate' });
+    expect(world.routes.seen.filter((call) => call.input.subjectRef !== 'probe')).toEqual([]);
+    expect((await world.config.watch('discover-check', next.id, 'admin-1')).watching).toBe(true);
+    expect((await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow')).status).toBe('queued');
+    const stopped = await world.config.stop('discover-check', next.id, 'admin-1');
+    expect(stopped).toMatchObject({ candidate: null, watching: false, live: expect.anything() });
+    expect(world.store.jobs.filter((job) => job.mode === 'shadow' && job.status !== 'stale')).toEqual([]);
+    expect(world.store.events.map((event) => event.action).slice(-2)).toEqual(['watch', 'stop']);
+  });
+
+  it('never gives the voice check live words, and refuses a watch or a stop for a model that is no longer the one', async () => {
+    const { world, next } = await tried();
+    await expect(world.config.watch('voice-check', next.id, 'admin-1')).rejects.toMatchObject({ code: 'voice_never_watches' });
+    await expect(world.config.watch('discover-check', 'other', 'admin-1')).rejects.toMatchObject({ code: 'candidate_changed' });
+    await expect(world.config.stop('discover-check', 'other', 'admin-1')).rejects.toMatchObject({ code: 'candidate_changed' });
+  });
+
+  it('keeps how sure the model in use must be as its own setting, so Go back returns to the value before', async () => {
+    const { world } = await tried();
+    const live = (await world.config.view('discover-check')).live!;
+    await world.store.updateRevision(live.id, { calibration: { reportId: 'test', passAt: 0.6 } });
+    const changed = await world.config.setSure('discover-check', live.id, 0.8, 'admin-1');
+    expect(changed.live).toMatchObject({ model: live.model, calibration: { passAt: 0.8 } });
+    expect(changed.live!.id).not.toBe(live.id);
+    const back = await world.config.rollback('discover-check', null, 'admin-1');
+    expect(back.live).toMatchObject({ id: live.id, calibration: { passAt: 0.6 } });
+    await expect(world.config.setSure('discover-check', live.id, 0.3, 'admin-1')).rejects.toMatchObject({ code: 'invalid_sure' });
   });
 });

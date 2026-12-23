@@ -1,7 +1,7 @@
 -- Bound the wait for the lock on the existing Decisions table. Every statement is safe to run again, so a deploy that failed half way can be run again.
 SET lock_timeout = '5s';
 
-ALTER TABLE "decision_revisions" ADD COLUMN IF NOT EXISTS "voice_calibration" JSONB;
+ALTER TABLE "decision_revisions" ADD COLUMN IF NOT EXISTS "calibration" JSONB;
 
 RESET lock_timeout;
 

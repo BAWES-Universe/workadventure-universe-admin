@@ -7,12 +7,15 @@ import path from 'node:path';
 import { Client } from 'pg';
 import { prisma } from '@/lib/db';
 import { saveMeterSettings } from '@/lib/meter';
-import { reserveVoiceCall } from '@/lib/voice-spend';
+import { reserveVoiceCall, settleVoiceCall } from '@/lib/voice-spend';
+import { VOICE_CALLS_PER_MINUTE } from '@/lib/meter-values';
+import { readMonth, setMonthLimit } from '@/lib/decisions/month-spend';
 import { pruneVoiceLogs } from '@/lib/voice-sweep';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const NOW = new Date('2031-06-15T12:00:30Z');
-const call = { revisionId: 'rev-1', source: 'live' as const };
+const call = { revisionId: 'rev-1', source: 'live' as const, maximumMicros: 10 };
+const status = async (at: Date = NOW) => (await reserveVoiceCall(call, at)).status;
 let before: { value: unknown } | null = null;
 
 const limits = (change: Parameters<typeof saveMeterSettings>[0]) => saveMeterSettings(change, 'admin');
@@ -27,63 +30,69 @@ run('the voice check spending stop, in a real database', () => {
     await prisma.voiceCallCount.deleteMany({});
     await prisma.meterEvent.deleteMany({ where: { route: 'voice-check' } });
     await prisma.voiceDecisionLog.deleteMany({});
+    await prisma.decisionMonth.deleteMany({});
   });
   afterAll(async () => {
     await prisma.voiceCallCount.deleteMany({});
     await prisma.meterEvent.deleteMany({ where: { route: 'voice-check' } });
     await prisma.voiceDecisionLog.deleteMany({});
+    await prisma.decisionMonth.deleteMany({});
     await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
     if (before) await prisma.appSetting.create({ data: { key: 'meter', value: before.value as never } });
   });
 
-  it('stops every call while either ceiling is empty, and writes nothing', async () => {
-    expect(await reserveVoiceCall(call, NOW)).toBe('not_set');
+  it('stops every call while no monthly amount is typed, and writes nothing', async () => {
+    expect(await status()).toBe('not_set');
     await limits({ voiceCallsPerMinute: 10 });
-    expect(await reserveVoiceCall(call, NOW)).toBe('not_set');
-    await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
-    await limits({ voiceCallsPerDay: 10 });
-    expect(await reserveVoiceCall(call, NOW)).toBe('not_set');
+    expect(await status()).toBe('not_set');
     expect(await booked()).toBe(0);
     expect(await prisma.voiceCallCount.count()).toBe(0);
   });
 
-  it('pauses at 0', async () => {
-    await limits({ voiceCallsPerMinute: 0, voiceCallsPerDay: 100 });
-    expect(await reserveVoiceCall(call, NOW)).toBe('minute');
-    await limits({ voiceCallsPerMinute: 5, voiceCallsPerDay: 0 });
-    expect(await reserveVoiceCall(call, NOW)).toBe('day');
-    expect(await booked()).toBe(0);
+  it('reserves the most each call can cost from the monthly amount, stops at it, and settles to what was charged', async () => {
+    await setMonthLimit(prisma, 25);
+    const first = await reserveVoiceCall(call, NOW);
+    expect(first.status).toBe('ok');
+    expect(await status()).toBe('ok');
+    expect(await status()).toBe('month');
+    expect(await booked()).toBe(2);
+    if (first.status === 'ok') await settleVoiceCall(first.period, 10, 1);
+    expect((await readMonth(prisma)).spentMicros).toBe(11);
+    expect(await status()).toBe('ok');
   });
 
-  it('lets calls through up to the per-minute ceiling, writes each to the books before it is sent, and stops the next', async () => {
-    await limits({ voiceCallsPerMinute: 3, voiceCallsPerDay: 100 });
-    for (let at = 0; at < 3; at++) expect(await reserveVoiceCall(call, NOW)).toBe('ok');
-    expect(await reserveVoiceCall(call, NOW)).toBe('minute');
+  it('starts at the standard per-minute number while none is typed, and takes a typed one', async () => {
+    await setMonthLimit(prisma, 1_000_000);
+    await prisma.voiceCallCount.create({ data: { windowStart: new Date('2031-06-15T12:00:00Z'), count: VOICE_CALLS_PER_MINUTE - 1 } });
+    expect(await status()).toBe('ok');
+    expect(await status()).toBe('minute');
+    await limits({ voiceCallsPerMinute: 0 });
+    expect(await status(new Date(NOW.getTime() + 60_000))).toBe('minute');
+  });
+
+  it('lets calls through up to the per-minute number, writes each to the books before it is sent, and stops the next', async () => {
+    await setMonthLimit(prisma, 1_000);
+    await limits({ voiceCallsPerMinute: 3 });
+    for (let at = 0; at < 3; at++) expect(await status()).toBe('ok');
+    expect(await status()).toBe('minute');
     expect(await booked()).toBe(3);
     const line = await prisma.meterEvent.findFirstOrThrow({ where: { route: 'voice-check' } });
     expect(line).toMatchObject({ kind: 'model_call', payerKind: 'universe', personKey: 'unknown', personId: null, botId: null, costMicros: null, basis: 'unknown', unit: 'call', sourceRef: 'rev-1' });
     expect(JSON.stringify(line.detail)).toBe('{"slot":"voice-check","source":"live"}');
     // The next minute has room again
-    expect(await reserveVoiceCall(call, new Date(NOW.getTime() + 60_000))).toBe('ok');
-  });
-
-  it('stops at the per-day ceiling across minutes, and a new UTC day starts again', async () => {
-    await limits({ voiceCallsPerMinute: 100, voiceCallsPerDay: 4 });
-    for (let at = 0; at < 4; at++) expect(await reserveVoiceCall(call, new Date(NOW.getTime() + at * 60_000))).toBe('ok');
-    expect(await reserveVoiceCall(call, new Date(NOW.getTime() + 5 * 60_000))).toBe('day');
-    expect(await reserveVoiceCall({ ...call, source: 'validate' }, new Date(NOW.getTime() + 5 * 60_000))).toBe('day');
-    expect(await reserveVoiceCall(call, new Date('2031-06-16T00:00:10Z'))).toBe('ok');
+    expect(await status(new Date(NOW.getTime() + 60_000))).toBe('ok');
   });
 
   it('never lets two calls at the same moment both take the last place', async () => {
-    await limits({ voiceCallsPerMinute: 2, voiceCallsPerDay: 100 });
-    const answers = await Promise.all(Array.from({ length: 6 }, () => reserveVoiceCall(call, NOW)));
+    await setMonthLimit(prisma, 1_000);
+    await limits({ voiceCallsPerMinute: 2 });
+    const answers = await Promise.all(Array.from({ length: 6 }, () => status()));
     expect(answers.filter((answer) => answer === 'ok')).toHaveLength(2);
     expect(await booked()).toBe(2);
   });
 
-  it('keeps two days of counts and no more', async () => {
-    await limits({ voiceCallsPerMinute: 10, voiceCallsPerDay: 100 });
+  it('keeps a day of counts and no more', async () => {
+    await setMonthLimit(prisma, 1_000);
     await prisma.voiceCallCount.create({ data: { windowStart: new Date('2031-06-12T10:00:00Z'), count: 7 } });
     await reserveVoiceCall(call, NOW);
     expect(await prisma.voiceCallCount.count({ where: { windowStart: new Date('2031-06-12T10:00:00Z') } })).toBe(0);

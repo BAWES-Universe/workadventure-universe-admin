@@ -459,6 +459,7 @@ describe('N3: a claim is never reused, so a revived job cannot be committed by t
     const world = await live();
     const next = await world.config.save('discover-check', { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'a');
     await world.config.validate('discover-check', next.id, 'a');
+    await world.config.watch('discover-check', next.id, 'a');
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow');
     // First worker took it (claim 1), it ended without a verdict, and it was asked for again (attempts start over)
     await world.store.claimNext('discover-check', 'shadow', world.clock.now, LEASE_MS);

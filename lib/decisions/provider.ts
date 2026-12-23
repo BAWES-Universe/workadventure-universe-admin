@@ -1,69 +1,20 @@
-import { createHash } from 'node:crypto';
-import { z } from 'zod';
-import { prisma } from '@/lib/db';
-import { decryptApiKey } from '@/lib/encryption';
-import { checkPublicHttpsUrl, parsePublicHttpsUrl, safeRequest } from '@/lib/ai-key-fetch';
-import { AdapterError, CHECK_TIMEOUT_MS, MODEL_MAX, PROVIDER_MAX, registerAdapter, type AdapterContext } from './adapters';
-import { PROTOCOLS, type DecisionAdapter, type DecisionInput, type ValidationReport } from './types';
-import { providerRequest, readProviderAnswer } from './provider-wire';
+import { AdapterError, registerAdapter, type AdapterContext } from './adapters';
+import { checkAsk, checkBody } from './ask';
+import { targetOf, type Target } from './connections';
+import { PROTOCOLS, type CheckCalibration, type DecisionAdapter, type DecisionInput, type RawAnswer, type ValidationReport } from './types';
+import { readReply, requestBody, upperMicros } from './wire';
 
-/**
- * The super admin's Universe AI provider settings carry the verified route facts.
- * maxCostMicros is the provider's guaranteed upper bound for ONE validation call
- * including input, image, protocol overhead and the provider's maxTokens output.
- * An estimate, a chat price or an unknown value cannot authorize a probe.
- */
-const identifier = (max: number) => z.string().min(1).max(max).regex(/^[a-zA-Z0-9][a-zA-Z0-9_:/+.@ -]*$/);
-const routeSchema = z.object({
-  protocol: z.enum(PROTOCOLS),
-  model: identifier(MODEL_MAX),
-  provider: identifier(PROVIDER_MAX),
-  upstreamModel: identifier(MODEL_MAX).optional(),
-  image: z.boolean().optional(),
-  maxCostMicros: z.number().int().positive().nullish(),
-}).strict();
-const metadata = { providerId: true, name: true, endpoint: true, maxTokens: true, settings: true } as const;
-const platform = { ownerId: null, enabled: true } as const;
+/** The real adapters of the Discover and picture checks: one connected model each, spoken to as its company documents (wire.ts). */
 
-function routes(settings: unknown) {
-  const result = z.object({ decisionRoutes: z.array(routeSchema) }).safeParse(settings);
-  if (!result.success) return [];
-  const all = result.data.decisionRoutes;
-  return all.filter((row) => all.filter((other) => other.model === row.model && other.protocol === row.protocol).length === 1);
+const MAX_REPLY_BYTES = 256 * 1024;
+
+interface Prepared {
+  provider: string;
+  model: string;
+  fingerprint: string;
+  /** The most this check of this input can cost. */
+  maxCostMicros(input: DecisionInput): number;
 }
-
-export async function listDecisionProviders() {
-  const rows = await prisma.botsAiProvider.findMany({ where: platform, select: metadata, orderBy: { name: 'asc' } });
-  return rows.flatMap((row) => {
-    const choices = routes(row.settings).map(({ model, protocol, maxCostMicros }) => ({ model, protocol, maxCostMicros: maxCostMicros ?? null }));
-    return choices.length && row.endpoint && row.maxTokens && row.maxTokens > 0 ? [{ id: row.providerId, name: row.name, routes: choices }] : [];
-  });
-}
-
-function resolveRoute(row: { settings: unknown; endpoint: string | null; maxTokens: number | null } | null, context: AdapterContext) {
-  const match = routes(row?.settings).find((item) => item.model === context.model && item.protocol === context.protocol);
-  if (!match || !row?.endpoint || !row.maxTokens || row.maxTokens < 1) throw new AdapterError('route_unavailable', true);
-  const url = parsePublicHttpsUrl(row.endpoint);
-  if (url.search || url.hash) throw new AdapterError('route_unavailable', false);
-  if (match.protocol === 'structured-chat' && !url.pathname.endsWith('/chat/completions')) {
-    url.pathname = url.pathname.replace(/\/+$/, '') + '/chat/completions';
-  }
-  const route = {
-    url: url.href,
-    providerId: context.provider.id,
-    protocol: context.protocol,
-    model: context.model,
-    provider: match.provider,
-    upstreamModel: match.upstreamModel ?? context.model,
-    image: match.image === true,
-    maxTokens: row.maxTokens,
-    maxCostMicros: match.maxCostMicros ?? null,
-  };
-  return { ...route, fingerprint: createHash('sha256').update(JSON.stringify(route)).digest('base64url') };
-}
-
-export type ProviderRoute = ReturnType<typeof resolveRoute>;
-type Prepared = Pick<ProviderRoute, 'provider' | 'model' | 'maxCostMicros' | 'fingerprint'>;
 
 interface ProviderAdapter extends DecisionAdapter {
   prepare(): Promise<Prepared>;
@@ -78,44 +29,85 @@ export function verifiedProviderRoute(validation: ValidationReport | null | unde
   return validation?.passed === true && validation.tests.some((t) => t.ok && t.name === marker && t.code === fingerprint);
 }
 
+/** The reply as text, never more than a decision can need. */
+async function boundedText(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks).toString('utf8');
+    size += value.byteLength;
+    if (size > MAX_REPLY_BYTES) {
+      void reader.cancel().catch(() => {});
+      throw new AdapterError('bad_schema', true);
+    }
+    chunks.push(value);
+  }
+}
+
 function providerAdapter(context: AdapterContext): ProviderAdapter {
-  const where = { ...platform, providerId: context.provider.id };
   const capabilities = { text: true, image: false };
   let prepared: Prepared | undefined;
+
+  /** Read again for every use: a model that was removed, or whose key was replaced, is seen at once. */
+  async function load(): Promise<Target> {
+    const target = await targetOf(context.provider.id);
+    if (!target || target.model !== context.model || target.protocol !== context.protocol) throw new AdapterError('route_unavailable', true);
+    capabilities.image = target.image;
+    return target;
+  }
+
   return {
     protocol: context.protocol,
     capabilities,
     async prepare() {
-      const route = resolveRoute(await prisma.botsAiProvider.findFirst({ where, select: metadata }), context);
-      capabilities.image = route.image;
-      prepared = { provider: route.provider, model: route.upstreamModel, maxCostMicros: route.maxCostMicros, fingerprint: route.fingerprint };
+      const target = await load();
+      prepared = {
+        provider: target.name,
+        model: target.model,
+        fingerprint: target.fingerprint,
+        maxCostMicros: (input) => upperMicros(target, checkAsk(input, target.image)),
+      };
       return prepared;
     },
-    async decide(input: DecisionInput, { signal, maxCostMicros }: { signal: AbortSignal; maxCostMicros?: number }) {
-      const probe = context.validation === undefined;
-      if (probe && (!prepared || input.subjectRef !== 'probe' || input.fingerprint !== 'probe' || !prepared.maxCostMicros || maxCostMicros !== prepared.maxCostMicros)) {
-        throw new AdapterError('probe_not_reserved', false);
-      }
-      // Re-read the enabled server provider for this exact id, even after a successful preview.
-      const row = await prisma.botsAiProvider.findFirst({ where, select: { ...metadata, apiKeyEncrypted: true } });
-      const route = resolveRoute(row, context);
-      const verified = probe ? prepared?.fingerprint === route.fingerprint : verifiedProviderRoute(context.validation, route.fingerprint, context.fallback);
+    async decide(input: DecisionInput, { signal, maxCostMicros }: { signal: AbortSignal; maxCostMicros?: number }): Promise<RawAnswer> {
+      // With no validation this is a model being tried: it only ever gets a made-up item whose cost was reserved first
+      const trying = context.validation === undefined;
+      if (trying && (!prepared || input.subjectRef !== 'probe' || input.fingerprint !== 'probe' || !maxCostMicros)) throw new AdapterError('probe_not_reserved', false);
+      const target = await load();
+      const verified = trying ? prepared?.fingerprint === target.fingerprint : verifiedProviderRoute(context.validation, target.fingerprint, context.fallback);
       if (!verified) throw new AdapterError('route_changed', true);
-      capabilities.image = route.image;
-      const body = providerRequest(route, input, probe);
-      const checked = await checkPublicHttpsUrl(route.url);
-      if (!row?.apiKeyEncrypted) throw new AdapterError('provider_unavailable', true);
+      const body = JSON.stringify(requestBody(target, checkAsk(input, target.image)));
       if (signal.aborted) throw new AdapterError('timeout', true);
-      // A checked HTTPS address pins its DNS answers, caps the response and never follows redirects.
-      const response = await safeRequest(checked, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + decryptApiKey(row.apiKeyEncrypted) },
+      // The address is the company's own, or the one a super admin typed for their server; redirects are never followed
+      const response = await fetch(target.url, {
+        method: 'POST', signal, redirect: 'error', cache: 'no-store',
+        headers: { Authorization: 'Bearer ' + target.key, 'Content-Type': 'application/json' },
         body,
-        timeoutMs: CHECK_TIMEOUT_MS,
+      }).catch(() => {
+        throw new AdapterError(signal.aborted ? 'timeout' : 'network_error', true);
       });
-      if (!response.ok) throw new AdapterError(response.reason, true);
-      if (response.status < 200 || response.status >= 300) throw new AdapterError('provider_http_' + response.status, true);
-      return readProviderAnswer(route, input.slot, response.body, maxCostMicros);
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
+        throw new AdapterError('provider_http_' + response.status, true);
+      }
+      let payload: unknown;
+      try {
+        payload = JSON.parse(await boundedText(response));
+      } catch {
+        throw new AdapterError('bad_schema', true);
+      }
+      const reply = readReply(target, payload);
+      if (!reply.ok) throw new AdapterError('bad_schema', true);
+      // Only the names we asked for are ever written down: what the company says it is stays out of the log
+      const observed = { provider: target.name, model: reply.same ? target.model : 'unknown', usage: reply.usage };
+      if (!reply.same) throw new AdapterError('route_mismatch', true, observed);
+      if (maxCostMicros !== undefined && reply.usage.costMicros !== null && reply.usage.costMicros > maxCostMicros) throw new AdapterError('charge_outside_ceiling', false, observed);
+      const answer = checkBody(target.protocol, input.slot, reply, (context.calibration ?? null) as CheckCalibration | null);
+      if (!answer) throw new AdapterError('bad_schema', true, observed);
+      return { ...observed, body: answer };
     },
   };
 }

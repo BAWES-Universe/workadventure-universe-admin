@@ -5,6 +5,7 @@ import type { CommittedVerdict, SubjectGate } from '@/lib/decisions/subject-gate
 import { isPaidReject, type DecisionStore } from '@/lib/decisions/store';
 import { isBound, isFixture } from '@/lib/decisions/spending';
 import type { DecisionInput, DecisionSlotId, DecisionSubject, JobMode, JobRecord, Modality, NormalizedResult, ProviderRef, RevisionRecord, SpendRefusal, Usage, Verdict } from '@/lib/decisions/types';
+import { PAID_RETRIES, watchedRevisionId } from '@/lib/decisions/types';
 
 /**
  * The automatic check engine. A version waits as "Checking" until a verdict is committed; an outage never changes what is
@@ -36,6 +37,8 @@ const refusedForSpend = (result: NormalizedResult | null): boolean => !!result &
 const BUDGET_WAIT_MS = BACKOFF_BASE_MS;
 /** The same refusal is said once a while, never once per job. */
 const SPEND_WARN_EVERY_MS = 10 * 60_000;
+
+type RouteOf = Pick<RevisionRecord, 'providerId' | 'protocol' | 'model' | 'validation' | 'calibration'>;
 
 export interface EngineLogger {
   /** Codes and ids only: never content, never a provider's own message. */
@@ -131,7 +134,7 @@ export function createEngine(deps: EngineDeps) {
     return store.transaction(async (tx): Promise<EnqueueResult> => {
       await tx.lockSlotJobs(slot);
       const slotRecord = await tx.getSlot(slot);
-      const revisionId = mode === 'live' ? slotRecord.liveRevisionId : slotRecord.candidateRevisionId;
+      const revisionId = mode === 'live' ? slotRecord.liveRevisionId : watchedRevisionId(slotRecord);
       // A Candidate only watches while there is one: asked before anything is looked up or revived, so a job can never be left pinned to nothing
       if (mode === 'shadow' && !revisionId) return { status: 'refused', reason: 'no_candidate' };
       const status = revisionId ? 'queued' : 'waiting';
@@ -192,36 +195,36 @@ export function createEngine(deps: EngineDeps) {
   }
 
   /**
-   * One call to a route. A real route is paid for, so its provider's guaranteed maximum for one call is reserved against the slot's typed budget first and
-   * replaced by the measured charge afterwards. No budget, a budget that would be passed, a route that states no maximum or a budget that cannot be read
+   * One call to a route. A real route is paid for, so its provider's guaranteed maximum for one call is reserved from the typed monthly amount first and
+   * replaced by the measured charge afterwards. No amount, an amount that would be passed, a route that states no maximum or an amount that cannot be read
    * all refuse the call before it is made (and the job waits). Only a synthetic adapter, which no server registers, makes calls with no reservation.
    */
-  async function callRoute(slot: DecisionSlotId, revision: Pick<RevisionRecord, 'providerId' | 'protocol' | 'model' | 'validation'>, input: DecisionInput, fallback = false): Promise<NormalizedResult> {
-    const provider: ProviderRef | null = await store.getUniverseAiProvider(revision.providerId);
+  async function callRoute(slot: DecisionSlotId, revision: RouteOf, input: DecisionInput, fallback = false): Promise<NormalizedResult> {
+    const provider: ProviderRef | null = await store.getConnection(revision.providerId);
     const route = { provider: provider?.name ?? 'unknown', model: revision.model };
     if (!provider) return failureResult(new AdapterError('provider_unavailable', true), route, 0);
-    const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, fallback });
+    const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, calibration: revision.calibration ?? null, fallback });
     if (!adapter) return failureResult(new AdapterError('no_adapter', false), route, 0);
     if (isFixture(adapter)) return runAdapter(adapter, input, route, timeoutMs);
     const refuse = (code: SpendRefusal) => failureResult(new AdapterError(code, true), route, 0);
     let maximum: number | null = null;
     try {
       const { isProviderAdapter } = await import('@/lib/decisions/provider');
-      if (isProviderAdapter(adapter)) maximum = (await adapter.prepare()).maxCostMicros;
+      if (isProviderAdapter(adapter)) maximum = (await adapter.prepare()).maxCostMicros(input);
     } catch (error) {
       return failureResult(error, route, 0);
     }
     if (!isBound(maximum)) return refuse('unknown_ceiling');
-    let refusal: SpendRefusal | null;
+    let reserved: Awaited<ReturnType<DecisionStore['reserveSpend']>>;
     try {
-      refusal = await store.reserveSpend(slot, maximum);
+      reserved = await store.reserveSpend(slot, maximum);
     } catch {
-      refusal = 'spending_unavailable';
+      reserved = { refusal: 'spending_unavailable' };
     }
-    if (refusal) return refuse(refusal);
+    if ('refusal' in reserved) return refuse(reserved.refusal);
     const result = await runAdapter(adapter, input, route, timeoutMs, maximum);
     try {
-      await store.settleSpend(slot, maximum, result.usage.costMicros);
+      await store.settleSpend(slot, reserved.period, maximum, result.usage.costMicros);
     } catch {
       // The reservation stays counted at its maximum, which is the safe side
       logger.warn('spend_settle_failed', { slot });
@@ -230,25 +233,25 @@ export function createEngine(deps: EngineDeps) {
   }
 
   /** The reason a real route cannot be called at all right now, before anything is read; null when it can (or when the route is a synthetic one). */
-  async function spendBlock(slot: DecisionSlotId, revision: Pick<RevisionRecord, 'providerId' | 'protocol' | 'model' | 'validation'>): Promise<SpendRefusal | null> {
-    const provider = await store.getUniverseAiProvider(revision.providerId);
+  async function spendBlock(slot: DecisionSlotId, revision: RouteOf): Promise<SpendRefusal | null> {
+    const provider = await store.getConnection(revision.providerId);
     if (!provider) return null; // the call itself will say so
     const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, fallback: false });
     if (!adapter || isFixture(adapter)) return null;
     try {
-      const { limitMicros, committedMicros } = await store.getSpend(slot);
+      const { limitMicros, spentMicros } = await store.getMonth();
       if (limitMicros === null) return 'spending_limit_required';
-      return committedMicros >= limitMicros ? 'spending_limit_reached' : null;
+      return spentMicros >= limitMicros ? 'spending_limit_reached' : null;
     } catch {
       return 'spending_unavailable';
     }
   }
 
-  /** A rejected answer was paid for. Another is asked for only while fewer were paid for and rejected than the typed number of retries (no number: none). */
+  /** A rejected answer was paid for. Another is asked for only while fewer were paid for and rejected than the number of retries (typed, or the standard one). */
   async function mayAskAgain(job: Pick<JobRecord, 'slot' | 'subjectRef'>): Promise<boolean> {
     try {
       const { paidRejectRetries } = await store.getSpend(job.slot);
-      return paidRejectRetries !== null && (await store.countPaidRejects(job.slot, job.subjectRef)) < paidRejectRetries;
+      return (await store.countPaidRejects(job.slot, job.subjectRef)) < (paidRejectRetries ?? PAID_RETRIES);
     } catch {
       return false;
     }
@@ -330,7 +333,7 @@ export function createEngine(deps: EngineDeps) {
     };
 
     const slotRecord = await store.getSlot(job.slot);
-    const current = job.mode === 'live' ? slotRecord.liveRevisionId : slotRecord.candidateRevisionId;
+    const current = job.mode === 'live' ? slotRecord.liveRevisionId : watchedRevisionId(slotRecord);
     if (!current) {
       // No live route (or no Candidate): nothing is read, nothing is approved, the version waits as Checking
       const moved = await move(job.mode === 'live' ? { status: 'waiting', revisionId: null } : { status: 'stale' });
@@ -424,7 +427,7 @@ export function createEngine(deps: EngineDeps) {
     const held = (subject?.held ?? false) || asOfNow.held;
 
     const slotNow = await store.getSlot(job.slot);
-    const stillCurrent = (job.mode === 'live' ? slotNow.liveRevisionId : slotNow.candidateRevisionId) === revision.id;
+    const stillCurrent = (job.mode === 'live' ? slotNow.liveRevisionId : watchedRevisionId(slotNow)) === revision.id;
     if (!stillCurrent) {
       // The route was replaced while this worker was checking. A live job is not lost with it: it goes back in line under today's route (the repin
       // may have run before this worker got here and so skipped it). A watching job just ends.

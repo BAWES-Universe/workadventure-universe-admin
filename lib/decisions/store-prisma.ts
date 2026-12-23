@@ -3,10 +3,13 @@ import { prisma } from '@/lib/db';
 import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
 import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict } from '@/lib/decisions/types';
 import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
+import { isCompanyId } from './companies';
+import { readMonth, reserveMonth, setMonthLimit, settleMonth } from './month-spend';
+import { companyLabel } from './wire';
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
-const toRevision = (row: { id: string; slot: string; number: number; state: string; providerId: string; protocol: string; model: string; policyVersion: string; fallback: Prisma.JsonValue; voiceCalibration: Prisma.JsonValue; capabilities: Prisma.JsonValue; validation: Prisma.JsonValue; createdById: string | null; createdAt: Date; validatedAt: Date | null; validatingSince: Date | null }): RevisionRecord => {
+const toRevision = (row: { id: string; slot: string; number: number; state: string; providerId: string; protocol: string; model: string; policyVersion: string; fallback: Prisma.JsonValue; calibration: Prisma.JsonValue; capabilities: Prisma.JsonValue; validation: Prisma.JsonValue; createdById: string | null; createdAt: Date; validatedAt: Date | null; validatingSince: Date | null }): RevisionRecord => {
   const fallback = row.fallback as FallbackConfig | null;
   return {
     id: row.id,
@@ -18,7 +21,7 @@ const toRevision = (row: { id: string; slot: string; number: number; state: stri
     model: row.model,
     policyVersion: row.policyVersion,
     fallback: fallback && typeof fallback === 'object' ? fallback : null,
-    voiceCalibration: row.voiceCalibration as RevisionRecord['voiceCalibration'],
+    calibration: row.calibration as RevisionRecord['calibration'],
     capabilities: (row.capabilities as RevisionRecord['capabilities']) ?? null,
     validation: (row.validation as ValidationReport | null) ?? null,
     createdById: row.createdById,
@@ -55,7 +58,7 @@ function build(db: Db): DecisionStore {
     },
     async getSlot(slot) {
       const row = await db.decisionSlot.upsert({ where: { slot }, create: { slot }, update: {} });
-      return { slot, liveRevisionId: row.liveRevisionId, candidateRevisionId: row.candidateRevisionId, previousLiveRevisionId: row.previousLiveRevisionId, generation: row.generation } satisfies SlotRecord;
+      return { slot, liveRevisionId: row.liveRevisionId, candidateRevisionId: row.candidateRevisionId, previousLiveRevisionId: row.previousLiveRevisionId, watchRevisionId: row.watchRevisionId, generation: row.generation } satisfies SlotRecord;
     },
     async setSlot(slot, patch, expected) {
       await db.decisionSlot.upsert({ where: { slot }, create: { slot }, update: {} });
@@ -64,6 +67,7 @@ function build(db: Db): DecisionStore {
         if ('liveRevisionId' in expected) where.liveRevisionId = expected.liveRevisionId ?? null;
         if ('candidateRevisionId' in expected) where.candidateRevisionId = expected.candidateRevisionId ?? null;
         if ('previousLiveRevisionId' in expected) where.previousLiveRevisionId = expected.previousLiveRevisionId ?? null;
+        if ('watchRevisionId' in expected) where.watchRevisionId = expected.watchRevisionId ?? null;
       }
       const result = await db.decisionSlot.updateMany({ where, data: { ...patch, generation: { increment: 1 } } });
       return result.count === 1;
@@ -89,7 +93,7 @@ function build(db: Db): DecisionStore {
           model: revision.model,
           policyVersion: revision.policyVersion,
           fallback: json(revision.fallback),
-          ...(revision.voiceCalibration && { voiceCalibration: revision.voiceCalibration }),
+          ...(revision.calibration && { calibration: revision.calibration as unknown as Prisma.InputJsonValue }),
           createdById: revision.createdById,
         },
       });
@@ -102,6 +106,7 @@ function build(db: Db): DecisionStore {
       if (patch.validation !== undefined) data.validation = json(patch.validation);
       if (patch.validatedAt !== undefined) data.validatedAt = patch.validatedAt;
       if (patch.validatingSince !== undefined) data.validatingSince = patch.validatingSince;
+      if (patch.calibration !== undefined) data.calibration = json(patch.calibration);
       const result = await db.decisionRevision.updateMany({ where: { id, ...(from ? { state: from } : {}), ...(validatingSince !== undefined ? { validatingSince } : {}) }, data });
       return result.count === 1;
     },
@@ -112,10 +117,9 @@ function build(db: Db): DecisionStore {
       const rows = await db.decisionEvent.findMany({ where: { slot }, orderBy: { createdAt: 'desc' }, take: limit });
       return rows.map((row) => ({ id: row.id, slot: row.slot as DecisionSlotId, revisionId: row.revisionId, action: row.action, actorId: row.actorId, evidence: row.evidence, createdAt: row.createdAt }) satisfies ChangeEvent & { id: string; createdAt: Date });
     },
-    async getUniverseAiProvider(providerId) {
-      // Server providers only (no owner): a Brick's or a person's key is never a route
-      const row = await db.botsAiProvider.findFirst({ where: { providerId, ownerId: null, enabled: true }, select: { providerId: true, name: true } });
-      return row ? { id: row.providerId, name: row.name } : null;
+    async getConnection(connectionId) {
+      const row = await db.decisionConnection.findUnique({ where: { id: connectionId }, select: { id: true, company: true } });
+      return row && isCompanyId(row.company) ? { id: row.id, name: companyLabel(row.company) } : null;
     },
     async findJobByKey(dedupeKey) {
       const row = await db.decisionJob.findUnique({ where: { dedupeKey } });
@@ -204,35 +208,36 @@ function build(db: Db): DecisionStore {
       });
     },
     async getSpend(slot) {
-      const [row] = await db.$queryRaw<Array<{ limit: bigint | null; committed: bigint; retries: number | null }>>`
-        SELECT "limit_micros" AS "limit", "committed_micros" AS committed, "paid_reject_retries" AS retries FROM "decision_spend" WHERE "slot" = ${slot}`;
-      return { limitMicros: row?.limit == null ? null : Number(row.limit), committedMicros: row ? Number(row.committed) : 0, paidRejectRetries: row?.retries ?? null };
+      const [row] = await db.$queryRaw<Array<{ committed: bigint; retries: number | null }>>`
+        SELECT "committed_micros" AS committed, "paid_reject_retries" AS retries FROM "decision_spend" WHERE "slot" = ${slot}`;
+      return { committedMicros: row ? Number(row.committed) : 0, paidRejectRetries: row?.retries ?? null };
     },
     async reserveSpend(slot, micros) {
-      // One conditional statement: two workers can never both take the last of the budget
-      const taken = await db.$queryRaw<Array<{ slot: string }>>`
-        UPDATE "decision_spend" SET "committed_micros" = "committed_micros" + ${micros}::bigint, "updated_at" = CURRENT_TIMESTAMP
-        WHERE "slot" = ${slot} AND "limit_micros" IS NOT NULL AND "committed_micros" + ${micros}::bigint <= "limit_micros"
-        RETURNING "slot"`;
-      if (taken.length) return null;
-      const { limitMicros } = await store.getSpend(slot);
-      return limitMicros === null ? 'spending_limit_required' : 'spending_limit_reached';
+      const reserved = await reserveMonth(db, micros);
+      if ('refusal' in reserved) return reserved;
+      // The slot's own total is a record; the monthly amount above is what stops spending
+      await db.$executeRaw`
+        INSERT INTO "decision_spend" ("slot", "committed_micros") VALUES (${slot}, ${micros}::bigint)
+        ON CONFLICT ("slot") DO UPDATE SET "committed_micros" = "decision_spend"."committed_micros" + ${micros}::bigint, "updated_at" = CURRENT_TIMESTAMP`;
+      return reserved;
     },
-    async settleSpend(slot, reserved, actual) {
+    async settleSpend(slot, period, reserved, actual) {
       if (actual === null) return; // unknown: the reserved maximum stays counted
+      await settleMonth(db, period, reserved, actual);
       await db.$executeRaw`
         UPDATE "decision_spend" SET "committed_micros" = GREATEST(0, "committed_micros" - ${reserved}::bigint + ${actual}::bigint), "updated_at" = CURRENT_TIMESTAMP
         WHERE "slot" = ${slot}`;
     },
     async setSpend(slot, patch) {
-      const limit = patch.limitMicros === undefined ? null : patch.limitMicros;
-      const retries = patch.paidRejectRetries === undefined ? null : patch.paidRejectRetries;
       await db.$executeRaw`
-        INSERT INTO "decision_spend" ("slot", "limit_micros", "paid_reject_retries") VALUES (${slot}, ${limit}::bigint, ${retries}::integer)
-        ON CONFLICT ("slot") DO UPDATE SET
-          "limit_micros" = CASE WHEN ${patch.limitMicros !== undefined}::boolean THEN ${limit}::bigint ELSE "decision_spend"."limit_micros" END,
-          "paid_reject_retries" = CASE WHEN ${patch.paidRejectRetries !== undefined}::boolean THEN ${retries}::integer ELSE "decision_spend"."paid_reject_retries" END,
-          "updated_at" = CURRENT_TIMESTAMP`;
+        INSERT INTO "decision_spend" ("slot", "paid_reject_retries") VALUES (${slot}, ${patch.paidRejectRetries}::integer)
+        ON CONFLICT ("slot") DO UPDATE SET "paid_reject_retries" = ${patch.paidRejectRetries}::integer, "updated_at" = CURRENT_TIMESTAMP`;
+    },
+    async getMonth() {
+      return readMonth(db);
+    },
+    async setMonthLimit(limitMicros) {
+      await setMonthLimit(db, limitMicros);
     },
     async countPaidRejects(slot, subjectRef) {
       const [row] = await db.$queryRaw<Array<{ count: bigint }>>`

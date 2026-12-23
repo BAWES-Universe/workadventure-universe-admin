@@ -23,7 +23,7 @@ export interface NewRevision {
   model: string;
   policyVersion: string;
   fallback: FallbackConfig | null;
-  voiceCalibration?: RevisionRecord['voiceCalibration'];
+  calibration?: RevisionRecord['calibration'];
   createdById: string | null;
 }
 
@@ -33,12 +33,14 @@ export interface RevisionPatch {
   validation?: ValidationReport | null;
   validatedAt?: Date | null;
   validatingSince?: Date | null;
+  calibration?: RevisionRecord['calibration'];
 }
 
 export interface SlotPatch {
   liveRevisionId?: string | null;
   candidateRevisionId?: string | null;
   previousLiveRevisionId?: string | null;
+  watchRevisionId?: string | null;
 }
 
 export interface NewJob {
@@ -90,8 +92,8 @@ export interface DecisionStore {
   updateRevision(id: string, patch: RevisionPatch, from?: RevisionState, validatingSince?: Date | null): Promise<boolean>;
   addEvent(event: ChangeEvent): Promise<void>;
   listEvents(slot: DecisionSlotId, limit: number): Promise<Array<ChangeEvent & { id: string; createdAt: Date }>>;
-  /** A server provider of Universe AI (no owner, enabled): null for anything else, a Brick's or a person's key included. */
-  getUniverseAiProvider(providerId: string): Promise<ProviderRef | null>;
+  /** A connected decision model (its id and company), or null. Nothing else can be a route: never a Brick's or a person's key. */
+  getConnection(connectionId: string): Promise<ProviderRef | null>;
 
   findJobByKey(dedupeKey: string): Promise<JobRecord | null>;
   createJob(job: NewJob): Promise<JobRecord>;
@@ -124,17 +126,19 @@ export interface DecisionStore {
   listPinned(slot: DecisionSlotId, revisionId: string, statuses: JobStatus[]): Promise<JobRecord[]>;
   addLog(entry: DecisionLogEntry): Promise<void>;
 
-  /** The typed budget and retries of a slot, and what is committed so far. A slot nobody typed anything for reads as all unset. */
+  /** What a slot has spent, and how often a rejected paid answer is asked for again (null: nothing typed, the standard number). */
   getSpend(slot: DecisionSlotId): Promise<SpendRecord>;
   /**
-   * Reserves `micros` against the slot's budget in one conditional update. Refused (never thrown) when there is no budget, or this would go
-   * past it: nothing is reserved then. An error from the store is not caught here: the caller treats it as a refusal too.
+   * Reserves `micros` from the monthly amount all slots share, in one conditional update, and counts it on the slot. Refused (never thrown)
+   * when no amount is typed or this would go past it. The reservation names its month, for settling.
    */
-  reserveSpend(slot: DecisionSlotId, micros: number): Promise<SpendRefusal | null>;
-  /** Replaces a reservation by the measured charge (`null`: unknown, so the reserved maximum stays counted). A charge above the reservation is counted in full. */
-  settleSpend(slot: DecisionSlotId, reserved: number, actual: number | null): Promise<void>;
-  /** A super admin's typed values. `undefined` leaves a value as it is; `null` clears it. */
-  setSpend(slot: DecisionSlotId, patch: { limitMicros?: number | null; paidRejectRetries?: number | null }): Promise<void>;
+  reserveSpend(slot: DecisionSlotId, micros: number): Promise<{ period: string } | { refusal: SpendRefusal }>;
+  /** Replaces a reservation by the real charge; a charge that is not known leaves the reserved maximum counted. */
+  settleSpend(slot: DecisionSlotId, period: string, reserved: number, actual: number | null): Promise<void>;
+  setSpend(slot: DecisionSlotId, patch: { paidRejectRetries: number | null }): Promise<void>;
+  /** The monthly amount and what this month has committed of it. */
+  getMonth(): Promise<{ limitMicros: number | null; spentMicros: number }>;
+  setMonthLimit(limitMicros: number | null): Promise<void>;
   /** Answers of this slot for this thing (any version, any route) that were paid for and then rejected: a bad answer, a route that was not the one asked for, an HTTP error. */
   countPaidRejects(slot: DecisionSlotId, subjectRef: string): Promise<number>;
 }

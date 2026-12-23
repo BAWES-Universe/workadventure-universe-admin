@@ -93,12 +93,14 @@ describe('CR: a watching job belongs to its Candidate', () => {
     const world = await live();
     const first = await second(world);
     await world.config.validate('discover-check', first.id, 'a');
+    await world.config.watch('discover-check', first.id, 'a');
     expect((await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow')).status).toBe('queued');
     expect(await world.engine.runNext('discover-check', 'shadow')).toMatchObject({ kind: 'shadow' });
     expect((await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow')).status).toBe('deduplicated');
     const replacement = await world.config.save('discover-check', { providerId: 'prov-a', protocol: 'structured-chat', model: 'model-c', policyVersion: 'p3' }, 'a');
     world.routes.set('fake-a', 'model-c', {});
     await world.config.validate('discover-check', replacement.id, 'a');
+    await world.config.watch('discover-check', replacement.id, 'a');
     expect((await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow')).status).toBe('queued');
   });
 
@@ -106,6 +108,7 @@ describe('CR: a watching job belongs to its Candidate', () => {
     const world = await live();
     const next = await second(world);
     await world.config.validate('discover-check', next.id, 'a');
+    await world.config.watch('discover-check', next.id, 'a');
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow');
     await world.config.promote('discover-check', 'evidence', 'a'); // no Candidate left; the watching job ends
     expect((await world.store.getJob('job-1'))?.status).toBe('stale');

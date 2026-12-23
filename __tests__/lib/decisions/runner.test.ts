@@ -31,7 +31,7 @@ const listed = listOnDiscover as jest.Mock;
 const collections = pendingCollections as jest.Mock;
 const automatic = { automatic: true };
 const live = { slot: 'discover-check', liveRevisionId: 'current' };
-const watching = { slot: 'discover-check', candidateRevisionId: 'observer' };
+const watching = { slot: 'discover-check', candidateRevisionId: 'observer', watchRevisionId: 'observer' };
 const due = (listingId: string) => ({ listingId, queuedAt: new Date(100), version: 1, epoch: 1, shownTitle: 'Fictional' });
 const page = Array.from({ length: 25 }, (_, i) => due(String(i)));
 
@@ -128,7 +128,7 @@ it('enqueues the image slot only for present, unchanged image evidence', async (
 it('a stuck picture preflight cannot block due jobs', async () => {
   jest.useFakeTimers();
   const { pass, run, gate, enqueue } = fixtures();
-  slots.mockResolvedValue([live, { slot: 'picture-check', candidateRevisionId: 'image' }]);
+  slots.mockResolvedValue([live, { slot: 'picture-check', candidateRevisionId: 'image', watchRevisionId: 'image' }]);
   checking.mockResolvedValue([due('stuck')]);
   jest.spyOn(gate, 'load').mockImplementationOnce(() => new Promise(() => {}));
   const pending = pass();
@@ -136,6 +136,16 @@ it('a stuck picture preflight cannot block due jobs', async () => {
   await pending;
   expect(enqueue).toHaveBeenCalledTimes(1);
   expect(run).toHaveBeenCalledTimes(2);
+});
+
+it('a model being tried gets no published item until a super admin said so for that model', async () => {
+  slots.mockResolvedValue([{ ...watching, watchRevisionId: null }, { slot: 'picture-check', candidateRevisionId: 'image', watchRevisionId: 'another' }]);
+  const { pass, enqueue, gate } = fixtures();
+  checking.mockResolvedValue([due('today')]);
+  listed.mockResolvedValue({ items: [{ listingId: 'yesterday' }], next: null });
+  await pass();
+  expect(enqueue).not.toHaveBeenCalled();
+  expect(gate.loads).toEqual([]);
 });
 
 it('a watching-only setting can read current and listed selections but cannot create a live job', async () => {

@@ -130,7 +130,8 @@ export interface RevisionRecord {
   model: string;
   policyVersion: string;
   fallback: FallbackConfig | null;
-  voiceCalibration?: import('./voice').VoiceCalibration | null;
+  /** How sure an answer must be, from the test the setting passed (or as a super admin typed it). */
+  calibration?: Calibration | null;
   capabilities: Partial<Record<Modality, boolean>> | null;
   validation: ValidationReport | null;
   createdById: string | null;
@@ -139,7 +140,25 @@ export interface RevisionRecord {
   validatingSince: Date | null;
 }
 
+export type Calibration = import('./voice').VoiceCalibration | CheckCalibration;
+/** Discover and picture: a page is listed only when the model is at least this sure nothing is wrong. */
+export interface CheckCalibration {
+  reportId: string;
+  passAt: number;
+}
+
+/** How a model did on the made-up test set it was tried on. */
+export interface TestScore {
+  right: number;
+  total: number;
+  /** The middle wait for one answer. */
+  medianMs: number;
+  /** What the test itself cost. */
+  costMicros: number;
+}
+
 export interface ValidationReport {
+  score?: TestScore;
   /** The one-run authorization and actual charges, never reused as the next run’s limit. */
   limitMicros?: number;
   measuredUsage?: Usage;
@@ -154,20 +173,25 @@ export interface SlotRecord {
   liveRevisionId: string | null;
   candidateRevisionId: string | null;
   previousLiveRevisionId: string | null;
+  /** Discover and picture: the Candidate a super admin said may also see real items. Null or another id: it only saw made-up ones. */
+  watchRevisionId: string | null;
   /** Counts up on every change of the pointers, so a read that saw the same pointers before and after (a change and its undoing in between) can still tell. */
   generation: number;
 }
 
 /**
- * What Live and watching checks may spend, per slot, and how many times a paid answer that was rejected may be asked for again. A super admin
- * types both. Null is "not set": no paid check is made and a rejected paid answer is never asked for again. No code holds a number for either.
+ * What one slot's live and watching checks have spent, and how many times a paid answer that was rejected is asked for again. What may be
+ * spent is one monthly amount for all slots (month-spend.ts).
  */
 export interface SpendRecord {
-  limitMicros: number | null;
   /** Every reserved maximum, corrected to the measured charge once a call settles. A call that never settled stays at its maximum. */
   committedMicros: number;
+  /** Null: nothing typed, so PAID_RETRIES. */
   paidRejectRetries: number | null;
 }
+
+/** The standard number of times a rejected paid answer is asked for again: the default of OpenAI's client libraries (`max_retries` 2). */
+export const PAID_RETRIES = 2;
 
 /** Why a paid call was refused before it was made. The job waits; it is never a pass. */
 export type SpendRefusal = 'spending_limit_required' | 'spending_limit_reached' | 'unknown_ceiling' | 'spending_unavailable';
@@ -222,3 +246,10 @@ export interface DecisionLogEntry {
   errorCode: string | null;
   usedFallback: boolean;
 }
+
+/**
+ * The Candidate that may see real, published items beside the live route. Being a Candidate is not enough: a model being tried
+ * has only seen made-up ones until a super admin says so for this very Candidate. Voice never watches live words.
+ */
+export const watchedRevisionId = (slot: SlotRecord): string | null =>
+  slot.slot !== 'voice-check' && slot.candidateRevisionId && slot.watchRevisionId === slot.candidateRevisionId ? slot.candidateRevisionId : null;
