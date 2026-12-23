@@ -1,9 +1,9 @@
-import { createHmac } from 'crypto';
+import { createHash, createHmac } from 'crypto';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { AGENT37_API } from '@/lib/agent37/client';
-import type { ItemId, Unit } from './values';
+import type { ItemId, OtherJob, Unit } from './values';
 
 /**
  * What is left at each paid service Universe really uses, read from the service itself (provider docs read 22 and 23 Dec 2026).
@@ -48,6 +48,8 @@ export interface Service {
   base: string;
   /** What the row is when nothing is read: our own count, billed after use, a key still to add, or unknown. */
   kind: 'balance' | 'counted' | 'after_use' | 'needs_key' | 'unknown';
+  /** Which one, when there is more than one row of the same job. */
+  nth?: number;
 }
 
 export const SONIOX_KEY_SETTING = 'budget-soniox-key';
@@ -111,33 +113,38 @@ export async function servicesInUse(env: NodeJS.ProcessEnv = process.env): Promi
   if (speaker) services.push(voiceRow(both ? 'voice' : 'speaking', speaker));
 
   const deepSeekRow = (item: ItemId, encrypted: string): Service => ({ item, source: 'deepseek', key: () => decryptApiKey(encrypted), base: 'https://api.deepseek.com', kind: 'balance' });
-  // The row is the provider Universe AI really runs on; another paid account that is switched on has a row of its own
-  const spare = textProviders.find((provider) => isDeepSeek(provider) && provider.apiKeyEncrypted && provider.providerId !== universeAi?.providerId);
-  if (universeAi) {
-    const own = isDeepSeek(universeAi) ? universeAi.apiKeyEncrypted : null;
+  const paidDeepSeek = textProviders.filter((provider) => isDeepSeek(provider) && provider.apiKeyEncrypted);
+  // The row is the provider Universe AI really runs on; without one, the first paid account takes its place
+  const main = universeAi ?? paidDeepSeek[0] ?? null;
+  if (main) {
+    const own = isDeepSeek(main) ? main.apiKeyEncrypted : null;
     services.push(own ? deepSeekRow('chat_ai', own) : { item: 'chat_ai', source: null, key: null, base: '', kind: 'unknown' });
-    if (!isDeepSeek(universeAi) && spare?.apiKeyEncrypted) services.push(deepSeekRow('chat_ai_other', spare.apiKeyEncrypted));
-  } else if (spare?.apiKeyEncrypted) services.push(deepSeekRow('chat_ai', spare.apiKeyEncrypted));
-
+  }
   const agent37 = env.AGENT37_API_KEY?.trim();
   if (agent37) services.push({ item: 'machines', source: 'agent37', key: () => agent37, base: AGENT37_API, kind: 'balance' });
   if (listener && !both) services.push(voiceRow('listening', listener));
-  // A Brick may be set to another of the server's voice services, so another paid account that is switched on has its own row
+  // Another paid account that is switched on (a Brick may be set to another of the server's voice services) has a row of its own
   const markOf = (row: Service) => {
     try {
       return `${row.source}:${row.key ? accountOf(row) : ''}`;
     } catch {
-      return `${row.source}:unreadable`;
+      return `${row.source}:unreadable:${row.item}`;
     }
   };
   const paid = new Set(services.filter((row) => row.source).map(markOf));
+  const counts = new Map<string, number>();
+  // The row's identity comes from the provider, not the key, so a key that cannot be read for a while keeps its warning
+  const addOther = (job: OtherJob, providerId: string, row: (item: ItemId) => Service) => {
+    const made = row(`${job}:${createHash('sha256').update(providerId).digest('hex').slice(0, 12)}`);
+    if (!made.source || paid.has(markOf(made))) return;
+    paid.add(markOf(made));
+    counts.set(job, (counts.get(job) ?? 0) + 1);
+    services.push({ ...made, nth: counts.get(job) });
+  };
+  for (const provider of paidDeepSeek) addOther('chat_ai_other', provider.providerId, (item) => deepSeekRow(item, provider.apiKeyEncrypted as string));
   for (const voice of voices) {
-    const taken = services.some((row) => row.item === 'speaking_other');
-    if (taken && services.some((row) => row.item === 'listening_other')) break;
-    const row = voiceRow(voice.speech && !taken ? 'speaking_other' : 'listening_other', voice);
-    if (!row.source || paid.has(markOf(row))) continue;
-    paid.add(markOf(row));
-    services.push(row);
+    const job: OtherJob = voice.speech && voice.recognition ? 'voice_other' : voice.speech ? 'speaking_other' : 'listening_other';
+    addOther(job, voice.id, (item) => voiceRow(item, voice));
   }
   if (env.COMPOSIO_API_KEY?.trim()) services.push({ item: 'apps_service', source: null, key: null, base: '', kind: 'counted' });
   if (env.ARTIFACTS_S3_BUCKET?.trim()) {
@@ -206,7 +213,8 @@ export function balanceFrom(source: Source, body: unknown): Balance {
   if (available === null && !invoiced && !exhausted) return { ok: false };
   // Exhausted wins over anything that would otherwise top it up
   const refills = !exhausted && (invoiced || (data.autopay_enabled === true && data.has_payment_method === true && data.has_payment_error !== true));
-  return { ok: true, unit: 'usd', remaining: available, capacity: null, renewsAt: null, refills, blocked: exhausted };
+  // Billed by invoice, use is not drawn from the balance field (which is still sent): no figure is what is true
+  return { ok: true, unit: 'usd', remaining: invoiced ? null : available, capacity: null, renewsAt: null, refills, blocked: exhausted };
 }
 
 const PATHS: Record<Source, string> = {

@@ -30,8 +30,10 @@ export interface ServiceRow {
   renewsAt: string | null;
   checkedAt: string | null;
   outlook: Outlook;
-  /** The service is refusing work until its billing is sorted. */
+  /** The service is refusing work while money is left: its billing needs sorting. */
   blocked?: boolean;
+  /** Which one, when there is more than one row of the same job. */
+  nth?: number;
   /** Our own count, for a service that shares no balance. Null when nothing could be priced. */
   ourMicros: number | null;
   topUpUrl: string | null;
@@ -127,7 +129,7 @@ export async function takeReadings(services: Service[], now: Date, fetchImpl?: F
 }
 
 async function serviceRow(service: Service, now: Date, appsMicros: number | null): Promise<ServiceRow> {
-  const blank = { item: service.item, unit: null, remaining: null, percentLeft: null, renewsAt: null, checkedAt: null, ourMicros: null, topUpUrl: service.source ? TOP_UP_URLS[service.source] : null };
+  const blank = { item: service.item, nth: service.nth, unit: null, remaining: null, percentLeft: null, renewsAt: null, checkedAt: null, ourMicros: null, topUpUrl: service.source ? TOP_UP_URLS[service.source] : null };
   if (service.kind === 'after_use') return { ...blank, state: 'after_use', outlook: noOutlook('refills') };
   if (service.kind === 'counted') return { ...blank, state: 'counted', ourMicros: appsMicros, outlook: noOutlook('unknown') };
   if (service.kind === 'needs_key') return { ...blank, state: 'needs_key', outlook: noOutlook('not_set') };
@@ -155,7 +157,8 @@ async function serviceRow(service: Service, now: Date, appsMicros: number | null
     state: 'read',
     unit: latest.unit as Unit,
     remaining,
-    blocked: latest.blocked,
+    // With nothing left it is simply used up; "stopped" is for money that is there and refused
+    blocked: latest.blocked && (remaining === null || remaining > 0),
     percentLeft: capacity && remaining !== null ? Math.floor((remaining / capacity) * 100) : null,
     renewsAt: latest.renewsAt?.toISOString() ?? null,
     checkedAt: latest.readAt.toISOString(),
@@ -272,8 +275,9 @@ function limitRow(item: LimitRow['item'], input: { used: number; counted: number
   if (ceiling === 0) return { ...base, outlook: noOutlook('paused') };
   const room = input.out ? 0 : ceiling - (input.counted - (input.held ?? 0));
   const worked = outlookOf({ remaining: room, pace: input.pace, now, resetsAt: monthOf(now).end, resetKind: 'resets' });
-  // Use with no price would read as no use at all
-  const outlook = input.unpriced && !worked.out ? noOutlook('unpriced') : worked;
+  // Use with no price is not counted in the pace, so the days worked out are the most there can be: still worth warning on, but never
+  // "nothing used" or "on pace to last the month"
+  const outlook = !input.unpriced || worked.out ? worked : worked.days !== null && !worked.lasts ? { ...worked, atMost: true } : noOutlook('unpriced');
   const runsOutAt = outlook.days !== null && !outlook.out && !outlook.lasts ? new Date(now.getTime() + outlook.days * DAY_MS).toISOString() : null;
   return { ...base, outlook, runsOutAt, room };
 }
@@ -351,7 +355,8 @@ export function factsOf(row: ServiceRow | LimitRow, now: Date): WarningFacts {
       resetsAt: null,
       room: row.remaining,
       blocked: row.blocked ?? false,
+      nth: row.nth,
     };
   }
-  return { item: row.item, fix: 'limit', days, out, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: row.runsOutAt, resetsAt: monthOf(now).end.toISOString(), room: row.room ?? null };
+  return { item: row.item, fix: 'limit', days, out, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: row.runsOutAt, resetsAt: monthOf(now).end.toISOString(), room: row.room ?? null, atMost: row.outlook.atMost };
 }

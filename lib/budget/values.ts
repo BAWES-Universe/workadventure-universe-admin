@@ -83,6 +83,8 @@ export interface Outlook {
   why: WhyNoDays | null;
   /** A date it starts again by itself (a plan's renewal, a month's reset) comes before it would run out. */
   lasts: 'renews' | 'resets' | null;
+  /** Some recent use has no price, so these are the most days that can be left. */
+  atMost?: boolean;
 }
 
 export function outlookOf(input: { remaining: number; pace: number | null; now: Date; resetsAt?: Date | null; resetKind?: 'renews' | 'resets' }): Outlook {
@@ -112,7 +114,8 @@ export function levelOf(outlook: Outlook, settings: WarnSettings): Level | null 
  * same warning again and again. A reading that failed, or too little history, settles nothing.
  */
 export function recovered(outlook: Outlook, settings: WarnSettings, now: Date, resetsAt: Date | null): boolean {
-  if (outlook.out) return false;
+  // With use that has no price, the true figure may be worse than this one: no warning is closed on it
+  if (outlook.out || outlook.atMost) return false;
   // A limit that was emptied or paused, or a key that was taken away, leaves nothing to warn about
   if (outlook.why) return outlook.why === 'no_use' || outlook.why === 'refills' || outlook.why === 'paused' || outlook.why === 'not_set';
   if (outlook.days === null) return false;
@@ -125,7 +128,8 @@ export function recovered(outlook: Outlook, settings: WarnSettings, now: Date, r
  * there is real room above the urgent line. The next fall is then a new warning and is said again. A pace that only slowed never does this.
  */
 export function toppedUp(outlook: Outlook, settings: WarnSettings, before: { room?: number | null; blocked?: boolean }, after: { room?: number | null; blocked?: boolean }): boolean {
-  if (outlook.out) return false;
+  // A row that could not be read says nothing: not that a block was lifted, nor that anything was added
+  if (outlook.out || outlook.why === 'unknown' || outlook.atMost) return false;
   if (before.blocked && !after.blocked) return true;
   if (typeof before.room !== 'number' || typeof after.room !== 'number' || after.room <= before.room) return false;
   return outlook.lasts !== null || (outlook.days !== null && outlook.days > settings.urgentDays + Math.max(2, Math.ceil(settings.urgentDays / 2)));
@@ -158,6 +162,12 @@ export function daysWords(days: number, lang: Lang = 'en'): string {
   return `بقي نحو ${whole} ${whole <= 10 ? 'أيام' : 'يومًا'}`;
 }
 
+/** "at most about 2 days left". */
+export function atMostWords(days: number, lang: Lang = 'en'): string {
+  if (days < 1) return daysWords(days, lang);
+  return lang === 'ar' ? `${daysWords(days, lang)} على الأكثر` : `at most ${daysWords(days, lang)}`;
+}
+
 /** Everything the page, the home notice and the chat message say a warning with. */
 export interface WarningFacts {
   item: ItemId;
@@ -176,12 +186,19 @@ export interface WarningFacts {
   room?: number | null;
   /** The service is refusing work whatever it has left (an unpaid bill, a used up account). */
   blocked?: boolean;
+  /** Some use has no price, so `days` is the most that can be left. */
+  atMost?: boolean;
+  /** Which one, when there is more than one row of the same job. */
+  nth?: number;
 }
 
-export type ItemId = 'speaking' | 'listening' | 'voice' | 'chat_ai' | 'chat_ai_other' | 'speaking_other' | 'listening_other' | 'machines' | 'apps_service' | 'files_service' | 'limit_computers' | 'limit_apps' | 'limit_speech';
+/** Another paid account that is switched on: one row each, told apart by a mark of the provider. */
+export type OtherJob = 'chat_ai_other' | 'speaking_other' | 'listening_other' | 'voice_other';
+export type Job = 'speaking' | 'listening' | 'voice' | 'chat_ai' | 'machines' | 'apps_service' | 'files_service' | 'limit_computers' | 'limit_apps' | 'limit_speech' | OtherJob;
+export type ItemId = Exclude<Job, OtherJob> | `${OtherJob}:${string}`;
 
 /** Names are the jobs, never the companies behind them. */
-export const ITEM_NAMES: Record<ItemId, [string, string]> = {
+export const ITEM_NAMES: Record<Job, [string, string]> = {
   speaking: ['Speaking', 'التحدث'],
   listening: ['Listening', 'الاستماع'],
   voice: ['Speaking and listening', 'التحدث والاستماع'],
@@ -189,6 +206,7 @@ export const ITEM_NAMES: Record<ItemId, [string, string]> = {
   chat_ai_other: ['Other chat AI', 'ذكاء دردشة آخر'],
   speaking_other: ['Other speaking service', 'خدمة تحدث أخرى'],
   listening_other: ['Other listening service', 'خدمة استماع أخرى'],
+  voice_other: ['Other speaking and listening service', 'خدمة تحدث واستماع أخرى'],
   machines: ['Computer machines', 'أجهزة الكمبيوتر السحابية'],
   apps_service: ['Apps', 'التطبيقات'],
   files_service: ['File storage', 'تخزين الملفات'],
@@ -197,11 +215,17 @@ export const ITEM_NAMES: Record<ItemId, [string, string]> = {
   limit_speech: ['Speech', 'الكلام'],
 };
 
+/** The row's job in words; a second row of the same job is numbered. */
+export function itemName(item: ItemId, nth: number | undefined, lang: Lang = 'en'): string {
+  const name = ITEM_NAMES[item.split(':')[0] as Job][lang === 'ar' ? 1 : 0];
+  return nth && nth > 1 ? `${name} ${nth}` : name;
+}
+
 export function warningTitle(facts: WarningFacts, lang: Lang = 'en'): string {
-  const name = ITEM_NAMES[facts.item][lang === 'ar' ? 1 : 0];
+  const name = itemName(facts.item, facts.nth, lang);
   if (facts.blocked) return lang === 'ar' ? `${name}: متوقفة` : `${name}: stopped`;
   if (facts.out || facts.days === null) return lang === 'ar' ? `${name}: نفد الرصيد` : `${name}: used up`;
-  return `${name}: ${daysWords(facts.days, lang)}`;
+  return `${name}: ${facts.atMost ? atMostWords(facts.days, lang) : daysWords(facts.days, lang)}`;
 }
 
 export function warningBody(facts: WarningFacts, lang: Lang = 'en', timeZone?: string): string {
@@ -214,6 +238,9 @@ export function warningBody(facts: WarningFacts, lang: Lang = 'en', timeZone?: s
       return ar ? `استُنفدت ${what}. لا يبدأ عمل جديد حتى ترفعها${until ? ` أو حتى ${until}` : ''}.` : `The ${what} is used up. New work waits until you raise it${until ? `, or until ${until}` : ''}.`;
     }
     const when = facts.runsOutAt ? day(facts.runsOutAt) : null;
+    if (facts.atMost) {
+      return ar ? `بهذه الوتيرة تنفد ${what}${when ? ` قرابة ${when}` : ''} أو قبل ذلك: بعض الاستخدام بلا سعر بعد.` : `At this pace the ${what} is used up${when ? ` around ${when}` : ' soon'}, or sooner: some use has no price yet.`;
+    }
     return ar ? `بهذه الوتيرة تنفد ${what}${when ? ` قرابة ${when}` : ''}.` : `At this pace the ${what} is used up${when ? ` around ${when}` : ' soon'}.`;
   }
   const renews = facts.renewsAt ? (ar ? ` تتجدد في ${day(facts.renewsAt)}.` : ` It renews on ${day(facts.renewsAt)}.`) : '';

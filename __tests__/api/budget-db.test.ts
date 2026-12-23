@@ -13,6 +13,7 @@ import { GET, PATCH, PUT } from '@/app/api/admin/budget/route';
 import { POST as chatRoute } from '@/app/api/bricks/budget-warnings/route';
 import { checkBudget, superAdmins } from '@/lib/budget/check';
 import { claimMessages, LEASE_MS, messageSent } from '@/lib/budget/chat';
+import { encryptApiKey } from '@/lib/encryption';
 import { recentChanges } from '@/lib/budget/changes';
 import { readBudgetState } from '@/lib/budget/state';
 import { accountOf, balanceFrom, servicesInUse, type Service } from '@/lib/budget/providers';
@@ -428,7 +429,7 @@ run('the Budget page and its warnings', () => {
     const made = await Promise.all([voice('default', 'elevenlabs', { defaultSpeech: true }), voice('second', 'soniox', {})]);
     try {
       const rows = (await servicesInUse({} as NodeJS.ProcessEnv)).filter((entry) => entry.source === 'soniox' || entry.source === 'elevenlabs');
-      expect(rows.map((entry) => [entry.item, entry.source, entry.kind])).toEqual([['speaking', 'elevenlabs', 'unknown'], ['speaking_other', 'soniox', 'needs_key']]);
+      expect(rows.map((entry) => [entry.item.split(':')[0], entry.source, entry.kind])).toEqual([['speaking', 'elevenlabs', 'unknown'], ['speaking_other', 'soniox', 'needs_key']]);
     } finally {
       await prisma.voiceProvider.deleteMany({ where: { id: { in: made.map((provider) => provider.id) } } });
     }
@@ -443,9 +444,76 @@ run('the Budget page and its warnings', () => {
     );
     try {
       const rows = (await servicesInUse({} as NodeJS.ProcessEnv)).filter((entry) => entry.item.startsWith('chat_ai'));
-      expect(rows.map((entry) => [entry.item, entry.source])).toEqual([['chat_ai', null], ['chat_ai_other', 'deepseek']]);
+      expect(rows.map((entry) => [entry.item.split(':')[0], entry.source])).toEqual([['chat_ai', null], ['chat_ai_other', 'deepseek']]);
     } finally {
       await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: made.map((provider) => provider.providerId) } } });
+    }
+  });
+
+  // ---------- From the second money read ----------
+
+  const answering = (body: () => object | null) => async () => {
+    const answer = body();
+    return answer ? new Response(JSON.stringify(answer), { status: 200 }) : new Response('no', { status: 500 });
+  };
+  const lookAt = (when: Date, services: Service[], from: () => Promise<Response>) => checkBudget({ now: when, force: true, read: (options) => readBudgetState({ ...options, services, fetchImpl: from }) });
+
+  it('says "stopped" once however often a read fails in between', async () => {
+    const said: string[] = [];
+    for (let turn = 0; turn < 6; turn++) {
+      const when = at(turn * 0.05);
+      await lookAt(when, [service], answering(() => (turn % 2 ? null : { balance_usd: 60, past_due: true })));
+      said.push(...(await say(when)));
+    }
+    expect(said).toEqual(['**Computer machines: stopped.**']);
+    expect(await openWarnings()).toEqual(['machines:urgent']);
+  });
+
+  it('still warns when one use has no price, and says it is the most that can be left', async () => {
+    await meter({ poolCeilingMicros: 30_000_000 });
+    for (let index = -8; index < 0; index++) await used('computer_time', 'computer', null, 3_000_000, at(index + 0.01));
+    await used('model_call', 'computer', 'universe-ai', null, at(-1));
+    const state = await readBudgetState({ now, services: [] });
+    expect(state.limits[0].outlook).toMatchObject({ atMost: true });
+    expect(state.limits[0].outlook.days).toBeLessThan(7);
+    await look(now);
+    expect((await openWarnings())[0]).toContain('limit_computers');
+    expect((await say(now))[0]).toContain('Computers: at most about');
+    // Nothing closes it while the unpriced use is in the window, even once the priced days look comfortable
+    await meter({ poolCeilingMicros: 300_000_000 });
+    await look(at(0.1));
+    expect(await openWarnings()).toHaveLength(1);
+  });
+
+  it('keeps no figure for a service billed by invoice, and calls an empty account used up', async () => {
+    expect(balanceFrom('soniox', { available_balance_usd: '0.00', invoice_billing_enabled: true, balance_exhausted: false })).toMatchObject({ remaining: null, refills: true, blocked: false });
+    const chat: Service = { item: 'chat_ai', source: 'deepseek', key: () => 'k', base: 'https://api.deepseek.com', kind: 'balance' };
+    const empty = answering(() => ({ is_available: false, balance_infos: [{ currency: 'USD', total_balance: '0.00' }] }));
+    await lookAt(now, [chat], empty);
+    expect((await say(now))[0]).toBe('**Chat and computer AI: used up.**');
+  });
+
+  it('gives every other paid account a row and a warning of its own, named by what it does', async () => {
+    const voice = (name: string, speech: boolean, recognition: boolean, more: object = {}) =>
+      prisma.voiceProvider.create({ data: { name: `${name}-${tag}`, adapter: 'elevenlabs', enabled: true, ownerId: null, speech, recognition, apiKeyEncrypted: encryptApiKey(`key-${name}`), ...more } as never });
+    const made = [
+      await voice('a', true, true, { defaultSpeech: true, defaultRecognition: true }),
+      await voice('b', false, true),
+      await voice('c', false, true),
+      await voice('d', true, false),
+    ];
+    const account = (name: string, more: object) => prisma.botsAiProvider.create({ data: { providerId: `${name}-${tag}`, name: `${name}-${tag}`, type: 'openai', endpoint: 'https://api.deepseek.com', enabled: true, ownerId: null, apiKeyEncrypted: encryptApiKey(`key-${name}`), ...more } as never });
+    const accounts = [await account('main', { isDefault: true }), await account('second', {})];
+    try {
+      const rows = (await servicesInUse({} as NodeJS.ProcessEnv)).filter((entry) => entry.source);
+      expect(rows.map((entry) => `${entry.item.split(':')[0]} ${entry.nth ?? ''}`.trim())).toEqual(['voice', 'chat_ai', 'chat_ai_other 1', 'listening_other 1', 'listening_other 2', 'speaking_other 1']);
+      expect(new Set(rows.map((entry) => entry.item)).size).toBe(rows.length);
+      const nothingLeft = answering(() => ({ character_count: 100, character_limit: 100, max_credit_limit_extension: 0 }));
+      await lookAt(now, rows.filter((entry) => entry.item.startsWith('listening_other')), nothingLeft);
+      expect((await say(now)).sort()).toEqual(['**Other listening service 2: used up.**', '**Other listening service: used up.**']);
+    } finally {
+      await prisma.voiceProvider.deleteMany({ where: { id: { in: made.map((provider) => provider.id) } } });
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: accounts.map((provider) => provider.providerId) } } });
     }
   });
 });

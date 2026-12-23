@@ -95,6 +95,13 @@ it('adds the month up, marks what was worked out, and opens the matching limit f
   expect(screen.getByTestId('budget-area-files').textContent).not.toContain('$0');
 });
 
+it('says what counts toward the Apps limit when own sign-in fees are in the amount', async () => {
+  const limits = report().limits.map((limit) => (limit.item === 'limit_apps' ? { ...limit, used: 600_000, counted: 600_000 } : limit));
+  fetchMock.mockResolvedValue(ok(report({ limits })));
+  render(<BudgetPage />);
+  expect((await screen.findByTestId('budget-area-apps')).textContent).toContain('$12.40$0.60 of $20.00 counted');
+});
+
 it('says "Not enough data yet" instead of guessing the month’s end', async () => {
   fetchMock.mockResolvedValue(ok(report({ month: { ...report().month, forecastMicros: null } })));
   render(<BudgetPage />);

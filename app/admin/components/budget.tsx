@@ -10,7 +10,7 @@ import { useToast } from '@/components/ui/toast';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import type { BudgetReport } from '@/lib/budget/report';
 import type { AreaKey, AreaRow, LimitRow as BudgetLimit, ServiceRow } from '@/lib/budget/state';
-import { ITEM_NAMES, WARN_RANGE, amountOf, dayWords, daysWords, usd, warningBody, warningTitle, type ItemId, type Outlook } from '@/lib/budget/values';
+import { WARN_RANGE, amountOf, atMostWords, dayWords, daysWords, itemName, usd, warningBody, warningTitle, type ItemId, type Outlook } from '@/lib/budget/values';
 import { LoadError, LoadingRows, PageHeader, SectionHeader } from './ds';
 import { FormSheet } from './form-sheet';
 import { SurePill } from './sure-pill';
@@ -99,7 +99,7 @@ function outlookWords(outlook: Outlook, renewsAt: string | null): string {
   if (outlook.out) return 'Used up';
   if (outlook.lasts === 'renews') return renewsAt ? `Renews on ${dayWords(new Date(renewsAt))}, before it runs out` : 'Renews before it runs out';
   if (outlook.lasts === 'resets') return 'On pace to last the month';
-  if (outlook.days !== null) return daysWords(outlook.days).replace(/^\w/, (letter) => letter.toUpperCase());
+  if (outlook.days !== null) return (outlook.atMost ? atMostWords(outlook.days) : daysWords(outlook.days)).replace(/^\w/, (letter) => letter.toUpperCase());
   if (outlook.why === 'no_use') return 'Nothing used lately';
   if (outlook.why === 'refills') return 'Tops up by itself, so nothing runs out';
   if (outlook.why === 'not_set') return 'Not set';
@@ -225,7 +225,18 @@ function Month({ report }: { report: BudgetReport }) {
               </div>
               <Aside
                 value={area.micros === null ? 'Unknown' : <Money>{usd(area.micros)}</Money>}
-                under={limit && limit.ceiling !== null && area.key !== 'speech' ? <Words>of <Money>{usd(limit.ceiling)}</Money></Words> : undefined}
+                under={
+                  limit && limit.ceiling !== null && area.key !== 'speech' ? (
+                    // Own sign-in fees are in the amount and not in the Apps limit, so what counts is said by itself
+                    area.key === 'apps' && area.micros !== null && limit.counted !== area.micros ? (
+                      <Words>
+                        <Money>{usd(limit.counted)}</Money> of <Money>{usd(limit.ceiling)}</Money> counted
+                      </Words>
+                    ) : (
+                      <Words>of <Money>{usd(limit.ceiling)}</Money></Words>
+                    )
+                  ) : undefined
+                }
               />
             </RowLink>
           );
@@ -236,7 +247,7 @@ function Month({ report }: { report: BudgetReport }) {
 }
 
 function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onKey: () => void }) {
-  const name = ITEM_NAMES[row.item][0];
+  const name = itemName(row.item, row.nth);
   if (row.state === 'read') {
     const value = row.percentLeft !== null ? <Money>{row.percentLeft === 0 && row.remaining ? '<1' : row.percentLeft}%</Money> : row.remaining !== null && row.unit ? <Money>{amountOf(row.remaining, row.unit)}</Money> : 'Unknown';
     return (
@@ -274,6 +285,7 @@ function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onK
           <Title>{name}</Title>
           <Sub><Words>Billed after use, so nothing runs out</Words></Sub>
         </div>
+        <KeyButton row={row} onKey={onKey} />
       </Row>
     );
   }
