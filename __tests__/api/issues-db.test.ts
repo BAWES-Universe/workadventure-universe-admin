@@ -160,3 +160,91 @@ run('the Issues page', () => {
     }
   });
 });
+
+run('page and voice checks on the Issues page', () => {
+  const tag = `checks-${Date.now()}`;
+  const now = new Date();
+  const ago = (hours: number) => new Date(now.getTime() - hours * 3_600_000);
+  let ownerId = '';
+  let connectionId = '';
+  let collectionId = '';
+
+  const log = (over: Record<string, unknown>) =>
+    prisma.decisionLog.create({ data: { jobId: `${tag}-job`, slot: 'discover-check', mode: 'live', subjectRef: `c:${collectionId}`, verdict: 'wait', reasonCode: 'provider_http_401', errorCode: 'provider_http_401', createdAt: ago(1), ...over } as never });
+  const job = (name: string, status: string) =>
+    prisma.decisionJob.create({ data: { slot: 'discover-check', mode: 'live', subjectRef: `c:${collectionId}`, fingerprint: name, dedupeKey: `${tag}-${name}`, status } as never });
+
+  beforeAll(async () => {
+    ownerId = (await prisma.user.create({ data: { uuid: tag, name: 'Noor Example', email: `${tag}@example.com` } })).id;
+    collectionId = (await prisma.discoverCollection.create({ data: { ownerId, title: 'my private collection', state: 'checking' } })).id;
+    connectionId = (
+      await prisma.decisionConnection.create({
+        data: { company: 'custom', model: 'checker-1', name: 'Checker One', url: 'https://checker.example.com', apiKeyEncrypted: 'x', keyLast4: '0000', priceIn: 1, priceOut: 1, termsSeen: '2026-12-01', overchargedAt: ago(2) },
+      })
+    ).id;
+    await log({});
+    await log({ createdAt: ago(3) });
+    await log({ errorCode: null, reasonCode: 'commit_failed' });
+    await log({ errorCode: 'something a company sent', reasonCode: 'something a company sent' });
+    // A check that only watched, and one that passed, are not failures
+    await log({ mode: 'shadow', errorCode: 'timeout' });
+    await log({ verdict: 'eligible', errorCode: null, reasonCode: 'clean' });
+    await job('gave-up', 'failed');
+    for (const reason of ['timeout', 'no_live_route', 'uncertain']) await prisma.voiceDecisionLog.create({ data: { outcome: 'review', reason, latencyMs: 5 } });
+  });
+
+  afterAll(async () => {
+    await prisma.decisionLog.deleteMany({ where: { jobId: `${tag}-job` } });
+    await prisma.decisionJob.deleteMany({ where: { dedupeKey: { startsWith: tag } } });
+    await prisma.decisionConnection.delete({ where: { id: connectionId } });
+    await prisma.discoverCollection.delete({ where: { id: collectionId } });
+    await prisma.voiceDecisionLog.deleteMany({ where: { latencyMs: 5 } });
+    await prisma.decisionSlot.updateMany({ where: { slot: 'discover-check' }, data: { liveRevisionId: null } });
+    await prisma.decisionMonth.deleteMany({});
+    await prisma.issueCase.deleteMany({ where: { key: { startsWith: 'pages.' } } });
+    await prisma.user.delete({ where: { id: ownerId } });
+    await prisma.$disconnect();
+  });
+
+  it('groups failed tries by cause, counting pages and their owners and naming neither', async () => {
+    const list = await listIssues('new');
+    const of = (key: string) => list.issues.find((issue) => issue.key === key);
+    expect(of('pages.key_refused')).toMatchObject({ times: 2, pages: 1, people: 1, effect: 'unfinished' });
+    expect(of('pages.inside')).toMatchObject({ times: 1 });
+    expect(of('pages.other')).toMatchObject({ times: 1 });
+    expect(of('pages.unsaved')).toMatchObject({ times: 1 });
+    expect(of('pages.no_answer')).toBeUndefined();
+    expect(of('voice.timeout')).toMatchObject({ times: 1 });
+    expect(list.issues.filter((issue) => issue.source === 'voice')).toHaveLength(1);
+    expect(JSON.stringify(list)).not.toMatch(/private collection|Noor|example\.com|company sent/);
+    const detail = await issueDetail('pages.key_refused');
+    expect(detail?.each).toEqual([expect.objectContaining({ label: 'discover-check' }), expect.objectContaining({ label: 'discover-check' })]);
+    expect(detail?.fix).toEqual({ href: '/admin/ai-providers#decision-models', kind: 'decisions' });
+    expect(detail?.draft?.body).not.toMatch(/private collection|Noor|Checker/);
+  });
+
+  it('lists a model that charged too much until a person puts it away', async () => {
+    const key = `pages.model_stopped.${connectionId}`;
+    const detail = await issueDetail(key);
+    expect(detail).toMatchObject({ effect: 'stopped', state: 'new', models: ['Checker One'] });
+    expect(detail?.draft?.title).not.toMatch(/Checker/);
+    expect(detail?.draft?.body).not.toMatch(/Checker|last 30 days/);
+    expect(await moveIssue(key, 'fixed')).toBe(true);
+    expect((await issueDetail(key))?.state).toBe('fixed');
+  });
+
+  it('says pages are waiting when the monthly amount is empty or used up, and only then', async () => {
+    await job('waiting', 'queued');
+    const slot = { liveRevisionId: `${tag}-revision` };
+    await prisma.decisionSlot.upsert({ where: { slot: 'discover-check' }, create: { slot: 'discover-check', ...slot }, update: slot });
+    await prisma.decisionMonth.deleteMany({});
+    expect(await issueDetail('pages.month_empty')).toMatchObject({ pages: 1, people: 1, effect: 'stopped', draft: null, fix: { kind: 'decisions' } });
+    expect(await moveIssue('pages.month_empty', 'fixed')).toBe(false);
+    const period = new Date().toISOString().slice(0, 7);
+    await prisma.decisionMonth.create({ data: { id: 'all', limitMicros: BigInt(1_000_000), period, committedMicros: BigInt(1_000_000) } as never });
+    expect(await issueDetail('pages.month_used')).toMatchObject({ pages: 1 });
+    await prisma.decisionMonth.updateMany({ data: { committedMicros: BigInt(0) } });
+    expect(await issueDetail('pages.month_used')).toBeNull();
+    expect(await issueDetail('pages.month_empty')).toBeNull();
+  });
+});

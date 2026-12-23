@@ -20,6 +20,8 @@ const SOURCE: Record<IssueSource, [string, string]> = {
   check: ['Check', 'فحص'],
   codejobs: ['Code jobs', 'مهام البرمجة'],
   backup: ['Backup', 'نسخ احتياطي'],
+  pages: ['Page check', 'فحص الصفحات'],
+  voice: ['Voice check', 'فحص الصوت'],
   player: ['Player', 'لاعب'],
   brick: ['Brick report', 'بلاغ Brick'],
 };
@@ -63,7 +65,7 @@ export function IssueCard({ issue, ar }: { issue: Issue; ar: boolean }) {
       <h2 className={styles.cardTitle}>{ar ? words.titleAr : words.title}</h2>
       <p className={styles.cause} dir="auto">{ar ? words.causeAr : words.cause}</p>
       <p className={shared.meta}>
-        {issue.source === 'codejobs' ? (
+        {issue.source === 'codejobs' || issue.code === 'model_stopped' ? (
           <span>
             {ar ? 'منذ' : 'since'} <bdi>{atWords(issue.lastAt, ar)}</bdi>
           </span>

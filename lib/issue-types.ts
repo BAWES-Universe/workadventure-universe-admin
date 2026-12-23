@@ -8,7 +8,7 @@ export const ISSUE_TABS = ['new', 'working', 'fixed'] as const;
 export type IssueTab = (typeof ISSUE_TABS)[number];
 export type IssueState = IssueTab | 'not_a_problem';
 
-export type IssueSource = 'limit' | 'computer' | 'ai' | 'replies' | 'check' | 'codejobs' | 'backup' | 'player' | 'brick';
+export type IssueSource = 'limit' | 'computer' | 'ai' | 'replies' | 'check' | 'codejobs' | 'backup' | 'pages' | 'voice' | 'player' | 'brick';
 /** What it did: stopped somebody's work, left something unfinished, or was reported by a person. */
 export type IssueEffect = 'stopped' | 'unfinished' | 'reported';
 
@@ -23,6 +23,8 @@ export interface Issue {
   /** Null where the record does not say who. */
   people: number | null;
   bricks: number | null;
+  /** How many community pages a page check is about. */
+  pages?: number;
   lastAt: string;
   state: IssueState;
   cameBack: boolean;
@@ -43,6 +45,13 @@ export interface Issue {
   headlineAr?: string;
   sentenceAr?: string;
 }
+
+/** Page checks the monthly amount is holding back now. */
+export const PAGES_WAITING = ['month_empty', 'month_used'];
+
+/** A stop that is still on is never marked away: it leaves the page when what stopped it is put right. */
+export const leavesByItself = (issue: Pick<Issue, 'source' | 'code'>) =>
+  issue.source === 'codejobs' || issue.source === 'backup' || (issue.source === 'pages' && PAGES_WAITING.includes(issue.code));
 
 export interface IssueList {
   state: IssueTab;
@@ -66,7 +75,7 @@ export interface IssueDetail extends Issue {
   /** The model a failed reply was asked of. */
   models: string[];
   /** The page that changes what caused it, when one can. */
-  fix: { href: string; kind: 'limit' | 'ai' | 'safety' | 'server' } | null;
+  fix: { href: string; kind: 'limit' | 'ai' | 'safety' | 'server' | 'decisions' } | null;
   /** Code jobs are stopped for everyone, and the page offers to turn them back on. */
   resume?: boolean;
   /** Exactly what Open an issue would post: codes and counts only. */

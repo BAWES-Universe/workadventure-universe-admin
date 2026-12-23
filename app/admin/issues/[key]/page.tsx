@@ -6,9 +6,9 @@ import { useParams } from 'next/navigation';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { EmptyCard, LoadError, LoadingRows } from '../../components/ds';
 import { useArabic } from '../../brick-reports/CaseSummary';
-import { issueWords, peopleCountAr } from '@/lib/issue-words';
+import { issueCounts, issueWords, peopleCountAr } from '@/lib/issue-words';
 import { REPORT_REPO } from '@/lib/report-codes';
-import type { IssueDetail, IssueState } from '@/lib/issue-types';
+import { leavesByItself, type IssueDetail, type IssueState } from '@/lib/issue-types';
 import { Pills, atWords, lastWords } from '../IssueCard';
 import shared from '../../brick-reports/brick-reports.module.css';
 import styles from '../issues.module.css';
@@ -18,6 +18,7 @@ const FIX: Record<NonNullable<IssueDetail['fix']>['kind'], [string, string]> = {
   ai: ['Open Universe AI', 'فتح Universe AI'],
   safety: ['Open the Safety page', 'فتح صفحة الأمان'],
   server: ['Open the Server page', 'فتح صفحة الخادم'],
+  decisions: ['Open Decision models', 'فتح نماذج القرار'],
 };
 const LABELS: Record<string, [string, string]> = {
   reminder: ['Reminder', 'تذكير'],
@@ -28,6 +29,8 @@ const LABELS: Record<string, [string, string]> = {
   dismissed: ['Dismissed', 'تم تجاهله'],
   banned: ['Banned', 'تم الحظر'],
   Speech: ['Speech', 'الصوت'],
+  'discover-check': ['Page', 'الصفحة'],
+  'picture-check': ['Pictures', 'الصور'],
 };
 
 const money = (micros: number) => `$${(micros / 1_000_000).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
@@ -117,8 +120,9 @@ export default function IssuePage() {
 
   const words = issueWords(issue);
   const draft = issue.draft;
-  // A stop of code jobs and a failing backup have no people or list of times, and leave the page on their own
-  const stop = issue.source === 'codejobs' || issue.source === 'backup';
+  // A stop that is still on has no people or list of times, and leaves the page on its own. A stopped model has no list either
+  const stop = leavesByItself(issue);
+  const noLists = stop || issue.code === 'model_stopped';
   const handledElsewhere = issue.source === 'player' || stop;
   const resets = issue.meter ? new Date(issue.meter.resetsAt).toLocaleDateString(ar ? 'ar-SA-u-ca-gregory' : 'en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' }) : '';
   return (
@@ -150,6 +154,7 @@ export default function IssuePage() {
             )}
           </p>
         )}
+        {stop && issue.source === 'pages' && <p className={shared.note}>{issueCounts(issue, ar)}</p>}
         {issue.models.length > 0 && <p className={shared.note}>{say('Model', 'النموذج')}: <bdi dir="ltr">{issue.models.join(', ')}</bdi></p>}
         {issue.fix && (
           <div className={shared.btns}>
@@ -176,7 +181,7 @@ export default function IssuePage() {
         )}
       </section>
 
-      {!stop && <>
+      {!noLists && <>
       <section className={shared.block} data-testid="issue-who">
         <h2 className={styles.heading}>{say('Who', 'من')}</h2>
         {issue.who.length > 0 ? (

@@ -15,8 +15,10 @@ import { isAppKey } from '@/lib/provider-apps/key';
 import { getCodeJobPause } from '@/lib/workbench/state';
 import { issueDraft } from '@/lib/issue-words';
 import { backupCards } from '@/lib/backup-view';
+import { readMonth } from '@/lib/decisions/month-spend';
+import { JOB_SLOTS } from '@/lib/decisions/types';
 import { reportFailure } from '@/lib/report-failure';
-import type { Issue, IssueDetail, IssueEffect, IssueList, IssueSource, IssueState, IssueTab } from '@/lib/issue-types';
+import { leavesByItself, type Issue, type IssueDetail, type IssueEffect, type IssueList, type IssueSource, type IssueState, type IssueTab } from '@/lib/issue-types';
 
 const DAY = 24 * 60 * 60 * 1000;
 /** How far back the records are read. An open player report is shown however old it is. */
@@ -33,6 +35,9 @@ interface Group {
   times: number;
   people: number | null;
   bricks: number | null;
+  pages?: number;
+  /** A stopped decision model, as it is named on the Decision models screen. */
+  model?: string;
   lastAt: Date;
   place?: string;
   quote?: string;
@@ -238,6 +243,90 @@ async function backupGroups(now: Date): Promise<Group[]> {
   });
 }
 
+// --- community page checks (Decision models): the tries decision_logs saved as failed, failed jobs with no saved try, a model stopped
+// for charging too much, and pages the monthly amount is holding back. Codes and counts only: never a page, its title or a company's words
+
+/** The codes a failed try is saved with, by the cause each stands for. Any other code is `other`. */
+export const PAGE_CAUSES: Record<string, string[]> = {
+  key_refused: ['provider_http_401', 'provider_http_403'],
+  no_money: ['provider_http_402'],
+  busy: ['provider_http_429'],
+  no_answer: ['timeout', 'network_error', 'unavailable', 'transient', 'provider_unavailable'],
+  unreadable: ['bad_schema', 'invalid_result'],
+  wrong_model: ['route_mismatch'],
+  charged_more: ['charge_outside_ceiling'],
+  no_pictures: ['missing_image', 'invalid_image', 'no_image_support', 'partial_coverage', 'coverage_incomplete'],
+  budget: ['spending_limit_reached', 'spending_limit_required', 'unknown_ceiling', 'spending_unavailable', 'overcharged'],
+  inside: ['gate_unavailable', 'gate_timeout', 'commit_failed', 'engine_error', 'route_unavailable', 'no_adapter', 'probe_not_reserved'],
+};
+
+const PAGE_CODE = Prisma.sql`CASE ${Prisma.join(
+  Object.entries(PAGE_CAUSES).map(([code, saved]) => Prisma.sql`WHEN d."saved" IN (${Prisma.join(saved)}) THEN ${code}`),
+  ' ',
+)} WHEN d."saved" LIKE 'provider_http_5%' THEN 'company_error' WHEN d."saved" LIKE 'provider_http_%' THEN 'turned_down' ELSE 'other' END`;
+
+/** A check that only watched is not listed: nothing waits on it. */
+const pageTries = (now: Date) => Prisma.sql`
+  FROM (
+    SELECT d."subject_ref", d."slot", d."created_at" AS happened_at, ${PAGE_CODE} AS code
+    FROM (SELECT "subject_ref", "slot", "created_at", COALESCE("error_code", "reason_code") AS saved FROM "decision_logs"
+      WHERE "mode" = 'live' AND "verdict" = 'wait' AND "created_at" >= ${since(now)}) d
+    UNION ALL
+    SELECT j."subject_ref", j."slot", j."updated_at", 'unsaved' FROM "decision_jobs" j
+    WHERE j."mode" = 'live' AND j."status" = 'failed' AND j."updated_at" >= ${since(now)} AND (j."verdict" IS NULL OR j."verdict" = 'null'::jsonb)
+      AND NOT EXISTS (SELECT 1 FROM "decision_logs" l WHERE l."job_id" = j."id" AND l."verdict" = 'wait')
+  ) t`;
+
+/** Whose page each row is about: the maker of the artifact or shared Brick, or the owner of the collection. Only ever counted. */
+const PAGE_OWNERS = Prisma.sql`
+  LEFT JOIN "discover_listings" s ON t."subject_ref" = 'l:' || s."id"
+  LEFT JOIN "discover_items" i ON i."id" = s."item_id"
+  LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
+  LEFT JOIN "brick_templates" b ON b."id" = i."brick_template_id"
+  LEFT JOIN "discover_collections" c ON t."subject_ref" = 'c:' || c."id"`;
+
+const PAGE_COUNTS = Prisma.sql`COUNT(DISTINCT COALESCE(a."owner_id", b."maker_id", c."owner_id"))::int AS people, COUNT(DISTINCT t."subject_ref")::int AS pages`;
+
+type PageCounted = { code: string; times: number; people: number; pages: number; last_at: Date | null };
+
+async function waitingPages(now: Date): Promise<Group[]> {
+  // With no model in use nothing is asked, and the Decision models screen says so
+  if (!(await prisma.decisionSlot.count({ where: { slot: { in: [...JOB_SLOTS] }, liveRevisionId: { not: null } } }))) return [];
+  const { limitMicros, spentMicros } = await readMonth(prisma);
+  const code = limitMicros === null ? 'month_empty' : spentMicros >= limitMicros ? 'month_used' : null;
+  if (!code) return [];
+  const [row] = await prisma.$queryRaw<PageCounted[]>(Prisma.sql`
+    SELECT ${code} AS code, COUNT(*)::int AS times, ${PAGE_COUNTS}, MAX(t."updated_at") AS last_at
+    FROM (SELECT "subject_ref", "updated_at" FROM "decision_jobs" WHERE "mode" = 'live' AND "status" IN ('queued', 'waiting')) t ${PAGE_OWNERS}`);
+  if (!row || row.pages === 0) return [];
+  return [{ source: 'pages', code, scope: '', effect: 'stopped', times: row.pages, people: row.people, bricks: null, pages: row.pages, lastAt: row.last_at ?? now }];
+}
+
+async function pageGroups(now: Date): Promise<Group[]> {
+  const [rows, stopped, waiting] = await Promise.all([
+    prisma.$queryRaw<PageCounted[]>(Prisma.sql`
+      SELECT t.code, COUNT(*)::int AS times, ${PAGE_COUNTS}, MAX(t.happened_at) AS last_at ${pageTries(now)} ${PAGE_OWNERS} GROUP BY t.code`),
+    prisma.decisionConnection.findMany({ where: { overchargedAt: { not: null } }, select: { id: true, name: true, overchargedAt: true } }),
+    waitingPages(now),
+  ]);
+  return [
+    ...rows.map((row): Group => ({ source: 'pages', code: row.code, scope: '', effect: 'unfinished', times: row.times, people: row.people, bricks: null, pages: row.pages, lastAt: row.last_at ?? now })),
+    ...stopped.map((one): Group => ({ source: 'pages', code: 'model_stopped', scope: one.id, effect: 'stopped', times: 1, people: null, bricks: null, model: one.name, lastAt: one.overchargedAt! })),
+    ...waiting,
+  ];
+}
+
+// --- voice checks: voice_decision_logs rows that could not decide. A route that is not set up, or changed mid-check, is not a failure ----
+
+export const VOICE_CAUSES = ['timeout', 'invalid_result', 'unavailable', 'uncalibrated', 'limit'];
+
+const voiceWhere = (now: Date) => ({ outcome: 'review', createdAt: { gte: since(now) } });
+
+async function voiceGroups(now: Date): Promise<Group[]> {
+  const rows = await prisma.voiceDecisionLog.groupBy({ by: ['reason'], where: { ...voiceWhere(now), reason: { in: VOICE_CAUSES } }, _count: { _all: true }, _max: { createdAt: true } });
+  return rows.map((row) => ({ source: 'voice', code: row.reason, scope: '', effect: 'unfinished', times: row._count._all, people: null, bricks: null, lastAt: row._max.createdAt ?? now }));
+}
+
 const SOURCES: Record<Group['source'], (now: Date) => Promise<Group[]>> = {
   backup: backupGroups,
   limit: limitGroups,
@@ -246,6 +335,8 @@ const SOURCES: Record<Group['source'], (now: Date) => Promise<Group[]>> = {
   replies: replyGroups,
   check: checkGroups,
   codejobs: codeJobGroups,
+  pages: pageGroups,
+  voice: voiceGroups,
   player: playerGroups,
 };
 
@@ -258,10 +349,8 @@ function issueOf(group: Group, moved: Case | undefined): Issue {
   if (cameBack) state = 'new';
   // A player report is handled on the world's Safety page, so its state is read from the reports
   if (group.source === 'player') state = group.open ? 'new' : 'fixed';
-  // A stop that is still on is never marked away: it leaves the page when code jobs are turned back on
-  if (group.source === 'codejobs') state = 'new';
-  // Nor is a failing backup: it leaves when one works again
-  if (group.source === 'backup') state = 'new';
+  // Code jobs that are stopped, a failing backup and pages held by the monthly amount leave the page when that is put right
+  if (leavesByItself(group)) state = 'new';
   const key = keyOf(group);
   return {
     key,
@@ -271,6 +360,7 @@ function issueOf(group: Group, moved: Case | undefined): Issue {
     times: group.times,
     people: group.people,
     bricks: group.bricks,
+    pages: group.pages,
     lastAt: group.lastAt.toISOString(),
     state,
     cameBack,
@@ -347,6 +437,7 @@ async function appNames(keys: string[]): Promise<Map<string, string>> {
 type Parts = Pick<IssueDetail, 'meter' | 'who' | 'each' | 'models' | 'fix' | 'resume'>;
 const NOTHING: Parts = { meter: null, who: [], each: [], models: [], fix: null };
 const LIMITS_PAGE = { href: '/admin/ai-providers#limits', kind: 'limit' as const };
+const DECISIONS_PAGE = { href: '/admin/ai-providers#decision-models', kind: 'decisions' as const };
 /** The causes a limit on that page decides: the computer budget and each person's share, and a check's steps, share and runs a day. */
 const COMPUTER_LIMITED = ['pool', 'allowance', 'waiting_pool', 'waiting_allowance', 'paused_allowance'];
 const CHECK_LIMITED = ['no_result', 'no_room', 'daily_runs'];
@@ -398,6 +489,17 @@ async function partsOf(group: Group, now: Date): Promise<Parts> {
   if (group.source === 'limit') return limitParts(group, now);
   if (group.source === 'codejobs') return { ...NOTHING, resume: true };
   if (group.source === 'backup') return { ...NOTHING, fix: { href: '/admin/server', kind: 'server' } };
+  if (group.source === 'pages') {
+    if (group.model) return { ...NOTHING, models: [group.model], fix: DECISIONS_PAGE };
+    if (leavesByItself(group)) return { ...NOTHING, fix: DECISIONS_PAGE };
+    const rows = await prisma.$queryRaw<{ happened_at: Date; slot: string }[]>(Prisma.sql`
+      SELECT t.happened_at, t."slot" ${pageTries(now)} WHERE t.code = ${group.code} ORDER BY t.happened_at DESC LIMIT ${EACH}`);
+    return { ...NOTHING, each: once(rows.map((row) => ({ at: row.happened_at, label: row.slot }))), fix: DECISIONS_PAGE };
+  }
+  if (group.source === 'voice') {
+    const rows = await prisma.voiceDecisionLog.findMany({ where: { ...voiceWhere(now), reason: group.code }, orderBy: { createdAt: 'desc' }, take: EACH, select: { createdAt: true } });
+    return { ...NOTHING, each: once(rows.map((row) => ({ at: row.createdAt, label: null }))), fix: DECISIONS_PAGE };
+  }
   if (group.source === 'computer') {
     const rows = await prisma.$queryRaw<{ happened_at: Date }[]>(Prisma.sql`SELECT happened_at ${computerJobs(now)} WHERE code = ${group.code} ORDER BY happened_at DESC LIMIT ${EACH}`);
     return { ...NOTHING, each: once(rows.map((row) => ({ at: row.happened_at, label: null }))), fix: COMPUTER_LIMITED.includes(group.code) ? LIMITS_PAGE : null };
@@ -446,7 +548,7 @@ export async function issueDetail(key: string, now: Date = new Date()): Promise<
   const moved = await prisma.issueCase.findUnique({ where: { key } });
   const detail: IssueDetail = { ...issueOf(group, moved ?? undefined), ...(await partsOf(group, now)), draft: null };
   // No draft for a safety stop: what stopped it is not for a public issue
-  if (group.source !== 'player' && group.source !== 'codejobs' && group.source !== 'backup') {
+  if (group.source !== 'player' && !leavesByItself(group)) {
     const { title, body } = issueDraft(detail);
     detail.draft = { title, body };
   }
@@ -455,12 +557,12 @@ export async function issueDetail(key: string, now: Date = new Date()): Promise<
 
 /**
  * Moves an issue to another tab. New forgets the move. False when there is nothing by that key to move; a player report, a stop of code
- * jobs and a failing backup are not moved here.
+ * jobs, a failing backup and pages held by the monthly amount are not moved here.
  * `seenAt` is the last time the person saw it happen: one that happened after that, while the page was open, comes back.
  */
 export async function moveIssue(key: string, state: IssueState, issue?: string, now: Date = new Date(), seenAt?: Date): Promise<boolean> {
   const group = await groupOf(key, now);
-  if (!group || group.source === 'player' || group.source === 'codejobs' || group.source === 'backup') return false;
+  if (!group || group.source === 'player' || leavesByItself(group)) return false;
   if (state === 'new') {
     await prisma.issueCase.deleteMany({ where: { key } });
     return true;
