@@ -6,6 +6,8 @@ jest.mock('@/lib/db', () => ({
     universe: { findMany: jest.fn() },
     friendship: { findUnique: jest.fn() },
     roomAccess: { findMany: jest.fn() },
+    room: { findMany: jest.fn(async () => []) },
+    worldMember: { findMany: jest.fn(async () => []) },
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -195,7 +197,7 @@ it('offers a super admin only the universes they own or joined and may invite to
 
 it('says whether they are your friend and when and where they last came into each universe, for the line under their name', async () => {
   db.friendship.findUnique.mockResolvedValue({ status: 'accepted' });
-  db.roomAccess.findMany.mockResolvedValue([{ universeId: 'u1', accessedAt: new Date('2026-10-16T10:00:00Z'), room: { name: 'Lobby' }, world: { name: 'HQ' } }]);
+  db.roomAccess.findMany.mockResolvedValue([{ universeId: 'u1', accessedAt: new Date('2026-10-16T10:00:00Z'), room: { id: 'lobby', name: 'Lobby' }, world: { name: 'HQ' } }]);
   const body = await (await call()).json();
   expect(body.friend).toBe(true);
   expect(body.universes[0].visit).toEqual({ at: '2026-10-16T10:00:00.000Z', room: { name: 'Lobby' }, world: { name: 'HQ' } });
@@ -203,6 +205,16 @@ it('says whether they are your friend and when and where they last came into eac
   // A request that is still pending is not a friend
   db.friendship.findUnique.mockResolvedValue({ status: 'pending' });
   expect((await (await call()).json()).friend).toBe(false);
+});
+
+
+it('names neither the room nor the world of a last visit to a room you could not see', async () => {
+  db.roomAccess.findMany.mockResolvedValue([{ universeId: 'u1', accessedAt: new Date('2026-10-16T10:00:00Z'), room: { id: 'board', name: 'Board' }, world: { name: 'Private' } }]);
+  db.room.findMany.mockResolvedValueOnce([
+    { id: 'board', isPublic: false, world: { id: 'w-private', isPublic: false, universe: { isPublic: false, ownerId: 'someone-else' } } },
+  ]);
+  const body = await (await call()).json();
+  expect(body.universes[0].visit).toEqual({ at: '2026-10-16T10:00:00.000Z', room: null, world: null });
 });
 
 
