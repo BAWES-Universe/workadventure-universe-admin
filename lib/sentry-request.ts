@@ -15,7 +15,7 @@ const DROPPED_KEY =
 const ADDRESS_KEY = /^(?:url|url\.full|http\.url|http\.target|request_path)$/;
 
 // An address inside a longer text (a span's name, an error's message): a full one, or a path that starts with a slash
-const ADDRESS_IN_TEXT = /((?:\b[a-z][a-z0-9+.-]*:\/\/|(?<![\w.])\/)[^\s?#"'`<>]*)[?#][^\s"'`<>]*/gi;
+const ADDRESS_IN_TEXT = /((?:\b[a-z][a-z0-9+.-]*:\/\/|(?:^|[^\w.])\/)[^\s?#"'`<>]*)[?#][^\s"'`<>]*/gi;
 
 // Not read: the SDK's own working notes (they hold the live request), and code positions, which are not addresses
 const NOT_READ = new Set(['sdkProcessingMetadata', 'stacktrace', 'debug_meta', 'sdk', 'modules']);
@@ -45,8 +45,11 @@ function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<obj
     if (key === 'stacktrace') continue;
     if (DROPPED_KEY.test(key)) {
       delete holder[key];
-    } else if (typeof value === 'string') {
-      holder[key] = ADDRESS_KEY.test(key) ? bareAddress(value) : withoutQueries(value);
+    } else if (typeof value === 'string' || value instanceof String) {
+      // A log's message can be a String object. Only a changed text is written back
+      const text = String(value);
+      const cleaned = ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text);
+      if (cleaned !== text) holder[key] = cleaned;
     } else if (value !== null && typeof value === 'object') {
       // A copy: the same headers object can still be in use by the request being served
       const next = key === 'headers' && !Array.isArray(value) ? (holder[key] = keptHeaders(value)) : value;
