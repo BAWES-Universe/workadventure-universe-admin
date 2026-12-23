@@ -12,6 +12,8 @@ import { outwardWait, screenHeldByPerson, silentEnding, type UndeliverableWhy, t
 import { HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { TELLING_KINDS, keepTellingTold, tellingsToTell, type TellingKind } from '@/lib/computer-tellings';
 import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, madeInJob, type Card } from '@/lib/computer-file-cards';
+import { nextMonthStart } from '@/lib/meter-values';
+import { markTimeWarnings, settleTimeWarning } from '@/lib/computer-time-warning';
 
 /**
  * Brick tells the person how a computer job went (the report back), in their own chat with it. Orbit never speaks in a chat: the bot server asks
@@ -98,6 +100,10 @@ export interface Report {
   screenYours?: true;
   /** Only on `paused`, and only when it is so: the month or the limit was reached while the person held the screen, so it was taken back (Brick says the held-screen line, and asks before it carries on). */
   heldScreen?: true;
+  /** Carried once a month by one report: most of this month's computer time is used. Never a number. */
+  timeWarning?: true;
+  /** On a job the month's computer time paused or stopped: when the time starts again. */
+  renewsAt?: string;
 }
 
 /**
@@ -545,6 +551,8 @@ async function tellingReportsSafely(size: number, now: Date, accepts: readonly s
         handed: [],
         givenBack: false,
         ...(one.kind === 'paused' && one.why ? { pausedWhy: one.why } : {}),
+        // The month ran out: when it starts again, so Brick can offer to remind them then
+        ...(one.kind === 'paused' && one.why === 'allowance' ? { renewsAt: nextMonthStart(now).toISOString() } : {}),
         // The pause took the screen back from the person (section 7): the held-screen line is said in place of the usual pause line
         ...(one.kind === 'paused' && one.heldScreen ? { heldScreen: true } : {}),
       });
@@ -636,7 +644,12 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
   };
   const waiting = waitingRead.filter((job) => !checking(job));
   const screenIsPersons = new Set(waiting.filter((job) => screenHeldByPerson(job, job.bot?.computer?.controlState)).map((job) => job.id));
-  const jobs = [...ended, ...waiting];
+  // A job a goal or task's check started is told by that check while the check is still at it
+  const liveRuns = new Set(
+    (await prisma.brickItemRun.findMany({ where: { id: { in: ended.flatMap((job) => (job.runId ? [job.runId] : [])) }, state: 'claimed', leaseUntil: { gt: now } }, select: { id: true } })).map((run) => run.id),
+  );
+  const told = ended.filter((job) => !job.runId || !liveRuns.has(job.runId));
+  const jobs = [...told, ...waiting];
   // The follow-up for an App that went out after all is offered only to a reader that said it understands it (an older game never sees the kind)
   const late = [...(options.accepts?.includes('late') ? await lateReportsSafely(size, now) : []), ...(await tellingReportsSafely(size, now, options.accepts ?? []))];
   if (jobs.length === 0) return late;
@@ -648,7 +661,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
 
   const facts = await endingFacts(ended);
   const reports: Report[] = [];
-  for (const job of ended) {
+  for (const job of told) {
     const kind = kindOfEnding(job.status, job.endedBy);
     // An ending that is never told is marked as told, so it is not offered again
     if (!kind) {
@@ -677,6 +690,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       handed: kind === 'done' ? (cardsOf.get(job.id) ?? []).map((card) => ({ id: card.id, name: card.name, bytes: card.bytes, mime: card.mime })) : [],
       givenBack,
       ...(pendingRefund > 0 ? { refundPendingMicros: pendingRefund } : {}),
+      ...(kind === 'month' ? { renewsAt: nextMonthStart(now).toISOString() } : {}),
     });
   }
   for (const job of waiting) {
@@ -703,6 +717,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       ...(screenIsPersons.has(job.id) ? { screenYours: true as const } : {}),
     });
   }
+  await markTimeWarnings(reports, new Map(jobs.map((job) => [job.id, job.personId])), now);
   return [...reports, ...late];
 }
 
@@ -745,5 +760,6 @@ export async function keepReportTold(jobId: string, kind: ReportKind, seq?: numb
   const over = { status: { in: ['done', 'stopped', 'failed'] } };
   if (outcome.delivered) await prisma.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endToldAt: now } });
   else await prisma.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endUndeliverableAt: now, endUndeliverableWhy: outcome.why } });
+  await settleTimeWarning(jobId, outcome.delivered, now);
   return true;
 }

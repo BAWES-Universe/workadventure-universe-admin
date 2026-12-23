@@ -94,6 +94,10 @@ export interface BrickLimits {
   failuresBeforeTelling: number;
   /** The share, in percent, of one person's Universe AI usage window that goals and tasks may use, so live chat always keeps room. */
   goalsShare: number;
+  /** The share, in percent, of one person's computer time for the month that goals and tasks may use, so what they ask for in chat keeps room. */
+  goalsComputerShare: number;
+  /** Brick tells whoever pays, once a month, when this much (percent) of their computer time is used. 0: it never does. */
+  computerWarnPercent: number;
   /** Apps one bot or Brick can use at once, by hand or lent. */
   appsPerBot: number;
   /** Minutes the safe form for a key stays open after a Brick or a person asks for it (game #2044); then it is asked for again. */
@@ -167,7 +171,7 @@ export const REPLY_LIMITS_RECOMMENDED: ReplyLimits = { reply: 32000, steps: 30, 
 export const ARTIFACT_LIMITS_RECOMMENDED: ArtifactLimits = { size: 2, versions: 0, save: 30, media: 50, mediaFiles: 50 };
 export const FILE_LIMITS_RECOMMENDED: FileLimits = { text: 2_000_000, findable: 0, guestDays: 1 };
 export const FAIR_USAGE_RECOMMENDED: FairUsage = { signedIn: 30, guest: 10, guestPool: 200 };
-export const BRICK_LIMITS_RECOMMENDED: BrickLimits = { undoDays: 7, offerAfter: 3, guestReplies: 10, universePool: 200, visitEndsMinutes: 10, metExpiresDays: 30, itemsPerPerson: 20, shortestRepeat: 30, runsPerDay: 24, longestRun: 10, computerWait: 60, scheduledCardWait: 1_440, snooze: 60, failuresBeforeTelling: 3, goalsShare: 30, appsPerBot: 5, keyFormMinutes: 30, keyTries: 5, keyCallSeconds: 20, keyAnswerKb: 256, keyCallsPlatform: 20_000, checkoutsPerVisitor: 10, checkoutsPerPage: 100, checkoutsPerOwner: 300, checkoutOpenHours: 24, latePaymentHours: 72, paymentCheckSeconds: 5, paymentLooksPerOwner: 2_000, sharedUsesEveryone: 20, sharedUsesPerPerson: 3, sharedTriesPerHour: 60, sharedRetries: 2, sharedJobsAtOnce: 3, sharedJobMinutes: 10, templateList: 10, computerFiles: 5, computerFileMb: 25, coldStorageDays: 14, pausedSignInsHours: 24, computerSteps: 200, newPerHour: 30 };
+export const BRICK_LIMITS_RECOMMENDED: BrickLimits = { undoDays: 7, offerAfter: 3, guestReplies: 10, universePool: 200, visitEndsMinutes: 10, metExpiresDays: 30, itemsPerPerson: 20, shortestRepeat: 30, runsPerDay: 24, longestRun: 10, computerWait: 60, scheduledCardWait: 1_440, snooze: 60, failuresBeforeTelling: 3, goalsShare: 30, goalsComputerShare: 30, computerWarnPercent: 0, appsPerBot: 5, keyFormMinutes: 30, keyTries: 5, keyCallSeconds: 20, keyAnswerKb: 256, keyCallsPlatform: 20_000, checkoutsPerVisitor: 10, checkoutsPerPage: 100, checkoutsPerOwner: 300, checkoutOpenHours: 24, latePaymentHours: 72, paymentCheckSeconds: 5, paymentLooksPerOwner: 2_000, sharedUsesEveryone: 20, sharedUsesPerPerson: 3, sharedTriesPerHour: 60, sharedRetries: 2, sharedJobsAtOnce: 3, sharedJobMinutes: 10, templateList: 10, computerFiles: 5, computerFileMb: 25, coldStorageDays: 14, pausedSignInsHours: 24, computerSteps: 200, newPerHour: 30 };
 /** The fair usage window. Shown on the rows ("every 5 hours"), not a row of its own. */
 export const FAIR_USAGE_WINDOW_HOURS = 5;
 
@@ -241,6 +245,8 @@ const BRICK_RANGES: Record<keyof BrickLimits, Range> = {
   snooze: { min: 1, max: 10_080, whole: true },
   failuresBeforeTelling: { min: 1, max: 100, whole: true },
   goalsShare: { min: 1, max: 100, whole: true },
+  goalsComputerShare: { min: 1, max: 100, whole: true },
+  computerWarnPercent: { min: 0, max: 99, whole: true },
   appsPerBot: { min: 1, max: 100, whole: true },
   keyFormMinutes: { min: 1, max: 1_440, whole: true },
   keyTries: { min: 1, max: 100, whole: true },

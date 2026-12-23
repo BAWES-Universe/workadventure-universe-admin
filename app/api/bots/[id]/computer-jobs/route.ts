@@ -6,6 +6,7 @@ import { resolveUsagePerson } from '@/lib/usage-person';
 import { ackStart, canonicalStartKey, computerView, earlierUnconfirmedStart, refuseAttempt, registerStart, retireStartKey, startAnsweredBefore, startJob, startKeyHasJob, startedJobFor, storedStartAnswer, type Registration } from '@/lib/computer';
 import { ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { startStateOf } from '@/lib/computer-values';
+import { nextMonthStart } from '@/lib/meter-values';
 import { ownerSpendAllowed } from '@/lib/spend-rules';
 import { carryOnFrom, endedJobs, ENDED_MAX, retryCandidate } from '@/lib/computer-continue';
 import { jobsNow } from '@/lib/computer-jobs-now';
@@ -300,7 +301,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     });
     // The refusal could not be kept on the key: nothing final is answered, the game asks again (CodeRabbit on #1025, I8)
     if (!started.ok && started.reason === 'not_kept') return NextResponse.json({ error: 'Could not keep the answer, ask again', retry: true }, { status: 503 });
-    return NextResponse.json(startAnswerBody(started));
+    // In line for the person's month: it starts by itself when that renews, and Brick says when, with a reminder on offer
+    const waits = started.ok && started.job.queuedFor === 'allowance' ? { renewsAt: nextMonthStart(began).toISOString() } : {};
+    return NextResponse.json({ ...startAnswerBody(started), ...waits });
   } catch (error) {
     // A registered start that failed before it was handed to the start lets its attempt go (only when this request made it): it is asked again under the same key and reopened
     if (registration?.opened && key && !handedOn) await closeRegistered(key);
