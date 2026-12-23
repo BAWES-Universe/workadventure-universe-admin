@@ -109,6 +109,29 @@ run('Brick suggestions', () => {
     await takeBackSuggestion(other.token);
   });
 
+  it('does not tell them a second time when it goes back to New and is Fixed again in a later release', async () => {
+    const shown = await draft({ title: `Sort by type ${tag}` });
+    await send(shown, { mine: true });
+    const id = await problemId(`Sort by type ${tag}`);
+    await ship(id, 'v99.1.5');
+    const notice = await claimFixNotice('v99.1.5', new Date());
+    expect(notice).toMatchObject({ suggestion: { title: `Sort by type ${tag}` } });
+    await acknowledgeFix(notice!.key);
+    expect(await setReportState(id, 'new')).toBe(true);
+    await ship(id, 'v99.1.6');
+    expect(await claimFixNotice('v99.1.6', new Date(Date.now() + 3_600_000))).toBeNull();
+    await takeBackSuggestion(shown.token);
+  });
+
+  it('lets an edit with Arabic digits go: writing them as 0 to 9 takes nothing out', async () => {
+    const shown = await draft({ title: `Ten on a page ${tag}` });
+    expect(await send(shown, { title: `${shown.title} \u200Fلكل ١٠` })).toEqual({ sent: true });
+    expect((await suggestionStatus(shown.token, visitorUuid)).title).toBe(`Ten on a page ${tag} لكل 10`);
+    await takeBackSuggestion(shown.token);
+    const other = await draft();
+    expect(await send(other, { title: 'Call +٩٦٥ ٩٩٩٩ ١٢٣٤' })).toMatchObject({ sent: false, reason: 'cleaned' });
+  });
+
   it('lets the tick be taken back: no message then, and the suggestion stays', async () => {
     const shown = await draft({ title: `Sort by name ${tag}` });
     await send(shown, { mine: true });

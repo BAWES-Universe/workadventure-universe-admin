@@ -13,6 +13,7 @@ import {
   dayOf,
   emptyNote,
   personHash,
+  plainReportText,
   type NoteContext,
   type ReportArea,
   type ReportState,
@@ -23,8 +24,9 @@ import {
  *
  * The bot server asks for a preview: the title, "what would change" and the person's exact words come back cleaned, with a sealed token,
  * and NOTHING is kept. Only when the person presses Send, with the text they see, is a case made of it: one of its own. Their exact words
- * go only when they ticked them. Their account is kept only when they ticked "Remember this as mine": it is what lets them hear once when
- * it is live, and they can take it off again at any time. The team never sees who sent it.
+ * go only when they ticked them. Their account is named only when they ticked "Remember this as mine": it is what lets them hear once when
+ * it is live, and they can take it off again at any time. Unticked, the note still holds the Brick it came from and a one-way hash of who
+ * was in the chat, as every note does. The team never sees who sent it.
  *
  * The token is the key: whoever holds it (the chat it is written in) can send, read and take back within 24 hours.
  */
@@ -129,8 +131,6 @@ export type SendOutcome =
   /** Cleaning changed what was sent: nothing is kept until they see it and press Send again. */
   | ({ sent: false; reason: 'cleaned' } & SuggestionDraft);
 
-const fold = (text: unknown) => (typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : '');
-
 export async function sendSuggestion(
   input: { token: string; title: string; change: string; words?: string; mine?: boolean },
   userUuid: string | null,
@@ -143,8 +143,9 @@ export async function sendSuggestion(
   if (!bot) return { sent: false, reason: 'unknown_brick' };
   const draft = cleaned(input);
   if (!draft.title || !draft.change) return { sent: false, reason: 'empty' };
-  // Only what they see goes: had the cleaning taken something out, they see the result first
-  if (draft.title !== fold(input.title) || draft.change !== fold(input.change) || draft.words !== fold(input.words)) return { sent: false, reason: 'cleaned', ...draft };
+  // Only what they see goes: had the cleaning taken something out, they see the result first. Digits of another script written as 0 to 9
+  // take nothing out
+  if (draft.title !== plainReportText(input.title) || draft.change !== plainReportText(input.change) || draft.words !== plainReportText(input.words)) return { sent: false, reason: 'cleaned', ...draft };
   const day = dayOf(now);
   const code = SUGGESTION_CODE + createHash('sha256').update(`${sealed.b}|${sealed.r}`).digest('hex').slice(0, 32);
   const takeBackKey = randomBytes(24).toString('base64url');

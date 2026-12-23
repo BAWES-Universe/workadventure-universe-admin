@@ -98,6 +98,16 @@ function asciiDigits(text: string): string {
   });
 }
 
+/** What cleaning rewrites without taking anything out: one form for each character, digits as 0 to 9, nothing invisible. */
+const rewritten = (raw: string) =>
+  asciiDigits(raw.normalize('NFKC'))
+    .replace(/\p{Cf}+/gu, '')
+    .replace(/\p{Cc}+/gu, ' ');
+const folded = (text: string) => text.replace(/\s+/g, ' ').replace(/\s+([,.;:!?])/g, '$1').trim();
+
+/** A text as `cleanReportText` gives it when it holds nothing to take out. A cleaned text that differs from this lost something. */
+export const plainReportText = (raw: unknown): string => (typeof raw === 'string' ? folded(rewritten(raw)) : '');
+
 /**
  * A note's text with nothing that points at a person or a place: emails, links and web addresses (with or without https://, or written
  * around a filter), @names, keys and ids, phone numbers, dates and numbers of five digits or more are removed, in any script's digits
@@ -106,10 +116,7 @@ function asciiDigits(text: string): string {
  */
 export function cleanReportText(raw: unknown, max: number): string {
   if (typeof raw !== 'string') return '';
-  let text = asciiDigits(raw.normalize('NFKC'))
-    .replace(/\p{Cf}+/gu, '')
-    .replace(/\p{Cc}+/gu, ' ');
-  text = text
+  let text = rewritten(raw)
     .replace(EMAIL, ' ')
     .replace(SCHEME, ' ')
     .replace(URI, ' ')
@@ -120,7 +127,7 @@ export function cleanReportText(raw: unknown, max: number): string {
   text = text.replace(TOKEN, (match) => (/[A-Za-z]/.test(match) && /\d/.test(match) ? ' ' : match));
   text = text.replace(SLASH_DATE, ' ');
   text = text.replace(PHONE, (match) => ((match.match(/\p{Nd}/gu)?.length ?? 0) >= 7 ? ' ' : match)).replace(LONG_NUMBER, ' ');
-  text = text.replace(/\s+/g, ' ').replace(/\s+([,.;:!?])/g, '$1').trim();
+  text = folded(text);
   const chars = Array.from(text);
   return chars.length > max ? chars.slice(0, max).join('').trim() : text;
 }

@@ -110,13 +110,14 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
 
 /**
  * The one message a sender hears when their suggestion is live: only to whoever ticked "Remember this as mine", in their chat with the
- * Brick that passed it on. The same lease and sent mark as an owner's notice, so it is said once.
+ * Brick that passed it on. The same lease and sent mark as an owner's notice, under a key with no release in it, so it is said once.
  */
 async function claimSuggestionNotice(held: string[], heldRelease: string[], lease: Date, now: Date) {
   const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string; title: string; nowWords: string | null; tryLink: string | null }>>`
     WITH eligible AS (
       SELECT n.created_at, n.bot_id, u.matrix_chat_id, p.release, p.title, p.now_words, p.try_link,
-             encode(sha256(convert_to(p.id || '|' || p.release || '|' || u.id,'UTF8')), 'hex') AS key
+             -- no release in it: a suggestion moved back and Fixed again in a later release is not said a second time
+             encode(sha256(convert_to('suggestion|' || p.id || '|' || u.id,'UTF8')), 'hex') AS key
       FROM brick_report_notes n
       JOIN brick_report_problems p ON p.id = n.problem_id
       JOIN bots b ON b.id = n.bot_id
