@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { adoptEmailRows, botServerAsker, holdsAddress, mayNameAccount, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { adoptEmailRows, botServerAsker, forgetFormerHolders, holdsAddress, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
 import { isMadeFromEmail, isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
@@ -210,6 +210,11 @@ export async function POST(
     // What the release before #505 wrote under an email is moved first, so a save that carries only a part keeps the rest
     await adoptEmailRows(botId);
 
+    // Saved under an id that is never their email (#505); `sentAs` finds their account
+    const sent = (Array.isArray(memories) ? memories : []).map((memory: any) => ({ ...memory, sentAs: memory.userUuid, userUuid: storedPlayerId(String(memory.userUuid)) }));
+    // Memory an address's former account left in the bot server is dropped, not written; its Forget is read just below
+    await forgetFormerHolders(botId, [...sent, ...(body.userUuid ? [{ userId: body.userId, userUuid: storedPlayerId(String(body.userUuid)) }] : [])]);
+
     // People the owner asked the bot to forget (#435): their entries are not saved, and the bot server is told to drop
     // them from what it keeps in memory. A bot that nobody asked to forget anything has no rows here, so this changes
     // nothing for it. If the rows cannot be read, the save fails and the bot server tries again, rather than saving
@@ -219,8 +224,6 @@ export async function POST(
 
     // Process each memory entry
     // What a person forgot one thing at a time is taken out of what is saved (game #2003): the bot server may still hold it
-    // Saved under an id that is never their email (#505); `sentAs` finds their account
-    const sent = (Array.isArray(memories) ? memories : []).map((memory: any) => ({ ...memory, sentAs: memory.userUuid, userUuid: storedPlayerId(String(memory.userUuid)) }));
     const memoryEntries = await withoutForgottenFor(
       botId,
       sent.filter((memory) => !forgets(memory.sentAs) && !forgets(memory.userUuid)),
@@ -255,10 +258,7 @@ export async function POST(
           const userIsLogged = isGuest === false || isLogged === true;
 
           // Try to match userUuid to User table
-          // A bot server may still name the former account of an address, for what it restored before that account changed
-          // it: that is not written
-          const namedUserId: string | null = userId && (await mayNameAccount(userId, userUuid)) ? userId : null;
-          let finalUserId: string | null = namedUserId;
+          let finalUserId: string | null = userId || null;
           let finalIsGuest = true;
 
           // Check if userUuid looks like an email
@@ -309,8 +309,8 @@ export async function POST(
           }
 
           // If userId was explicitly provided, trust it (but still set isGuest correctly)
-          if (namedUserId) {
-            finalUserId = namedUserId;
+          if (userId) {
+            finalUserId = userId;
             // If userId provided, user is authenticated
             if (!finalIsGuest) {
               // Already set to false above
@@ -364,8 +364,7 @@ export async function POST(
         const storedUuid = body.userUuid ? storedPlayerId(String(body.userUuid)) : '';
         if (saveType === 'immediate' && body.emotions && body.userUuid && !forgets(body.userUuid) && !forgets(storedUuid)) {
           // Try to match userUuid to User table
-          const namedUserId: string | null = body.userId && (await mayNameAccount(body.userId, storedUuid)) ? body.userId : null;
-          let finalUserId: string | null = namedUserId;
+          let finalUserId: string | null = body.userId || null;
           let finalIsGuest = true;
 
           // Check if userUuid looks like an email
@@ -416,8 +415,8 @@ export async function POST(
           }
 
           // If userId was explicitly provided, trust it (but still set isGuest correctly)
-          if (namedUserId) {
-            finalUserId = namedUserId;
+          if (body.userId) {
+            finalUserId = body.userId;
             // If userId provided, user is authenticated
             if (!finalIsGuest) {
               // Already set to false above
