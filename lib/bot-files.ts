@@ -325,6 +325,8 @@ export interface AddInput extends BotCall {
   madePrompt?: string | null;
   lengthSeconds?: number | null;
   pages?: number | null;
+  /** The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender. */
+  uploadProven?: boolean | null;
   /**
    * Everyone else who was in the bubble or meeting room when it was put in the chat (game #1993), by the ids the bot
    * server names people by. Left out or empty: nobody else was there. The person themselves is always counted.
@@ -350,11 +352,12 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const name = cleanLine(input.name, MAX_FILE_NAME_LENGTH);
   if (!name) throw new BotFileError('name_required', 422, 'A file needs a name.');
   const store = checkStore(input.store);
+  const uploadProven = input.uploadProven === true;
   const madeWith = input.source === 'bot' ? cleanLine(input.madeWith, MAX_TOOL_NAME_LENGTH) : null;
   const { hidden } = await passBotGate(input);
   const who = await resolvePerson(input.person);
   if (await isForgotten(input.botId, who)) {
-    if (input.chat.kind === 'dm') await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source });
+    await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source, chatKind: input.chat.kind, uploadProven, ownerId: who.userId });
     throw forgotten();
   }
 
@@ -377,6 +380,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
       bucket: 'bucket' in store ? store.bucket : null,
       fileId: 'fileId' in store ? store.fileId : null,
       url: 'url' in store ? store.url : null,
+      uploadProven,
       line: cleanLine(input.line, MAX_FILE_LINE_LENGTH),
       ...(madeWith ? { madeWith, madePrompt: cleanPrompt(input.madePrompt, limitsOf(ctx).text) } : {}),
       lengthSeconds: input.lengthSeconds ?? null,

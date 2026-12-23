@@ -460,9 +460,10 @@ run('a Brick’s files (real database)', () => {
   it('takes the stored copy of a direct message file kept as a link, by the id the link ends in', async () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     await prisma.botFile.deleteMany({ where: { botId: brickId } });
-    const [theirs, made, named, nearbyToo, shared, sentOn] = [901, 902, 903, 904, 905, 906].map((n) => `${uploaderId(n)}.png`);
+    const [theirs, made, named, nearbyToo, shared, sentOn, ownPath] = [901, 902, 903, 904, 905, 906, 907].map((n) => `${uploaderId(n)}.png`);
     await file(brickId, people.sara.id, asLink(`https://cdn.test/gens/${theirs}`));
-    await file(brickId, people.sara.id, { source: 'bot', ...asLink(`https://cdn.test/${made}`) });
+    await file(brickId, people.sara.id, { source: 'bot', uploadProven: true, ...asLink(`https://cdn.test/${made}`) });
+    await file(brickId, people.sara.id, { source: 'bot', uploadProven: true, ...asLink(`https://play.test/uploader/upload-file/${ownPath}`) });
     // Another row still ends in it: a Brick's file of somebody else, or one sent in a nearby chat
     await file(brickId, people.sara.id, asLink(`https://cdn.test/${named}`));
     await file(otherBrickId, people.omar.id, asLink(`https://cdn.test/${named}`));
@@ -471,12 +472,12 @@ run('a Brick’s files (real database)', () => {
     // Kept among what somebody was shown in a nearby chat
     await file(brickId, people.sara.id, asLink(`https://cdn.test/${shared}`));
     const item = await prisma.nearbySharedItem.create({ data: { userId: people.omar.id, itemKey: `k-${shared}`, kind: 'media', name: 'a.png', link: `https://cdn.test/${shared}`, senderName: 'Sara', sentAt: new Date() } });
-    // A Brick's file under the uploader's own path may be somebody else's, sent on; a link to anywhere else has no id of ours
+    // A file the Brick only sent on may be somebody else's, wherever it is kept; a link to anywhere else has no id of ours
     await file(brickId, people.sara.id, { source: 'bot', ...asLink(`https://play.test/uploader/upload-file/${sentOn}`) });
     await file(brickId, people.sara.id, asLink('https://files.test/a.pdf'));
 
     await deleteFileRows({ botId: brickId, chatKind: 'dm' });
-    expect(await listed()).toEqual([theirs, made].sort());
+    expect(await listed()).toEqual([theirs, made, ownPath].sort());
     await prisma.nearbySharedItem.delete({ where: { id: item.id } });
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     await prisma.botFile.deleteMany({ where: { botId: { in: [brickId, otherBrickId] } } });
@@ -489,6 +490,43 @@ run('a Brick’s files (real database)', () => {
     for (const row of [direct, nearby]) expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${row.id}`, 'DELETE'), { params: Promise.resolve({ id: brickId, fileId: row.id }) })).status).toBeLessThan(300);
     expect(await listed()).toEqual([mine]);
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
+  const press = async (row: { id: string }) =>
+    expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${row.id}`, 'DELETE'), { params: Promise.resolve({ id: brickId, fileId: row.id }) })).status).toBeLessThan(300);
+  const keptNearby = (userId: string, fileId: string) =>
+    prisma.nearbySharedItem.create({ data: { userId, itemKey: `k-${userId}-${fileId}`, kind: 'media', name: 'a.png', fileId: `refs/${fileId}`, senderName: 'Sara', sentAt: new Date() } });
+
+  it('never takes a file another row holds under its real bucket, whatever bucket or link a row names it by', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const victim = await file(otherBrickId, people.omar.id);
+    const forged = await file(brickId, people.sara.id, { uploadProven: true, bucket: 'x', fileId: victim.fileId });
+    const linked = await file(brickId, people.sara.id, { uploadProven: true, ...asLink(`https://any.test/x/${victim.fileId}`) });
+    await press(forged);
+    await press(linked);
+    expect(await listed()).toEqual([]);
+    await prisma.botFile.deleteMany({ where: { id: victim.id } });
+  });
+
+  it('takes a nearby file when the person deletes it only with proof that they uploaded it, and leaves it while somebody else keeps it', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const unproven = await file(brickId, people.sara.id, { chatKind: 'nearby' });
+    const proven = await file(brickId, people.sara.id, { chatKind: 'nearby', uploadProven: true });
+    const seen = await file(brickId, people.sara.id, { chatKind: 'nearby', uploadProven: true });
+    // Their own list of what was shared nearby does not keep what they delete; somebody else's does
+    await keptNearby(people.sara.id, proven.fileId!);
+    await keptNearby(people.omar.id, seen.fileId!);
+    for (const row of [unproven, proven, seen]) await press(row);
+    expect(await listed()).toEqual([proven.fileId]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    await prisma.nearbySharedItem.deleteMany({ where: { userId: { in: [people.sara.id, people.omar.id] } } });
+  });
+
+  it('leaves a nearby file in the uploader when a row is forgotten, proof or not', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const proven = await file(brickId, people.sara.id, { chatKind: 'nearby', uploadProven: true });
+    await deleteFileRows({ id: proven.id });
+    expect(await listed()).toEqual([]);
   });
 
 });

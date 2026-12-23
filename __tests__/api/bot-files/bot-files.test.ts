@@ -388,7 +388,7 @@ describe('files in bot chats (game #1508)', () => {
       const later = new Date('2026-10-29T10:00:01Z');
       const stored = async (who: unknown, fileId: string) => {
         await addFile(song(who as typeof guest, DM) as Parameters<typeof addFile>[0], { now });
-        Object.assign(db.files[db.files.length - 1], { bucket: 'chat', fileId, url: null });
+        Object.assign(db.files[db.files.length - 1], { source: 'person', bucket: 'chat', fileId, url: null });
       };
       await stored(guest, 'alone');
       await stored(guest, 'also-mine');
@@ -405,7 +405,7 @@ describe('files in bot chats (game #1508)', () => {
       const limits = { text: 2_000_000, findable: 30, guestDays: 60 };
       const added = async (who: unknown, chat: unknown, fileId: string) => {
         await addFile(song(who as typeof guest, chat as typeof DM) as Parameters<typeof addFile>[0], { now: new Date('2026-09-01T00:00:00Z'), limits });
-        Object.assign(db.files[db.files.length - 1], { bucket: 'chat', fileId, url: null });
+        Object.assign(db.files[db.files.length - 1], { source: 'person', bucket: 'chat', fileId, url: null });
       };
       await added(guest, DM, 'guests');
       await added(person('owner'), DM, 'signed-in');
@@ -419,8 +419,12 @@ describe('files in bot chats (game #1508)', () => {
 
     it('takes the stored copy of a direct message file that is refused because the Brick is forgetting them', async () => {
       (takeForgets as jest.Mock).mockResolvedValueOnce({ everyone: true, userUuids: new Set() });
-      await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: DM as never, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000001.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
+      await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: DM as never, uploadProven: true, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000001.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
       expect(db.removals.map((row) => row.fileId)).toEqual(['00000000-0000-4000-8000-000000000001.mp3']);
+      // A file the Brick only sent on is not the bot server's own upload: it is refused and left where it is
+      (takeForgets as jest.Mock).mockResolvedValueOnce({ everyone: true, userUuids: new Set() });
+      await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: DM as never, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000002.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
+      expect(db.removals).toHaveLength(1);
     });
   });
 

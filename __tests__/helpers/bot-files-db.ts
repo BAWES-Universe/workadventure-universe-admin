@@ -140,11 +140,14 @@ const client: Row = {
     },
   },
   $executeRaw: async () => 0,
-  // The one raw question asked of this database: which of these uploader ids a kept link still ends in (lib/brick-files)
+  // The one raw question asked of this database: where a kept link still ends in one of these uploader ids (lib/brick-files)
   $queryRaw: async (_strings: unknown, ids: { values: string[] }) => {
     const last = (value: unknown) => String(value).split('?')[0].replace(/^.*\//, '');
-    const named = new Set([...db.files.map((file) => file.url).filter(Boolean), ...db.shared].map(last));
-    return ids.values.filter((id) => named.has(id)).map((id) => ({ id }));
+    const named = [
+      ...db.files.filter((file) => file.url).map((file) => ({ id: last(file.url), user_id: null })),
+      ...db.shared.map((fileId) => ({ id: last(fileId), user_id: 'someone-else' })),
+    ];
+    return named.filter((one) => ids.values.includes(one.id));
   },
   $transaction: async (steps: Promise<unknown>[] | ((tx: Row) => Promise<unknown>)) => (typeof steps === 'function' ? steps(client) : Promise.all(steps)),
 };
