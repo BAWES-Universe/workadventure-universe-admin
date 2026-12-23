@@ -2385,8 +2385,8 @@ model BotsAiUsage {
   cost            Decimal? @db.Decimal(10, 4)
   latency         Int?
   error           Boolean  @default(false)
-  // Why a failed call failed, one word of lib/ai-failure.ts, and the model it was made on. Empty on calls that worked and on rows from
-  // before the bot server said, which have no cause saved.
+  // Why a failed call failed, one word of lib/ai-failure.ts, and the model it was made on. Also on a counted reply whose follow-up call
+  // failed. Empty on calls that worked and on rows from before the bot server said, which have no cause saved.
   errorReason     String?  @map("error_reason") @db.VarChar(24)
   model           String?  @db.VarChar(100)
   timestamp       DateTime @default(now())

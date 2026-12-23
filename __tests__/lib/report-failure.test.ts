@@ -67,13 +67,38 @@ it('removes what a request put on the event: its address, who asked and their ro
 });
 
 it('takes no frame from a message changed after the stack was read, and no key as a code', () => {
-  const error = new Error('refused\n    at sara@example.com (secret:1:1)');
-  expect(error.stack).toContain('secret:1:1');
+  const error = new Error('refused\n    at sara@example.com (secret.js:1:1)\n    at /home/sara@example.com/secret.js:1:1');
+  expect(error.stack).toContain('secret.js:1:1');
   error.message = 'refused';
   reportFailure('api/test', 'Frames', error);
-  expect(everything().sent.stack).not.toContain('secret:1:1');
+  expect(everything().sent.stack).not.toMatch(/secret|sara/);
   expect(failureCode({ code: 'sk-live-abc123', name: 'Error' })).toBe('Error');
   expect(failureCode({ code: 'ERR_BAD_REQUEST', response: { status: 404 } })).toBe('http_404');
   expect(failureCode({ name: 'Agent37Unreached' })).toBe('Agent37Unreached');
   expect(failureCode({ code: '42P01' })).toBe('42P01');
+});
+
+it('keeps the place of a frame and nothing else, and no frame of a dependency', () => {
+  const error = new Error('x');
+  error.stack = [
+    'Error: x',
+    `    at Object.sara@example.com [as run] (${process.cwd()}/.next/server/chunks/[root-of-the-server]__0a~1._.js:3:14)`,
+    `    at handler (${process.cwd()}/node_modules/next/dist/server.js:1:1)`,
+    '    at /chat/sara-lives-at-12-main-street-0551234567.js:1:1',
+    '    at node:internal/process/task_queues:95:5',
+  ].join('\n');
+  reportFailure('api/test', 'Places', error);
+  expect(everything().sent.stack).toBe(
+    `OurFailure: api/test: Places (Error)\n    at ${process.cwd()}/.next/server/chunks/[root-of-the-server]__0a~1._.js:3:14\n    at node:internal/process/task_queues:95:5`,
+  );
+});
+
+it('reports an address this server refused to use, though it starts like a sign-in refusal', () => {
+  reportFailure('api/test', 'Address', new Error('Unauthorized Resource URL'));
+  expect(capture).toHaveBeenCalledTimes(1);
+});
+
+it('sends no trace ids', () => {
+  const report = { tags: { report: 'allowlisted' }, contexts: { trace: { trace_id: 'a', span_id: 'b' }, os: { name: 'linux' } } };
+  expect(keepAllowlisted(report).contexts).toEqual({ os: { name: 'linux' } });
 });
