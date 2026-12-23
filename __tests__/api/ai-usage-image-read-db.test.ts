@@ -191,11 +191,13 @@ run('a look Universe AI takes at an image, in a real database', () => {
     const before = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
     expect(before.totals).toMatchObject({ replies: 0, tokens: 0, people: 0 });
     expect(before.ranOn).toEqual([]);
+    expect(before.hasUsage).toBe(false);
     // The same failed reply on a key of their own was paid for by them
     await prisma.botsAiUsage.updateMany({ where: { botId: lina.brickId }, data: { keyOwnerId: lina.id } });
     const after = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
     expect(after.totals).toMatchObject({ replies: 0, people: 0 });
     expect(after.people).toEqual([]);
+    expect(after.hasUsage).toBe(true);
     expect(after.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, costMicros: 90 })]);
   });
 });

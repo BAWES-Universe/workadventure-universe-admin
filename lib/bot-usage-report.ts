@@ -83,7 +83,7 @@ export async function botUsageReport(
              CASE WHEN "talked_guest" THEN "talked_user_id" END AS guest_id,
              "provider_id", "key_owner_id",
              (count(*) FILTER (WHERE "error" = false))::int AS replies,
-             coalesce(sum("tokens_used"), 0)::float8 AS tokens,
+             coalesce(sum("tokens_used") FILTER (WHERE "error" = false OR "key_owner_id" IS NOT NULL), 0)::float8 AS tokens,
              sum("cost_micros") FILTER (WHERE "cost_basis" IN (${Prisma.join(PRICED)}))::float8 AS cost_micros,
              (count(*) FILTER (WHERE "error" = false AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join(PRICED)}))))::int AS unpriced,
              min("timestamp") AS first_at, max("timestamp") AS last_at,
@@ -93,7 +93,8 @@ export async function botUsageReport(
          AND to_char(("timestamp" AT TIME ZONE 'UTC') AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') >= ${first}
        GROUP BY 1, 2, 3, 4, 5, 6, 7`),
     // A look Universe AI's vision took at an image is not a reply, so this page of replies leaves it out (Universe's books keep its cost)
-    prisma.botsAiUsage.findFirst({ where: { botId: bot.id, error: false, imageRead: false }, select: { id: true } }),
+    // A Brick whose own key has only paid for failed replies has been used too
+    prisma.botsAiUsage.findFirst({ where: { botId: bot.id, imageRead: false, OR: [{ error: false }, { keyOwnerId: { not: null }, costMicros: { gt: 0 } }] }, select: { id: true } }),
     prisma.botReplyLimitHit.findMany({
       where: { botId: bot.id, createdAt: { gte: roughSince } },
       select: { kind: true, talkedUserId: true, createdAt: true, askedAt: true },
@@ -118,8 +119,8 @@ export async function botUsageReport(
   for (const g of groups) {
     const split = perDay.get(g.day);
     if (!split) continue;
-    // A failed reply is nobody's reply. What its finished calls cost is still shown where a person's own key paid for them
-    if (!g.replies && !(g.key_owner_id && (g.cost_micros ?? 0) > 0)) continue;
+    // A failed reply is nobody's reply. What its finished calls used and cost is still shown where a person's own key paid for them
+    if (!g.replies && !(g.key_owner_id && (g.tokens > 0 || (g.cost_micros ?? 0) > 0))) continue;
     addTo(split, g.channel, g.replies);
     addTo(channels, g.channel, g.replies);
     replies += g.replies;
