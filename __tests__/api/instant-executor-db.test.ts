@@ -3838,6 +3838,24 @@ run('the bounded Instant executor, in a real database', () => {
       expect((await getInstantPause()).paused).toBe(false);
     });
 
+    it('a run too old to be looked for again books the charge its line already shows', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 40 * 24 * 60 * MIN);
+      await age(row.id, at);
+      const under = Math.floor(Number(row.topMicros) / 2);
+      p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', under), status: 'unknown' as const, atMs: at.getTime() }]);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      const done = await runOf(row.id);
+      expect(done).toMatchObject({ providerBasis: 'measured', customerState: 'released', customerMicros: BigInt(0) });
+      expect(Number(done.providerMicros)).toBeLessThan(Number(row.topMicros));
+      expect(f.left()).toBe(1_000_000);
+    });
+
     it('a longer wait for the log never lets a day-old run be charged, and its receipt says what the log says', async () => {
       await setLimits({ unreachableWaitMinutes: 72 * 60 });
       const p = fakeProvider();

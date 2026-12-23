@@ -832,8 +832,10 @@ async function closeOld(run: Row, line: InstantLog | null, tx: Prisma.Transactio
     },
   });
   if (unsent || saved.providerState !== 'pending') return;
-  // A line with no answer on it is no answer, as on time: the estimate stands, so the run is still looked for and corrected later
-  const measured = unanswered && !answer ? null : (line?.chargeMicros ?? null);
+  // A line with no answer on it is no answer, as on time: the estimate stands, so the run is still looked for and corrected later. Past the
+  // days it is looked for no later look comes, so a charge the line already shows is booked now
+  const lookedAgain = now.getTime() - (run.finishedAt ?? startedAt(run)).getTime() <= LATE_EVIDENCE_DAYS * 24 * 60 * MINUTE;
+  const measured = unanswered && !answer && lookedAgain ? null : (line?.chargeMicros ?? null);
   // An old cost over the top price says nothing about today's prices, so it never pauses Instant now
   const opts = { nothingRan: saved.reason === 'invalid_request', old: true };
   if (measured !== null) await settleProvider(saved, tx, measured, 'measured', now, opts);
