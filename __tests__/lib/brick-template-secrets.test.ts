@@ -196,6 +196,8 @@ describe('example links measured against many made-up keys', () => {
     ['24 hex characters', `${DIGITS}abcdef`, 24, 0.005],
     ['24 small letters and digits', SMALL + DIGITS, 24, 0.03],
     ['32 small letters and digits', SMALL + DIGITS, 32, 0.005],
+    ['26 capitals and digits', `${SMALL.toUpperCase()}234567`, 26, 0.05],
+    ['32 capitals and digits', `${SMALL.toUpperCase()}234567`, 32, 0.02],
   ])('refuses nearly every private address of %s', (_shape, alphabet, length, most) => {
     expect(passing(() => `https://example.com/s/${make(alphabet, length)}/mcp`)).toBeLessThanOrEqual(most);
   });
@@ -211,6 +213,18 @@ describe('example links measured against many made-up keys', () => {
     ]) {
       expect([link, exampleRefusal(link)]).toEqual([link, 'a link with a key in it']);
     }
+  });
+
+  it('refuses nearly every key carried in the site’s name', () => {
+    expect(passing(() => `https://${make(`${DIGITS}abcdef`, 20)}.example.com/`)).toBeLessThanOrEqual(0.005);
+    expect(passing(() => `https://${make(SMALL + DIGITS, 24)}.example.com/how`)).toBeLessThanOrEqual(0.05);
+  });
+
+  it('refuses a temporary private address, whatever its name', () => {
+    for (const link of ['https://abc.m.pipedream.net/', 'https://my-words.trycloudflare.com/x', 'https://abc.ngrok.io/', 'https://abc.ngrok-free.app./']) {
+      expect([link, exampleRefusal(link)]).toEqual([link, 'a temporary private address']);
+    }
+    expect(exampleRefusal('https://ngrok.com/docs')).toBeNull();
   });
 
   it('refuses a short value named or placed as a credential', () => {
@@ -235,6 +249,11 @@ describe('example links measured against many made-up keys', () => {
       `https://github.com/a/b/pull/1/files#diff-${hash}${hash.slice(0, 24)}R10`,
       'https://example.com/keys/getting-started',
       'https://x.com/someone/status/1840000000000000000',
+      `https://medium.com/@someone/how-to-run-your-own-music-server-${hash.slice(0, 12)}`,
+      'https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf',
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf&index=2',
+      'https://example.com/token/getting-started-2026',
+      'https://my-app-git-main-team.vercel.app/how-to',
     ]) {
       expect([link, exampleRefusal(link)]).toEqual([link, null]);
     }

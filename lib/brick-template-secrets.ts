@@ -140,17 +140,24 @@ function kindChanges(run: string): number {
   return changes;
 }
 
-/** Letters and digits with nothing between them that are a key by themselves: a shorter hex one, or small letters and digits. */
+/** Letters and digits with nothing between them that are a key by themselves: a shorter hex one, small letters and digits, or capitals and digits. */
 const unbrokenKey = (run: string) =>
-  (/^[0-9a-f]{20,31}$/i.test(run) && /[a-f]/i.test(run) && /\d/.test(run)) || (/^[a-z0-9]{20,}$/.test(run) && /[a-z]/.test(run) && digitsIn(run) >= 4);
+  (/^[0-9a-f]{20,31}$/i.test(run) && /[a-f]/i.test(run) && /\d/.test(run)) ||
+  (/^[a-z0-9]{20,}$/.test(run) && /[a-z]/.test(run) && digitsIn(run) >= 4) ||
+  (/^[A-Z0-9]{20,}$/.test(run) && /[A-Z]/.test(run) && digitsIn(run) >= 2);
+
+/** The 12 hex characters an article's address ends in after its words ("...-your-own-server-1a2b3c4d5e6f"). */
+const ARTICLE_ID = /(?<=(?:^|-)[A-Za-z]+)-[0-9a-f]{12}$/;
 
 /** Whether one part of a link, between its separators, looks like a key and not like the name of a page. */
 function looksLikeKey(part: string, before: string | undefined): boolean {
   // "/token/abc12345": what follows such a word is one, however short
-  if (before && LINK_CREDENTIAL_WORDS.has(before.toLowerCase().replace(/[-_]/g, '')) && part.length >= 8 && /\d/.test(part)) return true;
+  // Words joined with "-" after it ("/token/getting-started-2026") are a page's name
+  if (before && LINK_CREDENTIAL_WORDS.has(before.toLowerCase().replace(/[-_]/g, '')) && part.length >= 8 && /\d/.test(part) && !part.includes('-')) return true;
   if (UUID.test(part) || LONG_HEX.test(part)) return true;
-  if (part.match(/[A-Za-z0-9]+/g)?.some(unbrokenKey)) return true;
-  return !!part.match(/[A-Za-z0-9_-]{20,}/g)?.some((run) => kindChanges(run) >= 5);
+  const words = part.replace(ARTICLE_ID, '');
+  if (words.match(/[A-Za-z0-9]+/g)?.some(unbrokenKey)) return true;
+  return !!words.match(/[A-Za-z0-9_-]{20,}/g)?.some((run) => kindChanges(run) >= 5);
 }
 
 const partsOf = (text: string) => decoded(text).split(/[/?&#=;:,]+/).filter(Boolean);
@@ -161,6 +168,12 @@ function isHookAddress(host: string, path: string): boolean {
   if (host === 'api.telegram.org') return /\/bot/i.test(path);
   return /(?:^|\.)discord(?:app)?\.com$/.test(host) && /\/api(?:\/v\d+)?\/webhooks\//i.test(path);
 }
+
+/** Addresses that stand for someone's own machine or hook for a while: never a page that shows how, and often the way in. */
+const TEMPORARY_HOSTS = ['.m.pipedream.net', '.trycloudflare.com', '.ngrok.io', '.ngrok.app', '.ngrok.dev', '.ngrok-free.app', '.ngrok-free.dev'];
+
+/** A YouTube playlist's id looks like a key and is not one. */
+const YOUTUBE_PLAYLIST = /([?&])list=(?:PL|UU|FL|RD|OLAK5uy_)[A-Za-z0-9_-]+(?=&|$)/;
 
 /** A link as a browser reads it: what is written as %2D is the same character. A broken escape is left as it is. */
 const decoded = (text: string) =>
@@ -216,11 +229,13 @@ export function exampleRefusal(link: string): string | null {
   }
   const host = hostOf(url);
   if (isHookAddress(host, decoded(url.pathname))) return key;
-  if (host.split('.').some((label) => UUID.test(label) || LONG_HEX.test(label))) return key;
+  if (TEMPORARY_HOSTS.some((end) => host.endsWith(end))) return 'a temporary private address';
+  if (host.split('.').some((label) => looksLikeKey(label, undefined))) return key;
   const path = partsOf(url.pathname);
   const version = (part: string, before: string | undefined) => CODE_HOSTS.has(host) && BEFORE_A_VERSION.has(before ?? '') && COMMIT_HASH.test(part);
   if (path.some((part, index) => !version(part, path[index - 1]) && looksLikeKey(part, path[index - 1]))) return key;
-  const rest = partsOf(`${url.search}${host === 'github.com' && GITHUB_DIFF.test(url.hash) ? '' : url.hash}`);
+  const query = /(?:^|\.)youtube\.com$|^youtu\.be$/.test(host) ? url.search.replace(YOUTUBE_PLAYLIST, '$1') : url.search;
+  const rest = partsOf(`${query}${host === 'github.com' && GITHUB_DIFF.test(url.hash) ? '' : url.hash}`);
   if (rest.some((part, index) => looksLikeKey(part, rest[index - 1]))) return key;
   return null;
 }

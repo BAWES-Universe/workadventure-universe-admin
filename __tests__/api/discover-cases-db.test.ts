@@ -298,7 +298,7 @@ db('Pages on Discover private cases', () => {
     const brick = await createBrick({ ownerId: sara.id, name: 'Huda’s Recipes', description: 'Recipes', characterTextureId: 'brick-red', chatInstructions: 'Save recipes.', hello: 'Hi' });
     sources.push(brick.id);
     try {
-      const choices: ShareChoices = { audience: 'everyone', leaveOutLook: false, routines: [], optionalNeeds: [] };
+      const choices: ShareChoices = { audience: 'everyone', leaveOutLook: false, routines: [], optionalNeeds: [], examples: {} };
       const looked = await lookAtTemplate(brick.id, sara.id, choices);
       if (!looked.ok) throw new Error(looked.error);
       const shared = await shareTemplate(brick.id, sara.id, { ...choices, token: looked.look.token });
