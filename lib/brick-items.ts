@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
+import { RUN_TRIES } from '@/lib/bot-limit-values';
 import { endTaskCards } from '@/lib/bot-actions';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { runningExtra } from '@/lib/meter-grants';
@@ -40,8 +41,6 @@ export type ItemKind = (typeof ITEM_KINDS)[number];
 export const ITEM_STATES = ['on', 'paused', 'done', 'deleted'] as const;
 export type ItemState = (typeof ITEM_STATES)[number];
 
-/** Times a run that was claimed but never reported is handed out again (with the same run id) before it counts as failed. */
-const MAX_TRIES = 3;
 const MINUTE = 60 * 1000;
 /** Inside the scheduler only, never a setting: a run this far behind its time is told as late. */
 const LATE_GRACE = 15 * MINUTE;
@@ -1017,7 +1016,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           if (!run.manual && !run.itemReminder && readCadence(item.cadence)?.type === 'once') await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: now } });
           return null;
         }
-        if (run.attempts >= MAX_TRIES) {
+        if (run.attempts >= RUN_TRIES) {
           await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'failed', error: 'It did not finish in time', finishedAt: now } });
           // An unspent reminder stays due for a fresh claim. It cannot finish a check or change its cadence.
@@ -1439,6 +1438,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     const applied = item.revision === run.revision && (item.state === 'on' || (run.manual && manualMayRun(item)));
     const failuresInRow = report.state === 'failed' ? item.failuresInRow + 1 : 0;
     if (!applied) {
+      if (report.ask) await unreadAnswer(tx, runId);
       // The one change since the claim was a pause, and the run it stopped had already done its work: a reminder that was sent, or a watch
       // that spoke. Resume would otherwise start the same moment again (a one-off whose time has passed is due now), so it is Done
       // already, with Reopen. Anything else changed in between (new words, a new time) is meant to run again, and stays as it is.
@@ -1491,6 +1491,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
         Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null });
       }
     }
+    if (report.ask && !askPerson) await unreadAnswer(tx, runId);
     if (oneOffSent || watchSpoke || goalReached) {
       Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: report.result ?? item.result, ...NOT_HELD, ...(goalReached ? NOT_ASKING : {}), revision: { increment: 1 } });
       if (goalReached) await moveChecks(tx, item.id, ['on', 'paused'], { state: 'done', pausedBy: null, doneAt: now }, now, false);
@@ -1501,6 +1502,11 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // super admin sets. Told once as it reaches that number, never again for each failure after it.
     return { ok: true as const, item: viewOf(updated), applied: true, failuresInRow, tellPerson, askPerson };
   });
+}
+
+/** A run that asked to put a question and is not to (it is reported before anything is said) says nothing, so its job's ending is still the job's to tell. */
+async function unreadAnswer(tx: Tx, runId: string): Promise<void> {
+  await tx.computerJob.updateMany({ where: { runId, endToldAt: null }, data: { checkReadAt: null } });
 }
 
 function canKeep(item: Pick<ItemRow, 'kind' | 'state' | 'recordsClearedAt'>, run: { claimedAt: Date }) {

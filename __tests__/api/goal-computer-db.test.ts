@@ -12,7 +12,7 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
-import { changeItem, claimDueRuns, createItem, finishRun } from '@/lib/brick-items';
+import { changeItem, claimDueRuns, createItem, finishRun, markDelivered } from '@/lib/brick-items';
 import { allowComputerFromScreen, didByBrick } from '@/lib/brick-item-screens';
 import { memberUsage } from '@/lib/meter-usage';
 import { requestExtraUsage } from '@/lib/meter-ask';
@@ -190,10 +190,10 @@ run('goals and the computer', () => {
     const first = (await claimed(itemId, minutes(61)))!;
     const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(61));
     const jobId = started.ok ? started.job.id : '';
-    expect((await checkResultOf(jobId)).run).toEqual({ over: false, endedBy: null, answer: null });
+    expect((await checkResultOf(jobId, minutes(62))).run).toEqual({ over: false, endedBy: null, answer: null });
     await keepRunAnswer(jobId, 'KWD 96 on Pegasus. [[done]]');
     await finishJob(jobId, 'done', minutes(63));
-    expect((await checkResultOf(jobId)).run).toMatchObject({ over: true, answer: 'KWD 96 on Pegasus.' });
+    expect((await checkResultOf(jobId, minutes(63))).run).toMatchObject({ over: true, answer: 'KWD 96 on Pegasus.' });
     // A job asked for in chat keeps no answer for anyone
     const asked = await startJob({ botId: sara.brickId, personId: sara.id, title: 'For me' }, minutes(64));
     const askedId = asked.ok ? asked.job.id : '';
@@ -236,6 +236,73 @@ run('goals and the computer', () => {
     expect((await reportsToTell(200, minutes(99))).find((one) => one.jobId === askedId)).not.toHaveProperty('answer');
   });
 
+  /** A check's job that is done with an answer, which the check has read. */
+  async function readAnswer(name: string) {
+    const made = await checkJob(name);
+    await keepRunAnswer(made.jobId, 'KWD 96 on Pegasus.');
+    await finishJob(made.jobId, 'done', minutes(63));
+    expect((await checkResultOf(made.jobId, minutes(64))).run?.answer).toBe('KWD 96 on Pegasus.');
+    return made;
+  }
+  const reportOf = async (jobId: string, at: number) => (await reportsToTell(200, minutes(at))).find((one) => one.jobId === jobId);
+  const toldAt = async (jobId: string) => (await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).endToldAt;
+
+  it('leaves the job to say the answer when the check read it and then failed', async () => {
+    const { runId, jobId } = await readAnswer('failing');
+    expect(await reportOf(jobId, 65)).toBeUndefined();
+    expect(await toldAt(jobId)).toBeNull();
+    expect((await finishRun(runId, { attempt: 1, state: 'failed', error: 'The model did not answer' }, minutes(66))).ok).toBe(true);
+    expect(await reportOf(jobId, 67)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
+  });
+
+  it('says nothing again once the check read the answer and finished', async () => {
+    const { runId, jobId } = await readAnswer('finishing');
+    expect((await finishRun(runId, { attempt: 1, state: 'done', outcome: 'spoke', result: 'Said' }, minutes(66))).ok).toBe(true);
+    expect(await reportOf(jobId, 67)).toBeUndefined();
+    expect(await toldAt(jobId)).toEqual(minutes(67));
+  });
+
+  it.each([
+    ['paused', { action: 'pause' }],
+    ['changed', { action: 'change', change: { words: 'Watch train prices' } }],
+  ] as const)('leaves the job to say the answer when the goal is %s before the check’s message', async (name, action) => {
+    const { who, itemId, runId, jobId } = await readAnswer(name);
+    expect((await changeItem(who.brickId, itemId, { userId: who.uuid, ...action } as never, minutes(65))).ok).toBe(true);
+    expect(await reportOf(jobId, 66)).toBeUndefined();
+    await claimDueRuns(minutes(75), 200);
+    expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: runId } })).state).toBe('dropped');
+    expect(await reportOf(jobId, 76)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
+  });
+
+  it('leaves the job to say the answer when the goal is paused just as the check reports a question, so nothing is asked', async () => {
+    const { who, itemId, runId, jobId } = await readAnswer('asking');
+    expect((await changeItem(who.brickId, itemId, { userId: who.uuid, action: 'pause' }, minutes(65))).ok).toBe(true);
+    expect(await finishRun(runId, { attempt: 1, state: 'done', outcome: 'waiting', result: 'Close it?', ask: 'unsure' }, minutes(66))).toMatchObject({ ok: true, askPerson: null });
+    expect(await reportOf(jobId, 67)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
+  });
+
+  it('holds the job’s report past the check’s lease, so a check handed out again is the only one to say it', async () => {
+    const { runId, jobId } = await readAnswer('restart');
+    // The server stopped: the lease is over and nothing has taken the run yet
+    expect(await reportOf(jobId, 72)).toBeUndefined();
+    expect((await claimDueRuns(minutes(75), 200)).find((one) => one.runId === runId)?.attempt).toBe(2);
+    expect((await checkResultOf(jobId, minutes(76))).run?.answer).toBe('KWD 96 on Pegasus.');
+    expect((await markDelivered(runId, `$${tag}-restart`, minutes(77))).ok).toBe(true);
+    expect(await reportOf(jobId, 78)).toBeUndefined();
+    expect(await toldAt(jobId)).toEqual(minutes(78));
+  });
+
+  it('gives a check no answer once the job’s own report was told, or has stopped waiting for the check', async () => {
+    const first = await readAnswer('told');
+    await keepReportTold(first.jobId, 'done', null, { delivered: true }, minutes(65));
+    expect((await checkResultOf(first.jobId, minutes(66))).run).toMatchObject({ over: true, answer: null });
+    // A run nobody takes up again never holds the report for ever
+    const second = await readAnswer('abandoned');
+    const days = 4 * 24 * 60;
+    expect(await reportOf(second.jobId, days)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
+    expect((await checkResultOf(second.jobId, minutes(days))).run).toMatchObject({ over: true, answer: null });
+  });
+
   it('queues a goal’s job for a month that chat used up, rather than saying goals used their share', async () => {
     const sara = await person('sara');
     const itemId = await goal(sara);
@@ -252,6 +319,8 @@ run('goals and the computer', () => {
     expect((await renewJob(jobId, minutes(62))).ok).toBe(true);
     expect((await changeItem(who.brickId, itemId, { userId: who.uuid, action }, minutes(63))).ok).toBe(true);
     expect(await renewJob(jobId, minutes(64))).toMatchObject({ ok: false, reason: 'rule', words: GOAL_STOP_WORDS.goal_stopped });
+    // The stopped check never reports: its run is dropped once the hold on it is over, and then the job says it
+    await claimDueRuns(minutes(75), 200);
     const report = (await reportsToTell(200, minutes(90))).find((one) => one.jobId === jobId);
     expect(report).toMatchObject({ kind: 'rule', goalStop: 'goal_stopped', why: null });
     expect((await jobsNow(who.brickId, who.id, minutes(90))).ended.find((one) => one.id === jobId)).toMatchObject({ endedBy: 'goal_stopped', why: null });

@@ -228,6 +228,9 @@ const FAIR_USAGE_RANGES: Record<keyof FairUsage, Range> = {
   guestPool: { min: 1, max: 1_000_000, whole: true },
 };
 
+/** Times a goal or task's run that was claimed but never reported is handed out again (with the same run id) before it counts as failed. */
+export const RUN_TRIES = 3;
+
 const BRICK_RANGES: Record<keyof BrickLimits, Range> = {
   undoDays: { min: 1, max: 365, whole: true },
   // Never 1: a job that came once has not come back

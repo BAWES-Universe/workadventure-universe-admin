@@ -4061,6 +4061,8 @@ model ComputerJob {
   runId          String?   @map("run_id") @db.VarChar(36)
   // What a job a check started answered with, for that check to read
   runAnswer     String?   @map("run_answer") @db.VarChar(4000)
+  // When that check was given the answer. The ending is told only once the check has also finished or sent its message
+  checkReadAt   DateTime? @map("check_read_at")
   // The caller's own key for ONE start the person asked for (the bot server makes a uuid per start and sends it with the start and with every look for it): a start repeating a key finds the job that key made and never
   // makes a second one, and "did my start reach Orbit" is read by this key alone. Null for a start that sent none. Unique per Brick and person (Postgres lets many rows have none).
   startKey       String?   @map("start_key") @db.VarChar(64)

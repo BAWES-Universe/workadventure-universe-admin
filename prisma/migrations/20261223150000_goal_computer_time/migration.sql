@@ -10,6 +10,8 @@ ALTER TABLE "brick_items" ADD COLUMN "computer_wait_since" TIMESTAMP(3);
 ALTER TABLE "brick_item_runs" ADD COLUMN "waited_computer" BOOLEAN NOT NULL DEFAULT false;
 -- What a job a check started answered with, for that check to read. Empty for every other job.
 ALTER TABLE "computer_jobs" ADD COLUMN "run_answer" VARCHAR(4000);
+-- When that check was given the answer. Empty until then.
+ALTER TABLE "computer_jobs" ADD COLUMN "check_read_at" TIMESTAMP(3);
 
 -- One warning a person a month, carried by one job's report until it is delivered.
 CREATE TABLE "computer_time_warnings" (

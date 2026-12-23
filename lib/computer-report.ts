@@ -14,6 +14,7 @@ import { TELLING_KINDS, keepTellingTold, tellingsToTell, type TellingKind } from
 import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, madeInJob, type Card } from '@/lib/computer-file-cards';
 import { nextMonthStart } from '@/lib/meter-values';
 import { markTimeWarnings, settleTimeWarning } from '@/lib/computer-time-warning';
+import { markCheckTold, runsHoldingReports } from '@/lib/computer-run-answer';
 
 /**
  * Brick tells the person how a computer job went (the report back), in their own chat with it. Orbit never speaks in a chat: the bot server asks
@@ -590,6 +591,9 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
   const unfinishedBefore = new Date(now.getTime() - UNFINISHED_ENDING_MS);
   const staleClaimBefore = new Date(now.getTime() - HAND_OVER_LATEST_MS);
   const staleAliveBefore = new Date(now.getTime() - HAND_OVER_ALIVE_MS);
+  // A job a goal or task's check started is that check's to tell while the check has its run; held back before the batch is filled
+  await markCheckTold(now);
+  const heldRuns = await runsHoldingReports(now);
   const ended = await prisma.computerJob.findMany({
     where: {
       status: { in: ['done', 'stopped', 'failed'] },
@@ -597,6 +601,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       endUndeliverableAt: null,
       bot: { deletedAt: null },
       AND: [
+        { OR: [{ runId: null }, { runId: { notIn: heldRuns } }] },
         // A job that never began is only reported when a rule stopped it while it waited in line (nobody else says so); one the caller was told "a rule stopped this" at the
         // moment of asking is deleted by that call, so it is given a moment before it is listed
         { OR: [{ startedAt: { not: null } }, { endedBy: 'rule', endedAt: { lte: new Date(now.getTime() - NEVER_STARTED_GRACE_MS) } }] },
@@ -648,12 +653,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
   };
   const waiting = waitingRead.filter((job) => !checking(job));
   const screenIsPersons = new Set(waiting.filter((job) => screenHeldByPerson(job, job.bot?.computer?.controlState)).map((job) => job.id));
-  // A job a goal or task's check started is told by that check while the check is still at it
-  const liveRuns = new Set(
-    (await prisma.brickItemRun.findMany({ where: { id: { in: ended.flatMap((job) => (job.runId ? [job.runId] : [])) }, state: 'claimed', leaseUntil: { gt: now } }, select: { id: true } })).map((run) => run.id),
-  );
-  const told = ended.filter((job) => !job.runId || !liveRuns.has(job.runId));
-  const jobs = [...told, ...waiting];
+  const jobs = [...ended, ...waiting];
   // The follow-up for an App that went out after all is offered only to a reader that said it understands it (an older game never sees the kind)
   const late = [...(options.accepts?.includes('late') ? await lateReportsSafely(size, now) : []), ...(await tellingReportsSafely(size, now, options.accepts ?? []))];
   if (jobs.length === 0) return late;
@@ -665,7 +665,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
 
   const facts = await endingFacts(ended);
   const reports: Report[] = [];
-  for (const job of told) {
+  for (const job of ended) {
     const kind = kindOfEnding(job.status, job.endedBy);
     // An ending that is never told is marked as told, so it is not offered again
     if (!kind) {
