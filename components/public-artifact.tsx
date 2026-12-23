@@ -57,13 +57,19 @@ function Frame({ children, footer }: { children: React.ReactNode; footer: React.
  * The artifact itself in its locked frame, view only: a document drawn from its text, anything else from its own address.
  * A link in either opens in a new tab when tapped, as the other site itself (it never takes this page away).
  */
+/** The lock on the artifact's own frame: its scripts run, and it has no origin of its own. */
 const PAGE_SANDBOX = 'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox';
+/**
+ * The lock on the holder page, which alone also keeps Orbit's origin: a private page is sent so that only the game and
+ * Orbit may frame it (`pagePolicy`), and the browser asks that of every page above it. Never for the artifact's own frame.
+ */
+const HOLDER_SANDBOX = `${PAGE_SANDBOX} allow-same-origin`;
 
 /** `held`: on a page of Orbit's own, where the frame sits in a holder page (see `heldPageDocument`). */
 function ArtifactFrame({ view, className, held = false }: { view: PublicView; className: string; held?: boolean }) {
   if (view.content !== null) return <DocumentFrame title={view.title} html={markdownDocument(view.content)} className={className} />;
   const address = held && view.url ? { srcDoc: heldPageDocument(view.url, view.title, PAGE_SANDBOX) } : { src: view.url ?? undefined };
-  return <iframe title={view.title} sandbox={PAGE_SANDBOX} {...address} referrerPolicy="no-referrer" data-artifact-frame className={className} />;
+  return <iframe title={view.title} sandbox={address.srcDoc ? HOLDER_SANDBOX : PAGE_SANDBOX} {...address} referrerPolicy="no-referrer" data-artifact-frame className={className} />;
 }
 
 /** The artifact's header and its locked box, the same as the game's window: view only. */

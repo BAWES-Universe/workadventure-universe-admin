@@ -1,4 +1,4 @@
-import { Marked } from 'marked';
+import { Marked, type Token } from 'marked';
 
 /**
  * The one script a document carries: it tells the page how tall the document is on screen and how tall it is on paper at a
@@ -19,21 +19,27 @@ const escapeText = (text: string): string =>
  * document (a meta refresh that sends the frame to another address, a form, a script, a frame) therefore never reaches the
  * page as a tag at all, whatever the document's policy says.
  */
+/** A link's words with every picture in them, however deep (bold, struck), turned into its own words. */
+const wordsOnly = (tokens: Token[]): Token[] =>
+  tokens.map((token) => {
+    // A picture's words arrive escaped already; its address does not
+    if (token.type === 'image') return { type: 'text', raw: token.raw, text: token.text || escapeText(token.href) };
+    return 'tokens' in token && token.tokens ? ({ ...token, tokens: wordsOnly(token.tokens) } as Token) : token;
+  });
+
 const documents = new Marked({
   // A picture that is itself a link, like a badge, stays inside its own link: as its words
   walkTokens: (token) => {
-    if (token.type !== 'link') return;
-    token.tokens = token.tokens?.map((inner) =>
-      inner.type === 'image' ? { type: 'text', raw: inner.raw, text: escapeText(inner.text || inner.href) } : inner
-    );
+    if (token.type === 'link' && token.tokens) token.tokens = wordsOnly(token.tokens);
   },
   renderer: {
     html: (html: string) => escapeText(html),
     // Only a picture written into the document itself is drawn. One from a web address is a link to it, as in the docs
     // window in the game, so opening a document asks nothing of another site.
+    // `text` is the picture's name as the Markdown reader hands it over: escaped already
     image: (href: string, _title: string | null, text: string) => {
-      if (/^data:image\//i.test(href)) return `<img src="${escapeText(href)}" alt="${escapeText(text)}">`;
-      return /^https?:\/\//i.test(href) ? `<a href="${escapeText(href)}">${escapeText(text || href)}</a>` : escapeText(text);
+      if (/^data:image\//i.test(href)) return `<img src="${escapeText(href)}" alt="${text}">`;
+      return /^https?:\/\//i.test(href) ? `<a href="${escapeText(href)}">${text || escapeText(href)}</a>` : text;
     },
   },
 });

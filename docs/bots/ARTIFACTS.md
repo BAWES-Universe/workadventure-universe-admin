@@ -174,6 +174,9 @@ Every other artifact is served from the bucket's own address, which opens for an
 
 Without these every route answers `503 storage_not_configured` and nothing else in Orbit notices.
 
+The addresses artifacts are served from (Orbit's own, and `ARTIFACTS_PUBLIC_URL`) must have a host name of letters,
+digits, hyphens and dots. A frame at a host with an underscore, such as `my_files.example`, stays blank.
+
 | Variable | What |
 | --- | --- |
 | `ARTIFACTS_S3_BUCKET`, `ARTIFACTS_S3_ENDPOINT` | The bucket (R2) and its S3 endpoint |
