@@ -316,33 +316,49 @@ interface SetApart {
   rowId: number;
 }
 
-/** One memory row written under `sentAs` moves to `userUuid`, the saved id. Says which row was set apart, when one was. */
-async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string): Promise<SetApart | null> {
-  const late = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
-  if (!late) return null;
+/** What a move did: the row of another account that was set apart, and the row folded into the person's other one. */
+interface Moved {
+  aside?: SetApart;
+  folded?: { from: number; into: number };
+}
+
+/**
+ * Whose a memory written under `sentAs` is: the account its row names, or else the one with that address, now or (as its
+ * own id) from before it changed. The migration works it out the same way.
+ */
+async function ownerOf(tx: MemoryTx, sentAs: string, row: { userId: string | null } | null): Promise<string | null> {
+  if (row?.userId) return row.userId;
+  const account = (await tx.user.findUnique({ where: { email: sentAs }, select: { id: true } })) ?? (await tx.user.findUnique({ where: { uuid: sentAs }, select: { id: true } }));
+  return account?.id ?? null;
+}
+
+/** One memory row written under `sentAs`, whose account is `owner`, moves to `userUuid`, the saved id. */
+async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string, late: Prisma.BotsMemoryGetPayload<object> | null, owner: string | null): Promise<Moved> {
+  if (!late) return {};
   // Forgotten, and the bot server has not reported it yet: what arrived under their email goes, and is not moved in
   const everyone = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, userUuid: null }, select: { id: true } });
   if (everyone) {
     await tx.botsMemory.deleteMany({ where: { botId, userUuid: { in: [sentAs, userUuid] } } });
-    return null;
+    return {};
   }
   const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, userUuid: { in: [sentAs, userUuid] } }, select: { id: true } });
   if (waiting) {
-    // A Forget of one person never takes another account's row: theirs is the account the row names, or else the one with that address
-    const owner = late.userId ?? (await tx.user.findFirst({ where: { OR: [{ email: sentAs }, { uuid: sentAs }] }, select: { id: true } }))?.id;
+    // A Forget of one person never takes another account's row
     await tx.botsMemory.deleteMany({ where: { botId, userUuid: { in: [sentAs, userUuid] }, OR: [{ userId: null }, ...(owner ? [{ userId: owner }] : [])] } });
-    return null;
+    return {};
   }
   const kept = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } } });
-  const userId = kept?.userId ?? late.userId ?? (await tx.user.findUnique({ where: { email: sentAs }, select: { id: true } }))?.id ?? null;
+  const userId = kept?.userId ?? owner;
   const isGuest = userId ? false : late.isGuest;
   if (!kept) {
     await tx.botsMemory.update({ where: { id: late.id }, data: { userUuid, userId, isGuest, updatedAt: late.updatedAt } });
-    return null;
+    return {};
   }
-  const [newer, older] = late.updatedAt > kept.updatedAt ? [late, kept] : [kept, late];
+  // The late row is its owner's, whether or not it names them
+  const theirs = { ...late, userId: owner, isGuest: owner ? false : late.isGuest };
+  const [newer, older] = late.updatedAt > kept.updatedAt ? [theirs, kept] : [kept, theirs];
   // Two accounts' rows are never made one: each keeps its own, the older as history
-  const apart = !sameAccount(late, kept);
+  const apart = !sameAccount(theirs, kept);
   if (apart || (newer.memories !== null && older.memories !== null)) {
     const history = (apart ? apartIdOf(userUuid) : earlierIdOf(userUuid))!;
     const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
@@ -365,7 +381,7 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
         updatedAt: newer.updatedAt,
       },
     });
-    return apart ? { from: older.id === late.id ? sentAs : userUuid, to: setAside, rowId: older.id } : null;
+    return apart ? { aside: { from: older.id === late.id ? sentAs : userUuid, to: setAside, rowId: older.id } } : {};
   }
   await tx.botsMemory.update({
     where: { id: kept.id },
@@ -380,7 +396,7 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
     },
   });
   await tx.botsMemory.delete({ where: { id: late.id } });
-  return null;
+  return { folded: { from: late.id, into: kept.id } };
 }
 
 /**
@@ -410,31 +426,48 @@ async function stripForgotten(tx: MemoryTx, botId: string, userUuid: string, row
  * saved id, before anything is read or written for the Brick. Somebody with a whole Forget still on its way keeps no row.
  * Where both ids have a row with memory, the newer is used and the older is kept as history; where only one has, it is kept
  * with the newer mood, so an emotions-only save never hides what was remembered. It throws when it cannot: whoever is about to write
- * or forget must not go on as if the rows had moved.
+ * or forget must not go on as if the rows had moved. Answers the rows folded into another: the one that went to the one that
+ * holds it now.
  */
-export async function adoptEmailRows(botId: string): Promise<void> {
+export async function adoptEmailRows(botId: string): Promise<Map<number, number>> {
   const email = '^[^@[:space:]]+@[^@[:space:]]+$';
   const found = await prisma.$queryRaw<{ id: string }[]>`SELECT "user_uuid" AS "id" FROM "bots_memory" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}
     UNION SELECT "user_uuid" FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}`;
   // Only what the routes take for an email: the database counts fewer kinds of space, and an id that is not moved must not fail the rest
   const late = (found ?? []).filter(({ id }) => storedPlayerId(id) !== id);
-  if (late.length === 0) return;
+  const folded = new Map<number, number>();
+  if (late.length === 0) return folded;
   await prisma.$transaction(async (tx) => {
     if (await purgedUnderLock(tx, botId)) return;
     await lockRowMoves(tx, botId);
     await lockPeople(tx, botId, late.flatMap(({ id }) => [id, storedPlayerId(id)]));
     for (const { id: sentAs } of late) {
       const userUuid = storedPlayerId(sentAs);
-      const aside = await moveLateRow(tx, botId, sentAs, userUuid);
+      const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
+      const owner = await ownerOf(tx, sentAs, row);
+      const moved = await moveLateRow(tx, botId, sentAs, userUuid, row, owner);
+      if (moved.folded) folded.set(moved.folded.from, moved.folded.into);
+      const { aside } = moved;
       // A row of another account keeps the Forgets it had, and they reach nobody else
       if (aside) await moveItemForgets(tx, botId, aside.from, aside.to, false);
-      // Told to the bot server again under the id in use
-      if (aside?.from !== sentAs) await moveItemForgets(tx, botId, sentAs, userUuid, true);
+      if (aside?.from !== sentAs) {
+        // Where the saved id is another account's, these Forgets never reach it: they wait apart, and no bot server hears them
+        const holder = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { userId: true } });
+        if (holder && !sameAccount({ userId: owner }, holder)) {
+          const apart = apartIdOf(userUuid)!;
+          await moveItemForgets(tx, botId, sentAs, apart, false);
+          await stripForgotten(tx, botId, apart, { userUuid: apart, userId: owner });
+        } else {
+          // Told to the bot server again under the id in use
+          await moveItemForgets(tx, botId, sentAs, userUuid, true);
+        }
+      }
       // What is forgotten is taken out of what was moved in, not only hidden when it is read
       await stripForgotten(tx, botId, userUuid, { OR: [{ userUuid }, { userUuid: { startsWith: earlierIdOf(userUuid)! } }] });
       if (aside) await stripForgotten(tx, botId, aside.to, { id: aside.rowId });
     }
   });
+  return folded;
 }
 
 /**

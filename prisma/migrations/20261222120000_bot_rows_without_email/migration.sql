@@ -56,6 +56,14 @@ WHERE e."email" ~ '^[^@[:space:]]+@[^@[:space:]]+$'
   -- Spaces the routes count and Postgres may not (which ones depends on its locale): the routes do not take such an id for an email
   AND e."email" !~ U&'[\00A0\1680\2000-\200A\2028\2029\202F\205F\3000\FEFF]';
 
+-- Whose each Brick's single Forgets under an address are: the account its row under that address names, or else the one with
+-- the address. Noted before any row moves
+CREATE TEMPORARY TABLE "bot_forget_owners" AS
+SELECT f."bot_id", e."email", COALESCE(m."user_id", e."user_id") AS "user_id"
+FROM (SELECT DISTINCT "bot_id", "user_uuid" FROM "bot_memory_item_forgets") f
+JOIN "bot_email_ids" e ON f."user_uuid" = e."email"
+LEFT JOIN "bots_memory" m ON m."bot_id" = f."bot_id" AND m."user_uuid" = e."email";
+
 -- Only one chat per bot and person can be open, and one saved under an email will not be added to again: it is closed where
 -- it started, so it can never stand in the way of the next one
 UPDATE "bots_conversations_recent" c SET "ended_at" = c."started_at" + interval '1 millisecond'
@@ -141,12 +149,19 @@ WHERE m."user_uuid" = e."email" AND EXISTS (SELECT 1 FROM "bots_memory" k WHERE 
 UPDATE "bots_memory" m SET "user_uuid" = e."id", "user_id" = COALESCE(m."user_id", e."user_id")
 FROM "bot_email_ids" e WHERE m."user_uuid" = e."email";
 
--- A thing forgotten stays forgotten: its Forget goes to the new id, the newer of the two where both have one
+-- A thing forgotten stays forgotten: its Forget goes to the new id, the newer of the two where both have one. Where that id is
+-- now another account's, it goes to the "apart-" id instead, counted as dropped: it never reaches that account's memory
 INSERT INTO "bot_memory_item_forgets" AS t ("id", "bot_id", "user_uuid", "item_key", "kind", "created_at", "dropped_at")
-SELECT gen_random_uuid()::text, f."bot_id", e."id", f."item_key", f."kind", f."created_at", f."dropped_at"
-FROM "bot_memory_item_forgets" f JOIN "bot_email_ids" e ON f."user_uuid" = e."email"
+SELECT gen_random_uuid()::text, f."bot_id", CASE WHEN x."other" THEN e."apart_id" ELSE e."id" END, f."item_key", f."kind", f."created_at",
+  CASE WHEN x."other" THEN COALESCE(f."dropped_at", f."created_at") ELSE f."dropped_at" END
+FROM "bot_memory_item_forgets" f
+JOIN "bot_email_ids" e ON f."user_uuid" = e."email"
+JOIN "bot_forget_owners" o ON o."bot_id" = f."bot_id" AND o."email" = e."email"
+CROSS JOIN LATERAL (
+  SELECT EXISTS (SELECT 1 FROM "bots_memory" k WHERE k."bot_id" = f."bot_id" AND k."user_uuid" = e."id" AND k."user_id" <> o."user_id") AS "other"
+) x
 ON CONFLICT ("bot_id", "user_uuid", "item_key") DO UPDATE
-SET "created_at" = GREATEST(t."created_at", EXCLUDED."created_at"), "dropped_at" = NULL;
+SET "created_at" = GREATEST(t."created_at", EXCLUDED."created_at"), "dropped_at" = CASE WHEN t."user_uuid" LIKE 'apart-%' THEN t."dropped_at" END;
 
 DELETE FROM "bot_memory_item_forgets" f USING "bot_email_ids" e WHERE f."user_uuid" = e."email";
 
@@ -165,6 +180,7 @@ UPDATE "bot_files" f SET "seen_by" = ARRAY(
 )
 WHERE EXISTS (SELECT 1 FROM unnest(f."seen_by") AS s("ref") JOIN "bot_email_ids" e ON e."email" = s."ref");
 
+DROP TABLE "bot_forget_owners";
 DROP TABLE "bot_email_ids";
 
 COMMIT;

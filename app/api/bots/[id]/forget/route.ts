@@ -65,12 +65,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
     // A row the release before #505 left under their email is moved first, so the Forget is of the person, not of one row
-    await adoptEmailRows(id);
-    // Read again: the move may have changed the id the picked row is kept under (it keeps it where it was folded into another)
-    const pickedAs = (await prisma.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true } }))?.userUuid ?? person.userUuid;
+    const folded = await adoptEmailRows(id);
+    // Read again: the move may have changed the id the picked row is kept under, or folded it into another row
+    const still = await prisma.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
+    const into = folded.get(person.id);
+    const holds = !still && into !== undefined ? await prisma.botsMemory.findFirst({ where: { id: into }, select: { userUuid: true, userId: true } }) : null;
+    const pickedAs = still?.userUuid ?? holds?.userUuid ?? person.userUuid;
+    // Folded into an account's row: the person picked is that account's
+    const pickedUserId = holds?.userId ?? person.userId;
     const who = storedPlayerId(currentIdOf(pickedAs));
     const history = earlierIdOf(who);
-    const account = person.userId ? await prisma.user.findUnique({ where: { id: person.userId }, select: { email: true, uuid: true } }) : null;
+    const account = pickedUserId ? await prisma.user.findUnique({ where: { id: pickedUserId }, select: { email: true, uuid: true } }) : null;
     const forgotten = await prisma.$transaction(async (tx) => {
       await lockRowMoves(tx, id);
       // Their address too, where the release before #505 may know them by it: what it wrote under it since the move above
@@ -82,10 +87,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { userUuid: true, userId: true } }) : [];
       const holder = family.find((row) => row.userUuid === who)?.userId;
       // The saved id is in use by the other account: the bot server is not told to drop whoever it holds under it
-      const shared = !!holder && holder !== person.userId;
+      const shared = !!holder && holder !== pickedUserId;
       // Picking a row that names no account is never a Forget of an account's rows
-      const ownRows = { OR: [{ userId: null }, ...(person.userId ? [{ userId: person.userId }] : [])] };
-      const ownFiles = { OR: [{ ownerId: null }, ...(person.userId ? [{ ownerId: person.userId }] : [])] };
+      const ownRows = { OR: [{ userId: null }, ...(pickedUserId ? [{ userId: pickedUserId }] : [])] };
+      const ownFiles = { OR: [{ ownerId: null }, ...(pickedUserId ? [{ ownerId: pickedUserId }] : [])] };
       // The id the row carried, their saved id and those addresses
       // A row set aside from another account's is held by no bot server: naming its address would drop the other account
       const names = shared || pickedAs.startsWith('apart-') ? [pickedAs] : [...new Set([pickedAs, person.userUuid, who, ...addresses])];
@@ -94,7 +99,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
       for (const name of names) {
-        if (name) await tx.botFile.deleteMany({ where: { AND: [forgetFilesWhere(id, { userUuid: name, userId: person.userId }), ownFiles] } });
+        if (name) await tx.botFile.deleteMany({ where: { AND: [forgetFilesWhere(id, { userUuid: name, userId: pickedUserId }), ownFiles] } });
         // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
         // people still named on it
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;

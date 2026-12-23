@@ -48,7 +48,8 @@ run('bot rows without email ids', () => {
         ('f2', 'b1', '${ANA}', 'k1', 'fact', '2026-11-01'),
         ('f3', 'b1', 'ana@example.com', 'k2', 'name', '2026-11-03'),
         ('f4', 'b15', '${ANA}', 'k3', 'fact', '2026-08-01'),
-        ('f5', 'b15', 'ana@example.com', 'k4', 'fact', '2026-08-02');
+        ('f5', 'b15', 'ana@example.com', 'k4', 'fact', '2026-08-02'),
+        ('f6', 'b14', 'ana@example.com', 'k9', 'fact', '2026-08-02');
       INSERT INTO bot_memory_forgets (id, bot_id, user_uuid) VALUES ('w1', 'b9', 'ana@example.com'), ('w2', 'b9', NULL), ('w3', 'b10', 'ana@example.com'), ('w4', 'b11', NULL), ('w5', 'b13', 'ana@example.com'), ('w6', 'b14', 'ana@example.com');
       -- One person under each id where only one row holds memories: the newer is a mood alone (b7 by email, b8 by id)
       INSERT INTO bots_memory (bot_id, user_uuid, user_id, user_name, memories, emotions, updated_at) VALUES
@@ -144,6 +145,12 @@ run('bot rows without email ids', () => {
     ]);
   });
 
+  it('keeps one person’s single Forget away from another account’s row when their own was removed', async () => {
+    expect(await rows(`SELECT user_uuid, item_key, dropped_at IS NOT NULL AS dropped FROM bot_memory_item_forgets WHERE bot_id = 'b14'`)).toEqual([
+      { user_uuid: `apart-${hex('ana@example.com')}`, item_key: 'k9', dropped: true },
+    ]);
+  });
+
   it('leaves other ids alone', async () => {
     const ids = (await rows(`SELECT user_uuid FROM bots_memory WHERE bot_id = 'b1' ORDER BY user_uuid`)).map((row) => row.user_uuid);
     expect(ids).toEqual(['guest-1', ANA, `unverified-${hex('bo@example.com')}`, `unverified-${hex('nobody@example.com')}`].sort());
@@ -163,7 +170,7 @@ run('bot rows without email ids', () => {
   });
 
   it('keeps every Forget, the newer where both ids had one', async () => {
-    expect(await rows(`SELECT user_uuid, item_key, to_char(created_at, 'MM-DD') AS day FROM bot_memory_item_forgets WHERE bot_id <> 'b15' ORDER BY item_key`)).toEqual([
+    expect(await rows(`SELECT user_uuid, item_key, to_char(created_at, 'MM-DD') AS day FROM bot_memory_item_forgets WHERE bot_id NOT IN ('b14', 'b15') ORDER BY item_key`)).toEqual([
       { user_uuid: ANA, item_key: 'k1', day: '11-02' },
       { user_uuid: ANA, item_key: 'k2', day: '11-03' },
     ]);
