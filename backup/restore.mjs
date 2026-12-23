@@ -1,32 +1,58 @@
 // Getting things back. See README.md. Nothing here touches a live system unless its address is given.
 //   node restore.mjs list
 //   node restore.mjs database <name> <empty-database-url> [--until <iso-time>]
-//   node restore.mjs bucket <name> <destination> [--until <iso-time>]
+//   node restore.mjs bucket <name> <empty-destination> [--until <iso-time>]
 //   node restore.mjs dir <name> <empty-folder> [--until <iso-time>]
 //   node restore.mjs redis <name> <file> [--until <iso-time>]
-// Without --until you get the newest copy. With it, things as they were before that time.
+// Without --until you get the newest good copy. With it, things as they were before that time.
 // Whatever was deleted between the copy and the newest list of what existed (before --until) stays deleted.
+//   --apply-deletions  apply them even when they would remove a large share of what was restored
+//   --held             use the newest copy and list even if they were held
+// An address can be given as env:NAME, to be read from that variable instead of the command line.
+import { once } from 'node:events';
+import { createWriteStream } from 'node:fs';
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join, relative } from 'node:path';
+import { finished } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
-import { run } from './exec.mjs';
-import { pgBin, reapplyDeletions, serverMajor } from './postgres.mjs';
-import { folderStamp, sealedRemote, snapshots, takeFile, withTempDir } from './store.mjs';
+import { DEFAULT_SETTINGS } from './config.mjs';
+import { describe, Safe } from './errors.mjs';
+import { run, setTimeLimit } from './exec.mjs';
+import { dropped } from './guard.mjs';
+import { stopOnSignal, takeRunLock, withTempDir } from './lifecycle.mjs';
+import { linesOf, readList } from './lists.mjs';
+import { ask, reapplyDeletions, restoreDump, serverMajor } from './postgres.mjs';
+import { allSnapshots, bucketCurrent, bucketReplaced, folderStamp, nothingThere, replacedFolders, restoreFolder, sealedRemote, snapshots, takeFile } from './store.mjs';
 
-const { values, positionals } = parseArgs({ allowPositionals: true, options: { until: { type: 'string' } } });
-const [command, name, target] = positionals;
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: { until: { type: 'string' }, held: { type: 'boolean', default: false }, 'apply-deletions': { type: 'boolean', default: false } },
+});
+const [command, name, address] = positionals;
+const target = address?.startsWith('env:') ? process.env[address.slice(4)] : address;
+const force = values['apply-deletions'];
 const host = process.env.BACKUP_NAME;
 const until = values.until ? Date.parse(values.until) : Infinity;
-if (Number.isNaN(until)) throw new Error('--until needs a time like 2026-12-23T14:00:00Z');
 
+const settings = await readFile(join(process.env.BACKUP_STATE_DIR || '/state', 'settings.json'), 'utf8')
+  .then((text) => ({ ...DEFAULT_SETTINGS, ...JSON.parse(text) }))
+  .catch(() => DEFAULT_SETTINGS);
+
+/** The newest copy of `kind` before --until and not older than `after`: a good one, unless --held. */
 async function newest(kind, after = 0) {
-  const all = await snapshots(host, kind, name);
-  return all.filter((s) => Date.parse(s.time) <= until && Date.parse(s.time) > after).at(-1);
+  const all = (await snapshots(host, kind, name)).filter((s) => Date.parse(s.time) <= until && Date.parse(s.time) >= after);
+  if (values.held) return all.at(-1);
+  const chosen = all.filter((s) => s.state === 'good').at(-1);
+  const newer = all.filter((s) => s.state === 'held' && (!chosen || Date.parse(s.time) > Date.parse(chosen.time)));
+  // A database copy starts as held and becomes good once tested: only one with no good twin is worth a word
+  const unmatched = newer.filter((s) => s.time !== chosen?.time);
+  if (unmatched.length) console.log(`${unmatched.length} newer ${kind} copies are held (the source had far less, or a test failed). --held uses them.`);
+  return chosen;
 }
 
 async function copyOf(kind) {
   const chosen = await newest(kind);
-  if (!chosen) throw new Error(`No ${kind} copy of ${name} found`);
+  if (!chosen) throw new Safe(`no good ${kind} copy of ${name} found`);
   console.log(`Using the copy of ${chosen.time} (${chosen.short_id})`);
   return chosen;
 }
@@ -35,86 +61,130 @@ async function copyOf(kind) {
  * The list of what existed, saved to `file`. Only a list taken after the copy says anything about deletions: an
  * older one would not know what was added in between, and would remove it. False when there is none.
  */
-async function listAfter(copy, file) {
-  const list = await newest('keys', copy ? Date.parse(copy.time) : 0);
+async function listAfter(kind, copy, file) {
+  const list = await newest(`keys-${kind}`, copy ? Date.parse(copy.time) : 0);
   if (!list) return false;
   console.log(`Applying deletions up to ${list.time}`);
-  await takeFile(list.id, 'keys', name, file);
+  await takeFile(list.id, `keys-${kind}`, name, file);
   return true;
 }
 
-async function mustBeEmpty(folder) {
-  await mkdir(folder, { recursive: true });
-  if ((await readdir(folder)).length) throw new Error(`${folder} is not empty`);
+async function namesIn(file, kind) {
+  const names = new Set();
+  await readList(file, { kind, name }, (line) => names.add(line));
+  return names;
+}
+
+function refuse(what) {
+  console.log(`STOPPED: ${what}`);
+  console.log('That looks like a list made after the data was lost. To restore things as they were before, run again into an empty place with --until <time of the loss>.');
+  console.log('If those things really were deleted, run again with --apply-deletions.');
+  process.exitCode = 1;
 }
 
 async function database() {
   const count = `SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema')`;
-  if ((await run('psql', [target, '-X', '-A', '-t', '-c', count])).trim() !== '0') throw new Error('That database is not empty. Restore into a new, empty database.');
+  if ((await ask(target, count))[0] !== '0') throw new Safe('that database is not empty; restore into a new, empty database');
   const major = await serverMajor(target);
   await withTempDir(async (dir) => {
     const copy = await copyOf('db');
     const file = join(dir, 'dump');
     await takeFile(copy.id, 'db', name, file);
-    await run(pgBin('pg_restore', major), ['--exit-on-error', '--no-owner', '--no-privileges', `--dbname=${target}`, file]);
+    await restoreDump(target, file, major);
+    await rm(file);
     // A restore is not finished until what people deleted is deleted again
     const list = join(dir, 'keys');
-    if (!(await listAfter(copy, list))) return console.log('Nothing is known to have been deleted since that copy.');
-    const { removed, notCovered } = await reapplyDeletions(target, list);
+    if (!(await listAfter('postgres', copy, list))) return console.log('Nothing is known to have been deleted since that copy.');
+    const { removed, refused, notCovered } = await reapplyDeletions(target, list, name, { maxShare: settings.dropPercent, force });
+    if (refused) return refuse(`the list would remove this much of what was just restored, so nothing was removed: ${JSON.stringify(removed)}`);
     console.log(`Deleted since that copy, removed again: ${JSON.stringify(removed)}`);
     if (notCovered.length) console.log(`Not covered (no unique key): ${notCovered.join(', ')}`);
   });
 }
 
 async function folder() {
-  await mustBeEmpty(target);
+  await mkdir(target, { recursive: true });
+  if ((await readdir(target)).length) throw new Safe('that folder is not empty');
   const copy = await copyOf('dir');
   // Into the folder itself, not under the full path it was copied from
-  await run('restic', ['restore', `${copy.id}:${copy.paths[0]}`, '--target', target]);
+  await restoreFolder(copy, target);
   await withTempDir(async (dir) => {
     const list = join(dir, 'names');
-    if (!(await listAfter(copy, list))) return console.log('Nothing is known to have been deleted since that copy.');
-    const kept = new Set((await readFile(list, 'utf8')).split('\n'));
-    let removed = 0;
-    for (const entry of await readdir(target, { recursive: true, withFileTypes: true })) {
-      const path = join(entry.parentPath, entry.name);
-      if (entry.isDirectory() || kept.has(relative(target, path))) continue;
-      await rm(path);
-      removed++;
-    }
-    console.log(`Deleted since that copy, removed again: ${removed} files`);
+    if (!(await listAfter('dir', copy, list))) return console.log('Nothing is known to have been deleted since that copy.');
+    const kept = await namesIn(list, 'dir');
+    const files = (await readdir(target, { recursive: true, withFileTypes: true })).filter((entry) => !entry.isDirectory()).map((entry) => join(entry.parentPath, entry.name));
+    const gone = files.filter((path) => !kept.has(relative(target, path)));
+    if (!force && dropped(files.length, files.length - gone.length, settings.dropPercent)) return refuse(`the list would remove ${gone.length} of ${files.length} files, so none were removed`);
+    for (const path of gone) await rm(path);
+    console.log(`Deleted since that copy, removed again: ${gone.length} files`);
   });
 }
 
+async function emptyDestination() {
+  const found = await run('rclone', ['lsf', '--max-depth', '1', target]).catch(nothingThere);
+  if (found.trim()) throw new Safe('that destination is not empty');
+}
+
 async function bucket() {
+  await emptyDestination();
   const env = await sealedRemote(process.env.BACKUP_FILES_DEST, process.env.RESTIC_PASSWORD);
   // Versions replaced after --until are how things were then; they go first, then the current copy fills the rest
   const from = [];
   if (values.until) {
     const after = folderStamp(new Date(until));
-    const folders = await run('rclone', ['lsf', '--dirs-only', `sealed:${name}/replaced`], { env }).catch(() => '');
-    from.push(...folders.split('\n').map((line) => line.replace(/\/$/, '')).filter((stamp) => stamp > after).sort().map((stamp) => `sealed:${name}/replaced/${stamp}`));
+    from.push(...(await replacedFolders(host, name, env)).filter((stamp) => stamp > after).map((stamp) => bucketReplaced(host, name, stamp)));
   }
-  from.push(`sealed:${name}/current`);
+  from.push(bucketCurrent(host, name));
   await withTempDir(async (dir) => {
-    const list = join(dir, 'names');
-    if (!(await listAfter(null, list))) throw new Error(`No list of the files of ${name} found`);
-    for (const source of from) await run('rclone', ['copy', source, target, '--files-from-raw', list, '--ignore-existing'], { env });
+    const list = join(dir, 'list');
+    if (!(await listAfter('bucket', null, list))) throw new Safe(`no good list of the files of ${name} found`);
+    const kept = await namesIn(list, 'bucket');
+    if (kept.size === 0) return console.log('The list says there were no files.');
+    if (!values.until) {
+      const current = join(dir, 'current');
+      await run('rclone', ['lsf', '-R', '--files-only', bucketCurrent(host, name)], { env, stdoutFile: current });
+      let total = 0;
+      let listed = 0;
+      for await (const file of linesOf(current)) {
+        if (!file) continue;
+        total++;
+        if (kept.has(file)) listed++;
+      }
+      if (!force && dropped(total, listed, settings.dropPercent)) return refuse(`the list would leave out ${total - listed} of ${total} files, so none were restored`);
+    }
+    const names = join(dir, 'names');
+    const out = createWriteStream(names, { mode: 0o600 });
+    for (const file of kept) if (!out.write(`${file}\n`)) await once(out, 'drain');
+    out.end();
+    await finished(out);
+    for (const source of from) {
+      await run('rclone', ['copy', source, target, '--files-from-raw', names, '--ignore-existing'], { env }).catch(nothingThere);
+    }
+    console.log(`Restored the files of ${name}`);
   });
 }
 
-if (command === 'list') {
-  console.log(await run('restic', ['snapshots']));
-} else if (!name || !target || !host) {
-  throw new Error('Usage: see the top of restore.mjs; BACKUP_NAME, RESTIC_REPOSITORY and RESTIC_PASSWORD must be set');
-} else if (command === 'database') {
-  await database();
-} else if (command === 'dir') {
-  await folder();
-} else if (command === 'bucket') {
-  await bucket();
-} else if (command === 'redis') {
-  await takeFile((await copyOf('redis')).id, 'redis', name, target);
-} else {
-  throw new Error(`Unknown command: ${command}`);
+stopOnSignal();
+try {
+  if (values.until && Number.isNaN(until)) throw new Safe('--until needs a time like 2026-12-23T14:00:00Z');
+  setTimeLimit(settings.commandMinutes);
+  if (command === 'list') {
+    console.log(await allSnapshots());
+  } else if (!['database', 'dir', 'bucket', 'redis'].includes(command) || !name || !target || !host) {
+    throw new Safe('usage: see the top of restore.mjs; BACKUP_NAME, RESTIC_REPOSITORY and RESTIC_PASSWORD must be set');
+  } else {
+    // A backup that is running finishes first
+    const release = await takeRunLock(host);
+    try {
+      if (command === 'database') await database();
+      else if (command === 'dir') await folder();
+      else if (command === 'bucket') await bucket();
+      else await takeFile((await copyOf('redis')).id, 'redis', name, target);
+    } finally {
+      await release();
+    }
+  }
+} catch (error) {
+  console.error(`Restore failed: ${describe(error)}`);
+  process.exitCode = 1;
 }

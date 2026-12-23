@@ -1,0 +1,31 @@
+// A source that suddenly has far less than it had is more likely broken or emptied than tidied up. Its copy is held:
+// it does not count as a good one, nothing older is removed for it, and Orbit is told until it recovers or an admin
+// accepts it.
+import { statfs } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { Safe } from './errors.mjs';
+
+/** Below this many, a fall in share means nothing: only falling to none does. */
+export const SMALL = 10;
+
+export function dropped(before, now, percent) {
+  if (!before) return false;
+  if (now === 0) return true;
+  return before >= SMALL && ((before - now) / before) * 100 > percent;
+}
+
+/** Why this count is held, or null. `last` is the newest good copy: { count, time }. */
+export function judge(last, count, settings) {
+  if (!last || !dropped(last.count, count, settings.dropPercent)) return null;
+  if (settings.dropsAcceptedAt && Date.parse(settings.dropsAcceptedAt) > Date.parse(last.time)) return null;
+  return `held, far less than before: ${last.count} then, ${count} now`;
+}
+
+/** A dump, its copy read back and the restored test database all take room. A full disk would stop the live ones. */
+export async function enoughSpace(databaseBytes, dir = tmpdir()) {
+  const { bavail, bsize } = await statfs(dir);
+  const free = bavail * bsize;
+  const needed = 3 * databaseBytes;
+  const mb = (bytes) => Math.ceil(bytes / 1_000_000);
+  if (free < needed) throw new Safe(`no space left for this copy: it needs ${mb(needed)} MB of temporary space and there is ${mb(free)} MB`);
+}

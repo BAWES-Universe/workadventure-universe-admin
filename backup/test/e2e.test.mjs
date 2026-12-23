@@ -3,15 +3,22 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_SETTINGS, readConfig } from '../config.mjs';
+import { cause } from '../errors.mjs';
 import { run } from '../exec.mjs';
-import { scratchServer } from '../postgres.mjs';
-import { dueNow } from '../schedule.mjs';
+import { dropped, enoughSpace } from '../guard.mjs';
+import { readList, writeList } from '../lists.mjs';
+import { givingWay, pgEnv, scratchServer } from '../postgres.mjs';
+import { redisTarget } from '../redis.mjs';
+import { dueNow, retryAfter } from '../schedule.mjs';
+import { keepFile, openRepository, prune, snapshots } from '../store.mjs';
 
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
 const major = Number(process.env.TEST_PG_MAJOR || 16);
@@ -24,6 +31,7 @@ const SCHEMA = `
   CREATE TABLE unique_only (code text UNIQUE, note text);
   CREATE TABLE no_key (line text);
   CREATE TABLE bots (id int PRIMARY KEY, room_id int, deleted_at timestamp, gone_at timestamp);
+  CREATE TABLE events (id int PRIMARY KEY, kept_key text);
   INSERT INTO users VALUES (1,'kept'), (2,'leaves'), (3,'kept too');
   INSERT INTO posts VALUES (10,1,'kept'), (11,2,'deleted'), (12,1,'deleted');
   INSERT INTO members VALUES ('w',1), ('w',2);
@@ -31,6 +39,7 @@ const SCHEMA = `
   INSERT INTO unique_only VALUES ('a','kept'), ('b','deleted');
   INSERT INTO no_key VALUES ('a');
   INSERT INTO bots VALUES (1, NULL, NULL, NULL), (2, NULL, NULL, NULL), (3, 7, NULL, NULL);
+  INSERT INTO events SELECT n, 'x' FROM generate_series(1, 40) n;
 `;
 
 const DELETE_SOME = `
@@ -39,47 +48,68 @@ const DELETE_SOME = `
   DELETE FROM "Tricky Table" WHERE "a\\b" = 'gone';
   DELETE FROM unique_only WHERE code = 'b';
   DELETE FROM bots WHERE id IN (2, 3);
+  DELETE FROM events WHERE id = 40;
   INSERT INTO users VALUES (4, 'joined later');
 `;
 
-test('nightly run, deletions, restore', { timeout: 600_000 }, async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'backup-test-'));
+// A rule that existing rows stop meeting: the dump is fine, restoring it is not, and the server's words quote the row
+const BREAKABLE = `
+  CREATE FUNCTION accepted(text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+  CREATE TABLE people (id int PRIMARY KEY, email text CHECK (accepted(email)));
+  INSERT INTO people VALUES (1, 'someone@example.com');
+`;
+const BREAK = `CREATE OR REPLACE FUNCTION accepted(text) RETURNS boolean LANGUAGE sql AS 'SELECT false'`;
+
+const files = async (folder) => (await readdir(folder, { recursive: true, withFileTypes: true })).filter((e) => !e.isDirectory()).map((e) => e.name).sort();
+const put = async (path, text) => {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, text);
+};
+
+test('the whole job', { timeout: 900_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'job-test-'));
+  const temp = join(dir, 'tmp');
+  await mkdir(temp);
+  await chmod(dir, 0o755);
+  await chmod(temp, 0o755);
   const reports = [];
   const checkIns = [];
+  let values = { ...DEFAULT_SETTINGS };
   const orbit = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     if (request.url === '/cron') checkIns.push(JSON.parse(body).status);
     else if (request.headers.authorization !== 'Bearer report-token-123') return response.writeHead(401).end();
     else if (request.url === '/api/backups/report') reports.push(JSON.parse(body));
-    response.end(JSON.stringify({ hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6 }));
+    response.end(JSON.stringify(values));
   });
   orbit.listen(0, '127.0.0.1');
   await once(orbit, 'listening');
   const redisPort = 6400 + Math.floor(Math.random() * 500);
   const redis = spawn('redis-server', ['--port', String(redisPort), '--save', '', '--dir', dir], { stdio: 'ignore' });
+  // Accepts and never answers: a source that hangs
+  const hung = createTcpServer(() => {});
+  hung.listen(0, '127.0.0.1');
+  await once(hung, 'listening');
   t.after(async () => {
     redis.kill();
     orbit.close();
+    hung.close();
     await rm(dir, { recursive: true, force: true });
   });
 
   const maps = join(dir, 'maps');
   const uploads = join(dir, 'uploads');
-  const put = async (path, text) => {
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, text);
-  };
   await put(join(maps, 'room', 'map.tmj'), 'map');
   await put(join(maps, 'old.png'), 'old picture');
   await put(join(uploads, 'a', 'photo one.jpg'), 'first version');
   await put(join(uploads, 'private.jpg'), 'delete me');
-  const files = async (folder) => (await readdir(folder, { recursive: true, withFileTypes: true })).filter((e) => !e.isDirectory()).map((e) => e.name).sort();
 
   await scratchServer(major, async (urlOf) => {
     const sql = (database, query) => run('psql', [urlOf(database), '-X', '-A', '-t', '-q', '-v', 'ON_ERROR_STOP=1', '-c', query]);
     const rows = async (database, query) => (await sql(database, query)).trim();
-    await sql('postgres', 'CREATE DATABASE app');
+    const createDatabase = (name) => sql('postgres', `CREATE DATABASE ${name}`);
+    await createDatabase('app');
     await sql('app', SCHEMA);
     await run('redis-cli', ['-p', String(redisPort), 'set', 'room', 'variables']).catch(async () => {
       await new Promise((done) => setTimeout(done, 1000));
@@ -87,34 +117,44 @@ test('nightly run, deletions, restore', { timeout: 600_000 }, async (t) => {
     });
 
     const address = `http://127.0.0.1:${orbit.address().port}`;
+    const common = { RESTIC_PASSWORD: 'repository-password-123', ORBIT_URL: address, BACKUP_REPORT_TOKEN: 'report-token-123', SENTRY_CRONS_URL: `${address}/cron`, TMPDIR: temp };
+    // The folder and the database share a name on purpose
     const env = {
+      ...common,
       BACKUP_NAME: 'test',
       // The password is not asked for on this server; it is here to see that it never gets out
       BACKUP_POSTGRES_APP: urlOf('app').replace('postgres@', 'postgres:database-password-123@') + '&schema=public',
       BACKUP_REDIS_ROOMS: `redis://127.0.0.1:${redisPort}`,
-      BACKUP_DIR_MAPS: maps,
+      BACKUP_DIR_APP: maps,
       BACKUP_BUCKET_UPLOADS: uploads,
       BACKUP_FILES_DEST: join(dir, 'copies'),
       BACKUP_STATE_DIR: join(dir, 'state'),
       RESTIC_REPOSITORY: join(dir, 'repository'),
-      RESTIC_PASSWORD: 'repository-password-123',
-      ORBIT_URL: address,
-      BACKUP_REPORT_TOKEN: 'report-token-123',
-      SENTRY_CRONS_URL: `${address}/cron`,
     };
-    const node = (args, extra) => run('node', args, { env: { ...env, ...extra } });
-    const listAgain = () => node(['--input-type=module', '-e', `import { readConfig } from '${app}/config.mjs'; import { exportDeletions } from '${app}/run.mjs'; const items = await exportDeletions(readConfig()); if (!items.every((i) => i.ok)) throw new Error(JSON.stringify(items));`]);
+    const node = (args, extra, base = env) => run('node', args, { env: { ...base, ...extra } });
+    const script = (code, extra, base) => node(['--input-type=module', '-e', code], extra, base);
+    const listAgain = () =>
+      script(`import { readConfig, DEFAULT_SETTINGS } from '${app}/config.mjs'; import { exportDeletions } from '${app}/run.mjs';
+        import { settings } from '${app}/report.mjs';
+        const config = readConfig(); console.log(JSON.stringify(await exportDeletions(config, (await settings(config, '${dir}/state/settings.json')) ?? DEFAULT_SETTINGS)));`).then((out) => JSON.parse(out.trim().split('\n').at(-1)));
+    const backupOnce = async (extra, base) => {
+      await node([join(app, 'main.mjs'), 'once'], extra, base).catch(() => {});
+      return reports.at(-1);
+    };
+    const restore = (args, extra, base) => node([join(app, 'restore.mjs'), ...args], extra, base);
+    const item = (report, kind, name) => report.items.find((i) => i.kind === kind && i.name === name);
 
     await t.test('a full run copies everything, proves the database restores, and tells Orbit and Sentry', async () => {
       await node([join(app, 'main.mjs'), 'once']);
       const report = reports.at(-1);
       assert.equal(report.ok, true, JSON.stringify(report.items));
       assert.deepEqual(
-        report.items.map((item) => `${item.kind}:${item.name}`),
-        ['bucket:uploads', 'dir:maps', 'postgres:app', 'redis:rooms', 'deletions:uploads', 'deletions:maps', 'deletions:app', 'check:repository', 'prune:repository'],
+        report.items.map((i) => `${i.kind}:${i.of ? `${i.of}:` : ''}${i.name}`),
+        ['bucket:uploads', 'dir:app', 'postgres:app', 'redis:rooms', 'deletions:bucket:uploads', 'deletions:dir:app', 'deletions:postgres:app', 'check:repository', 'prune:repository'],
       );
-      assert.equal(report.items.find((item) => item.kind === 'postgres').tablesRestored, 7);
+      assert.equal(item(report, 'postgres', 'app').tablesRestored, 8);
       assert.deepEqual(checkIns, ['in_progress', 'ok']);
+      assert.deepEqual((await readdir(temp)).filter((name) => name.startsWith('ubk-')), []);
     });
 
     await t.test('nothing readable is kept: names and contents are encrypted', async () => {
@@ -127,73 +167,253 @@ test('nightly run, deletions, restore', { timeout: 600_000 }, async (t) => {
     await sql('app', DELETE_SOME);
     await rm(join(uploads, 'private.jpg'));
     await rm(join(maps, 'old.png'));
-    await listAgain();
+    assert.ok((await listAgain()).every((i) => i.ok));
 
     await t.test('a restored database has no row that was deleted after the dump', async () => {
-      await sql('postgres', 'CREATE DATABASE restored');
-      const out = await node([join(app, 'restore.mjs'), 'database', 'app', urlOf('restored')]);
-      assert.equal(await rows('restored', 'SELECT string_agg(id::text, \',\' ORDER BY id) FROM users'), '1,3');
-      assert.equal(await rows('restored', 'SELECT string_agg(id::text, \',\' ORDER BY id) FROM posts'), '10');
+      await createDatabase('restored');
+      const out = await restore(['database', 'app', 'env:TARGET'], { TARGET: urlOf('restored') });
+      assert.equal(await rows('restored', "SELECT string_agg(id::text, ',' ORDER BY id) FROM users"), '1,3');
+      assert.equal(await rows('restored', "SELECT string_agg(id::text, ',' ORDER BY id) FROM posts"), '10');
       assert.equal(await rows('restored', 'SELECT count(*) FROM members'), '1');
       assert.equal(await rows('restored', 'SELECT count(*) FROM "Tricky Table"'), '1');
-      assert.equal(await rows('restored', 'SELECT string_agg(code, \',\') FROM unique_only'), 'a');
+      assert.equal(await rows('restored', "SELECT string_agg(code, ',') FROM unique_only"), 'a');
+      assert.equal(await rows('restored', 'SELECT count(*) FROM events'), '39');
       // A deleted Brick is left for Orbit's purge, marked as gone; a room's bot is simply removed
       assert.equal(await rows('restored', "SELECT string_agg(id::text || ':' || (gone_at IS NOT NULL), ',' ORDER BY id) FROM bots"), '1:false,2:true');
       assert.match(out, /Not covered \(no unique key\): public\.no_key/);
     });
 
     await t.test('a restore to before the deleting brings the rows back', async () => {
-      await sql('postgres', 'CREATE DATABASE earlier');
-      await node([join(app, 'restore.mjs'), 'database', 'app', urlOf('earlier'), '--until', beforeDeleting]);
+      await createDatabase('earlier');
+      await restore(['database', 'app', urlOf('earlier'), '--until', beforeDeleting]);
       assert.equal(await rows('earlier', 'SELECT count(*) FROM users'), '3');
       assert.equal(await rows('earlier', 'SELECT count(*) FROM posts'), '3');
     });
 
     await t.test('a database that already holds something is left alone', async () => {
-      await assert.rejects(node([join(app, 'restore.mjs'), 'database', 'app', urlOf('app')]), /not empty/);
+      await assert.rejects(restore(['database', 'app', urlOf('app')]));
+      assert.equal(await rows('app', 'SELECT count(*) FROM users'), '3');
     });
 
     await t.test('deleted files stay deleted, and an earlier time brings them back', async () => {
-      await node([join(app, 'restore.mjs'), 'dir', 'maps', join(dir, 'maps-back')]);
+      await restore(['dir', 'app', join(dir, 'maps-back')]);
       assert.deepEqual(await files(join(dir, 'maps-back')), ['map.tmj']);
-      await node([join(app, 'restore.mjs'), 'bucket', 'uploads', join(dir, 'uploads-back')]);
+      await restore(['bucket', 'uploads', join(dir, 'uploads-back')]);
       assert.deepEqual(await files(join(dir, 'uploads-back')), ['photo one.jpg']);
 
       // The next night moves the deleted file out of the current copy, and a change keeps the earlier version
       await put(join(uploads, 'a', 'photo one.jpg'), 'second, longer version');
       await node([join(app, 'main.mjs'), 'once']);
-      await node([join(app, 'restore.mjs'), 'bucket', 'uploads', join(dir, 'uploads-now')]);
+      await restore(['bucket', 'uploads', join(dir, 'uploads-now')]);
       assert.deepEqual(await files(join(dir, 'uploads-now')), ['photo one.jpg']);
-      await node([join(app, 'restore.mjs'), 'bucket', 'uploads', join(dir, 'uploads-earlier'), '--until', beforeDeleting]);
+      await restore(['bucket', 'uploads', join(dir, 'uploads-earlier'), '--until', beforeDeleting]);
       assert.deepEqual(await files(join(dir, 'uploads-earlier')), ['photo one.jpg', 'private.jpg']);
       assert.equal(await readFile(join(dir, 'uploads-earlier', 'a', 'photo one.jpg'), 'utf8'), 'first version');
+      await assert.rejects(restore(['bucket', 'uploads', join(dir, 'uploads-now')]));
     });
 
     await t.test('the Redis copy comes back as a file', async () => {
-      await node([join(app, 'restore.mjs'), 'redis', 'rooms', join(dir, 'rooms.rdb')]);
+      await restore(['redis', 'rooms', join(dir, 'rooms.rdb')]);
       assert.match(await run('redis-check-rdb', [join(dir, 'rooms.rdb')]), /RDB looks OK/);
     });
 
     await t.test('a failure is reported as one, without any password in it', async () => {
       checkIns.length = 0;
-      await assert.rejects(node([join(app, 'main.mjs'), 'once'], { BACKUP_POSTGRES_OTHER: 'postgresql://someone:other-password-123@127.0.0.1:1/none' }));
-      const report = reports.at(-1);
+      const report = await backupOnce({ BACKUP_POSTGRES_OTHER: 'postgresql://someone:other-password-123@127.0.0.1:1/none' });
       assert.equal(report.ok, false);
-      assert.equal(report.items.find((item) => item.name === 'other').ok, false);
+      assert.match(item(report, 'postgres', 'other').error, /could not connect/);
       // The rest still ran
-      assert.equal(report.items.find((item) => item.name === 'app' && item.kind === 'postgres').ok, true);
+      assert.equal(item(report, 'postgres', 'app').ok, true);
       assert.deepEqual(checkIns, ['in_progress', 'error']);
       assert.doesNotMatch(JSON.stringify(reports), /password-123|report-token/);
+    });
+
+    await t.test('a restore test that fails says which table, never what was in the row', async () => {
+      await createDatabase('breakable');
+      await sql('breakable', BREAKABLE);
+      const own = { ...common, BACKUP_NAME: 'nights', BACKUP_POSTGRES_APP: urlOf('breakable'), BACKUP_STATE_DIR: join(dir, 'state-nights'), RESTIC_REPOSITORY: join(dir, 'repository-nights') };
+      values = { ...DEFAULT_SETTINGS, keepDaily: 1, keepWeekly: 0, keepMonthly: 0, minimumDays: 0 };
+      assert.equal((await backupOnce({}, own)).ok, true);
+      await sql('breakable', BREAK);
+      let report;
+      for (let night = 0; night < 3; night++) report = await backupOnce({}, own);
+      assert.equal(report.ok, false);
+      assert.match(item(report, 'postgres', 'app').error, /Restore test failed: .*a row was refused \(table people\)/);
+      assert.doesNotMatch(JSON.stringify(reports), /someone@example\.com/);
+      const good = JSON.parse(await run('restic', ['snapshots', '--json', '--tag', 'db,name-app,good'], { env: { RESTIC_REPOSITORY: own.RESTIC_REPOSITORY, RESTIC_PASSWORD: own.RESTIC_PASSWORD } }));
+      assert.equal(good.length, 1);
+      // The good copy is still there, and it is the one a restore picks (this one cannot load it: the rule still refuses)
+      await createDatabase('from_good');
+      const out = await restore(['database', 'app', urlOf('from_good')], {}, own).catch((error) => error.message);
+      assert.doesNotMatch(out, /someone@example\.com/);
+      values = { ...DEFAULT_SETTINGS };
+    });
+
+    await t.test('the newest good copy outlives any number of bad nights, whatever the settings', async () => {
+      const previous = { repository: process.env.RESTIC_REPOSITORY, password: process.env.RESTIC_PASSWORD };
+      process.env.RESTIC_REPOSITORY = join(dir, 'repository-prune');
+      process.env.RESTIC_PASSWORD = common.RESTIC_PASSWORD;
+      try {
+        await openRepository(null);
+        const file = join(dir, 'copy');
+        const at = (daysAgo) => new Date(Date.now() - daysAgo * 86_400_000).toISOString();
+        for (const [daysAgo, state] of [[61, 'good'], [60, 'good'], [8, 'held'], [3, 'held'], [2, 'held'], [1, 'held']]) {
+          await writeFile(file, `${daysAgo}`);
+          await keepFile('host', { kind: 'db', name: 'app', state, count: daysAgo, takenAt: at(daysAgo) }, file);
+        }
+        await prune('host', { keepDaily: 1, keepWeekly: 0, keepMonthly: 0, minimumDays: 0 }, [{ kind: 'postgres', name: 'app' }], {});
+        const left = await snapshots('host', 'db', 'app');
+        assert.equal(left.filter((s) => s.state === 'good').length, 1);
+        assert.ok(left.some((s) => s.state === 'held'));
+        assert.ok(left.length < 6);
+      } finally {
+        if (previous.repository === undefined) delete process.env.RESTIC_REPOSITORY;
+        else process.env.RESTIC_REPOSITORY = previous.repository;
+        if (previous.password === undefined) delete process.env.RESTIC_PASSWORD;
+        else process.env.RESTIC_PASSWORD = previous.password;
+      }
+    });
+
+    await t.test('an emptied database is held, not copied over the good one, and a restore does not empty itself', async () => {
+      await sql('app', 'TRUNCATE users, posts, members, "Tricky Table", unique_only, bots, events CASCADE');
+      const lists = await listAgain();
+      assert.equal(lists.find((i) => i.of === 'postgres').held, true);
+      const report = await backupOnce();
+      assert.equal(item(report, 'postgres', 'app').held, true);
+      await createDatabase('after_loss');
+      await restore(['database', 'app', urlOf('after_loss')]);
+      assert.equal(await rows('after_loss', 'SELECT count(*) FROM events'), '39');
+
+      // Once an admin accepts it, the empty list is good; the restore still stops before emptying what it restored
+      values = { ...DEFAULT_SETTINGS, dropsAcceptedAt: new Date().toISOString() };
+      await new Promise((done) => setTimeout(done, 1100));
+      assert.ok((await listAgain()).every((i) => i.ok));
+      await createDatabase('asked');
+      await createDatabase('forced');
+      // A copy from before the loss, with the list from after it
+      const stopped = await restore(['database', 'app', urlOf('asked')]).catch((error) => error);
+      assert.ok(stopped instanceof Error);
+      assert.equal(await rows('asked', 'SELECT count(*) FROM events'), '39');
+      await restore(['database', 'app', urlOf('forced'), '--apply-deletions']);
+      assert.equal(await rows('forced', 'SELECT count(*) FROM events'), '0');
+      values = { ...DEFAULT_SETTINGS };
+    });
+
+    await t.test('an emptied folder or bucket is held, and nothing in the copy is moved away', async () => {
+      await rm(join(maps, 'room'), { recursive: true });
+      for (let n = 0; n < 12; n++) {
+        await put(join(maps, `tile-${n}`), 'x');
+        await put(join(uploads, `upload-${n}`), 'x');
+      }
+      await node([join(app, 'main.mjs'), 'once']).catch(() => {});
+      for (let n = 0; n < 12; n++) await rm(join(maps, `tile-${n}`));
+      await rm(uploads, { recursive: true });
+      await put(join(uploads, 'new.jpg'), 'new');
+      const report = await backupOnce();
+      assert.equal(item(report, 'dir', 'app').held, true);
+      assert.equal(item(report, 'bucket', 'uploads').held, true);
+      await restore(['dir', 'app', join(dir, 'maps-after')]);
+      assert.ok((await files(join(dir, 'maps-after'))).length >= 12);
+      await restore(['bucket', 'uploads', join(dir, 'uploads-after')]);
+      assert.ok((await files(join(dir, 'uploads-after'))).includes('upload-11'));
+      // What arrived meanwhile is in the copy too; the held list would leave nearly everything out, so it asks first
+      await assert.rejects(restore(['bucket', 'uploads', join(dir, 'uploads-refused'), '--held']));
+      await restore(['bucket', 'uploads', join(dir, 'uploads-held'), '--held', '--apply-deletions']);
+      assert.deepEqual(await files(join(dir, 'uploads-held')), ['new.jpg']);
+    });
+
+    await t.test('two servers can share a destination without touching each other', async () => {
+      const other = join(dir, 'other-uploads');
+      await put(join(other, 'theirs.jpg'), 'theirs');
+      const own = { ...common, BACKUP_NAME: 'second', BACKUP_BUCKET_UPLOADS: other, BACKUP_FILES_DEST: env.BACKUP_FILES_DEST, BACKUP_STATE_DIR: join(dir, 'state-second'), RESTIC_REPOSITORY: join(dir, 'repository-second') };
+      assert.equal((await backupOnce({}, own)).ok, true);
+      await restore(['bucket', 'uploads', join(dir, 'theirs-back')], {}, own);
+      assert.deepEqual(await files(join(dir, 'theirs-back')), ['theirs.jpg']);
+      await restore(['bucket', 'uploads', join(dir, 'ours-back')]);
+      assert.ok((await files(join(dir, 'ours-back'))).includes('upload-11'));
+    });
+
+    await t.test('an empty bucket and an empty folder are fine', async () => {
+      const bare = join(dir, 'bare');
+      await mkdir(bare);
+      const own = { ...common, BACKUP_NAME: 'bare', BACKUP_DIR_X: bare, BACKUP_BUCKET_X: bare, BACKUP_FILES_DEST: join(dir, 'copies'), BACKUP_STATE_DIR: join(dir, 'state-bare'), RESTIC_REPOSITORY: join(dir, 'repository-bare') };
+      const report = await backupOnce({}, own);
+      assert.equal(report.ok, true, JSON.stringify(report.items));
+    });
+
+    await t.test('a destination that lost its copies is not quietly started again', async () => {
+      const own = { ...common, BACKUP_NAME: 'bare', BACKUP_DIR_X: join(dir, 'bare'), BACKUP_STATE_DIR: join(dir, 'state-bare'), RESTIC_REPOSITORY: join(dir, 'repository-bare') };
+      await rm(own.RESTIC_REPOSITORY, { recursive: true });
+      const report = await backupOnce({}, own);
+      assert.equal(report.ok, false);
+      assert.match(report.items.at(-1).error, /no new set is made/);
+      await assert.rejects(readdir(own.RESTIC_REPOSITORY));
+    });
+
+    await t.test('a stopped run leaves no readable copy behind', async () => {
+      const own = { ...common, BACKUP_NAME: 'stopped', BACKUP_REDIS_HUNG: `redis://127.0.0.1:${hung.address().port}`, BACKUP_STATE_DIR: join(dir, 'state-stopped'), RESTIC_REPOSITORY: join(dir, 'repository-stopped') };
+      const child = spawn('node', [join(app, 'main.mjs'), 'once'], { env: { ...process.env, ...own }, stdio: 'ignore' });
+      const exited = once(child, 'exit');
+      const working = async () => (await readdir(temp)).filter((name) => name.startsWith('ubk-'));
+      while ((await working()).length === 0) await new Promise((done) => setTimeout(done, 100));
+      child.kill('SIGTERM');
+      assert.equal((await exited)[0], 143);
+      assert.deepEqual(await working(), []);
+    });
+
+    await t.test('a schema change never waits for a backup', async () => {
+      const held = givingWay(urlOf('app'), (name) => run('psql', [urlOf('app'), '-X', '-q', '-c', 'BEGIN', '-c', 'SELECT count(*) FROM users', '-c', 'SELECT pg_sleep(60)'], { env: { PGAPPNAME: name } }));
+      const outcome = assert.rejects(held, /stepped aside/);
+      await new Promise((done) => setTimeout(done, 1500));
+      await sql('app', "SET lock_timeout = '5s'; ALTER TABLE users ADD COLUMN added int");
+      await outcome;
     });
   });
 });
 
-test('one nightly run, then the hourly list, never twice in an hour', () => {
+test('a list that is cut off, or of something else, is refused', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'list-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'list');
+  await writeList(file, { kind: 'dir', name: 'app' }, async (add) => {
+    await add('a');
+    await add('#end\t9');
+  });
+  const read = [];
+  await readList(file, { kind: 'dir', name: 'app' }, (line) => read.push(line));
+  assert.deepEqual(read, ['a', '#end\t9']);
+  await assert.rejects(readList(file, { kind: 'bucket', name: 'app' }, () => {}), /not of the bucket app/);
+  const whole = await readFile(file, 'utf8');
+  await writeFile(file, whole.split('\n').slice(0, -2).join('\n'));
+  await assert.rejects(readList(file, { kind: 'dir', name: 'app' }, () => {}), /cut off/);
+});
+
+test('passwords travel in the environment, settings must all be there, and errors say only the cause', async () => {
+  assert.deepEqual(pgEnv('postgresql://user:p%40ss@db.internal:5433/orbit?schema=public&sslmode=require'), { PGUSER: 'user', PGPASSWORD: 'p@ss', PGHOST: 'db.internal', PGPORT: '5433', PGDATABASE: 'orbit', PGSSLMODE: 'require' });
+  assert.deepEqual(redisTarget('rediss://:secret@cache:6380'), { args: ['-h', 'cache', '-p', '6380', '--tls'], env: { REDISCLI_AUTH: 'secret' } });
+  const env = { BACKUP_NAME: 'a', RESTIC_REPOSITORY: 'r', RESTIC_PASSWORD: 'p', BACKUP_DIR_X: '/x' };
+  assert.throws(() => readConfig(env), /ORBIT_URL, BACKUP_REPORT_TOKEN, SENTRY_CRONS_URL/);
+  assert.equal(cause('ERROR:  invalid input syntax for type integer\nDETAIL:  someone@example.com\nCONTEXT:  COPY people, line 1'), 'a row was refused');
+  await assert.rejects(run('sleep', ['5'], { timeoutMs: 100 }), /sleep timed out/);
+  await assert.rejects(enoughSpace(Number.MAX_SAFE_INTEGER), /no space left/);
+  assert.equal(dropped(1000, 400, 50), true);
+  assert.equal(dropped(1000, 600, 50), false);
+  assert.equal(dropped(3, 1, 50), false);
+  assert.equal(dropped(3, 0, 50), true);
+});
+
+test('one nightly run, the lists each hour, and only what failed again after a growing wait', () => {
   const at = (iso) => new Date(iso);
   assert.equal(dueNow({}, 23, at('2026-12-23T10:00:00Z')), 'full');
-  const ran = { fullAt: '2026-12-23T10:00:00Z', hourAt: '2026-12-23T10:00:00Z' };
+  const ran = { ranAt: '2026-12-23T10:00:00Z', hourAt: '2026-12-23T10:00:00Z' };
   assert.equal(dueNow(ran, 23, at('2026-12-23T10:59:00Z')), null);
   assert.equal(dueNow(ran, 23, at('2026-12-23T11:00:00Z')), 'deletions');
   assert.equal(dueNow(ran, 23, at('2026-12-23T23:00:00Z')), 'full');
-  assert.equal(dueNow({ fullAt: '2026-12-23T23:00:00Z' }, 23, at('2026-12-24T22:00:00Z')), 'deletions');
+  const items = [{ kind: 'postgres', name: 'a', ok: false }, { kind: 'dir', name: 'b', ok: false, held: true }, { kind: 'redis', name: 'c', ok: true }];
+  const keyOf = (i) => `${i.kind}:${i.name}`;
+  const first = retryAfter(items, keyOf, 0, at('2026-12-23T23:10:00Z'));
+  assert.deepEqual(first, { attempt: 1, at: '2026-12-24T00:10:00.000Z', keys: ['postgres:a'] });
+  assert.equal(retryAfter(items, keyOf, 3, at('2026-12-23T23:10:00Z')).at, '2026-12-24T07:10:00.000Z');
+  assert.equal(retryAfter(items.slice(1), keyOf, 0, at('2026-12-23T23:10:00Z')), null);
+  assert.equal(dueNow({ ...ran, ranAt: '2026-12-23T23:00:00Z', retry: first }, 23, at('2026-12-24T00:10:00Z')), 'retry');
 });

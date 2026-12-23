@@ -1,13 +1,18 @@
 // A Postgres database: a consistent dump, a restore test of that dump, a list of every row's key, and the
 // step that takes deleted rows out again after an older dump is restored.
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile, chown } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createWriteStream, existsSync } from 'node:fs';
+import { chown, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { run } from './exec.mjs';
-import { redact } from './config.mjs';
+import { finished } from 'node:stream/promises';
+import { cause, Safe } from './errors.mjs';
+import { run, timeLimitMs } from './exec.mjs';
+import { SMALL } from './guard.mjs';
+import { children, onStop, withTempDir } from './lifecycle.mjs';
+import { linesOf, readList, writeList } from './lists.mjs';
 
 /** The programs of one Postgres version: Alpine and Debian keep them apart, else whatever is on the PATH. */
 export function pgBin(name, major) {
@@ -17,16 +22,55 @@ export function pgBin(name, major) {
   return name;
 }
 
-export async function serverMajor(url) {
-  const out = await run('psql', [url, '-X', '-A', '-t', '-c', 'SHOW server_version_num']);
-  return Math.floor(Number(out.trim()) / 10000);
+const PARAMS = { host: 'PGHOST', port: 'PGPORT', user: 'PGUSER', password: 'PGPASSWORD', dbname: 'PGDATABASE', sslmode: 'PGSSLMODE', sslrootcert: 'PGSSLROOTCERT', sslcert: 'PGSSLCERT', sslkey: 'PGSSLKEY' };
+
+/**
+ * A database address as the variables Postgres programs read, so no password is ever on a command line. Settings an
+ * app's own library adds to its address (schema, pool sizes) are left out.
+ */
+export function pgEnv(address) {
+  const match = /^postgres(?:ql)?:\/\/(?:([^:@/?]*)(?::([^@/?]*))?@)?(\[[^\]]*\]|[^:/?]*)(?::(\d+))?(?:\/([^?]*))?(?:\?(.*))?$/.exec(address);
+  if (!match) throw new Safe('the database address cannot be read (special characters in it must be percent-encoded)');
+  const [, user, password, host, port, database, query] = match;
+  const env = {};
+  const set = (key, value) => value && (env[key] = value);
+  set('PGUSER', user && decodeURIComponent(user));
+  set('PGPASSWORD', password && decodeURIComponent(password));
+  set('PGHOST', decodeURIComponent(host.replace(/^\[|\]$/g, '')));
+  set('PGPORT', port);
+  set('PGDATABASE', database && decodeURIComponent(database));
+  const params = new URLSearchParams(query ?? '');
+  for (const [param, key] of Object.entries(PARAMS)) set(key, params.get(param));
+  return env;
 }
 
+// The same words for the same row whatever the server's clock or date settings, and no wait or statement without end
+function sessionEnv(address, app = 'universe-backup') {
+  const ms = timeLimitMs();
+  return {
+    ...pgEnv(address),
+    PGAPPNAME: app,
+    PGCLIENTENCODING: 'UTF8',
+    PGCONNECT_TIMEOUT: '30',
+    PGOPTIONS: `-c timezone=UTC -c datestyle=ISO -c extra_float_digits=3 -c lock_timeout=5000 -c statement_timeout=${ms} -c idle_in_transaction_session_timeout=${ms}`,
+  };
+}
+
+const PSQL = ['-X', '-A', '-t', '-q', '-v', 'ON_ERROR_STOP=1'];
+export const ask = async (address, sql, app) => (await run('psql', [...PSQL, '-c', sql], { env: sessionEnv(address, app) })).split('\n').filter(Boolean);
+
+export async function serverMajor(address) {
+  const [version] = await ask(address, 'SHOW server_version_num');
+  return Math.floor(Number(version) / 10000);
+}
+
+export const databaseBytes = async (address) => Number((await ask(address, 'SELECT pg_database_size(current_database())'))[0]);
+
 const quote = (identifier) => `"${identifier.replaceAll('"', '""')}"`;
+const literal = (text) => `'${text.replaceAll("'", "''")}'`;
 export const tableName = (table) => `${quote(table.schema)}.${quote(table.name)}`;
-/** A row's key as text: the same words for the same row, whatever the machine's clock or date settings. */
-export const keyExpression = (table) => `json_build_array(${table.key.map((column) => `${quote(column)}::text`).join(',')})::text`;
-export const PG_ENV = { PGOPTIONS: '-c timezone=UTC -c datestyle=ISO -c extra_float_digits=3', PGCLIENTENCODING: 'UTF8' };
+/** A row's key as text. Columns are named with their table, so none can be taken for a column of the list. */
+export const keyExpression = (table) => `json_build_array(${table.key.map((column) => `${tableName(table)}.${quote(column)}::text`).join(',')})::text`;
 
 const TABLES_SQL = `
   SELECT json_build_object('schema', n.nspname, 'name', c.relname, 'key', coalesce((
@@ -43,11 +87,14 @@ const TABLES_SQL = `
   ORDER BY n.nspname, c.relname`;
 
 /** One psql that stays open, so several questions are answered from the same moment of the database. */
-async function session(url) {
-  const child = spawn('psql', [url, '-X', '-A', '-t', '-q', '-v', 'ON_ERROR_STOP=1'], { env: { ...process.env, ...PG_ENV }, stdio: ['pipe', 'pipe', 'pipe'] });
+function session(address, app) {
+  const child = spawn('psql', PSQL, { env: { ...process.env, ...sessionEnv(address, app) }, stdio: ['pipe', 'pipe', 'pipe'] });
+  children.add(child);
   let stderr = '';
   child.stderr.on('data', (chunk) => (stderr = (stderr + chunk).slice(-2000)));
   child.stdin.on('error', () => {});
+  const closed = new Promise((done) => child.on('close', done));
+  closed.then(() => children.delete(child));
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let marker = 0;
   return {
@@ -55,11 +102,23 @@ async function session(url) {
       const end = `--done-${++marker}--`;
       child.stdin.write(`${sql};\n\\echo ${end}\n`);
       const rows = [];
-      for (;;) {
-        const { value, done } = await lines.next();
-        if (done) throw new Error(redact(`psql stopped: ${stderr.trim()}`));
-        if (value === end) return rows;
-        rows.push(value);
+      let late = false;
+      const timer = setTimeout(() => {
+        late = true;
+        child.kill('SIGKILL');
+      }, timeLimitMs());
+      try {
+        for (;;) {
+          const { value, done } = await lines.next();
+          if (done) {
+            await closed;
+            throw new Safe(late ? 'psql timed out' : `psql stopped: ${cause(stderr)}`);
+          }
+          if (value === end) return rows;
+          rows.push(value);
+        }
+      } finally {
+        clearTimeout(timer);
       }
     },
     close() {
@@ -68,80 +127,141 @@ async function session(url) {
   };
 }
 
-/** Runs `work` inside one read-only transaction whose view other programs can share. */
-async function atOneMoment(url, work) {
-  const db = await session(url);
+/**
+ * Runs `work`, and gives way the moment anything else waits for a lock it holds: a migration, or the queries queued
+ * behind one, must never be held up by a backup. `work` is given the name its connections must use.
+ */
+export async function givingWay(address, work) {
+  const app = `universe-backup-${randomUUID().slice(0, 8)}`;
+  const watcher = session(address, 'universe-backup-watch');
+  let done = false;
+  let stepped = false;
   try {
-    await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    const [snapshot] = await db.query('SELECT pg_export_snapshot()');
-    const tables = (await db.query(TABLES_SQL)).map((line) => JSON.parse(line));
-    return await work({ db, snapshot, tables });
+    await watcher.query('SELECT 1');
+    const ours = `SELECT pid FROM pg_stat_activity WHERE application_name = '${app}'`;
+    const watch = (async () => {
+      while (!done) {
+        const [waiting] = await watcher.query(`SELECT count(*) FROM pg_stat_activity w WHERE pg_blocking_pids(w.pid) && ARRAY(${ours}) AND w.pid <> ALL (ARRAY(${ours}))`);
+        if (Number(waiting) > 0) {
+          stepped = true;
+          await watcher.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '${app}'`);
+          return;
+        }
+        await new Promise((next) => setTimeout(next, 500));
+      }
+    })();
+    let failed;
+    watch.catch((error) => (failed = error));
+    try {
+      const result = await work(app);
+      done = true;
+      await watch;
+      if (failed) throw failed;
+      return result;
+    } catch (error) {
+      done = true;
+      await watch.catch(() => {});
+      if (stepped) throw new Safe('stepped aside: something else was waiting for a lock (a migration?)');
+      throw error;
+    }
   } finally {
-    db.close();
+    done = true;
+    watcher.close();
   }
 }
 
 /** Dumps the database to `file` and counts every table's rows as they were in that very dump. */
-export async function dump(url, file) {
-  const major = await serverMajor(url);
-  return atOneMoment(url, async ({ db, snapshot, tables }) => {
-    await run(pgBin('pg_dump', major), ['--format=custom', '--compress=0', `--snapshot=${snapshot}`, `--file=${file}`, url]);
-    const counts = {};
-    for (const table of tables) {
-      const [count] = await db.query(`SELECT count(*) FROM ${tableName(table)}`);
-      counts[tableName(table)] = Number(count);
+export async function dump(address, file) {
+  const major = await serverMajor(address);
+  return givingWay(address, async (app) => {
+    const db = session(address, app);
+    try {
+      await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const [snapshot] = await db.query('SELECT pg_export_snapshot()');
+      const takenAt = new Date().toISOString();
+      const tables = (await db.query(TABLES_SQL)).map((line) => JSON.parse(line));
+      await run(pgBin('pg_dump', major), ['--format=custom', '--compress=0', `--snapshot=${snapshot}`, '--lock-wait-timeout=60000', `--file=${file}`], { env: sessionEnv(address, app) });
+      const counts = {};
+      for (const table of tables) {
+        const [count] = await db.query(`SELECT count(*) FROM ${tableName(table)}`);
+        counts[tableName(table)] = Number(count);
+      }
+      return { major, counts, takenAt, rows: Object.values(counts).reduce((sum, count) => sum + count, 0) };
+    } finally {
+      db.close();
     }
-    return { major, counts };
   });
 }
 
-/** Writes every table's primary keys to `file`, one JSON line each, after a first line describing the tables. */
-export async function keyManifest(url, file) {
-  return atOneMoment(url, async ({ db, tables }) => {
-    const lines = [JSON.stringify({ takenAt: new Date().toISOString(), tables })];
-    for (const [index, table] of tables.entries()) {
-      if (table.key.length === 0) continue;
-      for (const key of await db.query(`SELECT ${keyExpression(table)} FROM ${tableName(table)}`)) lines.push(JSON.stringify([index, key]));
-    }
-    await writeFile(file, `${lines.join('\n')}\n`, { mode: 0o600 });
-    return { rows: lines.length - 1 };
-  });
+/**
+ * Writes every table's keys to `file`. Each table is read on its own, so no lock outlasts its table. Parents are read
+ * before their children: a deletion that happens in between is then only ever seen on the child's side.
+ */
+export async function keyList(address, file, { name, takenAt }) {
+  const tables = (await ask(address, TABLES_SQL)).map((line) => JSON.parse(line));
+  const order = childrenFirst(tables).reverse();
+  return withTempDir((dir) =>
+    givingWay(address, (app) =>
+      writeList(file, { kind: 'postgres', name, takenAt, tables }, async (add) => {
+        const part = join(dir, 'part');
+        for (const table of order) {
+          if (table.key.length === 0) continue;
+          await run('psql', [...PSQL, '-c', `COPY (SELECT ${keyExpression(table)} FROM ${tableName(table)}) TO STDOUT`], { env: sessionEnv(address, app), stdoutFile: part });
+          const index = tables.indexOf(table);
+          // COPY's own escaping is kept as it is: it goes back in through COPY
+          for await (const line of linesOf(part)) await add(`${index}\t${line}`);
+        }
+      }),
+    ),
+  );
 }
+
+const shellWord = (word) => `'${word.replaceAll("'", `'\\''`)}'`;
 
 /** A throwaway Postgres of the given version, listening only on a socket in its own temporary folder. */
 export async function scratchServer(major, work) {
-  const dir = await mkdtemp(join(tmpdir(), 'scratch-pg-'));
-  const data = join(dir, 'data');
-  // Postgres refuses to run as root: in the container it runs as the postgres user
-  const root = process.getuid?.() === 0;
-  if (root) {
-    const uid = Number((await run('id', ['-u', 'postgres'])).trim());
-    const gid = Number((await run('id', ['-g', 'postgres'])).trim());
-    await chown(dir, uid, gid);
-  }
-  const asPostgres = (command, args) => (root ? run('su', ['postgres', '-s', '/bin/sh', '-c', [command, ...args].map((a) => `'${a.replaceAll("'", `'\\''`)}'`).join(' ')]) : run(command, args));
-  const log = join(dir, 'log');
-  await asPostgres(pgBin('initdb', major), ['-D', data, '-U', 'postgres', '--auth=trust', '--encoding=UTF8']);
-  await asPostgres(pgBin('pg_ctl', major), ['-D', data, '-l', log, '-w', '-o', `-c listen_addresses='' -c unix_socket_directories='${dir}' -p 5499`, 'start']);
-  try {
-    return await work((database) => `postgresql://postgres@/${database}?host=${encodeURIComponent(dir)}&port=5499`);
-  } finally {
-    await asPostgres(pgBin('pg_ctl', major), ['-D', data, '-m', 'immediate', '-w', 'stop']).catch(() => {});
-    await rm(dir, { recursive: true, force: true });
-  }
+  return withTempDir(async (dir) => {
+    const data = join(dir, 'data');
+    // Postgres refuses to run as root: in the container it runs as the postgres user
+    const root = process.getuid?.() === 0;
+    if (root) {
+      const uid = Number((await run('id', ['-u', 'postgres'])).trim());
+      const gid = Number((await run('id', ['-g', 'postgres'])).trim());
+      await chown(dir, uid, gid);
+    }
+    const as = (command, args) => (root ? ['su', ['postgres', '-s', '/bin/sh', '-c', [command, ...args].map(shellWord).join(' ')]] : [command, args]);
+    const stop = as(pgBin('pg_ctl', major), ['-D', data, '-m', 'immediate', '-w', 'stop']);
+    await run(...as(pgBin('initdb', major), ['-D', data, '-U', 'postgres', '--auth=trust', '--encoding=UTF8']));
+    const forget = onStop(() => spawnSync(...stop));
+    try {
+      // Its output goes to a file, or the server would hold this program's pipes open
+      await run(...as(pgBin('pg_ctl', major), ['-D', data, '-l', join(dir, 'log'), '-w', '-o', `-c listen_addresses='' -c unix_socket_directories='${dir}' -p 5499`, 'start']));
+      return await work((database) => `postgresql://postgres@/${database}?host=${encodeURIComponent(dir)}&port=5499`);
+    } finally {
+      forget();
+      await run(...stop).catch(() => {});
+    }
+  }, 'pg');
+}
+
+export async function restoreDump(address, file, major) {
+  const env = sessionEnv(address);
+  await run(pgBin('pg_restore', major), ['--exit-on-error', '--no-owner', '--no-privileges', `--dbname=${env.PGDATABASE}`, file], { env });
 }
 
 /** Restores a dump into a throwaway server and checks that every table came back with the rows it had. */
 export async function restoreTest(file, { major, counts }) {
   return scratchServer(major, async (urlOf) => {
-    await run('psql', [urlOf('postgres'), '-X', '-q', '-c', 'CREATE DATABASE restored']);
-    await run(pgBin('pg_restore', major), ['--exit-on-error', '--no-owner', '--no-privileges', `--dbname=${urlOf('restored')}`, file]);
+    await ask(urlOf('postgres'), 'CREATE DATABASE restored');
+    await restoreDump(urlOf('restored'), file, major).catch((error) => {
+      throw new Safe(`Restore test failed: ${error.message}`);
+    });
     const wrong = [];
     for (const [table, expected] of Object.entries(counts)) {
-      const found = Number((await run('psql', [urlOf('restored'), '-X', '-A', '-t', '-c', `SELECT count(*) FROM ${table}`])).trim());
+      const found = Number((await ask(urlOf('restored'), `SELECT count(*) FROM ${table}`))[0]);
       if (found !== expected) wrong.push(`${table}: ${found} of ${expected}`);
     }
-    if (wrong.length) throw new Error(`Restore test failed, rows differ: ${wrong.slice(0, 10).join('; ')}`);
+    if (wrong.length) throw new Safe(`Restore test failed, rows differ: ${wrong.slice(0, 10).join('; ')}`);
     return { tables: Object.keys(counts).length };
   });
 }
@@ -167,62 +287,70 @@ export function childrenFirst(tables) {
 const HANDED_TO_THE_APP = {
   'public.bots': {
     needs: ['deleted_at', 'gone_at', 'room_id'],
-    sql: (where) => `UPDATE "public"."bots" SET "deleted_at" = coalesce("deleted_at", now()), "gone_at" = now() WHERE "room_id" IS NULL AND ${where}`,
+    sql: (where) => [
+      `UPDATE "public"."bots" SET "deleted_at" = coalesce("deleted_at", now()), "gone_at" = now() WHERE "room_id" IS NULL AND ${where}`,
+      `DELETE FROM "public"."bots" WHERE "room_id" IS NOT NULL AND ${where}`,
+    ],
   },
 };
 
 /**
- * Removes from a restored database every row that is not in a newer key manifest: it was deleted after the dump was
- * taken. All in one transaction.
+ * Removes from a restored database every row that is not in a newer list: it was deleted after the dump was taken.
+ * All in one transaction. Nothing is removed, and `refused` is true, when a table of some size would be emptied or
+ * more than `maxShare` percent of all rows would go: that looks like a list of an emptied database. `force` overrides.
  * `notCovered` names tables that have no unique key, or whose key is not there in the restored database.
  */
-export async function reapplyDeletions(url, manifestFile) {
-  const [head, ...rest] = (await readFile(manifestFile, 'utf8')).trim().split('\n');
-  const { tables } = JSON.parse(head);
-  const keys = tables.map(() => []);
-  for (const line of rest) {
-    const [index, key] = JSON.parse(line);
-    keys[index].push(key);
-  }
-  const dir = await mkdtemp(join(tmpdir(), 'deletions-'));
-  try {
-    const present = new Set((await run('psql', [url, '-X', '-A', '-t', '-c', `SELECT table_schema || '.' || table_name || '.' || column_name FROM information_schema.columns`], { env: PG_ENV })).split('\n'));
-    const script = ['BEGIN;'];
-    const reports = [];
+export async function reapplyDeletions(address, listFile, name, { maxShare, force = false }) {
+  return withTempDir(async (dir) => {
+    const kept = new Map();
+    const file = (index) => join(dir, `kept_${index}`);
+    const head = await readList(listFile, { kind: 'postgres', name }, async (line) => {
+      const tab = line.indexOf('\t');
+      const index = Number(line.slice(0, tab));
+      if (!kept.has(index)) kept.set(index, createWriteStream(file(index), { mode: 0o600 }));
+      if (!kept.get(index).write(`${line.slice(tab + 1)}\n`)) await once(kept.get(index), 'drain');
+    });
+    for (const out of kept.values()) {
+      out.end();
+      await finished(out);
+    }
+    const tables = head.tables;
+    const present = new Set(await ask(address, `SELECT table_schema || '.' || table_name || '.' || column_name FROM information_schema.columns`));
+    const load = [];
+    const counts = [];
+    const deletes = [];
     const notCovered = [];
     for (const table of childrenFirst(tables)) {
-      const name = `${table.schema}.${table.name}`;
-      if (table.key.length === 0 || !table.key.every((column) => present.has(`${name}.${column}`))) {
-        notCovered.push(name);
+      const full = `${table.schema}.${table.name}`;
+      if (table.key.length === 0 || !table.key.every((column) => present.has(`${full}.${column}`))) {
+        notCovered.push(full);
         continue;
       }
       const index = tables.indexOf(table);
       const temp = `kept_${index}`;
-      const file = join(dir, temp);
-      // COPY's text format: only the backslash needs care, the keys are one-line JSON
-      await writeFile(file, keys[index].map((key) => `${key.replaceAll('\\', '\\\\')}\n`).join(''));
-      script.push(`CREATE TEMP TABLE ${temp} (k text) ON COMMIT DROP;`, `\\copy ${temp} FROM '${file}'`, `CREATE INDEX ON ${temp} (k);`, `ANALYZE ${temp};`);
-      const gone = `NOT EXISTS (SELECT 1 FROM ${temp} WHERE k = ${keyExpression(table)})`;
-      script.push(`SELECT '${name.replaceAll("'", "''")}|' || count(*) FROM ${tableName(table)} WHERE ${gone};`);
-      const handed = HANDED_TO_THE_APP[name];
-      if (handed?.needs.every((column) => present.has(`${name}.${column}`))) {
-        script.push(`${handed.sql(gone)};`, `DELETE FROM ${tableName(table)} WHERE "room_id" IS NOT NULL AND ${gone};`);
-      } else {
-        script.push(`DELETE FROM ${tableName(table)} WHERE ${gone};`);
-      }
-      reports.push(name);
+      if (!kept.has(index)) await writeFile(file(index), '', { mode: 0o600 });
+      load.push(`CREATE TEMP TABLE ${temp} (kept_key text) ON COMMIT DROP;`, `\\copy ${temp} FROM '${file(index)}'`, `CREATE INDEX ON ${temp} (kept_key);`, `ANALYZE ${temp};`);
+      const gone = `NOT EXISTS (SELECT 1 FROM ${temp} WHERE ${temp}.kept_key = ${keyExpression(table)})`;
+      counts.push(`SELECT ${literal(full)} || '|' || (SELECT count(*) FROM ${tableName(table)}) || '|' || (SELECT count(*) FROM ${tableName(table)} WHERE ${gone});`);
+      const handed = HANDED_TO_THE_APP[full];
+      if (handed?.needs.every((column) => present.has(`${full}.${column}`))) deletes.push(...handed.sql(gone).map((sql) => `${sql};`));
+      else deletes.push(`DELETE FROM ${tableName(table)} WHERE ${gone};`);
     }
-    script.push('COMMIT;');
-    const scriptFile = join(dir, 'apply.sql');
-    await writeFile(scriptFile, `${script.join('\n')}\n`);
-    const out = await run('psql', [url, '-X', '-A', '-t', '-q', '-v', 'ON_ERROR_STOP=1', '-f', scriptFile], { env: PG_ENV });
-    const counts = {};
-    for (const line of out.split('\n')) {
-      const [name, count] = line.split('|');
-      if (reports.includes(name) && Number(count) > 0) counts[name] = Number(count);
-    }
-    return { removed: counts, notCovered: notCovered.sort() };
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+    const script = async (statements, end) => {
+      const path = join(dir, 'apply.sql');
+      await writeFile(path, `${['BEGIN;', ...load, ...statements, end].join('\n')}\n`, { mode: 0o600 });
+      return (await run('psql', [...PSQL, '-f', path], { env: sessionEnv(address) })).split('\n').filter(Boolean);
+    };
+    const found = (await script(counts, 'ROLLBACK;')).map((line) => {
+      const [table, total, gone] = line.split('|');
+      return { table, total: Number(total), gone: Number(gone) };
+    });
+    const removed = Object.fromEntries(found.filter((row) => row.gone > 0).map((row) => [row.table, row.gone]));
+    const total = found.reduce((sum, row) => sum + row.total, 0);
+    const gone = found.reduce((sum, row) => sum + row.gone, 0);
+    const emptied = found.some((row) => row.total >= SMALL && row.gone === row.total);
+    const refused = !force && (emptied || (total >= SMALL && (gone / total) * 100 > maxShare));
+    if (!refused) await script(deletes, 'COMMIT;');
+    return { removed, refused, notCovered: notCovered.sort() };
+  });
 }

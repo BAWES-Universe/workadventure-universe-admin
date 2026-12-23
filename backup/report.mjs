@@ -22,7 +22,6 @@ async function send(url, options = {}, attempts = 3) {
  * set in Orbit, and alerts when a night passes with no word. A monitor that cannot be reached never stops a backup.
  */
 export async function cron(config, status, settings) {
-  if (!config.cronUrl) return;
   const { hourUtc } = settings ?? DEFAULT_SETTINGS;
   await send(config.cronUrl, {
     method: 'POST',
@@ -33,7 +32,6 @@ export async function cron(config, status, settings) {
 
 export async function report(config, body) {
   console.log(`[backup] ${redact(JSON.stringify(body))}`);
-  if (!config.orbitUrl) return;
   await send(`${config.orbitUrl}/api/backups/report`, {
     method: 'POST',
     headers: { authorization: `Bearer ${config.reportToken}`, 'content-type': 'application/json' },
@@ -42,11 +40,10 @@ export async function report(config, body) {
 }
 
 /**
- * The hour and how long copies are kept, as set in Orbit. When Orbit cannot be asked, the last answer is used;
- * with no answer ever, null, and nothing is pruned: a default must not delete what a setting meant to keep.
+ * The values set in Orbit. When Orbit cannot be asked, the last answer is used; with no answer ever, null, and nothing
+ * is removed: a default must not delete what a setting meant to keep.
  */
 export async function settings(config, stateFile) {
-  if (!config.orbitUrl) return DEFAULT_SETTINGS;
   try {
     const response = await send(`${config.orbitUrl}/api/backups/config`, { headers: { authorization: `Bearer ${config.reportToken}` } });
     const answer = await response.json();

@@ -1,107 +1,174 @@
-// Where the copies are kept. Database dumps, key lists and folders go into a restic repository (encrypted and
+// Where the copies are kept. Database dumps, lists and folders go into a restic repository (encrypted and
 // deduplicated by restic). Buckets are mirrored file by file through rclone's encryption.
-import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+//
+// Every restic copy is tagged `good` or `held`. Only good ones count towards what is kept. A database copy is good
+// only after it has been restored and counted; any copy of a source that suddenly has far less is held.
+import { createHash } from 'node:crypto';
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
+import { Safe } from './errors.mjs';
 import { run } from './exec.mjs';
+import { withTempDir } from './lifecycle.mjs';
+import { linesOf } from './lists.mjs';
 
-export async function withTempDir(work) {
-  const dir = await mkdtemp(join(tmpdir(), 'backup-'));
-  try {
-    return await work(dir);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}
+// Waits for another run's lock instead of failing on it
+const restic = (args, options = {}) => run('restic', ['--retry-lock', '30m', ...args], { ...options, env: { TZ: 'UTC', ...options.env } });
 
-export async function openRepository() {
+/**
+ * Opens the repository, making it the first time only. Once it has been seen, one that cannot be opened is a failure:
+ * an emptied destination must not be quietly filled with a new, empty one.
+ */
+export async function openRepository(stateDir) {
+  const marker = stateDir && join(stateDir, 'repository');
+  const fingerprint = createHash('sha256').update(process.env.RESTIC_REPOSITORY).digest('hex');
+  const seen = marker && (await readFile(marker, 'utf8').catch(() => '')) === fingerprint;
   try {
-    await run('restic', ['cat', 'config']);
-  } catch {
-    // Fails on its own when a repository is already there (a wrong password says so here)
-    await run('restic', ['init']);
+    await restic(['cat', 'config']);
+  } catch (error) {
+    if (seen) throw new Safe(`the copies that were here cannot be opened, and no new set is made in their place: ${error.message}`);
+    await restic(['init']);
   }
   // Only locks left by a run that died; one still in use stays
-  await run('restic', ['unlock']);
+  await restic(['unlock']);
+  if (marker) await writeFile(marker, fingerprint);
 }
 
-const tags = (kind, name) => ['--tag', kind, '--tag', name];
+const stamp = (takenAt) => takenAt.slice(0, 19).replace('T', ' ');
+const labels = ({ kind, name, state, count, takenAt }) => ['--tag', `${kind},name-${name},${state},count-${count}`, '--time', stamp(takenAt)];
+const summaryOf = (out) => out.split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.message_type === 'summary');
 
-export async function keepFile(host, kind, name, file) {
-  await run('restic', ['backup', '--host', host, ...tags(kind, name), '--stdin', '--stdin-filename', `${name}.${kind}`], { stdinFile: file });
-  return (await stat(file)).size;
+export async function keepFile(host, copy, file) {
+  const out = await restic(['backup', '--json', '--host', host, ...labels(copy), '--stdin', '--stdin-filename', `${copy.name}.${copy.kind}`], { stdinFile: file });
+  return { bytes: (await stat(file)).size, id: summaryOf(out).snapshot_id };
 }
 
-export async function snapshots(host, kind, name) {
-  const list = JSON.parse(await run('restic', ['snapshots', '--json', '--host', host, '--tag', `${kind},${name}`]));
-  return (list ?? []).sort((a, b) => a.time.localeCompare(b.time));
-}
-
-export async function takeFile(snapshot, kind, name, file) {
-  await run('restic', ['dump', snapshot, `/${name}.${kind}`], { stdoutFile: file });
-}
-
-export async function keepFolder(host, name, path) {
-  const out = await run('restic', ['backup', '--json', '--host', host, ...tags('dir', name), path]);
-  const summary = out.split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.message_type === 'summary');
+export async function keepFolder(host, copy, path) {
+  const summary = summaryOf(await restic(['backup', '--json', '--host', host, ...labels(copy), path]));
   return { files: summary?.total_files_processed, bytes: summary?.total_bytes_processed };
 }
 
-export async function checkRepository() {
-  await run('restic', ['check', '--read-data-subset=10%']);
+/** Oldest first. `state` left out means good and held alike. */
+export async function snapshots(host, kind, name, state) {
+  const tags = [kind, `name-${name}`, ...(state ? [state] : [])].join(',');
+  const list = JSON.parse(await restic(['snapshots', '--json', '--host', host, '--tag', tags])) ?? [];
+  return list
+    .map((s) => ({ ...s, state: s.tags.includes('good') ? 'good' : 'held', count: Number(s.tags.find((tag) => tag.startsWith('count-'))?.slice(6)) }))
+    .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
 }
 
-export async function prune(host, settings) {
-  const keep = ['--keep-daily', String(settings.keepDaily), '--keep-weekly', String(settings.keepWeekly), '--keep-monthly', String(settings.keepMonthly)];
-  const base = ['forget', '--host', host, '--group-by', 'host,tags'];
-  for (const kind of ['db', 'dir', 'redis']) await run('restic', [...base, '--tag', kind, ...keep]);
-  await run('restic', [...base, '--tag', 'keys', '--keep-hourly', '48', ...keep, '--prune']);
+export const newestGood = async (host, kind, name) => (await snapshots(host, kind, name, 'good')).at(-1);
+
+export async function takeFile(id, kind, name, file) {
+  await restic(['dump', id, `/${name}.${kind}`], { stdoutFile: file });
 }
+
+export const restoreFolder = (snapshot, target) => restic(['restore', `${snapshot.id}:${snapshot.paths[0]}`, '--target', target]);
+export const allSnapshots = () => restic(['snapshots']);
+export const checkRepository = () => restic(['check', '--read-data-subset=10%']);
 
 /** The longest any copy is kept, in days. */
-export const keptDays = (settings) => Math.max(settings.keepDaily, settings.keepWeekly * 7, settings.keepMonthly * 31);
+export const keptDays = (s) => Math.max(s.keepDaily, s.keepWeekly * 7, s.keepMonthly * 31, s.minimumDays);
+
+const KINDS = { postgres: ['db', 'keys-postgres'], redis: ['redis'], dir: ['dir', 'keys-dir'], bucket: ['keys-bucket'] };
+
+/**
+ * Removes old copies of the sources given, which must be those with nothing wrong tonight. The newest good copy of each
+ * is never removed, whatever the settings, and nothing younger than `minimumDays`.
+ */
+export async function prune(host, settings, sources, env, now = new Date()) {
+  const floor = settings.minimumDays ? ['--keep-within', `${settings.minimumDays}d`] : [];
+  const keep = ['--keep-last', '1', '--keep-daily', String(settings.keepDaily), '--keep-weekly', String(settings.keepWeekly), '--keep-monthly', String(settings.keepMonthly), ...floor];
+  const aside = ['--keep-last', '1', '--keep-within', `${Math.max(settings.keepDaily, settings.minimumDays)}d`];
+  const forget = (tags, rules) => restic(['forget', '--host', host, '--group-by', 'host', '--tag', tags, ...rules]);
+  for (const source of sources) {
+    for (const kind of KINDS[source.kind]) {
+      await forget(`${kind},name-${source.name},good`, kind.startsWith('keys') ? ['--keep-hourly', '48', ...keep] : keep);
+      await forget(`${kind},name-${source.name},held`, aside);
+    }
+    if (source.kind === 'bucket') await ageReplaced(host, source.name, env, new Date(now.getTime() - keptDays(settings) * 86_400_000));
+  }
+  // Packs are never rewritten, so a lock on the destination can keep young ones from being removed
+  if (sources.length) await restic(['prune', '--max-repack-size', '0']);
+}
 
 /** The environment of an rclone remote called `sealed:` that encrypts names and contents on their way to `dest`. */
 export async function sealedRemote(dest, password) {
-  const obscured = (await run('rclone', ['obscure', password])).trim();
+  const obscured = (await run('rclone', ['obscure', '-'], { input: password })).trim();
   return { RCLONE_CONFIG_SEALED_TYPE: 'crypt', RCLONE_CONFIG_SEALED_REMOTE: dest, RCLONE_CONFIG_SEALED_PASSWORD: obscured };
-}
-
-/** The names of a bucket's files, one a line. */
-export const bucketFiles = (source) => run('rclone', ['lsf', '-R', '--files-only', source]);
-
-/** The names of a folder's files, one a line, relative to the folder. */
-export async function folderFiles(path) {
-  const entries = await readdir(path, { recursive: true, withFileTypes: true });
-  const names = entries.filter((entry) => !entry.isDirectory()).map((entry) => relative(path, join(entry.parentPath, entry.name)));
-  return names.sort().map((name) => `${name}\n`).join('');
 }
 
 /** A time as a folder name that sorts in time order. */
 export const folderStamp = (date) => date.toISOString().replace(/[:.]/g, '-');
+const place = (host, name) => `sealed:${host}/${name}`;
+
+/** For a listing that failed only because there is nothing there yet. Any other failure is thrown on. */
+export function nothingThere(error) {
+  if (error.message.includes('not found')) return '';
+  throw error;
+}
+
+/** The names of the folders of versions replaced by earlier runs. */
+export async function replacedFolders(host, name, env) {
+  const out = await run('rclone', ['lsf', '--dirs-only', `${place(host, name)}/replaced`], { env }).catch(nothingThere);
+  return out.split('\n').map((line) => line.replace(/\/$/, '')).filter((line) => /^\d{4}-\d{2}-\d{2}T/.test(line)).sort();
+}
+
+async function ageReplaced(host, name, env, cutoff) {
+  for (const folder of await replacedFolders(host, name, env)) {
+    if (folder < folderStamp(cutoff)) await run('rclone', ['purge', `${place(host, name)}/replaced/${folder}`], { env });
+  }
+}
+
+/** Writes a bucket's file names to `file`, one a line, and returns how many. */
+export async function bucketFiles(source, file) {
+  await run('rclone', ['lsf', '-R', '--files-only', source], { stdoutFile: file });
+  let count = 0;
+  for await (const line of linesOf(file)) if (line) count++;
+  return count;
+}
+
+/** The names of a folder's files, relative to the folder. */
+export async function folderFiles(path) {
+  const entries = await readdir(path, { recursive: true, withFileTypes: true });
+  return entries.filter((entry) => !entry.isDirectory()).map((entry) => relative(path, join(entry.parentPath, entry.name))).sort();
+}
+
+const SAMPLE = 20;
+async function sampleOf(list, file) {
+  const sample = [];
+  let seen = 0;
+  for await (const line of linesOf(list)) {
+    if (!line) continue;
+    if (sample.length < SAMPLE) sample.push(line);
+    else if (Math.random() * (seen + 1) < SAMPLE) sample[Math.floor(Math.random() * SAMPLE)] = line;
+    seen++;
+  }
+  await writeFile(file, sample.map((line) => `${line}\n`).join(''), { mode: 0o600 });
+}
 
 /**
  * Mirrors a bucket. A file deleted or changed at the source leaves `current` for a folder named after the run, so
- * restoring `current` never brings a deleted file back, and earlier versions are there until they age out.
+ * restoring `current` never brings a deleted file back, and earlier versions are there until they age out. With
+ * `additive`, for a source that suddenly lost much, nothing leaves `current`: files are only added or replaced.
  */
-export async function mirrorBucket(name, source, env, settings, now = new Date()) {
+export async function mirrorBucket(host, name, source, env, { additive, now = new Date() }) {
   return withTempDir(async (dir) => {
     const list = join(dir, 'files');
-    const listed = await bucketFiles(source);
-    await writeFile(list, listed);
-    const current = `sealed:${name}/current`;
-    await run('rclone', ['sync', source, current, '--backup-dir', `sealed:${name}/replaced/${folderStamp(now)}`], { env });
-    const count = listed.split('\n').filter(Boolean).length;
+    const count = await bucketFiles(source, list);
+    const current = `${place(host, name)}/current`;
+    await run('rclone', [additive ? 'copy' : 'sync', source, current, '--backup-dir', `${place(host, name)}/replaced/${folderStamp(now)}`], { env });
     const { bytes } = JSON.parse(await run('rclone', ['size', '--json', source]));
-    // The check of the copy: every file that was listed reads back, through the encryption, as the source has it
-    if (count > 0) await run('rclone', ['cryptcheck', source, current, '--one-way', '--files-from-raw', list], { env });
-    // With no setting ever read, nothing is aged out
-    if (!settings) return { files: count, bytes };
-    const cutoff = new Date(now.getTime() - keptDays(settings) * 86_400_000).toISOString().slice(0, 10);
-    const old = await run('rclone', ['lsf', '--dirs-only', `sealed:${name}/replaced`], { env }).catch(() => '');
-    for (const stamp of old.split('\n').map((line) => line.replace(/\/$/, ''))) {
-      if (/^\d{4}-\d{2}-\d{2}T/.test(stamp) && stamp.slice(0, 10) < cutoff) await run('rclone', ['purge', `sealed:${name}/replaced/${stamp}`], { env });
+    if (count > 0) {
+      // Every listed file's checksum is compared through the encryption; where the source has none this proves less,
+      // so a random few are also downloaded and compared byte for byte
+      await run('rclone', ['cryptcheck', source, current, '--one-way', '--files-from-raw', list], { env });
+      const sample = join(dir, 'sample');
+      await sampleOf(list, sample);
+      await run('rclone', ['check', source, current, '--download', '--one-way', '--files-from-raw', sample], { env });
     }
     return { files: count, bytes };
   });
 }
+
+export const bucketCurrent = (host, name) => `${place(host, name)}/current`;
+export const bucketReplaced = (host, name, folder) => `${place(host, name)}/replaced/${folder}`;
