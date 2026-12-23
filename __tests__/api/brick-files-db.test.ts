@@ -243,8 +243,15 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
 
-  it('leaves the uploader copy of a file somebody keeps in their list of what was shared in a nearby chat', async () => {
+  it('leaves the uploader copy of a file sent in a nearby chat, where others saw it', async () => {
     const sent = await file(brickId, people.sara.id, { chatKind: 'nearby', chatRef: 'bubble-1' });
+    expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${sent.id}`, 'DELETE'), fileParams(brickId, sent.id))).status).toBe(200);
+    expect(await prisma.botFile.count({ where: { id: sent.id } })).toBe(0);
+    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(0);
+  });
+
+  it('leaves the uploader copy of a file somebody keeps in their list of what was shared in a nearby chat', async () => {
+    const sent = await file(brickId, people.sara.id);
     const key = `listed-${tag}`;
     await prisma.nearbySharedItem.create({ data: { userId: people.omar.id, itemKey: key, kind: 'file', name: sent.name, fileId: `${sent.bucket}/${sent.fileId}`, senderName: 'sara', sentAt: new Date() } });
     expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${sent.id}`, 'DELETE'), fileParams(brickId, sent.id))).status).toBe(200);
