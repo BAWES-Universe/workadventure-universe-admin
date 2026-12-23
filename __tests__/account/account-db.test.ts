@@ -51,6 +51,7 @@ import { reserveRoom } from '@/lib/meter-allowance';
 import { GET as roomAccess } from '@/app/api/room/access/route';
 import { GET as bootstrap } from '@/app/api/admin/bootstrap/route';
 import { GET as myAccount } from '@/app/api/me/account/route';
+import { POST as askToLeave } from '@/app/api/me/account/deletion/route';
 import { GET as stuck, PATCH as unstick } from '@/app/api/admin/account-deletions/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -257,6 +258,22 @@ run('a person’s data file and account deletion', () => {
     expect(await sharedThings(s.leaver.id)).toEqual([{ id: s.solo.universe.id, kind: 'universe', name: s.solo.universe.name, people: 1 }]);
     expect(await requestDeletion(s.leaver.id, 'erase')).toMatchObject({ ok: false });
     expect(await prisma.accountDeletion.findUnique({ where: { userId: s.leaver.id } })).toBeNull();
+  });
+
+  it('keeps an administrator’s account until its email is off the list', async () => {
+    const s = await seed();
+    const before = process.env.SUPER_ADMINS;
+    process.env.SUPER_ADMINS = s.email.toUpperCase();
+    try {
+      const { sessionId } = await sessionStore.createSession({ userId: s.leaver.id, uuid: s.leaver.uuid, email: s.email, name: null, tags: [] });
+      const answer = await askToLeave(new NextRequest('http://localhost:3333/api/me/account/deletion', { method: 'POST', headers: { authorization: `Bearer ${sessionId}` }, body: JSON.stringify({ proof: 'p', messages: 'keep' }) }));
+      expect(answer.status).toBe(409);
+      expect((await answer.json()).code).toBe('administrator');
+      expect(await prisma.accountDeletion.count({ where: { userId: s.leaver.id } })).toBe(0);
+    } finally {
+      if (before === undefined) delete process.env.SUPER_ADMINS;
+      else process.env.SUPER_ADMINS = before;
+    }
   });
 
   it('switches their things off while they wait, and back on with "Keep my account"', async () => {
