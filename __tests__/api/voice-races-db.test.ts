@@ -8,7 +8,8 @@
 import { randomUUID } from 'crypto';
 import { prisma } from '@/lib/db';
 import { setLiveVoice } from '@/lib/voice-live';
-import { retryOffMatches } from '@/lib/voice-match';
+import { retryOffMatches, saveOffMatches } from '@/lib/voice-match';
+import { updateVoiceProvider } from '@/lib/voice-providers';
 import { matchVoices, talkVoices } from '@/lib/voice-voices';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
@@ -64,6 +65,51 @@ run('Universe AI voice settings changed at the same moment (database)', () => {
     await both;
     const saved = await prisma.appSetting.findUnique({ where: { key: 'voice.livePrices' } });
     expect(saved!.value).toEqual({ 'xai:old': 'one', 'xai:talk-a': 'price of talk-a', 'xai:talk-b': 'price of talk-b' });
+  });
+
+  const speaking = async () => {
+    await prisma.voiceProvider.updateMany({ where: { id: { in: ids } }, data: { defaultSpeech: false, defaultRecognition: false } });
+    const was = await make('was', { speech: true, defaultSpeech: true, models: [{ id: 'm1', kind: 'speech' }] });
+    const next = await make('now', { speech: true, models: [{ id: 'm1', kind: 'speech' }] });
+    const going = await make('going', { speech: true });
+    const matches = { toProviderId: was.id, voices: { b1: { want: { language: 'en', gender: null, tone: [] }, voice: { voiceId: 'brooke', voiceName: 'Brooke', model: 'm1' } } } };
+    const turnOff = (after?: () => Promise<void>) =>
+      updateVoiceProvider(going.id, { enabled: false }, async (tx) => {
+        await saveOffMatches(going.id, matches, 'u-root', tx);
+        await after?.();
+      });
+    const saved = async () => (await prisma.appSetting.findUnique({ where: { key: `voice.offMatches.${going.id}` } }))?.value as { toProviderId: string; voices: unknown };
+    return { was, next, turnOff, saved };
+  };
+
+  it('waits for a move of the speaking default that is being saved, and saves the matches for the new company', async () => {
+    const { next, turnOff, saved } = await speaking();
+    let off: Promise<unknown> = Promise.resolve();
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.voiceProvider.updateMany({ where: { defaultSpeech: true }, data: { defaultSpeech: false } });
+        await tx.voiceProvider.update({ where: { id: next.id }, data: { defaultSpeech: true } });
+        off = turnOff();
+        await waitUntilBlockedOnLock(1);
+      },
+      { timeout: 15_000 },
+    );
+    await off;
+    expect(await saved()).toEqual({ toProviderId: next.id, voices: { b1: { want: { language: 'en', gender: null, tone: [] } } } });
+  });
+
+  it('holds a later move of the speaking default until the matches are saved, so it sees them', async () => {
+    const { was, next, turnOff, saved } = await speaking();
+    let move: Promise<unknown> = Promise.resolve();
+    let seen: unknown;
+    await turnOff(async () => {
+      move = updateVoiceProvider(next.id, { defaultSpeech: true }).then(async () => {
+        seen = await saved();
+      });
+      await waitUntilBlockedOnLock(1);
+    });
+    await move;
+    expect(seen).toMatchObject({ toProviderId: was.id });
   });
 
   it('asks for an unreadable voice list once, however many Bricks ask at the same moment', async () => {

@@ -201,6 +201,73 @@ describe('a speaking Brick whose voice company is off', () => {
   });
 });
 
+describe('a Brick in text while its company is off', () => {
+  const edited = { ...PROFILE, expression: 'expressive', words: 'above' };
+  const row = (id: string) => providers.find((p) => p.id === id)!;
+  const changesAndGoesBack = async (profile: unknown = edited) => {
+    expect(await speaks()).toBe('text');
+    expect((await change(profile)).status).toBe(200);
+    expect(bot.voiceRevision).toBe(2);
+    expect((await goBack(1)).status).toBe(200);
+    expect(bot.voiceRevision).toBe(1);
+  };
+
+  it('can be edited when its match is “answer in text”', async () => {
+    await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': null } } });
+    await changesAndGoesBack();
+  });
+
+  it('can be edited when Universe AI has no starting voice', async () => {
+    Object.assign(row('cart'), { defaultVoiceId: null, defaultVoiceName: null });
+    row('eleven').enabled = false;
+    await changesAndGoesBack();
+  });
+
+  it('can be edited when Universe AI has no usable default', async () => {
+    row('cart').apiKeyEncrypted = null;
+    row('eleven').enabled = false;
+    await changesAndGoesBack();
+  });
+
+  it('can be edited when its listening company is off and there is no default to listen with', async () => {
+    const own = { ...PROFILE, recognition: { providerId: 'other-ears', model: 'r' }, speech: speech('cart', 'ronald') };
+    providers.push(provider({ id: 'other-ears', recognition: true, speech: false, enabled: false, models: [{ id: 'r', kind: 'recognition' }] }));
+    revisions[0].profile = own;
+    row('ears').defaultRecognition = false;
+    await changesAndGoesBack({ ...own, expression: 'expressive' });
+  });
+
+  it('still can’t newly pick a company that is off, or another voice of this one', async () => {
+    row('eleven').enabled = false;
+    row('third').enabled = false;
+    row('cart').defaultSpeech = false;
+    for (const picked of [speech('third', 'ivy'), speech('eleven', 'george')]) {
+      expect((await change({ ...PROFILE, speech: picked })).status).toBe(409);
+    }
+    expect(bot.voiceRevision).toBe(1);
+  });
+});
+
+describe('another model of a company that is off', () => {
+  it('is a new pick for speaking, so it isn’t published unchecked', async () => {
+    await patch('eleven', { enabled: false });
+    const response = await change({ ...PROFILE, speech: { ...PROFILE.speech, model: 'no-such-model' } });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: 'ElevenLabs is off' });
+    expect(bot.voiceRevision).toBe(1);
+  });
+
+  it('is a new pick for listening too, with something to borrow or nothing', async () => {
+    providers.push(provider({ id: 'other-ears', recognition: true, speech: false, enabled: false, models: [{ id: 'r', kind: 'recognition' }] }));
+    revisions[0].profile = { ...PROFILE, recognition: { providerId: 'other-ears', model: 'r' } };
+    const bad = { ...PROFILE, recognition: { providerId: 'other-ears', model: 'no-such-model' } };
+    expect((await change(bad)).status).toBe(409);
+    providers.find((p) => p.id === 'ears')!.defaultRecognition = false;
+    expect((await change(bad)).status).toBe(409);
+    expect(bot.voiceRevision).toBe(1);
+  });
+});
+
 describe('the new company’s voices can’t be read', () => {
   it('decides nothing: the Brick borrows the starting voice, and is matched once the list can be read', async () => {
     unreadable.add('cart');
@@ -325,6 +392,28 @@ describe('the voices of the company going off can’t be read', () => {
     revisions[0].profile = { ...PROFILE, language: { mode: 'fixed', code: 'en' } };
     await patch('eleven', { enabled: false });
     expect(await speaks()).toBe('cart:ronald');
+  });
+});
+
+describe('Universe AI moves its speaking company while a company is being turned off', () => {
+  const movesWhileListsAreRead = () => {
+    let moved = false;
+    listed.mockImplementation(async (id: string) => {
+      if (id === 'cart' && !moved) {
+        moved = true;
+        expect((await patch('third', { defaultSpeech: true })).status).toBe(200);
+      }
+      return LISTS[id];
+    });
+  };
+
+  it('doesn’t leave the matches naming the old one: the Brick speaks, and is matched on the new one', async () => {
+    movesWhileListsAreRead();
+    expect((await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': 'ronald' } } })).status).toBe(200);
+    expect((settings.get('voice.offMatches.eleven') as Row).toProviderId).toBe('third');
+    expect(await speaks()).toBe('third:ivy');
+    await settle();
+    expect(await speaks()).toBe('third:wanda');
   });
 });
 

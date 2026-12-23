@@ -4,8 +4,8 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { VoiceProviderRefused, deleteVoiceProvider, updateVoiceProvider, updateVoiceProviderSchema, voiceProviderView } from '@/lib/voice-providers';
 import { forgetDiscovery } from '@/lib/voice-discovery';
-import { offMatchesToSave, refreshOffMatches } from '@/lib/voice-match';
-import { forgetOffMatches, writeOffMatches } from '@/lib/voice-off-matches';
+import { offMatchesToSave, refreshOffMatches, saveOffMatches } from '@/lib/voice-match';
+import { forgetOffMatches } from '@/lib/voice-off-matches';
 
 export const runtime = 'nodejs';
 
@@ -57,7 +57,7 @@ export async function PATCH(request: NextRequest, { params }: Context) {
     // change itself, so a late Enable never drops a newer Disable's matches
     const matches = parsed.data.enabled === false ? await offMatchesToSave(id, parsed.data.voiceMatches) : null;
     const saved = await updateVoiceProvider(id, parsed.data, async (tx) => {
-      if (matches) await writeOffMatches(id, matches, user.id, tx);
+      if (matches) await saveOffMatches(id, matches, user.id, tx);
       if (parsed.data.enabled === true) await forgetOffMatches(id, tx);
     });
     // Universe AI speaks with another company now: the Bricks of the ones that are off are matched on it. The change is saved

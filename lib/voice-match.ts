@@ -67,6 +67,14 @@ async function targetFor(providerId: string, db: Prisma.TransactionClient = pris
   return row && row.id !== providerId && providerReady(row) && readModels(row.models).some((model) => model.kind === 'speech') ? row : null;
 }
 
+/** targetFor with Universe AI's speaking default held until `tx` commits, so a move of it waits and then sees what `tx` saved. */
+async function heldTarget(providerId: string, tx: Prisma.TransactionClient): Promise<VoiceProvider | null> {
+  const hold = () => tx.$queryRaw<unknown[]>`SELECT "id" FROM "voice_providers" WHERE "owner_id" IS NULL AND "default_speech" FOR SHARE`;
+  // Nothing held: the default moved while this waited for it, and that statement sees neither row. Ask again
+  if ((await hold())?.length === 0) await hold();
+  return targetFor(providerId, tx);
+}
+
 interface BrickOnIt {
   botId: string;
   name: string;
@@ -176,7 +184,7 @@ const stored = (voice: MatchVoice | undefined | null) => (voice ? { voiceId: voi
  * picks over them (those made for another company than the one they borrow now are left out). When the new company's voices
  * can't be read, only a pick of text is decided: the rest is left for later. So is a Brick with no pick whose own voice
  * couldn't be read and has no fixed language. Null when there is nothing to save. The caller saves it while it holds the
- * provider (writeOffMatches).
+ * provider (saveOffMatches).
  */
 export async function offMatchesToSave(providerId: string, picks: Picks | undefined): Promise<OffMatches | null> {
   const row = await prisma.voiceProvider.findUnique({ where: { id: providerId } });
@@ -208,6 +216,18 @@ export async function offMatchesToSave(providerId: string, picks: Picks | undefi
 }
 
 /**
+ * Saves what offMatchesToSave gave, in the transaction that turns the company off. Universe AI's speaking company may have moved
+ * while the voice lists were read: those voices and picks then belong to the wrong one, so nothing is decided for the new one.
+ * The Bricks borrow its starting voice and are matched on it from their next turn.
+ */
+export async function saveOffMatches(providerId: string, matches: OffMatches, userId: string, tx: Prisma.TransactionClient): Promise<void> {
+  const to = await heldTarget(providerId, tx);
+  const moved = to !== null && to.id !== matches.toProviderId;
+  const undecided = () => Object.fromEntries(Object.entries(matches.voices).map(([botId, { want, oldVoiceId }]) => [botId, { want, ...(oldVoiceId !== undefined ? { oldVoiceId } : {}) }]));
+  await writeOffMatches(providerId, moved ? { toProviderId: to.id, voices: undecided() } : matches, userId, tx);
+}
+
+/**
  * Matches an off company's Bricks on `to`, from what their own voices were like. Moved to another company, every Brick is
  * matched anew; on the same one, only those with nothing decided. A list that can't be read decides nothing, so those Bricks
  * borrow the starting voice until it can be. That goes for the off company's own list too, while a Brick's voice is still to
@@ -219,7 +239,7 @@ async function matchAgain(providerId: string, to: VoiceProvider, userId: string 
   await withProviderHeld(providerId, async (tx, provider) => {
     const saved = await readOffMatches(providerId, tx);
     // Turned on again, or Universe AI moved on once more (that change matches again itself)
-    if (!saved || !provider || provider.enabled || (await targetFor(providerId, tx))?.id !== to.id) return;
+    if (!saved || !provider || provider.enabled || (await heldTarget(providerId, tx))?.id !== to.id) return;
     const moved = saved.toProviderId !== to.id;
     const open = Object.entries(saved.voices)
       .filter(([, entry]) => moved || entry.voice === undefined)

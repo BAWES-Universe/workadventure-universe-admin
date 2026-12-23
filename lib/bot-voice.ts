@@ -147,9 +147,11 @@ export function borrowUniverseAi(profile: VoiceProfile, providers: Map<string, V
   return recognition === profile.recognition && speech === profile.speech ? profile : { ...profile, recognition, speech };
 }
 
-/** The first reason a finished profile can't be used with the providers as they are now, or null. */
-export function profileProblem(profile: VoiceProfile, providers: Map<string, VoiceProvider>, lent: Lends = new Map()): string | null {
-  for (const part of ['recognition', 'speech'] as const) {
+const BOTH_PARTS = ['recognition', 'speech'] as const;
+
+/** The first reason a finished profile can't be used with the providers as they are now, or null. `parts` are the ones checked. */
+export function profileProblem(profile: VoiceProfile, providers: Map<string, VoiceProvider>, lent: Lends = new Map(), parts: readonly (typeof BOTH_PARTS)[number][] = BOTH_PARTS): string | null {
+  for (const part of parts) {
     const choice = profile[part];
     const provider = providers.get(choice.providerId);
     const job = part === 'recognition' ? 'listening' : 'speaking';
@@ -392,9 +394,10 @@ function asStored<T extends { aloud?: VoiceProfile['aloud']; words?: VoiceProfil
 
 /**
  * The first reason a profile can't become the one the Brick speaks with, or null. A part its live revision already names (the
- * same company, and for speaking the same voice) on a company a super admin has turned off is held to what the Brick speaks
- * with meanwhile (borrowUniverseAi, with its matched voice), so its other settings can still be changed. A part picked anew is
- * held to the company it names.
+ * same company and model, and for speaking the same voice) on a company a super admin has turned off is held to what the Brick
+ * speaks with meanwhile (borrowUniverseAi, with its matched voice), so its other settings can still be changed. When there is
+ * nothing to borrow (its match is text, or Universe AI has no usable default or starting voice) that part isn't checked: the
+ * Brick goes on answering in text. A part picked anew is held to the company it names.
  */
 async function goingLiveProblem(botId: string, profile: VoiceProfile, providers: Map<string, VoiceProvider>, lent: Lends): Promise<string | null> {
   const followed = followUniverseAi(profile, providers);
@@ -402,13 +405,18 @@ async function goingLiveProblem(botId: string, profile: VoiceProfile, providers:
   const revision = bot?.voiceRevision != null ? await prisma.botVoiceRevision.findUnique({ where: { botId_number: { botId, number: bot.voiceRevision } } }) : null;
   const live = revision ? voiceProfileSchema.safeParse(revision.profile) : null;
   if (!live?.success) return profileProblem(followed, providers, lent);
-  const sameListening = live.data.recognition.providerId === profile.recognition.providerId;
-  const sameSpeaking = live.data.speech.providerId === profile.speech.providerId && live.data.speech.voiceId === profile.speech.voiceId;
+  const sameListening = live.data.recognition.providerId === profile.recognition.providerId && live.data.recognition.model === profile.recognition.model;
+  const sameSpeaking = live.data.speech.providerId === profile.speech.providerId && live.data.speech.model === profile.speech.model && live.data.speech.voiceId === profile.speech.voiceId;
   const speaker = providers.get(profile.speech.providerId);
   const match = sameSpeaking && speaker && speaker.ownerId === null && !speaker.enabled ? await offMatchFor(speaker.id, botId) : undefined;
   const meanwhile = borrowUniverseAi(followed, providers, match);
   const checked = { ...followed, ...(sameListening ? { recognition: meanwhile.recognition } : {}), ...(sameSpeaking ? { speech: meanwhile.speech } : {}) };
-  return profileProblem(checked, providers, lent);
+  const unchanged = { recognition: sameListening, speech: sameSpeaking };
+  const staysInText = (part: 'recognition' | 'speech') => {
+    const row = providers.get(followed[part].providerId);
+    return unchanged[part] && row?.ownerId === null && !row.enabled && meanwhile[part] === followed[part];
+  };
+  return profileProblem(checked, providers, lent, BOTH_PARTS.filter((part) => !staysInText(part)));
 }
 
 /** Saves the draft in place of the one there. It only has to be well formed: finishing it is for publishing. */
