@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { fileIdsInRows, fileRowsWithCopy, listedFileIds } from '@/lib/brick-files';
-import { lockPeople } from '@/lib/bot-memory-person';
+import { FORGET_DONE_KEPT_MS, lockPeople } from '@/lib/bot-memory-person';
 import { isEmailId, nameForBotServer, storedPlayerId, type BotServerAsker } from './player-id';
 
 /**
@@ -172,9 +172,6 @@ export interface Forgetting {
  * cannot lose it.
  */
 export const FORGET_GRACE_MS = 60_000;
-
-/** How long a reported Forget is remembered: far longer than any save takes to be written. */
-const FORGET_DONE_KEPT_MS = 60 * 60 * 1000;
 
 /** The notes of reported Forgets that have had their time go: run by a timer (lib/forget-notes-sweep.ts), never inside a report. */
 export async function sweepForgetNotes(now: Date = new Date()): Promise<number> {

@@ -102,12 +102,16 @@ export async function lockPeople(tx: MemoryTx, botId: string, userUuids: string[
   }
 }
 
+/** How long a reported Forget is noted (lib/forget-notes-sweep.ts). A save may only be written while every note that could stop it is still kept. */
+export const FORGET_DONE_KEPT_MS = 60 * 60 * 1000;
+
 /**
  * One rule for what is written to a person's memory row: the save and every Forget run under the same lock, and a save
  * takes out what was forgotten as it is when it writes, not as it was when the save began. Whatever a Forget wrote before
  * the lock was given is read here; whatever comes after waits until the save is written, and then takes it out.
  * `since` is when the save arrived: a whole Forget the bot server has reported since then holds too, as the save was made
- * from what it held before it dropped the person.
+ * from what it held before it dropped the person. A save that has waited half as long as those notes are kept is not
+ * written at all: the note that would stop it may be gone.
  */
 export async function saveMemoryRow<T>(botId: string, userUuid: string, memories: unknown, write: (tx: MemoryTx, memories: unknown) => Promise<T>, named?: unknown, since?: Date): Promise<T | null | false> {
   return prisma.$transaction(async (tx) => {
@@ -128,6 +132,8 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
     }
     if (waiting) return false;
     if (since && (await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }))) return false;
+    // Looked at after the notes were read, so none of this save's could have been dropped before that read
+    if (since && Date.now() - since.getTime() >= FORGET_DONE_KEPT_MS / 2) return false;
     const rows = memories ? await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } }) : [];
     const keys: ForgottenKey[] = rows.map(({ itemKey, createdAt }) => ({ itemKey, createdAt }));
     return write(tx, keys.length > 0 ? withoutForgotten(memories, keys) : memories);

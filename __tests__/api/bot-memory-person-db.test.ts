@@ -492,6 +492,19 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await rows(melodyId, people.sara.uuid)).toBeNull();
   });
 
+  it('writes nothing from a save held up so long that the note of a Forget may be gone', async () => {
+    const write = jest.fn(async () => 'written');
+    const arrived = new Date(Date.now() - 61 * 60 * 1000);
+    // The Forget was reported after the save arrived, and its note has had its hour since
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
+    await acknowledgeForgets(melodyId, [forget.id]);
+    await sweepForgetNotes(new Date(Date.now() + 61 * 60 * 1000));
+    expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, undefined, arrived)).toBe(false);
+    expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, undefined, new Date(Date.now() - 31 * 60 * 1000))).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, undefined, new Date(Date.now() - 29 * 60 * 1000))).toBe('written');
+  });
+
   it('drops the note of a reported Forget after an hour, with no later report', async () => {
     const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
     await acknowledgeForgets(melodyId, [forget.id]);
