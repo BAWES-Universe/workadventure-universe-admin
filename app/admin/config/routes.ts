@@ -45,6 +45,7 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/rooms/[id]/visitors', title: 'Visitors', parent: '/admin/rooms/[id]' },
   { pattern: '/admin/stars', title: 'Stars', parent: '/admin/you' },
   { pattern: '/admin/memberships', title: 'Memberships', parent: '/admin/you' },
+  { pattern: '/admin/invitations/email', title: 'Invitation', parent: '/admin/you' },
   { pattern: '/admin/invitations/[id]', title: 'Invitation', parent: '/admin/you' },
 
   // Space: explore
@@ -94,6 +95,7 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/ai-providers', title: 'Universe AI', parent: '/admin' },
   // The one-time setup of Universe's GitHub App (game #2041): a super admin opens it once and presses Create on GitHub
   { pattern: '/admin/github-app', title: 'GitHub for Universe', parent: '/admin' },
+  { pattern: '/admin/invitation-emails', title: 'Invitation emails', parent: '/admin' },
   { pattern: '/admin/ai-providers/new', title: 'New provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/usage', title: 'AI usage', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/grants', title: 'Grants', parent: '/admin/ai-providers' },

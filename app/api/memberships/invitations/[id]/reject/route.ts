@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
+import { declineOpened } from '@/lib/email-invitee';
 
 // POST /api/memberships/invitations/[id]/reject - Reject invitation
 export async function POST(
@@ -21,7 +22,7 @@ export async function POST(
     });
 
     if (!invitation) {
-      return NextResponse.json({ error: 'Invitation not found' }, { status: 404 });
+      return (await declineOpened(id, sessionUser.id)) ?? NextResponse.json({ error: 'Invitation not found' }, { status: 404 });
     }
 
     // Check if invitation belongs to current user

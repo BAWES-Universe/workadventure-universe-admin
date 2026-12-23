@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
+import { openedInvitation } from '@/lib/email-invitee';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 
@@ -58,6 +59,27 @@ async function membersByRank(worldId: string, ownerId: string) {
     }));
 }
 
+/** What an invitation says about its world. */
+const WORLD_SELECT = {
+  id: true,
+  name: true,
+  slug: true,
+  description: true,
+  isPublic: true,
+  thumbnailUrl: true,
+  universe: { select: { id: true, name: true, slug: true, ownerId: true } },
+  _count: { select: { rooms: true, members: true } },
+  rooms: { select: { slug: true, name: true }, orderBy: { createdAt: 'asc' }, take: 1 },
+} as const;
+
+/** An invitation opened from an email, in the same shape. */
+async function fromEmail(id: string, userId: string) {
+  const invitation = await openedInvitation(id, userId);
+  if (!invitation) return null;
+  const world = await prisma.world.findUnique({ where: { id: invitation.worldId }, select: WORLD_SELECT });
+  return world ? { ...invitation, world } : null;
+}
+
 /**
  * GET /api/memberships/invitations/[id] - One invitation, for the person it was sent to.
  *
@@ -73,7 +95,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     }
 
     const { id } = await params;
-    const invitation = await prisma.membershipInvitation.findUnique({
+    const found = await prisma.membershipInvitation.findUnique({
       where: { id },
       select: {
         id: true,
@@ -84,21 +106,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         invitedAt: true,
         respondedAt: true,
         invitedBy: { select: { id: true, name: true } },
-        world: {
-          select: {
-            id: true,
-            name: true,
-            slug: true,
-            description: true,
-            isPublic: true,
-            thumbnailUrl: true,
-            universe: { select: { id: true, name: true, slug: true, ownerId: true } },
-            _count: { select: { rooms: true, members: true } },
-            rooms: { select: { slug: true, name: true }, orderBy: { createdAt: 'asc' }, take: 1 },
-          },
-        },
+        world: { select: WORLD_SELECT },
       },
     });
+    const invitation = found ?? (await fromEmail(id, sessionUser.id));
 
     if (!invitation || invitation.invitedUserId !== sessionUser.id) {
       return NextResponse.json({ error: 'Invitation not found' }, { status: 404 });

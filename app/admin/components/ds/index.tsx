@@ -239,7 +239,8 @@ export function EntityRow({
   testId,
   chevron,
 }: {
-  href: string;
+  /** Left out for a row that opens nothing (an invitation to an email address): a plain name, no arrow. */
+  href?: string;
   kind: Kind;
   /** The row opens a page inside Orbit (not another place): it ends in a chevron, not the arrow that leaves. */
   chevron?: boolean;
@@ -259,6 +260,13 @@ export function EntityRow({
   trailing?: ReactNode;
   testId?: string;
 }) {
+  const name = href ? (
+    <Link href={href} className={styles.stretched}>
+      <strong>{title}</strong>
+    </Link>
+  ) : (
+    <strong className="break-all">{title}</strong>
+  );
   return (
     <div
       className={cn(styles.row, 'orbit-kind-wash')}
@@ -272,22 +280,16 @@ export function EntityRow({
         {!leading && CLEAN.has(kind) ? (
           <div className={styles.titleLine}>
             <NameGlyph kind={kind} />
-            <Link href={href} className={styles.stretched}>
-              <strong>{title}</strong>
-            </Link>
+            {name}
             {titleAside}
           </div>
         ) : titleAside ? (
           <div className={styles.titleLine}>
-            <Link href={href} className={styles.stretched}>
-              <strong>{title}</strong>
-            </Link>
+            {name}
             {titleAside}
           </div>
         ) : (
-          <Link href={href} className={styles.stretched}>
-            <strong>{title}</strong>
-          </Link>
+          name
         )}
         {context}
         {meta}
@@ -295,7 +297,7 @@ export function EntityRow({
       {aside && <div className={styles.aside}>{aside}</div>}
       {trailing ? (
         <div className={styles.trailing}>{trailing}</div>
-      ) : chevron ? (
+      ) : !href ? null : chevron ? (
         <ChevronRight className={styles.arrow} size={18} aria-hidden="true" />
       ) : (
         <ArrowUpRight className={styles.arrow} size={16} aria-hidden="true" />

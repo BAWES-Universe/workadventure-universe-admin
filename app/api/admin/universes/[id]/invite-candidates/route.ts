@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { canSend, getEmailSettings } from '@/lib/email-settings';
 import { FriendsError, listFriends, searchPeople, SEARCH_MAX_LENGTH, SEARCH_MIN_LENGTH } from '@/lib/friends';
 import { worldsAllowing } from '@/lib/role-access';
 import { NOT_SYSTEM_USER } from '@/lib/system-user';
@@ -132,8 +133,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         lastVisitedAt: lastVisit.get(account.id)?.toISOString() ?? visitedBy.get(account.id)?.accessedAt.toISOString() ?? null,
       }));
 
-    const withFaces = await withWokas([...visitors, ...friends, ...results]);
+    const [withFaces, settings] = await Promise.all([withWokas([...visitors, ...friends, ...results]), getEmailSettings()]);
     return NextResponse.json({
+      // Set when an email address can be invited too (there is something to send with)
+      byEmail: canSend(settings) ? { expiryDays: settings.expiryDays } : null,
       visitors: withFaces.slice(0, visitors.length),
       friends: withFaces.slice(visitors.length, visitors.length + friends.length),
       results: withFaces.slice(visitors.length + friends.length),

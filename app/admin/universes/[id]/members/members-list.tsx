@@ -14,6 +14,7 @@ import { WokaAvatar } from '../../../components/profile-card';
 import InviteSheet from '../../../components/invite-sheet';
 import { RoleSummaryPills, useJson, useUniverseBasics, useUniverseRoles, useWorldNames, type UniverseRole } from '../../../components/universe-people';
 import { SearchBox } from '../../../discover/discover-ui';
+import EmailInvitationRows, { type EmailInvitation } from './email-invitation-rows';
 
 interface Member {
   userId: string;
@@ -92,7 +93,7 @@ export function UniverseMembersPage() {
   const [visible, setVisible] = useState(FIRST);
   const [attempt, setAttempt] = useState(0);
   const [inviting, setInviting] = useState(false);
-  const [invitations, setInvitations] = useState<{ list: Invitation[]; total: number; nextCursor: string | null } | null>(null);
+  const [invitations, setInvitations] = useState<{ list: Invitation[]; emails: EmailInvitation[]; total: number; nextCursor: string | null } | null>(null);
   const [moreInvitations, setMoreInvitations] = useState<'idle' | 'busy'>('idle');
   const [cancelling, setCancelling] = useState<string | null>(null);
 
@@ -141,7 +142,7 @@ export function UniverseMembersPage() {
         if (!response.ok) return;
         const body = await response.json();
         const list: Invitation[] = body.invitations ?? [];
-        setInvitations({ list, total: typeof body.total === 'number' ? body.total : list.length, nextCursor: body.nextCursor ?? null });
+        setInvitations({ list, emails: body.emailInvitations ?? [], total: typeof body.total === 'number' ? body.total : list.length, nextCursor: body.nextCursor ?? null });
       })
       .catch(() => {});
   }, [id]);
@@ -181,7 +182,7 @@ export function UniverseMembersPage() {
       setInvitations((now) => {
         if (!now) return now;
         const seen = new Set(now.list.map((invitation) => invitation.id));
-        return { list: [...now.list, ...next.filter((invitation) => !seen.has(invitation.id))], total: typeof body.total === 'number' ? body.total : now.total, nextCursor: body.nextCursor ?? null };
+        return { emails: now.emails, list: [...now.list, ...next.filter((invitation) => !seen.has(invitation.id))], total: typeof body.total === 'number' ? body.total : now.total, nextCursor: body.nextCursor ?? null };
       });
     } catch {
       addToast({ description: 'Couldn’t load more invitations. Try again.', variant: 'error' });
@@ -336,10 +337,11 @@ export function UniverseMembersPage() {
         </div>
       )}
 
-      {invitations && (invitations.list.length > 0 || invitations.nextCursor !== null) && (
+      {invitations && (invitations.list.length > 0 || invitations.emails.length > 0 || invitations.nextCursor !== null) && (
         <section className="grid min-w-0 gap-2" aria-labelledby="pending-invitations">
-          <SectionHeader id="pending-invitations" title="Pending invitations" count={invitations.total} />
+          <SectionHeader id="pending-invitations" title="Pending invitations" count={invitations.total + invitations.emails.length} />
           <div className="grid min-w-0 gap-0.5">
+            <EmailInvitationRows universeId={id} invitations={invitations.emails} rolesById={rolesById} worldNames={worldNames} onChange={loadInvitations} />
             {invitations.list.map((invitation) => {
               const name = invitation.name || 'Someone';
               const held = invitation.roleIds

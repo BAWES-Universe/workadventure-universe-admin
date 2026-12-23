@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
+import { waitingFor } from '@/lib/email-invitations';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { countOpenNotices } from '@/lib/notices';
@@ -26,11 +27,12 @@ export async function GET(request: NextRequest) {
 
   try {
     await dropOrphanedToolSignInNotices(user.id);
-    const [pending, dismissed, notices] = await Promise.all([
+    const [pending, opened, dismissed, notices] = await Promise.all([
       prisma.membershipInvitation.findMany({
         where: { invitedUserId: user.id, status: 'pending' },
         select: { id: true },
       }),
+      prisma.emailInvitation.findMany({ where: waitingFor(user.id), select: { id: true } }),
       prisma.userPreference.findUnique({
         where: { userId_key: { userId: user.id, key: INVITATIONS_DISMISSED_KEY } },
         select: { value: true },
@@ -38,7 +40,7 @@ export async function GET(request: NextRequest) {
       countOpenNotices(user.id),
     ]);
     const dismissedIds = new Set(dismissedInvitationIds(dismissed?.value));
-    const invitations = pending.filter((invitation) => !dismissedIds.has(invitation.id)).length;
+    const invitations = [...pending, ...opened].filter((invitation) => !dismissedIds.has(invitation.id)).length;
     return respond(request, { count: invitations + notices, invitations });
   } catch (error) {
     console.error('[Attention] Count failed:', error);

@@ -1,0 +1,78 @@
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { authenticatedFetch } from '@/lib/client-auth';
+import { EmptyCard, LoadError, LoadingRows } from '../../components/ds';
+
+type State =
+  | { state: 'opening' }
+  | { state: 'error' }
+  | { state: 'none' }
+  | { state: 'gone' }
+  | { state: 'expired' }
+  | { state: 'other_address'; email: string; signedInAs: string | null };
+
+/**
+ * Where the game lands someone who pressed View invitation in an email: ties the invitation to them, then shows it on
+ * the usual invitation page. The link's token arrives after the #, so it is not part of the page's address on a server.
+ */
+export default function OpenEmailInvitationPage() {
+  const router = useRouter();
+  const [load, setLoad] = useState<State>({ state: 'opening' });
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function open(): Promise<State | null> {
+      const token = new URLSearchParams(window.location.hash.slice(1)).get('t');
+      if (!token) return { state: 'none' };
+      const response = await authenticatedFetch('/api/memberships/email-invitations/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (cancelled) return null;
+      if (response.ok && typeof body.id === 'string') {
+        router.replace(`/admin/invitations/${body.id}`);
+        return null;
+      }
+      if (body.why === 'other_address') return { state: 'other_address', email: body.email, signedInAs: body.signedInAs ?? null };
+      if (body.why === 'expired' || body.why === 'gone') return { state: body.why };
+      return { state: 'error' };
+    }
+    open()
+      .then((next) => {
+        if (!cancelled && next) setLoad(next);
+      })
+      .catch(() => {
+        if (!cancelled) setLoad({ state: 'error' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [router, attempt]);
+
+  const retry = useCallback(() => {
+    setLoad({ state: 'opening' });
+    setAttempt((value) => value + 1);
+  }, []);
+
+  if (load.state === 'opening') return <LoadingRows label="the invitation" rows={3} />;
+  if (load.state === 'error') return <LoadError label="this invitation" retry={retry} />;
+
+  const card =
+    load.state === 'other_address'
+      ? {
+          title: 'This invitation is for another address',
+          text: `It was sent to ${load.email}${load.signedInAs ? `, and you’re signed in as ${load.signedInAs}` : ''}. Log out of Universe, sign in or sign up with ${load.email}, then press View invitation in the email again.`,
+        }
+      : load.state === 'expired'
+        ? { title: 'This invitation has expired', text: 'Ask the person who invited you to send it again.' }
+        : load.state === 'gone'
+          ? { title: 'This link no longer works', text: 'The invitation was withdrawn, answered or sent again. Use the newest email.' }
+          : { title: 'Open the link from your email', text: 'Press View invitation in the invitation email.' };
+
+  return <EmptyCard kind="world" title={card.title} text={card.text} href="/admin" action="Go to Orbit" testId={`email-invitation-${load.state}`} />;
+}

@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { EVERYONE_KEY, MEMBER_KEY, coversWorld } from '@/lib/roles';
-import { allows, invitationReach, isAdministratorRole, ranksAbove, reachOf, worldsAllowing } from '@/lib/role-access';
+import { coversWorld } from '@/lib/roles';
+import { inviteRefusal } from '@/lib/invite-grant';
+import { allows, invitationReach, reachOf, worldsAllowing, type Access } from '@/lib/role-access';
 import { SYSTEM_USER_EMAIL } from '@/lib/system-user';
 import { withWokas } from '@/lib/woka-avatar';
-import { badRequest, checkScope, failed, needs, scopeSchema, seesHiddenRoles, universeContext } from '@/lib/universe-route';
+import { badRequest, failed, scopeSchema, seesHiddenRoles, universeContext } from '@/lib/universe-route';
 import { notifyInvitation } from '@/lib/push-messages';
 
 const inviteSchema = z.object({
@@ -26,20 +27,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const data = inviteSchema.parse(await request.json());
     const { worlds } = data;
-    const invalid = checkScope(worlds, access.worldIds);
-    if (invalid) return badRequest(invalid);
-    if (access.worldIds.length === 0) return badRequest('This universe has no worlds yet');
-    if (!allows(access, 'INVITE_AND_REMOVE', reachOf(worlds))) return needs('Invite and remove people in every world picked');
-
     const roleIds = [...new Set(data.roleIds)];
-    const roles = await prisma.role.findMany({ where: { universeId: id, id: { in: roleIds } } });
-    if (roles.length !== roleIds.length) return badRequest('A role is not in this universe');
-    for (const role of roles) {
-      if (role.key === MEMBER_KEY || role.key === EVERYONE_KEY) return badRequest('Everyone who joins is a Member');
-      if (!ranksAbove(access, role)) return needs(`a role above ${role.name}`);
-      if (isAdministratorRole(role) && !worlds.allWorlds) return badRequest('Administrator works in every world');
-    }
-    if (roles.length > 0 && !allows(access, 'GIVE_ROLES', reachOf(worlds))) return needs('Give roles in every world picked');
+    const refusal = await inviteRefusal(prisma, id, access, roleIds, worlds);
+    if (refusal) return NextResponse.json({ error: refusal.error }, { status: refusal.status });
 
     const invitee = await prisma.user.findUnique({ where: { id: data.userId }, select: { id: true, email: true } });
     if (!invitee || invitee.email === SYSTEM_USER_EMAIL) return NextResponse.json({ error: 'User not found' }, { status: 404 });
@@ -104,6 +94,37 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   }
 }
 
+/** An expired email invitation stays listed this long, so it can be sent again. */
+const EXPIRED_SHOWN_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** The universe's waiting email invitations. Whether an address has an account, or opened its link, is never said. */
+async function emailInvitationRows(universeId: string, access: Access, seesHidden: boolean) {
+  const now = new Date();
+  const rows = await prisma.emailInvitation.findMany({
+    where: { universeId, status: 'pending', expiresAt: { gt: new Date(now.getTime() - EXPIRED_SHOWN_MS) } },
+    include: { invitedBy: { select: { id: true, name: true } } },
+    orderBy: [{ sentAt: 'desc' }, { id: 'desc' }],
+    take: LISTED,
+  });
+  const named = [...new Set(rows.flatMap((row) => row.roleIds))];
+  const hidden =
+    seesHidden || named.length === 0
+      ? new Set<string>()
+      : new Set((await prisma.role.findMany({ where: { universeId, showBadge: false, id: { in: named } }, select: { id: true } })).map((role) => role.id));
+  return rows.map((row) => ({
+    id: row.id,
+    email: row.email,
+    invitedBy: { userId: row.invitedBy.id, name: row.invitedBy.name },
+    sentAt: row.sentAt,
+    expiresAt: row.expiresAt,
+    expired: row.expiresAt <= now,
+    deliveryFailed: !!row.deliveryFailedAt,
+    roleIds: row.roleIds.filter((roleId) => !hidden.has(roleId)),
+    worlds: { allWorlds: row.allWorlds, worldIds: row.worldIds },
+    canCancel: allows(access, 'INVITE_AND_REMOVE', reachOf(row)),
+  }));
+}
+
 /** The most invitations listed at once, newest first; the rest come with `cursor`. */
 const LISTED = 200;
 
@@ -130,7 +151,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const { access } = context;
 
     const where = worldsAllowing(access, 'INVITE_AND_REMOVE');
-    if (where !== 'all' && where.length === 0) return NextResponse.json({ invitations: [], canCancel: false, total: 0, nextCursor: null });
+    if (where !== 'all' && where.length === 0) return NextResponse.json({ invitations: [], canCancel: false, total: 0, nextCursor: null, emailInvitations: [] });
 
     const cursor = request.nextUrl.searchParams.get('cursor');
     const after = afterCursor(cursor);
@@ -186,7 +207,14 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       // The rule that cancelling uses, so the button shows only where it will work
       canCancel: allows(access, 'INVITE_AND_REMOVE', invitationReach(row)),
     }));
-    return NextResponse.json({ invitations: await withWokas(invitations), canCancel: invitations.some((invitation) => invitation.canCancel), total, nextCursor });
+    return NextResponse.json({
+      invitations: await withWokas(invitations),
+      canCancel: invitations.some((invitation) => invitation.canCancel),
+      total,
+      nextCursor,
+      // Invitations to an email address come whole with the first page
+      emailInvitations: cursor ? [] : await emailInvitationRows(id, access, seesHiddenRoles(access)),
+    });
   } catch (error) {
     return failed(error, 'list invitations');
   }
