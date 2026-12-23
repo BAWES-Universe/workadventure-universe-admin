@@ -215,7 +215,7 @@ export default function MetricsBrowsePage() {
       <PageHeader
         kind="bot"
         title="Metrics"
-        context={<span>How bots answered: speed, quality and repetition, one row per response.</span>}
+        context={<span>How Bricks answered: speed, quality and repetition, one row per response.</span>}
         stats={
           summary ? (
             <Figures>
@@ -234,8 +234,8 @@ export default function MetricsBrowsePage() {
       <FilterRow label="Filter metrics">
         <ApplyFilter
           id="botId"
-          label="Bot ID"
-          placeholder="Bot ID"
+          label="Brick ID"
+          placeholder="Brick ID"
           value={botIdInput}
           onChange={setBotIdInput}
           onApply={() => setFilters({ ...filters, botId: botIdInput, page: 1 })}
@@ -299,7 +299,7 @@ export default function MetricsBrowsePage() {
             No responses in this range.
           </p>
         ) : (
-          <EmptyCard kind="bot" title="No metrics yet." text="Metrics appear here once bots start answering players." />
+          <EmptyCard kind="bot" title="No metrics yet." text="Metrics appear here once Bricks start answering players." />
         ))
       ) : (
             <>
@@ -452,7 +452,7 @@ export default function MetricsBrowsePage() {
                           {isExpanded && (
                             <div className="space-y-2 pt-2 border-t">
                               <div>
-                                <div className="text-xs text-muted-foreground mb-1">Bot ID</div>
+                                <div className="text-xs text-muted-foreground mb-1">Brick ID</div>
                                 <AuthLink
                                   href={`/admin/bots/${response.botId}`}
                                   className="text-primary hover:underline font-mono text-xs"

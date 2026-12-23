@@ -365,7 +365,7 @@ function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
           {voices.status === 'loading' && <LoadingRows label="the voices" rows={2} />}
           {voices.status === 'failed' && (
             <p className={FIELD_HINT} role="status">
-              {voices.message} Without a voice picked, bots start with the first voice {company} lists.
+              {voices.message} Without a voice picked, Bricks start with the first voice {company} lists.
             </p>
           )}
           {voices.status === 'ready' && (
@@ -416,10 +416,10 @@ function SpeakSheet({ open, providers, onClose, onSaved }: SheetProps) {
               </div>
               {matching.length > SHOWN_VOICES && <p className={FIELD_HINT}>Showing {SHOWN_VOICES} of {matching.length.toLocaleString('en')}. Search to narrow them.</p>}
               {samples.failed && <Refused>{samples.failed}</Refused>}
-              {voiceId === null && <p className={FIELD_HINT}>No voice picked: bots start with the first voice {company} lists.</p>}
+              {voiceId === null && <p className={FIELD_HINT}>No voice picked: Bricks start with the first voice {company} lists.</p>}
               {voiceNotListed && (
                 <p className={FIELD_HINT} role="status" data-testid="voice-not-listed">
-                  {pickedModel ? modelName(pickedModel) : 'This model'} doesn’t speak the voice picked. Pick one here, or bots start with the first voice {company} lists.
+                  {pickedModel ? modelName(pickedModel) : 'This model'} doesn’t speak the voice picked. Pick one here, or Bricks start with the first voice {company} lists.
                 </p>
               )}
             </>
@@ -516,7 +516,7 @@ export function VoiceSection() {
       ) : providers.length === 0 ? (
         <div className="grid gap-3 rounded-[14px] border border-border bg-card p-4" data-testid="voice-empty">
           <strong className="text-[15px]">Universe AI has no voice yet</strong>
-          <p className="text-sm text-muted-foreground">Bots on Universe AI answer in text until it has one. Add one company that listens and one that speaks. People can still add a voice key of their own.</p>
+          <p className="text-sm text-muted-foreground">Bricks on Universe AI answer in text until it has one. Add one company that listens and one that speaks. People can still add a voice key of their own.</p>
           <Button asChild variant="outline" className="h-11 w-fit px-5">
             <Link href="/admin/ai-providers/voice/new">
               <Plus className="mr-2 h-4 w-4" />
@@ -526,14 +526,14 @@ export function VoiceSection() {
         </div>
       ) : (
         <>
-          <p className="text-sm text-muted-foreground">What bots on Universe AI listen and speak with. People with Manage bots turn voice on for each bot.</p>
+          <p className="text-sm text-muted-foreground">What Bricks on Universe AI listen and speak with. People with Manage Bricks turn voice on for each Brick.</p>
           <div className="grid gap-2">
             <DefaultRow
               testId="default-listen"
               icon={<Ear size={22} aria-hidden="true" />}
               label="Universe AI listens with"
               value={listener ? `${listener.name} · ${modelName(startingModel(listener, 'recognition') ?? { id: 'no model', kind: 'recognition' })}` : 'Nothing yet'}
-              hint={listener ? `A bot that turns voice on starts with this. Bots on ${listener.name} listen with this model too.` : 'Bots can’t turn voice on with Universe AI until a company listens for it.'}
+              hint={listener ? `A Brick that turns voice on starts with this. Bricks on ${listener.name} listen with this model too.` : 'Bricks can’t turn voice on with Universe AI until a company listens for it.'}
               disabled={loading}
               onChange={() => setSheet('listen')}
             />
@@ -544,10 +544,10 @@ export function VoiceSection() {
               value={speaker ? [speaker.defaultVoiceName ?? (speaker.defaultVoiceId ? 'A saved voice' : null), speaker.name, modelName(startingModel(speaker, 'speech') ?? { id: 'no model', kind: 'speech' })].filter(Boolean).join(' · ') : 'Nothing yet'}
               hint={
                 !speaker
-                  ? 'Bots can’t turn voice on with Universe AI until a company speaks for it.'
+                  ? 'Bricks can’t turn voice on with Universe AI until a company speaks for it.'
                   : speaker.defaultVoiceId
-                    ? `A bot that turns voice on starts with this voice. Bots on ${speaker.name} speak with this model too, in their own voices.`
-                    : `No starting voice picked: a bot that turns voice on starts with the first voice ${speaker.name} lists. Bots on ${speaker.name} speak with this model too, in their own voices.`
+                    ? `A Brick that turns voice on starts with this voice. Bricks on ${speaker.name} speak with this model too, in their own voices.`
+                    : `No starting voice picked: a Brick that turns voice on starts with the first voice ${speaker.name} lists. Bricks on ${speaker.name} speak with this model too, in their own voices.`
               }
               disabled={loading}
               onChange={() => setSheet('speak')}
