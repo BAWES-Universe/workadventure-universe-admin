@@ -842,10 +842,25 @@ describe('checkKey and checkAndRecord', () => {
       expect(await checkKey(downNow(withModel(hosted)))).toMatchObject({ ok: false, reason: 'rejected' });
     });
 
-    it('a key with no saved model is checked by its list as before', async () => {
+    it('a Working key with no saved model is checked by its list as before', async () => {
       probe.mockResolvedValue({ ok: true, models: ['m'] });
-      expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
+      expect(await checkKey(hosted)).toEqual({ ok: true });
       expect(chat).not.toHaveBeenCalled();
+    });
+
+    it('a Down key with no saved model is asked on a listed one, and is not given it as its check model', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['m'] });
+      chat.mockResolvedValue({ ok: true });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
+      expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'm', withTool: true }));
+    });
+
+    it('a Down key with no saved model stays Down while no listed model replies', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['m'] });
+      chat.mockResolvedValue({ ok: false, reason: 'credit', message: 'no credit' });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: false, reason: 'credit', message: 'no credit' });
+      chat.mockResolvedValue({ ok: false, reason: 'request', message: 'refused' });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: false, busy: true, message: 'refused' });
     });
 
     it('a failed check on a Down key keeps a better reason, but a rejection, no credit or a missing model replaces it', async () => {
@@ -870,6 +885,7 @@ describe('checkKey and checkAndRecord', () => {
 
   it('a passing check brings a Down key back', async () => {
     probe.mockResolvedValue({ ok: true, models: ['m'] });
+    chat.mockResolvedValue({ ok: true });
     await checkAndRecord(downNow(own));
     expect(clear).toHaveBeenCalledWith('owner', 'ai-key-down', 'down:key-2:');
   });
