@@ -54,7 +54,7 @@ Two volumes:
 - **A copy is good only once proven.** A database copy counts after it has been restored and every table counted.
 - **Held copies.** A source that suddenly has nothing, or far less, is reported and held. Its older good copies and
   lists stay, nothing is removed for it, and a bucket's copy only gains files. It clears when the source recovers, or
-  when an admin accepts it (`PATCH /api/admin/backups {"acceptDrops": true}`). Accepting covers what was held at that
+  when an admin accepts it (`PATCH /api/admin/backups {"acceptDrops": true}`, with `seenAt` to cover only what a page had shown). Accepting covers what was held at that
   moment only; a later fall is held again.
 - **Retention.** Old copies are removed only for sources with nothing wrong that night, never the newest good one.
 - **Schema changes.** The job gives way as soon as anything waits for a lock it holds, and tries again later.

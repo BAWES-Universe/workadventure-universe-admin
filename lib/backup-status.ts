@@ -19,7 +19,7 @@ export interface BackupSettings {
   commandMinutes: number;
 }
 
-/** When an admin last accepted that what was held really is that small now. */
+/** Up to when an admin has accepted that what was held really is that small now. */
 export type SavedBackupSettings = BackupSettings & { dropsAcceptedAt?: string };
 
 export const BACKUP_DEFAULTS: BackupSettings = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, commandMinutes: 180 };
@@ -53,6 +53,8 @@ export interface BackupItem {
   of?: string;
   /** The source suddenly has far less than before. Its older copies are kept until it recovers or is accepted. */
   held?: boolean;
+  /** For a held item: when the held copy or list was taken. A later report that carries it on keeps the same time. */
+  at?: string;
   error?: string;
 }
 
@@ -108,11 +110,15 @@ export async function getBackupSettings(): Promise<SavedBackupSettings> {
 
 export function checkBackupSettings(body: unknown, now = new Date()): { ok: true; value: Partial<SavedBackupSettings> } | { ok: false; error: string } {
   if (!isRecord(body) || Object.keys(body).length === 0) return { ok: false, error: 'Nothing to change' };
+  const { seenAt, ...changes } = body;
+  if (seenAt !== undefined && (changes.acceptDrops !== true || !isTime(seenAt))) return { ok: false, error: 'seenAt is a time, sent with acceptDrops' };
   const value: Partial<SavedBackupSettings> = {};
-  for (const [name, own] of Object.entries(body)) {
+  for (const [name, own] of Object.entries(changes)) {
     if (name === 'acceptDrops') {
       if (own !== true) return { ok: false, error: 'acceptDrops can only be true' };
-      value.dropsAcceptedAt = now.toISOString();
+      // Only what the person had seen: never later than now
+      const seen = isTime(seenAt) ? Math.min(Date.parse(seenAt), now.getTime()) : now.getTime();
+      value.dropsAcceptedAt = new Date(seen).toISOString();
       continue;
     }
     if (!Object.hasOwn(BACKUP_RANGES, name)) return { ok: false, error: `Unknown value: ${name}` };
@@ -126,7 +132,10 @@ export function checkBackupSettings(body: unknown, now = new Date()): { ok: true
 export async function saveBackupSettings(change: Partial<SavedBackupSettings>, userId: string): Promise<SavedBackupSettings> {
   return prisma.$transaction(async (tx) => {
     const row = await tx.appSetting.findUnique({ where: { key: SETTINGS_KEY } });
-    const next = { ...readSettings(row?.value), ...change };
+    const saved = readSettings(row?.value);
+    const next = { ...saved, ...change };
+    // An accept is never taken back by a page that had seen less
+    if (saved.dropsAcceptedAt && change.dropsAcceptedAt && Date.parse(saved.dropsAcceptedAt) > Date.parse(change.dropsAcceptedAt)) next.dropsAcceptedAt = saved.dropsAcceptedAt;
     const value = next as unknown as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: SETTINGS_KEY }, create: { key: SETTINGS_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     return next;
@@ -142,6 +151,7 @@ function readItem(value: unknown): BackupItem | null {
   }
   if (typeof value.of === 'string') item.of = value.of.slice(0, 20);
   if (value.held === true) item.held = true;
+  if (isTime(value.at)) item.at = value.at;
   if (typeof value.error === 'string') item.error = value.error.slice(0, 500);
   return item;
 }

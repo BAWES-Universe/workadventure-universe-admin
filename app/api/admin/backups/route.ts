@@ -28,7 +28,8 @@ export async function GET(request: NextRequest) {
 
 /**
  * PATCH /api/admin/backups { hourUtc?, keepDaily?, keepWeekly?, keepMonthly?, dropPercent?, minimumDays?, commandMinutes?,
- * acceptDrops? } - changes only the values it names. `acceptDrops: true` says that what is held now really is that small.
+ * acceptDrops? } - changes only the values it names. `acceptDrops: true` says that what is held really is that small;
+ * with `seenAt`, only what had been taken by then.
  */
 export async function PATCH(request: NextRequest) {
   const user = await getSessionUser(request);
