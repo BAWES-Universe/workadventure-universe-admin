@@ -221,9 +221,9 @@ export async function addVisitorFile(
   const id = randomUUID();
   const row = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:ip:${ipHash}`}))`);
-    // One message's worth of files in each window from one address
+    // As many files in the owner's window from one address as messages, and never less than one message can carry
     const recent = await tx.websiteFile.count({ where: { visitor: { botId: website.botId, ipHash }, createdAt: { gt: since } } });
-    if (recent >= FILES_MAX) throw new WebsiteError('Try again later.', 429, 'slow_down');
+    if (recent >= Math.max(FILES_MAX, website.perVisitorReplies)) throw new WebsiteError('Try again later.', 429, 'slow_down');
     return tx.websiteFile.create({
       data: { id, visitorId: visitor.id, name: input.name.slice(0, 255) || 'file', type: (input.type || 'application/octet-stream').slice(0, 255), size: input.bytes.byteLength, createdAt: now },
     });
