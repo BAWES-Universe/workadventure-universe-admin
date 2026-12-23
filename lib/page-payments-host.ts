@@ -893,7 +893,9 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
       if (destroyed || !open || !basket || basket.picked.some((one) => basket.menu.items.find((item) => item.id === one.id)?.soldOut)) return;
       ordering = null;
       written = { note, contact };
-      given = { contact: contact.trim(), note: note.trim() };
+      // What goes with the order is what the contact form shows after paying. A field left blank takes nothing back, so what an earlier
+      // order was given stays in the form, where it can be emptied
+      given = { contact: contact.trim() || given.contact, note: note.trim() || given.note };
       publish({ checking: true });
       begin(open.request, open.ticket, { line: basket, note, contact });
     },

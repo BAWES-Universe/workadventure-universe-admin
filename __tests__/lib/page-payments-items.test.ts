@@ -4,11 +4,12 @@ import { createPagePaymentsHost, type PayLine } from '@/lib/page-payments-host';
 /** A page with items on the public share link (item 46): the list it may show, "Your order", and only then a checkout. */
 describe('buying from a page with items', () => {
   const menu = { currency: 'KWD', exponent: 3, seller: 'Dana', items: [{ id: 'i1', name: 'Cedar', amount: '3.000', amountMinor: 3000, soldOut: false }, { id: 'i2', name: 'Sea salt', amount: '4.500', amountMinor: 4500, soldOut: false }] };
-  const setUp = (start: { status: number; body: unknown } = { status: 200, body: { orderId: 'o1', checkoutUrl: 'https://pay.example.test/c1', app: 'Pay' } }) => {
+  const setUp = (start: { status: number; body: unknown } = { status: 200, body: { orderId: 'o1', checkoutUrl: 'https://pay.example.test/c1', app: 'Pay' } }, order?: { status: string }) => {
     const sent: Record<string, unknown>[] = [];
     const told: Record<string, unknown>[] = [];
     const frame = { postMessage: (message: Record<string, unknown>) => told.push(message) } as unknown as Window;
-    const fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (order && String(url).includes('?order=')) return { ok: true, status: 200, json: async () => order } as Response;
       if (init?.method !== 'POST') return { ok: true, status: 200, json: async () => ({ enabled: true, menu }) } as Response;
       sent.push(JSON.parse(String(init.body)));
       return { ok: start.status < 300, status: start.status, json: async () => start.body } as Response;
@@ -84,6 +85,30 @@ describe('buying from a page with items', () => {
     await say({ request: 'r2', items: [{ id: 'i2', qty: 1 }] });
     expect(line().basket).toMatchObject({ note: 'Ring twice', contact: 'maya@example.test' });
     host.destroy();
+  });
+
+  it('keeps what an earlier order was given when the next one is left blank, so it can still be taken back', async () => {
+    jest.useFakeTimers();
+    try {
+      const { host, sent, say, line } = setUp(undefined, { status: 'paid' });
+      // `say` and the order's first look both wait on timers, which this test moves itself
+      const buy = async (request: string, note: string, contact: string) => {
+        const said = say({ request, items: [{ id: 'i1', qty: 1 }] });
+        await jest.advanceTimersByTimeAsync(20);
+        await said;
+        host.confirmBasket(note, contact);
+        await jest.advanceTimersByTimeAsync(5_000);
+        expect(line().paid).toBeTruthy();
+      };
+      await buy('r1', 'Reception', 'maya@example.test');
+      await buy('r2', '', '');
+      expect(host.savedWords()).toEqual({ note: 'Reception', contact: 'maya@example.test' });
+      await host.leaveContact('', '');
+      expect(sent.at(-1)).toMatchObject({ reach: { contact: '', note: '' } });
+      host.destroy();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('shows what went with the order after paying, and sends a contact cleared then as empty', async () => {
