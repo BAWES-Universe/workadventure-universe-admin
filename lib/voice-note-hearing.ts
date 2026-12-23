@@ -46,7 +46,7 @@ export interface NoteHearing {
   model: string | null;
   /** A language the maker fixed for the bot, or null to follow the person. */
   language: string | null;
-  /** For someone who is not a Brick's holder, heard on the holder's key: the universe whose lend covers it. */
+  /** For a teammate on a shared Brick, heard on the holder's key: the universe whose lend covers it. */
   lentIn?: string;
 }
 
@@ -121,7 +121,7 @@ export async function botHearing(botId: string, adapters: Set<string>, options: 
     return fallback.route === 'none' ? fallback : { ...fallback, reason: 'own-key-unusable' as const };
   };
   if (row && row.ownerId !== null) {
-    // Anyone but a Brick's holder (`others`) is heard on the holder's key only where that key is lent for them
+    // A teammate on a shared Brick (`others`) is heard on the holder's key only where that key is lent for them
     // (lib/brick-lend.ts); otherwise, or when the key can't hear it, Universe AI hears it on their own allowance
     if (options.others) {
       for (const universeId of options.others.universeIds) {

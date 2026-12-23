@@ -512,9 +512,9 @@ run('a Brick a team shares, in a real database', () => {
       const note = () => reserveVoiceNote({ scope: 'bot', botId, userId: omar.uuid, isGuest: false, clientTurnId: randomUUID(), contentHash: randomUUID(), seconds: 5, adapters: ['soniox'], source: 'universe-ai' });
       expect(await note()).toMatchObject({ ok: true });
       expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId } })).toMatchObject({ payer: 'owner', providerId: hers.id, universeKey: universeId });
-      // Someone it was never lent for: a stranger who reaches it nowhere the key is lent is heard on their own allowance
+      // A visitor's note is heard as it always was, on the voice key the holder gave the Brick
       expect(await reserveVoiceNote({ scope: 'bot', botId, userId: stranger.uuid, isGuest: false, clientTurnId: randomUUID(), contentHash: randomUUID(), seconds: 5, adapters: ['soniox'], source: 'own-key' })).toMatchObject({ ok: true });
-      expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId, personKey: `person:${stranger.id}` } })).toMatchObject({ payer: 'universe-ai', replySource: 'universe-ai', providerId: server.id });
+      expect(await prisma.voiceNoteTurn.findFirstOrThrow({ where: { botId, personKey: `person:${stranger.id}` } })).toMatchObject({ payer: 'owner', providerId: hers.id });
 
       // The key's own day of listening is for everyone on it
       const today = new Date(new Date().toISOString().slice(0, 10));

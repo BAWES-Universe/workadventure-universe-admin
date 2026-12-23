@@ -154,7 +154,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       const where = { roomUrl: options.roomUrl, nearby: options.nearby };
       if (member) {
         const pick = readVisionPick(bot.behaviorConfig);
-        others = { universeId: await lentUniverseFor(bot, { id: asker!.id, member: true }, where, pick?.choice === 'another' ? pick : null) };
+        others = { universeId: await lentUniverseFor(bot, asker!.id, where, pick?.choice === 'another' ? pick : null) };
       // Said nearby, only the room it stands in counts, never the place they once met it
       } else if (here || met) others = { universeId: await visitorUniverse(asker?.id ?? null, here ? here.place : options.nearby ? null : met!.place, where) };
       // Someone named, and not its owner, while it is not visiting anywhere and they never met it (or were taken off): nobody to serve. Nothing named at all (no person,

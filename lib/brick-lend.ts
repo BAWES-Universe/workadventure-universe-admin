@@ -11,13 +11,6 @@ export interface SaidWhere {
   nearby?: boolean;
 }
 
-/** Someone who is not the Brick's holder: someone it is shared with (`member`), or anyone else it answers. */
-export interface NotHolder {
-  /** Null for a guest. */
-  id: string | null;
-  member: boolean;
-}
-
 type BrickPlace = { universeId: string; room: { world: { id: string } } } | null | undefined;
 
 /**
@@ -49,34 +42,28 @@ export async function imageKeyLent(pick: { keyId: string; model: string }, unive
 }
 
 /**
- * The universes whose lends of the holder's keys can answer someone who is not the holder (Khalid 23 Dec: a lent key
+ * The universes whose lends of the holder's keys can answer someone a Brick is shared with (Khalid 23 Dec: a lent key
  * covers everyone the Brick there talks to, so whoever lends, manages or uses it has nothing to tick or check; the lender
- * accepts that use).
+ * accepts that use). Visitors and guests are judged in lib/bot-ai-credentials.ts.
  * Said nearby in a room: that room's universe and no other, and none when the room is not known, so a chat in a universe
  * the key was not lent to never runs on it. Anywhere else (a direct message, their own task): where the Brick lives or
- * visits, and where they met it. Someone it is shared with also has the "everyone in" they joined through or it is shared
- * with, so they are never served worse than a visitor who met it in the same place. A universe or world they are banned
- * from counts for nothing.
+ * visits, where they met it, and the "everyone in" they joined through or it is shared with, so they are never served
+ * worse than a visitor who met it in the same place. A universe or world they are banned from counts for nothing.
  */
-export async function lendUniversesFor(botId: string, person: NotHolder, where: SaidWhere = {}): Promise<string[]> {
+export async function lendUniversesFor(botId: string, memberId: string, where: SaidWhere = {}): Promise<string[]> {
   if (where.nearby && !where.roomUrl) return [];
-  const open = await openTo(person.id);
+  const open = await openTo(memberId);
 
   if (where.nearby) {
     const here = open((await whereIsBrick(botId, where.roomUrl!))?.place);
     return here ? [here] : [];
   }
-  const standsIn = await whereIsBrick(botId, null);
-  const met = person.id && (person.member || !standsIn) ? await standingMeeting(botId, person.id) : null;
-  // A visitor is judged as their reply is (lib/bot-ai-credentials.ts): where it is now, else where they met it
-  if (!person.member || !person.id) {
-    const one = open(standsIn?.place ?? met?.place);
-    return one ? [one] : [];
-  }
-  const [row, teams, theirs] = await Promise.all([
-    prisma.brickMember.findUnique({ where: { botId_userId: { botId, userId: person.id } }, select: { universeId: true } }),
+  const [standsIn, met, row, teams, theirs] = await Promise.all([
+    whereIsBrick(botId, null),
+    standingMeeting(botId, memberId),
+    prisma.brickMember.findUnique({ where: { botId_userId: { botId, userId: memberId } }, select: { universeId: true } }),
     prisma.brickTeam.findMany({ where: { botId }, select: { universeId: true }, orderBy: { createdAt: 'asc' } }),
-    universesOf(person.id),
+    universesOf(memberId),
   ]);
   const inTheirs = new Set(theirs.map((universe) => universe.id));
   // No world to ask here: only a ban from that universe, or from everywhere, shuts one they joined through
@@ -85,18 +72,18 @@ export async function lendUniversesFor(botId: string, person: NotHolder, where: 
 }
 
 /**
- * The universe whose lend of the Brick's AI key answers this person, or null: then they are on their own allowance.
+ * The universe whose lend of the Brick's AI key answers this teammate, or null: then they are on their own allowance.
  * With a key picked to look at images, a universe both are lent to comes first, as long as the Brick answers on the
  * same model there: the pick for images never narrows what their replies run on.
  */
 export async function lentUniverseFor(
   bot: { id: string; ownerId: string | null; aiProviderRef: string | null; aiModel?: string | null },
-  person: NotHolder,
+  memberId: string,
   where: SaidWhere = {},
   images: { keyId: string; model: string } | null = null,
 ): Promise<string | null> {
   let first: string | null = null;
-  for (const universeId of await lendUniversesFor(bot.id, person, where)) {
+  for (const universeId of await lendUniversesFor(bot.id, memberId, where)) {
     const verdict = await checkKeyForOthers(bot.id, universeId, bot);
     if (!verdict.ok) continue;
     if (!images) return universeId;
