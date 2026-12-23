@@ -2,18 +2,12 @@
 
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { EyeOff } from 'lucide-react';
-
-/** One place for each page's proof that this browser opened it (lib/artifact-seen). */
-const keyOf = (artifactId: string) => `universe.seenPage.${artifactId}`;
+import { rememberSeenPage, seenProofOf } from '@/lib/seen-pages';
 
 /** Put on a shared page that opened: keeps its proof, so this browser can later be told the page was taken back. */
 export function RememberSeenPage({ artifactId, proof }: { artifactId: string; proof: string }) {
   useEffect(() => {
-    try {
-      window.localStorage.setItem(keyOf(artifactId), proof);
-    } catch {
-      // No storage (private window, full): nothing is remembered
-    }
+    rememberSeenPage(artifactId, proof);
   }, [artifactId, proof]);
   return null;
 }
@@ -34,12 +28,7 @@ export function TakenBackOr({ artifactId, children }: { artifactId: string; chil
   const ar = useSyncExternalStore(listen, () => navigator.language.startsWith('ar'), () => false);
 
   useEffect(() => {
-    let proof: string | null = null;
-    try {
-      proof = window.localStorage.getItem(keyOf(artifactId));
-    } catch {
-      return;
-    }
+    const proof = seenProofOf(artifactId);
     if (!proof) return;
     let gone = false;
     fetch(`/api/artifacts/${encodeURIComponent(artifactId)}/taken-back`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seen: proof }) })
