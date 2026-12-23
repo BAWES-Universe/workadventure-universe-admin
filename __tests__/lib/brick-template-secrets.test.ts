@@ -229,7 +229,7 @@ describe('example links measured against many made-up keys', () => {
 
   it('refuses a short value named or placed as a credential', () => {
     const names = ['authkey', 'apitoken', 'secretkey', 'clientsecret', 'refreshtoken', 'sessiontoken', 'privatekey', 'licensekey', 'rlkey', 'passphrase', 'bearer', 'sid', 'PHPSESSID', 'keys', 'secrets', 'otp', 'creds'];
-    for (const link of [...names.map((name) => `https://example.com/?${name}=x9`), 'https://example.com/token/abc12345', 'https://example.com/api-key/abc12345', `https://example.com/raw/${make(`${DIGITS}abcdef`, 64)}`, `https://github.com/a/b?tree=${make(`${DIGITS}abcdef`, 64)}`]) {
+    for (const link of [...names.map((name) => `https://example.com/?${name}=x9`), 'https://example.com/token/abc12345', 'https://example.com/api-key/abc12345', 'https://example.com/token/ab12-cd34-ef56-gh78', `https://example.com/raw/${make(`${DIGITS}abcdef`, 64)}`, `https://github.com/a/b?tree=${make(`${DIGITS}abcdef`, 64)}`]) {
       expect([link, exampleRefusal(link)]).toEqual([link, 'a link with a key in it']);
     }
   });
@@ -253,6 +253,9 @@ describe('example links measured against many made-up keys', () => {
       'https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf',
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf&index=2',
       'https://example.com/token/getting-started-2026',
+      `https://medium.com/@someone/how-to-run-ai-in-2026-${hash.slice(0, 12)}`,
+      'https://مدرسة-الطبخ-الكويتية.com/',
+      'https://وزارة-الأتصالات.مصر/',
       'https://my-app-git-main-team.vercel.app/how-to',
     ]) {
       expect([link, exampleRefusal(link)]).toEqual([link, null]);

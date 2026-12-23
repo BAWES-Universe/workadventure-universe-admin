@@ -146,14 +146,15 @@ const unbrokenKey = (run: string) =>
   (/^[a-z0-9]{20,}$/.test(run) && /[a-z]/.test(run) && digitsIn(run) >= 4) ||
   (/^[A-Z0-9]{20,}$/.test(run) && /[A-Z]/.test(run) && digitsIn(run) >= 2);
 
-/** The 12 hex characters an article's address ends in after its words ("...-your-own-server-1a2b3c4d5e6f"). */
-const ARTICLE_ID = /(?<=(?:^|-)[A-Za-z]+)-[0-9a-f]{12}$/;
+/** The 12 hex characters an article's address ends in after its words or a year ("...-your-own-server-1a2b3c4d5e6f"). */
+const ARTICLE_ID = /(?<=(?:^|-)(?:[A-Za-z]+|(?:19|20)\d{2}))-[0-9a-f]{12}$/;
+/** Words joined with "-" with a real word among them ("getting-started-2026"): a page's name. */
+const namesAPage = (part: string) => part.includes('-') && part.split(/[-_]/).some((piece) => /^[A-Za-z]{4,}$/.test(piece));
 
 /** Whether one part of a link, between its separators, looks like a key and not like the name of a page. */
 function looksLikeKey(part: string, before: string | undefined): boolean {
   // "/token/abc12345": what follows such a word is one, however short
-  // Words joined with "-" after it ("/token/getting-started-2026") are a page's name
-  if (before && LINK_CREDENTIAL_WORDS.has(before.toLowerCase().replace(/[-_]/g, '')) && part.length >= 8 && /\d/.test(part) && !part.includes('-')) return true;
+  if (before && LINK_CREDENTIAL_WORDS.has(before.toLowerCase().replace(/[-_]/g, '')) && part.length >= 8 && /\d/.test(part) && !namesAPage(part)) return true;
   if (UUID.test(part) || LONG_HEX.test(part)) return true;
   const words = part.replace(ARTICLE_ID, '');
   if (words.match(/[A-Za-z0-9]+/g)?.some(unbrokenKey)) return true;
@@ -230,7 +231,8 @@ export function exampleRefusal(link: string): string | null {
   const host = hostOf(url);
   if (isHookAddress(host, decoded(url.pathname))) return key;
   if (TEMPORARY_HOSTS.some((end) => host.endsWith(end))) return 'a temporary private address';
-  if (host.split('.').some((label) => looksLikeKey(label, undefined))) return key;
+  // A name in Arabic or another script arrives as "xn--" and letters and digits that only look like a key
+  if (host.split('.').some((label) => (label.startsWith('xn--') ? UUID.test(label) || LONG_HEX.test(label) : looksLikeKey(label, undefined)))) return key;
   const path = partsOf(url.pathname);
   const version = (part: string, before: string | undefined) => CODE_HOSTS.has(host) && BEFORE_A_VERSION.has(before ?? '') && COMMIT_HASH.test(part);
   if (path.some((part, index) => !version(part, path[index - 1]) && looksLikeKey(part, path[index - 1]))) return key;
