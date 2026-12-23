@@ -142,6 +142,27 @@ export async function readVisitText(homeId: string, userId: string, roomUrl: str
   return { ok: true, place: place.name, text: record?.chatInstructions ?? '', ...visitSettings(record?.behaviorConfig) };
 }
 
+/**
+ * What "Ask to draft" writes from: the home Brick's instructions and nothing else of home (no memory, files or chats),
+ * for someone who may take it out. The visiting record is made here if there is none, so the draft is booked to the one
+ * who asked on a Brick that has no owner rules; nothing is written into it. Only the bot server calls this.
+ */
+export async function visitDraftSource(homeId: string, userId: string, roomUrl: string): Promise<{ ok: true; recordId: string; name: string; place: string; instructions: string } | RoomBrickRefusal> {
+  const home = await takeable(homeId, userId);
+  if (!home) return { ok: false, reason: 'not_found' };
+  const place = await visiblePlace(roomUrl, userId);
+  if (!place) return { ok: false, reason: 'no_place' };
+  if (await isHomeUniverse(home.roomId, place.universeId)) return { ok: false, reason: 'at_home' };
+  const record = await prisma.$transaction(async (tx) => {
+    if (!(await holdHome(tx, homeId))) return null;
+    const existing = await tx.bot.findUnique({ where: { visitOfBotId_visitUniverseId: { visitOfBotId: homeId, visitUniverseId: place.universeId } }, select: { id: true } });
+    return existing ?? writeRecord(tx, home, place.universeId, userId);
+  });
+  if (!record) return { ok: false, reason: 'not_found' };
+  const own = await prisma.bot.findUnique({ where: { id: homeId }, select: { chatInstructions: true } });
+  return { ok: true, recordId: record.id, name: home.name, place: place.name, instructions: own?.chatInstructions ?? '' };
+}
+
 /** Make or refresh the visiting record of this home bot for this universe. The home bot's name and look are copied; nothing else of it is. */
 async function writeRecord(
   tx: Prisma.TransactionClient,

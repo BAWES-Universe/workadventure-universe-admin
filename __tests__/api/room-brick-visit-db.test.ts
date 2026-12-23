@@ -29,6 +29,7 @@ import { payerOf } from '@/lib/paid-by';
 import { startVisit } from '@/lib/brick-visit';
 import { startRoomBrickVisit } from '@/lib/room-brick-visit';
 import { answerVisit } from '@/lib/room-brick-host';
+import { POST as draftSourceRoute } from '@/app/api/room-bricks/draft-source/route';
 import { POST as hostRoute } from '@/app/api/room-bricks/host/[id]/route';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { GET as listRoute } from '@/app/api/room-bricks/route';
@@ -249,6 +250,26 @@ run('a room’s Brick visits another place, in a real database', () => {
       expect(here[0].chatInstructions).toBe('Closed today.');
       expect(here[0].brick.visiting).toMatchObject({ orders: 'nobody' });
       expect(JSON.stringify(here)).not.toContain(HOME_SECRET);
+    });
+  });
+
+  describe('asking it to draft', () => {
+    const source = (person: Person, roomUrl: string, token = SERVICE_TOKEN) =>
+      draftSourceRoute(call('POST', '/api/room-bricks/draft-source', { brickId: halaId, userUuid: person.uuid, roomUrl }, { Authorization: `Bearer ${token}` }));
+
+    it('gives the bot server the home instructions only for someone who may take it out, and saves nothing', async () => {
+      const answer = await source(sara, away.roomUrl);
+      expect(answer.status).toBe(200);
+      const made = await record(away.universeId);
+      expect(await answer.json()).toEqual({ recordId: made.id, name: 'Hala', place: 'away place', instructions: HOME_SECRET });
+      expect(made.chatInstructions).toBeNull();
+      expect(await prisma.brickVisit.count({ where: { userId: sara.id } })).toBe(0);
+      // Words already kept are left as they are
+      await write(away.roomUrl, 'Kept.');
+      await source(sara, away.roomUrl);
+      expect((await record(away.universeId)).chatInstructions).toBe('Kept.');
+      for (const [person, url] of [[omar, away.roomUrl], [sara, home.roomUrl]] as const) expect((await source(person, url)).status).toBe(404);
+      expect((await source(sara, away.roomUrl, 'wrong')).status).toBe(401);
     });
   });
 
