@@ -196,3 +196,18 @@ export async function checkReplyAllowance(
   }
   return { allowed: true };
 }
+
+/**
+ * How many more replies a signed-in person has on Universe AI in their running window, starting a window when none runs; Infinity while a
+ * super admin's extra usage lifts the limit. For a use that is not a chat reply but counts as one (a page's AI job, item 45): a bot's own
+ * cap per person never applies to it.
+ */
+export async function universeAiRoom(personId: string, now: Date = new Date(), db: Pick<typeof prisma, '$queryRaw' | 'botsAiUsage'> = prisma): Promise<number> {
+  const limits = await getUniverseAiReplyLimits();
+  const extra = await runningExtra(personId, now);
+  const since = await windowStart(`ua:person:${personId}`, limits.windowHours, now, db);
+  if (extra?.noLimit) return Number.POSITIVE_INFINITY;
+  const perWindow = (await repliesPerWindowFor(personId, limits.signedIn, now)) * (extra?.multiplier ?? 1);
+  const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } } });
+  return Math.max(0, perWindow - used);
+}
