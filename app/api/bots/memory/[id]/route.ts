@@ -3,10 +3,10 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { adoptEmailRows, botServerAsker, holdsAddress, mayNameAccount, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
-import { isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
+import { isMadeFromEmail, isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -67,7 +67,8 @@ export async function GET(
     });
 
     // A row kept as history is shown to people, never handed to a bot server: it would come back as a second person
-    const inUse = isServiceToken ? rows.filter((row) => !isSetAsideId(row.userUuid)) : rows;
+    // Nor the row of an account that has another address by now: whoever has its old one would be handed it
+    const inUse = isServiceToken ? rows.filter((row) => !isSetAsideId(row.userUuid) && !(row.user && isMadeFromEmail(row.userUuid) && !holdsAddress(row.user, row.userUuid))) : rows;
     const restored = inUse.map((row) => {
       const rawEmotions = (row.emotions as Record<string, unknown> | null) || {};
       const lastEmotionMs = row.lastEmotionUpdate
@@ -254,7 +255,10 @@ export async function POST(
           const userIsLogged = isGuest === false || isLogged === true;
 
           // Try to match userUuid to User table
-          let finalUserId: string | null = userId || null;
+          // A bot server may still name the former account of an address, for what it restored before that account changed
+          // it: that is not written
+          const namedUserId: string | null = userId && (await mayNameAccount(userId, userUuid)) ? userId : null;
+          let finalUserId: string | null = namedUserId;
           let finalIsGuest = true;
 
           // Check if userUuid looks like an email
@@ -305,8 +309,8 @@ export async function POST(
           }
 
           // If userId was explicitly provided, trust it (but still set isGuest correctly)
-          if (userId) {
-            finalUserId = userId;
+          if (namedUserId) {
+            finalUserId = namedUserId;
             // If userId provided, user is authenticated
             if (!finalIsGuest) {
               // Already set to false above
@@ -360,7 +364,8 @@ export async function POST(
         const storedUuid = body.userUuid ? storedPlayerId(String(body.userUuid)) : '';
         if (saveType === 'immediate' && body.emotions && body.userUuid && !forgets(body.userUuid) && !forgets(storedUuid)) {
           // Try to match userUuid to User table
-          let finalUserId: string | null = body.userId || null;
+          const namedUserId: string | null = body.userId && (await mayNameAccount(body.userId, storedUuid)) ? body.userId : null;
+          let finalUserId: string | null = namedUserId;
           let finalIsGuest = true;
 
           // Check if userUuid looks like an email
@@ -411,8 +416,8 @@ export async function POST(
           }
 
           // If userId was explicitly provided, trust it (but still set isGuest correctly)
-          if (body.userId) {
-            finalUserId = body.userId;
+          if (namedUserId) {
+            finalUserId = namedUserId;
             // If userId provided, user is authenticated
             if (!finalIsGuest) {
               // Already set to false above

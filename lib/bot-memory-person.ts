@@ -2,7 +2,7 @@ import { clearOwnerCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
-import { apartIdOf, currentIdOf, earlierIdOf, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, type BotServerAsker } from '@/lib/player-id';
+import { apartIdOf, currentIdOf, earlierIdOf, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, unverifiedGuestId, type BotServerAsker } from '@/lib/player-id';
 import { memoryItemsOf, withoutForgotten, withoutItems, MEMORY_ITEM_KINDS, type ForgottenKey, type MemoryItem, type MemoryItemKind } from '@/lib/bot-memory-items';
 
 /**
@@ -98,6 +98,7 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
     // purge that begins now waits for this write and deletes it. null: purged, nothing was written.
     if (await purgedUnderLock(tx, botId)) return null;
     await lockPeople(tx, botId, [userUuid]);
+    await setApartFormer(tx, botId, userUuid);
     const rows = memories ? await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } }) : [];
     const keys: ForgottenKey[] = rows.map(({ itemKey, createdAt }) => ({ itemKey, createdAt }));
     return write(tx, keys.length > 0 ? withoutForgotten(memories, keys) : memories);
@@ -332,6 +333,39 @@ async function ownerOf(tx: MemoryTx, sentAs: string, row: { userId: string | nul
   return account?.id ?? null;
 }
 
+/** Whether an account still has an address, or an id of its own, that a saved id was made from. */
+export const holdsAddress = (account: { email: string | null; uuid: string }, savedId: string): boolean =>
+  [account.email, account.uuid].some((ref) => !!ref && unverifiedGuestId(ref) === savedId);
+
+/** Whether what is saved under `savedId` may be written in this account's name: not once the account's address is another one. */
+export async function mayNameAccount(userId: string, savedId: string): Promise<boolean> {
+  if (!isMadeFromEmail(savedId)) return true;
+  const account = await prisma.user.findUnique({ where: { id: userId }, select: { email: true, uuid: true } });
+  return !!account && holdsAddress(account, savedId);
+}
+
+/** The id a row is set aside under: two of one account's rows under one address each keep their own. */
+async function freeAsideId(tx: MemoryTx, botId: string, history: string, rowId: number): Promise<string> {
+  const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
+  return taken ? `${history}-${rowId}` : history;
+}
+
+/**
+ * The row under a saved id names an account whose address is no longer that one. Whoever saves under it now must not write
+ * over that account's memory, so the row is set aside first, with what was forgotten in it, and a new one is started.
+ */
+async function setApartFormer(tx: MemoryTx, botId: string, userUuid: string): Promise<void> {
+  if (!isMadeFromEmail(userUuid)) return;
+  const row = await tx.botsMemory.findUnique({
+    where: { botId_userUuid: { botId, userUuid } },
+    select: { id: true, userId: true, updatedAt: true, user: { select: { email: true, uuid: true } } },
+  });
+  if (!row?.userId || !row.user || holdsAddress(row.user, userUuid)) return;
+  const to = await freeAsideId(tx, botId, apartIdOf(userUuid, row.userId)!, row.id);
+  await tx.botsMemory.update({ where: { id: row.id }, data: { userUuid: to, updatedAt: row.updatedAt } });
+  await moveItemForgets(tx, botId, userUuid, to, false);
+}
+
 /** One memory row written under `sentAs`, whose account is `owner`, moves to `userUuid`, the saved id. */
 async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string, late: Prisma.BotsMemoryGetPayload<object> | null, owner: string | null): Promise<Moved> {
   if (!late) return {};
@@ -361,8 +395,7 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
   const apart = !sameAccount(theirs, kept);
   if (apart || (newer.memories !== null && older.memories !== null)) {
     const history = (apart ? apartIdOf(userUuid, older.userId!) : earlierIdOf(userUuid))!;
-    const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
-    const setAside = taken ? `${history}-${older.id}` : history;
+    const setAside = await freeAsideId(tx, botId, history, older.id);
     // The older one first: it may be the one that holds the id in use
     await tx.botsMemory.update({ where: { id: older.id }, data: { userUuid: setAside, userId: apart ? older.userId : userId, isGuest: apart ? older.isGuest : isGuest, updatedAt: older.updatedAt } });
     await tx.botsMemory.update({

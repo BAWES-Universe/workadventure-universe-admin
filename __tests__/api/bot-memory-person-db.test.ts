@@ -602,6 +602,41 @@ run('what a bot remembers about a person (real database)', () => {
     expect((await rows(melodyId, `${saved.replace('unverified-', 'apart-')}-${people.omar.id}`))?.userId).toBe(people.omar.id);
   });
 
+  it('neither hands the former account’s row to a bot server nor lets whoever has the address now write over it', async () => {
+    // Saved while the address was Omar's; his account has another one now
+    const email = `moved-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const apart = `${saved.replace('unverified-', 'apart-')}-${people.omar.id}`;
+    const his = () => prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: memoryOf() } });
+    const fresh = () => ({ personalInfo: { name: 'New', preferences: ['kites'], facts: [], lastInfoUpdate: 1 } });
+
+    await his();
+    const answer = await readSaved(asCurrentBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
+    expect(((await answer.json()) as { memories: { userUuid: string }[] }).memories.map((memory) => memory.userUuid)).not.toContain(saved);
+    // Only the restore leaves it where it is; the save below sets it apart
+    expect((await rows(melodyId, saved))?.userId).toBe(people.omar.id);
+
+    // A save under the address, and one from a bot server that restored his row before and still names him
+    for (const userUuid of [email, saved]) {
+      await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: { in: [saved, apart] } } });
+      await his();
+      for (const times of [1, 2]) {
+        await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid, userId: people.omar.id, isGuest: false, memories: fresh() }] }), params(melodyId));
+        await settle();
+        expect((await rows(melodyId, saved))?.userId).toBeNull();
+        expect(JSON.stringify((await rows(melodyId, apart))?.memories)).toContain(COFFEE);
+        expect([times, await prisma.botsMemory.count({ where: { botId: melodyId, userUuid: { startsWith: apart } } })]).toEqual([times, 1]);
+      }
+    }
+  });
+
+  it('leaves a row under a saved id with the account that still has the address', async () => {
+    const saved = storedPlayerId(`sara-${tag}@example.test`);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
+    await adoptEmailRows(melodyId);
+    expect((await rows(melodyId, saved))?.userId).toBe(people.sara.id);
+  });
+
   const poll = async (saved = false) => {
     const request = saved ? asCurrentBotServer(`/api/bots/${melodyId}/privacy`) : asBotServer(`/api/bots/${melodyId}/privacy`);
     return ((await (await privacy(request, params(melodyId))).json()) as { forget?: { userUuids: string[]; rows: { id: string; userUuid: string | null }[] } }).forget;
@@ -649,6 +684,8 @@ run('what a bot remembers about a person (real database)', () => {
     const tea = 'f'.repeat(32);
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: memoryOf(), updatedAt: new Date('2026-12-01') } });
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, userId: people.sara.id, isGuest: false, memories: memoryOf(), updatedAt: new Date('2026-12-02') } });
+    // The address is Sara's now
+    await prisma.user.update({ where: { id: people.sara.id }, data: { email } });
     // Omar's, forgotten before the move; Sara's, written under her address
     await prisma.botMemoryItemForget.create({ data: { botId: melodyId, userUuid: saved, itemKey: tea, kind: 'pref' } });
     await adoptEmailRows(melodyId);
@@ -662,6 +699,7 @@ run('what a bot remembers about a person (real database)', () => {
     expect(JSON.stringify((await rows(melodyId, saved))?.memories)).not.toContain(COFFEE);
     const answer = await readSaved(asCurrentBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
     expect(((await answer.json()) as { memories: { userUuid: string }[] }).memories.map((one) => one.userUuid).filter((id) => id === saved || id === apart)).toEqual([saved]);
+    await prisma.user.update({ where: { id: people.sara.id }, data: { email: `sara-${tag}@example.test` } });
   });
 
   it('a manager’s Forget of a row that the move sets aside names nobody the other account is known by', async () => {
