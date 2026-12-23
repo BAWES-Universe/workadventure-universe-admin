@@ -254,8 +254,15 @@ describe('what the bot server reports', () => {
 
   it('keeps the first moment a key went Down, and updates the reason a failed try shows', async () => {
     rows[0] = row({ downSince: THEN, downReason: 'errors', downPart: 'speech', healthCheckedAt: THEN });
+    await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 401, rejected: true }, at(10));
+    expect(rows[0]).toMatchObject({ downSince: THEN, downReason: 'rejected', downPart: null, healthCheckedAt: at(10) });
+  });
+
+  it('keeps a key Down for speaking through another 402, so listening that works does not switch it back', async () => {
+    rows[0] = row({ recognition: true, downSince: THEN, downReason: 'credit', downPart: 'speech', healthCheckedAt: THEN });
     await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(10));
-    expect(rows[0]).toMatchObject({ downSince: THEN, downReason: 'credit', downPart: null, healthCheckedAt: at(10) });
+    expect(rows[0]).toMatchObject({ downPart: 'speech', healthCheckedAt: at(10) });
+    expect(await reportVoiceKeyCall('k1', 'recognition', { ok: true }, at(11))).toMatchObject({ status: 'down' });
   });
 });
 

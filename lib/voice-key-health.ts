@@ -126,8 +126,9 @@ export async function reportVoiceKeyCall(id: string, part: VoicePart, outcome: V
     }
   } else if (!key.downSince && (outcome.status === 402 || outcome.status === 403)) {
     await checkRefusedCall(id, part, key, outcome.status, now);
-  } else if (key.downSince && outcome.status === 403) {
-    // A Down key's try that got a 403 only starts its wait again
+  } else if (key.downSince && (outcome.status === 402 || outcome.status === 403)) {
+    // A Down key's try that got one only starts its wait again. Taking the whole key Down for it would let the other job
+    // working mark it Working, though the job it is Down for still fails
     await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: { not: null }, OR: [{ downPart: null }, { downPart: part }] }, data: { healthCheckedAt: now } });
   } else {
     // A speech call's 404 is the voice that bot named (the voice is chosen per bot), not the key: it never takes the key Down
