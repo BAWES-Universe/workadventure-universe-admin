@@ -79,6 +79,9 @@ export interface BasketLine {
   picked: { id: string; qty: number }[];
   /** Why Orbit did not take it: an item sold out, or the prices changed. The list shown is the one read since. */
   problem: 'sold_out' | 'price_changed' | null;
+  /** What the buyer had already written for the seller, so it is there again. */
+  note?: string;
+  contact?: string;
 }
 
 /** What the page picked, when it is a list of known items with whole numbers of each; null otherwise. */
@@ -182,8 +185,8 @@ export interface PagePaymentsHost {
   restorePurchase: () => void;
   /** "Continue to pay" on "Your order", with what the buyer wrote for the seller. */
   confirmBasket: (note: string, contact: string) => void;
-  /** The buyer went back from "Your order": nothing is made, and the page is told `cancelled`. */
-  cancelBasket: () => void;
+  /** The buyer went back from "Your order": nothing is made, and the page is told `cancelled`. What they wrote is kept for the next one. */
+  cancelBasket: (note?: string, contact?: string) => void;
   /** After paying, the buyer tells the seller how to reach them (item 46). True when Orbit kept it. */
   leaveContact: (contact: string, note: string) => Promise<boolean>;
   /** The buyer closed a line that can be closed (Restore purchase, or "no purchase found"). */
@@ -257,6 +260,8 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
   let lastSession: string | null = null;
   /** The request and document "Your order" is open for. */
   let ordering: { request: string; ticket: Ticket } | null = null;
+  /** What the buyer last wrote on "Your order": there again if it is shown again, until a checkout is made with it. */
+  let written = { note: '', contact: '' };
   /** A Restore from a document that spoke while a checkout was on its way (it was told `busy`): if the checkout ends paid, that page hears it too. */
   let owedRestore: { request: string; session: string } | null = null;
 
@@ -605,7 +610,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
       return end({ problem: 'unavailable' }, 'unavailable', request, ticket);
     }
     const soldOut = picked.some((one) => menu.items.find((item) => item.id === one.id)?.soldOut);
-    publish({ basket: { menu, picked, problem: soldOut ? 'sold_out' : null } });
+    publish({ basket: { menu, picked, problem: soldOut ? 'sold_out' : null, ...written } });
   };
 
   const closeOrder = () => {
@@ -632,7 +637,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
       popup = null;
     }
     const wanted = basket
-      ? { basket: { items: basket.line.picked, total: basketTotal(basket.line), ...(basket.note.trim() ? { note: basket.note } : {}), ...(basket.contact.trim() ? { contact: basket.contact } : {}) } }
+      ? { basket: { items: basket.line.picked, total: basketTotal(basket.line), currency: basket.line.menu.currency, ...(basket.note.trim() ? { note: basket.note } : {}), ...(basket.contact.trim() ? { contact: basket.contact } : {}) } }
       : {};
     void (async () => {
       const abort = new AbortController();
@@ -690,12 +695,13 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
             if (destroyed) return;
             if (menu && picked.length > 0) {
               ordering = { request, ticket };
-              return publish({ basket: { menu, picked, problem: code } });
+              return publish({ basket: { menu, picked, problem: code, ...written } });
             }
           }
           const refusal: PayProblem = limit ? 'limit' : !unsure && (code === 'not_published' || code === 'page_changed') ? code : 'unavailable';
           return end({ problem: refusal, canCheck: unsure }, limit ? 'limit' : 'unavailable', request, ticket);
         }
+        written = { note: '', contact: '' };
         if (popup) popup.location.href = url;
         adopt(orderId, { url, app: typeof answer.body?.app === 'string' ? answer.body.app : '', popup }, request, ticket);
         if (isAsker(ticket)) tellRequest('started', request, false, ticket.session);
@@ -883,10 +889,14 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
       const basket = line.basket;
       if (destroyed || !open || !basket || basket.picked.some((one) => basket.menu.items.find((item) => item.id === one.id)?.soldOut)) return;
       ordering = null;
+      written = { note, contact };
       publish({ checking: true });
       begin(open.request, open.ticket, { line: basket, note, contact });
     },
-    cancelBasket: closeOrder,
+    cancelBasket(note, contact) {
+      if (ordering) written = { note: note ?? written.note, contact: contact ?? written.contact };
+      closeOrder();
+    },
     async leaveContact(contact, note) {
       if (destroyed) return false;
       try {

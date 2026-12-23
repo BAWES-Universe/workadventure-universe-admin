@@ -44,11 +44,11 @@ export const ORDER_WORDS = {
 const languageNow = () => (navigator.language.toLowerCase().startsWith('ar') ? 'ar' : 'en');
 const noChange = () => () => undefined;
 
-export function OrderCheck({ basket, onBack, onPay }: { basket: BasketLine; onBack: () => void; onPay: (note: string, contact: string) => void }) {
+export function OrderCheck({ basket, onBack, onPay }: { basket: BasketLine; onBack: (note: string, contact: string) => void; onPay: (note: string, contact: string) => void }) {
   const language = useSyncExternalStore(noChange, languageNow, () => 'en' as const);
   const words = ORDER_WORDS[language];
-  const [note, setNote] = useState('');
-  const [contact, setContact] = useState('');
+  const [note, setNote] = useState(basket.note ?? '');
+  const [contact, setContact] = useState(basket.contact ?? '');
   const { menu, picked, problem } = basket;
   const money = (minor: number) => `${(minor / 10 ** menu.exponent).toFixed(menu.exponent)} ${menu.currency}`;
   const soldOut = picked.some((one) => menu.items.find((item) => item.id === one.id)?.soldOut);
@@ -59,7 +59,7 @@ export function OrderCheck({ basket, onBack, onPay }: { basket: BasketLine; onBa
     <div role="dialog" aria-modal="true" aria-label={words.title} dir={language === 'ar' ? 'rtl' : 'ltr'} data-testid="orderCheck" className="fixed inset-0 z-30 flex flex-col overflow-y-auto bg-[#14121e] text-start text-[14px] text-[#f3f1fa] [font-family:var(--font-inter),system-ui,sans-serif]">
       <div className="mx-auto flex w-full max-w-[460px] flex-1 flex-col gap-3 p-4">
         <header className="flex items-center gap-3">
-          <button type="button" aria-label={words.back} onClick={onBack} data-testid="orderBack" className="grid size-10 place-items-center rounded-full border-0 bg-white/[.08] text-[18px] text-white">
+          <button type="button" aria-label={words.back} onClick={() => onBack(note, contact)} data-testid="orderBack" className="grid size-10 place-items-center rounded-full border-0 bg-white/[.08] text-[18px] text-white">
             <span aria-hidden="true" className="rtl:-scale-x-100">‹</span>
           </button>
           <h2 className="m-0 text-[17px] font-bold">{words.title}</h2>

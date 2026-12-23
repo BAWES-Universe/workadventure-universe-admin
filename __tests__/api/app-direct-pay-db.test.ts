@@ -285,12 +285,15 @@ run('payments for pages, in a real database', () => {
       };
       // No basket, a sold-out item, a total the buyer was not shown, or a price sent along: nothing is made
       expect((await start('wish-none-1')).status).toBe(409);
-      expect((await start('wish-fig-2', { items: [{ id: 'i3', qty: 1 }], total: 5000 })).body.code).toBe('sold_out');
-      expect((await start('wish-low-3', { items: [{ id: 'i1', qty: 1 }], total: 1 })).body.code).toBe('price_changed');
-      expect((await start('wish-bad-4', { items: [{ id: 'i1', qty: 1, amountMinor: 1 }], total: 1 })).status).toBe(400);
+      expect((await start('wish-fig-2', { items: [{ id: 'i3', qty: 1 }], total: 5000, currency: 'KWD' })).body.code).toBe('sold_out');
+      expect((await start('wish-low-3', { items: [{ id: 'i1', qty: 1 }], total: 1, currency: 'KWD' })).body.code).toBe('price_changed');
+      expect((await start('wish-bad-4', { items: [{ id: 'i1', qty: 1, amountMinor: 1 }], total: 1, currency: 'KWD' })).status).toBe(400);
+      // The same number of smallest units in another currency is not what the buyer was shown
+      expect((await start('wish-usd-6', { items: [{ id: 'i1', qty: 1 }], total: 3000, currency: 'USD' })).body.code).toBe('price_changed');
+      expect((await start('wish-nocur-7', { items: [{ id: 'i1', qty: 1 }], total: 3000 })).status).toBe(400);
       expect(await prisma.appPageOrder.count({ where: { jobId } })).toBe(0);
 
-      const made = await start('wish-two-5', { items: [{ id: 'i1', qty: 1 }, { id: 'i2', qty: 2 }], total: 12000, note: 'Leave it at reception', contact: 'maya@example.test' });
+      const made = await start('wish-two-5', { items: [{ id: 'i1', qty: 1 }, { id: 'i2', qty: 2 }], total: 12000, currency: 'KWD', note: 'Leave it at reception', contact: 'maya@example.test' });
       expect(made.status).toBe(200);
       expect(made.body).toMatchObject({ amount: '12.000', currency: 'KWD' });
       expect((await settle(made.body.orderId))?.status).toBe('paid');
@@ -301,6 +304,80 @@ run('payments for pages, in a real database', () => {
       mockUser.current = null;
       const back = await (await publicStart(request(`/api/pay/${artifactId}`, { method: 'POST', body: { restore: true, recoveryCode: code } }), params({ artifactId }))).json();
       expect(back).toMatchObject({ status: 'paid', orderId: made.body.orderId });
+    });
+
+    const sellOn = (jobId: string) => async (items: unknown) => {
+      const { connectionId } = await prisma.appPageJob.findUniqueOrThrow({ where: { id: jobId } });
+      const serverId = (await prisma.botMcpServer.findFirstOrThrow({ where: { connectionId } })).id;
+      const { artifactId } = await prisma.appPageJob.findUniqueOrThrow({ where: { id: jobId } });
+      return job(serverId, artifactId, { amount: undefined, items });
+    };
+
+    it('keeps a shop’s terms in a form of their own, which a server that knows no items takes no payment on', async () => {
+      gateway();
+      const { artifactId, jobId } = await shop(false);
+      const plain = (await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara } })).definitionHash;
+      const hashNow = async () => (await prisma.appPageJob.findUniqueOrThrow({ where: { id: jobId } })).definitionHash;
+      // One price: the plain hash, as before
+      expect(await hashNow()).toBe(plain);
+      expect((await sellOn(jobId)([{ name: 'Cedar', amount: '3' }])).status).toBe(200);
+      expect(await hashNow()).not.toBe(plain);
+      expect((await hashNow()).length).toBeLessThanOrEqual(64);
+      expect((await list(jobId)).body.page.takesPayments).toBe(true);
+      // The plain hash on a job with items (what a server without items would write) takes no payment either
+      await prisma.appPageJob.update({ where: { id: jobId }, data: { definitionHash: plain as string } });
+      expect((await list(jobId)).body.page.takesPayments).toBe(false);
+      expect((await start(artifactId)).status).toBe(409);
+    });
+
+    it('keeps an item marked sold out while its price is being set again', async () => {
+      const { jobId } = await shop(false);
+      const sell = sellOn(jobId);
+      expect((await sell([{ name: 'Cedar', amount: '3' }])).status).toBe(200);
+      let again: Promise<Response> | undefined;
+      await prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT "id" FROM "app_page_jobs" WHERE "id" = ${jobId} FOR UPDATE`;
+          again = sell([{ name: 'Cedar', amount: '4' }]) as Promise<Response>;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          await tx.appPageJob.update({ where: { id: jobId }, data: { items: [{ id: 'i1', name: 'Cedar', amountMinor: 3000, soldOut: true }] } });
+        },
+        { timeout: 10_000 }
+      );
+      expect((await again!).status).toBe(200);
+      expect((await prisma.appPageJob.findUniqueOrThrow({ where: { id: jobId } })).items).toMatchObject([{ id: 'i1', amountMinor: 4000, soldOut: true }]);
+    });
+
+    it('shows the seller a buyer’s words only once paid, and drops them when the order can no longer be paid', async () => {
+      let status = 'INITIATED';
+      gateway({ record: (order) => paidRecord(order, { status, amount: 3 }) });
+      const { artifactId, jobId } = await shop(false);
+      expect((await sellOn(jobId)([{ name: 'Cedar', amount: '3' }])).status).toBe(200);
+      const words = { note: 'Ring twice', contact: 'maya@example.test' };
+      const order = async (intentId: string) => {
+        mockUser.current = null;
+        const response = await publicStart(request(`/api/pay/${artifactId}`, { method: 'POST', body: { shownVersion: await onLink(artifactId), intentId, recoveryCode: code, basket: { items: [{ id: 'i1', qty: 1 }], total: 3000, currency: 'KWD', ...words } } }), params({ artifactId }));
+        expect(response.status).toBe(200);
+        return ((await response.json()) as { orderId: string }).orderId;
+      };
+      const kept = (id: string) => prisma.appPageOrder.findUniqueOrThrow({ where: { id }, select: { status: true, note: true, contact: true } });
+      const open = await order('wish-open-1');
+      expect((await list(jobId)).body.test.orders[0]).toMatchObject({ state: 'checking', note: null, contact: null });
+      expect(await kept(open)).toMatchObject(words);
+      // The service says it failed: its last word
+      status = 'DECLINED';
+      expect((await settle(open))?.status).toBe('not_paid');
+      expect(await kept(open)).toEqual({ status: 'not_paid', note: null, contact: null });
+
+      // Ran out of time with no last word: it may still be paid, so the words wait, hidden, until the buyer would be told nothing was confirmed
+      status = 'INITIATED';
+      const lapsed = await order('wish-lapsed-2');
+      await prisma.appPageOrder.update({ where: { id: lapsed }, data: { createdAt: new Date(Date.now() - 30 * 86_400_000) } });
+      expect((await settle(lapsed))?.status).toBe('not_paid');
+      await sweepPageOrders(new Date());
+      expect(await kept(lapsed)).toMatchObject(words);
+      await sweepPageOrders(new Date(Date.now() + 200 * 86_400_000));
+      expect(await kept(lapsed)).toMatchObject({ note: null, contact: null });
     });
 
     it('shows a refund only when the service’s own record of that order says so, and looks again only after a while', async () => {

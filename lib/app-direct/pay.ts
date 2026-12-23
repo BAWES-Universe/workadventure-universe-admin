@@ -62,6 +62,13 @@ export function definitionOf(connection: { definition: Prisma.JsonValue | null; 
   return parsed.success && hashDefinition(parsed.data) === connection.definitionHash ? parsed.data : null;
 }
 
+/**
+ * What a job (and each order made from it) holds as its `definitionHash`. A page with items has a form of its own: its `amountMinor` is
+ * only the cheapest price, so a server that knows nothing of items, which compares the plain hash, takes no payment on such a page instead
+ * of charging that price.
+ */
+export const termsHash = (definitionHash: string, shop: boolean): string => (shop ? `items:${definitionHash}`.slice(0, 64) : definitionHash);
+
 /** Orbit's own address, where the service sends the buyer back and tells us a payment moved. */
 function ownOrigin(): string | null {
   const origin = resolveExpectedLoginOrigin(process.env.NEXT_PUBLIC_API_URL || process.env.ADMIN_API_URL, '');
@@ -237,12 +244,13 @@ export async function createPageJob(input: CreateJob): Promise<CreateJobOutcome>
   const currency = String(input.currency ?? '').trim().toUpperCase();
   if (currencyExponent(currency) === null) return { status: 'bad_terms', message: 'That currency is not supported for payments yet' };
   if (input.items !== undefined && input.amount !== undefined) return { status: 'bad_terms', message: 'Give one amount, or items with their own prices, not both' };
-  const existing = await prisma.appPageJob.findUnique({ where: { artifactId: artifact.id }, select: { id: true, currency: true, items: true } });
-  const items = input.items === undefined ? null : newItems(input.items, itemsOf(existing?.items), (amount) => amountToMinor(amount, currency));
-  if (items && !Array.isArray(items)) return { status: 'bad_terms', message: items.message };
+  const asItems = (before: PageItem[] | null) => newItems(input.items!, before, (amount) => amountToMinor(amount, currency));
+  // What is wrong with what was asked is said first; the items that are saved are made again below, from the locked row
+  const asked = input.items === undefined ? null : asItems(null);
+  if (asked && !Array.isArray(asked)) return { status: 'bad_terms', message: asked.message };
   // With items there is no one amount to charge: the job holds its cheapest price (the column is always positive), and a checkout of a page
   // with items only ever takes the total of what was picked
-  const amountMinor = items ? Math.min(...items.map((item) => item.amountMinor)) : amountToMinor(input.amount, currency);
+  const amountMinor = asked ? Math.min(...asked.map((item) => item.amountMinor)) : amountToMinor(input.amount, currency);
   if (amountMinor === null) return { status: 'bad_terms', message: 'The amount must be more than zero, with no more decimals than the currency has' };
   const description = input.description ? fitWords(input.description.replace(/[\u0000-\u001f\u007f]/g, ' '), 200) : null;
   // A service that insists on a description, or only takes some currencies, says so now, to the one setting this up, instead of every
@@ -254,9 +262,16 @@ export async function createPageJob(input: CreateJob): Promise<CreateJobOutcome>
     const currencyField = made.params.find((param) => param.name === definition.payment?.create.currency);
     if (currencyField?.oneOf && !currencyField.oneOf.some((allowed) => allowed.toUpperCase() === currency)) return { status: 'bad_terms', message: `This payment service takes only ${currencyField.oneOf.join(', ')}` };
   }
-  const data = { ownerId: connection.ownerId, connectionId: connection.id, definitionHash: connection.definitionHash as string, artifactVersion: artifact.latestVersion, amountMinor, currency, items: items ? (items as unknown as Prisma.InputJsonValue) : Prisma.DbNull, description, madeByBot: row.bot.name.slice(0, 255), status: 'active', stoppedAt: null };
-  const job = await prisma.appPageJob.upsert({ where: { artifactId: artifact.id }, create: { artifactId: artifact.id, ...data }, update: data });
-  return { status: 'ok', job: jobView(job, connection.name), replaced: !!existing, waitsForPublish: waitsForPublish(job.artifactVersion, artifact.publishedVersion) };
+  const data = { ownerId: connection.ownerId, connectionId: connection.id, definitionHash: termsHash(connection.definitionHash as string, !!asked), artifactVersion: artifact.latestVersion, amountMinor, currency, description, madeByBot: row.bot.name.slice(0, 255), status: 'active', stoppedAt: null };
+  const { job, replaced } = await prisma.$transaction(async (tx) => {
+    // Held while the items are read and written again, so an item marked sold out at the same moment keeps its mark
+    await tx.$queryRaw`SELECT "id" FROM "app_page_jobs" WHERE "artifact_id" = ${artifact.id} FOR UPDATE`;
+    const existing = await tx.appPageJob.findUnique({ where: { artifactId: artifact.id }, select: { items: true } });
+    const items = asked ? (asItems(itemsOf(existing?.items)) as PageItem[]) : null;
+    const terms = { ...data, items: items ? (items as unknown as Prisma.InputJsonValue) : Prisma.DbNull };
+    return { job: await tx.appPageJob.upsert({ where: { artifactId: artifact.id }, create: { artifactId: artifact.id, ...terms }, update: terms }), replaced: !!existing };
+  });
+  return { status: 'ok', job: jobView(job, connection.name), replaced, waitsForPublish: waitsForPublish(job.artifactVersion, artifact.publishedVersion) };
 }
 
 /**
@@ -379,12 +394,13 @@ export type CheckoutOutcome =
   | { status: 'limit' };
 
 /**
- * What a buyer of a page with items picked, as the host that drew the list sends it. `total` is the sum the buyer was shown, in the
- * currency's smallest units: it can only ever stop a checkout (prices changed since), never set what is charged.
+ * What a buyer of a page with items picked, as the host that drew the list sends it. `total` is the sum the buyer was shown, in the smallest
+ * units of `currency`, the one shown with it: the two can only ever stop a checkout (prices changed since), never set what is charged.
  */
 export interface Basket {
   items: Picked[];
   total: number;
+  currency: string;
   note?: string;
   contact?: string;
 }
@@ -443,7 +459,7 @@ function checkoutTerms(job: CheckoutJob | null, seesLatest: boolean, displayed: 
   // An app with test and live keys needs to know which one this key is: a payment is never taken with a key of a kind it could not tell
   if (definition?.modes && !connection.keyMode) return null;
   // A definition that changed since the owner asked for this is not the one they agreed to: payments wait for them to ask again
-  if (!definition?.payment || job.definitionHash !== connection.definitionHash) return null;
+  if (!definition?.payment || job.definitionHash !== termsHash(connection.definitionHash as string, !!itemsOf(job.items))) return null;
   // Terms set on a version newer than the one this buyer is shown (a draft, while the link still shows what was published before) are not
   // the terms that page showed them: nothing is made until the owner publishes again
   if (shownVersionFor(job.artifact, seesLatest) < job.artifactVersion) return 'not_published' as const;
@@ -452,6 +468,11 @@ function checkoutTerms(job: CheckoutJob | null, seesLatest: boolean, displayed: 
   if (displayed !== 'order_made' && (displayed === null || displayed < job.artifactVersion)) return 'page_changed' as const;
   return { job, connection, definition, payment: definition.payment };
 }
+
+/** Orders that can no longer be paid: the service has had its last word, or it never gave this order a payment to ask about. */
+const NEVER_PAID: Prisma.AppPageOrderWhereInput = { OR: [{ reconciled: true }, { providerRef: null }] };
+/** What a buyer wrote for the seller, taken off an order. */
+const NO_BUYER_WORDS = { note: null, contact: null };
 
 /**
  * Every move an order makes is one guarded write and one line of history, together: the move happens only from the states it names (so two
@@ -475,6 +496,7 @@ async function moveOrder(orderId: string, move: OrderMove, db?: Prisma.Transacti
     if (!left || !from.includes(left)) return null;
     const moved = await tx.appPageOrder.updateMany({ where: { id: orderId, status: left, ...(move.lease ? { checkedAt: move.lease.checkedAt } : {}) }, data: { status: move.to, ...move.data } });
     if (moved.count !== 1) return null;
+    if (move.to === 'not_paid' || move.to === 'cant_confirm') await tx.appPageOrder.updateMany({ where: { id: orderId, ...NEVER_PAID }, data: NO_BUYER_WORDS });
     await tx.appPageOrderEvent.create({ data: { orderId, fromStatus: left, toStatus: move.to, reason: typeof move.reason === 'function' ? move.reason(left) : move.reason } });
     return left;
   };
@@ -554,7 +576,8 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
       const picked = basketLines(menu, input.basket.items);
       if (picked === 'bad') return 'gone' as const;
       if (picked === 'sold_out') return 'sold_out' as const;
-      if (picked.total !== input.basket.total) return 'price_changed' as const;
+      // The total is a number of smallest units: it only says what the buyer saw together with its currency
+      if (picked.total !== input.basket.total || input.basket.currency !== terms.job.currency) return 'price_changed' as const;
       amountMinor = picked.total;
       lines = picked.lines;
     } else if (input.basket) return 'price_changed' as const;
@@ -1149,7 +1172,7 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
   // A closed order that the service still does not call completed stays closed. When the service names a final failed state nothing more is asked
   // after the late window: that is its last word. Anything else (started, authorised only) is not, and stays in the long wait.
   if (wasClosed) {
-    if (failed) await prisma.appPageOrder.updateMany({ where: { id: order.id, status: 'not_paid' }, data: { reconciled: true } }).catch(() => undefined);
+    if (failed) await prisma.appPageOrder.updateMany({ where: { id: order.id, status: 'not_paid' }, data: { reconciled: true, ...NO_BUYER_WORDS } }).catch(() => undefined);
     return failed && pastWindow ? nothingMoreToAsk(view('not_paid')) : view('not_paid');
   }
   // Only a state the service names as final closes an order early; anything else (started, authorised only, a state we never heard of) stays
@@ -1512,6 +1535,19 @@ export async function sweepPageOrders(now: Date = new Date(), deps: GuardDeps = 
   for (const order of never) {
     if (await moveOrder(order.id, { from: 'creating', to: 'not_paid', reason: 'start_never_finished', data: { closedAt: new Date(order.createdAt.getTime() + limits.checkoutOpenHours * HOUR) } }).catch(() => false)) sweep.ended += 1;
   }
+  // A service may never give a last word about a checkout nobody paid: once the buyer would be told that no payment could be confirmed, what
+  // they wrote for the seller is not kept any longer (the looks at the service go on)
+  const saidOverBefore = now.getTime() - LONG_WAIT_WORDS_MS - limits.latePaymentHours * HOUR;
+  await prisma.appPageOrder.updateMany({
+    where: {
+      status: { in: ['not_paid', 'cant_confirm'] },
+      AND: [
+        { OR: [{ note: { not: null } }, { contact: { not: null } }] },
+        { OR: [{ closedAt: { lte: new Date(saidOverBefore) } }, { closedAt: null, createdAt: { lte: new Date(saidOverBefore - limits.checkoutOpenHours * HOUR) } }] },
+      ],
+    },
+    data: NO_BUYER_WORDS,
+  });
   const quiet = new Date(now.getTime() - SWEEP_QUIET_MS);
   const room: Room = { platformSpent: false };
   // The long wait is a pass of its own, by each order's own schedule, so orders that are due never wait behind ones that are not

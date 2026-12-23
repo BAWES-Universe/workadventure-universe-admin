@@ -3,7 +3,7 @@
 import { useState, useSyncExternalStore } from 'react';
 
 /**
- * Under "Paid" on a public page: the buyer may tell the seller how to reach them (item 46). Nothing is asked before paying and nothing is
+ * Under "Paid" on a public page: the buyer may tell the seller how to reach them (item 46). Nothing is
  * required: Universe holds no buyer names, so this is the only way a seller can get back to a buyer. In the game the window draws the same.
  */
 export const CONTACT_WORDS = {

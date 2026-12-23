@@ -29,7 +29,7 @@ export interface SaleView {
   currency: string;
   /** When it was paid (when Orbit learned of it), or started when it is not paid. */
   at: string;
-  /** What the buyer chose to tell the seller. */
+  /** What the buyer chose to tell the seller. Shown only once the payment is made. */
   note: string | null;
   contact: string | null;
   /** What was bought, on a page with items. */
@@ -68,8 +68,8 @@ const saleView = (order: SaleRow): SaleView => ({
   amount: minorToText(order.amountMinor, order.currency),
   currency: order.currency,
   at: (order.paidAt ?? order.createdAt).toISOString(),
-  note: order.note,
-  contact: order.contact,
+  note: order.status === 'paid' ? order.note : null,
+  contact: order.status === 'paid' ? order.contact : null,
   lines: linesOf(order.items)?.map(({ name, qty }) => ({ name, qty })) ?? null,
 });
 

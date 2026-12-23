@@ -38,7 +38,7 @@ describe('buying from a page with items', () => {
     expect(sent).toEqual([]);
     host.confirmBasket('Reception', 'maya@example.test');
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(sent).toEqual([{ intentId: 'k'.repeat(24), shownVersion: 2, recoveryCode: 'k'.repeat(43), basket: { items: [{ id: 'i1', qty: 1 }, { id: 'i2', qty: 2 }], total: 12000, note: 'Reception', contact: 'maya@example.test' } }]);
+    expect(sent).toEqual([{ intentId: 'k'.repeat(24), shownVersion: 2, recoveryCode: 'k'.repeat(43), basket: { items: [{ id: 'i1', qty: 1 }, { id: 'i2', qty: 2 }], total: 12000, currency: 'KWD', note: 'Reception', contact: 'maya@example.test' } }]);
     expect(told.at(-1)).toMatchObject({ status: 'started', request: 'r1' });
     expect(line().basket).toBeFalsy();
     host.destroy();
@@ -70,6 +70,19 @@ describe('buying from a page with items', () => {
     host.confirmBasket('', '');
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(line().basket?.problem).toBe('price_changed');
+    host.destroy();
+  });
+
+  it('has what the buyer wrote there again when the order is shown again', async () => {
+    const { say, line, host } = setUp({ status: 409, body: { code: 'price_changed' } });
+    await say({ request: 'r1', items: [{ id: 'i1', qty: 1 }] });
+    host.confirmBasket('Reception', 'maya@example.test');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(line().basket).toMatchObject({ problem: 'price_changed', note: 'Reception', contact: 'maya@example.test' });
+    // Back to change the order: the next one still has it
+    host.cancelBasket('Ring twice', 'maya@example.test');
+    await say({ request: 'r2', items: [{ id: 'i2', qty: 1 }] });
+    expect(line().basket).toMatchObject({ note: 'Ring twice', contact: 'maya@example.test' });
     host.destroy();
   });
 });
