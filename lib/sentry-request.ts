@@ -14,8 +14,15 @@ const DROPPED_KEY =
 // Attributes whose whole value is one address
 const ADDRESS_KEY = /^(?:url|url\.full|http\.url|http\.target|request_path)$/;
 
-// An address inside a longer text (a span's name, an error's message): a full one, or a path that starts with a slash
-const ADDRESS_IN_TEXT = /((?:\b[a-z][a-z0-9+.-]*:\/\/|(?:^|[^\w.])\/)[^\s?#"'`<>]*)[?#][^\s"'`<>]*/gi;
+// An address inside a longer text is looked for one run at a time (up to a space, a double quote or an angle bracket),
+// so a long text costs the same per letter as a short one. A header is sent by anyone, signed in or not
+const PIECE = /[^\s"`<>]+/g;
+
+// The name and password written into an address
+const SIGN_IN = /:\/\/[^\s/?#"`<>]*@/g;
+
+/** The longest a kept header is sent. */
+const MAX_HEADER = 500;
 
 // Not read: the SDK's own working notes (they hold the live request), and code positions, which are not addresses
 const NOT_READ = new Set(['sdkProcessingMetadata', 'stacktrace', 'debug_meta', 'sdk', 'modules']);
@@ -23,18 +30,30 @@ const NOT_READ = new Set(['sdkProcessingMetadata', 'stacktrace', 'debug_meta', '
 /** How deep a record is read. What is deeper is not sent. */
 const MAX_DEPTH = 12;
 
-/** The same text with the query and fragment cut from every address in it. */
-export function withoutQueries(value: string): string {
-  return value.replace(ADDRESS_IN_TEXT, '$1');
+/** A run of text cut at the first ? or # after a slash. A mark with nothing after it ends a sentence, and stays. */
+function withoutTail(piece: string): string {
+  const slash = piece.indexOf('/');
+  if (slash < 0) return piece;
+  const mark = piece.slice(slash).search(/[?#]/);
+  return mark < 0 || slash + mark === piece.length - 1 ? piece : piece.slice(0, slash + mark);
 }
 
-/** One address, cut at its first ? or #. */
+/** The same text with the query, fragment and any name and password cut from every address in it. */
+export function withoutQueries(value: string): string {
+  return value.replace(SIGN_IN, '://').replace(PIECE, withoutTail);
+}
+
+/** One address, cut at its first ? or #, without any name and password. */
 function bareAddress(value: string): string {
-  return value.split(/[?#]/, 1)[0];
+  return value.replace(SIGN_IN, '://').split(/[?#]/, 1)[0];
 }
 
 function keptHeaders(headers: object): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(headers).filter(([name]) => KEPT_HEADERS.has(name.toLowerCase())));
+  return Object.fromEntries(
+    Object.entries(headers)
+      .filter(([name]) => KEPT_HEADERS.has(name.toLowerCase()))
+      .map(([name, value]) => [name, typeof value === 'string' ? value.slice(0, MAX_HEADER) : value]),
+  );
 }
 
 function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<object>): void {

@@ -97,6 +97,46 @@ describe('what a record says about a request', () => {
   });
 });
 
+
+// Anyone can send a header or words of any length: reading them must not hold up the server
+const LONG = [
+  ['slashes', '/'.repeat(100_000)],
+  ['dots', 'a.'.repeat(50_000)],
+  ['schemes', 'a://'.repeat(25_000)],
+  ['marks', 'a/?'.repeat(33_000)],
+] as const;
+
+describe('addresses and long texts', () => {
+  it.each([
+    ["GET https://x.example.test/o'neil?token=QUERYSECRET", "GET https://x.example.test/o'neil"],
+    ['a/b?token=QUERYSECRET', 'a/b'],
+    ['./a?token=QUERYSECRET', './a'],
+    ['#/room?token=QUERYSECRET', '#/room'],
+    ['{"url":"/a?token=QUERYSECRET"}', '{"url":"/a"}'],
+    ['https://user:PASSSECRET@x.example.test/a', 'https://x.example.test/a'],
+    ['could not reach redis://:PASSSECRET@cache:6379', 'could not reach redis://cache:6379'],
+    ['write to someone@example.test about https://x.example.test/a', 'write to someone@example.test about https://x.example.test/a'],
+  ])('%s', (text, expected) => {
+    expect(withoutQueries(text)).toBe(expected);
+  });
+
+  it('leaves a name and password out of an address field too', () => {
+    const event = cleanSentryRequest({ request: { url: 'https://user:PASSSECRET@x.example.test/a?b=1' } });
+    expect(event.request.url).toBe('https://x.example.test/a');
+  });
+
+  it.each(LONG)('reads a long run of %s quickly', (_name, text) => {
+    const started = performance.now();
+    withoutQueries(text);
+    expect(performance.now() - started).toBeLessThan(50);
+  });
+
+  it('sends only the start of a long header', () => {
+    const event = cleanSentryRequest({ request: { headers: { 'user-agent': '/'.repeat(100_000), accept: 'a'.repeat(501) } } });
+    expect(event.request.headers).toEqual({ 'user-agent': '/'.repeat(500), accept: 'a'.repeat(500) });
+  });
+});
+
 describe('both server configs', () => {
   it.each(['sentry.server.config', 'sentry.edge.config'])('%s cleans errors and traces', (file) => {
     jest.isolateModules(() => {
