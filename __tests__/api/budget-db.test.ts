@@ -195,6 +195,12 @@ run('the Budget page and its warnings', () => {
       const turnedDown = await PUT(request('PUT', { listeningKey: 'org-key-1234567890' }));
       expect(turnedDown.status).toBe(400);
       expect(await prisma.appSetting.findUnique({ where: { key: 'budget-soniox-key' } })).toBeNull();
+      // No answer from the service: nothing is saved and the page is told so
+      fetchSpy.mockImplementation(async () => new Response('down', { status: 503 }));
+      const unchecked = await PUT(request('PUT', { listeningKey: 'org-key-1234567890' }));
+      expect(unchecked.status).toBe(502);
+      expect((await unchecked.json()).error).toContain('not saved');
+      expect(await prisma.appSetting.findUnique({ where: { key: 'budget-soniox-key' } })).toBeNull();
       fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ available_balance_usd: 12 }), { status: 200 }));
       const saved = await PUT(request('PUT', { listeningKey: 'org-key-1234567890' }));
       expect(saved.status).toBe(200);
@@ -553,5 +559,15 @@ run('the Budget page and its warnings', () => {
       await prisma.voiceProvider.deleteMany({ where: { id: { in: made.map((provider) => provider.id) } } });
       await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: accounts.map((provider) => provider.providerId) } } });
     }
+  });
+
+  it('says chat only to someone who can be told there', async () => {
+    const view = async (who: 'boss' | 'quiet') => {
+      mockUser.current = { id: people[who].id, email: people[who].email };
+      return (await (await GET(new NextRequest('https://orbit.example.test/api/admin/budget'))).json()).inChat;
+    };
+    expect(await view('boss')).toBe(true);
+    // No chat address and no Brick of their own
+    expect(await view('quiet')).toBe(false);
   });
 });

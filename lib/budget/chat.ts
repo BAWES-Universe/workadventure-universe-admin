@@ -36,6 +36,12 @@ async function brickOf(userId: string): Promise<string | null> {
   return own?.id ?? null;
 }
 
+/** Whether warnings can be said to this person in chat at all: it takes a chat address and a Brick of their own. */
+export async function canBeToldInChat(userId: string): Promise<boolean> {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { matrixChatId: true } });
+  return !!user?.matrixChatId && !!(await brickOf(userId));
+}
+
 export function budgetUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const base = (env.NEXT_PUBLIC_API_URL || env.ADMIN_API_URL || '').replace(/\/+$/, '');
   return base ? `${base}${BUDGET_PATH}` : null;

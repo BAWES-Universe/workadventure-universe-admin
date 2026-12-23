@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within, cleanup } from '@testing-library/react';
 
 /** The Budget page: what runs out soon, this month added up, what is left at each paid service, when to warn, and who changed a limit. */
 
@@ -56,6 +56,7 @@ const report = (over: Partial<BudgetReport> = {}): BudgetReport => ({
   speechSeconds: { used: 31 * 3600, ceiling: 80 * 3600 },
   warn: { warnDays: 7, urgentDays: 2 },
   listeningKey: null,
+  inChat: true,
   changes: [{ id: 'c1', at: '2026-12-20T18:15:00.000Z', by: 'Khalid', setting: 'meter', before: readMeterSettings({ poolCeilingMicros: 25_000_000 }), after: readMeterSettings({ poolCeilingMicros: 30_000_000 }) }],
   ...over,
 });
@@ -93,6 +94,17 @@ it('adds the month up, marks what was worked out, and opens the matching limit f
   // Nothing priced is unknown, never zero
   expect(screen.getByTestId('budget-area-files').textContent).toContain('Unknown');
   expect(screen.getByTestId('budget-area-files').textContent).not.toContain('$0');
+});
+
+it('mentions chat only to someone who gets the chat message', async () => {
+  render(<BudgetPage />);
+  expect((await screen.findByTestId('budget-warn')).textContent).toContain('On Orbit home and in your Universe chat, and again at 2 days');
+  cleanup();
+  fetchMock.mockResolvedValue(ok(report({ inChat: false })));
+  render(<BudgetPage />);
+  const warn = (await screen.findByTestId('budget-warn')).textContent;
+  expect(warn).toContain('On Orbit home, and again at 2 days');
+  expect(warn).not.toContain('chat');
 });
 
 it('says what counts toward the Apps limit when own sign-in fees are in the amount', async () => {

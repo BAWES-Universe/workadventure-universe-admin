@@ -1,4 +1,5 @@
 import { recentChanges, type LimitChange } from './changes';
+import { canBeToldInChat } from './chat';
 import { getWarnSettings } from './check';
 import { savedSonioxKey, type FetchLike } from './providers';
 import { factsOf, readBudgetState, type LimitRow, type MonthState, type ServiceRow } from './state';
@@ -15,12 +16,20 @@ export interface BudgetReport {
   speechSeconds: { used: number; ceiling: number | null };
   warn: WarnSettings;
   listeningKey: { last4: string } | null;
+  /** Whether the person looking also gets warnings in their Universe chat. */
+  inChat: boolean;
   changes: LimitChange[];
 }
 
-export async function budgetReport(options: { now?: Date; fetchImpl?: FetchLike } = {}): Promise<BudgetReport> {
+export async function budgetReport(options: { now?: Date; fetchImpl?: FetchLike; viewerId?: string } = {}): Promise<BudgetReport> {
   const now = options.now ?? new Date();
-  const [state, warn, key, changes] = await Promise.all([readBudgetState({ now, fetchImpl: options.fetchImpl }), getWarnSettings(), savedSonioxKey(), recentChanges()]);
+  const [state, warn, key, changes, inChat] = await Promise.all([
+    readBudgetState({ now, fetchImpl: options.fetchImpl }),
+    getWarnSettings(),
+    savedSonioxKey(),
+    recentChanges(),
+    options.viewerId ? canBeToldInChat(options.viewerId) : false,
+  ]);
   const running = [...state.services, ...state.limits]
     .flatMap((row) => {
       const level = levelOf(row.outlook, warn);
@@ -36,6 +45,7 @@ export async function budgetReport(options: { now?: Date; fetchImpl?: FetchLike 
     speechSeconds: state.speechSeconds,
     warn,
     listeningKey: key ? { last4: key.last4 } : null,
+    inChat,
     changes,
   };
 }

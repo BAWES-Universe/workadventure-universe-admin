@@ -474,7 +474,7 @@ export function Budget() {
                 <Title>Before something runs out</Title>
                 <Sub>
                   <Words>
-                    On Orbit home and in your Universe chat, and again at {report.warn.urgentDays} {report.warn.urgentDays === 1 ? 'day' : 'days'}
+                    {report.inChat ? 'On Orbit home and in your Universe chat' : 'On Orbit home'}, and again at {report.warn.urgentDays} {report.warn.urgentDays === 1 ? 'day' : 'days'}
                   </Words>
                 </Sub>
               </div>

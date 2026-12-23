@@ -35,9 +35,10 @@ async function lookAgain() {
 
 /** GET /api/admin/budget - what runs out soon, this month, what is left at each paid service, and who changed a limit. Super admins only. */
 export async function GET(request: NextRequest) {
-  if (!(await superAdmin(request))) return refused();
+  const user = await superAdmin(request);
+  if (!user) return refused();
   try {
-    return NextResponse.json(await budgetReport());
+    return NextResponse.json(await budgetReport({ viewerId: user.id }));
   } catch (error) {
     return failed('read the page', error);
   }
@@ -53,7 +54,7 @@ export async function PATCH(request: NextRequest) {
     const value = { ...checked.value };
     await prisma.appSetting.upsert({ where: { key: WARN_SETTING }, create: { key: WARN_SETTING, value, updatedById: user.id }, update: { value, updatedById: user.id } });
     await lookAgain();
-    return NextResponse.json(await budgetReport());
+    return NextResponse.json(await budgetReport({ viewerId: user.id }));
   } catch (error) {
     return failed('save when to warn', error);
   }
@@ -75,11 +76,13 @@ export async function PUT(request: NextRequest) {
     if (key !== null) {
       const answer = await readBalance('soniox', 'https://api.soniox.com', key);
       if (!answer.ok && answer.refused) return NextResponse.json({ error: 'That key was refused. It needs to be an organization key.' }, { status: 400 });
+      // A key nobody could check is not saved: the one already there stays, and "Saved" always means it was read
+      if (!answer.ok) return NextResponse.json({ error: 'The service did not answer, so the key was not saved. Try again.' }, { status: 502 });
     }
     await saveSonioxKey(key, user.id);
     if (key !== null) await takeReadings([{ item: 'listening', source: 'soniox', key: () => key, base: 'https://api.soniox.com', kind: 'balance' }], new Date(), undefined, 'soniox');
     await lookAgain();
-    return NextResponse.json(await budgetReport());
+    return NextResponse.json(await budgetReport({ viewerId: user.id }));
   } catch (error) {
     return failed('save the key', error);
   }
