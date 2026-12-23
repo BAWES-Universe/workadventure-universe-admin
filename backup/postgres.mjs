@@ -98,7 +98,8 @@ function session(address, app) {
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let marker = 0;
   return {
-    async query(sql) {
+    child,
+    async query(sql, timeoutMs = timeLimitMs()) {
       const end = `--done-${++marker}--`;
       child.stdin.write(`${sql};\n\\echo ${end}\n`);
       const rows = [];
@@ -106,7 +107,7 @@ function session(address, app) {
       const timer = setTimeout(() => {
         late = true;
         child.kill('SIGKILL');
-      }, timeLimitMs());
+      }, timeoutMs);
       try {
         for (;;) {
           const { value, done } = await lines.next();
@@ -127,42 +128,60 @@ function session(address, app) {
   };
 }
 
+/** A watch that has not answered within this is no watch. */
+const WATCH_ANSWER_MS = 10_000;
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
 /**
  * Runs `work`, and gives way the moment anything else waits for a lock it holds: a migration, or the queries queued
- * behind one, must never be held up by a backup. `work` is given the name its connections must use.
+ * behind one, must never be held up by a backup. If that can no longer be watched, the work is stopped at once.
+ * `work` is given the name its connections must use.
  */
 export async function givingWay(address, work) {
   const app = `universe-backup-${randomUUID().slice(0, 8)}`;
+  const ours = `SELECT pid FROM pg_stat_activity WHERE application_name = '${app}'`;
+  const terminate = `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '${app}'`;
   const watcher = session(address, 'universe-backup-watch');
   let done = false;
   let stepped = false;
+  let lost = false;
   try {
-    await watcher.query('SELECT 1');
-    const ours = `SELECT pid FROM pg_stat_activity WHERE application_name = '${app}'`;
+    await watcher.query('SELECT 1', WATCH_ANSWER_MS);
     const watch = (async () => {
       while (!done) {
-        const [waiting] = await watcher.query(`SELECT count(*) FROM pg_stat_activity w WHERE pg_blocking_pids(w.pid) && ARRAY(${ours}) AND w.pid <> ALL (ARRAY(${ours}))`);
+        const [waiting] = await watcher.query(`SELECT count(*) FROM pg_stat_activity w WHERE pg_blocking_pids(w.pid) && ARRAY(${ours}) AND w.pid <> ALL (ARRAY(${ours}))`, WATCH_ANSWER_MS);
         if (Number(waiting) > 0) {
           stepped = true;
-          await watcher.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '${app}'`);
+          await watcher.query(terminate, WATCH_ANSWER_MS);
           return;
         }
-        await new Promise((next) => setTimeout(next, 500));
+        await pause(500);
       }
-    })();
-    let failed;
-    watch.catch((error) => (failed = error));
+    })().catch(async () => {
+      if (done) return;
+      lost = true;
+      // Unwatched, it must not go on: its programs are stopped, any started meanwhile too, and its sessions ended
+      while (!done) {
+        for (const child of children) if (child !== watcher.child) child.kill('SIGKILL');
+        await run('psql', [...PSQL, '-c', terminate], { env: sessionEnv(address), timeoutMs: WATCH_ANSWER_MS }).catch(() => {});
+        await pause(500);
+      }
+    });
+    const why = () => {
+      if (lost) return new Safe('stopped: the watch for anything waiting on this job was lost');
+      if (stepped) return new Safe('stepped aside: something else was waiting for a lock (a migration?)');
+      return null;
+    };
     try {
       const result = await work(app);
       done = true;
       await watch;
-      if (failed) throw failed;
+      if (lost) throw why();
       return result;
     } catch (error) {
       done = true;
-      await watch.catch(() => {});
-      if (stepped) throw new Safe('stepped aside: something else was waiting for a lock (a migration?)');
-      throw error;
+      await watch;
+      throw why() ?? error;
     }
   } finally {
     done = true;
@@ -218,7 +237,10 @@ export async function keyList(address, file, { name, takenAt }) {
 
 const shellWord = (word) => `'${word.replaceAll("'", `'\\''`)}'`;
 
-/** A throwaway Postgres of the given version, listening only on a socket in its own temporary folder. */
+/**
+ * A throwaway Postgres of the given version, listening only on a socket in its own temporary folder. Code inside a
+ * restored dump runs in it, so it is started with none of the job's settings or secrets.
+ */
 export async function scratchServer(major, work) {
   return withTempDir(async (dir) => {
     const data = join(dir, 'data');
@@ -230,35 +252,72 @@ export async function scratchServer(major, work) {
       await chown(dir, uid, gid);
     }
     const as = (command, args) => (root ? ['su', ['postgres', '-s', '/bin/sh', '-c', [command, ...args].map(shellWord).join(' ')]] : [command, args]);
-    const stop = as(pgBin('pg_ctl', major), ['-D', data, '-m', 'immediate', '-w', 'stop']);
-    await run(...as(pgBin('initdb', major), ['-D', data, '-U', 'postgres', '--auth=trust', '--encoding=UTF8']));
-    const forget = onStop(() => spawnSync(...stop));
+    const clean = Object.fromEntries(['PATH', 'LANG', 'HOME', 'TMPDIR'].filter((name) => process.env[name]).map((name) => [name, process.env[name]]));
+    const server = (command, args) => run(...as(command, args), { env: clean, bare: true });
+    const stop = [pgBin('pg_ctl', major), ['-D', data, '-m', 'immediate', '-w', 'stop']];
+    await server(pgBin('initdb', major), ['-D', data, '-U', 'postgres', '--auth=trust', '--encoding=UTF8']);
+    const forget = onStop(() => spawnSync(...as(...stop), { env: clean }));
     try {
       // Its output goes to a file, or the server would hold this program's pipes open
-      await run(...as(pgBin('pg_ctl', major), ['-D', data, '-l', join(dir, 'log'), '-w', '-o', `-c listen_addresses='' -c unix_socket_directories='${dir}' -p 5499`, 'start']));
-      return await work((database) => `postgresql://postgres@/${database}?host=${encodeURIComponent(dir)}&port=5499`);
+      await server(pgBin('pg_ctl', major), ['-D', data, '-l', join(dir, 'log'), '-w', '-o', `-c listen_addresses='' -c unix_socket_directories='${dir}' -p 5499`, 'start']);
+      return await work((database, user = 'postgres') => `postgresql://${user}@/${database}?host=${encodeURIComponent(dir)}&port=5499`);
     } finally {
       forget();
-      await run(...stop).catch(() => {});
+      await server(...stop).catch(() => {});
     }
   }, 'pg');
 }
 
-export async function restoreDump(address, file, major) {
+export async function restoreDump(address, file, major, extra = []) {
   const env = sessionEnv(address);
-  await run(pgBin('pg_restore', major), ['--exit-on-error', '--no-owner', '--no-privileges', `--dbname=${env.PGDATABASE}`, file], { env });
+  await run(pgBin('pg_restore', major), ['--exit-on-error', '--no-owner', '--no-privileges', ...extra, `--dbname=${env.PGDATABASE}`, file], { env });
+}
+
+// Lets the restoring role fill what the superuser made
+const HAND_OVER = `DO $$ DECLARE s text; BEGIN
+  FOR s IN SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' LOOP
+    EXECUTE format('ALTER SCHEMA %I OWNER TO restorer', s);
+    EXECUTE format('GRANT ALL ON ALL TABLES IN SCHEMA %I TO restorer', s);
+    EXECUTE format('GRANT ALL ON ALL SEQUENCES IN SCHEMA %I TO restorer', s);
+  END LOOP;
+  FOR s IN SELECT fdwname FROM pg_foreign_data_wrapper LOOP
+    EXECUTE format('GRANT USAGE ON FOREIGN DATA WRAPPER %I TO restorer', s);
+  END LOOP;
+END $$`;
+
+/**
+ * A dump carries code (checks, index expressions, defaults), so it is restored by a role that is not a superuser. The
+ * superuser makes only the schemas and extensions, from what this image ships. Event triggers, publications and
+ * subscriptions are no part of the data and are left out.
+ */
+async function restoreAsOwner(file, major, urlOf) {
+  await ask(urlOf('postgres'), 'CREATE ROLE restorer LOGIN BYPASSRLS');
+  await ask(urlOf('postgres'), 'CREATE DATABASE restored OWNER restorer');
+  const contents = (await run(pgBin('pg_restore', major), ['--list', file])).split('\n').filter((line) => /^\d+;/.test(line));
+  const special = (line) => /^\d+; \d+ \d+ (SCHEMA|EXTENSION|EVENT TRIGGER) /.exec(line)?.[1];
+  const plain = ['--no-comments', '--no-security-labels', '--no-publications', '--no-subscriptions'];
+  await withTempDir(async (dir) => {
+    const restore = async (user, name, lines) => {
+      if (!lines.length) return;
+      await writeFile(join(dir, name), `${lines.join('\n')}\n`);
+      await restoreDump(urlOf('restored', user), file, major, [...plain, `--use-list=${join(dir, name)}`]);
+    };
+    await restore('postgres', 'first', contents.filter((line) => ['SCHEMA', 'EXTENSION'].includes(special(line))));
+    await ask(urlOf('restored'), HAND_OVER);
+    await restore('restorer', 'rest', contents.filter((line) => !special(line)));
+  });
 }
 
 /** Restores a dump into a throwaway server and checks that every table came back with the rows it had. */
 export async function restoreTest(file, { major, counts }) {
   return scratchServer(major, async (urlOf) => {
-    await ask(urlOf('postgres'), 'CREATE DATABASE restored');
-    await restoreDump(urlOf('restored'), file, major).catch((error) => {
+    await restoreAsOwner(file, major, urlOf).catch((error) => {
       throw new Safe(`Restore test failed: ${error.message}`);
     });
     const wrong = [];
     for (const [table, expected] of Object.entries(counts)) {
-      const found = Number((await ask(urlOf('restored'), `SELECT count(*) FROM ${table}`))[0]);
+      // Not as the superuser: even counting can run code the dump brought
+      const found = Number((await ask(urlOf('restored', 'restorer'), `SELECT count(*) FROM ${table}`))[0]);
       if (found !== expected) wrong.push(`${table}: ${found} of ${expected}`);
     }
     if (wrong.length) throw new Safe(`Restore test failed, rows differ: ${wrong.slice(0, 10).join('; ')}`);

@@ -153,7 +153,7 @@ describe('settings', () => {
   });
 
   it('refuses values that would keep nothing or make no sense', async () => {
-    for (const body of [{}, { keepDaily: 0 }, { hourUtc: 24 }, { keepWeekly: 1.5 }, { dropPercent: 100 }, { acceptDrops: false }, { seenAt: '2026-01-01T00:00:00Z' }, { acceptDrops: true, seenAt: 'soon' }, { dropsAcceptedAt: '2030-01-01' }, { constructor: 1 }, { other: 1 }]) {
+    for (const body of [{}, { keepDaily: 0 }, { hourUtc: 24 }, { keepWeekly: 1.5 }, { dropPercent: 100 }, { minimumDays: 6 }, { acceptDrops: false }, { seenAt: '2026-01-01T00:00:00Z' }, { acceptDrops: true, seenAt: 'soon' }, { dropsAcceptedAt: '2030-01-01' }, { constructor: 1 }, { other: 1 }]) {
       expect((await PATCH(request('/api/admin/backups', 'PATCH', body))).status).toBe(400);
     }
     expect(mockRows.size).toBe(0);

@@ -160,6 +160,14 @@ async function bucket() {
     for (const source of from) {
       await run('rclone', ['copy', source, target, '--files-from-raw', names, '--ignore-existing'], { env }).catch(nothingThere);
     }
+    // Copying nothing is no error to rclone: what is there afterwards is what says it worked
+    const there = join(dir, 'there');
+    await run('rclone', ['lsf', '-R', '--files-only', target], { stdoutFile: there }).catch(nothingThere);
+    let found = 0;
+    for await (const file of linesOf(there)) if (kept.has(file)) found++;
+    if (found < kept.size) {
+      throw new Safe(`only ${found} of ${kept.size} listed files are in ${name}'s restore. The others are not in the copy: they were added after it was made, or BACKUP_FILES_DEST or BACKUP_NAME is not what it was made with`);
+    }
     console.log(`Restored the files of ${name}`);
   });
 }
