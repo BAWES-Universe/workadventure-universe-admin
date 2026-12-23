@@ -375,6 +375,11 @@ export function createEngine(deps: EngineDeps) {
       if (now().getTime() - last >= SPEND_WARN_EVERY_MS) {
         spendWarned.set(key, now().getTime());
         logger.warn('spend_blocked', { slot: job.slot, reason: code });
+        try {
+          await store.noteSpendBlocked(job.slot, code, now());
+        } catch {
+          logger.warn('spend_note_failed', { slot: job.slot });
+        }
       }
       return { kind: 'retry', jobId: job.id, verdict: { kind: 'wait', reasonCode: code, severity: null, shelf: null, retry: true } };
     };

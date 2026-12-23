@@ -105,25 +105,27 @@ const PAGES: Record<string, [string, string]> = {
   company_error: ['The company had an error.', 'حدث خطأ عند الشركة.'],
   turned_down: ['The company turned the request down.', 'رفضت الشركة الطلب.'],
   no_answer: ['The company did not answer.', 'لم ترد الشركة.'],
+  changed: ['The model was changed or removed while the check ran.', 'تغيّر النموذج أو أُزيل أثناء الفحص.'],
   unreadable: ['The model answered in a form Universe can’t read.', 'رد النموذج بصيغة لا يستطيع Universe قراءتها.'],
   wrong_model: ['A different model answered than the one chosen.', 'رد نموذج غير النموذج المختار.'],
   charged_more: ['The model charged more than its own price allows.', 'تقاضى النموذج أكثر مما يسمح به سعره.'],
   no_pictures: ['The pictures on the page could not be checked.', 'تعذر فحص الصور في الصفحة.'],
-  budget: ['The monthly amount did not let the check run.', 'لم يسمح المبلغ الشهري بإجراء الفحص.'],
   inside: ['Something inside Universe failed before the check was saved.', 'حدث خلل داخل Universe قبل حفظ الفحص.'],
   other: ['The check failed for another reason.', 'فشل الفحص لسبب آخر.'],
   unsaved: ['No cause was saved for these.', 'لم يُحفظ سبب لهذه.'],
   model_stopped: ['It charged more than its own price allows, so it is not asked any more.', 'تقاضى أكثر مما يسمح به سعره، فلم يعد يُسأل.'],
   month_empty: ['No monthly amount is typed for checks, so nothing is checked.', 'لم يُكتب مبلغ شهري للفحوص، فلا يُفحص شيء.'],
-  month_used: ['This month’s amount for checks is used up.', 'نفد مبلغ هذا الشهر المخصص للفحوص.'],
+  month_used: ['What is left of this month’s amount does not cover a check.', 'المتبقي من مبلغ هذا الشهر لا يغطي فحصًا.'],
+  no_price: ['The model in use states no highest price, so it is not asked.', 'النموذج المستخدم لا يحدد أعلى سعر، فلا يُسأل.'],
+  amount_unread: ['The monthly amount could not be read.', 'تعذرت قراءة المبلغ الشهري.'],
 };
 
 const VOICE: Record<string, [string, string]> = {
   timeout: ['The check took too long.', 'استغرق الفحص وقتًا أطول من اللازم.'],
   invalid_result: ['The model answered in a form Universe can’t read.', 'رد النموذج بصيغة لا يستطيع Universe قراءتها.'],
-  unavailable: ['The model did not answer.', 'لم يرد النموذج.'],
+  unavailable: ['The check could not be made. The exact cause was not saved.', 'تعذر إجراء الفحص. لم يُحفظ السبب الدقيق.'],
   uncalibrated: ['The model in use has not passed its test.', 'النموذج المستخدم لم يجتز اختباره.'],
-  limit: ['The monthly amount did not let the check run.', 'لم يسمح المبلغ الشهري بإجراء الفحص.'],
+  limit: ['A limit or a stopped model held the check back. Which one was not saved.', 'منع أحد الحدود أو نموذج موقوف إجراء الفحص. لم يُحفظ أيهما.'],
 };
 
 const word = (table: Record<string, [string, string]>, code: string, fallback: string) => table[code] ?? table[fallback];
@@ -160,8 +162,8 @@ export function issueWords(issue: Pick<Issue, 'source' | 'code' | 'people' | 'pl
     return { title: 'Code jobs stopped for everyone', titleAr: 'توقفت مهام البرمجة للجميع', cause, causeAr };
   }
   if (source === 'pages') {
-    const [cause, causeAr] = word(PAGES, code, 'other');
-    if (code === 'model_stopped') return { title: 'A decision model was stopped', titleAr: 'أُوقف أحد نماذج القرار', cause, causeAr };
+    const [cause, causeAr] = word(PAGES, code.replace('_in_use', ''), 'other');
+    if (code.startsWith('model_stopped')) return { title: 'A decision model was stopped', titleAr: 'أُوقف أحد نماذج القرار', cause, causeAr };
     if (PAGES_WAITING.includes(code)) return { title: 'Community pages are waiting for a check', titleAr: 'صفحات المجتمع تنتظر الفحص', cause, causeAr };
     return { title: 'Community page checks failed', titleAr: 'فشلت فحوص صفحات المجتمع', cause, causeAr };
   }
@@ -221,7 +223,7 @@ export function issueDraft(issue: IssueDetail): { title: string; body: string; m
   const mark = `issue: ${issue.key}`;
   const title = `[Issue] ${issue.source === 'limit' ? words.cause.replace(/\.$/, '') : `${words.title}: ${words.cause.replace(/\.$/, '')}`} (${issue.code})`;
   // A stopped model is one stop, not a count of anything
-  const counts = issue.code === 'model_stopped' ? [] : [`${issueCounts(issue)} in the last 30 days.`, ''];
+  const counts = issue.code.startsWith('model_stopped') ? [] : [`${issueCounts(issue)} in the last 30 days.`, ''];
   const body = [words.cause, '', ...counts, `source: ${issue.source}`, `code: ${issue.code}`, mark].join('\n');
   return { title, body, mark };
 }

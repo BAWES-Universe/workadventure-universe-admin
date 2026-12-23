@@ -89,6 +89,12 @@ export class MemoryDecisionStore implements DecisionStore {
   async isOvercharged(connectionId: string) {
     return this.overcharged.has(connectionId);
   }
+  blocked = new Map<string, { reason: string; at: Date }>();
+
+  async noteSpendBlocked(slot: string, reason: string, at: Date) {
+    this.blocked.set(slot, { reason, at });
+  }
+
   async markOvercharged(connectionId: string) {
     this.overcharged.add(connectionId);
   }

@@ -94,6 +94,8 @@ export interface DecisionStore {
   /** A connected model that once charged more than its price allows. It is the model and its price, so it covers every setting that uses them. */
   isOvercharged(connectionId: string): Promise<boolean>;
   markOvercharged(connectionId: string): Promise<void>;
+  /** Why checks of a slot are held back before any call is made, and when it was last so. The Issues page reads it. */
+  noteSpendBlocked(slot: DecisionSlotId, reason: string, at: Date): Promise<void>;
   listEvents(slot: DecisionSlotId, limit: number): Promise<Array<ChangeEvent & { id: string; createdAt: Date }>>;
   /** A connected decision model (its id and company), or null. Nothing else can be a route: never a Brick's or a person's key. */
   getConnection(connectionId: string): Promise<ProviderRef | null>;

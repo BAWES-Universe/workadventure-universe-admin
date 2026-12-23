@@ -5,6 +5,7 @@
 import { prisma } from '@/lib/db';
 import { issueDetail, listIssues, moveIssue } from '@/lib/issues';
 import { pauseCodeJobs, resumeCodeJobs } from '@/lib/workbench/state';
+import { prismaDecisionStore } from '@/lib/decisions/store-prisma';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -184,12 +185,14 @@ run('page and voice checks on the Issues page', () => {
     ).id;
     await log({});
     await log({ createdAt: ago(3) });
-    await log({ errorCode: null, reasonCode: 'commit_failed' });
+    await log({ errorCode: null, reasonCode: 'gate_unavailable' });
     await log({ errorCode: 'something a company sent', reasonCode: 'something a company sent' });
     // A check that only watched, and one that passed, are not failures
     await log({ mode: 'shadow', errorCode: 'timeout' });
     await log({ verdict: 'eligible', errorCode: null, reasonCode: 'clean' });
     await job('gave-up', 'failed');
+    const settled = await job('not-handed-on', 'queued');
+    await prisma.decisionJob.update({ where: { id: settled.id }, data: { verdict: { kind: 'eligible' } } });
     for (const reason of ['timeout', 'no_live_route', 'uncertain']) await prisma.voiceDecisionLog.create({ data: { outcome: 'review', reason, latencyMs: 5 } });
   });
 
@@ -200,7 +203,6 @@ run('page and voice checks on the Issues page', () => {
     await prisma.discoverCollection.delete({ where: { id: collectionId } });
     await prisma.voiceDecisionLog.deleteMany({ where: { latencyMs: 5 } });
     await prisma.decisionSlot.updateMany({ where: { slot: 'discover-check' }, data: { liveRevisionId: null } });
-    await prisma.decisionMonth.deleteMany({});
     await prisma.issueCase.deleteMany({ where: { key: { startsWith: 'pages.' } } });
     await prisma.user.delete({ where: { id: ownerId } });
     await prisma.$disconnect();
@@ -210,7 +212,7 @@ run('page and voice checks on the Issues page', () => {
     const list = await listIssues('new');
     const of = (key: string) => list.issues.find((issue) => issue.key === key);
     expect(of('pages.key_refused')).toMatchObject({ times: 2, pages: 1, people: 1, effect: 'unfinished' });
-    expect(of('pages.inside')).toMatchObject({ times: 1 });
+    expect(of('pages.inside')).toMatchObject({ times: 2 });
     expect(of('pages.other')).toMatchObject({ times: 1 });
     expect(of('pages.unsaved')).toMatchObject({ times: 1 });
     expect(of('pages.no_answer')).toBeUndefined();
@@ -233,18 +235,43 @@ run('page and voice checks on the Issues page', () => {
     expect((await issueDetail(key))?.state).toBe('fixed');
   });
 
-  it('says pages are waiting when the monthly amount is empty or used up, and only then', async () => {
+  it('leaves a stopped model that a check uses until another is chosen', async () => {
+    const revision = await prisma.decisionRevision.create({
+      data: { slot: 'discover-check', number: 9001, providerId: connectionId, protocol: 'chat', model: 'checker-1', policyVersion: 'p1', state: 'live' },
+    });
+    await prisma.decisionSlot.upsert({ where: { slot: 'discover-check' }, create: { slot: 'discover-check', liveRevisionId: revision.id }, update: { liveRevisionId: revision.id } });
+    await prisma.issueCase.deleteMany({ where: { key: { startsWith: 'pages.' } } });
+    const key = `pages.model_stopped_in_use.${connectionId}`;
+    expect(await issueDetail(key)).toMatchObject({ state: 'new', draft: null });
+    expect(await moveIssue(key, 'fixed')).toBe(false);
+    await prisma.decisionRevision.delete({ where: { id: revision.id } });
+  });
+
+  it('says why pages are waiting, only while the engine still says so and pages still wait', async () => {
     await job('waiting', 'queued');
-    const slot = { liveRevisionId: `${tag}-revision` };
-    await prisma.decisionSlot.upsert({ where: { slot: 'discover-check' }, create: { slot: 'discover-check', ...slot }, update: slot });
-    await prisma.decisionMonth.deleteMany({});
+    await prismaDecisionStore.noteSpendBlocked('discover-check', 'spending_limit_required', ago(0.1));
     expect(await issueDetail('pages.month_empty')).toMatchObject({ pages: 1, people: 1, effect: 'stopped', draft: null, fix: { kind: 'decisions' } });
     expect(await moveIssue('pages.month_empty', 'fixed')).toBe(false);
-    const period = new Date().toISOString().slice(0, 7);
-    await prisma.decisionMonth.create({ data: { id: 'all', limitMicros: BigInt(1_000_000), period, committedMicros: BigInt(1_000_000) } as never });
+    await prismaDecisionStore.noteSpendBlocked('discover-check', 'spending_limit_reached', ago(0.1));
     expect(await issueDetail('pages.month_used')).toMatchObject({ pages: 1 });
-    await prisma.decisionMonth.updateMany({ data: { committedMicros: BigInt(0) } });
-    expect(await issueDetail('pages.month_used')).toBeNull();
     expect(await issueDetail('pages.month_empty')).toBeNull();
+    // A note the engine stopped writing, and a page that no longer waits
+    await prismaDecisionStore.noteSpendBlocked('discover-check', 'spending_limit_reached', ago(2));
+    expect(await issueDetail('pages.month_used')).toBeNull();
+    await prismaDecisionStore.noteSpendBlocked('discover-check', 'spending_limit_reached', ago(0.1));
+    await prisma.discoverCollection.update({ where: { id: collectionId }, data: { state: 'private' } });
+    expect(await issueDetail('pages.month_used')).toBeNull();
+    await prisma.appSetting.deleteMany({ where: { key: 'decision-blocked:discover-check' } });
+  });
+
+  it('drops a try the check got over, and one the monthly amount held back', async () => {
+    const got = await job('got-over', 'done');
+    await log({ jobId: got.id, errorCode: 'provider_http_429', reasonCode: 'provider_http_429' });
+    await log({ errorCode: null, reasonCode: 'spending_limit_reached' });
+    const keys = (await listIssues('new')).issues.map((issue) => issue.key);
+    expect(keys).not.toContain('pages.busy');
+    expect(keys.filter((key) => key === 'pages.other')).toHaveLength(1);
+    expect((await issueDetail('pages.other'))?.fix).toBeNull();
+    await prisma.decisionLog.deleteMany({ where: { jobId: got.id } });
   });
 });

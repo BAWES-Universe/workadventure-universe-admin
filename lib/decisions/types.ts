@@ -200,6 +200,9 @@ export const PAID_RETRIES = 2;
 /** Why a paid call was refused before it was made. The job waits; it is never a pass. */
 export type SpendRefusal = 'spending_limit_required' | 'spending_limit_reached' | 'unknown_ceiling' | 'spending_unavailable' | 'overcharged';
 
+/** The app_settings row saying why a slot's checks are held back (lib/decisions/engine.ts writes it). */
+export const spendBlockedKey = (slot: DecisionSlotId) => `decision-blocked:${slot}`;
+
 export type JobMode = 'live' | 'shadow';
 export type JobStatus = 'queued' | 'running' | 'waiting' | 'done' | 'stale' | 'failed';
 

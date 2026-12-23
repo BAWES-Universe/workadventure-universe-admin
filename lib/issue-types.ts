@@ -47,11 +47,11 @@ export interface Issue {
 }
 
 /** Page checks the monthly amount is holding back now. */
-export const PAGES_WAITING = ['month_empty', 'month_used'];
+export const PAGES_WAITING = ['month_empty', 'month_used', 'no_price', 'amount_unread'];
 
 /** A stop that is still on is never marked away: it leaves the page when what stopped it is put right. */
 export const leavesByItself = (issue: Pick<Issue, 'source' | 'code'>) =>
-  issue.source === 'codejobs' || issue.source === 'backup' || (issue.source === 'pages' && PAGES_WAITING.includes(issue.code));
+  issue.source === 'codejobs' || issue.source === 'backup' || (issue.source === 'pages' && (PAGES_WAITING.includes(issue.code) || issue.code === 'model_stopped_in_use'));
 
 export interface IssueList {
   state: IssueTab;

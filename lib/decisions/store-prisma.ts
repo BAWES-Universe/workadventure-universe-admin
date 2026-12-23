@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
+import { spendBlockedKey, isDecisionSlot, isProtocol } from '@/lib/decisions/types';
 import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict, FirstAnswer } from '@/lib/decisions/types';
 import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
 import { isCompanyId } from './companies';
@@ -125,6 +125,12 @@ function build(db: Db): DecisionStore {
 
     async markOvercharged(connectionId) {
       await db.decisionConnection.updateMany({ where: { id: connectionId }, data: { overchargedAt: new Date() } });
+    },
+
+    async noteSpendBlocked(slot, reason, at) {
+      const key = spendBlockedKey(slot);
+      const value = { reason, at: at.toISOString() };
+      await db.appSetting.upsert({ where: { key }, create: { key, value }, update: { value } });
     },
 
     async listEvents(slot, limit) {

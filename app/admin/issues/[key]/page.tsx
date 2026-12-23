@@ -122,7 +122,7 @@ export default function IssuePage() {
   const draft = issue.draft;
   // A stop that is still on has no people or list of times, and leaves the page on its own. A stopped model has no list either
   const stop = leavesByItself(issue);
-  const noLists = stop || issue.code === 'model_stopped';
+  const noLists = stop || issue.code.startsWith('model_stopped');
   const handledElsewhere = issue.source === 'player' || stop;
   const resets = issue.meter ? new Date(issue.meter.resetsAt).toLocaleDateString(ar ? 'ar-SA-u-ca-gregory' : 'en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' }) : '';
   return (

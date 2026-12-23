@@ -15,8 +15,7 @@ import { isAppKey } from '@/lib/provider-apps/key';
 import { getCodeJobPause } from '@/lib/workbench/state';
 import { issueDraft } from '@/lib/issue-words';
 import { backupCards } from '@/lib/backup-view';
-import { readMonth } from '@/lib/decisions/month-spend';
-import { JOB_SLOTS } from '@/lib/decisions/types';
+import { JOB_SLOTS, spendBlockedKey } from '@/lib/decisions/types';
 import { reportFailure } from '@/lib/report-failure';
 import { leavesByItself, type Issue, type IssueDetail, type IssueEffect, type IssueList, type IssueSource, type IssueState, type IssueTab } from '@/lib/issue-types';
 
@@ -251,67 +250,123 @@ export const PAGE_CAUSES: Record<string, string[]> = {
   key_refused: ['provider_http_401', 'provider_http_403'],
   no_money: ['provider_http_402'],
   busy: ['provider_http_429'],
-  no_answer: ['timeout', 'network_error', 'unavailable', 'transient', 'provider_unavailable'],
+  no_answer: ['timeout', 'network_error', 'unavailable', 'transient'],
   unreadable: ['bad_schema', 'invalid_result'],
   wrong_model: ['route_mismatch'],
   charged_more: ['charge_outside_ceiling'],
   no_pictures: ['missing_image', 'invalid_image', 'no_image_support', 'partial_coverage', 'coverage_incomplete'],
-  budget: ['spending_limit_reached', 'spending_limit_required', 'unknown_ceiling', 'spending_unavailable', 'overcharged'],
+  changed: ['route_changed', 'provider_unavailable'],
   inside: ['gate_unavailable', 'gate_timeout', 'commit_failed', 'engine_error', 'route_unavailable', 'no_adapter', 'probe_not_reserved'],
 };
+
+/** The causes another model, key or price can put right. The others get no button. */
+const PAGE_FIXABLE = ['key_refused', 'no_money', 'busy', 'company_error', 'turned_down', 'no_answer', 'unreadable', 'wrong_model', 'charged_more', 'no_pictures'];
+
+/**
+ * Why the engine can hold a check back before any call (SpendRefusal). These are not failed tries: they are the waiting card. A model
+ * stopped for overcharging has its own card, so it has no cause here.
+ */
+const HELD_BACK: Record<string, string> = {
+  spending_limit_required: 'month_empty',
+  spending_limit_reached: 'month_used',
+  unknown_ceiling: 'no_price',
+  spending_unavailable: 'amount_unread',
+};
+const NOT_TRIES = [...Object.keys(HELD_BACK), 'overcharged'];
+/** The engine writes the reason again at least every ten minutes while checks are held back. */
+const HELD_FRESH = 30 * 60_000;
 
 const PAGE_CODE = Prisma.sql`CASE ${Prisma.join(
   Object.entries(PAGE_CAUSES).map(([code, saved]) => Prisma.sql`WHEN d."saved" IN (${Prisma.join(saved)}) THEN ${code}`),
   ' ',
 )} WHEN d."saved" LIKE 'provider_http_5%' THEN 'company_error' WHEN d."saved" LIKE 'provider_http_%' THEN 'turned_down' ELSE 'other' END`;
 
-/** A check that only watched is not listed: nothing waits on it. */
+/** A check that only watched is not listed, nor one that got over its failure: nothing waits on either. */
 const pageTries = (now: Date) => Prisma.sql`
   FROM (
     SELECT d."subject_ref", d."slot", d."created_at" AS happened_at, ${PAGE_CODE} AS code
-    FROM (SELECT "subject_ref", "slot", "created_at", COALESCE("error_code", "reason_code") AS saved FROM "decision_logs"
-      WHERE "mode" = 'live' AND "verdict" = 'wait' AND "created_at" >= ${since(now)}) d
+    FROM (SELECT "job_id", "subject_ref", "slot", "created_at", COALESCE("error_code", "reason_code") AS saved FROM "decision_logs"
+      WHERE "slot" IN (${Prisma.join([...JOB_SLOTS])}) AND "mode" = 'live' AND "verdict" = 'wait' AND "created_at" >= ${since(now)}) d
+    WHERE d."saved" NOT IN (${Prisma.join(NOT_TRIES)}) AND NOT EXISTS (SELECT 1 FROM "decision_jobs" done WHERE done."id" = d."job_id" AND done."status" = 'done')
     UNION ALL
     SELECT j."subject_ref", j."slot", j."updated_at", 'unsaved' FROM "decision_jobs" j
-    WHERE j."mode" = 'live' AND j."status" = 'failed' AND j."updated_at" >= ${since(now)} AND (j."verdict" IS NULL OR j."verdict" = 'null'::jsonb)
+    WHERE j."slot" IN (${Prisma.join([...JOB_SLOTS])}) AND j."mode" = 'live' AND j."status" = 'failed' AND j."updated_at" >= ${since(now)}
+      AND (j."verdict" IS NULL OR j."verdict" = 'null'::jsonb)
       AND NOT EXISTS (SELECT 1 FROM "decision_logs" l WHERE l."job_id" = j."id" AND l."verdict" = 'wait')
+    UNION ALL
+    -- An answer that could not be handed on keeps its verdict on a job that is not done. The log holds only the verdict
+    SELECT j."subject_ref", j."slot", j."updated_at", 'inside' FROM "decision_jobs" j
+    WHERE j."slot" IN (${Prisma.join([...JOB_SLOTS])}) AND j."mode" = 'live' AND j."status" IN ('queued', 'failed') AND j."updated_at" >= ${since(now)}
+      AND j."verdict" IS NOT NULL AND j."verdict" <> 'null'::jsonb
   ) t`;
 
 /** Whose page each row is about: the maker of the artifact or shared Brick, or the owner of the collection. Only ever counted. */
 const PAGE_OWNERS = Prisma.sql`
-  LEFT JOIN "discover_listings" s ON t."subject_ref" = 'l:' || s."id"
+  LEFT JOIN "discover_listings" s ON t."subject_ref" LIKE 'l:%' AND s."id" = substr(t."subject_ref", 3)
   LEFT JOIN "discover_items" i ON i."id" = s."item_id"
   LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
   LEFT JOIN "brick_templates" b ON b."id" = i."brick_template_id"
-  LEFT JOIN "discover_collections" c ON t."subject_ref" = 'c:' || c."id"`;
+  LEFT JOIN "discover_collections" c ON t."subject_ref" LIKE 'c:%' AND c."id" = substr(t."subject_ref", 3)`;
 
 const PAGE_COUNTS = Prisma.sql`COUNT(DISTINCT COALESCE(a."owner_id", b."maker_id", c."owner_id"))::int AS people, COUNT(DISTINCT t."subject_ref")::int AS pages`;
 
 type PageCounted = { code: string; times: number; people: number; pages: number; last_at: Date | null };
 
 async function waitingPages(now: Date): Promise<Group[]> {
-  // With no model in use nothing is asked, and the Decision models screen says so
-  if (!(await prisma.decisionSlot.count({ where: { slot: { in: [...JOB_SLOTS] }, liveRevisionId: { not: null } } }))) return [];
-  const { limitMicros, spentMicros } = await readMonth(prisma);
-  const code = limitMicros === null ? 'month_empty' : spentMicros >= limitMicros ? 'month_used' : null;
-  if (!code) return [];
-  const [row] = await prisma.$queryRaw<PageCounted[]>(Prisma.sql`
-    SELECT ${code} AS code, COUNT(*)::int AS times, ${PAGE_COUNTS}, MAX(t."updated_at") AS last_at
-    FROM (SELECT "subject_ref", "updated_at" FROM "decision_jobs" WHERE "mode" = 'live' AND "status" IN ('queued', 'waiting')) t ${PAGE_OWNERS}`);
-  if (!row || row.pages === 0) return [];
-  return [{ source: 'pages', code, scope: '', effect: 'stopped', times: row.pages, people: row.people, bricks: null, pages: row.pages, lastAt: row.last_at ?? now }];
+  const notes = await prisma.appSetting.findMany({ where: { key: { in: JOB_SLOTS.map(spendBlockedKey) } } });
+  const held = new Map<string, { slots: string[]; at: Date }>();
+  for (const slot of JOB_SLOTS) {
+    const value = notes.find((note) => note.key === spendBlockedKey(slot))?.value as { reason?: unknown; at?: unknown } | undefined;
+    const code = typeof value?.reason === 'string' ? HELD_BACK[value.reason] : undefined;
+    const at = new Date(typeof value?.at === 'string' ? value.at : 0);
+    if (!code || !(now.getTime() - at.getTime() < HELD_FRESH)) continue;
+    const one = held.get(code) ?? { slots: [], at };
+    one.slots.push(slot);
+    if (at > one.at) one.at = at;
+    held.set(code, one);
+  }
+  const groups: Group[] = [];
+  for (const [code, { slots, at }] of held) {
+    // Only pages that still wait: one withdrawn or listed since is not
+    const [row] = await prisma.$queryRaw<PageCounted[]>(Prisma.sql`
+      SELECT ${code} AS code, COUNT(*)::int AS times, ${PAGE_COUNTS}, NULL::timestamp AS last_at
+      FROM (SELECT "subject_ref" FROM "decision_jobs" WHERE "slot" IN (${Prisma.join(slots)}) AND "mode" = 'live' AND "status" = 'queued') t ${PAGE_OWNERS}
+      WHERE s."state" = 'checking' OR c."state" = 'checking'`);
+    if (row?.pages) groups.push({ source: 'pages', code, scope: '', effect: 'stopped', times: row.pages, people: row.people, bricks: null, pages: row.pages, lastAt: at });
+  }
+  return groups;
+}
+
+/** A model that charged more than its own price allows. One that a check uses now stays until another is chosen. */
+async function stoppedModels(): Promise<Group[]> {
+  const stopped = await prisma.decisionConnection.findMany({ where: { overchargedAt: { not: null } }, select: { id: true, name: true, overchargedAt: true } });
+  if (stopped.length === 0) return [];
+  const slots = await prisma.decisionSlot.findMany({ where: { liveRevisionId: { not: null } }, select: { liveRevisionId: true } });
+  const used = await prisma.decisionRevision.findMany({ where: { id: { in: slots.map((slot) => slot.liveRevisionId!) } }, select: { providerId: true, fallback: true } });
+  const inUse = new Set(used.flatMap((one) => [one.providerId, (one.fallback as { providerId?: string } | null)?.providerId]));
+  return stopped.map((one) => ({
+    source: 'pages',
+    code: inUse.has(one.id) ? 'model_stopped_in_use' : 'model_stopped',
+    scope: one.id,
+    effect: 'stopped',
+    times: 1,
+    people: null,
+    bricks: null,
+    model: one.name,
+    lastAt: one.overchargedAt!,
+  }));
 }
 
 async function pageGroups(now: Date): Promise<Group[]> {
   const [rows, stopped, waiting] = await Promise.all([
     prisma.$queryRaw<PageCounted[]>(Prisma.sql`
       SELECT t.code, COUNT(*)::int AS times, ${PAGE_COUNTS}, MAX(t.happened_at) AS last_at ${pageTries(now)} ${PAGE_OWNERS} GROUP BY t.code`),
-    prisma.decisionConnection.findMany({ where: { overchargedAt: { not: null } }, select: { id: true, name: true, overchargedAt: true } }),
+    stoppedModels(),
     waitingPages(now),
   ]);
   return [
     ...rows.map((row): Group => ({ source: 'pages', code: row.code, scope: '', effect: 'unfinished', times: row.times, people: row.people, bricks: null, pages: row.pages, lastAt: row.last_at ?? now })),
-    ...stopped.map((one): Group => ({ source: 'pages', code: 'model_stopped', scope: one.id, effect: 'stopped', times: 1, people: null, bricks: null, model: one.name, lastAt: one.overchargedAt! })),
+    ...stopped,
     ...waiting,
   ];
 }
@@ -494,7 +549,7 @@ async function partsOf(group: Group, now: Date): Promise<Parts> {
     if (leavesByItself(group)) return { ...NOTHING, fix: DECISIONS_PAGE };
     const rows = await prisma.$queryRaw<{ happened_at: Date; slot: string }[]>(Prisma.sql`
       SELECT t.happened_at, t."slot" ${pageTries(now)} WHERE t.code = ${group.code} ORDER BY t.happened_at DESC LIMIT ${EACH}`);
-    return { ...NOTHING, each: once(rows.map((row) => ({ at: row.happened_at, label: row.slot }))), fix: DECISIONS_PAGE };
+    return { ...NOTHING, each: once(rows.map((row) => ({ at: row.happened_at, label: row.slot }))), fix: PAGE_FIXABLE.includes(group.code) ? DECISIONS_PAGE : null };
   }
   if (group.source === 'voice') {
     const rows = await prisma.voiceDecisionLog.findMany({ where: { ...voiceWhere(now), reason: group.code }, orderBy: { createdAt: 'desc' }, take: EACH, select: { createdAt: true } });
