@@ -1,8 +1,9 @@
 -- Decision models added from Orbit: their own table (never a chat provider a Brick can pick), and the second yes before a
--- Candidate may watch real items. New table and one nullable column; every statement can run again after a stop half way.
+-- Candidate may watch real items. New tables and two nullable columns; every statement can run again after a stop half way.
 SET lock_timeout = '5s';
 
 ALTER TABLE "decision_slots" ADD COLUMN IF NOT EXISTS "watch_revision_id" TEXT;
+ALTER TABLE "decision_jobs" ADD COLUMN IF NOT EXISTS "first_answer" JSONB;
 
 RESET lock_timeout;
 
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS "decision_connections" (
   "price_out" DOUBLE PRECISION NOT NULL,
   "image" BOOLEAN NOT NULL DEFAULT false,
   "terms_seen" VARCHAR(10) NOT NULL,
+  "overcharged_at" TIMESTAMP(3),
   "created_by_id" TEXT,
   "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT "decision_connections_pkey" PRIMARY KEY ("id")

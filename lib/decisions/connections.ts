@@ -105,7 +105,7 @@ const openrouterList = z.object({
   data: z.array(z.object({
     id: z.string(),
     name: z.string().optional(),
-    pricing: z.object({ prompt: z.string().optional(), completion: z.string().optional(), request: z.string().optional() }).optional(),
+    pricing: z.object({ prompt: z.string().optional(), completion: z.string().optional(), request: z.string().optional(), image: z.string().optional() }).optional(),
     architecture: z.object({ input_modalities: z.array(z.string()).optional() }).optional(),
   })),
 });
@@ -125,7 +125,8 @@ export async function listModels(company: CompanyId, key: string | null, request
         name: (model.name ?? model.id).replace(/^[^:]+:\s*/, ''),
         inPerM: prompt * 1_000_000,
         outPerM: (Number(model.pricing?.completion) || 0) * 1_000_000,
-        image: model.architecture?.input_modalities?.includes('image') ?? false,
+        // A price per picture is not in the price a limit is worked out from, so such a model is not given pictures
+        image: (model.architecture?.input_modalities?.includes('image') ?? false) && !(Number(model.pricing?.image ?? 0) > 0),
       }];
     }).sort((a, b) => a.name.localeCompare(b.name));
   }
@@ -266,6 +267,8 @@ export async function addConnection(body: ConnectionBody, proof: string, actorId
     image: info.image,
     termsSeen: TERMS_CHECKED,
     createdById: actorId,
+    // Added anew, with a key and a price that just passed the lines: it may be asked again
+    overchargedAt: null,
   };
   const row = await prisma.decisionConnection.upsert({
     where: { company_model_url: { company: company.id, model: body.model, url } },

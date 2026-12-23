@@ -129,6 +129,7 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
     if (!answer.ok) {
       // A connection cut on the way says nothing about the test, which may still be spending: say so before it is run twice
       if (answer.status === 0 || answer.status >= 500) setFailure(w.cutOff);
+      else if (answer.code === 'terms_changed') setFailure(w.termsChanged);
       else setFailure(answer.code === 'bad_address' || answer.code === 'unknown_model' ? w.noAnswer : problemLine(w, answer, locale));
       return;
     }

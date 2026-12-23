@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
-import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict } from '@/lib/decisions/types';
+import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict, FirstAnswer } from '@/lib/decisions/types';
 import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
 import { isCompanyId } from './companies';
 import { readMonth, reserveMonth, setMonthLimit, settleMonth } from './month-spend';
@@ -31,7 +31,7 @@ const toRevision = (row: { id: string; slot: string; number: number; state: stri
   };
 };
 
-const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string; fingerprint: string; dedupeKey: string; revisionId: string | null; status: string; attempts: number; claim: number; verdict: Prisma.JsonValue; runAfter: Date; createdAt: Date; updatedAt: Date }): JobRecord => ({
+const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string; fingerprint: string; dedupeKey: string; revisionId: string | null; status: string; attempts: number; claim: number; verdict: Prisma.JsonValue; firstAnswer?: Prisma.JsonValue; runAfter: Date; createdAt: Date; updatedAt: Date }): JobRecord => ({
   id: row.id,
   slot: row.slot as DecisionSlotId,
   mode: row.mode === 'shadow' ? 'shadow' : 'live',
@@ -43,6 +43,7 @@ const toJob = (row: { id: string; slot: string; mode: string; subjectRef: string
   attempts: row.attempts,
   claim: row.claim,
   verdict: row.verdict && typeof row.verdict === 'object' ? (row.verdict as unknown as Verdict) : null,
+  firstAnswer: row.firstAnswer && typeof row.firstAnswer === 'object' ? (row.firstAnswer as unknown as FirstAnswer) : null,
   runAfter: row.runAfter,
   createdAt: row.createdAt,
   updatedAt: row.updatedAt,
@@ -118,8 +119,12 @@ function build(db: Db): DecisionStore {
     async addEvent(event) {
       await db.decisionEvent.create({ data: { slot: event.slot, revisionId: event.revisionId, action: event.action, actorId: event.actorId, evidence: json(event.evidence) } });
     },
-    async wasOvercharged(slot, revisionId) {
-      return !!(await db.decisionEvent.findFirst({ where: { slot, revisionId, action: 'overcharged' }, select: { id: true } }));
+    async isOvercharged(connectionId) {
+      return !!(await db.decisionConnection.findFirst({ where: { id: connectionId, overchargedAt: { not: null } }, select: { id: true } }));
+    },
+
+    async markOvercharged(connectionId) {
+      await db.decisionConnection.updateMany({ where: { id: connectionId }, data: { overchargedAt: new Date() } });
     },
 
     async listEvents(slot, limit) {
@@ -150,6 +155,7 @@ function build(db: Db): DecisionStore {
           ...(patch.runAfter ? { runAfter: patch.runAfter } : {}),
           ...(patch.resetAttempts ? { attempts: 0 } : patch.undoAttempt ? { attempts: { decrement: 1 } } : {}),
           ...(patch.verdict !== undefined ? { verdict: json(patch.verdict) } : {}),
+          ...(patch.firstAnswer !== undefined ? { firstAnswer: json(patch.firstAnswer) } : {}),
           // Moved by anyone but the worker holding it: that worker is fenced out from now on
           ...(claim === undefined ? { claim: { increment: 1 } } : {}),
         },

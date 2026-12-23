@@ -13,8 +13,7 @@ import type {
   SpendRecord,
   SpendRefusal,
   ValidationReport,
-  Verdict,
-} from '@/lib/decisions/types';
+  Verdict, FirstAnswer } from '@/lib/decisions/types';
 
 export interface NewRevision {
   slot: DecisionSlotId;
@@ -62,6 +61,7 @@ export interface JobPatch {
   /** Gives back the attempt that claiming took (a claimed job always has at least one). Not a reset: earlier attempts stay counted. */
   undoAttempt?: boolean;
   verdict?: Verdict | null;
+  firstAnswer?: FirstAnswer | null;
 }
 
 export interface ChangeEvent {
@@ -91,8 +91,9 @@ export interface DecisionStore {
    */
   updateRevision(id: string, patch: RevisionPatch, from?: RevisionState, validatingSince?: Date | null): Promise<boolean>;
   addEvent(event: ChangeEvent): Promise<void>;
-  /** Whether a call under this setting was ever charged more than its price allows. */
-  wasOvercharged(slot: DecisionSlotId, revisionId: string): Promise<boolean>;
+  /** A connected model that once charged more than its price allows. It is the model and its price, so it covers every setting that uses them. */
+  isOvercharged(connectionId: string): Promise<boolean>;
+  markOvercharged(connectionId: string): Promise<void>;
   listEvents(slot: DecisionSlotId, limit: number): Promise<Array<ChangeEvent & { id: string; createdAt: Date }>>;
   /** A connected decision model (its id and company), or null. Nothing else can be a route: never a Brick's or a person's key. */
   getConnection(connectionId: string): Promise<ProviderRef | null>;
