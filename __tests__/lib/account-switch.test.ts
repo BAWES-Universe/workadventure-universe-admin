@@ -10,6 +10,7 @@ import {
   getStoredSessionUser,
   storeClientSession,
 } from '@/lib/client-auth';
+import { rememberSeenPage, seenProofOf } from '@/lib/seen-pages';
 
 const SESSION_A = `orb_sess_v2_${'a'.repeat(64)}`;
 const SESSION_B = `orb_sess_v2_${'b'.repeat(64)}`;
@@ -22,6 +23,18 @@ describe('same-tab account switch', () => {
     window.localStorage.clear();
     fetchMock.mockClear();
     global.fetch = fetchMock as unknown as typeof fetch;
+  });
+
+  it.each([
+    ['another known person', 'uuid-a', 'uuid-b', undefined],
+    ['the same person', 'uuid-a', 'uuid-a', 'proof'],
+    ['nobody known before (a new tab)', null, 'uuid-b', 'proof'],
+    ['someone who could not be confirmed', 'uuid-a', null, 'proof'],
+  ])('keeps or forgets the opened shared pages when the handshake follows %s', (_case, before, after, kept) => {
+    if (before) storeClientSession(SESSION_A, 999, before);
+    rememberSeenPage('page', 'proof');
+    adoptHandshakeSession({ sessionId: SESSION_B, userUuid: after });
+    expect(seenProofOf('page')).toBe(kept);
   });
 
   it('only keeps account state for a known, identical user', () => {
