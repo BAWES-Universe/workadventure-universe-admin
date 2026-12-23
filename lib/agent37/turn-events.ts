@@ -31,8 +31,11 @@ const OUTPUT_MAX = 200_000;
 const cut = (value: unknown, max: number): string => (typeof value === 'string' ? value.slice(0, max) : '');
 const count = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : null);
 
-/** One frame (an `event:` name and the text of its `data:` lines) as the event Universe uses, or null for one it leaves out. */
-export function turnEventOf(name: string, data: string): TurnEvent | null {
+const asIs = (text: string): string => text;
+
+/** One frame (an `event:` name and the text of its `data:` lines) as the event Universe uses, or null for one it leaves out. `clean` is run over the words of an error, before they are cut. */
+export function turnEventOf(name: string, data: string, clean: (text: string) => string = asIs): TurnEvent | null {
+  const said = (value: unknown, max: number): string => (typeof value === 'string' ? clean(value).slice(0, max) : '');
   let body: Record<string, unknown> = {};
   try {
     const parsed: unknown = data ? JSON.parse(data) : {};
@@ -53,14 +56,14 @@ export function turnEventOf(name: string, data: string): TurnEvent | null {
     case 'response.tool_call.completed':
       return { type: 'tool', state: 'completed', tool: cut(body.tool, NAME_MAX), ...(count(body.duration_ms) !== null ? { durationMs: count(body.duration_ms) as number } : {}) };
     case 'response.tool_call.failed':
-      return { type: 'tool', state: 'failed', tool: cut(body.tool, NAME_MAX), ...(typeof body.error === 'string' ? { error: cut(body.error, ERROR_MAX) } : {}) };
+      return { type: 'tool', state: 'failed', tool: cut(body.tool, NAME_MAX), ...(typeof body.error === 'string' ? { error: said(body.error, ERROR_MAX) } : {}) };
     case 'response.completed': {
       const usage = body.usage && typeof body.usage === 'object' ? (body.usage as Record<string, unknown>) : null;
       return { type: 'completed', outputText: cut(body.output_text, OUTPUT_MAX), usage: usage ? { inputTokens: count(usage.input_tokens), outputTokens: count(usage.output_tokens) } : null };
     }
     case 'response.failed': {
       const error = body.error && typeof body.error === 'object' ? (body.error as Record<string, unknown>) : {};
-      return { type: 'failed', code: cut(error.code, 60) || 'failed', message: cut(error.message, ERROR_MAX) };
+      return { type: 'failed', code: said(error.code, 60) || 'failed', message: said(error.message, ERROR_MAX) };
     }
     default:
       // `response.reasoning.delta` and anything Agent37 adds later
@@ -72,7 +75,7 @@ export function turnEventOf(name: string, data: string): TurnEvent | null {
  * Reads a streamed answer as events, until it ends. A stream that closes without a terminal event ends with a `failed` one
  * (`stream_ended`), so a caller always sees how a turn ended. Nothing is buffered beyond one frame.
  */
-export async function* readTurn(body: ReadableStream<Uint8Array>): AsyncGenerator<TurnEvent> {
+export async function* readTurn(body: ReadableStream<Uint8Array>, clean: (text: string) => string = asIs): AsyncGenerator<TurnEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let pending = '';
@@ -82,7 +85,7 @@ export async function* readTurn(body: ReadableStream<Uint8Array>): AsyncGenerato
   let held = 0;
   let ended = false;
   const frame = (): TurnEvent | null => {
-    const event = name ? turnEventOf(name, data.join('\n')) : null;
+    const event = name ? turnEventOf(name, data.join('\n'), clean) : null;
     name = '';
     data = [];
     held = 0;

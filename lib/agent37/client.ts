@@ -200,6 +200,9 @@ export class Agent37Client {
   private readonly api: string;
   private readonly sandbox: string;
 
+  /** For text that arrives outside an error answer (a build's report, a turn's events): tidied the same way. */
+  readonly redact = (text: string): string => redactSecrets(text, this.key);
+
   constructor(options: ClientOptions) {
     if (!options.key.trim()) throw new Error('The Agent37 key is empty');
     this.key = options.key.trim();
@@ -508,8 +511,8 @@ export class Agent37Client {
     );
     return {
       status: typeof answer?.status === 'string' ? answer.status : 'created',
-      log: typeof answer?.data === 'string' ? answer.data.slice(-2000) : '',
-      error: answer?.error ? { code: typeof answer.error.code === 'string' ? answer.error.code.slice(0, 60) : null, message: typeof answer.error.message === 'string' ? answer.error.message.slice(0, 300) : '' } : null,
+      log: typeof answer?.data === 'string' ? this.redact(answer.data).slice(-2000) : '',
+      error: answer?.error ? { code: typeof answer.error.code === 'string' ? this.redact(answer.error.code).slice(0, 60) : null, message: typeof answer.error.message === 'string' ? this.redact(answer.error.message).slice(0, 300) : '' } : null,
       template: answer?.template ? { revision: typeof answer.template.revision === 'number' ? answer.template.revision : null, imageDigest: typeof answer.template.image_digest === 'string' ? answer.template.image_digest : null } : null,
     };
   }

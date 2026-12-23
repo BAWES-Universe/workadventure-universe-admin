@@ -982,12 +982,12 @@ export class Agent37ComputerProvider implements ComputerProvider {
       throw new TurnNotSent(error instanceof Error ? error.message : 'The computer could not be found');
     }
     const response = await this.client.openTurn(url, input, signal);
-    return readTurn(response.body as ReadableStream<Uint8Array>);
+    return readTurn(response.body as ReadableStream<Uint8Array>, this.client.redact);
   }
 
   async reattachTurn(ref: string, responseId: string, signal?: AbortSignal): Promise<AsyncGenerator<TurnEvent>> {
     const response = await this.client.reattachTurn(await this.urlOf(ref), responseId, signal);
-    return readTurn(response.body as ReadableStream<Uint8Array>);
+    return readTurn(response.body as ReadableStream<Uint8Array>, this.client.redact);
   }
 
   async cancelTurn(ref: string, responseId: string): Promise<void> {

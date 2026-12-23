@@ -3,6 +3,7 @@
  * No bot that exists today is touched and none is deleted by the migration; from then on only a Brick can wait deleted,
  * a deleted Brick is always off and always has its day, and a suggestion has one row per person and topic.
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -74,6 +75,12 @@ describe('more Bricks, and deleting one with Undo: the migration', () => {
   });
 
   describe('and the one after it, which keeps the switch Undo gives back (20261223110000)', () => {
+    it('gives up after 5 s rather than hold up every read of Bricks while it waits for its lock, and leaves the setting as it found it', () => {
+      const sql = fs.readFileSync(path.join(__dirname, '../../prisma/migrations/20261223110000_brick_deleted_keeps_switch/migration.sql'), 'utf8').replace(/^--.*$/gm, '').trim();
+      expect(sql.startsWith("SET lock_timeout = '5s';")).toBe(true);
+      expect(sql.endsWith('RESET lock_timeout;')).toBe(true);
+    });
+
     it('had let a deleted Brick wait with no saved switch, and no longer does', () => {
       expect(result.keptSwitchChecks.firstCheckAllowedIt).toBe(true);
       expect(result.keptSwitchChecks.deleteWithoutASavedSwitch).toBe(false);

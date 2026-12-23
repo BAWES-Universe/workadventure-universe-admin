@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import * as Sentry from '@sentry/nextjs';
-import { Agent37Error, Agent37Unreached, type Agent37Client, type Instance } from '@/lib/agent37/client';
+import { Agent37Error, Agent37Unreached, type Agent37Client, type Instance, redactSecrets } from '@/lib/agent37/client';
 import type { ExecOptions } from '@/lib/computer-provider';
 import { WakeReplaced } from '@/lib/computer-wake-replaced';
 import { UNIVERSE_COLD } from '@/lib/agent37/image-files';
@@ -600,6 +600,25 @@ describe('the Agent37 provider', () => {
       for await (const event of await p.openTurn('m1', { text: 'Fill the form' })) seen.push(event.type);
       expect(seen).toEqual(['created', 'completed']);
       expect(w.calls).toContain('turn:https://m1.agent37.app:Fill the form');
+    });
+
+    it('tidies the error words of a turn and of a tool, on a new turn and on a reconnected one', async () => {
+      const w = world();
+      const failed = () =>
+        new Response(
+          `event: response.tool_call.failed\ndata: ${JSON.stringify({ tool: 'browser', error: 'sent Bearer abc.DEF-123' })}\n\nevent: response.failed\ndata: ${JSON.stringify({ error: { code: 'Bearer abc.DEF-123', message: 'Bearer abc.DEF-123 was refused' } })}\n\n`,
+        );
+      Object.assign(w.client, { openTurn: async () => failed(), reattachTurn: async () => failed(), redact: (text: string) => redactSecrets(text, 'sk_live_secret') });
+      const p = provider(w);
+      await p.create('bot-1');
+      for (const events of [await p.openTurn('m1', { text: 'x' }), await p.reattachTurn('m1', 'resp-1')]) {
+        const seen = [];
+        for await (const event of events) seen.push(event);
+        expect(seen).toEqual([
+          { type: 'tool', state: 'failed', tool: 'browser', error: 'sent Bearer [removed]' },
+          { type: 'failed', code: 'Bearer [removed]', message: 'Bearer [removed] was refused' },
+        ]);
+      }
     });
 
     it('reconnects, cancels and asks which turn is running at the same address', async () => {

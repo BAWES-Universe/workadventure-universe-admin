@@ -365,5 +365,16 @@ describe('the Agent37 client', () => {
       expect(calls[2].url).toBe('https://api.agent37.com/v1/instances/abc/update');
       expect(calls[2].init.method).toBe('POST');
     });
+
+    it('tidies what a build says back, the reason and the log included, when the answer itself was a success', async () => {
+      // The log line is placed so that the last 2000 characters begin inside the key: cutting first would leave a piece of it
+      const log = `Bearer abc.DEF-123 sk_live_secret\n${'x'.repeat(10)}sk_live_secret${'y'.repeat(1995)}`;
+      const { api } = client([json(200, { status: 'failed', data: log, error: { code: 'bad_sk_live_secret', message: 'Key sk_live_secret was refused' } })]);
+      const build = await api.templateBuild('b');
+      expect(build.error).toEqual({ code: 'bad_[removed]', message: 'Key [removed] was refused' });
+      expect(build.log).not.toContain('secret');
+      expect(build.log).not.toContain('abc.DEF-123');
+      expect(build.log.endsWith('y'.repeat(1995))).toBe(true);
+    });
   });
 });

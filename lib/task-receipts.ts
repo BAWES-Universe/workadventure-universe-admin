@@ -542,7 +542,7 @@ const headerOfRow = (row: ReceiptRow): Header => ({
 
 /**
  * A meter event (a `meter_events` row under `alias`) that is this person's: booked to them, or written against nobody because it was given back to them
- * (`detail.forPersonId`: a computer job that failed on our side). Another person's event under the same task key or run is never on their receipt.
+ * (`detail.forPersonId`: a computer job that failed on our side).
  */
 const eventOfPerson = (alias: Prisma.Sql, person: Prisma.Sql): Prisma.Sql =>
   Prisma.sql`(${alias}"person_id" = ${person} OR (${alias}"person_id" IS NULL AND ${alias}"detail"->>'forPersonId' = ${person}))`;
@@ -558,8 +558,7 @@ async function eventsFor(headers: readonly Header[], personId: string): Promise<
   const keys = headers.map((header) => header.taskKey);
   const bots = [...new Set(headers.map((header) => header.botId))];
   const runs = [...new Set(headers.map((header) => header.runId).filter((run): run is string => !!run))];
-  // Only the reader's own events: a Brick's own thinking for a task is booked to its owner (the ai-usage report counts a task's calls under them), so the receipt of
-  // someone else who asked does not list it: it is not a line they paid, and its note ("Your own key") would name a key that is not theirs
+  // Only the reader's own lines.
   const [rows, opened] = await Promise.all([
     prisma.$queryRaw<Array<{ kind: string; route: string | null; payerKind: string | null; quantity: bigint; costMicros: bigint | null; detail: unknown; jobId: string | null; botId: string | null }>>(Prisma.sql`
     SELECT "kind", "route", "payer_kind" AS "payerKind", "quantity", "cost_micros" AS "costMicros", "detail", "job_id" AS "jobId", "bot_id" AS "botId"
