@@ -1,4 +1,4 @@
--- An App can wake a Brick (approved item 44). Additive only: three new tables and one new nullable column; nothing existing changes.
+-- An App can wake a Brick (approved item 44). Additive only: four new tables and one new nullable column; nothing existing changes.
 -- A lock it cannot get in time fails the migration rather than holding every write behind it. The new table and its foreign
 -- key on brick_items come before the column on brick_item_runs: items before their runs, the order the app takes them.
 SET lock_timeout = '5s';
@@ -50,6 +50,14 @@ CREATE TABLE "app_account_calls" (
 );
 
 CREATE INDEX "app_account_calls_item_id_idx" ON "app_account_calls"("item_id");
+
+CREATE TABLE "app_trigger_removals" (
+    "trigger_id" VARCHAR(255) NOT NULL,
+    "account_id" VARCHAR(255) NOT NULL,
+    "tried_at" TIMESTAMP(3) NOT NULL,
+
+    CONSTRAINT "app_trigger_removals_pkey" PRIMARY KEY ("trigger_id")
+);
 
 ALTER TABLE "brick_item_runs" ADD COLUMN "wake" JSONB;
 

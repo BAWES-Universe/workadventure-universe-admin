@@ -188,6 +188,7 @@ run('an App wakes a Brick, in a real database', () => {
     await prisma.user.deleteMany({ where: { id: { in: people } } });
     await prisma.appSetting.deleteMany({ where: { key: 'app-events' } });
     await prisma.appEventReceipt.deleteMany({});
+    await prisma.appTriggerRemoval.deleteMany({});
     forgetOverrides();
     forgetProviderRows();
     process.env.NEXT_PUBLIC_API_URL = envBefore.url;
@@ -858,6 +859,48 @@ run('an App wakes a Brick, in a real database', () => {
     expect(claimed.wake!.away).toEqual({ from: lost.toISOString(), to: expect.any(String) });
     expect(claimed.wake!.arrivedAt).toBeNull();
     await finish(claimed);
+  });
+
+  it('listens on the new account after signing in again although the old one will not be ended, and keeps asking', async () => {
+    const fahad = await person('fahad');
+    const itemId = (await watch(fahad)).body.item.id;
+    const [old] = heard(fahad);
+    const next = `${fahad.accountId}_new`;
+    const renewed = `ti_${next}_GMAIL_NEW_MESSAGE`;
+    const setAside = () => prisma.appTriggerRemoval.findMany({ where: { accountId: fahad.accountId } });
+    const usual = triggers.remove.getMockImplementation()!;
+    triggers.remove.mockImplementation(async () => {
+      throw new Error('refused');
+    });
+    try {
+      await prisma.appConnection.update({ where: { id: fahad.connectionId }, data: { signInLostAt: new Date() } });
+      await wakeHousekeeping();
+      await prisma.appConnection.update({ where: { id: fahad.connectionId }, data: { signInLostAt: null, providerAccountId: next } });
+      await wakeHousekeeping(later(11 * MIN));
+      // The one look after being away, and from it on the new account is listened to
+      const [first] = await claim(itemId, later(12 * MIN));
+      expect(heard(fahad)).toEqual([old, renewed]);
+      expect((await itemOf(itemId)).wake).toMatchObject({ triggerId: renewed, accountId: next, ending: false });
+      expect(await setAside()).toMatchObject([{ triggerId: old }]);
+      await finish(first, later(12 * MIN));
+
+      expect((await send(message(fahad, { trigger_id: renewed, connected_account_id: next }))).status).toBe(204);
+      const [woken] = await claim(itemId, later(13 * MIN));
+      expect(woken).toBeDefined();
+      await finish(woken, later(13 * MIN));
+
+      triggers.remove.mockClear();
+      await wakeHousekeeping(later(30 * MIN));
+      expect(triggers.remove).toHaveBeenCalledWith(old);
+      expect(await setAside()).toHaveLength(1);
+
+      triggers.remove.mockImplementation(usual);
+      await wakeHousekeeping(later(45 * MIN));
+      expect(await setAside()).toEqual([]);
+      expect(heard(fahad)).toEqual([renewed]);
+    } finally {
+      triggers.remove.mockImplementation(usual);
+    }
   });
 
   it('does not wake when the App use Limits are used up, then or after the rest, and listens again once there is room', async () => {

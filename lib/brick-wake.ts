@@ -35,7 +35,8 @@ import { viewOf, type ItemView } from '@/lib/brick-items';
  * Ending a subscription is noted on the watch (`ending`) before the provider is asked, until its id is cleared: the answer
  * may never come back, so a saved id that is ending is not taken as listening. It is made again, with one catch-up look.
  * Made again right after a run was claimed, no look is owed for that: the run reads all that is new, so a provider that
- * keeps refusing to end one costs no extra runs.
+ * keeps refusing to end one costs no extra runs. One on an account the owner has since signed in again over does not hold
+ * up the new account: it is set aside (app_trigger_removals) and tried again until the provider ends it.
  */
 
 const WAITING_FOR_MAX = 300;
@@ -347,6 +348,16 @@ async function dropSubscription(itemId: string, wait = true): Promise<boolean> {
   }
 }
 
+/** Takes an old account's subscription off this watch while the provider will not end it, keeping it to be tried again. */
+async function setAside(itemId: string, accountId: string, now: Date): Promise<void> {
+  await withAccountLock(accountId, async (tx) => {
+    const wake = await tx.brickWake.findUnique({ where: { itemId } });
+    if (!wake?.triggerId || wake.accountId !== accountId) return;
+    await tx.appTriggerRemoval.createMany({ data: [{ triggerId: wake.triggerId, accountId, triedAt: now }], skipDuplicates: true });
+    await tx.brickWake.update({ where: { itemId }, data: { triggerId: null, accountId: null, ending: false } });
+  });
+}
+
 /**
  * A look is owed although nothing is known to have arrived: after being away, or after a time it could not hear. Kept apart
  * from an arrival, so the run is not told of one. Nothing changes when something already waits. True when it was noted.
@@ -428,7 +439,12 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
 
   const want = able && room && arrivedAt === null && !spent;
   // Signing in again makes a new account at the provider, and a subscription stays on the one it was made on
-  if ((!want || (wake.triggerId && wake.accountId !== account!.accountId)) && !(await dropSubscription(itemId, wait))) return 'failed';
+  const moved = wake.triggerId !== null && account !== null && wake.accountId !== account.accountId;
+  if ((!want || moved) && !(await dropSubscription(itemId, wait))) {
+    if (!moved) return 'failed';
+    // The old account's could not be ended: that is tried again apart, and does not keep the new account unheard
+    await setAside(itemId, wake.accountId!, now);
+  }
   if (!want) return able && !room ? 'no_room' : 'idle';
 
   try {
@@ -495,6 +511,35 @@ const TRY_AGAIN_MS = 10 * 60 * 1000;
 const failedAt = new Map<string, number>();
 let housekeeping = false;
 
+/** Asks the provider again to end what was set aside, the longest untried first. */
+async function endSetAside(now: Date): Promise<void> {
+  const triggers = getAdapter()?.triggers;
+  if (!triggers) return;
+  const due = await prisma.appTriggerRemoval.findMany({ where: { triedAt: { lte: new Date(now.getTime() - TRY_AGAIN_MS) } }, orderBy: { triedAt: 'asc' }, take: HOUSEKEEPING_BATCH });
+  for (const { triggerId, accountId } of due) {
+    try {
+      const marked = await whenFree(accountId, false, async (tx) => {
+        // Held by a watch again: ending it is that watch's business now
+        if ((await tx.brickWake.count({ where: { triggerId } })) > 0) {
+          await tx.appTriggerRemoval.deleteMany({ where: { triggerId } });
+          return null;
+        }
+        await tx.appTriggerRemoval.updateMany({ where: { triggerId }, data: { triedAt: now } });
+        return markCall(tx, accountId, 'ending', null);
+      });
+      if (!marked?.value) continue;
+      try {
+        await triggers.remove(triggerId);
+        await prisma.appTriggerRemoval.deleteMany({ where: { triggerId } });
+      } finally {
+        await unmarkCall(prisma, accountId, marked.value);
+      }
+    } catch (error) {
+      console.error('[BrickWake] Could not end an old account’s subscription; tried again later:', error instanceof Error ? error.message : 'unknown');
+    }
+  }
+}
+
 /**
  * Asked with every look for due work: the watches whose subscription no longer matches how things are (paused, finished,
  * signed out, rested, a new sign-in, an App taken off) are put right. Also forgets old event receipts. One at a time.
@@ -541,6 +586,7 @@ export async function wakeHousekeeping(now: Date = new Date()): Promise<void> {
         console.error('[BrickWake] Could not put a watch in step:', error instanceof Error ? error.message : 'unknown');
       }
     }
+    await endSetAside(now);
   } finally {
     housekeeping = false;
   }

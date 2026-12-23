@@ -1506,6 +1506,15 @@ model AppAccountCall {
   @@map("app_account_calls")
 }
 
+// A subscription on an account its owner has since signed in again over, that the provider would not end: tried again until it does
+model AppTriggerRemoval {
+  triggerId String   @id @map("trigger_id") @db.VarChar(255)
+  accountId String   @map("account_id") @db.VarChar(255)
+  triedAt   DateTime @map("tried_at")
+
+  @@map("app_trigger_removals")
+}
+
 // What a check has already raised with its person, one row per thing (mock "tell once" 6 Dec, step 2): the source's own stable id for it,
 // never its subject or words. It is what lets the next run of the same check leave out what was already told, and say so when the thing
 // changed. Scoped to the owner, their Brick and the one check, so nothing is suppressed across checks. It goes with the check, the Brick
