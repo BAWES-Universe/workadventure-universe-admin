@@ -86,6 +86,11 @@ async function valuesOf(who: Who, botId: string): Promise<string[]> {
   return ((await answer.json()) as { items: { value: string }[] }).items.map((item) => item.value);
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
+/** The bot server says it dropped everybody it was told to. */
+async function dropped(): Promise<void> {
+  const ids = (await prisma.botMemoryForget.findMany({ where: { botId: melodyId }, select: { id: true } })).map((one) => one.id);
+  await reportDropped(asBotServer(`/api/bots/memory/${melodyId}/forgotten`, { ids }), params(melodyId));
+}
 
 run('what a bot remembers about a person (real database)', () => {
   beforeAll(async () => {
@@ -596,6 +601,8 @@ run('what a bot remembers about a person (real database)', () => {
     failing.mockRestore();
     const restored = ((await answer.json()) as { memories: { userUuid: string; memories: unknown }[] }).memories.filter((memory) => memory.userUuid === saved);
     expect(restored).toEqual([expect.objectContaining({ memories: null })]);
+    // Setting his row apart left a Forget for the bot server, which reports it dropped before anything more is moved in
+    await dropped();
     await adoptEmailRows(melodyId);
     expect((await rows(melodyId, saved))?.userId).toBe(people.sara.id);
     expect((await rows(melodyId, saved))?.memories).toBeNull();
@@ -705,14 +712,43 @@ run('what a bot remembers about a person (real database)', () => {
       expect((await rows(melodyId, apart))?.memories).toEqual(secret);
       expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(1);
     }
-    // After a restore there is no such row left, and whoever has the address now is written from the first save
+    // After a restore there is no such row left, but the bot server may still hold his memory from before it: whoever has
+    // the address now is written once it says it dropped that
     await his();
     await readSaved(asBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
+    await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: saved, isGuest: false, memories: secret }] }), params(melodyId));
+    await settle();
+    expect(await rows(melodyId, saved)).toBeNull();
+    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(1);
+    await dropped();
     await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: saved, isGuest: false, memories: memoryOf() }] }), params(melodyId));
     await settle();
     expect((await rows(melodyId, saved))?.userId).toBeNull();
     expect((await rows(melodyId, apart))?.memories).toEqual(secret);
     expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(0);
+  });
+
+  it('leaves no way for an older copy of a former account to be written as the new holder’s after her single Forget', async () => {
+    const saved = storedPlayerId(`sara-${tag}@example.test`);
+    const older = memoryOf({ preferences: ['omar-secret'] });
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: older } });
+    expect((await forgetMine(as('sara', `/api/bots/${melodyId}/my-memory/forget`, { itemId: memoryItemKey('pref', null, COFFEE) }), params(melodyId))).status).toBe(200);
+    // The bot server first met him after its last start: its copy names no account
+    await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: saved, isGuest: false, memories: older }] }), params(melodyId));
+    await settle();
+    expect(await valuesOf('sara', melodyId)).not.toContain('omar-secret');
+  });
+
+  it('writes no copy held from before as the new holder’s after a restore set the former account’s row apart', async () => {
+    const saved = storedPlayerId(`sara-${tag}@example.test`);
+    const older = memoryOf({ preferences: ['omar-secret'] });
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: older } });
+    await readSaved(asBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
+    await save(asBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: saved, isGuest: false, memories: older }] }), params(melodyId));
+    await settle();
+    expect(await valuesOf('sara', melodyId)).not.toContain('omar-secret');
   });
 
   it('takes a "forget that" from a chat opened before the address changed out of the former account’s row', async () => {
@@ -778,7 +814,8 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
     expect(moved).toBe(true);
     expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
-    expect(await noticed()).toEqual([`${saved.replace('unverified-', 'apart-')}-${people.omar.id}`]);
+    // The saved id has a Forget from setting his row apart, not from the manager's: whoever took his place keeps their row
+    expect(await noticed()).toEqual([`${saved.replace('unverified-', 'apart-')}-${people.omar.id}`, saved].sort());
     expect((await rows(melodyId, saved))?.userId).toBe(people.sara.id);
   });
 

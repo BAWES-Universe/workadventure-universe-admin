@@ -184,7 +184,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
   return prisma.$transaction(async (tx) => {
     // Locked (with every save of theirs) and read again here, so what a save wrote a moment ago is forgotten too
     await lockPeople(tx, botId, [...who.refs, ...found.map((row) => row.userUuid)]);
-    await setApartFormers(tx, botId, who.refs, who.userId);
+    const moved = await setApartFormers(tx, botId, who.refs, who.userId);
     // Taken once the lock is held, and never older than a Forget another one wrote first
     const now = new Date();
     if (found.length > 0) await tx.$queryRaw`SELECT id FROM bots_memory WHERE id IN (${Prisma.join(found.map((row) => row.id))}) FOR UPDATE`;
@@ -206,7 +206,8 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     // The person as a whole, by every id the bot server may name them by, saved or not: it drops them from memory, and
     // Orbit skips their saves until it says it did. A row's own id is one of them too.
     for (const userUuid of new Set([...(await refsNotHeldByOthers(tx, botId, who)), ...rows.map((row) => row.userUuid)])) {
-      await tx.botMemoryForget.create({ data: { botId, userUuid } });
+      // Not a second one for an id that just got its Forget by being set apart
+      if (!moved.has(userUuid)) await tx.botMemoryForget.create({ data: { botId, userUuid } });
     }
     // What the Brick kept of a long file review (notes it wrote about their files) is something it remembers about them too: it goes with the rest. The files themselves stay
     await tx.fileReview.deleteMany({ where: { botId, personId: who.userId } });
@@ -393,16 +394,24 @@ async function formerRowAt(db: Pick<MemoryTx, 'botsMemory'>, botId: string, user
  * not write over that account's memory, so the row is set aside first, with what was forgotten in it. `except` is the account
  * that is forgetting: its own row stays, so its Forget reaches it.
  */
-async function setApartFormer(tx: MemoryTx, botId: string, userUuid: string, except?: string): Promise<void> {
+async function setApartFormer(tx: MemoryTx, botId: string, userUuid: string, except?: string): Promise<boolean> {
   const row = await formerRowAt(tx, botId, userUuid, except);
-  if (!row) return;
+  if (!row) return false;
   const to = await freeAsideId(tx, botId, apartIdOf(userUuid, row.userId)!, row.id);
   await tx.botsMemory.update({ where: { id: row.id }, data: { userUuid: to, updatedAt: row.updatedAt } });
   await moveItemForgets(tx, botId, userUuid, to, false);
+  // The bot server may still hold that row's memory with no account on it, which a save could not be told apart by: it drops
+  // what it holds under this id, and saves under it wait until it says it did
+  const waiting = await tx.botMemoryForget.findFirst({ where: { botId, userUuid, reportedAt: null }, select: { id: true } });
+  if (!waiting) await tx.botMemoryForget.create({ data: { botId, userUuid } });
+  return true;
 }
 
-async function setApartFormers(tx: MemoryTx, botId: string, userUuids: string[], except?: string): Promise<void> {
-  for (const userUuid of userUuids) await setApartFormer(tx, botId, userUuid, except);
+/** The ids a former account's row was moved off: each has its whole Forget waiting now. */
+async function setApartFormers(tx: MemoryTx, botId: string, userUuids: string[], except?: string): Promise<Set<string>> {
+  const moved = new Set<string>();
+  for (const userUuid of userUuids) if (await setApartFormer(tx, botId, userUuid, except)) moved.add(userUuid);
+  return moved;
 }
 
 /**
