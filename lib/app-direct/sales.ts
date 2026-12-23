@@ -115,13 +115,15 @@ export async function markSent(ownerId: string, orderId: string, sent: boolean):
 
 /**
  * A buyer tells the seller how to reach them, after paying: on their own newest paid order of this page, found by their own account or
- * recovery code (never by a receipt link). A field that is not sent keeps what the order already has; one sent empty is removed.
- * False when there is no such order, or the page is gone.
+ * recovery code (never by a receipt link). A field that is not sent keeps what the order already has; one sent empty is taken back from
+ * every order of theirs on this page, earlier ones included, and from one still unconfirmed, so it does not show when that one is paid.
+ * False when there is no paid order, or the page is gone.
  */
 export async function leaveContact(input: { artifactId: string; buyerKeys: string[]; contact?: string; note?: string }): Promise<boolean> {
   if (input.buyerKeys.length === 0) return false;
+  const theirs = { artifactId: input.artifactId, buyerKey: { in: input.buyerKeys } };
   const order = await prisma.appPageOrder.findFirst({
-    where: { artifactId: input.artifactId, buyerKey: { in: input.buyerKeys }, status: 'paid' },
+    where: { ...theirs, status: 'paid' },
     orderBy: { paidAt: 'desc' },
     select: { id: true },
   });
@@ -131,10 +133,12 @@ export async function leaveContact(input: { artifactId: string; buyerKeys: strin
     ...(input.note === undefined ? {} : { note: cleanWords(input.note, NOTE_CHARS) }),
   };
   if (Object.keys(data).length === 0) return true;
+  const takenBack = Object.fromEntries(Object.entries(data).filter(([, words]) => words === null));
   // The page's row is held, so words sent while the page is being deleted are never written back after they were erased
   return prisma.$transaction(async (tx) => {
     const page = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "artifacts" WHERE "id" = ${input.artifactId} FOR SHARE`;
     if (page.length === 0) return false;
+    if (Object.keys(takenBack).length > 0) await tx.appPageOrder.updateMany({ where: theirs, data: takenBack });
     await tx.appPageOrder.update({ where: { id: order.id }, data });
     return true;
   });
