@@ -9,6 +9,11 @@
 import { randomUUID } from 'node:crypto';
 
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
+// The real functions, wrapped so one test can put a check's finish between the two
+jest.mock('@/lib/computer-run-answer', () => {
+  const actual = jest.requireActual('@/lib/computer-run-answer');
+  return { ...actual, markCheckTold: jest.fn(actual.markCheckTold), runsHoldingReports: jest.fn(actual.runsHoldingReports) };
+});
 
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
@@ -23,7 +28,7 @@ import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/compute
 import { finishJob, giveComputer, renewJob, startJob } from '@/lib/computer';
 import { GOAL_STOP_WORDS } from '@/lib/computer-values';
 import { keepReportTold, reportsToTell } from '@/lib/computer-report';
-import { checkResultOf, keepRunAnswer } from '@/lib/computer-run-answer';
+import { checkResultOf, keepRunAnswer, markCheckTold, runsHoldingReports } from '@/lib/computer-run-answer';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -260,6 +265,31 @@ run('goals and the computer', () => {
     expect((await finishRun(runId, { attempt: 1, state: 'done', outcome: 'spoke', result: 'Said' }, minutes(66))).ok).toBe(true);
     expect(await reportOf(jobId, 67)).toBeUndefined();
     expect(await toldAt(jobId)).toEqual(minutes(67));
+  });
+
+  it('says nothing again when the check finishes while the list of reports is being read', async () => {
+    const { runId, jobId } = await readAnswer('in-between');
+    const actual = jest.requireActual<typeof import('@/lib/computer-run-answer')>('@/lib/computer-run-answer');
+    let finished = false;
+    // Right after whichever of the two reads the list makes first
+    const finishOnce = async () => {
+      if (finished) return;
+      finished = true;
+      expect((await finishRun(runId, { attempt: 1, state: 'done', outcome: 'spoke', result: 'Said' }, minutes(66))).ok).toBe(true);
+    };
+    jest.mocked(markCheckTold).mockImplementationOnce(async (now) => {
+      await actual.markCheckTold(now);
+      await finishOnce();
+    });
+    jest.mocked(runsHoldingReports).mockImplementationOnce(async (now) => {
+      const held = await actual.runsHoldingReports(now);
+      await finishOnce();
+      return held;
+    });
+    expect(await reportOf(jobId, 67)).toBeUndefined();
+    expect(finished).toBe(true);
+    expect(await reportOf(jobId, 68)).toBeUndefined();
+    expect(await toldAt(jobId)).not.toBeNull();
   });
 
   it.each([

@@ -591,9 +591,10 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
   const unfinishedBefore = new Date(now.getTime() - UNFINISHED_ENDING_MS);
   const staleClaimBefore = new Date(now.getTime() - HAND_OVER_LATEST_MS);
   const staleAliveBefore = new Date(now.getTime() - HAND_OVER_ALIVE_MS);
-  // A job a goal or task's check started is that check's to tell while the check has its run; held back before the batch is filled
-  await markCheckTold(now);
+  // A job a goal or task's check started is that check's to tell while the check has its run; held back before the batch is filled.
+  // The held runs are read first: a check that finishes between the two is still held in this look, and its answer is marked told
   const heldRuns = await runsHoldingReports(now);
+  await markCheckTold(now);
   const ended = await prisma.computerJob.findMany({
     where: {
       status: { in: ['done', 'stopped', 'failed'] },
