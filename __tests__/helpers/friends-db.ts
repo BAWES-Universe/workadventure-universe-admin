@@ -13,9 +13,25 @@ export type FakeFriendship = {
   acceptedAt: Date | null;
 };
 
+export type FakeChatRequest = {
+  id: string;
+  fromId: string;
+  toId: string;
+  text: string;
+  status: string;
+  asks: number;
+  createdAt: Date;
+  takenBackAt: Date | null;
+  acceptedAt: Date | null;
+  deliveringAt: Date | null;
+  deliveredAt: Date | null;
+};
+
 export const db = {
   users: [] as FakeUser[],
   friendships: [] as FakeFriendship[],
+  chatRequests: [] as FakeChatRequest[],
+  universeMembers: [] as { userId: string; universeId: string }[],
   preferences: [] as { userId: string; key: string; value: unknown }[],
   members: [] as {
     userId: string;
@@ -32,6 +48,8 @@ export const db = {
     this.rooms.length = 0;
     this.users.length = 0;
     this.friendships.length = 0;
+    this.chatRequests.length = 0;
+    this.universeMembers.length = 0;
     this.preferences.length = 0;
     this.members.length = 0;
     this.visits.length = 0;
@@ -48,6 +66,7 @@ function matchValue(actual: unknown, expected: unknown): boolean {
     if ('in' in e) return (e.in as unknown[]).includes(actual);
     if ('not' in e) return actual !== e.not;
     if ('gte' in e) return (actual as Date) >= (e.gte as Date);
+    if ('lt' in e) return actual !== null && (actual as Date) < (e.lt as Date);
   }
   return actual === expected;
 }
@@ -139,6 +158,7 @@ export const fakePrisma = {
       db.visits.filter((v) => matches(v, where)).map((v) => ({ userId: v.userId, worldId: v.worldId, world: { name: v.worldName } }))),
   },
   friendship: {
+    findFirst: jest.fn(async ({ where }: { where: Where }) => db.friendships.find((f) => matches(f, where)) ?? null),
     findUnique: jest.fn(async ({ where }: { where: { user1Id_user2Id: { user1Id: string; user2Id: string } } }) => {
       const row = db.friendships.find((f) => matches(f, where.user1Id_user2Id));
       return row ? { ...row } : null;
@@ -171,8 +191,60 @@ export const fakePrisma = {
       return { count: before - keep.length };
     }),
   },
-  $transaction: jest.fn(async (writes: Promise<unknown>[]) => Promise.all(writes)),
+  chatRequest: {
+    findUnique: jest.fn(async ({ where }: { where: { id?: string; fromId_toId?: { fromId: string; toId: string } } }) => {
+      const row = db.chatRequests.find((request) => (where.fromId_toId ? matches(request, where.fromId_toId) : request.id === where.id));
+      return row ? withPeople(row) : null;
+    }),
+    findMany: jest.fn(async ({ where }: { where: Where }) =>
+      db.chatRequests.filter((request) => matches(request, where)).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).map(withPeople)),
+    count: jest.fn(async ({ where }: { where: Where }) => db.chatRequests.filter((request) => matches(request, where)).length),
+    create: jest.fn(async ({ data }: { data: Pick<FakeChatRequest, 'fromId' | 'toId' | 'text'> }) => {
+      const row: FakeChatRequest = {
+        id: `r${++nextId}`,
+        status: 'pending',
+        asks: 1,
+        createdAt: new Date(Date.now() + nextId),
+        takenBackAt: null,
+        acceptedAt: null,
+        deliveringAt: null,
+        deliveredAt: null,
+        ...data,
+      };
+      db.chatRequests.push(row);
+      return { ...row };
+    }),
+    update: jest.fn(async ({ where, data }: { where: { id: string }; data: Partial<Omit<FakeChatRequest, 'asks'>> & { asks: { increment: number } } }) => {
+      const row = db.chatRequests.find((request) => request.id === where.id)!;
+      Object.assign(row, data, { asks: row.asks + data.asks.increment });
+      return { ...row };
+    }),
+    updateMany: jest.fn(async ({ where, data }: { where: Where; data: Partial<FakeChatRequest> }) => {
+      const rows = db.chatRequests.filter((request) => matches(request, where));
+      for (const row of rows) Object.assign(row, data);
+      return { count: rows.length };
+    }),
+    deleteMany: jest.fn(async ({ where }: { where: Where }) => {
+      const keep = db.chatRequests.filter((request) => !matches(request, where));
+      const count = db.chatRequests.length - keep.length;
+      db.chatRequests.length = 0;
+      db.chatRequests.push(...keep);
+      return { count };
+    }),
+  },
+  universeMember: {
+    findMany: jest.fn(async ({ where }: { where: Where }) => db.universeMembers.filter((member) => matches(member, where))),
+  },
+  universe: { findMany: jest.fn(async () => []) },
+  $executeRaw: jest.fn(async () => 0),
+  $transaction: jest.fn(async (work: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)): Promise<unknown> =>
+    typeof work === 'function' ? work(fakePrisma) : Promise.all(work)),
 };
+
+function withPeople(request: FakeChatRequest) {
+  const person = (id: string) => db.users.find((user) => user.id === id)!;
+  return { ...request, from: person(request.fromId), to: person(request.toId) };
+}
 
 export function addUser(id: string, name: string, extra: Partial<FakeUser> = {}): FakeUser {
   const user = { id, uuid: `uuid-${id}`, name, matrixChatId: `@${id}:chat`, isGuest: false, ...extra };

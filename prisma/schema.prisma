@@ -42,6 +42,8 @@ model User {
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
+  chatRequestsSent     ChatRequest[]  @relation("ChatRequestFrom")
+  chatRequestsReceived ChatRequest[]  @relation("ChatRequestTo")
   roomAccesses      RoomAccess[]
   visitCard         VisitCard?
   membershipInvitationsSent MembershipInvitation[] @relation("InvitedBy")
@@ -875,6 +877,29 @@ model Friendship {
   @@index([user1Id])
   @@index([user2Id])
   @@map("friendships")
+}
+
+// The one message someone can send to a person they may not write to yet (lib/chat-requests.ts). One row for each side of
+// a pair.
+model ChatRequest {
+  id           String    @id @default(uuid())
+  fromId       String    @map("from_id")
+  toId         String    @map("to_id")
+  text         String // empty once it is in the chat
+  status       String    @default("pending") // pending, ignored, accepted
+  asks         Int       @default(1) // how often it was sent: taking it back and sending it again counts
+  createdAt    DateTime  @default(now()) @map("created_at") // when it was sent last
+  takenBackAt  DateTime? @map("taken_back_at")
+  acceptedAt   DateTime? @map("accepted_at")
+  deliveringAt DateTime? @map("delivering_at") // a device of the sender is putting it in the chat
+  deliveredAt  DateTime? @map("delivered_at")
+
+  from User @relation("ChatRequestFrom", fields: [fromId], references: [id], onDelete: Cascade)
+  to   User @relation("ChatRequestTo", fields: [toId], references: [id], onDelete: Cascade)
+
+  @@unique([fromId, toId])
+  @@index([toId, status])
+  @@map("chat_requests")
 }
 
 // Visit Cards

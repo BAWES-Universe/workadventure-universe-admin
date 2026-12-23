@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
-import { myPlaces, placesOfUniverse, searchPlaces } from '@/lib/my-places';
+import { myPlaces, placeAt, placesOfUniverse, searchPlaces } from '@/lib/my-places';
 
 export const runtime = 'nodejs';
 
@@ -15,7 +15,8 @@ export async function OPTIONS(request: NextRequest) {
 }
 
 /**
- * GET /api/me/places - your places, for the game's Space tab: `{ universes, starred, recent }`.
+ * GET /api/me/places - your places, for the game's Space tab: `{ universes, starred, recent, yours, staff }`.
+ * `?room=/@/universe/world/room`: that one room, `{ room }`, null when there is none you may see.
  * `?universe=<id>`: one universe's rooms by world, `{ universe, worlds }`; 404 when there is none you may see.
  * `?q=<text>`: universes, rooms and people by name, `{ universes, rooms, people }`.
  * Only places you could enter, whichever is asked.
@@ -31,6 +32,8 @@ export async function GET(request: NextRequest) {
       const places = await placesOfUniverse(user, universeId);
       return places ? respond(request, places) : respond(request, { error: 'Universe not found' }, 404);
     }
+    const playPath = searchParams.get('room');
+    if (playPath !== null) return respond(request, { room: await placeAt(user, playPath) });
     const query = searchParams.get('q');
     if (query !== null) return respond(request, await searchPlaces(user, query.slice(0, MAX_QUERY_LENGTH)));
     return respond(request, await myPlaces(user));

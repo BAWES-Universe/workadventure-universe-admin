@@ -419,6 +419,15 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       } else {
         await prisma.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
       }
+      // What was asked or agreed between them goes with it: after an unblock they start as strangers.
+      await prisma.chatRequest.deleteMany({
+        where: {
+          OR: [
+            { fromId: me.id, toId: target.id },
+            { fromId: target.id, toId: me.id },
+          ],
+        },
+      });
       return 'blocked_by_me';
     case 'unblock':
       if (current !== 'blocked_by_me') return current;

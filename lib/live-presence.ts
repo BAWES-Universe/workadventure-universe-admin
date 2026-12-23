@@ -45,6 +45,8 @@ export interface LivePerson {
   friend: boolean;
   /** Whether the viewer may write to them or invite them over without asking first (lib/contact.ts). */
   reachable: boolean;
+  /** Where to write to them. Told only of the ones you may write to. */
+  chatId?: string;
 }
 
 export interface LivePlace {
@@ -215,7 +217,7 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
   const people = uuids.size
     ? await prisma.user.findMany({
         where: { uuid: { in: [...uuids] }, isGuest: false },
-        select: { id: true, uuid: true, name: true, preferences: { where: { key: { in: [...SHARING_KEYS] } }, select: { key: true, value: true } } },
+        select: { id: true, uuid: true, name: true, matrixChatId: true, preferences: { where: { key: { in: [...SHARING_KEYS] } }, select: { key: true, value: true } } },
       })
     : [];
   // Which of them are the viewer's friends: decides who shares with friends only, and what the Friends chip shows.
@@ -254,6 +256,7 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
       you,
       friend: !you && friendIds.has(person.id),
       reachable: reachable.has(person.id),
+      ...(reachable.has(person.id) && person.matrixChatId ? { chatId: person.matrixChatId } : {}),
     });
   }
 
