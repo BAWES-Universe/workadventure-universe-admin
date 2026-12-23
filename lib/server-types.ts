@@ -56,6 +56,15 @@ export interface BackupItemView {
 /** `held`: nothing failed, but something suddenly has far less than before. */
 export type BackupState = 'ok' | 'failed' | 'held' | 'late';
 
+/** One thing whose copy is held, with how much there was and is. */
+export interface HeldThing {
+  name: string;
+  database: boolean;
+  before?: number;
+  now?: number;
+  unit?: 'rows' | 'files' | 'keys';
+}
+
 export interface BackupCard {
   /** The name the backup job was given: small letters, digits and dashes. */
   source: string;
@@ -67,16 +76,21 @@ export interface BackupCard {
   retrying: boolean;
   lastGoodAt: string | null;
   items: BackupItemView[];
+  held: HeldThing[];
+  /** Everything held here was accepted since it was reported: it clears at the next nightly backup. */
+  accepted: boolean;
 }
 
 export type ServiceName = 'game' | 'rooms' | 'maps';
 /** `unchecked`: Orbit was not told where it is. */
 export type ServiceState = 'answering' | 'down' | 'unchecked';
 
+export type BackupValue = 'hourUtc' | 'keepDaily' | 'keepWeekly' | 'keepMonthly' | 'dropPercent' | 'minimumDays' | 'commandMinutes';
+
 export interface ServerView {
   backups: BackupCard[];
-  settings: { hourUtc: number; keepDaily: number; keepWeekly: number; keepMonthly: number };
-  ranges: Record<'hourUtc' | 'keepDaily' | 'keepWeekly' | 'keepMonthly', [number, number]>;
+  settings: Record<BackupValue, number>;
+  ranges: Record<BackupValue, [number, number]>;
   working: { service: ServiceName; state: ServiceState }[];
   databaseBytes: number | null;
   version: string;

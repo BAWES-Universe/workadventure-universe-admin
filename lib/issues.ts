@@ -229,7 +229,8 @@ async function playerGroups(now: Date): Promise<Group[]> {
 
 async function backupGroups(now: Date): Promise<Group[]> {
   return (await backupCards(now)).flatMap((card): Group[] => {
-    if (card.state === 'ok' || !card.problem) return [];
+    // A held one that was accepted needs nothing more from anyone
+    if (card.state === 'ok' || !card.problem || (card.state === 'held' && card.accepted)) return [];
     // A failed one last happened when it last ran; a late one has had nothing since its last good backup
     const at = card.state === 'failed' ? card.lastTryAt : (card.lastGoodAt ?? card.lastTryAt);
     const backup = { source: card.source, problem: card.problem, goodAt: card.lastGoodAt };

@@ -5,8 +5,8 @@ import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { LoadError, LoadingRows } from '../components/ds';
 import { useArabic } from '../brick-reports/CaseSummary';
 import { FormSheet } from '../components/form-sheet';
-import { backupSentence, itemName, titled } from '@/lib/backup-words';
-import type { BackupCard, BackupItemView, ServerView, ServiceName } from '@/lib/server-types';
+import { backupSentence, heldCount, itemName, titled } from '@/lib/backup-words';
+import type { BackupCard, BackupItemView, BackupValue, ServerView, ServiceName } from '@/lib/server-types';
 import shared from '../brick-reports/brick-reports.module.css';
 import styles from './server.module.css';
 
@@ -52,7 +52,7 @@ const zoneWords = (ar: boolean) => {
 };
 
 function headline(view: ServerView, ar: boolean): string {
-  const backups = view.backups.filter((card) => card.state !== 'ok').length;
+  const backups = view.backups.filter((card) => card.state !== 'ok' && !(card.state === 'held' && card.accepted)).length;
   const down = view.working.filter((one) => one.state === 'down').length;
   if (ar) {
     const parts = [backups ? `نسخ احتياطية تحتاج إلى نظرة: ${backups}` : null, down ? `خدمات لا ترد: ${down}` : null].filter(Boolean);
@@ -79,7 +79,7 @@ function itemWords(item: BackupItemView, ar: boolean): string {
 
 const CHIP: Record<BackupCard['state'], [string, string]> = { ok: ['Backed up', 'تم النسخ'], failed: ['Failed', 'فشل'], held: ['Held', 'محجوز'], late: ['Late', 'متأخر'] };
 
-function Backup({ card, ar }: { card: BackupCard; ar: boolean }) {
+function Backup({ card, ar, accept }: { card: BackupCard; ar: boolean; accept: () => void }) {
   const say = (en: string, arabic: string) => (ar ? arabic : en);
   const line = (label: string, value: string, warn = false, key?: string) => (
     <p key={key} className={styles.line}>
@@ -95,9 +95,10 @@ function Backup({ card, ar }: { card: BackupCard; ar: boolean }) {
       </h3>
       {card.state === 'ok' && card.lastGoodAt && line(say('Last backup', 'آخر نسخة'), whenWords(card.lastGoodAt, ar))}
       {card.problem && <p className={styles.text}>{backupSentence(card.problem, ar)}</p>}
-      {card.state === 'failed' && card.lastTryAt && (
+      {(card.state === 'failed' || card.state === 'held') && card.lastTryAt && (
         <p className={shared.note}>
-          {say('Last try', 'آخر محاولة')} {whenWords(card.lastTryAt, ar)}. {card.retrying ? say('It will try again by itself.', 'ستعاد المحاولة تلقائيًا.') : say('Nothing has been heard since.', 'لم يصل شيء بعدها.')}
+          {say('Last try', 'آخر محاولة')} {whenWords(card.lastTryAt, ar)}.
+          {card.state === 'failed' && ` ${card.retrying ? say('It will try again by itself.', 'ستعاد المحاولة تلقائيًا.') : say('Nothing has been heard since.', 'لم يصل شيء بعدها.')}`}
         </p>
       )}
       {card.state !== 'late' && card.items.length > 0 && (
@@ -112,29 +113,113 @@ function Backup({ card, ar }: { card: BackupCard; ar: boolean }) {
           {line(say('Last good backup', 'آخر نسخة سليمة'), card.lastGoodAt ? whenWords(card.lastGoodAt, ar) : say('none yet', 'لا توجد بعد'))}
         </>
       )}
+      {card.held.length > 0 &&
+        (card.accepted ? (
+          <p className={shared.note} data-testid="server-accepted">{say('Accepted. It clears at the next nightly backup.', 'تم القبول. يزول عند النسخة الليلية التالية.')}</p>
+        ) : (
+          <div className={shared.btns}>
+            <button type="button" className={shared.tab} data-testid="server-accept" onClick={accept}>{say('It really is this small', 'هو فعلًا بهذا الحجم')}</button>
+          </div>
+        ))}
     </section>
   );
 }
 
-type Field = 'keepDaily' | 'keepWeekly' | 'keepMonthly';
-const FIELDS: [Field, string, string][] = [
-  ['keepDaily', 'Daily copies to keep', 'النسخ اليومية المحفوظة'],
-  ['keepWeekly', 'Weekly copies to keep', 'النسخ الأسبوعية المحفوظة'],
-  ['keepMonthly', 'Monthly copies to keep', 'النسخ الشهرية المحفوظة'],
+type Field = Exclude<BackupValue, 'hourUtc'>;
+interface FieldWords {
+  field: Field;
+  label: [string, string];
+  /** Shown inside the box and after the range. */
+  unit?: [string, string];
+}
+/** The values that decide which copies are removed; the note about lower numbers belongs to these. */
+const KEPT: FieldWords[] = [
+  { field: 'keepDaily', label: ['Daily copies to keep', 'النسخ اليومية المحفوظة'] },
+  { field: 'keepWeekly', label: ['Weekly copies to keep', 'النسخ الأسبوعية المحفوظة'] },
+  { field: 'keepMonthly', label: ['Monthly copies to keep', 'النسخ الشهرية المحفوظة'] },
+  { field: 'minimumDays', label: ['Keep every copy at least', 'احفظ كل نسخة على الأقل'], unit: ['days', 'يوم'] },
 ];
+const RUN: FieldWords[] = [
+  { field: 'dropPercent', label: ['Hold if it shrinks by more than', 'احجز إذا نقص بأكثر من'], unit: ['percent', 'بالمئة'] },
+  { field: 'commandMinutes', label: ['Longest one step may take', 'أطول مدة للخطوة الواحدة'], unit: ['minutes', 'دقيقة'] },
+];
+const FIELDS = [...KEPT, ...RUN];
+
+/** Says what accepting does before it is done: it covers everything held on every server, and ends in copies being removed. */
+function AcceptHeld({ view, ar, close, accepted }: { view: ServerView; ar: boolean; close: () => void; accepted: () => void }) {
+  const say = (en: string, arabic: string) => (ar ? arabic : en);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const cards = view.backups.filter((card) => card.held.length > 0 && !card.accepted);
+
+  const accept = async () => {
+    if (busy) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      const { authenticatedFetch } = await import('@/lib/client-auth');
+      const response = await authenticatedFetch('/api/admin/backups', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ acceptDrops: true }) });
+      if (!response.ok) throw new Error('accept');
+      accepted();
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <FormSheet open onOpenChange={(open) => !open && close()} title={say('Is it really this small?', 'هل هو فعلًا بهذا الحجم؟')}>
+      <div className="grid gap-3" dir={ar ? 'rtl' : 'ltr'} data-testid="server-accept-question">
+        {cards.flatMap((card) =>
+          card.held.map((thing) => (
+            <section key={`${card.source}-${thing.database}-${thing.name}`} className={styles.card}>
+              <h3 className={styles.head}>
+                <bdi>
+                  {titled(card.source)}: {itemName(thing, ar)}
+                </bdi>
+              </h3>
+              {thing.before !== undefined && thing.now !== undefined && thing.unit && (
+                <>
+                  <p className={styles.line}>
+                    <span>{say('Last good backup', 'آخر نسخة سليمة')}</span>
+                    <span>{heldCount(thing.before, thing.unit, ar)}</span>
+                  </p>
+                  <p className={styles.line}>
+                    <span>{say('Now', 'الآن')}</span>
+                    <span className={styles.warn}>{heldCount(thing.now, thing.unit, ar)}</span>
+                  </p>
+                </>
+              )}
+            </section>
+          )),
+        )}
+        <p className={styles.text}>
+          {say(
+            'Accept only if you know why it shrank. From the next nightly backup, the smaller size counts as normal and older copies are removed again as usual.',
+            'اقبل فقط إذا كنت تعرف سبب النقص. من النسخة الليلية التالية يُعد الحجم الأصغر طبيعيًا وتُحذف النسخ الأقدم كالمعتاد.',
+          )}
+        </p>
+        <p className={styles.text}>{say('This accepts everything held now, on every server.', 'يشمل القبول كل ما هو محجوز الآن على كل الخوادم.')}</p>
+        <p className={`${styles.text} font-semibold`}>{say('Once the older copies are gone, this cannot be undone.', 'بعد حذف النسخ الأقدم لا يمكن التراجع.')}</p>
+        {failed && <p role="alert">{say('Couldn’t accept it. Try again.', 'تعذر القبول. حاول مجددًا.')}</p>}
+        <div className={shared.btns}>
+          <button type="button" disabled={busy || cards.length === 0} className={`${shared.tab} ${shared.go}`} data-testid="server-accept-yes" onClick={() => void accept()}>{say('Yes, accept it', 'نعم، اقبله')}</button>
+          <button type="button" className={shared.tab} onClick={close}>{say('Cancel', 'إلغاء')}</button>
+        </div>
+      </div>
+    </FormSheet>
+  );
+}
 
 function ChangeBackups({ view, ar, close, saved }: { view: ServerView; ar: boolean; close: () => void; saved: (settings: ServerView['settings']) => void }) {
   const say = (en: string, arabic: string) => (ar ? arabic : en);
   const [hour, setHour] = useState(view.settings.hourUtc);
-  const [typed, setTyped] = useState<Record<Field, string>>({
-    keepDaily: String(view.settings.keepDaily),
-    keepWeekly: String(view.settings.keepWeekly),
-    keepMonthly: String(view.settings.keepMonthly),
-  });
+  const [typed, setTyped] = useState(() => Object.fromEntries(FIELDS.map(({ field }) => [field, String(view.settings[field])])) as Record<Field, string>);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const fits = (field: Field) => /^\d{1,4}$/.test(typed[field]) && Number(typed[field]) >= view.ranges[field][0] && Number(typed[field]) <= view.ranges[field][1];
-  const valid = FIELDS.every(([field]) => fits(field));
+  const valid = FIELDS.every(({ field }) => fits(field));
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -142,7 +227,7 @@ function ChangeBackups({ view, ar, close, saved }: { view: ServerView; ar: boole
     // Only what was changed is sent, so a value somebody else changed meanwhile is left as they set it
     const change: Partial<ServerView['settings']> = {};
     if (hour !== view.settings.hourUtc) change.hourUtc = hour;
-    for (const [field] of FIELDS) if (Number(typed[field]) !== view.settings[field]) change[field] = Number(typed[field]);
+    for (const { field } of FIELDS) if (Number(typed[field]) !== view.settings[field]) change[field] = Number(typed[field]);
     if (Object.keys(change).length === 0) return close();
     setBusy(true);
     setFailed(false);
@@ -158,6 +243,29 @@ function ChangeBackups({ view, ar, close, saved }: { view: ServerView; ar: boole
     }
   };
 
+  const box = ({ field, label, unit }: FieldWords) => (
+    <div key={field} className={styles.field}>
+      <div>
+        <label htmlFor={`backup-${field}`}>{say(...label)}</label>
+        <span className={shared.note}>
+          {view.ranges[field][0].toLocaleString('en-US')} {say('to', 'إلى')} {view.ranges[field][1].toLocaleString('en-US')}
+          {unit ? ` ${say(...unit)}` : ''}
+        </span>
+      </div>
+      <div className={styles.withUnit}>
+        <input
+          id={`backup-${field}`}
+          className={styles.input}
+          inputMode="numeric"
+          value={typed[field]}
+          aria-invalid={!fits(field)}
+          onChange={(event) => setTyped({ ...typed, [field]: event.target.value.trim() })}
+        />
+        {unit && <span aria-hidden="true">{say(...unit)}</span>}
+      </div>
+    </div>
+  );
+
   return (
     <FormSheet open onOpenChange={(open) => !open && close()} title={say('Change backups', 'تغيير النسخ الاحتياطي')}>
       <form onSubmit={(event) => void save(event)} className="grid gap-3.5" dir={ar ? 'rtl' : 'ltr'} data-testid="server-backup-form">
@@ -172,25 +280,9 @@ function ChangeBackups({ view, ar, close, saved }: { view: ServerView; ar: boole
             ))}
           </select>
         </div>
-        {FIELDS.map(([field, en, arabic]) => (
-          <div key={field} className={styles.field}>
-            <div>
-              <label htmlFor={`backup-${field}`}>{say(en, arabic)}</label>
-              <span className={shared.note}>
-                {view.ranges[field][0]} {say('to', 'إلى')} {view.ranges[field][1]}
-              </span>
-            </div>
-            <input
-              id={`backup-${field}`}
-              className={styles.input}
-              inputMode="numeric"
-              value={typed[field]}
-              aria-invalid={!fits(field)}
-              onChange={(event) => setTyped({ ...typed, [field]: event.target.value.trim() })}
-            />
-          </div>
-        ))}
+        {KEPT.map(box)}
         <p className={shared.note}>{say('Lower numbers delete older copies at the next backup.', 'الأعداد الأقل تحذف النسخ الأقدم عند النسخة التالية.')}</p>
+        {RUN.map(box)}
         {failed && <p role="alert">{say('Couldn’t save. Try again.', 'تعذر الحفظ. حاول مجددًا.')}</p>}
         <div className={shared.btns}>
           <button type="submit" disabled={busy || !valid} className={`${shared.tab} ${shared.go}`}>{say('Save', 'حفظ')}</button>
@@ -207,6 +299,7 @@ export default function ServerPage() {
   const [view, setView] = useState<ServerView | null>(null);
   const [failed, setFailed] = useState(false);
   const [changing, setChanging] = useState(false);
+  const [accepting, setAccepting] = useState(false);
   const latest = useRef(0);
 
   const load = useCallback(async () => {
@@ -251,7 +344,16 @@ export default function ServerPage() {
           ) : (
             <div className={styles.pair}>
               {view.backups.map((card) => (
-                <Backup key={card.source} card={card} ar={ar} />
+                <Backup
+                  key={card.source}
+                  card={card}
+                  ar={ar}
+                  accept={() => {
+                    // Read again, so the question lists what is held at this moment
+                    void load();
+                    setAccepting(true);
+                  }}
+                />
               ))}
             </div>
           )}
@@ -302,6 +404,17 @@ export default function ServerPage() {
               </section>
             </div>
           </div>
+          {accepting && (
+            <AcceptHeld
+              view={view}
+              ar={ar}
+              close={() => setAccepting(false)}
+              accepted={() => {
+                setAccepting(false);
+                void load();
+              }}
+            />
+          )}
           {changing && (
             <ChangeBackups
               view={view}

@@ -2,8 +2,8 @@
  * What the backup job reported, as the Server and Issues pages show it. The job's error text stays here: it is matched against the few
  * causes it names outright, and anything else says that no known cause was sent.
  */
-import { listBackups, type BackupItem, type BackupSource } from '@/lib/backup-status';
-import type { BackupCard, BackupItemView, BackupProblem, BackupProblemCode } from '@/lib/server-types';
+import { getBackupSettings, listBackups, type BackupItem, type BackupRun, type BackupSource } from '@/lib/backup-status';
+import type { BackupCard, BackupItemView, BackupProblem, BackupProblemCode, HeldThing } from '@/lib/server-types';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -92,7 +92,21 @@ function firstProblem(items: BackupItem[]): BackupProblem {
   return { code, item: about, ...(code === 'held' ? heldCounts(item) : {}) };
 }
 
-export function backupCard(source: BackupSource, now: Date): BackupCard {
+/** Everything held by the latest runs, once for each source: a copy says more than its list. */
+function heldIn(runs: BackupRun[]): { things: HeldThing[]; reportedAt: string } {
+  const found = new Map<string, HeldThing>();
+  let reportedAt = '';
+  for (const run of runs) {
+    for (const item of run.items.filter((one) => !one.ok && one.held)) {
+      const key = `${item.of ?? item.kind}:${item.name}`;
+      if (!found.has(key) || COPIED.includes(item.kind)) found.set(key, { ...named(item), ...heldCounts(item) });
+      if (run.finishedAt > reportedAt) reportedAt = run.finishedAt;
+    }
+  }
+  return { things: [...found.values()], reportedAt };
+}
+
+export function backupCard(source: BackupSource, now: Date, acceptedAt?: string): BackupCard {
   const { full, deletions } = source;
   const fullFailed = !!full && !full.ok;
   // A later full run takes the lists again, so an older failed list no longer counts
@@ -113,6 +127,8 @@ export function backupCard(source: BackupSource, now: Date): BackupCard {
     state = 'late';
     problem = { code: 'list_quiet', item: null, hours: since(source.lastGoodDeletionsAt, HOUR) };
   }
+  // An hourly run older than the last full one says nothing that run did not
+  const held = heldIn([full, deletions && (!full || deletions.finishedAt > full.finishedAt) ? deletions : undefined].filter((run): run is BackupRun => !!run));
   const lastTry = [full?.finishedAt, deletions?.finishedAt].filter((at): at is string => !!at);
   const lastTryAt = (fullFailed ? full.finishedAt : lastTry.sort().at(-1)) ?? null;
   return {
@@ -124,10 +140,13 @@ export function backupCard(source: BackupSource, now: Date): BackupCard {
     retrying: state === 'failed' && lastTry.some((at) => now.getTime() - Date.parse(at) <= HEARD),
     lastGoodAt: source.lastGoodFullAt ?? null,
     items: (full?.items ?? []).filter((item) => COPIED.includes(item.kind)).map(viewOf),
+    held: held.things,
+    accepted: held.things.length > 0 && !!acceptedAt && acceptedAt >= held.reportedAt,
   };
 }
 
 export async function backupCards(now: Date = new Date()): Promise<BackupCard[]> {
   // Orbit's own first, then by name
-  return (await listBackups(now)).map((source) => backupCard(source, now)).sort((a, b) => Number(b.source === 'orbit') - Number(a.source === 'orbit') || a.source.localeCompare(b.source));
+  const [sources, { dropsAcceptedAt }] = await Promise.all([listBackups(now), getBackupSettings()]);
+  return sources.map((source) => backupCard(source, now, dropsAcceptedAt)).sort((a, b) => Number(b.source === 'orbit') - Number(a.source === 'orbit') || a.source.localeCompare(b.source));
 }

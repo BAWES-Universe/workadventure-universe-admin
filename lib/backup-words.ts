@@ -19,6 +19,11 @@ const hoursAr = (n: number) => (n === 1 ? 'ساعة' : n === 2 ? 'ساعتين' 
 
 const UNITS: Record<NonNullable<BackupProblem['unit']>, string> = { rows: 'صف', files: 'ملف', keys: 'مفتاح' };
 
+/** "48,200 rows" */
+export function heldCount(count: number, unit: NonNullable<BackupProblem['unit']>, ar = false): string {
+  return ar ? `${count.toLocaleString('en-US')} ${UNITS[unit]}` : `${count.toLocaleString('en-US')} ${count === 1 ? unit.slice(0, -1) : unit}`;
+}
+
 export function backupSentence({ code, item, days = 0, hours = 0, before, now, unit }: BackupProblem, ar = false): string {
   const thing = item ? itemName(item, ar) : null;
   const the = thing ? (item!.database ? `The ${item!.name} database` : thing) : 'A part';

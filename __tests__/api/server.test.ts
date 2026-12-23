@@ -100,6 +100,18 @@ describe('what a backup is shown as', () => {
     expect(failedWith([held, item({ kind: 'redis', name: 'rooms', ok: false, error: 'redis-cli timed out' })])).toMatchObject({ state: 'failed', problem: { code: 'timed_out' } });
   });
 
+  it('lists everything held once, a copy over its list, and knows when it was accepted', () => {
+    const copy = item({ ok: false, held: true, error: 'held, far less than before: 48200 then, 310 now' });
+    const list = item({ kind: 'deletions', of: 'postgres', ok: false, held: true, error: 'held, far less than before: 9 then, 1 now' });
+    const full = { startedAt: at(10), finishedAt: at(10), ok: false, items: [copy, list] };
+    const card = backupCard(source({ full }), NOW);
+    expect(card).toMatchObject({ state: 'held', accepted: false, held: [{ name: 'app', database: true, before: 48200, now: 310, unit: 'rows' }] });
+    expect(backupCard(source({ full }), NOW, at(5)).accepted).toBe(true);
+    // Held again by a run after the accept: it has to be accepted again
+    const deletions = { startedAt: at(1), finishedAt: at(1), ok: false, items: [list] };
+    expect(backupCard(source({ full, deletions }), NOW, at(5)).accepted).toBe(false);
+  });
+
   it('is failed when the hourly list failed after the last full run, and not when a later full run took the lists', () => {
     const deletions = { startedAt: at(1), finishedAt: at(1), ok: false, items: [{ kind: 'deletions', name: 'app', ok: false, error: 'x' }] };
     expect(backupCard(source({ deletions }), NOW)).toMatchObject({ state: 'failed', problem: { code: 'deletion_list' }, retrying: true });
