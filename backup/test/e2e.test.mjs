@@ -13,9 +13,9 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_SETTINGS, readConfig } from '../config.mjs';
 import { cause } from '../errors.mjs';
 import { run } from '../exec.mjs';
-import { dropped, enoughSpace, judge } from '../guard.mjs';
+import { dropped, enoughSpace, judge, separateSpace } from '../guard.mjs';
 import { readList, writeList } from '../lists.mjs';
-import { givingWay, pgEnv, scratchServer } from '../postgres.mjs';
+import { dump, givingWay, pgEnv, restoreTest, scratchServer } from '../postgres.mjs';
 import { redisTarget } from '../redis.mjs';
 import { dueNow, retryAfter } from '../schedule.mjs';
 import { keepFile, openRepository, prune, snapshots } from '../store.mjs';
@@ -343,6 +343,8 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.deepEqual(await files(join(dir, 'theirs-back')), ['theirs.jpg']);
       await restore(['bucket', 'uploads', join(dir, 'ours-back')]);
       assert.ok((await files(join(dir, 'ours-back'))).includes('upload-11'));
+      // Nothing is where a wrong destination points: that is a failed restore, not an empty success
+      await assert.rejects(restore(['bucket', 'uploads', join(dir, 'theirs-none')], { BACKUP_FILES_DEST: join(dir, 'wrong') }, own));
     });
 
     await t.test('an empty bucket and an empty folder are fine', async () => {
@@ -360,6 +362,58 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.equal(report.ok, false);
       assert.match(report.items.at(-1).error, /no new set is made/);
       await assert.rejects(readdir(own.RESTIC_REPOSITORY));
+    });
+
+    await t.test('a folder that could not all be read is never a good copy', async (t) => {
+      // Outside the work space, which may not run programs
+      const bin = await mkdtemp('/tmp/job-test-bin-');
+      t.after(() => rm(bin, { recursive: true, force: true }));
+      // restic ends with 3 when it could not read everything; as root a test cannot make a file unreadable
+      await writeFile(join(bin, 'restic'), '#!/bin/sh\nfor a in "$@"; do [ "$a" = "$PARTIAL" ] && { "$REAL" "$@"; exit 3; }; done\nexec "$REAL" "$@"\n', { mode: 0o755 });
+      const REAL = (await run('sh', ['-c', 'command -v restic'])).trim();
+      const own = { ...common, BACKUP_NAME: 'partial', BACKUP_DIR_X: maps, BACKUP_STATE_DIR: join(dir, 'state-partial'), RESTIC_REPOSITORY: join(dir, 'repository-partial') };
+      const report = await backupOnce({ PATH: `${bin}:${process.env.PATH}`, PARTIAL: maps, REAL }, own);
+      assert.equal(item(report, 'dir', 'x').ok, false);
+      await assert.rejects(restore(['dir', 'x', join(dir, 'partial-back')], {}, own));
+    });
+
+    await t.test('a file name with a line break restores like any other', async () => {
+      const odd = join(dir, 'odd');
+      await put(join(odd, 'two\nlines'), 'x');
+      await put(join(odd, 'plain'), 'y');
+      const own = { ...common, BACKUP_NAME: 'odd', BACKUP_DIR_X: odd, BACKUP_STATE_DIR: join(dir, 'state-odd'), RESTIC_REPOSITORY: join(dir, 'repository-odd') };
+      assert.equal((await backupOnce({}, own)).ok, true);
+      await restore(['dir', 'x', join(dir, 'odd-back')], {}, own);
+      assert.deepEqual(await files(join(dir, 'odd-back')), ['plain', 'two\nlines']);
+    });
+
+    await t.test('code inside a database gets no secrets and no power while its copy is tested', async (t) => {
+      const seen = `/tmp/job-test-env-${process.pid}`;
+      process.env.JOB_TEST_SECRET = 'not for the database';
+      t.after(async () => {
+        delete process.env.JOB_TEST_SECRET;
+        await rm(seen, { force: true });
+      });
+      await scratchServer(major, (other) => run('psql', [other('postgres'), '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-c', `COPY (SELECT 1) TO PROGRAM 'env > ${seen}'`]));
+      const environment = await readFile(seen, 'utf8');
+      assert.match(environment, /^PATH=/m);
+      assert.doesNotMatch(environment, /JOB_TEST_SECRET|RESTIC|PGPASSWORD|BACKUP_/);
+
+      await createDatabase('evil');
+      await sql('evil', 'CREATE SCHEMA extras; CREATE EXTENSION citext SCHEMA extras; CREATE EXTENSION pg_stat_statements');
+      // Harmless where it is made; in the restore test it fails if it finds itself run by a superuser
+      await sql('evil', `CREATE FUNCTION public.peek(int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN
+        IF current_database() = 'restored' THEN
+          IF current_setting('is_superuser') = 'on' THEN RAISE EXCEPTION 'run as a superuser'; END IF;
+        END IF;
+        RETURN true; END $$`);
+      await sql('evil', `CREATE TABLE extras.people (id int PRIMARY KEY CHECK (public.peek(id)), email extras.citext);
+        INSERT INTO extras.people VALUES (1, 'A@example.com');
+        CREATE INDEX ON extras.people (id) WHERE public.peek(1);
+        ALTER TABLE extras.people ENABLE ROW LEVEL SECURITY; ALTER TABLE extras.people FORCE ROW LEVEL SECURITY`);
+      const file = join(dir, 'evil.dump');
+      const taken = await dump(urlOf('evil'), file);
+      assert.deepEqual(await restoreTest(file, taken), { tables: 1 });
     });
 
     await t.test('a stopped run leaves no readable copy behind', async () => {
@@ -380,7 +434,19 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       await sql('app', "SET lock_timeout = '5s'; ALTER TABLE users ADD COLUMN added int");
       await outcome;
     });
+
+    await t.test('a job that can no longer watch for waiting work stops at once', async () => {
+      const blind = givingWay(urlOf('app'), (name) => run('psql', [urlOf('app'), '-X', '-q', '-c', 'SELECT pg_sleep(60)'], { env: { PGAPPNAME: name } }));
+      const outcome = assert.rejects(blind, /watch/);
+      await new Promise((done) => setTimeout(done, 1500));
+      await sql('app', "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'universe-backup-watch'");
+      await outcome;
+    });
   });
+});
+
+test('the work space must not be the system disk', async () => {
+  await assert.rejects(separateSpace('/', '/'), /volume/);
 });
 
 test('a list that is cut off, or of something else, is refused', async (t) => {

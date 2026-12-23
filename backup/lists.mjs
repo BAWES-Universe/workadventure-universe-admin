@@ -18,7 +18,8 @@ export async function writeList(file, head, fill) {
   await write(JSON.stringify(head));
   await fill(async (line) => {
     count++;
-    await write(line);
+    // As a JSON string, so a name with a line break in it stays one entry
+    await write(JSON.stringify(line));
   });
   await write(`#end\t${count}`);
   out.end();
@@ -39,7 +40,7 @@ export async function readList(file, { kind, name }, each) {
     }
     if (held !== undefined) {
       count++;
-      await each(held, head);
+      await each(JSON.parse(held), head);
     }
     held = line;
   }

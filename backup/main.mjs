@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DEFAULT_SETTINGS, readConfig } from './config.mjs';
 import { describe } from './errors.mjs';
 import { setTimeLimit } from './exec.mjs';
+import { separateSpace } from './guard.mjs';
 import { clearLeftovers, stopOnSignal, takeRunLock } from './lifecycle.mjs';
 import { cron, report, settings as readSettings } from './report.mjs';
 import { exportDeletions, fullBackup, itemKey } from './run.mjs';
@@ -36,6 +37,7 @@ async function backup(settings, { only, previous = [] } = {}) {
     await cron(config, 'in_progress', settings);
     let items;
     try {
+      await separateSpace();
       items = await fullBackup(config, settings, { defaults: DEFAULT_SETTINGS, only, previous });
     } catch (error) {
       items = [...previous.filter((item) => itemKey(item)), failedRun(error)];
@@ -52,6 +54,7 @@ async function deletions(settings) {
     const startedAt = new Date().toISOString();
     let items;
     try {
+      await separateSpace();
       items = await exportDeletions(config, settings ?? DEFAULT_SETTINGS);
     } catch (error) {
       items = [failedRun(error)];

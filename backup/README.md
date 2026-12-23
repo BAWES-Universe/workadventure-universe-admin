@@ -19,7 +19,7 @@ The values live in Orbit (`/api/admin/backups`) and the job reads them before ea
 | `hourUtc` | 23 | The hour of the nightly run |
 | `keepDaily`, `keepWeekly`, `keepMonthly` | 7, 4, 6 | How many copies are kept |
 | `dropPercent` | 50 | A source that has this much less than at its last good copy is held |
-| `minimumDays` | 7 | No copy is removed before it is this old |
+| `minimumDays` | 7 | No copy is removed before it is this old (7 or more) |
 | `commandMinutes` | 180 | The longest one step may take |
 
 The rest is where things are, set on the service. All of the first six are required:
@@ -43,11 +43,23 @@ Keep the destination somewhere else than the server and storage being copied.
 Two volumes:
 
 - `/state` must last: it remembers the last run and that the copies exist.
-- `/work` holds readable copies while a run is going. Give it a volume of its own that does **not** outlive the
-  container, with a size limit, and room for three times the largest database. A full server disk stops the live
-  databases, so this must not be their disk without a limit.
+- `/work` holds readable copies while a run is going. It **must** be a volume of its own with a size limit, one that
+  does not outlive the container. The job refuses to run when `/work` is on the system's disk, because a large dump
+  could fill that and stop the live databases. It needs room for the dump twice and for the database restored from
+  it, which can be many times the size Postgres reports when large text compresses well. Two ways to make one:
 
-`node main.mjs once` runs one full backup now.
+```sh
+# A fixed-size file on disk, mounted on the server and given to the container as /work (add it to /etc/fstab too)
+fallocate -l 30G /var/lib/backup-work.img && mkfs.ext4 -F /var/lib/backup-work.img
+mkdir -p /mnt/backup-work && mount -o loop /var/lib/backup-work.img /mnt/backup-work
+
+# Or in memory, where the server has it to spare
+docker run --tmpfs /work:size=4g ...
+```
+
+The restore test restores as a role that is not a superuser, in a server that has none of the job's settings. A
+database holding objects only a superuser can make (a custom operator class, an untrusted-language function) would
+fail its test and be reported.
 
 ## What it does when something is wrong
 

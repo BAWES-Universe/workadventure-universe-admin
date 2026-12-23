@@ -25,7 +25,7 @@ jobs:
       - name: Test it end to end
         run: |
           for major in 16 17 18; do
-            docker run --rm -e TEST_PG_MAJOR=$major -v "$PWD/backup/test:/app/test:ro" backup:test node --test test/e2e.test.mjs
+            docker run --rm --tmpfs /work:size=2g -e TEST_PG_MAJOR=$major -v "$PWD/backup/test:/app/test:ro" backup:test node --test test/e2e.test.mjs
           done
 
       - name: Log in to GitHub Container Registry

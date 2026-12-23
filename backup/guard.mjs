@@ -25,6 +25,18 @@ export function judge(copies, count, settings) {
   return `held, far less than before: ${last.count} then, ${count} now`;
 }
 
+/**
+ * Readable copies are written to `dir`. If that is the system's own disk, a large dump could fill it and stop the live
+ * databases, so it must be a volume of its own, whose size is then the most the job can ever take.
+ */
+export async function separateSpace(dir = tmpdir(), system = '/') {
+  const [work, root] = await Promise.all([statfs(dir), statfs(system)]);
+  // Two views of one disk report the same size, block size and number of files
+  if (work.blocks === root.blocks && work.bsize === root.bsize && work.files === root.files) {
+    throw new Safe(`no run: ${dir} is on the system's own disk. Give it a separate volume with a size limit`);
+  }
+}
+
 /** A dump, its copy read back and the restored test database all take room. A full disk would stop the live ones. */
 export async function enoughSpace(databaseBytes, dir = tmpdir()) {
   const { bavail, bsize } = await statfs(dir);

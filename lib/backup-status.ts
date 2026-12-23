@@ -13,7 +13,7 @@ export interface BackupSettings {
   keepMonthly: number;
   /** A source that has this much less than at its last good copy, in percent, is held. */
   dropPercent: number;
-  /** No copy is removed before it is this old. */
+  /** No copy is removed before it is this old. A week at least: a table emptied inside a large database goes unnoticed. */
   minimumDays: number;
   /** The longest any one step of a run may take. */
   commandMinutes: number;
@@ -29,7 +29,7 @@ export const BACKUP_RANGES: Record<keyof BackupSettings, [number, number]> = {
   keepWeekly: [0, 520],
   keepMonthly: [0, 120],
   dropPercent: [10, 99],
-  minimumDays: [0, 90],
+  minimumDays: [7, 90],
   commandMinutes: [10, 1440],
 };
 

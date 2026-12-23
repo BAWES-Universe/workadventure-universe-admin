@@ -58,7 +58,12 @@ async function folder(config, source, settings) {
   const takenAt = new Date().toISOString();
   const count = (await folderFiles(source.value)).length;
   const why = judge(await snapshots(config.name, 'dir', source.name), count, settings);
-  return unless(why, takenAt, await keepFolder(config.name, { kind: 'dir', name: source.name, state: why ? 'held' : 'good', count, takenAt }, source.value));
+  const copy = { kind: 'dir', name: source.name, count, takenAt };
+  // Held first: a folder that could not all be read ends here, and is never what a restore picks
+  const result = await keepFolder(config.name, { ...copy, state: 'held' }, source.value);
+  // Only read to the end is it a good copy. Unchanged files are not read or stored again
+  if (!why) await keepFolder(config.name, { ...copy, state: 'good' }, source.value);
+  return unless(why, takenAt, result);
 }
 
 async function bucket(config, source, settings, sealed) {
