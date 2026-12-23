@@ -22,7 +22,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const { id } = await params;
     const owner = await brickOwner(request);
     if (owner.response) return owner.response;
-    const template = await previewTemplate(id, owner.userId);
+    // From Discover the maker is credited by their public name only
+    const template = await previewTemplate(id, owner.userId, new URL(request.url).searchParams.get('from') === 'discover');
     if (!template) return brickJson(request, { error: 'Template not found' }, 404);
     return brickJson(request, { template });
   } catch (error) {

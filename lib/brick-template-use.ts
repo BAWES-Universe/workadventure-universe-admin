@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { connectedState } from '@/lib/app-connections';
 import { getBrickLimits } from '@/lib/bot-limits';
+import { publicMakerCredit } from '@/lib/discover-credit';
 import { TIME_ZONE_KEY, isTimeZone, ownZone, repeatMinutes, type Cadence } from '@/lib/brick-item-time';
 import { makeBrick } from '@/lib/brick-make';
 import type { BrickCard } from '@/lib/brick-default';
@@ -52,7 +53,8 @@ export interface TemplateCard {
   description: string | null;
   look: string | null;
   firstThing: string | null;
-  maker: { name: string };
+  /** `anonymous`: opened from Discover and the maker has no public name. */
+  maker: { name: string; anonymous?: boolean };
   version: number;
   starred: boolean;
   /** The viewer made it. */
@@ -152,8 +154,17 @@ const setupRequired = (needs: NeedView[]) => needs.some((need) => need.required 
 
 /* ------------------------------ looking and starring ------------------------------ */
 
-/** A template's look before creating, for anyone signed in who may open it (a shared link works for everyone signed in). Null when it is not there to open. */
-export async function previewTemplate(templateId: string, viewerId: string): Promise<TemplatePreview | null> {
+/** The credit on a template someone else opens from Discover: the maker page name or "A Universe member", never the account name. */
+async function discoverMaker(template: { makerId: string }, db: Db) {
+  const credit = await publicMakerCredit(template.makerId, null, db);
+  return { name: credit.name, ...(credit.anonymous ? { anonymous: true } : {}) };
+}
+
+/**
+ * A template's look before creating, for anyone signed in who may open it (a shared link works for everyone signed in). Null when it is not
+ * there to open.
+ */
+export async function previewTemplate(templateId: string, viewerId: string, fromDiscover = false): Promise<TemplatePreview | null> {
   const template = await prisma.brickTemplate.findFirst({ where: { id: templateId, ...OPEN }, include: WITH_MAKER });
   if (!template) return null;
   const version = await prisma.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: template.id, number: template.currentVersion } } });
@@ -162,6 +173,7 @@ export async function previewTemplate(templateId: string, viewerId: string): Pro
   const needs = await readyForPerson(viewerId, asNeeds(version.needs), prisma);
   return {
     ...cardOf(template, version, viewerId, starred.has(template.id)),
+    ...(fromDiscover && template.makerId !== viewerId ? { maker: await discoverMaker(template, prisma) } : {}),
     instructions: version.chatInstructions,
     needs,
     setupRequired: setupRequired(needs),
@@ -338,7 +350,10 @@ export interface Setup {
   routinesOff: number;
 }
 
-export type Used = { ok: true; brick: BrickCard; madeFrom: MadeFrom; setup: Setup; routines: { added: number; leftOut: number } } | { ok: false; status: 404; error: string };
+export type Used =
+  | { ok: true; brick: BrickCard; madeFrom: MadeFrom; setup: Setup; routines: { added: number; leftOut: number } }
+  | { ok: false; status: 404; error: string; code?: undefined }
+  | { ok: false; status: 409; code: 'changed'; error: string };
 
 /**
  * "Create Brick": the viewer's own new Brick from a template. It is theirs, has no room, runs on Universe AI, and starts from
@@ -346,7 +361,13 @@ export type Used = { ok: true; brick: BrickCard; madeFrom: MadeFrom; setup: Setu
  * line, its instructions and the first thing to try as its first line. It copies no memory, chat, app, key, sign-in, grant,
  * goal, file or computer, because none of them is in a template.
  */
-export async function makeBrickFromTemplate(viewerId: string, templateId: string, input: z.infer<typeof fromTemplateSchema>): Promise<Used> {
+export async function makeBrickFromTemplate(
+  viewerId: string,
+  templateId: string,
+  input: z.infer<typeof fromTemplateSchema>,
+  /** `version`: the one the person read; anything newer is refused. `fromDiscover`: the Brick keeps only the maker's public name. */
+  opened: { version?: number; fromDiscover?: boolean } = {},
+): Promise<Used> {
   const limits = await getBrickLimits();
   return prisma.$transaction(async (tx) => {
     // One at a time per person, like their other Bricks and routines
@@ -354,6 +375,9 @@ export async function makeBrickFromTemplate(viewerId: string, templateId: string
     const template = await tx.brickTemplate.findFirst({ where: { id: templateId, ...OPEN }, include: WITH_MAKER });
     const version = template ? await tx.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: template.id, number: template.currentVersion } } }) : null;
     if (!template || !version) return { ok: false as const, status: 404 as const, error: 'Template not found' };
+    if (opened.version !== undefined && opened.version !== template.currentVersion) {
+      return { ok: false as const, status: 409 as const, code: 'changed' as const, error: 'The template changed. Read it again.' };
+    }
 
     const brick = await makeBrick(
       viewerId,
@@ -361,7 +385,7 @@ export async function makeBrickFromTemplate(viewerId: string, templateId: string
       tx,
       limits.newPerHour,
     );
-    const makerName = nameOf(template.maker.name);
+    const makerName = opened.fromDiscover && template.makerId !== viewerId ? (await discoverMaker(template, tx)).name : nameOf(template.maker.name);
     await tx.brickTemplateUse.create({ data: { botId: brick.id, templateId: template.id, versionNumber: version.number, makerId: template.makerId, makerName, templateName: version.name, needs: version.needs ?? [] } });
     const routines = await bringRoutines(tx, brick.id, viewerId, asRoutines(version.routines), limits);
     const needs = await readyOnBrick(brick.id, asNeeds(version.needs), tx);

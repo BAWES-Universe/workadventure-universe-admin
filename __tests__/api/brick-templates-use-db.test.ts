@@ -232,6 +232,47 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
       expect(await prisma.botMcpServer.count({ where: { botId: brickId } })).toBe(1);
     });
 
+    it('from Discover, credits a maker who has no public name as a Universe member, also on the Brick made from it', async () => {
+      const id = await share();
+      as(omar);
+      const from = `http://localhost/api/brick-templates/${id}`;
+      const seen = await json(await getPreview(call('GET', `/api/brick-templates/${id}?from=discover`), ids(id)));
+      expect(seen.template.maker).toEqual({ name: 'A Universe member', anonymous: true });
+      const used = await remember(await postUse(new NextRequest(`${from}/use?from=discover&version=1`, { method: 'POST' }), ids(id)));
+      expect(used.madeFrom.maker).toEqual({ name: 'A Universe member' });
+      expect(JSON.stringify([seen, used])).not.toContain('Sara A.');
+
+      // A maker page name is what she chose to be called
+      await prisma.discoverMaker.create({ data: { userId: sara.id, handle: `sara-${tag}`, name: 'Chef S', enabled: true } });
+      try {
+        const named = await json(await getPreview(call('GET', `/api/brick-templates/${id}?from=discover`), ids(id)));
+        expect(named.template.maker).toEqual({ name: 'Chef S' });
+        // Outside Discover, and to the maker herself, nothing changes
+        expect((await json(await preview(id))).template.maker).toEqual({ name: 'Sara A.' });
+        as(sara);
+        const own = await json(await getPreview(call('GET', `/api/brick-templates/${id}?from=discover`), ids(id)));
+        expect(own.template.maker).toEqual({ name: 'Sara A.' });
+      } finally {
+        await prisma.discoverMaker.deleteMany({ where: { userId: sara.id } });
+      }
+    });
+
+    it('makes nothing when the template is no longer at the version the person read', async () => {
+      const id = await share();
+      await prisma.brickTemplate.update({ where: { id }, data: { currentVersion: 2, versions: { create: { number: 2, name: 'Recipe Brick', contentHash: `two-${tag}` } } } });
+      as(omar);
+      const before = await prisma.bot.count({ where: { ownerId: omar.id } });
+      const use = (query: string) => postUse(new NextRequest(`http://localhost/api/brick-templates/${id}/use${query}`, { method: 'POST' }), ids(id));
+      const stale = await use('?version=1');
+      expect(stale.status).toBe(409);
+      expect((await json(stale)).code).toBe('changed');
+      expect((await use('?version=abc')).status).toBe(400);
+      expect(await prisma.bot.count({ where: { ownerId: omar.id } })).toBe(before);
+      const current = await use('?version=2');
+      expect(current.status).toBe(201);
+      await remember(current);
+    });
+
     it('refuses a body that is not JSON before anything is made, and still takes no body at all', async () => {
       const id = await share();
       as(omar);

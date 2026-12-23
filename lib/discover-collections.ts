@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { lockForSelection } from '@/lib/discover';
 import { retryOnDeadlock } from '@/lib/deadlock';
 import { activeAccount, description, GalleryError, id, invalid, signedIn, snapshot, title, unavailable, type Tx, type Viewer } from './discover-gallery';
-import { choice, entry, key, listed, missing, privateItems, type Choice, type Selection } from './discover-selection';
+import { choice, entry, key, listed, missing, privateItems, withStars, type Choice, type Selection } from './discover-selection';
 
 // One atomic, ordered selection fits one full listOnDiscover page. This is also
 // GitHub REST's standard maximum page size (github/docs, using-pagination-in-the-rest-api).
@@ -292,9 +292,10 @@ export async function collections(viewer: Viewer, input: unknown, adminId?: stri
   const parsed = requestSchema.safeParse(input);
   if (!parsed.success) invalid();
   const command = parsed.data;
-  if (command.action === 'curated') return snapshot(async tx => ({
-    collections: (await publicCollections(tx, { curated: true })).filter(row => row.entries.length),
-  }));
+  if (command.action === 'curated') return snapshot(async tx => {
+    const rows = (await publicCollections(tx, { curated: true })).filter(row => row.entries.length);
+    return { collections: await Promise.all(rows.map(async row => ({ ...row, entries: await withStars(tx, viewer, row.entries) }))) };
+  });
   if (command.action === 'get') return snapshot(async tx => {
     if (viewer.person.signedIn) {
       const ownerId = await signedIn(tx, viewer);
