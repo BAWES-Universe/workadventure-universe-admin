@@ -7,7 +7,7 @@ import { findUserByIdentifier } from '@/lib/user-identifier';
 import { getServerLimits, keyReplyLimits, maxReplyTokensSchema } from '@/lib/bot-limits';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { PAGE_CHANNEL, universeAiAllowance, universeAiLeft, universeAiRoom } from '@/lib/reply-limits';
-import { recheckIfDue, recordReply } from '@/lib/ai-key-health';
+import { checkAfterRefusal, recheckIfDue, recordReply } from '@/lib/ai-key-health';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { recordModelCall } from '@/lib/meter';
 import { shownVersionFor, visitorHash } from '@/lib/app-direct/pay';
@@ -26,9 +26,11 @@ export const FIELD_CHARS = 2_000;
 /** The database column is a 32-bit number; far above any real day. */
 const MOST_USES = 1_000_000_000;
 /** The provider clearly did not do the work: such a try is not a use. Anything else that was sent may be billed, so it counts. */
-const REFUSED_UNBILLED = [400, 401, 402, 403, 429];
-/** What says something about the maker's key itself. A visitor's traffic (a busy provider, a slow or empty answer) never marks it down. */
-const KEY_FAULTS = [401, 402, 403];
+const REFUSED_UNBILLED = [400, 401, 402, 403, 404, 429];
+/** What says by itself that the maker's key is at fault: it is not accepted, or it is out of credit. */
+const KEY_FAULTS = [401, 402];
+/** What may be about the key or only about that one request: the key is marked down only when the key check also fails. */
+const CHECK_KEY_ON = [400, 403, 404];
 
 const oneLine = (max: number) => z.string().transform((value) => value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()).pipe(z.string().min(1).max(max));
 
@@ -406,6 +408,9 @@ export async function runPageAi(input: UseInput, now: Date = new Date()): Promis
   const status = answer.ok ? undefined : answer.status;
   if (onOwnKey && (answer.ok || (status !== undefined && KEY_FAULTS.includes(status)))) {
     await recordReply(provider.providerId, answer.ok ? { ok: true } : { ok: false, status }).catch(() => undefined);
+  } else if (onOwnKey && status !== undefined && CHECK_KEY_ON.includes(status)) {
+    // Not waited for: this use has failed either way
+    void checkAfterRefusal(provider.providerId, now).catch((error) => console.error('[PageAi] Could not check the key:', error instanceof Error ? error.message : 'unknown'));
   }
   // Whatever was sent is a use, unless the provider clearly refused it
   if (!answer.ok && (!answer.sent || (status !== undefined && REFUSED_UNBILLED.includes(status)))) {
@@ -414,10 +419,13 @@ export async function runPageAi(input: UseInput, now: Date = new Date()): Promis
     return { status: 'failed' };
   }
   const spent = answer.ok ? answer : (answer.spent ?? { tokens: 0, input: null, output: null });
+  // On Universe AI a failure is ours, so it takes nothing from the maker's allowance. The page's own limits still count it, and a cut
+  // answer is one the model did give
+  const ourFault = !onOwnKey && !answer.ok && !answer.cut;
   const costBasis = onOwnKey && isMakersServer(provider) ? 'own_computer' : 'unknown';
   const costMicros = costBasis === 'own_computer' ? 0 : null;
   await prisma.botsAiUsage
-    .update({ where: { id: reserved.rowId }, data: { tokensUsed: spent.tokens, inputTokens: spent.input, outputTokens: spent.output, costBasis, costMicros } })
+    .update({ where: { id: reserved.rowId }, data: { tokensUsed: spent.tokens, inputTokens: spent.input, outputTokens: spent.output, costBasis, costMicros, error: ourFault } })
     .catch((error) => console.error('[PageAi] Could not record the usage:', error instanceof Error ? error.message : 'unknown'));
   await recordModelCall({
     usageRowId: reserved.rowId,
@@ -431,7 +439,7 @@ export async function runPageAi(input: UseInput, now: Date = new Date()): Promis
     channel: PAGE_CHANNEL,
     tokensUsed: spent.tokens,
     apiCalls: 1,
-    error: false,
+    error: ourFault,
     greeting: false,
     costBasis,
     costMicros,

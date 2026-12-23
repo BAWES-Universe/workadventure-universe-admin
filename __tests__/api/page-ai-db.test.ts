@@ -14,11 +14,14 @@ jest.mock('@/lib/ai-key-fetch', () => ({
   ...jest.requireActual('@/lib/ai-key-fetch'),
   checkPublicHttpsUrl: jest.fn(async (url: string) => ({ url: new URL(url), address: '93.184.216.34', family: 4, addresses: [] })),
   safeRequest: jest.fn(),
+  safeGet: jest.fn(),
 }));
 
 import { prisma } from '@/lib/db';
 import { readFileSync } from 'node:fs';
-import { safeRequest } from '@/lib/ai-key-fetch';
+import { safeGet, safeRequest } from '@/lib/ai-key-fetch';
+import { kindInfo } from '@/lib/ai-key-kinds';
+import { RECHECK_MS } from '@/lib/key-recheck';
 import { checkReplyAllowance } from '@/lib/reply-limits';
 import { encryptApiKey } from '@/lib/encryption';
 import { runPageAiSweep } from '@/lib/page-ai/sweep';
@@ -201,11 +204,13 @@ run('AI inside pages, in a real database', () => {
   const uses = (page: string, counted?: boolean) => prisma.pageAiUse.count({ where: { job: { artifactId: page }, ...(counted === undefined ? {} : { counted }) } });
   const answered = (status: number, body = 'nope') => () => new Response(body, { status });
 
-  it('counts every use that was sent, except what the provider clearly refused, and stores nothing the visitor typed', async () => {
+  const myRows = () => prisma.botsAiUsage.findMany({ where: { botId: brick } });
+
+  it('counts every use that was sent against the page’s limits, except what was clearly refused, and stores nothing the visitor typed', async () => {
     const page = await makePage();
     await give(page);
     await allow(page, { usesPerDay: 100, usesPerVisitor: 100, triesPerVisitor: 100 });
-    for (const status of [400, 401, 402, 403, 429]) {
+    for (const status of [400, 401, 402, 403, 404, 429]) {
       model(answered(status));
       expect(await tap(page, 'a', { name: SECRET })).toEqual({ status: 'failed' });
     }
@@ -224,9 +229,25 @@ run('AI inside pages, in a real database', () => {
       expect(await tap(page, 'a', { name: SECRET })).toEqual({ status: 'failed' });
     }
     expect(await uses(page, true)).toBe(billed.length);
-    expect((await universeAiLeft(sara)).left).toBe(before - billed.length);
+    // Universe AI failed, so the maker's allowance is as it was
+    expect((await universeAiLeft(sara)).left).toBe(before);
+    expect((await myRows()).every((row) => row.error)).toBe(true);
     const stored = JSON.stringify([await prisma.pageAiUse.findMany(), await prisma.botsAiUsage.findMany({ where: { botId: brick } }), await prisma.userNotice.findMany({ where: { userId: sara } }), await prisma.meterEvent.findMany({ where: { botId: brick } })], (_key, value) => (typeof value === 'bigint' ? String(value) : value));
     expect(stored).not.toContain(SECRET);
+  });
+
+  it('records what a failed Universe AI answer says it used, without taking it from the maker’s allowance', async () => {
+    const page = await makePage();
+    await give(page);
+    await allow(page);
+    const before = (await universeAiLeft(sara)).left;
+    model(answered(200, JSON.stringify({ choices: [{ message: { content: '' } }], usage: { prompt_tokens: 40, completion_tokens: 2, total_tokens: 42 } })));
+    expect(await tap(page)).toEqual({ status: 'failed' });
+    expect((await universeAiLeft(sara)).left).toBe(before);
+    expect(await myRows()).toMatchObject([{ error: true, tokensUsed: 42, inputTokens: 40, outputTokens: 2 }]);
+    const books = await prisma.meterEvent.findMany({ where: { sourceRef: `bots_ai_usage:${(await myRows())[0].id}` } });
+    expect(books).toMatchObject([{ detail: { error: true, tokensUsed: 42 } }]);
+    expect(await uses(page, true)).toBe(1);
   });
 
   it('keeps one visitor to the maker’s number of tries, refused ones included', async () => {
@@ -246,8 +267,10 @@ run('AI inside pages, in a real database', () => {
     const page = await makePage();
     await give(page);
     await allow(page);
+    const before = (await universeAiLeft(sara)).left;
     model(answered(200, JSON.stringify({ choices: [{ message: { content: 'Maya found a' }, finish_reason: 'length' }], usage: { prompt_tokens: 40, completion_tokens: 12 } })));
     expect(await tap(page)).toEqual({ status: 'failed' });
+    expect((await universeAiLeft(sara)).left).toBe(before - 1);
     expect(await uses(page, true)).toBe(1);
     expect(await prisma.botsAiUsage.findFirstOrThrow({ where: { botId: brick } })).toMatchObject({ outputTokens: 12, error: false });
   });
@@ -378,6 +401,90 @@ run('AI inside pages, in a real database', () => {
       keyAnswers({ ok: true, status: 401, body: '' });
       await tap(page, 'a');
       expect((await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId: key } })).downSince).not.toBeNull();
+    } finally {
+      await prisma.botsAiProvider.delete({ where: { providerId: key } });
+    }
+  });
+
+  // The key check asks for a fixed reply of its own: it is told apart from a use of the page by what it sends
+  const isCheck = (call: unknown[]) => (call[1] as { body: { messages: { content: string }[] } }).body.messages[0].content === 'Say ok.';
+  const checks = () => (safeRequest as jest.Mock).mock.calls.filter(isCheck).length;
+  function keyProvider(use: number, check: number, list = { ok: true, status: 200, body: JSON.stringify({ data: [{ id: 'm' }] }) }) {
+    (safeGet as jest.Mock).mockReset().mockResolvedValue(list);
+    (safeRequest as jest.Mock).mockReset().mockImplementation(async (...call: unknown[]) => {
+      const status = isCheck(call) ? check : use;
+      return status === 200 ? good : { ok: true, status, body: 'no' };
+    });
+  }
+  const keyRow = (key: string) => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId: key } });
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  async function until(done: () => Promise<boolean>) {
+    for (let at = 0; at < 500; at += 1) {
+      if (await done()) return;
+      await pause(10);
+    }
+    throw new Error('The key check did not finish');
+  }
+  /** One use, a second in the past, so what the check writes afterwards is later than it. */
+  async function useWithKey(page: string) {
+    const at = new Date(Date.now() - 1_000);
+    expect(await runPageAi({ artifactId: page, visitorKey: visitorKeyOf({ address: 'a' }), inputs }, at)).toEqual({ status: 'failed' });
+    return at;
+  }
+  const checkedAfter = (key: string, at: Date) => until(async () => ((await keyRow(key)).healthCheckedAt?.getTime() ?? 0) > at.getTime());
+  async function pageOnKey(key: string) {
+    const page = await makePage();
+    await give(page);
+    await allow(page, { runsOn: key, usesPerDay: 100, usesPerVisitor: 100, triesPerVisitor: 100 });
+    return page;
+  }
+
+  it.each([400, 403, 404])('keeps a key up after a %i when the key check passes, checking at most once every 5 minutes', async (status) => {
+    const key = await ownKey('openai', 'openai', 'https://api.openai.com/v1');
+    try {
+      const page = await pageOnKey(key);
+      keyProvider(status, 200);
+      await checkedAfter(key, await useWithKey(page));
+      expect(checks()).toBe(1);
+      expect(await keyRow(key)).toMatchObject({ downSince: null, failedReplies: 0 });
+      await useWithKey(page);
+      await pause(100);
+      expect(checks()).toBe(1);
+      await prisma.botsAiProvider.update({ where: { providerId: key }, data: { healthCheckedAt: new Date(Date.now() - RECHECK_MS - 60_000) } });
+      await checkedAfter(key, await useWithKey(page));
+      expect(checks()).toBe(2);
+    } finally {
+      await prisma.botsAiProvider.delete({ where: { providerId: key } });
+    }
+  });
+
+  it.each([
+    [403, 403, 'rejected'],
+    [404, 404, 'model'],
+  ])('marks a key down after a %i only when the key check also fails, and then follows “If this is down”', async (use, check, reason) => {
+    const key = await ownKey('openai', 'openai', 'https://api.openai.com/v1');
+    try {
+      const page = await pageOnKey(key);
+      keyProvider(use, check);
+      await useWithKey(page);
+      await until(async () => (await keyRow(key)).downSince !== null);
+      expect(await keyRow(key)).toMatchObject({ downReason: reason });
+      expect(sent).toHaveLength(0);
+      expect((await tap(page, 'a')).status).toBe('ok');
+      expect(sent).toHaveLength(1);
+    } finally {
+      await prisma.botsAiProvider.delete({ where: { providerId: key } });
+    }
+  });
+
+  it('marks a Gemini key down when a 400 turns out to be the key itself', async () => {
+    const key = await ownKey('gemini', 'openai', kindInfo('gemini')!.base!);
+    try {
+      const page = await pageOnKey(key);
+      keyProvider(400, 400, { ok: true, status: 400, body: JSON.stringify({ error: { message: 'API key not valid. Please pass a valid API key.' } }) });
+      await useWithKey(page);
+      await until(async () => (await keyRow(key)).downSince !== null);
+      expect(await keyRow(key)).toMatchObject({ downReason: 'rejected' });
     } finally {
       await prisma.botsAiProvider.delete({ where: { providerId: key } });
     }

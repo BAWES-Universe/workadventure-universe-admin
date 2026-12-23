@@ -13,8 +13,8 @@ type Spent = { tokens: number; input: number | null; output: number | null };
 
 export type ModelAnswer =
   | ({ ok: true; text: string } & Spent)
-  /** `sent`: the request went out, so the provider may bill it. `status` is the provider's, `spent` what an unfinished answer says it used. */
-  | { ok: false; sent: boolean; status?: number; spent?: Spent };
+  /** `sent`: the request went out, so the provider may bill it. `status` is the provider's, `spent` what a failed answer says it used, `cut` that it stopped at a length limit. */
+  | { ok: false; sent: boolean; status?: number; spent?: Spent; cut?: boolean };
 
 const ANSWER_BYTES = 1_000_000;
 
@@ -60,9 +60,26 @@ export function chatRequestOf(provider: ModelProvider, info: AiKeyKindInfo | nul
 
 const whole = (value: unknown): number | null => (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null);
 
+type Usage = Partial<Record<'input_tokens' | 'output_tokens' | 'prompt_tokens' | 'completion_tokens' | 'total_tokens', unknown>>;
+
+function spentOf(format: 'openai' | 'anthropic', usage: Usage | undefined): Spent {
+  const input = whole(format === 'anthropic' ? usage?.input_tokens : usage?.prompt_tokens);
+  const output = whole(format === 'anthropic' ? usage?.output_tokens : usage?.completion_tokens);
+  return { tokens: whole(usage?.total_tokens) ?? (input ?? 0) + (output ?? 0), input, output };
+}
+
+/** What a body that holds no answer still says it used: that is a cost all the same. */
+function spentIn(format: 'openai' | 'anthropic', raw: string): Spent | undefined {
+  try {
+    const usage = (JSON.parse(raw) as { usage?: Usage } | null)?.usage;
+    return usage ? spentOf(format, usage) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The words and the token counts of an answer; `cut` when the model stopped at a length limit. Null when it is no answer at all. */
 export function readAnswer(format: 'openai' | 'anthropic', raw: string): ({ text: string; cut: boolean } & Spent) | null {
-  type Usage = Partial<Record<'input_tokens' | 'output_tokens' | 'prompt_tokens' | 'completion_tokens' | 'total_tokens', unknown>>;
   let data: { content?: { type?: unknown; text?: unknown }[]; choices?: { message?: { content?: unknown }; finish_reason?: unknown }[]; stop_reason?: unknown; usage?: Usage } | null;
   try {
     data = JSON.parse(raw);
@@ -82,9 +99,7 @@ export function readAnswer(format: 'openai' | 'anthropic', raw: string): ({ text
   // A model that writes its thinking into the answer: only what comes after it is the answer
   const said = typeof text === 'string' ? text.replace(/<think>[\s\S]*?<\/think>/g, '').trim() : '';
   if (!said && !cut) return null;
-  const input = whole(format === 'anthropic' ? data?.usage?.input_tokens : data?.usage?.prompt_tokens);
-  const output = whole(format === 'anthropic' ? data?.usage?.output_tokens : data?.usage?.completion_tokens);
-  return { text: said, cut, tokens: whole(data?.usage?.total_tokens) ?? (input ?? 0) + (output ?? 0), input, output };
+  return { text: said, cut, ...spentOf(format, data?.usage) };
 }
 
 export async function askModel(provider: ModelProvider, ask: Ask, waitMs: number): Promise<ModelAnswer> {
@@ -129,8 +144,8 @@ export async function askModel(provider: ModelProvider, ask: Ask, waitMs: number
   }
   if (status < 200 || status >= 300) return { ok: false, sent: true, status };
   const read = readAnswer(request.format, body);
-  if (!read) return { ok: false, sent: true };
+  if (!read) return { ok: false, sent: true, spent: spentIn(request.format, body) };
   const { text, cut, ...spent } = read;
   // Half an answer is never shown as a whole one
-  return cut ? { ok: false, sent: true, spent } : { ok: true, text, ...spent };
+  return cut ? { ok: false, sent: true, spent, cut: true } : { ok: true, text, ...spent };
 }
