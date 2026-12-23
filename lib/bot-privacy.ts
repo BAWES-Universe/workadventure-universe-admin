@@ -146,6 +146,12 @@ export const FORGET_GRACE_MS = 60_000;
 /** How long a reported Forget is remembered: far longer than any save takes to be written. */
 const FORGET_DONE_KEPT_MS = 60 * 60 * 1000;
 
+/** The notes of reported Forgets that have had their time go: run by a timer (lib/forget-notes-sweep.ts), never inside a report. */
+export async function sweepForgetNotes(now: Date = new Date()): Promise<number> {
+  const { count } = await prisma.botMemoryForgetDone.deleteMany({ where: { doneAt: { lt: new Date(now.getTime() - FORGET_DONE_KEPT_MS) } } });
+  return count;
+}
+
 /** A row stamped by an older Orbit whose minute is over. Rows without a stamp are never old. */
 function isStaleLegacyForget(row: { reportedAt: Date | null }, now: number): boolean {
   return !!row.reportedAt && now - row.reportedAt.getTime() > FORGET_GRACE_MS;
@@ -196,7 +202,6 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
       let removed = 0;
       const reported = new Set(ids);
       const now = new Date();
-      await tx.botMemoryForgetDone.deleteMany({ where: { doneAt: { lt: new Date(now.getTime() - FORGET_DONE_KEPT_MS) } } });
       // In parts: one report can carry every Forget a bot was sent, more than one statement takes
       for (let from = 0; from < ids.length; from += 500) {
         const part = ids.slice(from, from + 500);

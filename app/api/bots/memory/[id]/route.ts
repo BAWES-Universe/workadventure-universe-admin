@@ -170,6 +170,9 @@ export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  // Before anything is awaited: a whole Forget reported from here on still holds for this save (saveMemoryRow), also one
+  // reported while the body was still coming in
+  const arrived = new Date();
   try {
     requireServiceToken(request);
 
@@ -216,9 +219,6 @@ export async function POST(
     if (await isPurged(botId)) {
       return NextResponse.json({ status: 'saved', saveType, gone: true }, { headers: corsHeaders(request) });
     }
-
-    // A whole Forget reported from here on still holds for this save (saveMemoryRow)
-    const arrived = new Date();
 
     // What the release before #505 wrote under an email is moved first, so a save that carries only a part keeps the rest
     await adoptEmailRows(botId);

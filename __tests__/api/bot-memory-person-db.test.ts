@@ -19,7 +19,7 @@ import { createBrick } from '@/lib/brick-create';
 import { memoryItemKey } from '@/lib/bot-memory-items';
 import { storedPlayerId } from '@/lib/player-id';
 import { passBotGate, seenByAll } from '@/lib/bot-files';
-import { dropForgottenFrom } from '@/lib/bot-privacy';
+import { dropForgottenFrom, sweepForgetNotes } from '@/lib/bot-privacy';
 import { adoptEmailRows, forgetFormerHolders, forgetKeys, ITEM_FORGET_BATCH, lockPeople, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
 import { findFiles } from '@/lib/bot-file-search';
 import { acknowledgeForgets, takeForgets } from '@/lib/bot-privacy';
@@ -474,6 +474,33 @@ run('what a bot remembers about a person (real database)', () => {
     await settle();
     await acknowledgeForgets(melodyId, [other.id]);
     expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, undefined, arrived)).toBe('written');
+  });
+
+  it('writes nothing from a save whose body was still coming in when a whole Forget was reported', async () => {
+    // As a Forget leaves it: the row gone, the mark waiting for the bot server
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: people.sara.uuid } });
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
+    const body = { memories: [{ userUuid: people.sara.uuid, isGuest: false, memories: memoryOf() }] };
+    const late = asCurrentBotServer(`/api/bots/memory/${melodyId}`, body);
+    jest.spyOn(late, 'json').mockImplementation(async () => {
+      await settle();
+      await acknowledgeForgets(melodyId, [forget.id]);
+      return body;
+    });
+    expect((await save(late, params(melodyId))).status).toBe(200);
+    await settle();
+    expect(await rows(melodyId, people.sara.uuid)).toBeNull();
+  });
+
+  it('drops the note of a reported Forget after an hour, with no later report', async () => {
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
+    await acknowledgeForgets(melodyId, [forget.id]);
+    const notes = () => prisma.botMemoryForgetDone.count({ where: { botId: melodyId } });
+    const now = Date.now();
+    await sweepForgetNotes(new Date(now + 59 * 60 * 1000));
+    expect(await notes()).toBe(1);
+    await sweepForgetNotes(new Date(now + 61 * 60 * 1000));
+    expect(await notes()).toBe(0);
   });
 
   it('asks for no second Forget when another save set the former account’s row aside first', async () => {
