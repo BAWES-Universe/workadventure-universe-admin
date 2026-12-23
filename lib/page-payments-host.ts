@@ -890,7 +890,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     async leaveContact(contact, note) {
       if (destroyed) return false;
       try {
-        const response = await bounded((signal) => post({ reach: { contact, ...(note.trim() ? { note } : {}) } }, signal));
+        const response = await bounded((signal) => post({ reach: { ...(contact.trim() ? { contact } : {}), ...(note.trim() ? { note } : {}) } }, signal));
         return response.ok && response.body?.saved === true;
       } catch {
         return false;

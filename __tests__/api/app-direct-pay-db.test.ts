@@ -186,6 +186,10 @@ run('payments for pages, in a real database', () => {
     const code = 'r'.repeat(43);
     /** A page whose service says about refunds, or not. */
     async function shop(refunds = true): Promise<{ artifactId: string; jobId: string }> {
+      const artifactId = await makeArtifact();
+      return { artifactId, jobId: await shopOn(artifactId, refunds) };
+    }
+    async function shopOn(artifactId: string, refunds = true): Promise<string> {
       const { id, serverId } = await connectGateway();
       if (refunds) {
         const connection = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
@@ -195,9 +199,8 @@ run('payments for pages, in a real database', () => {
         const definition = definitionSchema.parse(raw);
         await prisma.appConnection.update({ where: { id }, data: { definition: definition as object, definitionHash: hashDefinition(definition) } });
       }
-      const artifactId = await makeArtifact();
       expect((await job(serverId, artifactId)).status).toBe(200);
-      return { artifactId, jobId: (await prisma.appPageJob.findUniqueOrThrow({ where: { artifactId } })).id };
+      return (await prisma.appPageJob.findUniqueOrThrow({ where: { artifactId } })).id;
     }
     const buy = async (artifactId: string, intentId: string, recoveryCode = code) => {
       const response = await publicStart(request(`/api/pay/${artifactId}`, { method: 'POST', body: { shownVersion: await onLink(artifactId), intentId, recoveryCode } }), params({ artifactId }));
@@ -354,8 +357,87 @@ run('payments for pages, in a real database', () => {
       expect(await reach(artifactId, { reach: words, recoveryCode: 's'.repeat(43), receiptCode: code })).toBe(404);
       expect(await reach(artifactId, { reach: words, recoveryCode: code })).toBe(200);
       expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: 'maya@example.test', note: 'Please leave it  at reception' });
-      expect(await reach(artifactId, { reach: { contact: '' }, recoveryCode: code })).toBe(200);
-      expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: null, note: 'Please leave it  at reception' });
+      // A later word with one field blank or left out keeps what the order has for it
+      expect(await reach(artifactId, { reach: { note: 'Ring twice' }, recoveryCode: code })).toBe(200);
+      expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: 'maya@example.test', note: 'Ring twice' });
+      expect(await reach(artifactId, { reach: { contact: '  ', note: '' }, recoveryCode: code })).toBe(200);
+      expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: 'maya@example.test', note: 'Ring twice' });
+      expect(await reach(artifactId, { reach: { contact: '+965 5000' }, recoveryCode: code })).toBe(200);
+      expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: '+965 5000', note: 'Ring twice' });
+    });
+
+    it('looks at every paid order in turn, the longest waiting first and real payments before test ones', async () => {
+      const asked: string[] = [];
+      const { artifactId, jobId } = await shop();
+      const connection = await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara } });
+      const order = (id: string, data: Record<string, unknown> = {}) =>
+        prisma.appPageOrder.create({ data: { id, jobId, ownerId: sara, connectionId: connection.id, artifactId, definitionHash: connection.definitionHash as string, amountMinor: 4500, currency: 'KWD', mode: 'live', status: 'paid', providerRef: `ref-${id}`, visitorHash: 'v', paidAt: new Date(), ...data } });
+      const old = `old-${tag}`;
+      await order(old, { createdAt: new Date(Date.now() - 86_400_000), providerRef: 'ref-old' });
+      mockSend.current = (target) => {
+        const ref = target.path.split('/').pop() as string;
+        asked.push(ref);
+        return { status: 200, body: { ...paidRecord(ref === 'ref-old' ? old : ref.slice(4)), id: ref, refunded: ref === 'ref-old' } };
+      };
+      // More newer orders than one pass takes, all looked at a moment ago: they are not due
+      for (let index = 0; index < 31; index += 1) await order(`new-${index}-${tag}`, { refundCheckedAt: new Date() });
+      await order(`test-${tag}`, { mode: 'test' });
+      await order(`live-${tag}`, { refundCheckedAt: new Date(0) });
+      expect(await refunds(jobId)).toEqual({ refunded: [old] });
+      expect(asked).toEqual(['ref-old', `ref-live-${tag}`, `ref-test-${tag}`]);
+    });
+
+    it('keeps the sales of a page whose app was disconnected, and looks for their refunds once it takes payments again', async () => {
+      let refunded = false;
+      gateway({ record: (order) => ({ ...paidRecord(order), refunded }) });
+      const { artifactId, jobId } = await shop();
+      const orderId = await paidFor(artifactId, 'wish-kept-1');
+      const before = await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara } });
+      await prisma.appKeyCall.deleteMany({ where: { connectionId: before.id } });
+      await disconnect(sara, before.id);
+      expect((await list(jobId)).status).toBe(404);
+      expect((await prisma.appPageOrder.findUniqueOrThrow({ where: { id: orderId } })).jobId).toBeNull();
+
+      const again = await shopOn(artifactId);
+      expect((await list(again)).body.test.orders.map((sale: { id: string }) => sale.id)).toEqual([orderId]);
+      refunded = true;
+      expect(await refunds(again)).toEqual({ refunded: [orderId] });
+      expect((await list(again)).body.test.orders[0].state).toBe('refunded');
+    });
+
+    it('says when only part of a payment was given back, and keeps looking until all of it is', async () => {
+      let back: unknown = 0;
+      gateway({ record: (order) => ({ ...paidRecord(order), refunded: back }) });
+      const { artifactId, jobId } = await shop();
+      const orderId = await paidFor(artifactId, 'wish-part-1');
+      expect(await mark(orderId, false)).toBe(200);
+      const later = () => prisma.appPageOrder.update({ where: { id: orderId }, data: { refundCheckedAt: new Date(0) } });
+      back = 1.5;
+      expect(await refunds(jobId)).toEqual({ refunded: [orderId] });
+      expect((await list(jobId)).body.test.orders[0]).toMatchObject({ state: 'partly_refunded', sent: false });
+      // Still to be sent, and can be marked so
+      expect(await mark(orderId, true)).toBe(200);
+      expect((await list(jobId)).body.test.orders[0]).toMatchObject({ state: 'partly_refunded', sent: true });
+      await later();
+      expect(await refunds(jobId)).toEqual({ refunded: [] });
+      await later();
+      back = 4.5;
+      expect(await refunds(jobId)).toEqual({ refunded: [orderId] });
+      expect((await list(jobId)).body.test.orders[0].state).toBe('refunded');
+    });
+
+    it('reads a state that says partial as only part given back', async () => {
+      gateway({ record: (order) => ({ ...paidRecord(order), refunded: 'PARTIALLY_REFUNDED' }) });
+      const { artifactId, jobId } = await shop();
+      const connection = await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara } });
+      const raw = connection.definition as unknown as { payment: { lookup: Record<string, unknown> } };
+      raw.payment.lookup.refundStates = ['PARTIALLY_REFUNDED', 'REFUNDED'];
+      const definition = definitionSchema.parse(raw);
+      await prisma.appConnection.update({ where: { id: connection.id }, data: { definition: definition as object, definitionHash: hashDefinition(definition) } });
+      await prisma.appPageJob.update({ where: { id: jobId }, data: { definitionHash: hashDefinition(definition) } });
+      await paidFor(artifactId, 'wish-state-1');
+      await refunds(jobId);
+      expect((await list(jobId)).body.test.orders[0].state).toBe('partly_refunded');
     });
   });
 

@@ -5,7 +5,7 @@ import { reportConnectionSignIn, reportKeyNoAnswer, reportKeyWorked } from '@/li
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
-import { definitionOf, listPageJobs, minorToText, valueAt, type JobSummary } from '@/lib/app-direct/pay';
+import { amountToMinor, definitionOf, listPageJobs, minorToText, valueAt, type JobSummary } from '@/lib/app-direct/pay';
 import { cleanWords, CONTACT_CHARS, itemsOf, linesOf, NOTE_CHARS } from '@/lib/app-direct/items';
 
 /**
@@ -18,11 +18,13 @@ import { cleanWords, CONTACT_CHARS, itemsOf, linesOf, NOTE_CHARS } from '@/lib/a
 export const SALES_PAGE = 30;
 export { CONTACT_CHARS, NOTE_CHARS };
 
-export type SaleState = 'paid' | 'sent' | 'refunded' | 'checking' | 'cant_confirm';
+export type SaleState = 'paid' | 'sent' | 'partly_refunded' | 'refunded' | 'checking' | 'cant_confirm';
 
 export interface SaleView {
   id: string;
   state: SaleState;
+  /** Whether the seller marked it as sent: a partly refunded sale may still be to send. */
+  sent: boolean;
   amount: string;
   currency: string;
   /** When it was paid (when Orbit learned of it), or started when it is not paid. */
@@ -50,18 +52,19 @@ export interface Sales {
   refundsReported: boolean;
 }
 
-type SaleRow = { id: string; status: string; amountMinor: number; currency: string; createdAt: Date; paidAt: Date | null; sentAt: Date | null; refundedAt: Date | null; note: string | null; contact: string | null; items?: Prisma.JsonValue };
+type SaleRow = { id: string; status: string; amountMinor: number; currency: string; createdAt: Date; paidAt: Date | null; sentAt: Date | null; refundedAt: Date | null; refundPartial: boolean | null; note: string | null; contact: string | null; items?: Prisma.JsonValue };
 
 function stateOfSale(order: SaleRow): SaleState {
   if (order.status === 'pending') return 'checking';
   if (order.status !== 'paid') return 'cant_confirm';
-  if (order.refundedAt) return 'refunded';
+  if (order.refundedAt) return order.refundPartial ? 'partly_refunded' : 'refunded';
   return order.sentAt ? 'sent' : 'paid';
 }
 
 const saleView = (order: SaleRow): SaleView => ({
   id: order.id,
   state: stateOfSale(order),
+  sent: !!order.sentAt,
   amount: minorToText(order.amountMinor, order.currency),
   currency: order.currency,
   at: (order.paidAt ?? order.createdAt).toISOString(),
@@ -70,10 +73,14 @@ const saleView = (order: SaleRow): SaleView => ({
   lines: linesOf(order.items)?.map(({ name, qty }) => ({ name, qty })) ?? null,
 });
 
-async function listOf(ownerId: string, jobId: string, test: boolean, before?: Date): Promise<SalesList> {
+/**
+ * A page's orders are found by the page and its owner, not by the payment job: disconnecting the app removes the job, and the sales of the
+ * page are still its sales when it takes payments again.
+ */
+async function listOf(ownerId: string, artifactId: string, test: boolean, before?: Date): Promise<SalesList> {
   const rows = await prisma.appPageOrder.findMany({
     where: {
-      jobId,
+      artifactId,
       ownerId,
       // A checkout that was started and never paid is not a sale; one still open is being checked
       status: { in: ['paid', 'pending', 'cant_confirm'] },
@@ -92,8 +99,8 @@ export async function pageSales(ownerId: string, jobId: string, before?: { kind:
   const [page] = await listPageJobs(ownerId, undefined, undefined, jobId);
   if (!page) return null;
   const [live, test, job] = await Promise.all([
-    listOf(ownerId, jobId, false, before?.kind === 'live' ? before.time : undefined),
-    listOf(ownerId, jobId, true, before?.kind === 'test' ? before.time : undefined),
+    listOf(ownerId, page.artifactId, false, before?.kind === 'live' ? before.time : undefined),
+    listOf(ownerId, page.artifactId, true, before?.kind === 'test' ? before.time : undefined),
     prisma.appPageJob.findUnique({ where: { id: jobId }, include: { connection: true } }),
   ]);
   const lookup = job?.connection.kind === 'direct' ? definitionOf(job.connection)?.payment?.lookup : undefined;
@@ -108,9 +115,9 @@ export async function markSent(ownerId: string, orderId: string, sent: boolean):
 
 /**
  * A buyer tells the seller how to reach them, after paying: on their own newest paid order of this page, found by their own account or
- * recovery code (never by a receipt link). Empty words take it back. False when there is no such order.
+ * recovery code (never by a receipt link). A field left blank keeps what the order already has. False when there is no such order.
  */
-export async function leaveContact(input: { artifactId: string; buyerKeys: string[]; contact: string; note?: string }): Promise<boolean> {
+export async function leaveContact(input: { artifactId: string; buyerKeys: string[]; contact?: string; note?: string }): Promise<boolean> {
   if (input.buyerKeys.length === 0) return false;
   const order = await prisma.appPageOrder.findFirst({
     where: { artifactId: input.artifactId, buyerKey: { in: input.buyerKeys }, status: 'paid' },
@@ -118,8 +125,9 @@ export async function leaveContact(input: { artifactId: string; buyerKeys: strin
     select: { id: true },
   });
   if (!order) return false;
-  // A note left out keeps the one the order was made with
-  await prisma.appPageOrder.update({ where: { id: order.id }, data: { contact: cleanWords(input.contact, CONTACT_CHARS), ...(input.note === undefined ? {} : { note: cleanWords(input.note, NOTE_CHARS) }) } });
+  const contact = cleanWords(input.contact, CONTACT_CHARS);
+  const note = cleanWords(input.note, NOTE_CHARS);
+  if (contact || note) await prisma.appPageOrder.update({ where: { id: order.id }, data: { ...(contact ? { contact } : {}), ...(note ? { note } : {}) } });
   return true;
 }
 
@@ -141,21 +149,45 @@ const HOUR = 3_600_000;
 
 class NoRoom extends Error {}
 
+/** An order whose money may still be given back: not refunded, or refunded only in part. */
+const NOT_ALL_BACK: Prisma.AppPageOrderWhereInput = { OR: [{ refundedAt: null }, { refundPartial: true }] };
+/** Not looked at for a refund in the last `spacingSeconds`. */
+const dueForRefundLook = (now: Date, spacingSeconds: number): Prisma.AppPageOrderWhereInput => ({ OR: [{ refundCheckedAt: null }, { refundCheckedAt: { lt: new Date(now.getTime() - spacingSeconds * 1000) } }] });
+
 /**
- * Asks the payment service whether a paid order has been refunded. Only its own record, read with the key, for this very order, marks it.
- * One look at a time per order, spaced by `spacingSeconds`, within the same hourly numbers as payment looks. True when it was found refunded.
+ * Whether what was given back is only part of the payment: the record names an amount below the order's, or, where it names no amount,
+ * a state that says "partial". Anything else that shows money given back is the whole of it.
+ */
+function onlyPart(order: { amountMinor: number; currency: string }, shown: unknown, status: unknown): boolean {
+  const back = typeof shown === 'number' || typeof shown === 'string' ? amountToMinor(shown, order.currency) : null;
+  if (back !== null) return back < order.amountMinor;
+  return [status, shown].some((word) => typeof word === 'string' && /partial/i.test(word));
+}
+
+/**
+ * Asks the payment service whether a paid order has been refunded, in part or in whole. Only its own record, read with the key, for this
+ * very order, marks it. One look at a time per order, spaced by `spacingSeconds`, within the same hourly numbers as payment looks.
+ * True when the look found something new.
  */
 export async function lookForRefund(orderId: string, spacingSeconds: number, deps: GuardDeps = {}): Promise<boolean> {
   const order = await prisma.appPageOrder.findUnique({ where: { id: orderId }, include: { connection: true } });
-  if (!order || order.status !== 'paid' || order.refundedAt || !order.providerRef || order.connection?.kind !== 'direct') return false;
-  const connection = order.connection;
-  const definition = definitionOf(connection);
+  if (!order || order.status !== 'paid' || (order.refundedAt && !order.refundPartial)) return false;
+  // An app that was disconnected: the page's app as it is now is asked, and believed only for a record that names this very order
+  const page = order.connection ? null : await prisma.appPageJob.findUnique({ where: { artifactId: order.artifactId }, include: { connection: true } });
+  const connection = order.connection ?? (page && page.ownerId === order.ownerId ? page.connection : null);
+  const definition = connection?.kind === 'direct' ? definitionOf(connection) : null;
   const lookup = definition?.payment?.lookup;
-  if (!definition || !lookup || !(lookup.refundPath || lookup.refundStates?.length)) return false;
-  let key: string;
-  try {
-    key = readKey(connection);
-  } catch {
+  let key: string | null = null;
+  if (connection && lookup && (lookup.refundPath || lookup.refundStates?.length) && order.providerRef) {
+    try {
+      key = readKey(connection);
+    } catch {
+      key = null;
+    }
+  }
+  if (!connection || !definition || !lookup || !order.providerRef || !key) {
+    // Nothing can ask about this order now: it goes to the back of the line, so it never keeps others from being looked at
+    await prisma.appPageOrder.updateMany({ where: { id: order.id }, data: { refundCheckedAt: new Date() } });
     return false;
   }
   const limits = await getBrickLimits();
@@ -163,7 +195,7 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
   const claimed = await prisma
     .$transaction(async (tx) => {
       const taken = await tx.appPageOrder.updateMany({
-        where: { id: order.id, refundedAt: null, OR: [{ refundCheckedAt: null }, { refundCheckedAt: { lt: new Date(now.getTime() - spacingSeconds * 1000) } }] },
+        where: { id: order.id, AND: [NOT_ALL_BACK, dueForRefundLook(now, spacingSeconds)] },
         data: { refundCheckedAt: now },
       });
       if (taken.count === 0) return false;
@@ -213,23 +245,35 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
     (typeof shown === 'number' && shown > 0) ||
     (typeof shown === 'string' && (states.includes(shown) || Number(shown) > 0));
   if (!refunded) return false;
-  await prisma.appPageOrder.updateMany({ where: { id: order.id, refundedAt: null }, data: { refundedAt: now } });
-  return true;
+  const partial = onlyPart(order, shown, status);
+  await prisma.appPageOrder.updateMany({ where: { id: order.id, ...NOT_ALL_BACK }, data: { refundedAt: order.refundedAt ?? now, refundPartial: partial } });
+  return !order.refundedAt || !partial;
 }
 
 /**
- * When the seller opens a page's sales: the newest paid ones are looked at for refunds. Each is looked at again only after sixty of the
- * payment-look spacings, and the whole pass stops after the time one call to a service may take, so the screen is never held up by it.
+ * When the seller opens a page's sales: paid orders are looked at for refunds, the ones waiting longest first, real payments before test
+ * ones. One looked at within the last sixty payment-look spacings is not due yet. The whole pass stops after the time one call to a
+ * service may take, so the screen is never held up by it; the next visit goes on with the rest.
  */
 export async function checkRefunds(ownerId: string, jobId: string, deps: GuardDeps = {}): Promise<{ refunded: string[] } | null> {
-  if (!(await prisma.appPageJob.findFirst({ where: { id: jobId, ownerId }, select: { id: true } }))) return null;
+  const job = await prisma.appPageJob.findFirst({ where: { id: jobId, ownerId }, select: { artifactId: true } });
+  if (!job) return null;
   const limits = await getBrickLimits();
-  const orders = await prisma.appPageOrder.findMany({ where: { jobId, ownerId, status: 'paid', refundedAt: null }, orderBy: { createdAt: 'desc' }, take: SALES_PAGE, select: { id: true } });
+  const spacing = limits.paymentCheckSeconds * 60;
+  const due = (mode: Prisma.AppPageOrderWhereInput, take: number) =>
+    prisma.appPageOrder.findMany({
+      where: { artifactId: job.artifactId, ownerId, status: 'paid', AND: [NOT_ALL_BACK, dueForRefundLook(new Date(), spacing), mode] },
+      orderBy: [{ refundCheckedAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'desc' }],
+      take,
+      select: { id: true },
+    });
+  const live = await due({ OR: [{ mode: null }, { mode: { not: 'test' } }] }, SALES_PAGE);
+  const test = live.length < SALES_PAGE ? await due({ mode: 'test' }, SALES_PAGE - live.length) : [];
   const until = Date.now() + limits.keyCallSeconds * 1000;
   const refunded: string[] = [];
-  for (const order of orders) {
+  for (const order of [...live, ...test]) {
     if (Date.now() >= until) break;
-    if (await lookForRefund(order.id, limits.paymentCheckSeconds * 60, deps)) refunded.push(order.id);
+    if (await lookForRefund(order.id, spacing, deps)) refunded.push(order.id);
   }
   return { refunded };
 }
