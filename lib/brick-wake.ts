@@ -31,6 +31,9 @@ import { viewOf, type ItemView } from '@/lib/brick-items';
  * rest in which nothing could be heard is also followed by one look. So is any other time it was on and could not hear (no
  * room under the App use Limits, the App switched off, the provider would not subscribe it): one look once it can hear again,
  * none while it cannot. That look is kept as a catch-up: the run is never told that something arrived.
+ *
+ * Ending a subscription is noted on the watch (`ending`) before the provider is asked, until its id is cleared: the answer
+ * may never come back, so a saved id that is ending is not taken as listening. It is made again, with one catch-up look.
  */
 
 const WAITING_FOR_MAX = 300;
@@ -320,9 +323,11 @@ async function dropSubscription(itemId: string, wait = true): Promise<boolean> {
     const triggerId = (await tx.brickWake.findUnique({ where: { itemId } }))?.triggerId;
     if (!triggerId) return null;
     if ((await tx.brickWake.count({ where: { triggerId, itemId: { not: itemId } } })) > 0) {
-      await tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { triggerId: null, accountId: null } });
+      await tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { triggerId: null, accountId: null, ending: false } });
       return null;
     }
+    // Kept before the provider is asked: from here the saved id may name nothing
+    await tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { ending: true } });
     return { triggerId, token: await markCall(tx, accountId, 'ending', itemId) };
   });
   if (!marked) return false;
@@ -330,7 +335,7 @@ async function dropSubscription(itemId: string, wait = true): Promise<boolean> {
   const { triggerId, token } = marked.value;
   try {
     await getAdapter()?.triggers?.remove(triggerId);
-    await withAccountLock(accountId, (tx) => tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { triggerId: null, accountId: null } }));
+    await withAccountLock(accountId, (tx) => tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { triggerId: null, accountId: null, ending: false } }));
     return true;
   } catch (error) {
     console.error('[BrickWake] Could not end an event subscription; tried again later:', error instanceof Error ? error.message : 'unknown');
@@ -423,8 +428,9 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
 
   try {
     const heard = await subscribe(itemId, item.ownerId, wake.event, account!.accountId, wait);
-    // It hears again: the one look at what it could not hear meanwhile. Not before, so a provider that keeps refusing costs no runs
-    if (heard === 'listening' && !resting && (await noteCatchUp(itemId, now, { unheard: true }))) {
+    // It hears again: the one look at what it could not hear meanwhile. Not before, so a provider that keeps refusing costs no
+    // runs. Only for what was already so on arriving here: an event noted while this call ran is left for its retry
+    if (heard === 'listening' && !resting && (wake.unheard || wake.ending) && (await noteCatchUp(itemId, now, { unheard: true }))) {
       await dueNow(prisma, itemId, now);
       if (!(await dropSubscription(itemId, wait))) return 'failed';
     }
@@ -435,20 +441,20 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
   }
 }
 
-/** Makes the watch's subscription, if it has none. The provider is asked between two short transactions. */
+/** Makes the watch's subscription, if it has none or one that was ending. The provider is asked between two short transactions. */
 async function subscribe(itemId: string, person: string, event: string, accountId: string, wait: boolean): Promise<WakeState> {
   const triggers = getAdapter()?.triggers;
-  const marked = await whenFree(accountId, wait, async (tx): Promise<{ state: WakeState } | { token: string }> => {
+  const marked = await whenFree(accountId, wait, async (tx): Promise<{ state: WakeState } | { token: string; again: boolean }> => {
     const current = await tx.brickWake.findUnique({ where: { itemId } });
     if (!current) return { state: 'gone' };
-    if (current.triggerId) return { state: 'listening' };
+    if (current.triggerId && !current.ending) return { state: 'listening' };
     if (current.arrivedAt) return { state: 'idle' };
     if (!triggers) return { state: 'failed' };
-    return { token: await markCall(tx, accountId, 'making', itemId) };
+    return { token: await markCall(tx, accountId, 'making', itemId), again: current.ending };
   });
   if (!marked) return 'failed';
   if ('state' in marked.value) return marked.value.state;
-  const { token } = marked.value;
+  const { token, again } = marked.value;
   try {
     let made: { triggerId: string; atOnce: boolean };
     try {
@@ -460,7 +466,8 @@ async function subscribe(itemId: string, person: string, event: string, accountI
     }
     return await withAccountLock(accountId, async (tx): Promise<WakeState> => {
       // The row went with its Brick while the provider was asked: the next event finds nothing holding it and ends it
-      const kept = await tx.brickWake.updateMany({ where: { itemId }, data: { triggerId: made.triggerId, accountId } });
+      // One that was ending may have been gone for a while: nothing was heard then
+      const kept = await tx.brickWake.updateMany({ where: { itemId }, data: { triggerId: made.triggerId, accountId, ending: false, ...(again ? { unheard: true } : {}) } });
       if (kept.count === 0) return 'gone';
       return made.atOnce ? 'listening' : 'not_at_once';
     });
@@ -508,6 +515,7 @@ export async function wakeHousekeeping(now: Date = new Date()): Promise<void> {
       LEFT JOIN "bot_mcp_servers" s ON s."id" = w."server_id"
       LEFT JOIN "app_connections" c ON c."id" = s."connection_id"
       WHERE (s."id" IS NULL AND i."state" <> 'done')
+        OR w."ending"
         OR (w."trigger_id" IS NOT NULL AND (i."state" <> 'on' OR NOT b."enabled" OR b."deleted_at" IS NOT NULL OR b."owner_id" IS DISTINCT FROM i."owner_id" OR NOT s."enabled"
               OR c."sign_in_lost_at" IS NOT NULL OR c."provider_account_id" IS DISTINCT FROM w."account_id" OR w."arrived_at" IS NOT NULL OR c."provider_toolkit" = ANY(${off}::text[])))
         OR (w."event" IS NOT NULL AND i."state" = 'on' AND i."cadence"->>'type' = 'none' AND b."enabled" AND b."deleted_at" IS NULL AND b."owner_id" = i."owner_id" AND s."enabled"

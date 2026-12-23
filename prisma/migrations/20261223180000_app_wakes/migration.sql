@@ -12,6 +12,7 @@ CREATE TABLE "brick_wakes" (
     "max_per_day" INTEGER,
     "trigger_id" VARCHAR(255),
     "account_id" VARCHAR(255),
+    "ending" BOOLEAN NOT NULL DEFAULT false,
     "arrived_at" TIMESTAMP(3),
     "away_since" TIMESTAMP(3),
     "away_until" TIMESTAMP(3),

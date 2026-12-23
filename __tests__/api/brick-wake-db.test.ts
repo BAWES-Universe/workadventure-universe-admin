@@ -11,6 +11,11 @@ import { NextRequest } from 'next/server';
 const mockUser: { current: { id: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
+// The real Limits, with a way to say once that the books are busy
+jest.mock('@/lib/app-use-cap', () => {
+  const real = jest.requireActual('@/lib/app-use-cap');
+  return { ...real, recordAppUseWithinCap: jest.fn(real.recordAppUseWithinCap) };
+});
 // The bot server's routes, without its token
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 
@@ -23,7 +28,8 @@ import { getBrickLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
-import { CALL_STALE_MS, listenAgain, reconcileWake, wakeHousekeeping } from '@/lib/brick-wake';
+import { CALL_STALE_MS, listenAgain, reconcileWake, wakeHousekeeping, withAccountLock } from '@/lib/brick-wake';
+import * as appUseCap from '@/lib/app-use-cap';
 import { APP_EVENTS_PATH } from '@/lib/app-events/secret';
 import { MAX_BODY_BYTES } from '@/lib/app-events/signature';
 import { POST as events } from '@/app/api/apps/events/route';
@@ -145,7 +151,9 @@ const held = async () => {
   return row;
 };
 const fail = (claimed: { runId: string; attempt: number }, now = new Date()) => finishRun(claimed.runId, runReportSchema.parse({ attempt: claimed.attempt, state: 'failed', error: 'The App did not answer' }), now);
-const charges = (who: Who) => prisma.meterEvent.count({ where: { personId: who.id, kind: 'app_use' } });
+/** The person's lines for deliveries that woke a Brick (the others say `woke: false`). */
+const charges = async (who: Who) =>
+  (await prisma.meterEvent.findMany({ where: { personId: who.id, kind: 'app_use' }, select: { detail: true } })).filter((line) => (line.detail as { woke?: boolean }).woke !== false).length;
 const finish = (claimed: { runId: string; attempt: number }, now = new Date()) => finishRun(claimed.runId, runReportSchema.parse({ attempt: claimed.attempt, state: 'done', outcome: 'spoke', result: 'Drafted a reply' }), now);
 const itemOf = (id: string) => prisma.brickItem.findUniqueOrThrow({ where: { id }, include: { wake: true } });
 
@@ -274,7 +282,8 @@ run('an App wakes a Brick, in a real database', () => {
     expect(await claim(itemId)).toEqual([]);
     // It keeps watching after it spoke
     expect(await itemOf(itemId)).toMatchObject({ state: 'on', nextDueAt: null });
-    expect(await prisma.meterEvent.findMany({ where: { personId: maya.id }, select: { kind: true, route: true, quantity: true, costMicros: true } })).toEqual([expect.objectContaining({ kind: 'app_use', route: 'app', costMicros: BigInt(3000) })]);
+    const lines = await prisma.meterEvent.findMany({ where: { personId: maya.id }, select: { kind: true, route: true, costMicros: true, detail: true } });
+    expect(lines.filter((line) => (line.detail as { woke?: boolean }).woke !== false)).toEqual([expect.objectContaining({ kind: 'app_use', route: 'app', costMicros: BigInt(3000) })]);
   });
 
   it('looks once more, not once per event, for what arrived while it was busy', async () => {
@@ -367,12 +376,11 @@ run('an App wakes a Brick, in a real database', () => {
       expect(await charges(who)).toBe(2);
       expect(await claim(itemId)).toEqual([]);
 
-      // Every delivery is in the books once: the two that woke it as the person's, every other as Universe's own, in nobody's total
+      // Every delivery is in the books once, as the owner's App use; all but the two that woke it say that they woke nothing
       const lines = await booked(sent);
       expect(lines).toHaveLength(30);
-      const extras = lines.filter((line) => line.personId === null);
-      expect(extras).toHaveLength(28);
-      for (const extra of extras) expect(extra).toMatchObject({ personKey: 'unknown', payerKind: 'universe', costMicros: BigInt(3000), detail: { kind: 'trigger', toolkit: 'gmail' } });
+      for (const line of lines) expect(line).toMatchObject({ personId: who.id, personKey: `person:${who.id}`, payerKind: 'universe', costMicros: BigInt(3000), detail: { kind: 'trigger', toolkit: 'gmail' } });
+      expect(lines.filter((line) => (line.detail as { woke?: boolean }).woke === false)).toHaveLength(28);
       // A use on the person's own key is marked as outside both Limits, charged or not
       expect(lines.filter((line) => (line.detail as { capExempt?: boolean }).capExempt === true)).toHaveLength(connectKind === 'key' ? 30 : 0);
     }
@@ -387,8 +395,146 @@ run('an App wakes a Brick, in a real database', () => {
     const payload = message(amal);
     expect((await send(payload, { id })).status).toBe(204);
     expect((await send(payload, { id })).status).toBe(204);
-    expect(await booked([id])).toMatchObject([{ personId: null, detail: { toolkit: 'gmail' } }]);
+    expect(await booked([id])).toMatchObject([{ personId: amal.id, detail: { toolkit: 'gmail', woke: false } }]);
     expect(await charges(amal)).toBe(0);
+  });
+
+  it('counts deliveries that wake nothing toward the owner’s own App use Limit, and nobody else’s', async () => {
+    const boss = await prisma.user.findUniqueOrThrow({ where: { uuid: `boss-${tag}` } });
+    const owner = await person('samar');
+    const other = await person('wissam');
+    const itemId = (await watch(owner)).body.item.id;
+    const keyed = await person('kenda');
+    await prisma.appConnection.update({ where: { id: keyed.connectionId }, data: { connectKind: 'key' } });
+    const keyedItem = (await watch(keyed)).body.item.id;
+    await saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: 9_000 }, boss.id);
+    // Paused: each delivery is paid for and wakes nothing
+    for (const [who, item] of [[owner, itemId], [keyed, keyedItem]] as const) {
+      mockUser.current = { id: who.id };
+      await tapItem(json(`/api/bricks/${who.brickId}/items/${item}`, 'PATCH', { action: 'pause' }), params({ id: who.brickId, itemId: item }));
+      for (let delivery = 0; delivery < 3; delivery += 1) expect((await send(message(who))).status).toBe(204);
+    }
+    expect(await appUseCap.appUseHasRoom(owner.id, 3_000)).toBe(false);
+    expect(await appUseCap.appUseHasRoom(other.id, 3_000)).toBe(true);
+    // On the owner's own key they stay outside the Limits
+    expect(await appUseCap.appUseHasRoom(keyed.id, 3_000)).toBe(true);
+  });
+
+  it('counts a delivery for a subscription nothing holds toward the owner of the account, when it is still known', async () => {
+    const majida = await person('majida');
+    const known = `evt_${randomUUID()}`;
+    expect((await send(message(majida, { trigger_id: 'ti_left_over' }), { id: known })).status).toBe(204);
+    expect(await booked([known])).toMatchObject([{ personId: majida.id, detail: { woke: false } }]);
+    const gone = `evt_${randomUUID()}`;
+    expect((await send(message(majida, { trigger_id: 'ti_left_over', connected_account_id: `ca_gone_${tag}` }), { id: gone })).status).toBe(204);
+    expect(await booked([gone])).toMatchObject([{ personId: null, detail: { woke: false } }]);
+  });
+
+  /** The removal happens at the provider, and its answer never arrives. */
+  const loseRemovalAnswer = () =>
+    triggers.remove.mockImplementationOnce(async (triggerId) => {
+      subscriptions.delete(triggerId);
+      throw new Error('timed out');
+    });
+
+  it('subscribes again, and looks once, when the answer to ending a subscription was lost', async () => {
+    const suha = await person('suha');
+    const itemId = (await watch(suha)).body.item.id;
+    mockUser.current = { id: suha.id };
+    const tap = (action: string) => tapItem(json(`/api/bricks/${suha.brickId}/items/${itemId}`, 'PATCH', { action }), params({ id: suha.brickId, itemId }));
+    loseRemovalAnswer();
+    await tap('pause');
+    expect(heard(suha)).toEqual([]);
+    expect((await itemOf(itemId)).wake).toMatchObject({ ending: true, triggerId: expect.any(String) });
+    triggers.create.mockClear();
+    await tap('resume');
+    expect(triggers.create).toHaveBeenCalledTimes(1);
+    const looked = await claim(itemId);
+    expect(looked).toMatchObject([{ wake: { arrivedAt: null } }]);
+    expect(heard(suha)).toHaveLength(1);
+    expect((await itemOf(itemId)).wake).toMatchObject({ ending: false, unheard: false });
+    await finish(looked[0]);
+    expect(await claim(itemId)).toEqual([]);
+  });
+
+  it('finds on the next look a watch whose ending was never answered, though everything else is as before', async () => {
+    const taim = await person('taim');
+    const itemId = (await watch(taim)).body.item.id;
+    loseRemovalAnswer();
+    await prisma.bot.update({ where: { id: taim.brickId }, data: { enabled: false } });
+    await wakeHousekeeping();
+    await prisma.bot.update({ where: { id: taim.brickId }, data: { enabled: true } });
+    expect(heard(taim)).toEqual([]);
+    await wakeHousekeeping(later(11 * MIN));
+    expect(await claim(itemId, later(11 * MIN))).toMatchObject([{ wake: { arrivedAt: null } }]);
+    expect(heard(taim)).toHaveLength(1);
+  });
+
+  /** Holds the account's lock, as another step for it would, until released. */
+  const holdAccount = async (accountId: string) => {
+    let release!: () => void;
+    let locked!: () => void;
+    const taken = new Promise<void>((resolve) => (locked = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const done = withAccountLock(accountId, async () => {
+      locked();
+      await released;
+    });
+    await taken;
+    return async () => {
+      release();
+      await done;
+    };
+  };
+  const wakeOf = async (itemId: string) => (await itemOf(itemId)).wake!;
+
+  it('notes what it could not take before asking for it again, and a retry that gets through clears it', async () => {
+    const wafa = await person('wafa');
+    const itemId = (await watch(wafa)).body.item.id;
+    const release = await holdAccount(wafa.accountId);
+    const id = `evt_${randomUUID()}`;
+    const payload = message(wafa);
+    expect((await send(payload, { id })).status).toBe(503);
+    expect(await wakeOf(itemId)).toMatchObject({ unheard: true, arrivedAt: null });
+    await release();
+    expect((await send(payload, { id })).status).toBe(204);
+    expect(await wakeOf(itemId)).toMatchObject({ unheard: false, catchUp: false, arrivedAt: expect.any(Date) });
+    const [claimed] = await claim(itemId);
+    expect(claimed.wake!.arrivedAt).not.toBeNull();
+    await finish(claimed);
+    await wakeHousekeeping(later(MIN));
+    expect(await claim(itemId, later(MIN))).toEqual([]);
+  });
+
+  it('looks once when no retry gets through, whatever kept it busy', async () => {
+    const ghada = await person('ghada');
+    const itemId = (await watch(ghada)).body.item.id;
+    const release = await holdAccount(ghada.accountId);
+    for (let tries = 0; tries < 4; tries += 1) expect((await send(message(ghada))).status).toBe(503);
+    await release();
+    await wakeHousekeeping(later(MIN));
+    const looked = await claim(itemId, later(MIN));
+    expect(looked).toMatchObject([{ wake: { arrivedAt: null } }]);
+    await finish(looked[0], later(MIN));
+    expect(await claim(itemId, later(MIN))).toEqual([]);
+
+    // The books being busy is busy too
+    jest.mocked(appUseCap.recordAppUseWithinCap).mockResolvedValueOnce({ recorded: false, conflict: false, stopped: 'busy' });
+    expect((await send(message(ghada))).status).toBe(503);
+    expect(await wakeOf(itemId)).toMatchObject({ unheard: true, arrivedAt: null });
+  });
+
+  it('notes the other watch of an account while one is being set up, and nothing on a watch that is paused', async () => {
+    const bushra = await person('bushra');
+    const first = (await watch(bushra)).body.item.id;
+    const paused = (await watch(bushra, { words: 'Tell me about invoices.' })).body.item.id;
+    await prisma.brickItem.update({ where: { id: paused }, data: { state: 'paused' } });
+    await prisma.brickWake.update({ where: { itemId: paused }, data: { unheard: false } });
+    await prisma.appAccountCall.create({ data: { accountId: bushra.accountId, kind: 'making', token: randomUUID() } });
+    expect((await send(message(bushra))).status).toBe(503);
+    expect((await wakeOf(first)).unheard).toBe(true);
+    expect((await wakeOf(paused)).unheard).toBe(false);
+    await prisma.appAccountCall.deleteMany({ where: { accountId: bushra.accountId } });
   });
 
   it('keeps what a failed look was for, tries again after a wait, and once a day after telling the person', async () => {
@@ -501,11 +647,14 @@ run('an App wakes a Brick, in a real database', () => {
     expect((await send(payload, { id })).status).toBe(503);
     expect(await held()).toEqual({ locks: 0, open: 0 });
     expect(triggers.remove).not.toHaveBeenCalled();
+    const setting = await prisma.brickWake.findFirstOrThrow({ where: { item: { ownerId: lama.id } } });
+    expect(setting).toMatchObject({ unheard: true, triggerId: null });
     answered.answer();
     await made;
     expect((await send(payload, { id })).status).toBe(204);
     expect(triggers.remove).toHaveBeenCalledTimes(1);
-    expect(await claim((await made).body.item.id)).toHaveLength(1);
+    expect((await itemOf(setting.itemId)).wake).toMatchObject({ unheard: false });
+    expect(await claim((await made).body.item.id)).toMatchObject([{ wake: { arrivedAt: expect.any(String) } }]);
   });
 
   it('holds no database connection while the provider is slow to end a subscription, however many events arrive', async () => {
@@ -532,7 +681,7 @@ run('an App wakes a Brick, in a real database', () => {
     expect((await first).status).toBe(204);
     expect(heard(hala)).toEqual([]);
     expect(await charges(hala)).toBe(1);
-    expect((await booked(ids)).filter((line) => line.personId === null)).toHaveLength(30);
+    expect((await booked(ids)).filter((line) => (line.detail as { woke?: boolean }).woke === false)).toHaveLength(30);
     expect(await claim(itemId)).toHaveLength(1);
     expect(await prisma.appAccountCall.count({ where: { accountId: hala.accountId } })).toBe(0);
   });

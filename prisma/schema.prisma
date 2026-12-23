@@ -1456,6 +1456,8 @@ model BrickWake {
   // on; empty while nothing can wake it
   triggerId    String?   @map("trigger_id") @db.VarChar(255)
   accountId    String?   @map("account_id") @db.VarChar(255)
+  // The provider was asked to end that subscription and its id is not cleared yet: it may name nothing
+  ending       Boolean   @default(false)
   // The earliest verified event no run has looked at yet
   arrivedAt    DateTime? @map("arrived_at")
   // Since when the App could not tell us, and when it was back: said once, by the run that looks again
@@ -1463,8 +1465,8 @@ model BrickWake {
   awayUntil    DateTime? @map("away_until")
   // The day's most is used up (or the App use Limits stopped it): nothing wakes it until then
   restingUntil DateTime? @map("resting_until")
-  // There was a time it was on and could not hear (the day's paid events used up, or the provider would not subscribe it):
-  // it looks once when it can again
+  // There was a time it was on and could not hear (the day's paid events used up, the provider would not subscribe it, or an
+  // event could not be taken): it looks once when it can again
   unheard      Boolean   @default(false)
   // arrivedAt stands for a catch-up look: nothing is known to have arrived, and the run is not told that something did
   catchUp      Boolean   @default(false) @map("catch_up")
