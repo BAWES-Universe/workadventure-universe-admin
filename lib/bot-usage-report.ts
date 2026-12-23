@@ -94,7 +94,7 @@ export async function botUsageReport(
        GROUP BY 1, 2, 3, 4, 5, 6, 7`),
     // A look Universe AI's vision took at an image is not a reply, so this page of replies leaves it out (Universe's books keep its cost)
     // A Brick whose own key has only paid for failed replies has been used too
-    prisma.botsAiUsage.findFirst({ where: { botId: bot.id, imageRead: false, OR: [{ error: false }, { keyOwnerId: { not: null }, costMicros: { gt: 0 } }] }, select: { id: true } }),
+    prisma.botsAiUsage.findFirst({ where: { botId: bot.id, imageRead: false, OR: [{ error: false }, { keyOwnerId: { not: null }, OR: [{ tokensUsed: { gt: 0 } }, { costMicros: { gt: 0 } }] }] }, select: { id: true } }),
     prisma.botReplyLimitHit.findMany({
       where: { botId: bot.id, createdAt: { gte: roughSince } },
       select: { kind: true, talkedUserId: true, createdAt: true, askedAt: true },

@@ -198,6 +198,11 @@ run('a look Universe AI takes at an image, in a real database', () => {
     expect(after.totals).toMatchObject({ replies: 0, people: 0 });
     expect(after.people).toEqual([]);
     expect(after.hasUsage).toBe(true);
+    // The same when the model has no known price: tokens were used, so the Brick has been used
+    await prisma.botsAiUsage.updateMany({ where: { botId: lina.brickId }, data: { costMicros: null, costBasis: 'unknown', tokensUsed: 45 } });
+    const unpriced = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
+    expect(unpriced.hasUsage).toBe(true);
+    expect(unpriced.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, tokens: 45, costMicros: null })]);
     expect(after.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, costMicros: 90 })]);
   });
 });
