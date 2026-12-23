@@ -5,7 +5,9 @@
  *  - `once`: one moment ("remind me at 5 pm"), kept as the instant it means.
  *  - `daily`: a time of day on chosen weekdays ("every workday at 7:30"), read on the clock of the time zone the item was
  *    set in. Travelling never moves it.
- *  - `every`: a number of minutes ("check every hour"), anchored on when it first fell due.
+ *  - `every`: a number of minutes ("check every hour"), anchored on when it first fell due. It may keep to hours of the day
+ *    (`from` and `to`, "8 AM to 11 PM", on the clock of the item's zone; `from` after `to` runs over midnight): it then runs
+ *    at `from` and every so many minutes after it, up to `to`, and never outside them.
  *  - `none`: no timed check: a goal that waits for something (it says what in its own words).
  *
  * Clock changes: a time that does not exist (the clock jumps over it) runs at the next valid moment, which is the moment
@@ -15,8 +17,13 @@
 export type Cadence =
   | { type: 'once'; at: string }
   | { type: 'daily'; time: string; days: number[] }
-  | { type: 'every'; minutes: number }
+  | { type: 'every'; minutes: number; from?: string; to?: string }
   | { type: 'none' };
+
+type Every = Extract<Cadence, { type: 'every' }>;
+/** An `every` that keeps to hours of the day. */
+export type Windowed = Every & { from: string; to: string };
+export const hasHours = (cadence: Cadence): cadence is Windowed => cadence.type === 'every' && cadence.from !== undefined && cadence.to !== undefined;
 
 const MINUTE = 60 * 1000;
 const DAY = 24 * 60 * MINUTE;
@@ -113,7 +120,12 @@ export function readCadence(value: unknown): Cadence | null {
     return Number.isNaN(at.getTime()) ? null : { type: 'once', at: at.toISOString() };
   }
   if (value.type === 'every') {
-    return typeof value.minutes === 'number' && Number.isInteger(value.minutes) && value.minutes >= 1 && value.minutes <= 525_600 ? { type: 'every', minutes: value.minutes } : null;
+    if (typeof value.minutes !== 'number' || !Number.isInteger(value.minutes) || value.minutes < 1 || value.minutes > 525_600) return null;
+    if (value.from === undefined && value.to === undefined) return { type: 'every', minutes: value.minutes };
+    // Hours of a day only mean something for a wait shorter than a day, and need both ends
+    if (typeof value.from !== 'string' || !TIME_OF_DAY.test(value.from) || typeof value.to !== 'string' || !TIME_OF_DAY.test(value.to)) return null;
+    if (value.from === value.to || value.minutes >= 24 * 60) return null;
+    return { type: 'every', minutes: value.minutes, from: value.from, to: value.to };
   }
   if (value.type === 'daily') {
     if (typeof value.time !== 'string' || !TIME_OF_DAY.test(value.time)) return null;
@@ -139,9 +151,41 @@ function nextDaily(cadence: { time: string; days: number[] }, timeZone: string, 
   return null;
 }
 
+const minuteOfDay = (time: string): number => {
+  const [hour, minute] = time.split(':').map(Number);
+  return hour * 60 + minute;
+};
+/** How long the hours are, in minutes (over midnight when `from` is after `to`). */
+const windowLength = (cadence: Windowed): number => (minuteOfDay(cadence.to) - minuteOfDay(cadence.from) + 24 * 60) % (24 * 60);
+
+/** Whether the wall clock of `timeZone` is inside the hours at this instant (both ends count). */
+export function withinHours(cadence: Windowed, timeZone: string, at: Date): boolean {
+  const local = localParts(at.getTime(), timeZone);
+  return (local.hour * 60 + local.minute - minuteOfDay(cadence.from) + 24 * 60) % (24 * 60) <= windowLength(cadence);
+}
+
+/** The first run strictly after `after` of a cadence that keeps to hours: `from`, then every step after it up to `to`, each day. */
+function nextInHours(cadence: Windowed, timeZone: string, after: number): number | null {
+  const start = minuteOfDay(cadence.from);
+  const length = windowLength(cadence);
+  const today = localParts(after, timeZone);
+  // Yesterday's hours may run over midnight into now
+  for (let ahead = -1; ahead <= 2; ahead++) {
+    const point = (minutes: number) => zonedToUtc(today.year, today.month, today.day + ahead, 0, start + minutes, timeZone);
+    // Skip straight to about where `after` falls (two hours early, so a clock change cannot make it skip one)
+    let step = Math.max(0, Math.floor((after - point(0)) / (cadence.minutes * MINUTE)) - Math.ceil(120 / cadence.minutes));
+    for (; step * cadence.minutes <= length; step++) {
+      const at = point(step * cadence.minutes);
+      if (at > after) return at;
+    }
+  }
+  return null;
+}
+
 /**
  * When it is first due, counted from `from` (when it was set or switched on again): `once` its own moment (nothing when that
- * is already past), `daily` the next such time, `every` one step on, `none` never.
+ * is already past), `daily` the next such time, `every` one step on (or, when it keeps to hours, the next run in them),
+ * `none` never.
  */
 export function firstDue(cadence: Cadence, timeZone: string, from: Date): Date | null {
   switch (cadence.type) {
@@ -153,8 +197,11 @@ export function firstDue(cadence: Cadence, timeZone: string, from: Date): Date |
       const at = nextDaily(cadence, timeZone, from.getTime());
       return at === null ? null : new Date(at);
     }
-    case 'every':
-      return new Date(from.getTime() + cadence.minutes * MINUTE);
+    case 'every': {
+      if (!hasHours(cadence)) return new Date(from.getTime() + cadence.minutes * MINUTE);
+      const at = nextInHours(cadence, timeZone, from.getTime());
+      return at === null ? null : new Date(at);
+    }
     case 'none':
       return null;
   }
@@ -175,6 +222,10 @@ export function nextDue(cadence: Cadence, timeZone: string, dueAt: Date, now: Da
       return at === null ? null : new Date(at);
     }
     case 'every': {
+      if (hasHours(cadence)) {
+        const at = nextInHours(cadence, timeZone, Math.max(dueAt.getTime(), now.getTime()));
+        return at === null ? null : new Date(at);
+      }
       const step = cadence.minutes * MINUTE;
       const behind = Math.max(0, now.getTime() - dueAt.getTime());
       return new Date(dueAt.getTime() + (Math.floor(behind / step) + 1) * step);
@@ -207,7 +258,12 @@ export function snoozePlan(cadence: Cadence, timeZone: string, upcoming: Date | 
 
 /** The shortest gap between two runs of a cadence, in minutes, to compare with "shortest repeat". Null when it does not repeat. */
 export function repeatMinutes(cadence: Cadence): number | null {
-  if (cadence.type === 'every') return cadence.minutes;
+  if (cadence.type === 'every') {
+    if (!hasHours(cadence)) return cadence.minutes;
+    // Also the gap from a day's last run round to the next day's first
+    const steps = Math.floor(windowLength(cadence) / cadence.minutes);
+    return steps === 0 ? 24 * 60 : Math.min(cadence.minutes, 24 * 60 - steps * cadence.minutes);
+  }
   if (cadence.type === 'daily') {
     // The shortest gap between two chosen weekdays, counting the wrap from the last one round to the first (one day: a week)
     const days = [...cadence.days].sort((a, b) => a - b);

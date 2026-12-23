@@ -11,7 +11,7 @@ import { clearCheckReferences } from '@/lib/brick-check-clear';
 import { checkpointsOf, historyOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
-import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, type Cadence } from '@/lib/brick-item-time';
+import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, hasHours, withinHours, type Cadence } from '@/lib/brick-item-time';
 
 /**
  * Goals and tasks (game #2002, Brick 11): Universe's own scheduler.
@@ -1169,6 +1169,13 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
 
         // There is room: the wait is over, whether or not this check goes on to run (the runs a day below can still hold it back)
         if (item.heldSince !== null) await tx.brickItem.update({ where: { id }, data: NOT_HELD });
+
+        // A check that keeps to hours never starts outside them: one that comes late (an outage, a wait for usage) waits for the next hours,
+        // and that run looks over the whole gap. A snooze is the person's own time, so it runs when they said.
+        if (cadence && hasHours(cadence) && !item.regularDueAt && !withinHours(cadence, item.timeZone, now) && !(behind <= LATE_GRACE && item.heldSince === null && withinHours(cadence, item.timeZone, dueAt))) {
+          await tx.brickItem.update({ where: { id }, data: { nextDueAt: nextDue(cadence, item.timeZone, dueAt, now), ...NOT_SNOOZED } });
+          return null;
+        }
 
         // Runs a day: what Universe AI runs for watches, schedules and goals together, per person. A reminder is fixed text with no AI and never uses
         // them, and a Brick on the person's own key is never limited by them.

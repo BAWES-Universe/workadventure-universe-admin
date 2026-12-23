@@ -195,6 +195,18 @@ run('goals and tasks, in a real database', () => {
     expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: check.item.id } })).toMatchObject({ state: 'on', pausedBy: null, nextDueAt: at(3 * HOUR) });
   });
 
+  it('a check that keeps to hours runs only inside them, also when it comes late', async () => {
+    const huda = await person('huda-hours');
+    const watch = await set(huda, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    // Set at 9:00 in Kuwait: the next one is 12:00
+    expect(watch.nextDueAt).toBe(at(3 * HOUR).toISOString());
+    // Down until 2 AM: nothing runs at night, it waits for 8 AM
+    expect((await claimDueRuns(at(17 * HOUR))).filter((one) => one.itemId === watch.id)).toEqual([]);
+    expect(await runsOf(watch.id)).toHaveLength(0);
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).nextDueAt).toEqual(at(23 * HOUR));
+    expect((await claimDueRuns(at(23 * HOUR + MIN))).filter((one) => one.itemId === watch.id)).toHaveLength(1);
+  });
+
   it('after an outage a reminder comes once and says it is late, a watch does one fresh check, and nothing is replayed', async () => {
     const dana = await person('dana');
     const briefing = await set(dana, { kind: 'schedule', words: 'Tell me what is on', cadence: { type: 'daily', time: '07:30', days: [0, 1, 2, 3, 4] } });
