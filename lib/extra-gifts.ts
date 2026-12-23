@@ -7,10 +7,10 @@ import { createGiftIn } from './credit-rules';
 import { currentRules, lockAll, lockName, type Tx } from './credit-store';
 import { monthEnd, planLot, subjectKeyFor } from './credit-values';
 import { extraLotPrefix } from './extra-room';
-import { getMeterSettingsStrict } from './meter';
+import { getMeterSettings, getMeterSettingsStrict } from './meter';
 import { NOT_SYSTEM_USER_SQL } from './system-user';
 import { endUsageWait } from './usage-waits';
-import { sharedAppLimitUsedUp } from './app-use-cap';
+import { appUseHasRoom, sharedAppLimitUsedUp } from './app-use-cap';
 
 export type ExtraProduct = 'apps' | 'instant' | 'goals';
 export class ExtraGiftError extends Error {}
@@ -55,6 +55,33 @@ export async function pendingExtraRequests() {
     id: row.id, personId: row.personId, botId: row.askedByBrickId, product: productFor(row.what)!, requestedAt: row.createdAt.toISOString(),
     ...(shared.has(row.id) ? { shared: true as const } : {}),
   }));
+}
+
+/**
+ * Someone asked for more because the limit everyone shares had run out, and it has been raised since: a gift would add nothing to
+ * what they have, so their request is answered and they are told, with no gift. Only a raise does this (room that merely frees up
+ * is not "more"), and only once their own share has room too; otherwise the request stays for the admin to answer.
+ */
+export async function answerRaisedShared(now = new Date()): Promise<void> {
+  const ceiling = (await getMeterSettings()).appUseCeilingMicros;
+  if (ceiling === null) return;
+  const asked = await prisma.$queryRaw<{ id: string; person_id: string; bot_id: string | null; need: bigint | null }[]>`
+    SELECT r.id, r.person_id, r.asked_by_brick_id AS bot_id, w.need_micros AS need
+    FROM meter_requests r
+    JOIN usage_waits w ON w.person_id = r.person_id AND w.product = 'apps' AND w.shared AND w.ended_at IS NULL
+    WHERE r.what = ${requestKind.apps} AND r.answered_at IS NULL AND w.resumes_at > ${now} AND w.limit_micros < ${ceiling}::bigint`;
+  for (const ask of asked) {
+    if (!await appUseHasRoom(ask.person_id, Number(ask.need ?? 0) || 1, now)) continue;
+    await prisma.$transaction(async tx => {
+      // In turn with an admin answering the same request
+      await lockName(tx, 'extra:decisions');
+      const { count } = await tx.meterRequest.updateMany({ where: { id: ask.id, answeredAt: null }, data: { answeredAt: now } });
+      if (!count) return;
+      const note = { id: randomUUID(), personId: ask.person_id, product: 'apps' as const, botId: ask.bot_id, at: now.toISOString() };
+      await tx.appSetting.create({ data: { key: 'extra.alert.' + note.id, value: { ...note, expiresAt: monthEnd(now).toISOString() } } });
+      await endUsageWait(tx, ask.person_id, 'apps', 'gift', now);
+    });
+  }
 }
 
 type Decision = {

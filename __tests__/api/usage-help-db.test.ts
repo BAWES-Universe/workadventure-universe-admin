@@ -1,3 +1,4 @@
+import { extraLotPrefix } from '@/lib/extra-room';
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
@@ -67,6 +68,40 @@ run('allowance notices and gifts, disposable database', () => {
       await prisma.$executeRaw`DELETE FROM usage_gift_delivery WHERE gift_id=${gift.itemId}`;
       await prisma.usageWait.deleteMany({where:{personId}});
     } finally {
+      if (before) await prisma.appSetting.update({where:{key:'meter'},data:{value:before.value as never}});
+      else await prisma.appSetting.deleteMany({where:{key:'meter'}});
+    }
+  });
+  it('tells someone who asked once the shared limit is raised, without giving them anything',async()=>{
+    const before = await prisma.appSetting.findUnique({where:{key:'meter'}});
+    const told = async () => (await collectGiftNotices(new Date(),10,10000)).filter(n=>n.userId===tag);
+    const open = async () => (await pendingExtraRequests()).filter(row=>row.personId===personId && row.product==='apps');
+    try {
+      await prisma.usageWait.deleteMany({where:{personId}});
+      await prisma.meterRequest.deleteMany({where:{personId}});
+      // An earlier gift would leave room in their own share
+      await prisma.appSetting.deleteMany({where:{key:{startsWith:extraLotPrefix(personId,'apps',new Date())}}});
+      await saveMeterSettings({appUseCeilingMicros:0,appUseMemberCeilingMicros:0},personId);
+      await holdMonthly(personId,botId,'apps',null,{shared:true,needMicros:1000,limitMicros:0});
+      await requestExtra({personId,botId,product:'apps'});
+      expect(await told()).toEqual([]);
+
+      // Raised, but their own share has no room: the admin still has this one to answer
+      await saveMeterSettings({appUseCeilingMicros:1_000_000_000},personId);
+      expect(await told()).toEqual([]);
+      expect(await open()).toHaveLength(1);
+
+      await saveMeterSettings({appUseMemberCeilingMicros:1000},personId);
+      const [note] = await told();
+      expect(note).toMatchObject({type:'gift',product:'apps'});
+      expect(await open()).toEqual([]);
+      expect(await prisma.appSetting.count({where:{key:{startsWith:extraLotPrefix(personId,'apps',new Date())}}})).toBe(0);
+      expect((await getMeterSettings()).appUseMemberCeilingMicros).toBe(1000);
+      await acknowledgeUsage(note.itemId,note.waitId);
+      expect(await told()).toEqual([]);
+      await prisma.$executeRaw`DELETE FROM usage_gift_delivery WHERE gift_id=${note.itemId}`;
+    } finally {
+      await prisma.usageWait.deleteMany({where:{personId}});
       if (before) await prisma.appSetting.update({where:{key:'meter'},data:{value:before.value as never}});
       else await prisma.appSetting.deleteMany({where:{key:'meter'}});
     }

@@ -151,7 +151,9 @@ export async function collectUsageNotices(now:Date,limit:number,retry:number,kin
 }
 
 export async function collectGiftNotices(now:Date,limit:number,retry:number):Promise<HeldNotice[]> {
-  const {pendingGiftAlerts} = await import('./extra-gifts');
+  const {answerRaisedShared,pendingGiftAlerts} = await import('./extra-gifts');
+  // A failure here never holds up the gifts already made
+  await answerRaisedShared(now).catch(() => console.error('[Apps] Could not check for a raised shared limit'));
   const out:HeldNotice[]=[];
   for (const gift of await pendingGiftAlerts(limit,new Date(now.getTime()-retry))) {
     const target = await recipient(gift.personId,gift.botId);

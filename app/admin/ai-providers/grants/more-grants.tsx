@@ -108,7 +108,7 @@ export function MoreGrants({ onSaved }: { onSaved: () => void }) {
                   <time className="text-sm text-muted-foreground" dateTime={ask.requestedAt}>{date(ask.requestedAt)}</time>
                 </div>
               </div>
-              {ask.shared && <p className="text-sm">The limit everyone shares is used up, so giving more would change nothing. Raise it, then answer here so they’re told.</p>}
+              {ask.shared && <p className="text-sm">The limit everyone shares is used up, so giving more would change nothing. Raise it and they’re told.</p>}
               <div className="flex flex-wrap gap-2">
                 {ask.shared ? (
                   <Button asChild className={button}><Link href="/admin/ai-providers">Open Limits</Link></Button>
