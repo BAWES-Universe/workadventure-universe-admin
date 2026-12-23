@@ -323,6 +323,33 @@ run('payments for pages, in a real database', () => {
       expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: '+965 5000', note: 'Ring twice' });
     });
 
+    it('takes an emptied field back from every order of that buyer on the page, and from nobody else’s', async () => {
+      gateway({ record: (order) => paidRecord(order) });
+      const { artifactId } = await shop();
+      const other = await shop();
+      const words = { contact: 'maya@example.test', note: 'Ring twice' };
+      const someoneElse = 'o'.repeat(43);
+      const first = await paidFor(artifactId, 'wish-back-1');
+      expect(await reach(artifactId, { reach: words, recoveryCode: code })).toBe(200);
+      const theirs = await paidFor(artifactId, 'wish-back-2', someoneElse);
+      expect(await reach(artifactId, { reach: words, recoveryCode: someoneElse })).toBe(200);
+      const elsewhere = await paidFor(other.artifactId, 'wish-back-3');
+      expect(await reach(other.artifactId, { reach: words, recoveryCode: code })).toBe(200);
+      const second = await paidFor(artifactId, 'wish-back-4');
+      expect(await reach(artifactId, { reach: words, recoveryCode: code })).toBe(200);
+      const open = await buy(artifactId, 'wish-back-5');
+      await prisma.appPageOrder.update({ where: { id: open }, data: words });
+      const kept = (id: string) => prisma.appPageOrder.findUniqueOrThrow({ where: { id }, select: { note: true, contact: true } });
+      expect(await reach(artifactId, { reach: { contact: '' }, recoveryCode: code })).toBe(200);
+      for (const id of [first, second, open]) expect(await kept(id)).toEqual({ contact: null, note: 'Ring twice' });
+      expect(await kept(theirs)).toEqual(words);
+      expect(await kept(elsewhere)).toEqual(words);
+      // New words still go to the newest paid order alone
+      expect(await reach(artifactId, { reach: { contact: '+965 5000' }, recoveryCode: code })).toBe(200);
+      expect(await kept(second)).toEqual({ contact: '+965 5000', note: 'Ring twice' });
+      expect(await kept(first)).toEqual({ contact: null, note: 'Ring twice' });
+    });
+
     it('erases what buyers wrote when the seller deletes the page, and keeps the sales', async () => {
       gateway({ record: (order) => paidRecord(order) });
       const { artifactId } = await shop();
