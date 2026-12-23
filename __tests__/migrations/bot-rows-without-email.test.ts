@@ -47,7 +47,7 @@ run('bot rows without email ids', () => {
         ('f1', 'b1', 'ana@example.com', 'k1', 'fact', '2026-11-02'),
         ('f2', 'b1', '${ANA}', 'k1', 'fact', '2026-11-01'),
         ('f3', 'b1', 'ana@example.com', 'k2', 'name', '2026-11-03');
-      INSERT INTO bot_memory_forgets (id, bot_id, user_uuid) VALUES ('w1', 'b9', 'ana@example.com'), ('w2', 'b9', NULL), ('w3', 'b10', 'ana@example.com'), ('w4', 'b11', NULL);
+      INSERT INTO bot_memory_forgets (id, bot_id, user_uuid) VALUES ('w1', 'b9', 'ana@example.com'), ('w2', 'b9', NULL), ('w3', 'b10', 'ana@example.com'), ('w4', 'b11', NULL), ('w5', 'b13', 'ana@example.com');
       -- One person under each id where only one row holds memories: the newer is a mood alone (b7 by email, b8 by id)
       INSERT INTO bots_memory (bot_id, user_uuid, user_id, user_name, memories, emotions, updated_at) VALUES
         ('b7', '${ANA}', 'u-ana', 'Ana', '{"n":"kept"}', '{"mood":1}', '2026-09-01'),
@@ -55,7 +55,12 @@ run('bot rows without email ids', () => {
         ('b8', '${ANA}', 'u-ana', NULL, NULL, '{"mood":3}', '2026-11-01'),
         ('b8', 'ana@example.com', NULL, 'Ana', '{"n":"kept"}', '{"mood":4}', '2026-10-01'),
         ('b10', 'ana@example.com', NULL, NULL, '{"n":"forgotten"}', NULL, '2026-10-01'),
-        ('b11', 'ana@example.com', NULL, NULL, '{"n":"forgotten"}', NULL, '2026-10-01');
+        ('b11', 'ana@example.com', NULL, NULL, '{"n":"forgotten"}', NULL, '2026-10-01'),
+        -- Each row names its own account (b12), and a row under each id with a Forget still waiting (b13)
+        ('b12', '${ANA}', 'u-bo', NULL, '{"n":"theirs"}', NULL, '2026-09-01'),
+        ('b12', 'ana@example.com', 'u-ana', NULL, NULL, '{"mood":5}', '2026-10-01'),
+        ('b13', '${ANA}', 'u-ana', NULL, '{"n":"forgotten"}', NULL, '2026-09-01'),
+        ('b13', 'ana@example.com', NULL, NULL, '{"n":"forgotten"}', NULL, '2026-10-01');
     `);
     // A file needs its Brick
     await db.client.query(`INSERT INTO bots (id, name, owner_id, updated_at) VALUES ('b1', 'Nora', 'u-ana', now())`);
@@ -107,7 +112,14 @@ run('bot rows without email ids', () => {
   });
 
   it('does not move in what a whole Forget still on its way covers, one person or everyone', async () => {
-    expect(await rows(`SELECT bot_id FROM bots_memory WHERE bot_id IN ('b10', 'b11')`)).toEqual([]);
+    expect(await rows(`SELECT bot_id FROM bots_memory WHERE bot_id IN ('b10', 'b11', 'b13')`)).toEqual([]);
+  });
+
+  it('never makes one row of two accounts’ rows', async () => {
+    expect(await rows(`SELECT user_uuid, user_id, memories->>'n' AS n, emotions->>'mood' AS mood FROM bots_memory WHERE bot_id = 'b12' ORDER BY user_uuid`)).toEqual([
+      { user_uuid: `earlier-${hex('ana@example.com')}`, user_id: 'u-bo', n: 'theirs', mood: null },
+      { user_uuid: ANA, user_id: 'u-ana', n: null, mood: '5' },
+    ]);
   });
 
   it('leaves other ids alone', async () => {

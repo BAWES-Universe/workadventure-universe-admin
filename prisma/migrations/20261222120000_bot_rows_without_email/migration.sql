@@ -64,21 +64,28 @@ WHERE c."user_uuid" = e."email" AND c."ended_at" = c."started_at";
 UPDATE "bots_conversations_recent" c SET "user_uuid" = e."id", "user_id" = COALESCE(c."user_id", e."user_id")
 FROM "bot_email_ids" e WHERE c."user_uuid" = e."email";
 
--- A whole Forget still on its way covers what was saved under the email meanwhile: it goes, and is not moved in
-DELETE FROM "bots_memory" m USING "bot_email_ids" e
-WHERE m."user_uuid" = e."email" AND EXISTS (
-  SELECT 1 FROM "bot_memory_forgets" w
-  WHERE w."bot_id" = m."bot_id" AND w."reported_at" IS NULL AND (w."user_uuid" IS NULL OR w."user_uuid" IN (e."email", e."id"))
-);
+-- A whole Forget still on its way covers what was saved under the email meanwhile: it goes with any row under the person's
+-- new id, and is not moved in (as lib/bot-memory-person does)
+DELETE FROM "bots_memory" r
+USING (
+  SELECT m."bot_id", e."email", e."id" FROM "bots_memory" m JOIN "bot_email_ids" e ON m."user_uuid" = e."email"
+  WHERE EXISTS (
+    SELECT 1 FROM "bot_memory_forgets" w
+    WHERE w."bot_id" = m."bot_id" AND w."reported_at" IS NULL AND (w."user_uuid" IS NULL OR w."user_uuid" IN (e."email", e."id"))
+  )
+) f
+WHERE r."bot_id" = f."bot_id" AND r."user_uuid" IN (f."email", f."id");
 
 -- Where the person has a row under each id and only one of them holds memories, the two become one: the newer mood and name,
--- and the memories, so a save that carried only a mood never puts what was remembered aside
+-- and the memories, so a save that carried only a mood never puts what was remembered aside. Rows of two different accounts
+-- are never made one
 CREATE TEMPORARY TABLE "bot_memory_pairs" AS
 SELECT k."id" AS "kept", m."id" AS "late", e."user_id", m."updated_at" > k."updated_at" AS "late_is_newer"
 FROM "bot_email_ids" e
 JOIN "bots_memory" m ON m."user_uuid" = e."email"
 JOIN "bots_memory" k ON k."bot_id" = m."bot_id" AND k."user_uuid" = e."id"
-WHERE NULLIF(k."memories", 'null'::jsonb) IS NULL OR NULLIF(m."memories", 'null'::jsonb) IS NULL;
+WHERE (NULLIF(k."memories", 'null'::jsonb) IS NULL OR NULLIF(m."memories", 'null'::jsonb) IS NULL)
+  AND (k."user_id" IS NULL OR k."user_id" = COALESCE(m."user_id", e."user_id", k."user_id"));
 
 UPDATE "bots_memory" k SET
   "memories" = CASE WHEN NULLIF(k."memories", 'null'::jsonb) IS NULL THEN m."memories" ELSE k."memories" END,

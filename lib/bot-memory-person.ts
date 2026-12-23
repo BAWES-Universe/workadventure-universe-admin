@@ -284,6 +284,9 @@ export async function addressesStillKept(tx: MemoryTx, botId: string, savedIds: 
  */
 export const lockRowMoves = (tx: Pick<MemoryTx, '$executeRaw'>, botId: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bots_memory_move:${botId}`}))`;
 
+/** Whether two rows may be one person's: not where each names its own, different account. */
+export const sameAccount = (a: { userId: string | null }, b: { userId: string | null }): boolean => !a.userId || !b.userId || a.userId === b.userId;
+
 /** One memory row written under `sentAs` moves to `userUuid`, the saved id. */
 async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid: string): Promise<void> {
   const late = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
@@ -302,20 +305,26 @@ async function moveLateRow(tx: MemoryTx, botId: string, sentAs: string, userUuid
     return;
   }
   const [newer, older] = late.updatedAt > kept.updatedAt ? [late, kept] : [kept, late];
-  if (newer.memories !== null && older.memories !== null) {
+  // Two accounts' rows are never made one: each keeps its own, the older as history
+  const apart = !sameAccount(late, kept);
+  if (apart || (newer.memories !== null && older.memories !== null)) {
     const history = earlierIdOf(userUuid)!;
     const taken = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: history } }, select: { id: true } });
     // The older one first: it may be the one that holds the id in use
-    await tx.botsMemory.update({ where: { id: older.id }, data: { userUuid: taken ? `${history}-${older.id}` : history, userId, isGuest, updatedAt: older.updatedAt } });
+    await tx.botsMemory.update({ where: { id: older.id }, data: { userUuid: taken ? `${history}-${older.id}` : history, userId: apart ? older.userId : userId, isGuest: apart ? older.isGuest : isGuest, updatedAt: older.updatedAt } });
     await tx.botsMemory.update({
       where: { id: newer.id },
       data: {
         userUuid,
-        userId,
-        isGuest,
-        userName: newer.userName ?? older.userName,
-        emotions: (newer.emotions ?? older.emotions ?? Prisma.DbNull) as Prisma.InputJsonValue,
-        lastEmotionUpdate: newer.lastEmotionUpdate ?? older.lastEmotionUpdate,
+        userId: apart ? newer.userId : userId,
+        isGuest: apart ? newer.isGuest : isGuest,
+        ...(apart
+          ? {}
+          : {
+              userName: newer.userName ?? older.userName,
+              emotions: (newer.emotions ?? older.emotions ?? Prisma.DbNull) as Prisma.InputJsonValue,
+              lastEmotionUpdate: newer.lastEmotionUpdate ?? older.lastEmotionUpdate,
+            }),
         updatedAt: newer.updatedAt,
       },
     });

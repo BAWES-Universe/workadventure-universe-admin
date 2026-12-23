@@ -585,6 +585,22 @@ run('what a bot remembers about a person (real database)', () => {
     expect(JSON.stringify(found)).toContain('minutes.txt');
   });
 
+  it('never makes one row of two accounts’ rows, when moving them or restoring without moving them', async () => {
+    const email = `two-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.omar.id, isGuest: false, memories: memoryOf(), updatedAt: new Date('2026-12-01') } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, userId: people.sara.id, isGuest: false, emotions: { mood: 7 }, updatedAt: new Date('2026-12-02') } });
+    const failing = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('down'));
+    const answer = await readSaved(asCurrentBotServer(`/api/bots/memory/${melodyId}`), params(melodyId));
+    failing.mockRestore();
+    const restored = ((await answer.json()) as { memories: { userUuid: string; memories: unknown }[] }).memories.filter((memory) => memory.userUuid === saved);
+    expect(restored).toEqual([expect.objectContaining({ memories: null })]);
+    await adoptEmailRows(melodyId);
+    expect((await rows(melodyId, saved))?.userId).toBe(people.sara.id);
+    expect((await rows(melodyId, saved))?.memories).toBeNull();
+    expect((await rows(melodyId, saved.replace('unverified-', 'earlier-')))?.userId).toBe(people.omar.id);
+  });
+
   it('counts a reader recorded by email as the same reader of a shared file', () => {
     const email = `seen-${tag}@example.test`;
     expect(seenByAll({ seenBy: [email, 'guest-1'] }, [storedPlayerId(email), 'guest-1'])).toBe(true);

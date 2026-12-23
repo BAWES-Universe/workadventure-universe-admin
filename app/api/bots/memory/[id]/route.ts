@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { adoptEmailRows, botServerAsker, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
 import { isEarlierId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
@@ -100,7 +100,9 @@ export async function GET(
       people.set(
         userUuid,
         newer
-          ? { ...newer, userId: newer.userId ?? memory.userId, userName: newer.userName ?? memory.userName, memories: newer.memories ?? memory.memories, emotions: newer.emotions ?? memory.emotions }
+          ? !sameAccount(newer, memory)
+            ? newer
+            : { ...newer, userId: newer.userId ?? memory.userId, userName: newer.userName ?? memory.userName, memories: newer.memories ?? memory.memories, emotions: newer.emotions ?? memory.emotions }
           : { ...memory, userUuid },
       );
     }
