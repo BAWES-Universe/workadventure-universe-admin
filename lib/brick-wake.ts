@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { ownsBrick } from '@/lib/brick';
 import { connectedState } from '@/lib/app-connections';
-import { getAdapter, type TriggerType } from '@/lib/app-adapter';
+import { AdapterError, getAdapter, type TriggerType } from '@/lib/app-adapter';
 import { appEventsUrl, ensureEventAddress } from '@/lib/app-events/secret';
 import { capExemptConnection, resolveOnApp } from '@/lib/provider-apps/resolve';
 import { appUseHasRoom } from '@/lib/app-use-cap';
@@ -36,7 +37,8 @@ import { viewOf, type ItemView } from '@/lib/brick-items';
  * may never come back, so a saved id that is ending is not taken as listening. It is made again, with one catch-up look.
  * Made again right after a run was claimed, no look is owed for that: the run reads all that is new, so a provider that
  * keeps refusing to end one costs no extra runs. One on an account the owner has since signed in again over does not hold
- * up the new account: it is set aside (app_trigger_removals) and tried again until the provider ends it.
+ * up the new account: it is set aside (app_trigger_removals) and tried again until the provider ends it. After a few
+ * failures the team is told, once, and it is tried once a day.
  */
 
 const WAITING_FOR_MAX = 300;
@@ -508,6 +510,8 @@ export async function listenAgain(runs: { itemId: string; wake?: unknown }[], no
 const HOUSEKEEPING_BATCH = 50;
 /** A subscription the provider would not make or end is tried again after this long, not on every look. */
 const TRY_AGAIN_MS = 10 * 60 * 1000;
+/** After this many failed asks a set-aside subscription is told to the team and asked about once a day. */
+const SET_ASIDE_TRIES = 5;
 const failedAt = new Map<string, number>();
 let housekeeping = false;
 
@@ -515,7 +519,12 @@ let housekeeping = false;
 async function endSetAside(now: Date): Promise<void> {
   const triggers = getAdapter()?.triggers;
   if (!triggers) return;
-  const due = await prisma.appTriggerRemoval.findMany({ where: { triedAt: { lte: new Date(now.getTime() - TRY_AGAIN_MS) } }, orderBy: { triedAt: 'asc' }, take: HOUSEKEEPING_BATCH });
+  const before = (ms: number) => ({ lte: new Date(now.getTime() - ms) });
+  const due = await prisma.appTriggerRemoval.findMany({
+    where: { OR: [{ tries: { lt: SET_ASIDE_TRIES }, triedAt: before(TRY_AGAIN_MS) }, { triedAt: before(DAY) }] },
+    orderBy: { triedAt: 'asc' },
+    take: HOUSEKEEPING_BATCH,
+  });
   for (const { triggerId, accountId } of due) {
     try {
       const marked = await whenFree(accountId, false, async (tx) => {
@@ -531,6 +540,14 @@ async function endSetAside(now: Date): Promise<void> {
       try {
         await triggers.remove(triggerId);
         await prisma.appTriggerRemoval.deleteMany({ where: { triggerId } });
+      } catch (error) {
+        const { tries } = await prisma.appTriggerRemoval.update({ where: { triggerId }, data: { tries: { increment: 1 } } });
+        // Once for each: the count passes this only one time
+        if (tries === SET_ASIDE_TRIES) {
+          const status = error instanceof AdapterError ? error.status : undefined;
+          Sentry.captureMessage(`An old account's event subscription could not be ended ${tries} times: now tried once a day`, { level: 'error', tags: { area: 'brick-wake' }, extra: { triggerId, status } });
+        }
+        throw error;
       } finally {
         await unmarkCall(prisma, accountId, marked.value);
       }

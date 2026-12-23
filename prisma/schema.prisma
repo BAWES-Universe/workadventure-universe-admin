@@ -1511,6 +1511,8 @@ model AppTriggerRemoval {
   triggerId String   @id @map("trigger_id") @db.VarChar(255)
   accountId String   @map("account_id") @db.VarChar(255)
   triedAt   DateTime @map("tried_at")
+  // Asks that failed: past a few it is told to the team, once, and asked once a day
+  tries     Int      @default(0)
 
   @@map("app_trigger_removals")
 }

@@ -16,11 +16,13 @@ jest.mock('@/lib/app-use-cap', () => {
   const real = jest.requireActual('@/lib/app-use-cap');
   return { ...real, recordAppUseWithinCap: jest.fn(real.recordAppUseWithinCap) };
 });
+jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), captureException: jest.fn() }));
 // The bot server's routes, without its token
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 
 import { prisma } from '@/lib/db';
-import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
+import { AdapterError, setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
+import * as Sentry from '@sentry/nextjs';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { createConnection, grantToBrick } from '@/lib/app-connections';
 import { changeItem, claimDueRuns, finishRun, runReportSchema, listItems } from '@/lib/brick-items';
@@ -898,6 +900,42 @@ run('an App wakes a Brick, in a real database', () => {
       await wakeHousekeeping(later(45 * MIN));
       expect(await setAside()).toEqual([]);
       expect(heard(fahad)).toEqual([renewed]);
+    } finally {
+      triggers.remove.mockImplementation(usual);
+    }
+  });
+
+  it('tells the team once about an old subscription the provider keeps refusing to end, then asks once a day', async () => {
+    const mishal = await person('mishal');
+    await watch(mishal);
+    const [old] = heard(mishal);
+    await prisma.appTriggerRemoval.deleteMany({});
+    await prisma.appTriggerRemoval.create({ data: { triggerId: `${old}_left`, accountId: mishal.accountId, triedAt: later(0) } });
+    const row = () => prisma.appTriggerRemoval.findUnique({ where: { triggerId: `${old}_left` } });
+    const told = Sentry.captureMessage as jest.Mock;
+    const usual = triggers.remove.getMockImplementation()!;
+    triggers.remove.mockImplementation(async () => {
+      throw new AdapterError('provider', 'Provider answered 403', 403);
+    });
+    const asked = () => triggers.remove.mock.calls.filter(([id]) => id === `${old}_left`).length;
+    try {
+      for (let time = 1; time <= 5; time++) await wakeHousekeeping(later(time * 11 * MIN));
+      expect(asked()).toBe(5);
+      expect(await row()).toMatchObject({ tries: 5 });
+      expect(told).toHaveBeenCalledTimes(1);
+      expect(told.mock.calls[0][1]).toMatchObject({ level: 'error', extra: { triggerId: `${old}_left`, status: 403 } });
+
+      // Not again after ten minutes, nor for most of a day
+      await wakeHousekeeping(later(66 * MIN));
+      await wakeHousekeeping(later(23 * 60 * MIN));
+      expect(asked()).toBe(5);
+      await wakeHousekeeping(later(26 * 60 * MIN));
+      expect(asked()).toBe(6);
+      expect(told).toHaveBeenCalledTimes(1);
+
+      triggers.remove.mockImplementation(usual);
+      await wakeHousekeeping(later(51 * 60 * MIN));
+      expect(await row()).toBeNull();
     } finally {
       triggers.remove.mockImplementation(usual);
     }

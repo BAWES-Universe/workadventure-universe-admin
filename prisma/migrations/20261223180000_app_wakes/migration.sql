@@ -55,6 +55,7 @@ CREATE TABLE "app_trigger_removals" (
     "trigger_id" VARCHAR(255) NOT NULL,
     "account_id" VARCHAR(255) NOT NULL,
     "tried_at" TIMESTAMP(3) NOT NULL,
+    "tries" INTEGER NOT NULL DEFAULT 0,
 
     CONSTRAINT "app_trigger_removals_pkey" PRIMARY KEY ("trigger_id")
 );
