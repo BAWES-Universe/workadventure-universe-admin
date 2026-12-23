@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { BOT_FILES_DELETE_LOCK } from '@/lib/bot-privacy';
 import type { FileLimits } from '@/lib/bot-files';
 import { resultTotalsOf, resultsOf, type ResultDelivery } from '@/lib/computer-file-cards';
 
@@ -245,9 +246,10 @@ export async function deleteSentFile(botId: string, userId: string, fileId: stri
   if (!row) return false;
   const { bucket, fileId: stored } = row;
   return prisma.$transaction(async (tx) => {
-    // The same stored file can be named by more than one row. Rows of one stored file are deleted one at a time, so of two that delete
+    // The same stored file can be named by more than one row. Deletes of files take turns, so of two that delete
     // the last two rows at the same moment, the second sees the first one gone and queues the removal; neither leaves the file behind
-    if (bucket && stored) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`bot-file:${bucket}:${stored}`}, 0))`;
+    // The same turn a bot delete and a Brick purge take, so one of those at the same moment sees this row gone, or this sees theirs
+    if (bucket && stored) await tx.$executeRaw(BOT_FILES_DELETE_LOCK);
     const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
     if (deleted.count === 0) return false;
     if (bucket && stored) {
