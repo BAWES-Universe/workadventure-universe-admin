@@ -38,6 +38,7 @@ jest.mock('@/lib/db', () => ({
     botsMemory: { findMany: jest.fn(), findFirst: jest.fn(), count: jest.fn(), aggregate: jest.fn(), upsert: jest.fn(), delete: jest.fn(), deleteMany: jest.fn() },
     botsAiUsage: { count: jest.fn() },
     botMemoryForget: { findMany: jest.fn(), findFirst: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
+    botMemoryForgetDone: { findFirst: jest.fn(), createMany: jest.fn(), deleteMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botFile: { deleteMany: jest.fn() },
     brickPurge: { count: jest.fn() },
@@ -665,8 +666,9 @@ describe('deleting a bot, room, world or universe', () => {
     expect(db.botsConversation.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryForget.deleteMany).toHaveBeenCalledWith(where);
+    expect(db.botMemoryForgetDone.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryItemForget.deleteMany).toHaveBeenCalledWith(where);
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(5);
+    expect(db.$transaction.mock.calls[0][0]).toHaveLength(6);
   });
 
   it('does not take the data of a bot that does not hide, and takes nothing if the delete cannot happen', async () => {

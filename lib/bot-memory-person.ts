@@ -106,8 +106,10 @@ export async function lockPeople(tx: MemoryTx, botId: string, userUuids: string[
  * One rule for what is written to a person's memory row: the save and every Forget run under the same lock, and a save
  * takes out what was forgotten as it is when it writes, not as it was when the save began. Whatever a Forget wrote before
  * the lock was given is read here; whatever comes after waits until the save is written, and then takes it out.
+ * `since` is when the save arrived: a whole Forget the bot server has reported since then holds too, as the save was made
+ * from what it held before it dropped the person.
  */
-export async function saveMemoryRow<T>(botId: string, userUuid: string, memories: unknown, write: (tx: MemoryTx, memories: unknown) => Promise<T>, named?: unknown): Promise<T | null | false> {
+export async function saveMemoryRow<T>(botId: string, userUuid: string, memories: unknown, write: (tx: MemoryTx, memories: unknown) => Promise<T>, named?: unknown, since?: Date): Promise<T | null | false> {
   return prisma.$transaction(async (tx) => {
     // Under the lock a purge takes, after looking for its marker again: nothing is written for a Brick that was purged while this save ran, and a
     // purge that begins now waits for this write and deletes it. null: purged, nothing was written.
@@ -123,6 +125,7 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
       return false;
     }
     if (waiting) return false;
+    if (since && (await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }))) return false;
     const rows = memories ? await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } }) : [];
     const keys: ForgottenKey[] = rows.map(({ itemKey, createdAt }) => ({ itemKey, createdAt }));
     return write(tx, keys.length > 0 ? withoutForgotten(memories, keys) : memories);
@@ -519,9 +522,9 @@ export async function forgetFormerHolders(botId: string, saves: { userId?: unkno
     await prisma.$transaction(async (tx) => {
       if (await purgedUnderLock(tx, botId)) return;
       await lockPeople(tx, botId, [userUuid]);
+      // Under the lock: a row another save set aside meanwhile has had its Forget, and asks for no second one
       await setApartFormer(tx, botId, userUuid);
       if (namesFormer) await turnAway(tx, botId, userUuid, userId as string);
-      else await queueWholeForget(tx, botId, userUuid);
     });
   }
 }

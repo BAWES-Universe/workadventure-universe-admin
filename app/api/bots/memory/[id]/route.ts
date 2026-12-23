@@ -217,6 +217,9 @@ export async function POST(
       return NextResponse.json({ status: 'saved', saveType, gone: true }, { headers: corsHeaders(request) });
     }
 
+    // A whole Forget reported from here on still holds for this save (saveMemoryRow)
+    const arrived = new Date();
+
     // What the release before #505 wrote under an email is moved first, so a save that carries only a part keeps the rest
     await adoptEmailRows(botId);
 
@@ -362,7 +365,7 @@ export async function POST(
               },
             });
             return row;
-          }, finalUserId);
+          }, finalUserId, arrived);
           // Purged while this save was running: nothing was written, and nothing more is
           if (saved === null) break;
           if (saved !== false) written.push(userUuid);
@@ -490,7 +493,7 @@ export async function POST(
               },
             });
             return row;
-          }, finalUserId);
+          }, finalUserId, arrived);
           if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         }
       } catch (err) {

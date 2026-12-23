@@ -3155,6 +3155,18 @@ model BotMemoryForget {
   @@map("bot_memory_forgets")
 }
 
+// A whole Forget the bot server has reported, kept a short while: a save that arrived before the report was checked without it,
+// and is not written (see saveMemoryRow). No name or address: the saved id, or null for everyone
+model BotMemoryForgetDone {
+  id       String   @id @default(uuid())
+  botId    String   @map("bot_id") @db.VarChar(255)
+  userUuid String?  @map("user_uuid") @db.VarChar(255)
+  doneAt   DateTime @map("done_at")
+
+  @@index([botId, doneAt])
+  @@map("bot_memory_forgets_done")
+}
+
 // One thing a person asked a bot to forget (game #2003), as the key of what it said (a hash: the words themselves are
 // never kept). It stays for good: every memory save and read takes a thing with this key out again, so a copy the bot
 // server still holds, an old row that is restored, or the same words found in older history never bring it back. Only
