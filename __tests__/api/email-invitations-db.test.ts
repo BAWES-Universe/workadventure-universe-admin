@@ -242,6 +242,28 @@ run('invitations by email (real database)', () => {
     expect(member.worldIds).toEqual([c.id]);
   });
 
+  it('shows it in the app at once to a checked address however sign-in spells it, and not after a report', async () => {
+    const user = await prisma.user.create({
+      data: { uuid: `cased-${tag}`, email: address('cased'), name: 'cased', signInEmail: address('Cased'), signInEmailVerified: true },
+    });
+    people.cased = user.id;
+    const first = await invited(address('cased'));
+    expect((await prisma.emailInvitation.findUniqueOrThrow({ where: { id: first.id } })).claimedByUserId).toBe(user.id);
+    expect((await call(null, report, { query: queryIn(lastEmail(), 'report'), body: {} })).status).toBe(200);
+    const again = await invite(address('cased'));
+    expect(again.status).toBe(201);
+    expect((await prisma.emailInvitation.findUniqueOrThrow({ where: { id: again.body.invitation.id } })).claimedByUserId).toBeNull();
+  });
+
+  it('writes on the row when something stops the email after the answer', async () => {
+    mail.mockImplementation(async () => {
+      throw new Error('no network');
+    });
+    const sent = await invite(address('broken'));
+    expect(sent.status).toBe(201);
+    expect((await prisma.emailInvitation.findUniqueOrThrow({ where: { id: sent.body.invitation.id } })).deliveryFailedAt).not.toBeNull();
+  });
+
   it('pages the waiting invitations by email', async () => {
     const before = (await call('owner', listInvitations)).body.emailTotal as number;
     await prisma.emailInvitation.createMany({

@@ -91,7 +91,7 @@ type Ready = EmailSettings & { apiKey: string; from: string };
  * request (tests) there is no answer to wait for, and it runs now.
  */
 async function afterAnswer(work: () => Promise<void>): Promise<void> {
-  const run = () => work().catch((error) => console.error('[EmailInvitation] Not delivered:', error));
+  const run = () => work().catch((error) => console.error('[EmailInvitation] After the answer:', error));
   try {
     after(run);
   } catch {
@@ -101,8 +101,12 @@ async function afterAnswer(work: () => Promise<void>): Promise<void> {
 
 /** Someone whose sign-in address is this one, checked, also gets the usual in-app invitation at once. */
 async function showToAccount(invitation: EmailInvitation): Promise<void> {
+  // An address that reported an invitation hears nothing more, in the app either
+  const opted = await prisma.emailOptOut.findUnique({ where: { emailHash: emailHash(invitation.email) } });
+  if (opted && opted.source !== 'link') return;
   const accounts = await prisma.user.findMany({
-    where: { signInEmail: invitation.email, signInEmailVerified: true },
+    // The sign-in service's own spelling is kept on the account
+    where: { signInEmail: { equals: invitation.email, mode: 'insensitive' }, signInEmailVerified: true },
     select: { id: true },
     take: 2,
   });
@@ -115,6 +119,19 @@ async function showToAccount(invitation: EmailInvitation): Promise<void> {
   if (taken.count !== 1) return;
   const universe = await prisma.universe.findUniqueOrThrow({ where: { id: invitation.universeId }, select: { id: true, name: true } });
   notifyInvitation(accounts[0], universe);
+}
+
+/** The answer has already gone, so anything that stops the email is written on the row, where the inviter sees it. */
+async function deliverOrMark(invitation: EmailInvitation, token: string, settings: Ready): Promise<void> {
+  try {
+    await deliver(invitation, token, settings);
+  } catch (error) {
+    console.error('[EmailInvitation] Not delivered:', error);
+    await prisma.emailInvitation.updateMany({
+      where: { id: invitation.id, tokenHash: invitation.tokenHash },
+      data: { deliveryFailedAt: new Date() },
+    });
+  }
 }
 
 /** Sends the email for a row that already holds this token's hash. A failure is kept on the row, never thrown. */
@@ -195,8 +212,9 @@ export async function createEmailInvitation(
     });
   });
   await afterAnswer(async () => {
-    await showToAccount(invitation);
-    await deliver(invitation, token, settings);
+    // Showing it in the app never stands in the way of the email
+    await showToAccount(invitation).catch((error) => console.error('[EmailInvitation] Not shown in the app:', error));
+    await deliverOrMark(invitation, token, settings);
   });
   return invitation;
 }
@@ -226,7 +244,7 @@ export async function sendAgain(
     return changed.count === 1 ? tx.emailInvitation.findUniqueOrThrow({ where: { id: invitation.id } }) : null;
   });
   if (!next) return false;
-  await afterAnswer(() => deliver(next, token, settings));
+  await afterAnswer(() => deliverOrMark(next, token, settings));
   return true;
 }
 

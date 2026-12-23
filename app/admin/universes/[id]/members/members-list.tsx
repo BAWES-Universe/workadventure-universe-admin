@@ -156,6 +156,15 @@ export function UniverseMembersPage() {
   }, [id]);
   useEffect(loadInvitations, [loadInvitations, attempt]);
 
+  // An email goes out after the answer, so a failed one is only known a few seconds later: the list is read once more
+  const lateReload = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => void (lateReload.current && clearTimeout(lateReload.current)), []);
+  const reloadAfterSending = useCallback(() => {
+    loadInvitations();
+    if (lateReload.current) clearTimeout(lateReload.current);
+    lateReload.current = setTimeout(loadInvitations, 12_000);
+  }, [loadInvitations]);
+
   async function showMore() {
     if (!page || more === 'busy') return;
     // The old list's cursor means nothing to a new search or filter, so wait for the new list
@@ -369,7 +378,7 @@ export function UniverseMembersPage() {
         <section className="grid min-w-0 gap-2" aria-labelledby="pending-invitations">
           <SectionHeader id="pending-invitations" title="Pending invitations" count={invitations.total + invitations.emailTotal} />
           <div className="grid min-w-0 gap-0.5">
-            <EmailInvitationRows universeId={id} invitations={invitations.emails} rolesById={rolesById} worldNames={worldNames} onChange={loadInvitations} />
+            <EmailInvitationRows universeId={id} invitations={invitations.emails} rolesById={rolesById} worldNames={worldNames} onChange={reloadAfterSending} />
             {invitations.nextEmailCursor && invitations.emailTotal > invitations.emails.length && (
               <div>
                 <Button variant="outline" className="h-11 px-5" disabled={moreInvitations === 'busy'} onClick={showMoreEmails}>
@@ -415,7 +424,7 @@ export function UniverseMembersPage() {
         </section>
       )}
 
-      <InviteSheet open={inviting} onOpenChange={setInviting} universeId={id} onSent={loadInvitations} />
+      <InviteSheet open={inviting} onOpenChange={setInviting} universeId={id} onSent={reloadAfterSending} />
     </div>
   );
 }
