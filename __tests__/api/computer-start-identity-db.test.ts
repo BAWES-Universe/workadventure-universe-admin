@@ -593,7 +593,7 @@ run('finding 1 (GPT round 6): one request, one job, through every retry, in a re
     await prisma.computerStartAttempt.create({ data: { botId: sara.brickId, personId: sara.id, startKey: key(), state: 'expired', beatAt: minutes(-60) } });
     await finishJob(live.job.id, 'done', minutes(1));
     await prisma.computerJob.delete({ where: { id: live.job.id } });
-    await prisma.bot.update({ where: { id: sara.brickId }, data: { deletedAt: minutes(-8 * 24 * 60), goneAt: minutes(-60), enabled: false } });
+    await prisma.bot.update({ where: { id: sara.brickId }, data: { deletedAt: minutes(-8 * 24 * 60), goneAt: minutes(-60), enabled: false, enabledBeforeDelete: true } });
     expect(await purgeBrick(sara.brickId, NOW)).toBe('purged');
     expect(await prisma.computerStartAttempt.count({ where: { botId: sara.brickId } })).toBe(0);
   });

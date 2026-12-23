@@ -1061,7 +1061,7 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       const brick = await idleBrick();
       const original = provider.restoreInto.bind(provider);
       provider.restoreInto = async (ref, source) => {
-        await prisma.bot.update({ where: { id: brick.botId }, data: { deletedAt: new Date(), goneAt: new Date(Date.now() + 7 * DAY), enabled: false } });
+        await prisma.bot.update({ where: { id: brick.botId }, data: { deletedAt: new Date(), goneAt: new Date(Date.now() + 7 * DAY), enabled: false, enabledBeforeDelete: true } });
         return original(ref, source);
       };
       expect(await packAway(brick.botId, provider, NOW)).toBe('packed');
@@ -1072,7 +1072,7 @@ run('cold storage for a Brick’s computer, in a real database', () => {
 
     it('a Brick whose Undo days are over is not packed: the final purge needs no copy, so nothing is stored and nothing is made', async () => {
       const brick = await idleBrick();
-      await prisma.bot.update({ where: { id: brick.botId }, data: { deletedAt: new Date(Date.now() - 8 * DAY), goneAt: new Date(Date.now() - DAY), enabled: false } });
+      await prisma.bot.update({ where: { id: brick.botId }, data: { deletedAt: new Date(Date.now() - 8 * DAY), goneAt: new Date(Date.now() - DAY), enabled: false, enabledBeforeDelete: true } });
       expect(await packAway(brick.botId, provider, NOW)).toBe('failed');
       expect(names().filter((call) => ['prepack', 'streamFiles', 'makeScratch'].includes(call.split(':')[0]))).toEqual([]);
       expect(await prisma.computerArchive.count({ where: { botId: brick.botId } })).toBe(0);
@@ -3118,7 +3118,7 @@ run('cold storage for a Brick’s computer, in a real database', () => {
     const oldClaim = (botId: string) =>
       prisma.$executeRaw`UPDATE "brick_computers" SET "machine" = 'packing', "pack_stage" = 'claimed', "pack_previous" = "machine", "pack_claimed_at" = now(), "pack_claim_id" = ${randomUUID()} WHERE "bot_id" = ${botId} AND "machine" IN ('resting', 'working', 'stopped') AND "pack_stage" IS NULL`;
     const unprove = () => prisma.appSetting.deleteMany({ where: { key: 'cold-first-proof' } });
-    const deleteIt = (botId: string) => prisma.bot.update({ where: { id: botId }, data: { deletedAt: new Date(), goneAt: new Date(Date.now() + 7 * DAY), enabled: false } });
+    const deleteIt = (botId: string) => prisma.bot.update({ where: { id: botId }, data: { deletedAt: new Date(), goneAt: new Date(Date.now() + 7 * DAY), enabled: false, enabledBeforeDelete: true } });
     const pendingOf = (botId: string) => prisma.appSetting.findUnique({ where: { key: coldProofPendingKey(botId) } });
     const proofRow = () => prisma.appSetting.findUnique({ where: { key: 'cold-first-proof' } });
     const returnOf = (botId: string, returnedAt: Date, extra: { olderCopyUsed?: boolean; machine?: string; lastWorkedAt?: Date } = {}) =>
