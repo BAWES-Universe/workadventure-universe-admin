@@ -24,6 +24,7 @@ const en = {
     loadSeconds: 'Seconds to load', laterSeconds: 'Seconds before the second picture', atOnce: 'Pages opened at once',
     maxPageMb: 'Largest page with its files (MB)', maxPictures: 'Pictures of a page', maxTextKb: 'Words and code read (KB)', retries: 'More tries',
   } as Record<OpenerSetting, string>,
+  limits: 'Limits',
   source: 'Source',
   usual: (n: string) => `Usual: ${n}`,
 };
@@ -44,6 +45,7 @@ const ar: typeof en = {
     loadSeconds: 'ثوانٍ للتحميل', laterSeconds: 'ثوانٍ قبل الصورة الثانية', atOnce: 'صفحات تُفتح معًا',
     maxPageMb: 'أكبر صفحة مع ملفاتها (ميغابايت)', maxPictures: 'صور الصفحة', maxTextKb: 'النص والبرمجة المقروءة (كيلوبايت)', retries: 'محاولات إضافية',
   },
+  limits: 'الحدود',
   source: 'المصدر',
   usual: (n: string) => `المعتاد: ${n}`,
 };
@@ -134,23 +136,27 @@ export function PageOpening() {
           </div>
         )}
       </div>
-      <form className="grid gap-3" onSubmit={(event) => { event.preventDefault(); if (changed && !busy) void save(); }}>
-        {OPENER_SETTING_NAMES.map((name) => (
-          <div key={name} className="grid gap-1">
-            <label className="grid gap-1.5 text-sm font-medium">
-              {t.names[name]}
-              <Input className="h-11 w-40" dir="ltr" inputMode="numeric" placeholder={String(OPENER_SETTINGS[name].start)} value={shown(name)}
-                onChange={(event) => setDraft((current) => ({ ...current, [name]: event.target.value }))} />
-            </label>
-            <span className="text-xs text-muted-foreground">
-              {t.usual(number(OPENER_SETTINGS[name].start))}
-              {OPENER_SETTINGS[name].source.startsWith('https://') && <> · <a className="underline" href={OPENER_SETTINGS[name].source} target="_blank" rel="noreferrer">{t.source}</a></>}
-            </span>
-          </div>
-        ))}
-        {failure && <p role="alert" className="text-sm text-destructive">{failure}</p>}
-        {changed && <Button type="submit" variant="outline" className="h-11 justify-self-start px-5" disabled={busy}>{w.save}</Button>}
-      </form>
+      {/* Closed unless someone wants them: the starting values work as they are */}
+      <details data-testid="page-limits">
+        <summary className="min-h-11 cursor-pointer content-center text-sm font-medium">{t.limits}</summary>
+        <form className="grid gap-3 pt-2" onSubmit={(event) => { event.preventDefault(); if (changed && !busy) void save(); }}>
+          {OPENER_SETTING_NAMES.map((name) => (
+            <div key={name} className="grid gap-1">
+              <label className="grid gap-1.5 text-sm font-medium">
+                {t.names[name]}
+                <Input className="h-11 w-40" dir="ltr" inputMode="numeric" placeholder={String(OPENER_SETTINGS[name].start)} value={shown(name)}
+                  onChange={(event) => setDraft((current) => ({ ...current, [name]: event.target.value }))} />
+              </label>
+              <span className="text-xs text-muted-foreground">
+                {t.usual(number(OPENER_SETTINGS[name].start))}
+                {OPENER_SETTINGS[name].source.startsWith('https://') && <> · <a className="underline" href={OPENER_SETTINGS[name].source} target="_blank" rel="noreferrer">{t.source}</a></>}
+              </span>
+            </div>
+          ))}
+          {failure && <p role="alert" className="text-sm text-destructive">{failure}</p>}
+          {changed && <Button type="submit" variant="outline" className="h-11 justify-self-start px-5" disabled={busy}>{w.save}</Button>}
+        </form>
+      </details>
     </div>
   );
 }
