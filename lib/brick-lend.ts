@@ -86,19 +86,25 @@ export async function lendUniversesFor(botId: string, person: NotHolder, where: 
 
 /**
  * The universe whose lend of the Brick's AI key answers this person, or null: then they are on their own allowance.
- * With a key picked to look at images, a universe both are lent to comes first.
+ * With a key picked to look at images, a universe both are lent to comes first, as long as the Brick answers on the
+ * same model there: the pick for images never narrows what their replies run on.
  */
 export async function lentUniverseFor(
-  bot: { id: string; ownerId: string | null; aiProviderRef: string | null },
+  bot: { id: string; ownerId: string | null; aiProviderRef: string | null; aiModel?: string | null },
   person: NotHolder,
   where: SaidWhere = {},
   images: { keyId: string; model: string } | null = null,
 ): Promise<string | null> {
   let first: string | null = null;
   for (const universeId of await lendUniversesFor(bot.id, person, where)) {
-    if (!(await checkKeyForOthers(bot.id, universeId, bot)).ok) continue;
-    if (!images || (await imageKeyLent(images, universeId))) return universeId;
-    first ??= universeId;
+    const verdict = await checkKeyForOthers(bot.id, universeId, bot);
+    if (!verdict.ok) continue;
+    if (!images) return universeId;
+    const covers = await imageKeyLent(images, universeId);
+    if (first === null) {
+      if (covers) return universeId;
+      first = universeId;
+    } else if (covers && (!verdict.lendModels || (!!bot.aiModel && verdict.lendModels.includes(bot.aiModel)))) return universeId;
   }
   return first;
 }

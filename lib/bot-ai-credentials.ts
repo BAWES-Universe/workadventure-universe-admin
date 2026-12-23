@@ -155,7 +155,8 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       if (member) {
         const pick = readVisionPick(bot.behaviorConfig);
         others = { universeId: await lentUniverseFor(bot, { id: asker!.id, member: true }, where, pick?.choice === 'another' ? pick : null) };
-      } else if (here || met) others = { universeId: await visitorUniverse(asker?.id ?? null, here ? here.place : met!.place, where) };
+      // Said nearby, only the room it stands in counts, never the place they once met it
+      } else if (here || met) others = { universeId: await visitorUniverse(asker?.id ?? null, here ? here.place : options.nearby ? null : met!.place, where) };
       // Someone named, and not its owner, while it is not visiting anywhere and they never met it (or were taken off): nobody to serve. Nothing named at all (no person,
       // no room) and not visiting is the Brick's own business, as it always was. A call that names a room is not that: the Brick is not visiting that room, so it is
       // answered for nobody, and the owner's key is never served to a call from a room the Brick is not in. The room is judged by the one lookup above, never looked up

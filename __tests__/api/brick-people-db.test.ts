@@ -429,6 +429,10 @@ run('a Brick a team shares, in a real database', () => {
       expect(await served(stranger)).toMatchObject(onOwn);
       expect(await served(stranger, { roomUrl, nearby: true })).toMatchObject(onOwn);
       await prisma.ban.delete({ where: { id: barred.id } });
+      // Met where the key is lent, then said nearby in a room the Brick is not in: the place they met it answers nothing
+      await prisma.brickMet.create({ data: { botId, userId: stranger.id, roomId: room.id, metAt: new Date(), lastMetAt: new Date(), dmAt: new Date() } });
+      expect(await served(stranger, { roomUrl: awayUrl, nearby: true })).toMatchObject(onOwn);
+      await prisma.brickMet.deleteMany({ where: { botId } });
 
       // Walking with its holder in a universe the key is not lent to, still shared with everyone in the one it is lent to
       await prisma.brickHome.deleteMany({ where: { botId } });
@@ -473,8 +477,11 @@ run('a Brick a team shares, in a real database', () => {
       await prisma.brickTeam.create({ data: { botId, universeId: club.id } });
       // The main key is lent to both; the image key only to the second
       await prisma.aiKeyLend.createMany({ data: [{ providerId: keyId, universeId }, { providerId: keyId, universeId: club.id }, { providerId: eyes, universeId: club.id }] });
-      const served = await credentialsForBot(botId, { asker: omar.uuid });
-      expect(served).toMatchObject({ status: 200, body: { source: 'own-key', vision: { choice: 'another', credentials: { keyOwnerId: sara.id } } } });
+      const served = () => credentialsForBot(botId, { asker: omar.uuid });
+      expect(await served()).toMatchObject({ status: 200, body: { source: 'own-key', model: 'key-model', vision: { choice: 'another', credentials: { keyOwnerId: sara.id } } } });
+      // Not where that would put their replies on a narrower model: the images go unread, the replies stay as they were
+      await prisma.aiKeyLend.updateMany({ where: { providerId: keyId, universeId: club.id }, data: { models: ['small-model'] } });
+      expect(await served()).toMatchObject({ status: 200, body: { source: 'own-key', model: 'key-model', vision: { choice: 'this', problem: 'key' } } });
     } finally {
       await prisma.aiKeyLend.deleteMany({ where: { providerId: { in: [keyId, eyes] } } });
       await prisma.botsAiProvider.deleteMany({ where: { providerId: eyes } });
