@@ -989,6 +989,10 @@ run('bringing a Brick along, in a real database', () => {
 
       // Picked while Public, then "anyone with the link": the link is not handed to people who meet the Brick
       await prisma.artifact.update({ where: { id: open }, data: { openScope: 'link' } });
+      // Nor does a Save from a page that still shows it as Public: the owner looks again first
+      as(sara);
+      expect((await save({ tryFirst: 'Make a loop', work: [open], seenPublic: [open] })).status).toBe(422);
+      as(omar);
       expect((await (await card()).json()).work).toEqual([]);
       as(sara);
       expect((await (await getCard(call('GET', `/api/bricks/${brickId}/card?edit=1`), ids(brickId))).json()).work).toEqual([]);

@@ -1068,6 +1068,18 @@ run('goals and tasks, in a real database', () => {
       expect(await checkReplyAllowance(gsabel.brickId, { userId: gsabel.uuid, isGuest: false, source: 'universe-ai' }, at(HOUR + 2 * MIN))).toEqual({ allowed: true });
     });
 
+    it('a check that keeps to hours names a time inside them, and a lost notice is not sent again outside them', async () => {
+      const nora = await person('gsnora-hours');
+      const watch = await set(nora, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
+      await usage(nora, 9, 'task');
+      const first = await claimWork(at(HOUR + 2 * MIN));
+      // The usage is back at 2 PM, after its hours: it carries on at 8 the next morning
+      expect(first.held.find((one) => one.itemId === watch.id)).toMatchObject({ resumesAt: at(23 * HOUR).toISOString() });
+      // 10:13, never confirmed: outside its hours, so nothing is said
+      expect((await claimWork(at(HOUR + 13 * MIN))).held.filter((one) => one.itemId === watch.id)).toEqual([]);
+      expect(mineIn(await claimWork(at(23 * HOUR + MIN)), watch.id)).toHaveLength(1);
+    });
+
     it('holds a watch once its share is used, says so once with when it carries on, runs nothing meanwhile and carries on when the usage is back', async () => {
       const gsbea = await person('gsbea');
       const watch = await set(gsbea, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });

@@ -1266,6 +1266,9 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (!locked.length) return null;
         const item = await tx.brickItem.findUniqueOrThrow({ where: { id }, include: { owner: { select: { uuid: true, matrixChatId: true } } } });
         if (!item.heldSince || !item.nextDueAt) return null;
+        // A check that keeps to hours is not spoken about outside them: the notice still owed goes out inside them
+        const cadence = readCadence(item.cadence);
+        if (cadence && hasHours(cadence) && !withinHours(cadence, item.timeZone, now)) return null;
         await tx.brickItem.update({ where: { id }, data: { heldNoticeAt: now } });
         return { itemId: item.id, brickId: item.botId, userId: item.owner.uuid, matrixUserId: item.owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: item.nextDueAt.toISOString(), waitId: item.heldSince.toISOString() } satisfies HeldNotice;
       });

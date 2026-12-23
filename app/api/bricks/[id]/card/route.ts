@@ -47,12 +47,13 @@ const choiceSchema = z
   .object({
     tryFirst: z.string().trim().max(CARD_TRY_MAX).nullable(),
     work: z.array(z.string().min(1).max(64)).max(CARD_WORK_MAX),
+    seenPublic: z.array(z.string().min(1).max(64)).max(CARD_WORK_MAX).optional(),
   })
   .strict();
 
 /**
  * PUT /api/bricks/:id/card
- * Its owner saves what is on the card: { tryFirst, work: [artifact id] }, up to three, published ones only.
+ * Its owner saves what is on the card: { tryFirst, work: [artifact id], seenPublic? }, up to three, published ones only.
  */
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {

@@ -87,11 +87,15 @@ export async function ownerCard(brickId: string, ownerId: string, behaviorConfig
 
 export type SaveCard = { ok: true } | { ok: false; status: 404 | 422; error: string };
 
-/** The owner saves it. A piece must be this Brick's own, the owner's, and published. */
-export async function saveCard(brickId: string, ownerId: string, choice: CardChoice): Promise<SaveCard> {
+/**
+ * The owner saves it. A piece must be this Brick's own, the owner's, and published. `seenPublic` names the picks their page
+ * showed as Public: one narrowed to link only since then is not saved until they have seen that.
+ */
+export async function saveCard(brickId: string, ownerId: string, choice: CardChoice & { seenPublic?: string[] }): Promise<SaveCard> {
   const work = [...new Set(choice.work)];
   const picked = await shownWork(brickId, ownerId, work);
   if (picked.length !== work.length) return { ok: false, status: 422, error: 'Only work you published can go on its card.' };
+  if (picked.some((piece) => piece.shared === 'link' && choice.seenPublic?.includes(piece.id))) return { ok: false, status: 422, error: 'A piece is now shared by link only. Look again before saving.' };
   const pickedAs: PickedAs = Object.fromEntries(picked.map((piece) => [piece.id, piece.shared === 'public' ? 'public' : 'link']));
   return prisma.$transaction(async (tx) => {
     // Read and written under the Brick's row lock, so nothing else saved in its config is replaced
