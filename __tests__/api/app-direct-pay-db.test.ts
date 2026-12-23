@@ -47,6 +47,9 @@ jest.mock('@/lib/app-direct/page-contract-inventory', () => {
   const actual = jest.requireActual('@/lib/app-direct/page-contract-inventory');
   return { ...actual, inventoryPaymentPages: jest.fn(actual.inventoryPaymentPages) };
 });
+import { deleteArtifact } from '@/lib/artifact-service';
+import type { ArtifactFiles } from '@/lib/artifact-storage';
+import { leaveContact } from '@/lib/app-direct/sales';
 import { checkPurchase, checksHaveEnded, guestBuyerKey, isWaiting, lookStats, orderForArtifact, pagePaymentLoad, pollAfterMs, reconcileEveryMs, restorePurchase, shownVersionFor, startCheckout, sweepPageOrders, verifyOrder, verifyOrderForReturnPage } from '@/lib/app-direct/pay';
 import { keyAppsOf, runKeyApp } from '@/lib/app-direct/use';
 import { GET as readJob, POST as makeJob } from '@/app/api/bots/[id]/key-apps/[serverId]/page-jobs/route';
@@ -311,10 +314,32 @@ run('payments for pages, in a real database', () => {
       // A later word with one field blank or left out keeps what the order has for it
       expect(await reach(artifactId, { reach: { note: 'Ring twice' }, recoveryCode: code })).toBe(200);
       expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: 'maya@example.test', note: 'Ring twice' });
-      expect(await reach(artifactId, { reach: { contact: '  ', note: '' }, recoveryCode: code })).toBe(200);
+      // Nothing sent changes nothing; a field sent empty is taken back, and only that one
+      expect(await reach(artifactId, { reach: {}, recoveryCode: code })).toBe(200);
       expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: 'maya@example.test', note: 'Ring twice' });
+      expect(await reach(artifactId, { reach: { contact: '  ' }, recoveryCode: code })).toBe(200);
+      expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: null, note: 'Ring twice' });
       expect(await reach(artifactId, { reach: { contact: '+965 5000' }, recoveryCode: code })).toBe(200);
       expect((await list(jobId)).body.test.orders[0]).toMatchObject({ contact: '+965 5000', note: 'Ring twice' });
+    });
+
+    it('erases what buyers wrote when the seller deletes the page, and keeps the sales', async () => {
+      gateway({ record: (order) => paidRecord(order) });
+      const { artifactId } = await shop();
+      const other = await shop();
+      const words = { contact: 'maya@example.test', note: 'Ring twice' };
+      const orderId = await paidFor(artifactId, 'wish-del-1');
+      expect(await reach(artifactId, { reach: words, recoveryCode: code })).toBe(200);
+      const elsewhere = await paidFor(other.artifactId, 'wish-del-2');
+      expect(await reach(other.artifactId, { reach: words, recoveryCode: code })).toBe(200);
+      const files = { put: async () => undefined, get: async () => Buffer.alloc(0), remove: async () => undefined } as unknown as ArtifactFiles;
+      await deleteArtifact(artifactId, { person: { signedIn: true, identifier: `sara-${tag}`, name: 'sara' }, inChat: false }, { files, now: new Date() });
+      const kept = (id: string) => prisma.appPageOrder.findUniqueOrThrow({ where: { id }, select: { status: true, note: true, contact: true } });
+      expect(await kept(orderId)).toEqual({ status: 'paid', note: null, contact: null });
+      expect(await kept(elsewhere)).toEqual({ status: 'paid', ...words });
+      // And nothing can be written back to a page that is gone
+      expect(await leaveContact({ artifactId, buyerKeys: [guestBuyerKey(code) as string], ...words })).toBe(false);
+      expect(await kept(orderId)).toEqual({ status: 'paid', note: null, contact: null });
     });
 
     it('looks at every paid order in turn, the longest waiting first and real payments before test ones', async () => {

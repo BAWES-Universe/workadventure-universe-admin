@@ -115,7 +115,8 @@ const clean = (text: string | undefined, max: number): string | null => (text ??
 
 /**
  * A buyer tells the seller how to reach them, after paying: on their own newest paid order of this page, found by their own account or
- * recovery code (never by a receipt link). A field left blank keeps what the order already has. False when there is no such order.
+ * recovery code (never by a receipt link). A field that is not sent keeps what the order already has; one sent empty is removed.
+ * False when there is no such order, or the page is gone.
  */
 export async function leaveContact(input: { artifactId: string; buyerKeys: string[]; contact?: string; note?: string }): Promise<boolean> {
   if (input.buyerKeys.length === 0) return false;
@@ -125,10 +126,18 @@ export async function leaveContact(input: { artifactId: string; buyerKeys: strin
     select: { id: true },
   });
   if (!order) return false;
-  const contact = clean(input.contact, CONTACT_CHARS);
-  const note = clean(input.note, NOTE_CHARS);
-  if (contact || note) await prisma.appPageOrder.update({ where: { id: order.id }, data: { ...(contact ? { contact } : {}), ...(note ? { note } : {}) } });
-  return true;
+  const data = {
+    ...(input.contact === undefined ? {} : { contact: clean(input.contact, CONTACT_CHARS) }),
+    ...(input.note === undefined ? {} : { note: clean(input.note, NOTE_CHARS) }),
+  };
+  if (Object.keys(data).length === 0) return true;
+  // The page's row is held, so words sent while the page is being deleted are never written back after they were erased
+  return prisma.$transaction(async (tx) => {
+    const page = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "artifacts" WHERE "id" = ${input.artifactId} FOR SHARE`;
+    if (page.length === 0) return false;
+    await tx.appPageOrder.update({ where: { id: order.id }, data });
+    return true;
+  });
 }
 
 /** What the rows that count a refund look hold: a budget of their own, so these never use up the looks that confirm a buyer's payment. */

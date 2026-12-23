@@ -18,11 +18,19 @@ describe('leaving the seller a way to reach you', () => {
     const { made, sent } = host({ ok: true, body: { saved: true } });
     expect(await made.leaveContact('maya@example.test', 'Reception, please')).toBe(true);
     expect(sent).toEqual([{ reach: { contact: 'maya@example.test', note: 'Reception, please' }, recoveryCode: 'k'.repeat(43) }]);
-    expect(await made.leaveContact('', '  ')).toBe(true);
-    // A field left blank is not sent, so it never replaces what the order has
-    expect(sent[1]).toEqual({ reach: {}, recoveryCode: 'k'.repeat(43) });
+    expect(made.savedWords()).toEqual({ contact: 'maya@example.test', note: 'Reception, please' });
+    made.destroy();
+  });
+
+  it('sends a field the buyer cleared as empty, and leaves out one that never had words', async () => {
+    const { made, sent } = host({ ok: true, body: { saved: true } });
     expect(await made.leaveContact(' ', 'Ring twice')).toBe(true);
-    expect(sent[2]).toEqual({ reach: { note: 'Ring twice' }, recoveryCode: 'k'.repeat(43) });
+    expect(sent[0]).toEqual({ reach: { note: 'Ring twice' }, recoveryCode: 'k'.repeat(43) });
+    expect(await made.leaveContact('+965 5000', 'Ring twice')).toBe(true);
+    expect(await made.leaveContact('', 'Ring twice')).toBe(true);
+    expect(sent[2]).toEqual({ reach: { contact: '', note: 'Ring twice' }, recoveryCode: 'k'.repeat(43) });
+    expect(await made.leaveContact('', '')).toBe(true);
+    expect(sent[3]).toEqual({ reach: { note: '' }, recoveryCode: 'k'.repeat(43) });
     made.destroy();
   });
 
