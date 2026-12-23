@@ -7,6 +7,7 @@ import { canManageBotMcpServers } from '@/lib/bot-permissions';
 import { managesConnection } from '@/lib/app-team-access';
 import { ensureFreshOAuthConfig } from '@/lib/mcp/oauth-refresh';
 import { testMcpConnection } from '@/lib/mcp/test-connection';
+import { testAddedApp } from '@/lib/added-apps/test-connection';
 import { corsHeaders } from '@/lib/cors';
 import { WITH_CONNECTION, effectiveServer } from '@/lib/app-connections';
 
@@ -134,6 +135,9 @@ export async function POST(
       : row.connection?.source === 'github'
       ? // A person's GitHub is answered by Orbit itself, with their own token (game #2041)
         await testGitHub(row.connection.id)
+      : row.connection?.source === 'universe'
+      ? // An App Universe pays for is answered by Orbit, with Universe's key (lib/added-apps)
+        await testAddedApp(row.connection.catalogKey)
       : reconnectReason
       ? {
           success: false as const,

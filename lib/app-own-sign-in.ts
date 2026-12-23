@@ -66,6 +66,46 @@ const isSecure = (address: string): boolean => new URL(address).protocol === 'ht
 /** Every request is made to the address that was checked, and no redirect is followed. */
 const fetcher: DiscoveryFetch = (url, init) => pinnedFetch(url, init);
 
+export type PreparedSignIn = { status: 'ok'; authConfig: string } | { status: 'insecure' } | { status: 'refused'; message: string };
+
+/**
+ * The sign-in setup of an App at an address: found at the address, with the client typed in or one registered there. Used for an App's own
+ * sign-in and for an App a super admin adds (lib/added-apps). The answer holds the client's secret: it is encrypted before it is kept.
+ */
+export async function prepareSignIn(name: string, serverUrl: string, input: { clientId: string; clientSecret: string; acceptInsecure: boolean }): Promise<PreparedSignIn> {
+  const refused = (message: string): PreparedSignIn => ({ status: 'refused', message });
+  let found;
+  try {
+    found = await findSignIn(serverUrl, fetcher);
+  } catch {
+    found = null;
+  }
+  if (!found) return refused(`We couldn’t find a sign-in at this address. Check it in ${name}’s help pages.`);
+  if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
+
+  let client: { clientId: string; clientSecret: string | null } | null = input.clientId ? { clientId: input.clientId, clientSecret: input.clientSecret || null } : null;
+  if (!client) {
+    const callbackUrl = getOAuthCallbackUrl();
+    if (!callbackUrl || validateOAuthCallbackUrl(callbackUrl)) return refused('Orbit’s own address isn’t set up for sign-ins, so nothing can be connected yet.');
+    client = await registerClient(serverUrl, found, callbackUrl, fetcher);
+  }
+  if (!client) return refused(`${name} needs a Client ID. Add it under Advanced.`);
+
+  const scopes = found.scopesSupported ?? [];
+  const authConfig = JSON.stringify({
+    clientId: client.clientId,
+    ...(client.clientSecret ? { clientSecret: client.clientSecret } : {}),
+    authorizeUrl: found.authorizeUrl,
+    tokenUrl: found.tokenUrl,
+    scopes: scopes.join(' '),
+    scopesSupported: found.scopesSupported,
+    ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
+  });
+  const setup = createMcpServerSchema.safeParse({ name, serverUrl, authType: 'oauth', authConfig });
+  if (!setup.success) return refused(`The sign-in ${name} described can’t be used. Check the address.`);
+  return { status: 'ok', authConfig };
+}
+
 export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> {
   const app = await resolveApp(input.key);
   if (!offered(app)) return { status: 'unknown_app' };
@@ -100,35 +140,10 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     return saved();
   }
 
-  let found;
-  try {
-    found = await findSignIn(serverUrl, fetcher);
-  } catch {
-    found = null;
-  }
-  if (!found) return refused(`We couldn’t find a sign-in at this address. Check it in ${app.name}’s help pages.`);
-  if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
-
-  let client: { clientId: string; clientSecret: string | null } | null = clientId ? { clientId, clientSecret: clientSecret || null } : null;
-  if (!client) {
-    const callbackUrl = getOAuthCallbackUrl();
-    if (!callbackUrl || validateOAuthCallbackUrl(callbackUrl)) return refused('Orbit’s own address isn’t set up for sign-ins, so nothing can be connected yet.');
-    client = await registerClient(serverUrl, found, callbackUrl, fetcher);
-  }
-  if (!client) return refused(`${app.name} needs a Client ID. Add it under Advanced.`);
-
-  const scopes = found.scopesSupported ?? [];
-  const authConfig = JSON.stringify({
-    clientId: client.clientId,
-    ...(client.clientSecret ? { clientSecret: client.clientSecret } : {}),
-    authorizeUrl: found.authorizeUrl,
-    tokenUrl: found.tokenUrl,
-    scopes: scopes.join(' '),
-    scopesSupported: found.scopesSupported,
-    ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
-  });
-  const setup = createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig });
-  if (!setup.success) return refused(`The sign-in ${app.name} described can’t be used. Check the address.`);
+  const prepared = await prepareSignIn(app.name, serverUrl, { clientId, clientSecret, acceptInsecure: !!input.acceptInsecure });
+  if (prepared.status === 'insecure') return { status: 'insecure' };
+  if (prepared.status === 'refused') return refused(prepared.message);
+  const { authConfig } = prepared;
 
   const data = { name: app.name, serverUrl, authType: 'oauth', authConfig: encryptApiKey(authConfig), enabled: true, ownSignIn: true };
   await prisma.appCatalogEntry.upsert({
@@ -166,7 +181,8 @@ async function takeSetupAsItIsNow(connection: AppConnection, entry: { serverUrl:
 /** Before a sign-in of a connection begins: one made with an App's own sign-in, while that is on, takes its address and setup as they are now. */
 export async function withSetupAsItIsNow(connection: AppConnection): Promise<AppConnection> {
   if (connection.source !== 'listed' || !connection.catalogKey) return connection;
-  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: connection.catalogKey, ownSignIn: true, enabled: true } });
+  // An App's own sign-in, and an App a super admin added that people sign in to (lib/added-apps): both follow the entry as it is now
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: connection.catalogKey, enabled: true, OR: [{ ownSignIn: true }, { access: 'signin' }] } });
   return entry ? takeSetupAsItIsNow(connection, entry) : connection;
 }
 

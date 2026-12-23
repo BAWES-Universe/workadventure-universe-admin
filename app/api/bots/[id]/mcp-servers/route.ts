@@ -13,6 +13,7 @@ import { createMcpServerSchema, unsendableIssueMessage } from '@/lib/mcp/server-
 import { WITH_CONNECTION, connectedState, effectiveServer } from '@/lib/app-connections';
 import { sharedJobsOf } from '@/lib/app-share';
 import { isReadyMade, ownCopyOf, ownGrantsOf } from '@/lib/app-same';
+import { giveAddedApps } from '@/lib/added-apps/give';
 
 export const runtime = 'nodejs';
 
@@ -80,6 +81,10 @@ export async function GET(
       }
     }
 
+    // Apps with Universe's key have nothing to connect: a person's Brick is given them as its Apps are read (lib/added-apps/give.ts). A
+    // failure here never hides the Apps the Brick already has
+    await giveAddedApps(botId).catch((error) => console.error('[AddedApps] Could not give a Brick its Apps:', error instanceof Error ? error.name : 'unknown'));
+
     // A grant on a person's connection (game #2001) is read together with it: the link, the way in and the sign-in lost
     // fields are the connection's, never copies on the row. A bot's own server is read as before.
     const servers = (
@@ -104,7 +109,7 @@ export async function GET(
     // A grant on someone else's connection (lent to this universe, or the universe's own) shows its manager the app's name and state,
     // never its address or headers: the address can carry a key, and the lender never agreed to show it to everyone who manages bots.
     // A ready-made app's address is the provider's and is never shown to a person. Only the bot server (admin token) is handed them.
-    const seesWay = (s: (typeof servers)[number]) => isAdminToken || !s.connection || (s.connection.ownerId === userId && s.connection.source !== 'ready_made');
+    const seesWay = (s: (typeof servers)[number]) => isAdminToken || !s.connection || (s.connection.ownerId === userId && s.connection.source !== 'ready_made' && s.connection.source !== 'universe');
     const lendOf = new Map(lends.map((lend) => [lend.connectionId, lend]));
     // A ready-made App this bot also has its own copy of (switched on) gives way to it (lib/app-same.ts): only read when there is one to ask about
     const ownGrants = servers.some((row) => isReadyMade(row.connection)) ? await ownGrantsOf(botId, (own) => connectedState(own).connected) : [];
@@ -174,7 +179,9 @@ export async function GET(
             connectionId: s.connectionId,
             // A ready-made app: the bot server never calls its link itself (it needs the provider key, which stays in Orbit), it goes through
             // POST /api/ready-made/link. False for every other server.
-            readyMade: s.connection?.source === 'ready_made' || s.connection?.source === 'github',
+            readyMade: s.connection?.source === 'ready_made' || s.connection?.source === 'github' || s.connection?.source === 'universe',
+            // An App Universe pays for may take minutes (a song, a video): the bot server says how long it will wait and waits that long
+            ...(s.connection?.source === 'universe' ? { takesWait: true } : {}),
             // On a ready-made App: the id of this bot's own copy of the same App, switched on (a link App's server id, or a key App's id as
             // GET .../key-apps gives it). When set, the bot server offers nothing of this ready-made App: the person's own account comes first and
             // is never paid for, counted or limited by Universe. Null when there is none, and on every other row.

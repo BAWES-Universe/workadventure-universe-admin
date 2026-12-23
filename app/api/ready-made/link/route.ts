@@ -6,6 +6,7 @@ import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { linkReadyMade } from '@/lib/app-adapter/ready-made';
 import { linkGitHub } from '@/lib/github/link';
+import { linkAddedApp } from '@/lib/added-apps/link';
 
 export const runtime = 'nodejs';
 
@@ -30,6 +31,8 @@ const bodySchema = z
      * call changes a workflow (the card then asks about it too) or may not run at all (lib/github/link.ts, WORKFLOW_CHECK_META_KEY).
      */
     check: z.literal(true).optional(),
+    /** An App Universe pays for only: how long the bot server waits for this answer, in milliseconds. A call is not left running past it. */
+    waitMs: z.number().int().min(1_000).max(600_000).optional(),
   })
   .strict();
 
@@ -38,14 +41,15 @@ const bodySchema = z
  * without the provider key, and that key never leaves Orbit: the bot server and the Brick never hold it, so every message goes
  * through here. Same checks as /api/ready-made/use (the use check first, their own signed-in app and Brick only); a tools/call is
  * counted like a use. Answers { status, contentType, sessionId, body } with what the link sent. 404 while the adapter is off.
- * A person's GitHub (game #2041) comes here too: Orbit answers it itself with the person's own token, adapter or not.
+ * A person's GitHub (game #2041) comes here too: Orbit answers it itself with the person's own token, adapter or not. So does an App a
+ * super admin added with Universe's key: Orbit runs it with that key and charges the person's credit when it worked.
  * Auth: BOT_SERVICE_TOKEN.
  */
 export async function POST(request: NextRequest) {
   return serviceRoute(request, 'sending to an app link', async () => {
     const body = await readBody(request, bodySchema);
     if (body.response) return body.response;
-    const { botId, serverId, requesterKey, forOwner, message, sessionId, callId, check } = body.data;
+    const { botId, serverId, requesterKey, forOwner, message, sessionId, callId, check, waitMs } = body.data;
     const verdict = await checkAppUse(botId, serverId, { requesterKey, forOwner });
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
     if (!verdict.allowed) return json(request, { allowed: false, reason: verdict.reason }, 403);
@@ -57,10 +61,16 @@ export async function POST(request: NextRequest) {
     const row = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { connectionId: true, connection: { select: { ownerId: true, source: true } } } });
     if (!row?.connectionId || !row.connection?.ownerId) return json(request, { allowed: false, reason: 'gone' }, 404);
     const github = row.connection.source === 'github';
+    // An App a super admin added with Universe's key (lib/added-apps): Orbit answers it itself, adapter or not
+    const added = row.connection.source === 'universe';
     if (check && (!github || message.method !== 'tools/call')) return refusedCheck();
-    if (!github && !adapterIsOn()) return json(request, { error: 'Not found' }, 404);
+    if (!github && !added && !adapterIsOn()) return json(request, { error: 'Not found' }, 404);
     const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null };
-    const outcome = github ? await linkGitHub({ ...linkInput, serverId, ...(check ? { check: true } : {}) }) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
+    const outcome = github
+      ? await linkGitHub({ ...linkInput, serverId, ...(check ? { check: true } : {}) })
+      : added
+        ? await linkAddedApp({ ...linkInput, ...(waitMs ? { waitMs } : {}), signal: request.signal })
+        : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {
       case 'done':
         return json(request, outcome.answer);

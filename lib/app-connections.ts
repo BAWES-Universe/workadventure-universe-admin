@@ -148,7 +148,9 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   // switched off stop it too
   const ownSignInApp = connection.source === 'listed' && !!connection.catalogKey && (await hasOwnSignIn(connection.catalogKey)) ? connection.catalogKey : null;
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
-  if (input.callId && (connection.source === 'ready_made' || ownSignInApp) && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+  if (input.callId && (connection.source === 'ready_made' || connection.source === 'universe' || ownSignInApp) && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+  // An App Universe pays for that a super admin removed (lib/added-apps): its entry is gone, and so is the way to it
+  if (connection.source === 'universe' && !connection.catalogKey) return refuse('gone');
   if (ownSignInApp && !(await resolveOnApp(ownSignInApp))) return refuse('off');
 
   // A room bot: through a lend of a person's app, or through its universe's own app
@@ -192,7 +194,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   // The person's own copy of this App works and is on for this Brick (lib/app-same.ts): it comes first, so the ready-made copy is as good as
   // off here and nothing is sent to it or paid for, whatever a bot server that does not read `ownCopyServerId` asks
   if (connection.source === 'ready_made' && ownCopyOf(await ownGrantsOf(botId, (own) => connectedState(own).connected), { key: connection.providerToolkit, name: connection.name })) return refuse('off');
-  const allowed: AppUseVerdict = { allowed: true, viaConnection: true, ...(connection.source === 'ready_made' || connection.source === 'github' ? { readyMade: true } : {}) };
+  const allowed: AppUseVerdict = { allowed: true, viaConnection: true, ...(connection.source === 'ready_made' || connection.source === 'github' || connection.source === 'universe' ? { readyMade: true } : {}) };
   if (input.forOwner === true) return allowed;
   const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
   if (asker && !asker.isGuest && asker.id === connection.ownerId) return allowed;
@@ -255,7 +257,7 @@ export const addConnectionSchema = createMcpServerSchema
 export const addLinkSchema = addConnectionSchema.safeExtend({ requestKey: z.string().trim().min(1, 'requestKey must not be empty').max(200, 'requestKey must be at most 200 characters').nullish() });
 
 /** A connection made from a person's own input is "link"; the list (lib/app-catalog.ts) adds `catalogKey` for its own. */
-type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null; connectKind?: 'none' | 'signIn' | 'key' | 'setup' | null };
+type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github' | 'universe'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null; connectKind?: 'none' | 'signIn' | 'key' | 'setup' | null };
 
 /** The person connects an app. The way in is stored encrypted and never read back by a screen. */
 export async function createConnection(ownerId: string, input: NewConnection, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<AppConnection> {

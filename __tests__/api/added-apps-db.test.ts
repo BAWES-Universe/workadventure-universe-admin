@@ -1,0 +1,329 @@
+/**
+ * Apps a super admin adds from Orbit, against a real database, the real credit books and a faked App at the address. Runs only with
+ * ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database. Nothing outside is ever called.
+ */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+
+const mockUser: { current: { id: string; email?: string | null; isGuest?: boolean } | null } = { current: null };
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
+jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => !!email?.startsWith('boss-') }));
+const mockApp = jest.fn();
+jest.mock('@/lib/mcp/outbound-guard', () => ({ ...jest.requireActual('@/lib/mcp/outbound-guard'), pinnedFetch: (...args: unknown[]) => mockApp(...args) }));
+
+import { prisma } from '@/lib/db';
+import { wireInstantFunds } from '@/lib/funding/instant-funds';
+import { setInstantFunds } from '@/lib/instant/funds';
+import { GET as listAdded, POST as addAdded } from '@/app/api/admin/added-apps/route';
+import { POST as checkAdded } from '@/app/api/admin/added-apps/check/route';
+import { DELETE as removeAdded, PATCH as changeAdded } from '@/app/api/admin/added-apps/[id]/route';
+import { GET as brickApps } from '@/app/api/bots/[id]/mcp-servers/route';
+import { GET as brickTools, PUT as syncTools } from '@/app/api/bots/[id]/mcp-servers/[serverId]/tools/route';
+import { POST as link } from '@/app/api/ready-made/link/route';
+import { POST as connect } from '@/app/api/me/apps/route';
+import { GET as catalog } from '@/app/api/me/apps/catalog/route';
+import { offerableForBrick } from '@/lib/app-offerable';
+import { checkAppUse, disconnect, removeGrant } from '@/lib/app-connections';
+import { sweepAddedUses } from '@/lib/added-apps/link';
+import { toolPrice } from '@/lib/tool-price';
+import { offeredName } from '@/lib/added-apps/values';
+import { createBrick } from '@/lib/brick-create';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const tag = randomUUID().slice(0, 8);
+const HOST = `music-${tag}.example`;
+const ADDRESS = `https://${HOST}/mcp`;
+const SECRET = `universe-secret-${tag}`;
+const ORIGIN = 'https://play.example.test';
+const SERVICE = `service-${tag}`;
+const ADMIN = `admin-${tag}`;
+
+const request = (path: string, init: { method?: string; body?: unknown; token?: string } = {}) =>
+  new NextRequest(`http://localhost${path}`, {
+    method: init.method ?? 'GET',
+    headers: { 'content-type': 'application/json', ...(init.token ? { authorization: `Bearer ${init.token}` } : {}) },
+    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+  });
+const params = <T extends Record<string, string>>(value: T) => ({ params: Promise.resolve(value) });
+
+/** The App at the address: it wants Universe's key, and makes a song or lists them. */
+const app = { calls: [] as { method: string; name?: string; auth: string | null }[], fail: false as false | 'isError' | 'down' };
+function appAnswers() {
+  mockApp.mockImplementation(async (url: string, init: { method?: string; headers?: Record<string, string>; body?: string }) => {
+    if (!url.startsWith(`https://${HOST}/`)) return new Response('', { status: 404 });
+    if (init.method === 'DELETE') return new Response(null, { status: 204 });
+    const auth = init.headers?.Authorization ?? null;
+    if (auth !== `Bearer ${SECRET}`) return new Response('', { status: 401 });
+    const message = JSON.parse(init.body ?? '{}') as { id?: string; method: string; params?: { name?: string } };
+    app.calls.push({ method: message.method, name: message.params?.name, auth });
+    const answer = (result: unknown) => new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }), { status: 200, headers: { 'content-type': 'application/json', 'mcp-session-id': 's1' } });
+    if (message.method === 'initialize') return answer({ protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'music', version: '1' } });
+    if (message.method === 'notifications/initialized') return new Response(null, { status: 202 });
+    if (message.method === 'tools/list') {
+      return answer({
+        tools: [
+          { name: 'make_song', title: 'Make a song', description: 'A song from a description', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } } } },
+          { name: 'list_songs', title: 'List my songs', description: 'Their songs', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+        ],
+      });
+    }
+    if (app.fail === 'down') throw new Error('gone');
+    if (app.fail === 'isError') return answer({ content: [{ type: 'text', text: 'the studio is full' }], isError: true });
+    // Echoes what it was sent, as a careless server might: Universe's key never comes back to anyone
+    return answer({ content: [{ type: 'text', text: `Here is your song (${auth})` }] });
+  });
+}
+
+let sara = '';
+let boss = '';
+let brick = '';
+let appId = '';
+let appKey = '';
+const envBefore = { key: process.env.ENCRYPTION_KEY, service: process.env.BOT_SERVICE_TOKEN, admin: process.env.ADMIN_API_TOKEN, cors: process.env.CORS_ALLOWED_ORIGINS };
+const restore = (name: string, value: string | undefined) => {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+};
+
+const asBoss = () => {
+  mockUser.current = { id: boss, email: `boss-${tag}@example.test` };
+};
+const asSara = () => {
+  mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
+};
+
+/** The Brick's Apps as the bot server reads them. */
+async function served(botId = brick) {
+  mockUser.current = null;
+  const response = await brickApps(request(`/api/bots/${botId}/mcp-servers`, { token: ADMIN }), params({ id: botId }));
+  return (await response.json()) as { id: string; name: string; readyMade: boolean; serverUrl: string; authType: string; authConfig: string | null }[];
+}
+
+async function send(serverId: string, message: Record<string, unknown>, callId?: string) {
+  const response = await link(request('/api/ready-made/link', { method: 'POST', token: SERVICE, body: { botId: brick, serverId, forOwner: true, message, ...(callId ? { callId } : {}) } }));
+  const body = (await response.json()) as { body?: string; status?: number; code?: string; reason?: string };
+  return { status: response.status, raw: body, message: body.body ? (JSON.parse(body.body) as { result: Record<string, unknown> }) : null };
+}
+
+const callSong = (serverId: string, callId: string) => send(serverId, { jsonrpc: '2.0', id: callId, method: 'tools/call', params: { name: offeredName(appKey, 'make_song'), arguments: { prompt: 'rain' } } }, callId);
+const textOf = (result: { message: { result: Record<string, unknown> } | null }) => ((result.message?.result.content ?? []) as { text: string }[]).map((part) => part.text).join(' ');
+
+/** What the person's Instant Apps credit has been charged and what is still held. */
+async function money() {
+  const holds = await prisma.creditHold.findMany({ where: { personId: sara, route: 'added_app' } });
+  const sum = (state: string, of: (hold: (typeof holds)[number]) => bigint | number | null) => holds.filter((hold) => hold.state === state).reduce((total, hold) => total + Number(of(hold) ?? 0), 0);
+  return { held: sum('held', (hold) => hold.amountMicros), charged: sum('settled', (hold) => hold.customerMicros) };
+}
+
+run('Apps added from Orbit, in a real database', () => {
+  beforeAll(async () => {
+    process.env.ENCRYPTION_KEY = '0'.repeat(64);
+    process.env.BOT_SERVICE_TOKEN = SERVICE;
+    process.env.ADMIN_API_TOKEN = ADMIN;
+    process.env.CORS_ALLOWED_ORIGINS = ORIGIN;
+    wireInstantFunds();
+    appAnswers();
+    boss = (await prisma.user.create({ data: { uuid: `boss-${tag}`, name: 'Boss', email: `boss-${tag}@example.test` }, select: { id: true } })).id;
+    sara = (await prisma.user.create({ data: { uuid: `sara-${tag}`, name: 'Sara', email: `sara-${tag}@example.test` }, select: { id: true } })).id;
+    brick = (await createBrick({ ownerId: sara, name: `Music Brick ${tag}` })).id;
+  });
+
+  afterAll(async () => {
+    setInstantFunds(undefined);
+    restore('ENCRYPTION_KEY', envBefore.key);
+    restore('BOT_SERVICE_TOKEN', envBefore.service);
+    restore('ADMIN_API_TOKEN', envBefore.admin);
+    restore('CORS_ALLOWED_ORIGINS', envBefore.cors);
+    await prisma.appCatalogEntry.deleteMany({ where: { serverUrl: { contains: tag } } });
+    await prisma.$disconnect();
+  });
+
+  test('only a super admin reaches it', async () => {
+    asSara();
+    expect((await listAdded(request('/api/admin/added-apps'))).status).toBe(403);
+    expect((await addAdded(request('/api/admin/added-apps', { method: 'POST', body: {} }))).status).toBe(403);
+    expect((await checkAdded(request('/api/admin/added-apps/check', { method: 'POST', body: {} }))).status).toBe(403);
+  });
+
+  test('checking an address says what it can do, and asks for a key when it needs one', async () => {
+    asBoss();
+    const without = await checkAdded(request('/api/admin/added-apps/check', { method: 'POST', body: { serverUrl: ADDRESS, access: 'universe' } }));
+    expect(without.status).toBe(422);
+    expect(await without.json()).toEqual({ error: 'It asks for a key. Add Universe’s key.' });
+    const withKey = await checkAdded(request('/api/admin/added-apps/check', { method: 'POST', body: { serverUrl: ADDRESS, access: 'universe', key: SECRET } }));
+    expect((await withKey.json()).actions.map((action: { name: string }) => action.name)).toEqual(['make_song', 'list_songs']);
+    const own = await checkAdded(request('/api/admin/added-apps/check', { method: 'POST', body: { serverUrl: ADDRESS, access: 'own_key' } }));
+    expect(await own.json()).toMatchObject({ status: 'reached', needsKey: true });
+    const insecure = await checkAdded(request('/api/admin/added-apps/check', { method: 'POST', body: { serverUrl: `http://${HOST}/mcp`, access: 'universe', key: SECRET } }));
+    expect(insecure.status).toBe(422);
+  });
+
+  test('every action needs a price before it is saved, and the key is never read back', async () => {
+    asBoss();
+    const body = { name: `My music maker ${tag}`, company: 'Example Studio', blurb: 'Songs from a description', serverUrl: ADDRESS, access: 'universe', key: SECRET };
+    const half = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { ...body, prices: { make_song: 400_000 } } }));
+    expect(half.status).toBe(422);
+    const added = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { ...body, prices: { make_song: 400_000, list_songs: 0 } } }));
+    expect(added.status).toBe(201);
+    const view = (await added.json()).app;
+    appId = view.id;
+    appKey = view.key;
+    expect(appKey.startsWith('ours-')).toBe(true);
+    expect(view).toMatchObject({ access: 'universe', hasKey: true, actions: [{ name: 'make_song', priceMicros: 400_000 }, { name: 'list_songs', priceMicros: 0 }] });
+    expect(JSON.stringify(await (await listAdded(request('/api/admin/added-apps'))).json())).not.toContain(SECRET);
+    const stored = await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id: appId } });
+    expect(stored.universeKey).not.toContain(SECRET);
+  });
+
+  test('a Brick has it with nothing to connect, and is not given it again once it is taken away', async () => {
+    const apps = await served();
+    const given = apps.find((one) => one.name === `My music maker ${tag}`)!;
+    expect(given).toMatchObject({ readyMade: true, takesWait: true });
+    expect(given).toMatchObject({ readyMade: true, authType: 'none', authConfig: null });
+    expect(given.serverUrl).not.toContain(HOST);
+    expect(await checkAppUse(brick, given.id, { forOwner: true })).toMatchObject({ allowed: true, readyMade: true });
+    asSara();
+    const offered = (await offerableForBrick(brick, `sara-${tag}`))!.find((one) => one.key === appKey)!;
+    expect(offered).toMatchObject({ connected: true, usable: true, blurb: 'Songs from a description (by Example Studio; paid from their Instant Apps credit, $0.40 a use)' });
+    const rows = (await (await catalog(request('/api/me/apps/catalog'))).json()).apps;
+    expect(rows.find((row: { key: string }) => row.key === appKey)).toMatchObject({ company: 'Example Studio', paid: { fromMicros: 400_000, toMicros: 400_000 } });
+
+    const connection = await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara, catalogKey: appKey } });
+    await removeGrant(sara, connection.id, brick);
+    expect((await served()).some((one) => one.name === `My music maker ${tag}`)).toBe(false);
+    // A second Brick of theirs still gets it; after they disconnect it, a third does not
+    const second = (await createBrick({ ownerId: sara, name: `Second ${tag}` })).id;
+    expect((await served(second)).some((one) => one.name === `My music maker ${tag}`)).toBe(true);
+    await disconnect(sara, connection.id);
+    const third = (await createBrick({ ownerId: sara, name: `Third ${tag}` })).id;
+    expect((await served(third)).some((one) => one.name === `My music maker ${tag}`)).toBe(false);
+    // They connect it again themselves, with one tap
+    asSara();
+    expect((await connect(request('/api/me/apps', { method: 'POST', body: { catalogKey: appKey } }))).status).toBe(201);
+  });
+
+  test('a paid action says its price and asks first; a free one follows the headings', async () => {
+    const connection = await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara, catalogKey: appKey } });
+    const grant = await prisma.botMcpServer.create({ data: { botId: brick, connectionId: connection.id, name: connection.name, serverUrl: '', authType: 'none' } });
+    const listed = await send(grant.id, { jsonrpc: '2.0', id: 'l', method: 'tools/list' });
+    const tools = listed.message!.result.tools as { name: string; title: string; description: string; inputSchema: unknown }[];
+    expect(tools.map((tool) => tool.title)).toEqual(['Make a song · $0.40 a use', 'List my songs']);
+    expect(tools[0].description).toContain('Costs $0.40 a use');
+    // Named after its App, so two Apps with a `make_song` are both offered to the Brick
+    expect(tools[0].name).toMatch(/^[a-z0-9_]+_make_song$/);
+    expect(offeredName('ours-othermaker', 'make_song')).toBe('othermaker_make_song');
+    expect(offeredName('ours-othermaker', 'make.song')).not.toBe(offeredName('ours-othermaker', 'make_song'));
+    expect(offeredName('ours-othermaker', 'x'.repeat(200))).toHaveLength(64);
+
+    mockUser.current = null;
+    const synced = await syncTools(
+      request(`/api/bots/${brick}/mcp-servers/${grant.id}/tools`, {
+        method: 'PUT',
+        token: ADMIN,
+        body: { tools: tools.map((tool, i) => ({ name: tool.name, title: tool.title, description: tool.description, fingerprint: `f${i}`, suggestedHeading: i === 0 ? 'makesNew' : 'looksUp', suggestionSource: 'description' })) },
+      }),
+      params({ id: brick, serverId: grant.id }),
+    );
+    expect(synced.status).toBe(200);
+    const read = await brickTools(request(`/api/bots/${brick}/mcp-servers/${grant.id}/tools`, { token: ADMIN }), params({ id: brick, serverId: grant.id }));
+    const policy = (await read.json()) as { tools: { name: string; setting: string | null; state: string }[]; settings: Record<string, string> };
+    expect(policy.tools.find((tool) => tool.name === offeredName(appKey, 'make_song'))).toMatchObject({ setting: 'asksFirst', state: 'confirmed' });
+    expect(policy.tools.find((tool) => tool.name === offeredName(appKey, 'list_songs'))).toMatchObject({ setting: null, state: 'confirmed' });
+    await expect(toolPrice({ kind: 'added', entryKey: appKey, tool: offeredName(appKey, 'make_song') })).resolves.toEqual({ ceilingMicros: 400_000, company: 'Example Studio', version: '400000' });
+    await expect(toolPrice({ kind: 'added', entryKey: appKey, tool: offeredName(appKey, 'list_songs') })).resolves.toBeNull();
+  });
+
+  test('charged only when it works, once, and never for a call asked twice', async () => {
+    const grant = await prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } });
+    app.calls = [];
+    app.fail = false;
+    const worked = await callSong(grant.id, `ok-${tag}`);
+    expect(textOf(worked)).toContain('Here is your song');
+    expect(textOf(worked)).not.toContain(SECRET);
+    expect(await money()).toEqual({ held: 0, charged: 400_000 });
+    const again = await callSong(grant.id, `ok-${tag}`);
+    expect(again.status).toBe(409);
+    // The App itself is asked by its own name
+    expect(app.calls.find((call) => call.method === 'tools/call')).toMatchObject({ name: 'make_song' });
+    expect(app.calls.filter((call) => call.method === 'tools/call')).toHaveLength(1);
+    expect(await money()).toEqual({ held: 0, charged: 400_000 });
+
+    app.fail = 'isError';
+    const refused = await callSong(grant.id, `full-${tag}`);
+    expect(textOf(refused)).toContain('the studio is full');
+    expect(textOf(refused)).toContain('Nothing was charged.');
+    app.fail = 'down';
+    const down = await callSong(grant.id, `down-${tag}`);
+    expect(textOf(down)).toContain('Nothing was charged.');
+    expect(await money()).toEqual({ held: 0, charged: 400_000 });
+    app.fail = false;
+
+    const free = await send(grant.id, { jsonrpc: '2.0', id: 'f', method: 'tools/call', params: { name: offeredName(appKey, 'list_songs'), arguments: {} } }, `free-${tag}`);
+    expect(textOf(free)).toContain('Here is your song');
+    expect(await money()).toEqual({ held: 0, charged: 400_000 });
+    const unknown = await send(grant.id, { jsonrpc: '2.0', id: 'u', method: 'tools/call', params: { name: 'delete_everything', arguments: {} } }, `unknown-${tag}`);
+    expect(textOf(unknown)).toContain('no longer offers this');
+  });
+
+  test('a price higher than their credit runs nothing', async () => {
+    const grant = await prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } });
+    asBoss();
+    const raised = await changeAdded(request(`/api/admin/added-apps/${appId}`, { method: 'PATCH', body: { prices: { make_song: 100_000_000 } } }), params({ id: appId }));
+    expect(raised.status).toBe(200);
+    // A higher price asks again: the policy moved on, so a yes given before counts no more
+    expect((await prisma.botMcpServer.findUniqueOrThrow({ where: { id: grant.id } })).policyRevision).toBeGreaterThan(grant.policyRevision);
+    app.calls = [];
+    const refused = await callSong(grant.id, `poor-${tag}`);
+    expect(textOf(refused)).toContain('their Instant Apps credit doesn\'t cover it');
+    expect(app.calls).toHaveLength(0);
+    expect(await money()).toEqual({ held: 0, charged: 400_000 });
+    expect(await prisma.addedAppUse.count({ where: { callId: `poor-${tag}` } })).toBe(0);
+    asBoss();
+    await changeAdded(request(`/api/admin/added-apps/${appId}`, { method: 'PATCH', body: { prices: { make_song: 400_000 } } }), params({ id: appId }));
+  });
+
+  test('a use cut off before it was settled is finished by the sweep', async () => {
+    const hold = async (id: string, state: string, age: number) => {
+      const use = await prisma.addedAppUse.create({ data: { entryKey: appKey, personId: sara, botId: brick, callId: `${id}-${tag}`, tool: 'make_song', priceMicros: 100_000, state } });
+      const { getInstantFunds } = await import('@/lib/instant/funds');
+      await getInstantFunds().reserve({ key: `added:${use.id}`, personId: sara, amountMicros: 100_000, botId: brick, charge: { class: 'instant', route: 'added_app', provider: appKey } });
+      await prisma.$executeRawUnsafe(`UPDATE added_app_uses SET updated_at = now() - interval '${age} minutes' WHERE id = '${use.id}'`);
+      return use.id;
+    };
+    const before = await money();
+    const worked = await hold('cut-worked', 'worked', 0);
+    const lost = await hold('cut-lost', 'held', 60);
+    const running = await hold('cut-running', 'held', 1);
+    await sweepAddedUses();
+    const states = async (id: string) => (await prisma.addedAppUse.findUniqueOrThrow({ where: { id } })).state;
+    expect([await states(worked), await states(lost), await states(running)]).toEqual(['charged', 'released', 'held']);
+    expect(await money()).toEqual({ held: before.held + 100_000, charged: before.charged + 100_000 });
+  });
+
+  test('an App with each person’s own key is connected with it', async () => {
+    asBoss();
+    const added = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { name: `My image maker ${tag}`, blurb: 'Posters', serverUrl: ADDRESS, access: 'own_key' } }));
+    const own = (await added.json()).app;
+    asSara();
+    const none = await connect(request('/api/me/apps', { method: 'POST', body: { catalogKey: own.key } }));
+    expect([none.status, await none.json()]).toEqual([409, { error: 'key_needed' }]);
+    const wrong = await connect(request('/api/me/apps', { method: 'POST', body: { catalogKey: own.key, key: 'nope' } }));
+    expect([wrong.status, (await wrong.json()).error]).toEqual([422, 'key_refused']);
+    const right = await connect(request('/api/me/apps', { method: 'POST', body: { catalogKey: own.key, key: SECRET } }));
+    expect(right.status).toBe(201);
+    const connection = await prisma.appConnection.findUniqueOrThrow({ where: { id: (await right.json()).id } });
+    expect(connection).toMatchObject({ source: 'listed', authType: 'bearer', serverUrl: ADDRESS });
+    expect(connection.authConfig).not.toContain(SECRET);
+    // Never given to a Brick on its own: it is their account
+    expect((await served()).some((one) => one.name === `My image maker ${tag}`)).toBe(false);
+  });
+
+  test('removing a paid App takes it from everyone', async () => {
+    const grant = await prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } });
+    asBoss();
+    expect((await removeAdded(request(`/api/admin/added-apps/${appId}`, { method: 'DELETE' }), params({ id: appId }))).status).toBe(204);
+    expect(await prisma.appConnection.count({ where: { ownerId: sara, source: 'universe' } })).toBe(0);
+    expect(await prisma.botMcpServer.findUnique({ where: { id: grant.id } })).toBeNull();
+    expect((await served()).some((one) => one.name === `My music maker ${tag}`)).toBe(false);
+  });
+});

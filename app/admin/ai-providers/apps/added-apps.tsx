@@ -1,0 +1,363 @@
+'use client';
+
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, ChevronDown } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { PickCard, Radio } from '@/components/ui/choice';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
+import { LoadError, SectionHeader, StatLine } from '../../components/ds';
+import styles from '../../components/ds/ds.module.css';
+import { addedWords as words } from '@/lib/added-apps/words';
+import type { AddedAccess } from '@/lib/added-apps/values';
+import type { AddedAppView, CheckedAction } from '@/lib/added-apps/admin';
+
+/** "Added by us": the Apps a super admin added from here, and the sheet that adds, changes and removes one (lib/added-apps). */
+
+/** `null` until the first read; `failed` when it could not be read. */
+export function useAddedApps() {
+  const [apps, setApps] = useState<AddedAppView[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const load = useCallback(async () => {
+    setFailed(false);
+    try {
+      const { authenticatedFetch } = await import('@/lib/client-auth');
+      const response = await authenticatedFetch('/api/admin/added-apps');
+      if (!response.ok) throw new Error('load');
+      const list = ((await response.json()) as { apps?: unknown }).apps;
+      // Anything but a list is a failed read, said as one: it never takes the rest of the page down
+      if (!Array.isArray(list)) throw new Error('load');
+      setApps(list as AddedAppView[]);
+    } catch {
+      setFailed(true);
+    }
+  }, []);
+  useEffect(() => {
+    load();
+  }, [load]);
+  return { apps, failed, load };
+}
+
+export function AddedAppsList({ apps, failed, retry, query, onEdit }: { apps: AddedAppView[] | null; failed: boolean; retry: () => void; query: string; onEdit: (app: AddedAppView) => void }) {
+  if (failed) return <LoadError label={words.label} retry={retry} />;
+  const q = query.trim().toLowerCase();
+  const shown = (apps ?? []).filter((app) => !q || [app.name, app.company, app.blurb].some((field) => field.toLowerCase().includes(q)));
+  if (shown.length === 0) return null;
+  return (
+    <section aria-labelledby="apps-added" className="min-w-0" data-testid="apps-added">
+      <SectionHeader id="apps-added" title={words.title} count={shown.length} />
+      <div className="grid min-w-0 gap-0.5">
+        {shown.map((app) => (
+          <button key={app.id} type="button" className={`${styles.row} text-left`} onClick={() => onEdit(app)} data-testid={`apps-added-row-${app.key}`}>
+            <div className={styles.rowText}>
+              <strong className="text-sm font-semibold leading-snug">{app.name}</strong>
+              <StatLine items={[app.blurb]} />
+              <StatLine items={[words.used(app.access, app.actions)]} />
+            </div>
+            <div className={styles.aside}>
+              <span className={styles.pill}>{words.edit}</span>
+            </div>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/** A price as typed ("0.40") in micros, or null when it is not an amount. Nothing typed is free. */
+function micros(typed: string): number | null {
+  const value = typed.trim();
+  if (!value) return 0;
+  if (!/^(\d{1,3}(\.\d{0,6})?|\.\d{1,6})$/.test(value)) return null;
+  const amount = Math.round(Number(value) * 1_000_000);
+  return amount <= 100_000_000 ? amount : null;
+}
+
+const asTyped = (value: number) => (value === 0 ? '0' : (value / 1_000_000).toFixed(6).replace(/0+$/, '').replace(/\.(\d)$/, '.$10').replace(/\.$/, ''));
+
+type Checked = { state: 'idle' } | { state: 'checking' } | { state: 'reached'; actions: CheckedAction[]; signIn: boolean; needsKey: boolean } | { state: 'refused'; message: string };
+
+/** What is at the address: asked a moment after the address, the way people use it or the key was last changed. */
+function useCheck(address: string, access: AddedAccess, key: string, id: string | null, skip: boolean): [Checked, () => void] {
+  const [checked, setChecked] = useState<Checked>({ state: 'idle' });
+  const [again, setAgain] = useState(0);
+  const latest = useRef(0);
+  useEffect(() => {
+    const mine = ++latest.current;
+    const serverUrl = address.trim();
+    if (skip || !/^https:\/\/[^\s/]+\.[^\s/]+/i.test(serverUrl)) {
+      setChecked({ state: 'idle' });
+      return;
+    }
+    setChecked({ state: 'checking' });
+    const timer = setTimeout(async () => {
+      let next: Checked = { state: 'refused', message: words.checkFailed };
+      try {
+        const { authenticatedFetch } = await import('@/lib/client-auth');
+        const response = await authenticatedFetch('/api/admin/added-apps/check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serverUrl, access, ...(access === 'universe' && key.trim() ? { key: key.trim() } : {}), ...(id ? { id } : {}) }),
+        });
+        const body = (await response.json().catch(() => null)) as { error?: string; actions?: CheckedAction[]; signIn?: boolean; needsKey?: boolean } | null;
+        if (response.ok && body?.actions) next = { state: 'reached', actions: body.actions, signIn: !!body.signIn, needsKey: !!body.needsKey };
+        else if (body?.error) next = { state: 'refused', message: body.error };
+      } catch {
+        // Said as a check that failed
+      }
+      if (mine === latest.current) setChecked(next);
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [address, access, key, id, skip, again]);
+  return [checked, () => setAgain((n) => n + 1)];
+}
+
+const ACCESS: AddedAccess[] = ['signin', 'own_key', 'universe'];
+
+/** The sheet: `app` is null to add one. */
+export function AddedAppSheet({ open, app, onClose, onSaved }: { open: boolean; app: AddedAppView | null; onClose: () => void; onSaved: () => Promise<unknown> }) {
+  return (
+    <Sheet open={open} onOpenChange={(next) => !next && onClose()}>
+      <SheetContent
+        side="bottom"
+        className="max-h-[92dvh] overflow-y-auto"
+        data-testid="apps-added-sheet"
+        // Opening an App to change it lands on the sheet, not on its address, where the next key typed would replace it
+        onOpenAutoFocus={(event) => {
+          if (!app) return;
+          event.preventDefault();
+          (event.target as HTMLElement).focus();
+        }}
+      >
+        {open && <Form key={app?.id ?? 'new'} app={app} onClose={onClose} onSaved={onSaved} />}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: () => void; onSaved: () => Promise<unknown> }) {
+  const [serverUrl, setServerUrl] = useState(app?.serverUrl ?? '');
+  const [name, setName] = useState(app?.name ?? '');
+  const [company, setCompany] = useState(app?.company ?? '');
+  const [blurb, setBlurb] = useState(app?.blurb ?? '');
+  const [access, setAccess] = useState<AddedAccess>(app && app.access !== 'none' ? app.access : 'signin');
+  const [key, setKey] = useState('');
+  const [clientId, setClientId] = useState('');
+  const [clientSecret, setClientSecret] = useState('');
+  const [advanced, setAdvanced] = useState(false);
+  const [prices, setPrices] = useState<Record<string, string>>(() => Object.fromEntries((app?.actions ?? []).map((action) => [action.name, asTyped(action.priceMicros)])));
+  const [saving, setSaving] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const moved = !!app && serverUrl.trim() !== app.serverUrl;
+  const newKey = !!key.trim();
+  // Editing without touching the address or the key asks nothing of the App: its words and prices can be changed while it is down
+  const [recheck, setRecheck] = useState(false);
+  const skip = !!app && !moved && !newKey && !recheck;
+  const [checked, checkAgain] = useCheck(serverUrl, access, key, app?.id ?? null, skip);
+
+  const actions: { name: string; title: string }[] = access !== 'universe' ? [] : checked.state === 'reached' ? checked.actions : skip ? (app?.actions ?? []) : [];
+  const priced = actions.map((action) => [action.name, micros(prices[action.name] ?? '0')] as const);
+  const badPrice = priced.some(([, price]) => price === null);
+  const reached = skip || checked.state === 'reached';
+  const ready = !!name.trim() && !!blurb.trim() && !!serverUrl.trim() && reached && !badPrice && (access !== 'universe' || actions.length > 0);
+
+  const send = async (path: string, init: RequestInit): Promise<boolean> => {
+    const { authenticatedFetch } = await import('@/lib/client-auth');
+    const response = await authenticatedFetch(path, init);
+    if (response.ok) return true;
+    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+    setError(body?.error ?? words.saveFailed);
+    return false;
+  };
+
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const set = Object.fromEntries(priced.map(([action, price]) => [action, price ?? 0]));
+      const shared = {
+        name: name.trim(),
+        company: company.trim(),
+        blurb: blurb.trim(),
+        serverUrl: serverUrl.trim(),
+        ...(access === 'universe' ? { ...(newKey ? { key: key.trim() } : {}), prices: set } : {}),
+        ...(access === 'signin' && clientId.trim() ? { clientId: clientId.trim(), clientSecret: clientSecret.trim() || undefined } : {}),
+      };
+      const done = await send(app ? `/api/admin/added-apps/${app.id}` : '/api/admin/added-apps', {
+        method: app ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(app ? { ...shared, ...(recheck ? { recheck: true } : {}) } : { ...shared, access }),
+      });
+      if (done) {
+        await onSaved();
+        onClose();
+      }
+    } catch {
+      setError(words.saveFailed);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!app) return;
+    setSaving(true);
+    setError(null);
+    try {
+      if (await send(`/api/admin/added-apps/${app.id}`, { method: 'DELETE' })) {
+        await onSaved();
+        onClose();
+      }
+    } catch {
+      setError(words.saveFailed);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const field = (id: string, label: string, value: string, set: (next: string) => void, more: React.ComponentProps<typeof Input> = {}) => (
+    <div className="grid gap-1.5">
+      <Label htmlFor={id}>{label}</Label>
+      <Input id={id} data-testid={id} autoComplete="off" className="h-11" value={value} onChange={(event) => set(event.target.value)} {...more} />
+    </div>
+  );
+
+  return (
+    <div className="grid gap-4 pb-2">
+      <div className="grid gap-1">
+        <SheetTitle className="text-2xl font-bold">{app ? app.name : words.add}</SheetTitle>
+        <SheetDescription>{words.everyone}</SheetDescription>
+      </div>
+
+      <div className="grid gap-1.5">
+        {/* An address reads left to right in every language */}
+        {field('apps-added-address', words.address, serverUrl, setServerUrl, { type: 'url', dir: 'ltr', placeholder: 'https://' })}
+        <p className="text-xs text-muted-foreground" role="status" data-testid="apps-added-checked">
+          {checked.state === 'checking' && words.checking}
+          {checked.state === 'reached' && (
+            <span className="inline-flex items-center gap-1">
+              <Check size={14} aria-hidden="true" />
+              {words.reached(access, checked)}
+            </span>
+          )}
+          {checked.state === 'refused' && <span className="text-destructive">{checked.message}</span>}
+        </p>
+        {checked.state === 'refused' && (
+          <button type="button" className="min-h-11 justify-self-start text-sm font-semibold text-primary" onClick={checkAgain}>
+            {words.checkAgain}
+          </button>
+        )}
+        {app?.access === 'universe' && skip && (
+          <button type="button" className="min-h-11 justify-self-start text-sm font-semibold text-primary" onClick={() => setRecheck(true)} data-testid="apps-added-recheck">
+            {words.recheck}
+          </button>
+        )}
+      </div>
+
+      {field('apps-added-name', words.name, name, setName, { maxLength: 60 })}
+      {field('apps-added-company', words.company, company, setCompany, { maxLength: 120 })}
+      {field('apps-added-blurb', words.blurb, blurb, setBlurb, { maxLength: 200 })}
+
+      <div className="grid gap-2" role="radiogroup" aria-label={words.how}>
+        <h3 className="text-sm font-semibold">{words.how}</h3>
+        {ACCESS.map((way) => (
+          <PickCard
+            key={way}
+            role="radio"
+            picked={access === way}
+            indicator={<Radio checked={access === way} />}
+            title={words.ways[way]}
+            description={way === 'universe' ? words.nothingToConnect : undefined}
+            disabled={!!app && access !== way}
+            onClick={() => !app && setAccess(way)}
+            data-testid={`apps-added-way-${way}`}
+          />
+        ))}
+        {app && <p className="text-xs text-muted-foreground">{words.wayFixed}</p>}
+      </div>
+
+      {access === 'signin' && (
+        <div className="grid gap-3">
+          <button type="button" className="flex min-h-11 items-center gap-2 text-start text-sm" aria-expanded={advanced} onClick={() => setAdvanced((now) => !now)}>
+            <ChevronDown size={16} aria-hidden="true" className={advanced ? '' : '-rotate-90 rtl:rotate-90'} />
+            <span className="font-semibold">{words.advanced}</span>
+            <span className="text-xs text-muted-foreground">{words.advancedLine}</span>
+          </button>
+          {advanced && (
+            <>
+              {field('apps-added-client-id', words.clientId, clientId, setClientId)}
+              {field('apps-added-client-secret', words.clientSecret, clientSecret, setClientSecret, { type: 'password' })}
+            </>
+          )}
+        </div>
+      )}
+
+      {access === 'universe' && (
+        <div className="grid gap-3 rounded-2xl border bg-card p-3" data-testid="apps-added-universe">
+          <div className="grid gap-1.5">
+            {field('apps-added-key', words.key, key, setKey, { type: 'password', dir: 'ltr', autoComplete: 'new-password', placeholder: app?.hasKey ? words.keySaved : undefined })}
+            <p className="text-xs text-muted-foreground">{words.keyLine}</p>
+          </div>
+          <div className="grid gap-2">
+            <h3 className="text-sm font-semibold">{words.price}</h3>
+            {actions.map((action) => (
+              <div key={action.name} className="flex items-center justify-between gap-3">
+                <Label htmlFor={`price-${action.name}`} className="min-w-0 flex-1 break-words font-normal">
+                  {action.title}
+                </Label>
+                <div className="relative w-32 flex-none" dir="ltr">
+                  <span aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">
+                    $
+                  </span>
+                  <Input
+                    id={`price-${action.name}`}
+                    data-testid={`apps-added-price-${action.name}`}
+                    inputMode="decimal"
+                    className="h-11 pl-7"
+                    aria-invalid={micros(prices[action.name] ?? '0') === null}
+                    value={prices[action.name] ?? '0'}
+                    onChange={(event) => setPrices((now) => ({ ...now, [action.name]: event.target.value }))}
+                  />
+                </div>
+              </div>
+            ))}
+            {actions.length === 0 && <p className="text-xs text-muted-foreground">{words.priceAfter}</p>}
+            {badPrice && (
+              <p role="alert" className="text-xs text-destructive">
+                {words.badPrice}
+              </p>
+            )}
+          </div>
+          <p className="text-xs leading-relaxed text-muted-foreground">{words.priceLine}</p>
+        </div>
+      )}
+
+      {error && (
+        <p role="alert" className="text-sm text-destructive" data-testid="apps-added-error">
+          {error}
+        </p>
+      )}
+      {removing && app && (
+        <p role="alert" className="text-sm text-destructive" data-testid="apps-added-remove-line">
+          {app.access === 'universe' ? words.removePaid(app.name) : words.removeOwn(app.name)}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {app && (
+          <Button variant="ghost" className="me-auto h-11" onClick={() => (removing ? remove() : setRemoving(true))} disabled={saving} data-testid="apps-added-remove">
+            {removing ? words.removeYes : words.remove}
+          </Button>
+        )}
+        <Button variant="outline" className="h-11" onClick={onClose} disabled={saving}>
+          {words.cancel}
+        </Button>
+        <Button className="h-11" onClick={save} disabled={saving || !ready} data-testid="apps-added-save">
+          {words.save}
+        </Button>
+      </div>
+    </div>
+  );
+}

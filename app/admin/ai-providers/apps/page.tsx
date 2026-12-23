@@ -15,6 +15,9 @@ import { GITHUB_APP_KEY, askedLine, byRouteLine, costLine, costTotalLabel, costT
 import type { AppRow, DemandReport } from '@/lib/app-demand';
 import type { AppRouteName } from '@/lib/app-routes';
 import { OwnSignInFields, useOwnSignIn } from './own-sign-in';
+import { AddedAppSheet, AddedAppsList, useAddedApps } from './added-apps';
+import { addedWords } from '@/lib/added-apps/words';
+import type { AddedAppView } from '@/lib/added-apps/admin';
 
 const RANGES = [7, 30, 90];
 
@@ -90,6 +93,10 @@ export default function AppsDemandPage() {
     load();
   }, [load]);
 
+  // The Apps added from here, and the sheet that adds one (null) or changes one
+  const added = useAddedApps();
+  const [adding, setAdding] = useState<{ app: AddedAppView | null } | null>(null);
+
   // Search over every App, used or not. Only the latest answer shows
   const [query, setQuery] = useState('');
   const [found, setFound] = useState<{ q: string; apps: AppRow[] | null } | null>(null);
@@ -141,6 +148,9 @@ export default function AppsDemandPage() {
         }
         actions={
           <>
+            <Button className="h-11" onClick={() => setAdding({ app: null })} data-testid="apps-add">
+              {addedWords.add}
+            </Button>
             <Button asChild variant="outline" className="h-11">
               <Link href="/admin/ai-providers/apps-asked" data-testid="apps-asked-link">Asked for</Link>
             </Button>
@@ -167,12 +177,14 @@ export default function AppsDemandPage() {
               {costTotalNote(report.totals.cost)}
             </p>
           )}
+          <div className="relative">
+            <Search size={16} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" className="h-11 ps-9" aria-label={findWords.label} placeholder={findWords.placeholder} value={query} onChange={(event) => setQuery(event.target.value)} data-testid="apps-find" />
+          </div>
+          <AddedAppsList apps={added.apps} failed={added.failed} retry={added.load} query={query} onEdit={(app) => setAdding({ app })} />
+
           <section aria-labelledby="apps-used" className="min-w-0" data-testid="apps-used">
             <SectionHeader id="apps-used" title={q ? findWords.found : 'Most used, by cost to us'} count={q ? results?.length : report.apps.length} />
-            <div className="relative mb-2">
-              <Search size={16} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-              <Input type="search" className="h-11 ps-9" aria-label={findWords.label} placeholder={findWords.placeholder} value={query} onChange={(event) => setQuery(event.target.value)} data-testid="apps-find" />
-            </div>
             <div className="grid min-w-0 gap-0.5">
               {shownApps.map((row) => (
                 <button key={row.key} type="button" className={`${styles.row} text-left`} onClick={() => setOpen(row.key)} data-testid={`apps-row-${row.key}`}>
@@ -221,6 +233,8 @@ export default function AppsDemandPage() {
           </section>
         </>
       )}
+
+      <AddedAppSheet open={adding !== null} app={adding?.app ?? null} onClose={() => setAdding(null)} onSaved={added.load} />
 
       <Sheet open={app !== null} onOpenChange={(next) => !next && setOpen(null)}>
         <SheetContent side="bottom" className="max-h-[92dvh] overflow-y-auto" data-testid="apps-sheet">

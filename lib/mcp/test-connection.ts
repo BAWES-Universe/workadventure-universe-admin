@@ -124,7 +124,7 @@ const isWebPage = (contentType: string | null, text?: string): boolean => /text\
  * notification the server sends first is not mistaken for it. An event stream is read as it arrives and closed once the answer is
  * in, so a server that keeps the stream open after answering does not hold the test until it times out.
  */
-async function parseMcpResponseBody(response: Response, expectedId: string): Promise<Record<string, unknown>> {
+export async function parseMcpResponseBody(response: Response, expectedId: string, maxBytes: number = MAX_STREAM_BYTES): Promise<Record<string, unknown>> {
   const contentType = response.headers.get('content-type') || '';
 
   if (contentType.includes('text/event-stream') && response.body) {
@@ -141,7 +141,7 @@ async function parseMcpResponseBody(response: Response, expectedId: string): Pro
         if (value) {
           read += value.byteLength;
           // The limit is kept before a chunk is decoded or split: a chunk that crosses it is not read at all
-          if (read > MAX_STREAM_BYTES) break;
+          if (read > maxBytes) break;
           piece = decoder.decode(value, { stream: true });
         }
         if (done) piece += decoder.decode();
@@ -174,8 +174,8 @@ async function parseMcpResponseBody(response: Response, expectedId: string): Pro
   }
 
   // Read through the byte limit, not in full: an answer larger than it is refused, not parsed
-  const text = await readBodyWithLimit(response, MAX_STREAM_BYTES + 1);
-  if (Buffer.byteLength(text) > MAX_STREAM_BYTES) throw new Error('The answer of the app is larger than this check reads');
+  const text = await readBodyWithLimit(response, maxBytes + 1);
+  if (Buffer.byteLength(text) > maxBytes) throw new Error('The answer of the app is larger than this check reads');
   // An event stream sent without its content type
   if (text.trimStart().startsWith('event:') || text.trimStart().startsWith('data:')) {
     for (const frame of normalizeNewlines(text).split('\n\n')) {
@@ -201,7 +201,7 @@ async function parseMcpResponseBody(response: Response, expectedId: string): Pro
 /** The credentials this test sends: the sign-in and the values of the custom headers. Whatever an app sends back is cleaned of them before anything is read from it, kept or cut. */
 type Secrets = readonly string[];
 
-function withoutSecrets(text: string, secrets: Secrets): string {
+export function withoutSecrets(text: string, secrets: Secrets): string {
   let out = text;
   // A secret with a quote, a backslash or a slash is written differently inside a JSON answer (\" \\ \/), so those spellings go too
   const spellings = new Set<string>();

@@ -6,7 +6,11 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 /** "Apps: use and demand" (spec "Paying for Apps", sections 21 and 22), in the words of the approved mock. */
 
 const fetchMock = jest.fn();
-jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
+/** The Apps a super admin added are read apart from the page's own numbers, so they are answered apart. */
+let mockAdded: unknown[] = [];
+jest.mock('@/lib/client-auth', () => ({
+  authenticatedFetch: (...args: unknown[]) => (args[0] === '/api/admin/added-apps' ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ apps: mockAdded }) }) : fetchMock(...args)),
+}));
 const replace = jest.fn();
 jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
 jest.mock('next/link', () => ({ __esModule: true, default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => <a href={href} {...rest}>{children}</a> }));
@@ -56,6 +60,7 @@ const answer = (data: DemandReport | number = report()) =>
   fetchMock.mockImplementation(() => (typeof data === 'number' ? Promise.resolve({ ok: false, status: data, json: () => Promise.resolve({}) }) : Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) })));
 
 beforeEach(() => {
+  mockAdded = [];
   fetchMock.mockReset();
   replace.mockReset();
 });
@@ -456,5 +461,33 @@ describe('Apps: search, and an App’s own sign-in', () => {
       fireEvent.click(screen.getByTestId('apps-route-save'));
     });
     expect(puts()[1]).toEqual(['/api/admin/apps-sign-in/calendly', { on: true, serverUrl: 'http://mcp.calendly.example/mcp', acceptInsecure: true }]);
+  });
+});
+
+describe('Added by us', () => {
+  const added = (over: Record<string, unknown> = {}) => ({
+    id: 'a1',
+    key: 'ours-examplesongs',
+    name: 'Example songs',
+    company: 'Example Studio',
+    blurb: 'Songs from a description',
+    serverUrl: 'https://songs.example/mcp',
+    access: 'universe',
+    hasKey: true,
+    actions: [{ name: 'make_song', title: 'Make a song', description: null, priceMicros: 400_000 }],
+    ...over,
+  });
+
+  it('lists the added Apps with how each is used, and opens the sheet to add or change one', async () => {
+    mockAdded = [added(), added({ id: 'a2', key: 'ours-pictures', name: 'Pictures', blurb: 'Images', access: 'own_key', actions: [] })];
+    answer();
+    render(<AppsDemandPage />);
+    const list = await screen.findByTestId('apps-added');
+    expect(within(list).getByText('Universe’s key · paid per use')).toBeInTheDocument();
+    expect(within(list).getByText('Each person’s own key')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('apps-added-row-ours-examplesongs'));
+    const sheet = await screen.findByTestId('apps-added-sheet');
+    expect(within(sheet).getByDisplayValue('Example songs')).toBeInTheDocument();
+    expect(within(sheet).getByDisplayValue('0.40')).toBeInTheDocument();
   });
 });

@@ -2212,10 +2212,53 @@ model AppCatalogEntry {
   // An App of the directory's own sign-in, chosen on the super admin's Apps page (lib/app-own-sign-in.ts): its key is the App's, it is
   // reached from the App's own page (never listed under "Connect another"), and `enabled` says whether new sign-ins use it
   ownSignIn   Boolean  @default(false) @map("own_sign_in")
+  // An App a super admin added on the Apps page (lib/added-apps): how people use it. `signin`: they sign in on its page; `own_key`: they add
+  // their own key; `universe`: Universe's key, paid per use from the person's Instant Apps credit. Null for every other entry.
+  access      String?  @db.VarChar(12)
+  // Who makes it, shown with the price
+  company     String?  @db.VarChar(120)
+  // Universe's own key for a `universe` App, encrypted. It never leaves Orbit and is never read back by a screen.
+  universeKey String?  @map("universe_key") @db.Text
+  // What a `universe` App can do and what each use costs the person: [{ name, title, description, priceMicros }]. An action that is not
+  // here has no price and is never offered or run.
+  actions     Json?
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   @@map("app_catalog_entries")
+}
+
+/// One use of an App Universe pays for (lib/added-apps/link.ts): the record that a call was asked (a call id never runs twice) and of the
+/// credit held for it. Kept after the App or the connection is gone.
+model AddedAppUse {
+  id           String    @id @default(uuid())
+  entryKey     String    @map("entry_key") @db.VarChar(60)
+  personId     String    @map("person_id")
+  botId        String    @map("bot_id")
+  callId       String    @map("call_id") @db.VarChar(200)
+  tool         String    @db.VarChar(255)
+  priceMicros  Int       @map("price_micros")
+  // holding: the credit is being held. held: the call is out. worked: it worked and the charge is not yet in the books. charged, released, free: done
+  state        String    @db.VarChar(12)
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  @@unique([botId, callId])
+  @@index([state, updatedAt])
+  @@map("added_app_uses")
+}
+
+/// A Brick that was given an App with Universe's key (lib/added-apps/give.ts): there is nothing to connect, so it is given once. The row
+/// stays when the person takes the App away, so it is never given back to them on its own.
+model AddedAppGiven {
+  entryKey  String   @map("entry_key") @db.VarChar(60)
+  botId     String   @map("bot_id")
+  personId  String   @map("person_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([entryKey, botId])
+  @@index([entryKey, personId])
+  @@map("added_app_given")
 }
 
 // One tool of a bot's MCP server (#738): what the server says it is, what we suggest it does, and what a person with
