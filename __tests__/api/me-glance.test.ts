@@ -10,6 +10,9 @@ jest.mock('@/lib/db', () => ({
     appConnection: { count: jest.fn() },
     botsAiProvider: { count: jest.fn() },
     userPreference: { findMany: jest.fn() },
+    room: { findFirst: jest.fn() },
+    membershipInvitation: { findFirst: jest.fn() },
+    favorite: { findFirst: jest.fn() },
   },
 }));
 
@@ -24,6 +27,9 @@ beforeEach(() => {
   (prisma.appConnection.count as jest.Mock).mockImplementation(counted(3, 1));
   (prisma.botsAiProvider.count as jest.Mock).mockImplementation(counted(2, 0));
   (prisma.userPreference.findMany as jest.Mock).mockResolvedValue([{ key: 'people.shareRoom', value: 'friends' }]);
+  (prisma.room.findFirst as jest.Mock).mockResolvedValue({ id: 'room-1' });
+  (prisma.membershipInvitation.findFirst as jest.Mock).mockResolvedValue(null);
+  (prisma.favorite.findFirst as jest.Mock).mockResolvedValue(null);
 });
 
 describe('/api/me/glance', () => {
@@ -35,7 +41,9 @@ describe('/api/me/glance', () => {
       apps: { connected: 3, signedOut: 1 },
       aiKeys: { saved: 2, stopped: 0 },
       shareRoom: 'friends',
+      firstSteps: { room: true, invite: false, star: false },
     });
+    expect(prisma.room.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { world: { universe: { ownerId: 'user-a' } } } }));
     expect(prisma.world.count).toHaveBeenCalledWith({ where: { roomAccesses: { some: { userId: 'user-a' } } } });
     for (const mock of [prisma.appConnection.count, prisma.botsAiProvider.count] as unknown as jest.Mock[]) {
       for (const [{ where }] of mock.mock.calls) expect(where.ownerId).toBe('user-a');
@@ -45,6 +53,16 @@ describe('/api/me/glance', () => {
   it('reads the two old switches of someone who never chose who sees their room', async () => {
     (prisma.userPreference.findMany as jest.Mock).mockResolvedValue([{ key: 'people.hideLocation', value: true }]);
     expect((await (await GET(request())).json()).shareRoom).toBe('nobody');
+  });
+
+  it('takes a link they sent for an invitation, and says nothing of steps they hid', async () => {
+    (prisma.userPreference.findMany as jest.Mock).mockResolvedValue([{ key: 'guidance.dismissed.firstInvite', value: { hidden: true } }]);
+    expect((await (await GET(request())).json()).firstSteps).toEqual({ room: true, invite: true, star: false });
+    (prisma.userPreference.findMany as jest.Mock).mockResolvedValue([{ key: 'guidance.dismissed.getStarted', value: { hidden: true } }]);
+    expect((await (await GET(request())).json()).firstSteps).toBeNull();
+    // Shown again in Orbit
+    (prisma.userPreference.findMany as jest.Mock).mockResolvedValue([{ key: 'guidance.dismissed.getStarted', value: { hidden: false } }]);
+    expect((await (await GET(request())).json()).firstSteps).not.toBeNull();
   });
 
   it('wants someone signed in, and the right origin', async () => {

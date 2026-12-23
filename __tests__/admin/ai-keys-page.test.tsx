@@ -832,3 +832,43 @@ describe('A key whose model refuses requests (8 Dec)', () => {
     expect(screen.getByText('Use Universe AI for Second')).toBeTruthy();
   });
 });
+
+describe('A new key in place of a saved one', () => {
+  const patches = () => fetchMock.mock.calls.filter(([, init]) => init?.method === 'PATCH');
+
+  it('opens from the game at once for the key it names, once, and says it is saved', async () => {
+    window.history.replaceState(null, '', '/admin/you/ai-keys?replace=key-2');
+    answer([lmStudio, { ...deepseek, status: 'down', downSince: '2026-12-23T12:40:00.000Z', downReason: 'rejected' }]);
+    render(<AiKeysPage />);
+    const dialog = await screen.findByRole('dialog', { name: 'New key for My DeepSeek' });
+    expect(window.location.search).toBe('');
+    expect(within(dialog).getByText('Takes the place of the one that ends in 4f2a.')).toBeTruthy();
+    const field = within(dialog).getByLabelText('API key');
+    expect(field.getAttribute('type')).toBe('password');
+    fireEvent.change(field, { target: { value: '  sk-new-key-0000 ' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(patches()).toHaveLength(1));
+    expect(patches()[0][0]).toBe('/api/me/ai-keys/key-2');
+    expect(patches()[0][1].body).toBe(JSON.stringify({ apiKey: 'sk-new-key-0000' }));
+    await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith(expect.objectContaining({ description: 'My DeepSeek uses the new key' })));
+  });
+
+  it('keeps what was typed when the provider refuses it, and says why', async () => {
+    answer([deepseek]);
+    render(<AiKeysPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Replace key' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New key for My DeepSeek' });
+    fetchMock.mockImplementation(() => Promise.resolve({ ok: false, status: 400, json: () => Promise.resolve({ error: 'DeepSeek didn’t accept that key.' }) }));
+    fireEvent.change(within(dialog).getByLabelText('API key'), { target: { value: 'sk-wrong' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    expect((await within(dialog).findByRole('alert')).textContent).toBe('DeepSeek didn’t accept that key.');
+    expect((within(dialog).getByLabelText('API key') as HTMLInputElement).value).toBe('sk-wrong');
+  });
+
+  it('is not offered for an own server that asks for no key', async () => {
+    answer([lmStudio]);
+    render(<AiKeysPage />);
+    await screen.findByText('LM Studio · qwen3-8b · lm.example.com');
+    expect(screen.queryByRole('button', { name: 'Replace key' })).toBeNull();
+  });
+});

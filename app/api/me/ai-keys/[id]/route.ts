@@ -4,7 +4,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { moveBotsOffKey } from '@/lib/ai-key-lend';
 import { clearDownNotice, isIfDown } from '@/lib/ai-key-health';
-import { allowKeyAttempt } from '@/lib/ai-key-models';
+import { KEY_CHARACTERS, KEY_LOOKS_WRONG, allowKeyAttempt } from '@/lib/ai-key-models';
 import { editSavedKey } from '@/lib/ai-key-edit';
 import { forgetKeyModels } from '@/lib/ai-key-model-list';
 import { checkReplyLimits, readReplyLimits, replyLimitsProblem } from '@/lib/bot-limit-values';
@@ -22,7 +22,7 @@ export async function OPTIONS(request: NextRequest) {
 }
 
 /**
- * PATCH /api/me/ai-keys/:id { name?, ifDown?, address?, model?, limits? } - change a key you own (#374).
+ * PATCH /api/me/ai-keys/:id { name?, ifDown?, address?, model?, apiKey?, limits? } - change a key you own (#374).
  *   - `name`: what the key is called (1 to 60 characters). Only the name changes: the key keeps its id, so its lends and
  *     the bots on it stay, and nobody is told (#633).
  *   - `ifDown` ("universe-ai" | "stop"): what the bots on this key do while it is down.
@@ -31,6 +31,8 @@ export async function OPTIONS(request: NextRequest) {
  *   - `address` / `model`: where an own-computer key points, or which model it uses. The new address and model are
  *     checked first (model list, then one tiny chat reply), and nothing is saved unless they answer. The key keeps its
  *     id, so it stays lent and its bots stay on it. A key that was Down and answers is Working again.
+ *   - `apiKey`: a new key in place of one its provider stopped accepting, checked and kept the same way. It is stored
+ *     encrypted and never sent back.
  * Only its owner can; anyone else, and a server provider, gets "not found".
  */
 export async function PATCH(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -45,8 +47,10 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     return respond(request, { error: 'Invalid JSON body' }, 400);
   }
   if (typeof body !== 'object' || body === null || Array.isArray(body)) return respond(request, { error: 'Expected an object' }, 400);
-  const input = body as { name?: unknown; ifDown?: unknown; address?: unknown; model?: unknown; limits?: unknown };
-  const changesWhere = input.address !== undefined || input.model !== undefined;
+  const input = body as { name?: unknown; ifDown?: unknown; address?: unknown; model?: unknown; apiKey?: unknown; limits?: unknown };
+  const changesWhere = input.address !== undefined || input.model !== undefined || input.apiKey !== undefined;
+  const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+  if (input.apiKey !== undefined && !KEY_CHARACTERS.test(apiKey)) return respond(request, { error: KEY_LOOKS_WRONG }, 400);
   if (input.ifDown !== undefined && !isIfDown(input.ifDown)) return respond(request, { error: 'ifDown must be "universe-ai" or "stop"' }, 400);
   if (input.ifDown === undefined && input.name === undefined && !changesWhere && input.limits === undefined) return respond(request, { error: 'ifDown must be "universe-ai" or "stop"' }, 400);
   let name: string | undefined;
@@ -72,7 +76,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     }
     if (changesWhere) {
       if (!allowKeyAttempt(user.id)) return respond(request, { error: 'Too many tries. Wait a minute and try again.' }, 429);
-      const edited = await editSavedKey(user.id, id, input);
+      const edited = await editSavedKey(user.id, id, { address: input.address, model: input.model, apiKey });
       if (!edited.ok) return respond(request, { error: edited.message, ...(edited.code ? { code: edited.code } : {}) }, edited.status);
     }
     if (isIfDown(input.ifDown) || name !== undefined) {

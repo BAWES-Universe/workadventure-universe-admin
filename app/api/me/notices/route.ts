@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
+import { noticeFixes } from '@/lib/notice-fixes';
 import { openNotices } from '@/lib/notices';
 import { dropOrphanedToolSignInNotices } from '@/lib/tool-signin';
 
@@ -12,7 +13,7 @@ export async function OPTIONS(request: NextRequest) {
   return respond(request, {}, request.headers.get('origin') && meOriginAllowed(request) ? 204 : 403);
 }
 
-/** GET /api/me/notices - what Orbit has told the caller that they have not dismissed, newest first. */
+/** GET /api/me/notices - what Orbit has told the caller that they have not dismissed, newest first, with what the game needs to fix it. */
 export async function GET(request: NextRequest) {
   if (!meOriginAllowed(request)) return respond(request, { error: 'Origin not allowed' }, 403);
   const user = await getSessionUser(request);
@@ -20,6 +21,7 @@ export async function GET(request: NextRequest) {
   try {
     await dropOrphanedToolSignInNotices(user.id);
     const notices = await openNotices(user.id);
+    const fixes = await noticeFixes(user.id, notices);
     return respond(request, {
       notices: notices.map((notice) => ({
         id: notice.id,
@@ -29,6 +31,7 @@ export async function GET(request: NextRequest) {
         badge: notice.badge,
         href: notice.href,
         data: notice.data,
+        fix: fixes.get(notice.id) ?? null,
         createdAt: notice.createdAt.toISOString(),
       })),
     });

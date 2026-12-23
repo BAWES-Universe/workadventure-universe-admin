@@ -17,7 +17,7 @@ jest.mock('@/lib/db', () => {
   return { prisma };
 });
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
-jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn((value: string) => value.replace('enc:', '')) }));
+jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn((value: string) => value.replace('enc:', '')), encryptApiKey: jest.fn((value: string) => `enc:${value}`) }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
 jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), markWorking: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({
@@ -51,6 +51,54 @@ beforeEach(() => {
   db.bot.findMany.mockResolvedValue([]);
   (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['qwen3-8b', 'llama-3.1-8b'], facts: {} });
   (probeChat as jest.Mock).mockResolvedValue({ ok: true });
+});
+
+describe('a new key in place of the saved one', () => {
+  const NEW = 'sk-brand-new-key-9z9z';
+  beforeEach(() => {
+    db.botsAiProvider.findFirst.mockResolvedValue({ ...openai, downSince: new Date('2026-12-23T12:40:00Z') });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini'], facts: {} });
+  });
+
+  it('is checked itself, stored encrypted in the same row, and the key works again', async () => {
+    const response = await patch('key-2', { apiKey: `  ${NEW} ` });
+    expect(response.status).toBe(200);
+    expect(JSON.stringify(await response.json())).not.toContain('9z9z');
+    for (const probe of [probeModels, probeChat] as jest.Mock[]) {
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(probe).toHaveBeenCalledWith(expect.objectContaining({ apiKey: NEW, address: 'https://api.openai.com/v1' }));
+    }
+    const saved = db.botsAiProvider.updateMany.mock.calls[0][0];
+    expect(saved.where).toMatchObject({ providerId: 'key-2', ownerId: 'maker' });
+    expect(saved.data).toMatchObject({ apiKeyEncrypted: `enc:${NEW}`, apiKeyLast4: '9z9z', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini' });
+    expect(markWorking).toHaveBeenCalledWith({ providerId: 'key-2', ownerId: 'maker' });
+  });
+
+  it('keeps the old one when the provider refuses the new one', async () => {
+    (probeModels as jest.Mock).mockResolvedValue({ ok: false, reason: 'rejected', message: 'OpenAI didn’t accept that key.' });
+    const response = await patch('key-2', { apiKey: NEW });
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toBe('OpenAI didn’t accept that key.');
+    expect(db.botsAiProvider.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each(['', '   ', 'two words', 42, 'ключ'])('refuses what no key looks like: %p', async (apiKey) => {
+    expect((await patch('key-2', { apiKey })).status).toBe(400);
+    expect(probeModels).not.toHaveBeenCalled();
+  });
+
+  it('leaves the saved key alone when something else changes', async () => {
+    await patch('key-2', { model: 'gpt-4o-mini' });
+    expect(probeChat).toHaveBeenCalledWith(expect.objectContaining({ apiKey: 'sk-secret' }));
+    expect(db.botsAiProvider.updateMany.mock.calls[0][0].data).not.toHaveProperty('apiKeyEncrypted');
+  });
+
+  it('is only for its owner, and not to be tried without end', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue(null);
+    expect((await patch('key-2', { apiKey: NEW })).status).toBe(404);
+    (allowKeyAttempt as jest.Mock).mockReturnValue(false);
+    expect((await patch('key-2', { apiKey: NEW })).status).toBe(429);
+  });
 });
 
 describe('a key whose provider has no model list (#456)', () => {
