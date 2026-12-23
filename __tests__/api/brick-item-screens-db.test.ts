@@ -17,6 +17,7 @@ import { ensureDefaultBrick } from '@/lib/brick-default';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { makeBrick } from '@/lib/brick-make';
 import { claimDueRuns, createItem, finishRun, markDelivered, markTold, type NewItemInput } from '@/lib/brick-items';
+import { POST as told } from '@/app/api/bricks/items/runs/[runId]/told/route';
 import { GET as listAll } from '@/app/api/bricks/items/route';
 import { GET as listOne } from '@/app/api/bricks/[id]/items/route';
 import { GET as readOne, PATCH as tap } from '@/app/api/bricks/[id]/items/[itemId]/route';
@@ -164,6 +165,25 @@ run('goals and tasks screens, in a real database', () => {
     // What the check last said is still the message it sent, not the one about the failure
     expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: page.runs[1].runId } })).deliveredEventId).toBeNull();
     expect((await did(req(`/api/bricks/${eli.brickId}/did?before=soon`), idParams(eli.brickId))).status).toBe(400);
+  });
+
+  it('keeps that a failure was told when the bot server names no message, refuses a wrong name, and keeps the words of a message whose run was dropped', async () => {
+    const nada = await person('nada');
+    const watch = await set(nada, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+    const [one] = (await claimDueRuns(at(HOUR + 60_000))).filter((run) => run.itemId === watch.id);
+    await finishRun(one.runId, { state: 'failed', error: 'The site did not answer', attempt: one.attempt }, at(HOUR + 120_000));
+    const [two] = (await claimDueRuns(at(2 * HOUR + 180_000))).filter((run) => run.itemId === watch.id);
+    await markDelivered(two.runId, '$sent:example.test', at(2 * HOUR + 200_000), { outcome: 'spoke', result: 'It is 90 now', headline: 'Told you the price' });
+    await prisma.brickItemRun.update({ where: { id: two.runId }, data: { state: 'dropped' } });
+    process.env.BOT_SERVICE_TOKEN = 'test-bot-token';
+    const tell = (body?: unknown) =>
+      told(new NextRequest(`http://localhost/api/bricks/items/runs/${one.runId}/told`, { method: 'POST', headers: { authorization: 'Bearer test-bot-token', 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }), { params: Promise.resolve({ runId: one.runId }) });
+    expect((await tell({ eventId: 7 })).status).toBe(400);
+    expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: one.runId } })).toldAt).toBeNull();
+    expect((await tell()).status).toBe(200);
+    signedInAs(nada.id);
+    const page = await (await did(req(`/api/bricks/${nada.brickId}/did`), idParams(nada.brickId))).json();
+    expect(page.runs.map((row: { headline: string | null; eventId: string | null; told: boolean }) => [row.headline, row.eventId, row.told])).toEqual([['Told you the price', '$sent:example.test', false], [null, null, true]]);
   });
 
   it('gives what a goal found when it asks its owner, and only once the question went out', async () => {

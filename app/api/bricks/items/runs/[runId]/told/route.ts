@@ -18,7 +18,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const { runId } = await params;
     // A bot server from before the message was named sends no body, or an empty one
     const body = toldSchema.safeParse(await request.json().catch(() => ({})));
-    const answer = await markTold(runId, body.success ? body.data.eventId : undefined);
+    // A body that names the message wrongly is refused before anything is marked, so it can be sent again with the link
+    if (!body.success) return NextResponse.json({ error: 'Invalid body' }, { status: 400 });
+    const answer = await markTold(runId, body.data.eventId);
     if (!answer.ok) return NextResponse.json({ error: answer.error }, { status: answer.status });
     return NextResponse.json({ told: answer.told });
   } catch (error) {

@@ -70,7 +70,7 @@ export interface DidRun {
   outcome: 'quiet' | 'spoke' | 'waiting' | null;
   /** The result in a line, or why it failed. */
   result: string | null;
-  /** What the run's message was, in a few words; empty when it sent none, and for runs from before this was kept. */
+  /** What the run's message was, in a few words; empty when it sent none or gave none, and for runs from before this was kept. */
   headline: string | null;
   error: string | null;
   late: boolean;
@@ -126,7 +126,7 @@ export async function didByBrick(ownerId: string, brickId: string, before?: { at
       late: run.late,
       fresh: run.fresh,
       eventId: run.toldEventId ?? run.deliveredEventId,
-      told: run.toldEventId !== null,
+      told: run.toldAt !== null,
       manual: run.manual,
     })),
     next: rows.length > PAGE ? `${page[page.length - 1].claimedAt.toISOString()}|${page[page.length - 1].id}` : null,
