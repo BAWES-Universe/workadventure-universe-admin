@@ -2,7 +2,7 @@ import { clearOwnerCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { botStands, purgedUnderLock } from '@/lib/brick-purge-lock';
-import { apartIdOf, currentIdOf, earlierIdOf, isSetAsideId, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, unverifiedGuestId, type BotServerAsker } from '@/lib/player-id';
+import { apartIdOf, apartPrefixOf, currentIdOf, earlierIdOf, isSetAsideId, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, unverifiedGuestId, type BotServerAsker } from '@/lib/player-id';
 import { memoryItemsOf, withoutForgotten, withoutItems, MEMORY_ITEM_KINDS, type ForgottenKey, type MemoryItem, type MemoryItemKind } from '@/lib/bot-memory-items';
 
 /**
@@ -131,7 +131,8 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     await lockPeople(tx, botId, people);
     // Where another account has one of these addresses now, the chat is theirs: a former account's row under it is moved aside first
     // and keeps its things. Where nobody has it, the chat is the former account's own, opened before the address changed
-    await setApartFormers(tx, botId, [...(await accountAddressesFor(people.filter(isMadeFromEmail), tx)).keys()], owner);
+    const held = await accountAddressesFor(people.filter(isMadeFromEmail), tx);
+    await setApartFormers(tx, botId, [...held.keys()], owner);
     // Taken once the lock is held: a Forget that waited for another one is not older than it
     const now = at ?? new Date();
     // Rows kept as history lose the thing too: those of the account this Forget is for
@@ -141,6 +142,15 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     // A person's own Forget never rewrites a row that names another account
     const mine: Prisma.BotsMemoryWhereInput = owner ? { AND: [{ OR: [{ userId: null }, { userId: owner }] }] } : {};
     const fresh = await tx.botsMemory.findMany({ where: { botId, ...theirs, ...mine }, select: { id: true, userUuid: true, memories: true } });
+    // Nobody holds the address and a save from the older chat moved the former account's row off it a moment ago: the thing goes there too
+    const movedOff = new Map<number, string>();
+    for (const userUuid of people) {
+      if (held.has(userUuid)) continue;
+      for (const row of await rowsMovedOff(tx, botId, userUuid, owner)) {
+        fresh.push(row);
+        movedOff.set(row.id, userUuid);
+      }
+    }
     // With a time (a late report), a thing said after the Forget stays in the rows too; without one, every match goes
     const asked = new Map<string, Map<string, Date>>();
     for (const userUuid of people) {
@@ -161,7 +171,7 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
       }
     }
     for (const row of fresh) {
-      await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutItems(row.memories, ids, at ? asked.get(currentIdOf(row.userUuid)) : undefined).data ?? Prisma.DbNull) as Prisma.InputJsonValue } });
+      await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutItems(row.memories, ids, at ? asked.get(movedOff.get(row.id) ?? currentIdOf(row.userUuid)) : undefined).data ?? Prisma.DbNull) as Prisma.InputJsonValue } });
     }
   });
 }
@@ -388,6 +398,18 @@ async function historyRows(tx: MemoryTx, botId: string, userUuid: string, accoun
   const named = await tx.botsMemory.findMany({ where: { botId, userUuid: { startsWith: prefix }, userId: { not: null } }, select: { userId: true }, distinct: ['userId'] });
   if (!named?.length) return rows(null);
   return rows((await accountOfSaved(tx, botId, userUuid)) ?? (named.length === 1 ? named[0].userId : null));
+}
+
+/**
+ * The rows of a former account set aside from a saved id, only where they name one account (and it is `owner`'s, for a
+ * person's own Forget): with two, there is no telling whose older chat this is.
+ */
+async function rowsMovedOff(tx: MemoryTx, botId: string, userUuid: string, owner?: string) {
+  const prefix = apartPrefixOf(userUuid);
+  if (!prefix) return [];
+  const rows = await tx.botsMemory.findMany({ where: { botId, userUuid: { startsWith: prefix }, userId: { not: null } }, select: { id: true, userUuid: true, userId: true, memories: true } });
+  const accounts = new Set(rows?.map((row) => row.userId));
+  return accounts.size === 1 && (!owner || accounts.has(owner)) ? rows : [];
 }
 
 /** Whose a saved id is now: the account the row under it names, or else the account that holds its address. */
