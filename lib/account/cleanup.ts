@@ -8,6 +8,7 @@ import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
 import { revokeAtApp } from '@/lib/mcp/revoke';
 import { accountStore } from '@/lib/account/file-store';
 import { postHogIngestHost } from '@/lib/artifact-analytics/events';
+import { askChat, type ChatTask } from '@/lib/account/chat';
 
 /**
  * What an erased account leaves outside Orbit's database: sign-ins to take back at Apps, the person at PostHog, the list of
@@ -19,7 +20,8 @@ export type Cleanup =
   | { kind: 'github-signin'; payload: { authConfig: string } }
   | { kind: 'app-account'; payload: { providerAccountId: string } }
   | { kind: 'posthog'; payload: { distinctIds: string[] } }
-  | { kind: 'erased-list'; payload: { messages: string } };
+  | { kind: 'erased-list'; payload: { messages: string } }
+  | { kind: 'chat-account'; payload: ChatTask };
 
 const MINUTE = 60_000;
 const LONGEST_WAIT = 24 * 60 * MINUTE;
@@ -48,8 +50,20 @@ async function erasePostHog(distinctIds: string[]): Promise<void> {
   if (!response.ok) throw new Error(`PostHog answered ${response.status}`);
 }
 
-/** Throws when it has to be tried again. Returns when it is done, or when there is nothing anyone could do there. */
-async function run(code: string, task: Cleanup): Promise<void> {
+/** Whether the row that asked for a step is still wanted: "Keep my account" takes it back. */
+const stillAsked = async (id: string): Promise<boolean> => (await prisma.accountCleanup.count({ where: { id } })) > 0;
+
+/**
+ * Throws when it has to be tried again. Returns when it is done, or when there is nothing anyone could do there; 'working'
+ * when it was started and takes a while.
+ */
+async function run(id: string, code: string, task: Cleanup): Promise<'working' | void> {
+  if (task.kind === 'chat-account') {
+    if ((await askChat(task.payload)) === 'working') return 'working';
+    // They kept the account while the lock was on its way
+    if (task.payload.action === 'lock' && !(await stillAsked(id))) await askChat({ ...task.payload, action: 'unlock' });
+    return;
+  }
   if (task.kind === 'app-signin') {
     const config = parseOAuthConfig(decryptApiKey(task.payload.authConfig)) as { revocationUrl?: unknown; accessToken?: string; refreshToken?: string } | null;
     // An App that named no way to take a sign-in back: there is nothing to call
@@ -74,8 +88,9 @@ async function run(code: string, task: Cleanup): Promise<void> {
   await accountStore().noteErased(code, task.payload.messages);
 }
 
-export async function runCleanups(now: Date = new Date(), batch = 50): Promise<{ done: number; failed: number }> {
-  const rows = await prisma.accountCleanup.findMany({ where: { doneAt: null, nextTryAt: { lte: now } }, orderBy: { nextTryAt: 'asc' }, take: batch });
+/** `only`: one account's steps of one kind, for what should not wait for the next pass. */
+export async function runCleanups(now: Date = new Date(), batch = 50, only?: { code: string; kind: Cleanup['kind'] }): Promise<{ done: number; failed: number }> {
+  const rows = await prisma.accountCleanup.findMany({ where: { doneAt: null, nextTryAt: { lte: now }, ...only }, orderBy: { nextTryAt: 'asc' }, take: batch });
   let done = 0;
   let failed = 0;
   for (const row of rows) {
@@ -84,7 +99,11 @@ export async function runCleanups(now: Date = new Date(), batch = 50): Promise<{
     const claimed = await prisma.accountCleanup.updateMany({ where: { id: row.id, nextTryAt: row.nextTryAt, doneAt: null }, data: { nextTryAt: new Date(now.getTime() + wait), attempts: { increment: 1 } } });
     if (claimed.count !== 1) continue;
     try {
-      await run(row.code, { kind: row.kind, payload: row.payload } as Cleanup);
+      if ((await run(row.id, row.code, { kind: row.kind, payload: row.payload } as Cleanup)) === 'working') {
+        // Not a failure: asked again in a minute, and the waits do not grow
+        await prisma.accountCleanup.updateMany({ where: { id: row.id }, data: { nextTryAt: new Date(now.getTime() + MINUTE), attempts: row.attempts, lastError: null } });
+        continue;
+      }
       // Nothing of the person is kept once it is done: the whole row goes
       await prisma.accountCleanup.deleteMany({ where: { id: row.id } });
       done += 1;

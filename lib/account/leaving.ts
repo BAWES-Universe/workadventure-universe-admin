@@ -1,8 +1,11 @@
 import * as Sentry from '@sentry/nextjs';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { sharedBricksToHandOn } from '@/lib/brick-people';
 import { stopComputerWork, stopJobFor } from '@/lib/computer';
+import { queueCleanups, runCleanups } from '@/lib/account/cleanup';
+import { accountCode } from '@/lib/account/ids';
 
 /**
  * Asking for an account to be deleted, and taking it back (Orbit #509). From the request until the day it is erased the person
@@ -92,12 +95,14 @@ export async function requestDeletion(userId: string, messages: MessageChoice, n
 
     const dueAt = new Date(now.getTime() + accountUndoDays * DAY_MS);
     await tx.accountDeletion.create({ data: { userId, messages, requestedAt: now, dueAt, paused: paused as unknown as object } });
+    await askForChat(tx, userId, 'lock', now);
     // Every open page ends at once; signing in again shows "Keep my account"
     await tx.user.update({ where: { id: userId }, data: { sessionsEndedAt: now } });
     return { ok: true, dueAt, bricks: paused.bricks };
   }, { timeout: 30_000 });
   if (!outcome.ok) return outcome;
   if (outcome.bricks) await stopComputers(userId, outcome.bricks, now);
+  await chatNow(userId, now);
   return { ok: true, dueAt: outcome.dueAt };
 }
 
@@ -113,9 +118,28 @@ async function stopComputers(userId: string, brickIds: string[], now: Date): Pro
   }
 }
 
+/** Writes down what the chat account is to do, in place of anything still waiting for it. */
+async function askForChat(tx: Prisma.TransactionClient, userId: string, action: 'lock' | 'unlock', now: Date): Promise<void> {
+  const user = await tx.user.findUnique({ where: { id: userId }, select: { uuid: true, email: true, matrixChatId: true } });
+  if (!user) return;
+  const code = accountCode(userId);
+  await tx.accountCleanup.deleteMany({ where: { code, kind: 'chat-account' } });
+  await queueCleanups(tx, code, [{ kind: 'chat-account', payload: { action, subject: user.uuid, email: user.email, chatId: user.matrixChatId } }], now);
+}
+
+/** Chat should not wait for the next pass. Never fails the request: what is left is tried again. */
+async function chatNow(userId: string, now: Date): Promise<void> {
+  try {
+    await runCleanups(now, 1, { code: accountCode(userId), kind: 'chat-account' });
+  } catch (error) {
+    Sentry.captureException(error, { tags: { area: 'account', step: 'chat' } });
+    console.error('[Account] Could not reach the chat account:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 /** "Keep my account". False when there is nothing to take back, or its days are over. */
 export async function keepAccount(userId: string, now: Date = new Date()): Promise<boolean> {
-  return prisma.$transaction(async (tx) => {
+  const kept = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${userId} FOR UPDATE`;
     const deletion = await tx.accountDeletion.findUnique({ where: { userId } });
     if (!deletion || deletion.status !== 'waiting' || deletion.dueAt <= now) return false;
@@ -127,6 +151,9 @@ export async function keepAccount(userId: string, now: Date = new Date()): Promi
     await tx.brickItem.updateMany({ where: { id: { in: paused.checks }, ownerId: userId, state: 'paused', pausedBy: 'leaving' }, data: { state: 'on', pausedBy: null } });
     await tx.appPageJob.updateMany({ where: { id: { in: paused.pages }, ownerId: userId }, data: { status: 'active', stoppedAt: null } });
     await tx.accountDeletion.delete({ where: { userId } });
+    await askForChat(tx, userId, 'unlock', now);
     return true;
   });
+  if (kept) await chatNow(userId, now);
+  return kept;
 }

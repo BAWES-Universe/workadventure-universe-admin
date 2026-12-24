@@ -206,7 +206,10 @@ run('a person’s data file and account deletion', () => {
     useAccountStore(memory);
     process.env.POSTHOG_PERSONAL_API_KEY = 'test-key';
     process.env.POSTHOG_PROJECT_ID = '1';
-    global.fetch = jest.fn(async () => new Response('{}', { status: 202 })) as unknown as typeof fetch;
+    process.env.PLAY_URL = 'https://play.test';
+    process.env.ADMIN_API_TOKEN = 'admin-token';
+    // PostHog accepts; the game has closed the chat account
+    global.fetch = jest.fn(async (url: URL | string) => (String(url).endsWith('/chat-account') ? Response.json({ state: 'done' }) : new Response('{}', { status: 202 }))) as unknown as typeof fetch;
   });
   beforeEach(() => files.clear());
   afterAll(async () => {
@@ -620,6 +623,61 @@ run('a person’s data file and account deletion', () => {
     expect(await act({ userId: asked.leaver.id, brickId: asked.brick.id, handTo: asked.other.uuid })).toEqual([200, { handedOn: false, asked: `Omar ${asked.tag}` }]);
     expect(await erasedNext(asked.leaver.id)).toBe('held');
     await prisma.accountDeletion.delete({ where: { userId: asked.leaver.id } });
+  });
+
+  /** What the game was asked to do with chat accounts, answering `state` each time. */
+  function game(state: 'done' | 'working' = 'done') {
+    process.env.PLAY_URL = 'https://play.test';
+    process.env.ADMIN_API_TOKEN = 'admin-token';
+    const asked: Record<string, unknown>[] = [];
+    const calls = global.fetch as unknown as jest.Mock;
+    calls.mockImplementation(async (url: URL | string, init?: RequestInit) => {
+      if (!String(url).endsWith('/chat-account')) return new Response('{}', { status: 202 });
+      asked.push(JSON.parse(init!.body as string));
+      return Response.json({ state });
+    });
+    return asked;
+  }
+  const askedFor = (asked: Record<string, unknown>[], subject: string) => asked.filter((one) => one.subject === subject);
+  const chatRows = (userId: string) => prisma.accountCleanup.findMany({ where: { code: accountCode(userId), kind: 'chat-account' } });
+
+  it('locks the chat account at once, and unlocks it with "Keep my account"', async () => {
+    const s = await seed();
+    const asked = game();
+    await requestDeletion(s.leaver.id, 'keep');
+    await keepAccount(s.leaver.id);
+    const who = { subject: s.leaver.uuid, email: s.email, chatId: s.chat };
+    expect(askedFor(asked, s.leaver.uuid)).toEqual([{ action: 'lock', ...who }, { action: 'unlock', ...who }]);
+    expect(await chatRows(s.leaver.id)).toEqual([]);
+  });
+
+  it('keeps the unlock to try again when the game cannot be reached, and it stands in for the lock', async () => {
+    const s = await seed();
+    delete process.env.PLAY_URL;
+    await requestDeletion(s.leaver.id, 'keep');
+    expect((await chatRows(s.leaver.id)).map((row) => (row.payload as { action: string }).action)).toEqual(['lock']);
+    await keepAccount(s.leaver.id);
+    const [row, ...more] = await chatRows(s.leaver.id);
+    expect(more).toEqual([]);
+    expect(row.payload).toMatchObject({ action: 'unlock' });
+    expect(row.lastError).toContain('chat_not_set_up');
+    await prisma.accountCleanup.deleteMany({ where: { id: row.id } });
+  });
+
+  it.each(['keep', 'erase'] as const)('closes the chat account at the end, as chosen (%s), and waits while the game works', async (messages) => {
+    const s = await seed();
+    let asked = game('working');
+    await requestDeletion(s.leaver.id, messages, longAgo());
+    await prisma.accountCleanup.deleteMany({ where: { code: accountCode(s.leaver.id) } });
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    await runCleanups();
+    expect(askedFor(asked, s.leaver.uuid).at(-1)).toMatchObject({ action: messages, subject: s.leaver.uuid, email: s.email, chatId: s.chat, createdBefore: expect.any(Number) });
+    const [row] = await chatRows(s.leaver.id);
+    expect([row.attempts, row.lastError]).toEqual([0, null]);
+    asked = game('done');
+    await runCleanups(new Date(Date.now() + 2 * 60_000));
+    expect(askedFor(asked, s.leaver.uuid).at(-1)).toMatchObject({ action: messages });
+    expect(await chatRows(s.leaver.id)).toEqual([]);
   });
 
   it('never leaves a data file unlisted when two asks overlap', async () => {

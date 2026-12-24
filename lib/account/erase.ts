@@ -89,7 +89,7 @@ async function run(userId: string, now: Date): Promise<Erased> {
     await prisma.accountDeletion.update({ where: { userId }, data: { paused: progress as unknown as Prisma.InputJsonValue } });
   }
   const person = progress.person;
-  if (!progress.queued) await queueOutside(userId, progress, now);
+  if (!progress.queued) await queueOutside(userId, progress, request.messages, now);
 
   const waiting: string[] = [];
   await stopComputers(userId, now);
@@ -161,7 +161,7 @@ async function hold(userId: string, why: Hold, now: Date): Promise<Erased> {
 }
 
 /** What has to be taken back at other companies is written down before the rows that say what it is are deleted. */
-async function queueOutside(userId: string, progress: Progress, now: Date): Promise<void> {
+async function queueOutside(userId: string, progress: Progress, messages: string, now: Date): Promise<void> {
   const universes = (await prisma.universe.findMany({ where: { ownerId: userId }, select: { id: true } })).map((row) => row.id);
   const [connections, servers] = await Promise.all([
     prisma.appConnection.findMany({ where: { OR: [{ ownerId: userId }, { universeId: { in: universes } }] }, select: { source: true, authType: true, authConfig: true, providerAccountId: true } }),
@@ -179,8 +179,15 @@ async function queueOutside(userId: string, progress: Progress, now: Date): Prom
   const person = progress.person as Person;
   const emails = [person.uuid, ...(person.email ? [person.email, person.email.toLowerCase()] : [])].filter((ref) => person.refs.includes(ref));
   tasks.push({ kind: 'posthog', payload: { distinctIds: [...new Set([userId, personHash(userId), ...emails])] } });
+  // The chat account. After a restore the address is left out: a chat account they have made since is found by it
+  tasks.push({
+    kind: 'chat-account',
+    payload: { action: messages === 'erase' ? 'erase' : 'keep', subject: person.uuid, email: progress.reapply ? null : person.email, chatId: person.matrixChatId, createdBefore: now.getTime() },
+  });
   progress.queued = true;
   await prisma.$transaction(async (tx) => {
+    // A lock still waiting is overtaken
+    await tx.accountCleanup.deleteMany({ where: { code: accountCode(userId), kind: 'chat-account' } });
     await queueCleanups(tx, accountCode(userId), tasks, now);
     await tx.accountDeletion.update({ where: { userId }, data: { paused: progress as unknown as Prisma.InputJsonValue } });
   });
