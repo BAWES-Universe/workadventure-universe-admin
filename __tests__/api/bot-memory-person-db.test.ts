@@ -438,7 +438,8 @@ run('what a bot remembers about a person (real database)', () => {
     failing.mockRestore();
     await settle();
     expect(await rows(melodyId, saved)).toBeNull();
-    expect(await prisma.botMemoryItemForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(0);
+    // Refused, so the bot server says it again, and kept meanwhile
+    expect(await prisma.botMemoryItemForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(1);
   });
 
   it('writes nothing from a save that arrived before the bot server reported a whole Forget, of the person or of everyone', async () => {
@@ -1056,7 +1057,7 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.user.delete({ where: { id: account.id } });
   });
 
-  it('a manager’s Forget that finds the person’s own Forget reported still takes their older files, and nothing newer', async () => {
+  it('a manager’s Forget that finds the person’s own Forget reported still takes everything of theirs, newer too', async () => {
     const saved = storedPlayerId(`both-${tag}@example.test`);
     const account = await prisma.user.create({ data: { uuid: `both-${tag}`, email: `both-${tag}@example.test`, name: 'Both', isGuest: false } });
     const picked = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: account.id, isGuest: false, memories: memoryOf() } });
@@ -1085,16 +1086,17 @@ run('what a bot remembers about a person (real database)', () => {
     lookup.mockRestore();
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
     expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
-    expect(await rows(melodyId, saved)).not.toBeNull();
-    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId } })).toBe(0);
+    expect(await rows(melodyId, saved)).toBeNull();
+    expect(await noticed()).toContain(saved);
     const left = await prisma.botFile.findMany({ where: { botId: melodyId, number: { in: [9555, 9556, 9557] } }, select: { name: true, seenBy: true }, orderBy: { number: 'asc' } });
-    expect(left).toEqual([{ name: 'seen-before.txt', seenBy: ['guest-9'] }, { name: 'seen-since.txt', seenBy: ['guest-9', saved] }]);
+    expect(left).toEqual([{ name: 'seen-before.txt', seenBy: ['guest-9'] }, { name: 'seen-since.txt', seenBy: ['guest-9'] }]);
+    await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
     await prisma.botFile.deleteMany({ where: { botId: melodyId, number: { in: [9555, 9556, 9557] } } });
     await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
     await prisma.user.delete({ where: { id: account.id } });
   });
 
-  it('a manager’s Forget sent twice leaves what the Brick was told after the first one was reported', async () => {
+  it('a manager’s Forget sent twice takes what arrived between the two', async () => {
     const saved = storedPlayerId(`double-${tag}@example.test`);
     const account = await prisma.user.create({ data: { uuid: `double-${tag}`, email: `double-${tag}@example.test`, name: 'Double', isGuest: false } });
     const picked = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: account.id, isGuest: false, memories: memoryOf() } });
@@ -1111,6 +1113,7 @@ run('what a bot remembers about a person (real database)', () => {
           await forget();
           await dropped();
           await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: account.id, isGuest: false, memories: memoryOf({ preferences: ['said-since'] }) } });
+          await prisma.botFile.create({ data: { botId: melodyId, number: 9601, source: 'sent', kind: 'file', name: 'added-since.txt', chatKind: 'dm', chatRef: 'r', personRef: saved, ownerId: account.id } });
         }
         return real(args);
       };
@@ -1121,39 +1124,41 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
     expect(first).toBe(true);
     expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
-    expect(JSON.stringify((await rows(melodyId, saved))?.memories)).toContain('said-since');
-    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId } })).toBe(0);
-    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
+    expect(await rows(melodyId, saved)).toBeNull();
+    expect(await prisma.botFile.count({ where: { botId: melodyId, number: 9601 } })).toBe(0);
+    expect(await noticed()).toContain(saved);
+    await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
     await prisma.user.delete({ where: { id: account.id } });
   });
 
-  it('a manager’s Forget sent twice for a set-aside row, which no bot server reports, takes no file added after the first', async () => {
-    const account = await prisma.user.create({ data: { uuid: `aside-${tag}`, email: `aside-${tag}@example.test`, name: 'Aside', isGuest: false } });
-    const aside = `${storedPlayerId(`shared-aside-${tag}@example.test`).replace('unverified-', 'apart-')}-${account.id}`;
-    const picked = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: aside, userId: account.id, isGuest: false, memories: memoryOf() } });
+  it('a manager’s Forget still takes the picked person’s memory when their row is made one with a newer one as it waits', async () => {
+    const email = `folded-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const account = await prisma.user.create({ data: { uuid: `folded-${tag}`, email, name: 'Folded', isGuest: false } });
+    const picked = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf(), updatedAt: new Date('2026-12-01') } });
+    await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: true } });
-    const forget = () => managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: picked.id }), params(melodyId));
-    const real = prisma.user.findUnique.bind(prisma.user);
-    let first = false;
-    const lookup = jest.spyOn(prisma.user, 'findUnique').mockImplementation(((args: Parameters<typeof real>[0]) => {
+    // The picked row is read and moved; then, before the Forget takes its locks, another move folds it into a row made since
+    const real = prisma.botsMemory.findFirst.bind(prisma.botsMemory);
+    let reads = 0;
+    const lookup = jest.spyOn(prisma.botsMemory, 'findFirst').mockImplementation(((args: Parameters<typeof real>[0]) => {
       const after = async () => {
-        if (!first && args.where.id === account.id) {
-          first = true;
-          await forget();
-          await settle();
-          await prisma.botFile.create({ data: { botId: melodyId, number: 9601, source: 'sent', kind: 'file', name: 'added-since.txt', chatKind: 'dm', chatRef: 'r', personRef: aside, ownerId: account.id } });
+        const found = await real(args);
+        if (++reads === 2) {
+          await prisma.botsMemory.delete({ where: { id: picked.id } });
+          await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: account.id, isGuest: false, memories: memoryOf({ preferences: ['folded-in'] }) } });
         }
-        return real(args);
+        return found;
       };
       return after();
     }) as never);
-    const answer = await forget();
+    const answer = await managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: picked.id }), params(melodyId));
     lookup.mockRestore();
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
-    expect(first).toBe(true);
-    expect(answer.status).toBe(200);
-    expect(await prisma.botFile.count({ where: { botId: melodyId, number: 9601 } })).toBe(1);
-    await prisma.botFile.deleteMany({ where: { botId: melodyId, number: 9601 } });
+    expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
+    expect(await rows(melodyId, saved)).toBeNull();
+    expect(await noticed()).toContain(saved);
+    await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
     await prisma.user.delete({ where: { id: account.id } });
   });
 
