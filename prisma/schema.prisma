@@ -3575,6 +3575,7 @@ model BotActionRequest {
   // A card that asks the App's owner and not the person talking: who asked (their key), how the card names them, and their chat
   askedByKey      String?   @map("asked_by_key") @db.VarChar(400)
   askedByLabel    String?   @map("asked_by_label") @db.VarChar(200)
+  askedPlace      String?   @map("asked_place") @db.VarChar(255)
   askedIn         String?   @map("asked_in") @db.VarChar(400)
   status          String    @default("waiting") @db.VarChar(20)
   closedReason    String?   @map("closed_reason") @db.VarChar(20)

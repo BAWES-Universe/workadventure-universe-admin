@@ -11,6 +11,7 @@ ALTER TABLE "bot_mcp_servers"
 ALTER TABLE "bot_action_requests"
   ADD COLUMN "asked_by_key" VARCHAR(400),
   ADD COLUMN "asked_by_label" VARCHAR(200),
+  ADD COLUMN "asked_place" VARCHAR(255),
   ADD COLUMN "asked_in" VARCHAR(400);
 
 CREATE OR REPLACE FUNCTION "bot_mcp_servers_grant_is_owners"() RETURNS trigger AS $$

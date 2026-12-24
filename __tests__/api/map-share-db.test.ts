@@ -5,6 +5,7 @@ const mockUser: { current: { id: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 import { prisma } from '@/lib/db';
 import { checkAppUse } from '@/lib/app-connections';
+import { createRequest, decide } from '@/lib/bot-actions';
 import { flag } from '@/lib/permissions';
 import { GET } from '@/app/api/bots/[id]/shared-apps/route';
 import { DELETE, PUT } from '@/app/api/bots/[id]/shared-apps/[connectionId]/route';
@@ -39,6 +40,7 @@ run('Apps a map Brick owner lets it use', () => {
   }
 
   beforeAll(async () => {
+    process.env.ENCRYPTION_KEY = 'a'.repeat(64);
     for (const who of ['owner', 'manager', 'sara', 'visitor', 'stranger'] as const) {
       const uuid = `${who}-${tag}`;
       const user = await prisma.user.create({ data: { uuid, email: `${uuid}@example.test`, name: who === 'sara' ? 'Sara' : who, matrixChatId: `@${uuid}:example.test` } });
@@ -135,5 +137,36 @@ run('Apps a map Brick owner lets it use', () => {
     expect((await take(notion)).status).toBe(200);
     expect(await prisma.botMcpServer.count({ where: { botId, connectionId: notion } })).toBe(0);
     expect(await prisma.appConnection.count({ where: { id: notion } })).toBe(1);
+  });
+
+  it('saves a card for the owner to answer, naming who asked, only for someone who may ask', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'roles', roleIds: [staff], settings: { lookUp: 'asksFirst', make: 'asksFirst', change: 'asksFirst', deleteSend: 'asksFirst' } })).ok).toBe(true);
+    const row = await grant();
+    const card = (over: Record<string, unknown> = {}) =>
+      createRequest(botId, {
+        proposalKey: randomUUID(),
+        requesterKey: people.owner.uuid,
+        conversationKey: `owner:${people.sara.uuid}`,
+        connectionRef: row.id,
+        toolName: 'send_email',
+        heading: 'deletesOrSends',
+        toolFingerprint: 'print',
+        policyRevision: row.policyRevision,
+        arguments: { to: 'supplier@example.com' },
+        askedByKey: people.sara.uuid,
+        askedIn: 'dm:!room',
+        ...over,
+      });
+    const first = await card();
+    expect(first.action).toMatchObject({ requesterKey: people.owner.uuid, asked: { key: people.sara.uuid, in: 'dm:!room', label: 'Sara (Staff)', place: 'Headquarters' } });
+    // The same thing asked again joins the card that waits
+    expect((await card()).action.id).toBe(first.action.id);
+    await expect(card({ askedByKey: people.visitor.uuid, conversationKey: `owner:${people.visitor.uuid}` })).rejects.toMatchObject({ status: 403 });
+    await expect(card({ requesterKey: people.sara.uuid })).rejects.toMatchObject({ status: 403 });
+    await expect(card({ askedByKey: undefined, askedIn: undefined })).rejects.toMatchObject({ status: 403 });
+    // Only the owner's tap counts
+    await expect(decide(botId, first.action.id, { actorKey: people.sara.uuid, revision: 1, decision: 'approve' })).rejects.toMatchObject({ status: 403 });
+    expect((await decide(botId, first.action.id, { actorKey: people.owner.uuid, revision: 1, decision: 'approve' })).outcome).toBe('decided');
   });
 });

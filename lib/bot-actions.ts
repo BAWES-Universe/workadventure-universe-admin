@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { checkShare } from '@/lib/map-share';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { findUserByIdentifier } from '@/lib/user-identifier';
@@ -131,6 +132,8 @@ export interface ActionView {
   rememberScope: RememberScope | null;
   /** The card also asked about changing a GitHub Actions workflow (its added line), so its tap is that OK too. */
   coversWorkflows: boolean;
+  /** Set on a card that asks the owner of a shared App: who asked, and in which chat. */
+  asked?: { key: string; in: string; label: string; place: string };
   reviewExpiresAt: Date;
   approvedAt: Date | null;
   startBy: Date | null;
@@ -160,6 +163,7 @@ function toView(row: RequestRow): ActionView {
     argumentsDigest: row.argumentsDigest,
     rememberScope: (row.rememberScope as RememberScope | null) ?? null,
     coversWorkflows: row.coversWorkflows,
+    ...(row.askedByKey ? { asked: { key: row.askedByKey, in: row.askedIn ?? '', label: row.askedByLabel ?? '', place: row.askedPlace ?? '' } } : {}),
     reviewExpiresAt: row.reviewExpiresAt,
     approvedAt: row.approvedAt,
     startBy: row.startBy,
@@ -236,9 +240,33 @@ export const createRequestSchema = z
     /** The card shows the line about changing a GitHub Actions workflow: its tap is that OK too. Never remembered ("allow more"). */
     coversWorkflows: z.boolean().optional(),
     reviewMinutes: z.number().int().min(1).max(24 * 60).optional(),
+    /**
+     * The card asks the owner of an App shared on a map Brick (lib/map-share.ts), not the person talking: `requesterKey` is then that
+     * owner, who alone may answer, and these say who asked and in which chat, so they are told how it ended.
+     */
+    askedByKey: z.string().trim().min(1).max(400).optional(),
+    askedIn: z.string().trim().min(1).max(400).optional(),
   })
   .strict();
 export type CreateRequestInput = z.infer<typeof createRequestSchema>;
+
+/** An owner's card has its own conversation too, `owner:…`: what the owner writes in chat never closes it. */
+const OWNER_KEY = 'owner:';
+
+/** Who asked, for a card that goes to the owner of a shared App. Refused unless that person may ask for it right now. */
+async function ownerAsk(botId: string, input: CreateRequestInput): Promise<{ askedByKey: string; askedIn: string; askedByLabel: string; askedPlace: string }> {
+  const refused = () => new BotActionError(403, 'not_shared_owner', 'This App’s owner is not asked for that');
+  if (!input.askedByKey || !input.askedIn || !input.conversationKey.startsWith(OWNER_KEY) || !input.connectionRef) throw refused();
+  if (input.rememberScope) throw new BotActionError(400, 'remember_not_allowed', 'Remembering is not offered when the owner is asked');
+  const row = await prisma.botMcpServer.findFirst({
+    where: { id: input.connectionRef, botId, audience: { not: null }, enabled: true },
+    select: { botId: true, audience: true, audienceRoles: true, connection: { select: { ownerId: true } } },
+  });
+  if (!row?.connection?.ownerId) throw refused();
+  const verdict = await checkShare(row, row.connection.ownerId, { requesterKey: input.askedByKey });
+  if (!verdict.allowed || !verdict.askOwner || verdict.askOwner.ownerUuid !== input.requesterKey) throw refused();
+  return { askedByKey: input.askedByKey, askedIn: input.askedIn, askedByLabel: verdict.askOwner.askerLabel, askedPlace: verdict.askOwner.place };
+}
 
 /**
  * A card that a goal or task puts up has its own conversation, `task:{itemId}`, never the chat's: so a person's next message in chat
@@ -280,7 +308,8 @@ export async function createRequest(
       row.toolFingerprint === input.toolFingerprint &&
       row.policyRevision === input.policyRevision &&
       canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null) &&
-      row.coversWorkflows === (input.coversWorkflows === true);
+      row.coversWorkflows === (input.coversWorkflows === true) &&
+      (row.askedByKey ?? null) === (input.askedByKey ?? null);
     if (!same) {
       throw new BotActionError(409, 'proposal_key_reused', 'That key was used for a different action');
     }
@@ -292,7 +321,28 @@ export async function createRequest(
   if (!bot) throw new BotActionError(404, 'bot_not_found', 'Brick not found');
 
   let waitMinutes = input.reviewMinutes ?? DEFAULTS.reviewMinutes;
-  if (input.conversationKey.startsWith('task:')) {
+  // An owner's card waits as a goal's does: they may be away. The same person asking the same thing again joins the waiting card
+  const asked = input.askedByKey || input.askedIn || input.conversationKey.startsWith(OWNER_KEY) ? await ownerAsk(botId, input) : null;
+  if (asked) {
+    const waiting = await prisma.botActionRequest.findFirst({
+      where: {
+        botId,
+        conversationKey: input.conversationKey,
+        requesterKey: input.requesterKey,
+        askedByKey: asked.askedByKey,
+        argumentsDigest: digest,
+        heading: input.heading,
+        toolFingerprint: input.toolFingerprint,
+        policyRevision: input.policyRevision,
+        connectionRef,
+        status: 'waiting',
+        reviewExpiresAt: { gt: now },
+      },
+      include: { attempts: true },
+    });
+    if (waiting) return { action: toView(waiting), created: false };
+    waitMinutes = (await getBrickLimits()).scheduledCardWait;
+  } else if (input.conversationKey.startsWith('task:')) {
     const itemId = TASK_KEY.exec(input.conversationKey)?.[1];
     if (!itemId) throw new BotActionError(400, 'task_key_invalid', 'A task card names its goal or task');
     // Only the person it belongs to is asked, and only for a goal or task of this Brick that is still going
@@ -342,6 +392,7 @@ export async function createRequest(
         argumentsDigest: digest,
         rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
         coversWorkflows: input.coversWorkflows === true,
+        ...(asked ?? {}),
         reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
       },
       include: { attempts: true },
