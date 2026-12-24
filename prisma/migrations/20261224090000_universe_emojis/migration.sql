@@ -1,4 +1,10 @@
 -- A universe's own emojis, and the permission to add them (Add emojis, bit 19, 524288).
+--
+-- The foreign keys and the role update take short locks on users, universes and roles. The statements give up on a lock
+-- after 5 seconds instead of queueing behind another transaction; the file is one transaction, so a timeout undoes
+-- everything: `prisma migrate resolve --rolled-back 20261224090000_universe_emojis` and deploy again.
+SET lock_timeout = '5s';
+
 CREATE TABLE "universe_emojis" (
     "id" TEXT NOT NULL,
     "universe_id" TEXT NOT NULL,
@@ -35,3 +41,5 @@ CREATE TRIGGER "universe_emojis_retire_file" AFTER DELETE ON "universe_emojis"
 UPDATE "roles"
 SET "permissions" = "permissions" | 524288, "updated_at" = now()
 WHERE "built_in" = true AND "key" IN ('admin', 'member');
+
+RESET lock_timeout;

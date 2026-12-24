@@ -39,8 +39,10 @@ export class EmojiError extends Error {
 
 const notFound = () => new EmojiError('not_found', 404, 'Not found.');
 
-export async function getEmojiLimits(): Promise<EmojiLimits> {
-  const row = await prisma.appSetting.findUnique({ where: { key: LIMITS_KEY } });
+type Db = Prisma.TransactionClient;
+
+export async function getEmojiLimits(db: Db = prisma): Promise<EmojiLimits> {
+  const row = await db.appSetting.findUnique({ where: { key: LIMITS_KEY } });
   const parsed = emojiLimitsSchema.safeParse(row?.value);
   return parsed.success ? parsed.data : DEFAULT_EMOJI_LIMITS;
 }
@@ -65,15 +67,14 @@ export interface EmojiRights {
 const NO_RIGHTS: EmojiRights = { add: false, manage: false };
 
 /** What one signed-in account may do with a universe's emojis. Fails closed. */
-export async function emojiRights(universeId: string, userId: string | null | undefined, now: Date = new Date()): Promise<EmojiRights> {
+export async function emojiRights(universeId: string, userId: string | null | undefined, now: Date = new Date(), db: Db = prisma): Promise<EmojiRights> {
   if (!userId) return NO_RIGHTS;
-  const [universe, user] = await Promise.all([
-    prisma.universe.findUnique({ where: { id: universeId }, select: { ownerId: true } }),
-    prisma.user.findUnique({ where: { id: userId }, select: { isGuest: true } }),
-  ]);
+  // One after the other: inside a transaction they share one connection
+  const universe = await db.universe.findUnique({ where: { id: universeId }, select: { ownerId: true } });
+  const user = await db.user.findUnique({ where: { id: userId }, select: { isGuest: true } });
   if (!universe || !user || user.isGuest) return NO_RIGHTS;
   // ANY active ban keeps someone from adding, whether it is from this universe, one of its worlds or everywhere
-  const banned = await prisma.ban.findFirst({
+  const banned = await db.ban.findFirst({
     where: {
       userId,
       isActive: true,
@@ -85,18 +86,30 @@ export async function emojiRights(universeId: string, userId: string | null | un
   if (banned) return NO_RIGHTS;
   if (universe.ownerId === userId) return { add: true, manage: true };
 
-  const member = await prisma.universeMember.findUnique({
+  const member = await db.universeMember.findUnique({
     where: { universeId_userId: { universeId, userId } },
     select: { roles: { select: { allWorlds: true, role: { select: { key: true, permissions: true } } } } },
   });
   if (!member) return NO_RIGHTS;
-  const base = await prisma.role.findMany({ where: { universeId, key: { in: [EVERYONE_KEY, MEMBER_KEY] } }, select: { permissions: true } });
+  const base = await db.role.findMany({ where: { universeId, key: { in: [EVERYONE_KEY, MEMBER_KEY] } }, select: { permissions: true } });
   // The emojis are the universe's, so a permission held in any of its worlds is enough to add one
   const held = [...base, ...member.roles.map((given) => given.role)].map((role) => parsePermissions(role.permissions) ?? BigInt(0));
   const manage = member.roles.some(
     (given) => has(parsePermissions(given.role.permissions) ?? BigInt(0), 'ADMINISTRATOR') || (given.allWorlds && given.role.key === ADMIN_KEY),
   );
   return { add: manage || held.some((permissions) => has(permissions, 'ADD_EMOJIS')), manage };
+}
+
+/**
+ * The person's rights as they stand at the moment of a write, inside its transaction. What gives them is held until it
+ * commits, so a removal or a role change can't slip in between. A ban has no row to hold yet, so it is read here again.
+ */
+async function rightsToWrite(tx: Db, universeId: string, userId: string): Promise<EmojiRights> {
+  await tx.$queryRaw`SELECT 1 AS "one" FROM "universes" WHERE "id" = ${universeId} FOR SHARE`;
+  await tx.$queryRaw`SELECT 1 AS "one" FROM "universe_members" WHERE "universe_id" = ${universeId} AND "user_id" = ${userId} FOR SHARE`;
+  await tx.$queryRaw`SELECT 1 AS "one" FROM "roles" WHERE "universe_id" = ${universeId} FOR SHARE`;
+  await tx.$queryRaw`SELECT 1 AS "one" FROM "universe_member_roles" r JOIN "universe_members" m ON m."id" = r."member_id" WHERE m."universe_id" = ${universeId} AND m."user_id" = ${userId} FOR SHARE OF r`;
+  return emojiRights(universeId, userId, new Date(), tx);
 }
 
 export interface EmojiView {
@@ -150,6 +163,7 @@ function checkRoom(limits: EmojiLimits, animated: boolean, held: number) {
   }
 }
 
+const cannotAdd = () => new EmojiError('forbidden', 403, 'You can’t add emojis here.');
 const nameTaken = (name: string) => new EmojiError('name_taken', 409, `:${name}: is taken. Pick another name.`);
 
 export async function addEmoji(
@@ -159,7 +173,7 @@ export async function addEmoji(
 ): Promise<EmojiView> {
   const { universeId, userId } = input;
   const rights = await emojiRights(universeId, userId, now);
-  if (!rights.add) throw new EmojiError('forbidden', 403, 'You can’t add emojis here.');
+  if (!rights.add) throw cannotAdd();
 
   const name = cleanEmojiName(input.name);
   const problem = emojiNameProblem(name, STANDARD);
@@ -191,18 +205,26 @@ export async function addEmoji(
   }
 
   try {
-    const row = await prisma.$transaction(async (tx) => {
+    // Anything refused in here leaves the file on the pending list, and the sweep takes it out
+    const { row, held } = await prisma.$transaction(async (tx) => {
       // One add at a time per universe, so two at once can't both take the last place
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`emoji:${universeId}`}))`;
-      checkRoom(limits, animated, await tx.universeEmoji.count({ where: { universeId, animated } }));
+      // Preparing and storing the picture took a while: ask again who may add, and what fits
+      const held = await rightsToWrite(tx, universeId, userId);
+      if (!held.add) throw cannotAdd();
+      const current = await getEmojiLimits(tx);
+      if (bytes.length > current.maxKilobytes * 1024 || current.maxDimension < limits.maxDimension) {
+        throw new EmojiError('too_big', 409, 'The emoji limits just changed. Try again.');
+      }
+      checkRoom(current, animated, await tx.universeEmoji.count({ where: { universeId, animated } }));
       const created = await tx.universeEmoji.create({
         data: { id, universeId, name, animated, fileKey: key, sizeBytes: bytes.length, addedById: userId },
         include: { addedBy: { select: { name: true } } },
       });
       await tx.libraryPendingFile.delete({ where: { key } });
-      return created;
+      return { row: created, held };
     });
-    return view(row, files, userId, rights);
+    return view(row, files, userId, held);
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw nameTaken(name);
     throw error;
@@ -210,15 +232,17 @@ export async function addEmoji(
 }
 
 export async function removeEmoji(input: { universeId: string; emojiId: string; userId: string }): Promise<void> {
-  const emoji = await prisma.universeEmoji.findFirst({
-    where: { id: input.emojiId, universeId: input.universeId },
-    select: { id: true, addedById: true },
+  await prisma.$transaction(async (tx) => {
+    const emoji = await tx.universeEmoji.findFirst({
+      where: { id: input.emojiId, universeId: input.universeId },
+      select: { id: true, addedById: true },
+    });
+    if (!emoji) throw notFound();
+    const rights = await rightsToWrite(tx, input.universeId, input.userId);
+    if (!rights.manage && !(rights.add && emoji.addedById === input.userId)) {
+      throw new EmojiError('forbidden', 403, 'Only the person who added it or an admin can remove it.');
+    }
+    // Removed by someone else a moment ago is removed
+    await tx.universeEmoji.deleteMany({ where: { id: emoji.id } });
   });
-  if (!emoji) throw notFound();
-  const rights = await emojiRights(input.universeId, input.userId);
-  if (!rights.manage && !(rights.add && emoji.addedById === input.userId)) {
-    throw new EmojiError('forbidden', 403, 'Only the person who added it or an admin can remove it.');
-  }
-  // Removed by someone else a moment ago is removed
-  await prisma.universeEmoji.deleteMany({ where: { id: emoji.id } });
 }

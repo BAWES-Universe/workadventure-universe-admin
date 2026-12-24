@@ -156,6 +156,48 @@ run('universe emojis', () => {
     await expect(removeEmoji({ universeId: universe, emojiId: mine.id, userId: people.ben.id })).rejects.toMatchObject({ status: 404 });
   });
 
+  describe('when something changes while the picture is being stored', () => {
+    /** The bucket, doing one thing in the middle of an upload. */
+    const during = (change: () => Promise<unknown>) => ({
+      ...fakeFiles,
+      put: async (...args: Parameters<typeof fakeFiles.put>) => {
+        await fakeFiles.put(...args);
+        await change();
+      },
+    });
+    const addDuring = async (universeId: string, who: string, name: string, change: () => Promise<unknown>) =>
+      addEmoji({ universeId, userId: people[who].id, name, picture: await png() }, during(change));
+    const left = async (universeId: string) => ({
+      emojis: await prisma.universeEmoji.count({ where: { universeId } }),
+      pendingFiles: await prisma.libraryPendingFile.count({ where: { key: { startsWith: `emoji/${universeId}/` } } }),
+    });
+
+    it.each([
+      ['left the universe', (universeId: string) => prisma.universeMember.deleteMany({ where: { universeId, userId: people.amy.id } })],
+      ['was banned', (universeId: string) => prisma.ban.create({ data: { userId: people.amy.id, universeId, isActive: true, reason: 'test' } })],
+      ['lost the permission', (universeId: string) => prisma.role.updateMany({ where: { universeId, key: 'member' }, data: { permissions: 0 } })],
+    ])('refuses someone who %s, and leaves the file to the sweep', async (what, change) => {
+      const other = await makeUniverse(`during-${what.replace(/ /g, '-')}`);
+      await join(other, 'amy');
+      await expect(addDuring(other, 'amy', 'karak', () => change(other))).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+      expect(await left(other)).toEqual({ emojis: 0, pendingFiles: 1 });
+    });
+
+    it('keeps to limits lowered in the meantime', async () => {
+      const other = await makeUniverse('lowered');
+      await add(other, 'owner', 'tea_one', await png());
+      await expect(
+        addDuring(other, 'owner', 'tea_two', () => setEmojiLimits({ ...DEFAULT_EMOJI_LIMITS, maxStill: 1 }, people.owner.id)),
+      ).rejects.toMatchObject({ code: 'full' });
+      await setEmojiLimits(DEFAULT_EMOJI_LIMITS, people.owner.id);
+      await expect(
+        addDuring(other, 'owner', 'tea_two', () => setEmojiLimits({ ...DEFAULT_EMOJI_LIMITS, maxDimension: 64 }, people.owner.id)),
+      ).rejects.toMatchObject({ code: 'too_big', status: 409 });
+      expect((await left(other)).emojis).toBe(1);
+      await setEmojiLimits(DEFAULT_EMOJI_LIMITS, people.owner.id);
+    });
+  });
+
   it('lists the files of a deleted universe for removal', async () => {
     const other = await makeUniverse('gone');
     const emoji = await add(other, 'owner', 'bye', await png());
@@ -199,6 +241,32 @@ run('universe emojis', () => {
       const emoji = await made.json();
       const removed = await removeRoute(json({ universeId: universe, person: personOf('amy') }, 'DELETE'), { params: Promise.resolve({ id: emoji.id }) });
       expect(removed.status).toBe(200);
+    });
+
+    it('stop reading an upload that runs past the limit, whatever length it says', async () => {
+      let sent = 0;
+      let cancelled = false;
+      const chunk = new Uint8Array(1024 * 1024);
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          sent += 1;
+          if (sent > 50) return controller.close();
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const request = new NextRequest('https://orbit.example.test/api/emojis', {
+        method: 'POST',
+        headers: { authorization: 'Bearer game-token', 'content-type': 'multipart/form-data; boundary=x' },
+        body,
+        duplex: 'half',
+      } as ConstructorParameters<typeof NextRequest>[1]);
+      const response = await addRoute(request);
+      expect(response.status).toBe(413);
+      expect(cancelled).toBe(true);
+      expect(sent).toBeLessThan(10);
     });
 
     it('let only super admins change the limits', async () => {

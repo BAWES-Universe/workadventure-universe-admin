@@ -28,13 +28,34 @@ export async function gameUserId(person: z.infer<typeof personSchema>): Promise<
 
 const tooLarge = () => new EmojiError('too_big', 413, `Use a picture under ${MAX_EMOJI_UPLOAD_BYTES / 1024 / 1024} MB.`);
 
+// The picture, and the room the form's own boundaries and fields take beside it
+const MAX_BODY_BYTES = MAX_EMOJI_UPLOAD_BYTES + 64 * 1024;
+
+/** The body, never holding more than the room above: a sender need not say how long it is. */
+async function readCappedBody(request: NextRequest): Promise<Buffer> {
+  if (Number(request.headers.get('content-length')) > MAX_BODY_BYTES) throw tooLarge();
+  const chunks: Uint8Array[] = [];
+  const reader = request.body?.getReader();
+  let read = 0;
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    read += value.byteLength;
+    if (read > MAX_BODY_BYTES) {
+      await reader.cancel();
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
 /** An upload: a form with the picture in `picture`, and the other fields as they came. */
 export async function readEmojiForm(request: NextRequest): Promise<{ fields: FormData; picture: Buffer }> {
-  // The room the form's own boundaries and fields take beside the picture
-  if (Number(request.headers.get('content-length')) > MAX_EMOJI_UPLOAD_BYTES + 64 * 1024) throw tooLarge();
+  const body = await readCappedBody(request);
   let fields: FormData;
   try {
-    fields = await request.formData();
+    fields = await new Response(new Uint8Array(body), { headers: { 'content-type': request.headers.get('content-type') ?? '' } }).formData();
   } catch {
     throw new EmojiError('not_a_picture', 400, 'Send a form with a picture.');
   }
