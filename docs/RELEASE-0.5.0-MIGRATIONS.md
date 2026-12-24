@@ -418,7 +418,7 @@ the statements it sends keep working against the new columns, which are all null
 253. `20261222120500_bot_memory_forgets_done`
 <!-- migrations:end -->
 
-**Migration 253** (`20261222120500_bot_memory_forgets_done`) creates one empty table, `bot_memory_forgets_done`, and locks nothing else. An older Orbit never reads or writes it: a Forget reported through an old container during a deploy leaves no note there, as before.
+**Migration 253** (`20261222120500_bot_memory_forgets_done`) creates one empty table, `bot_memory_forgets_done`, and a trigger on `bot_memory_forgets` that writes a note there whenever a waiting Forget's row goes. Making the trigger holds writes to that table for an instant. An older Orbit still serving during the deploy knows nothing of the table, and a Forget reported through it is noted all the same.
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 

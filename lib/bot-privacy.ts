@@ -146,8 +146,20 @@ export const FORGET_GRACE_MS = 60_000;
 
 /** The notes of reported Forgets that have had their time go: run by a timer (lib/forget-notes-sweep.ts), never inside a report. */
 export async function sweepForgetNotes(now: Date = new Date()): Promise<number> {
+  await moveLateEmailChats();
   const { count } = await prisma.botMemoryForgetDone.deleteMany({ where: { doneAt: { lt: new Date(now.getTime() - FORGET_DONE_KEPT_MS) } } });
   return count;
+}
+
+/**
+ * A chat an Orbit from before the saved ids wrote under an email while this one was coming up moves to the saved id
+ * (#505), closed where it started if still open. A later save by that person does the same; this is for one who never returns.
+ */
+async function moveLateEmailChats(): Promise<void> {
+  await prisma.$executeRaw`UPDATE "bots_conversations_recent"
+    SET "user_uuid" = 'unverified-' || left(encode(sha256(convert_to("user_uuid", 'UTF8')), 'hex'), 32),
+        "ended_at" = CASE WHEN "ended_at" = "started_at" THEN "started_at" + interval '1 millisecond' ELSE "ended_at" END
+    WHERE "user_uuid" ~ '^[^@[:space:]]+@[^@[:space:]]+$'`;
 }
 
 /** A row stamped by an older Orbit whose minute is over. Rows without a stamp are never old. */
@@ -190,26 +202,24 @@ export async function takeForgets(botId: string): Promise<Forgetting> {
  * or rows that are already gone are ignored, so a repeated report is harmless. Returns how many of those rows it removed.
  * One Forget may be kept under an email and under the saved id made from it (#505). A bot server that reports the email one
  * has done both, so the saved id's goes too, unless that one was asked for later.
- * Each is noted as reported (botMemoryForgetDone), so a save that was checked while it still waited is not written afterwards.
+ * The database notes each row that goes (botMemoryForgetDone, its trigger's migration), so a save that was checked while it
+ * still waited is not written afterwards, whichever Orbit took the report.
  */
 export async function acknowledgeForgets(botId: string, ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
   // Together: were the email one gone and its twin left, the same report sent again could no longer tell that they were one
   return prisma.$transaction(
     async (tx) => {
-      // A Brick's purge takes its notes too: after one that committed first nothing is noted, so none stays behind. A Forget
-      // pressed while the purge ran can still be here, and is removed like any other
-      const purged = await purgedUnderLock(tx, botId);
+      // A Brick that is being purged is waited for, so this and the purge never cross
+      await purgedUnderLock(tx, botId);
       let removed = 0;
       const reported = new Set(ids);
-      const now = new Date();
       // In parts: one report can carry every Forget a bot was sent, more than one statement takes
       for (let from = 0; from < ids.length; from += 500) {
         const part = ids.slice(from, from + 500);
         const told = (await tx.botMemoryForget.findMany({ where: { botId, id: { in: part } }, select: { userUuid: true, createdAt: true } })) ?? [];
         const { count } = await tx.botMemoryForget.deleteMany({ where: { botId, id: { in: part } } });
         removed += count;
-        if (told.length > 0 && !purged) await tx.botMemoryForgetDone.createMany({ data: told.map(({ userUuid }) => ({ botId, userUuid: userUuid === null ? null : storedPlayerId(userUuid), doneAt: now })) });
         const twins = told.flatMap(({ userUuid, createdAt }) => (userUuid && isEmailId(userUuid) ? [{ userUuid: storedPlayerId(userUuid), createdAt: { lte: createdAt } }] : []));
         if (twins.length === 0) continue;
         // A twin that was reported too, and would have gone with a later part, is counted here: by what this delete took, as

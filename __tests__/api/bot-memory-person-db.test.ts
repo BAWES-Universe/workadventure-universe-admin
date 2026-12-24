@@ -1443,6 +1443,34 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.user.delete({ where: { id: account.id } });
   });
 
+  it('notes a Forget reported through an Orbit from before the notes, under the saved id', async () => {
+    const botId = `old-orbit-${tag}`;
+    const email = `during-deploy-${tag}@example.test`;
+    await prisma.botMemoryForget.create({ data: { botId, userUuid: email } });
+    try {
+      // The release before only removes the row
+      await prisma.botMemoryForget.deleteMany({ where: { botId } });
+      expect(await prisma.botMemoryForgetDone.findMany({ where: { botId }, select: { userUuid: true } })).toEqual([{ userUuid: storedPlayerId(email) }]);
+    } finally {
+      await prisma.botMemoryForgetDone.deleteMany({ where: { botId } });
+    }
+  });
+
+  it('moves a chat written under an email during a deploy, though the person never returns', async () => {
+    const botId = `late-chat-${tag}`;
+    const email = `late-${tag}@example.test`;
+    const startedAt = new Date();
+    await prisma.botsConversation.create({ data: { botId, userUuid: email, isGuest: true, messages: [], messageCount: 0, startedAt, endedAt: startedAt } });
+    try {
+      await sweepForgetNotes();
+      const [chat] = await prisma.botsConversation.findMany({ where: { botId } });
+      expect(chat.userUuid).toBe(storedPlayerId(email));
+      expect(chat.endedAt.getTime()).toBeGreaterThan(startedAt.getTime());
+    } finally {
+      await prisma.botsConversation.deleteMany({ where: { botId } });
+    }
+  });
+
   it('notes nothing for a Brick that has been purged', async () => {
     const botId = `purged-${tag}`;
     const forget = await prisma.botMemoryForget.create({ data: { botId, userUuid: people.sara.uuid } });
