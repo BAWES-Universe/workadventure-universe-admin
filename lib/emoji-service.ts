@@ -1,0 +1,224 @@
+/**
+ * A universe's own emojis (game: custom emojis). The rules:
+ * - Everyone in the game may see and use them, guests included.
+ * - Adding needs Add emojis (Members have it to begin with): a signed-in person who joined the universe, or owns it, and
+ *   isn't banned from it.
+ * - The person who added one may remove it, and so may the owner, an Admin or an Administrator.
+ * - A removed emoji's file leaves the bucket (a database trigger lists it for the sweep).
+ */
+import { randomUUID } from 'node:crypto';
+import { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
+import {
+  cleanEmojiName,
+  DEFAULT_EMOJI_LIMITS,
+  emojiLimitsSchema,
+  emojiNameProblem,
+  type EmojiLimits,
+} from '@/lib/emoji';
+import { makeEmojiImage, EmojiImageError } from '@/lib/emoji-image';
+import standardNames from '@/lib/emoji-standard-names.json';
+import { has, parsePermissions } from '@/lib/permissions';
+import { ADMIN_KEY, EVERYONE_KEY, MEMBER_KEY } from '@/lib/roles';
+
+const STANDARD = new Set<string>(standardNames);
+const LIMITS_KEY = 'emoji_limits';
+/** How long a file written for an emoji that never got its row waits before the sweep takes it out. */
+const PENDING_MS = 60 * 60_000;
+
+export class EmojiError extends Error {
+  constructor(
+    readonly code: 'not_found' | 'forbidden' | 'bad_name' | 'name_taken' | 'full' | 'not_a_picture' | 'too_big' | 'storage_not_configured',
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const notFound = () => new EmojiError('not_found', 404, 'Not found.');
+
+export async function getEmojiLimits(): Promise<EmojiLimits> {
+  const row = await prisma.appSetting.findUnique({ where: { key: LIMITS_KEY } });
+  const parsed = emojiLimitsSchema.safeParse(row?.value);
+  return parsed.success ? parsed.data : DEFAULT_EMOJI_LIMITS;
+}
+
+export async function setEmojiLimits(limits: EmojiLimits, userId: string): Promise<EmojiLimits> {
+  const value = emojiLimitsSchema.parse(limits);
+  await prisma.appSetting.upsert({
+    where: { key: LIMITS_KEY },
+    create: { key: LIMITS_KEY, value, updatedById: userId },
+    update: { value, updatedById: userId },
+  });
+  return value;
+}
+
+export interface EmojiRights {
+  /** Add new ones. */
+  add: boolean;
+  /** Remove anyone's. */
+  manage: boolean;
+}
+
+const NO_RIGHTS: EmojiRights = { add: false, manage: false };
+
+/** What one signed-in account may do with a universe's emojis. Fails closed. */
+export async function emojiRights(universeId: string, userId: string | null | undefined, now: Date = new Date()): Promise<EmojiRights> {
+  if (!userId) return NO_RIGHTS;
+  const [universe, user] = await Promise.all([
+    prisma.universe.findUnique({ where: { id: universeId }, select: { ownerId: true } }),
+    prisma.user.findUnique({ where: { id: userId }, select: { isGuest: true } }),
+  ]);
+  if (!universe || !user || user.isGuest) return NO_RIGHTS;
+  // ANY active ban keeps someone from adding, whether it is from this universe, one of its worlds or everywhere
+  const banned = await prisma.ban.findFirst({
+    where: {
+      userId,
+      isActive: true,
+      OR: [{ universeId }, { world: { universeId } }, { universeId: null, worldId: null }],
+      AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }],
+    },
+    select: { id: true },
+  });
+  if (banned) return NO_RIGHTS;
+  if (universe.ownerId === userId) return { add: true, manage: true };
+
+  const member = await prisma.universeMember.findUnique({
+    where: { universeId_userId: { universeId, userId } },
+    select: { roles: { select: { allWorlds: true, role: { select: { key: true, permissions: true } } } } },
+  });
+  if (!member) return NO_RIGHTS;
+  const base = await prisma.role.findMany({ where: { universeId, key: { in: [EVERYONE_KEY, MEMBER_KEY] } }, select: { permissions: true } });
+  // The emojis are the universe's, so a permission held in any of its worlds is enough to add one
+  const held = [...base, ...member.roles.map((given) => given.role)].map((role) => parsePermissions(role.permissions) ?? BigInt(0));
+  const manage = member.roles.some(
+    (given) => has(parsePermissions(given.role.permissions) ?? BigInt(0), 'ADMINISTRATOR') || (given.allWorlds && given.role.key === ADMIN_KEY),
+  );
+  return { add: manage || held.some((permissions) => has(permissions, 'ADD_EMOJIS')), manage };
+}
+
+export interface EmojiView {
+  id: string;
+  name: string;
+  url: string;
+  animated: boolean;
+  addedByName: string | null;
+  createdAt: string;
+  /** The person asking may remove it. */
+  canRemove: boolean;
+}
+
+export interface EmojiList {
+  emojis: EmojiView[];
+  canAdd: boolean;
+  limits: EmojiLimits;
+}
+
+type Row = Prisma.UniverseEmojiGetPayload<{ include: { addedBy: { select: { name: true } } } }>;
+
+function view(row: Row, files: ArtifactFiles, userId: string | null, rights: EmojiRights): EmojiView {
+  return {
+    id: row.id,
+    name: row.name,
+    url: files.urlFor(row.fileKey),
+    animated: row.animated,
+    addedByName: row.addedBy?.name ?? null,
+    createdAt: row.createdAt.toISOString(),
+    canRemove: rights.manage || (!!userId && row.addedById === userId && rights.add),
+  };
+}
+
+/** A universe's emojis, for anyone in it. `userId` is null for a guest or someone not signed in. */
+export async function listEmojis(universeId: string, userId: string | null, files: ArtifactFiles = artifactFiles): Promise<EmojiList> {
+  const universe = await prisma.universe.findUnique({ where: { id: universeId }, select: { id: true } });
+  if (!universe) throw notFound();
+  const [rows, rights, limits] = await Promise.all([
+    prisma.universeEmoji.findMany({ where: { universeId }, orderBy: { name: 'asc' }, include: { addedBy: { select: { name: true } } } }),
+    emojiRights(universeId, userId),
+    getEmojiLimits(),
+  ]);
+  // With none there is no address to build, so a universe without emojis works on an Orbit without the bucket
+  return { emojis: rows.map((row) => view(row, files, userId, rights)), canAdd: rights.add, limits };
+}
+
+function checkRoom(limits: EmojiLimits, animated: boolean, held: number) {
+  const most = animated ? limits.maxAnimated : limits.maxStill;
+  if (held >= most) {
+    throw new EmojiError('full', 409, `This universe has all ${most} ${animated ? 'moving' : 'still'} emojis it can hold. Remove one to add another.`);
+  }
+}
+
+const nameTaken = (name: string) => new EmojiError('name_taken', 409, `:${name}: is taken. Pick another name.`);
+
+export async function addEmoji(
+  input: { universeId: string; userId: string; name: string; picture: Buffer },
+  files: ArtifactFiles = artifactFiles,
+  now: Date = new Date(),
+): Promise<EmojiView> {
+  const { universeId, userId } = input;
+  const rights = await emojiRights(universeId, userId, now);
+  if (!rights.add) throw new EmojiError('forbidden', 403, 'You can’t add emojis here.');
+
+  const name = cleanEmojiName(input.name);
+  const problem = emojiNameProblem(name, STANDARD);
+  if (problem) throw new EmojiError('bad_name', 400, problem);
+  if (await prisma.universeEmoji.findUnique({ where: { universeId_name: { universeId, name } }, select: { id: true } })) throw nameTaken(name);
+
+  const limits = await getEmojiLimits();
+  let image;
+  try {
+    image = await makeEmojiImage(input.picture, limits);
+  } catch (error) {
+    if (error instanceof EmojiImageError) throw new EmojiError(error.code, 400, error.message);
+    throw error;
+  }
+  const { bytes, animated } = image;
+  checkRoom(limits, animated, await prisma.universeEmoji.count({ where: { universeId, animated } }));
+
+  const id = randomUUID();
+  const key = `emoji/${universeId}/${id}.webp`;
+  // Listed before it is written: a file whose row never lands is taken out later
+  await prisma.libraryPendingFile.create({ data: { key, notBefore: new Date(now.getTime() + PENDING_MS) } });
+  try {
+    await files.put(key, bytes, 'image/webp');
+  } catch (error) {
+    if ((error as { code?: string }).code === 'storage_not_configured') {
+      throw new EmojiError('storage_not_configured', 503, 'Picture storage is not set up on this Orbit.');
+    }
+    throw error;
+  }
+
+  try {
+    const row = await prisma.$transaction(async (tx) => {
+      // One add at a time per universe, so two at once can't both take the last place
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`emoji:${universeId}`}))`;
+      checkRoom(limits, animated, await tx.universeEmoji.count({ where: { universeId, animated } }));
+      const created = await tx.universeEmoji.create({
+        data: { id, universeId, name, animated, fileKey: key, sizeBytes: bytes.length, addedById: userId },
+        include: { addedBy: { select: { name: true } } },
+      });
+      await tx.libraryPendingFile.delete({ where: { key } });
+      return created;
+    });
+    return view(row, files, userId, rights);
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw nameTaken(name);
+    throw error;
+  }
+}
+
+export async function removeEmoji(input: { universeId: string; emojiId: string; userId: string }): Promise<void> {
+  const emoji = await prisma.universeEmoji.findFirst({
+    where: { id: input.emojiId, universeId: input.universeId },
+    select: { id: true, addedById: true },
+  });
+  if (!emoji) throw notFound();
+  const rights = await emojiRights(input.universeId, input.userId);
+  if (!rights.manage && !(rights.add && emoji.addedById === input.userId)) {
+    throw new EmojiError('forbidden', 403, 'Only the person who added it or an admin can remove it.');
+  }
+  // Removed by someone else a moment ago is removed
+  await prisma.universeEmoji.deleteMany({ where: { id: emoji.id } });
+}
