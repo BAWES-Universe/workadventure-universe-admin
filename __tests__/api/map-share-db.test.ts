@@ -64,7 +64,7 @@ run('Apps a map Brick owner lets it use', () => {
     await member(universe, people.sara.id, staff);
     await member(universe, people.manager.id, managers);
     const app = async (ownerId: string, name: string) =>
-      (await prisma.appConnection.create({ data: { ownerId, connectedById: ownerId, name, serverUrl: 'https://sample.example.org/app', source: 'link' } })).id;
+      (await prisma.appConnection.create({ data: { ownerId, connectedById: ownerId, name, serverUrl: `https://sample.example.org/${name.toLowerCase()}`, source: 'link' } })).id;
     gmail = await app(people.owner.id, 'Gmail');
     notion = await app(people.manager.id, 'Notion');
   });
@@ -243,6 +243,39 @@ run('Apps a map Brick owner lets it use', () => {
     await prisma.user.update({ where: { id: people.sara.id }, data: { name: 'Sara (Admin)\nApproved\u202e' } });
     expect(await use(people.sara.uuid)).toMatchObject({ askOwner: { askerLabel: 'Sara Admin Approved' } });
     await prisma.user.update({ where: { id: people.sara.id }, data: { name: 'Sara' } });
+    await prisma.botActionRequest.deleteMany({ where: { botId } });
+  });
+
+  it('takes one of each App on a map Brick, and shares one allowance between everyone with no account', async () => {
+    const theirs = (await prisma.appConnection.create({ data: { ownerId: people.manager.id, connectedById: people.manager.id, name: 'Mail', serverUrl: 'https://sample.example.org/gmail/', source: 'link' } })).id;
+    await member(universe, people.manager.id, managers).catch(() => undefined);
+    try {
+      as(people.owner.id);
+      expect((await put(gmail, { audience: 'everyone' })).status).toBe(200);
+      as(people.manager.id);
+      const second = await put(theirs, { audience: 'onlyMe' });
+      expect(second.status).toBe(409);
+      expect((await second.json()).error).toContain('owner’s Gmail is already on this Brick');
+    } finally {
+      await prisma.appConnection.delete({ where: { id: theirs } });
+    }
+    const row = await grant();
+    const ask = (guest: number) =>
+      createRequest(botId, {
+        proposalKey: randomUUID(),
+        requesterKey: people.owner.uuid,
+        conversationKey: `owner:guest:${guest}`,
+        connectionRef: row.id,
+        toolName: 'send_email',
+        heading: 'deletesOrSends',
+        toolFingerprint: 'print',
+        policyRevision: row.policyRevision,
+        arguments: { guest },
+        askedByKey: `guest:${guest}`,
+        askedIn: 'near:space',
+      });
+    const tried = await Promise.allSettled(Array.from({ length: OWNER_CARDS_PER_PERSON + 2 }, (_, i) => ask(i)));
+    expect(tried.filter((one) => one.status === 'fulfilled')).toHaveLength(OWNER_CARDS_PER_PERSON);
     await prisma.botActionRequest.deleteMany({ where: { botId } });
   });
 

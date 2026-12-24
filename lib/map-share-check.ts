@@ -6,6 +6,7 @@ import { type BotMcpServer, type Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { looseName } from '@/lib/app-same';
 import { ADMIN_KEY, EDITOR_KEY, EVERYONE_KEY, worldAccessFor } from '@/lib/roles';
 
 export interface MapBot {
@@ -72,7 +73,7 @@ export interface AskOwner {
 /** A name is its person's to type: nothing in it may pass for the role written after it, or start a line of its own. */
 const plainName = (raw: string | null | undefined): string =>
   (raw ?? '')
-    .replace(/[\p{Cc}\p{Zl}\p{Zp}\u200e\u200f\u202a-\u202e\u2066-\u2069()\[\]{}\uff08\uff09\ufe59\ufe5a]/gu, ' ')
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Ps}\p{Pe}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -119,4 +120,43 @@ export async function checkShare(
       place: bot.room.name,
     },
   };
+}
+
+interface AppIdentity {
+  source: string;
+  providerToolkit: string | null;
+  catalogKey: string | null;
+  name: string;
+  serverUrl: string;
+}
+
+const address = (url: string) => url.trim().replace(/\/+$/, '').toLowerCase();
+
+/** Whether two Apps would offer a Brick the same actions, so that it could not tell whose to use. */
+export function offersTheSame(a: AppIdentity, b: AppIdentity): boolean {
+  if (a.source === 'github' || b.source === 'github') return a.source === b.source;
+  if (a.source === 'ready_made' || b.source === 'ready_made') return a.source === b.source && looseName(a.providerToolkit) === looseName(b.providerToolkit);
+  if (a.catalogKey && a.catalogKey === b.catalogKey) return true;
+  return address(a.serverUrl) !== '' && address(a.serverUrl) === address(b.serverUrl);
+}
+
+/**
+ * The grant on this Brick that offers what this App offers, if there is one. A map Brick takes one of each App: with two, it could
+ * not tell whose account a request is for. `sharedOnly` looks only at Apps people share there, for a grant added another way.
+ */
+export async function sameAppOnBrick(
+  db: Prisma.TransactionClient,
+  botId: string,
+  app: AppIdentity,
+  options: { exceptConnectionId?: string; sharedOnly?: boolean } = {},
+): Promise<{ name: string; ownerId: string | null; ownerName: string | null } | null> {
+  const rows = await db.botMcpServer.findMany({
+    where: { botId, connectionId: { not: null }, ...(options.sharedOnly ? { audience: { not: null } } : {}) },
+    select: {
+      connectionId: true,
+      connection: { select: { source: true, providerToolkit: true, catalogKey: true, name: true, serverUrl: true, ownerId: true, owner: { select: { name: true } } } },
+    },
+  });
+  const found = rows.find((row) => row.connectionId !== options.exceptConnectionId && row.connection && offersTheSame(app, row.connection))?.connection;
+  return found ? { name: found.name, ownerId: found.ownerId, ownerName: found.owner?.name?.trim() || null } : null;
 }

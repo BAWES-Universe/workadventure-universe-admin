@@ -6,6 +6,7 @@ import { checkShare } from '@/lib/map-share-check';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { lockBotForApps } from '@/lib/bot-limits';
 
 /**
  * A saved record for each bot action that waits for a tap (#739).
@@ -288,6 +289,40 @@ const TASK_KEY = /^task:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 export const taskConversationKey = (itemId: string) => `task:${itemId}`;
 
 /**
+ * A card for an App's owner, in one step: the same thing asked again joins the card that waits, and only so many wait at once.
+ * Someone with no account can come back as someone new, so all of them share one person's allowance.
+ */
+async function addOwnerCard(data: Prisma.BotActionRequestUncheckedCreateInput, now: Date): Promise<{ action: ActionView; created: boolean }> {
+  return prisma.$transaction(async (tx) => {
+    await lockBotForApps(tx, data.botId);
+    const open = { botId: data.botId, status: 'waiting', reviewExpiresAt: { gt: now } } as const;
+    const waiting = await tx.botActionRequest.findFirst({
+      where: {
+        ...open,
+        conversationKey: data.conversationKey,
+        requesterKey: data.requesterKey,
+        askedByKey: data.askedByKey,
+        argumentsDigest: data.argumentsDigest,
+        heading: data.heading,
+        toolFingerprint: data.toolFingerprint,
+        policyRevision: data.policyRevision,
+        connectionRef: data.connectionRef,
+      },
+      include: { attempts: true },
+    });
+    if (waiting) return { action: toView(waiting), created: false };
+    const asker = await findUserByIdentifier(data.askedByKey ?? '');
+    const [theirs, all] = await Promise.all([
+      tx.botActionRequest.count({ where: { ...open, ...(asker && !asker.isGuest ? { askedByKey: data.askedByKey } : { askedByLabel: 'Someone' }) } }),
+      tx.botActionRequest.count({ where: { ...open, askedByKey: { not: null } } }),
+    ]);
+    if (theirs >= OWNER_CARDS_PER_PERSON || all >= OWNER_CARDS_PER_BRICK) throw new BotActionError(429, 'too_many_waiting', 'Requests are already waiting for the owner');
+    const row = await tx.botActionRequest.create({ data, include: { attempts: true } });
+    return { action: toView(row), created: true };
+  });
+}
+
+/**
  * Save a request that waits for a tap. The same `proposalKey` again returns the request already saved (a bot server that
  * restarted between saving and showing the card must not make a second one); the same key with different content (the
  * arguments, requester, conversation, heading, tool fingerprint, policy revision or what may be remembered) is refused. Remembering is never offered for deleting or sending.
@@ -339,29 +374,6 @@ export async function createRequest(
     throw new BotActionError(403, 'not_shared_owner', 'Only the App’s owner can say yes to that');
   }
   if (asked) {
-    const waiting = await prisma.botActionRequest.findFirst({
-      where: {
-        botId,
-        conversationKey: input.conversationKey,
-        requesterKey: input.requesterKey,
-        askedByKey: asked.askedByKey,
-        argumentsDigest: digest,
-        heading: input.heading,
-        toolFingerprint: input.toolFingerprint,
-        policyRevision: input.policyRevision,
-        connectionRef,
-        status: 'waiting',
-        reviewExpiresAt: { gt: now },
-      },
-      include: { attempts: true },
-    });
-    if (waiting) return { action: toView(waiting), created: false };
-    const open = { botId, status: 'waiting', reviewExpiresAt: { gt: now } } as const;
-    const [theirs, all] = await Promise.all([
-      prisma.botActionRequest.count({ where: { ...open, askedByKey: asked.askedByKey } }),
-      prisma.botActionRequest.count({ where: { ...open, askedByKey: { not: null } } }),
-    ]);
-    if (theirs >= OWNER_CARDS_PER_PERSON || all >= OWNER_CARDS_PER_BRICK) throw new BotActionError(429, 'too_many_waiting', 'Requests are already waiting for the owner');
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
   } else if (input.conversationKey.startsWith('task:')) {
     const itemId = TASK_KEY.exec(input.conversationKey)?.[1];
@@ -397,27 +409,26 @@ export async function createRequest(
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
   }
 
+  const data = {
+    botId,
+    proposalKey: input.proposalKey,
+    requesterKey: input.requesterKey,
+    conversationKey: input.conversationKey,
+    connectionRef,
+    toolName: input.toolName,
+    heading: input.heading,
+    toolFingerprint: input.toolFingerprint,
+    policyRevision: input.policyRevision,
+    arguments: encryptApiKey(encoded),
+    argumentsDigest: digest,
+    rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
+    coversWorkflows: input.coversWorkflows === true,
+    ...(asked ?? {}),
+    reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
+  } satisfies Prisma.BotActionRequestUncheckedCreateInput;
   try {
-    const row = await prisma.botActionRequest.create({
-      data: {
-        botId,
-        proposalKey: input.proposalKey,
-        requesterKey: input.requesterKey,
-        conversationKey: input.conversationKey,
-        connectionRef,
-        toolName: input.toolName,
-        heading: input.heading,
-        toolFingerprint: input.toolFingerprint,
-        policyRevision: input.policyRevision,
-        arguments: encryptApiKey(encoded),
-        argumentsDigest: digest,
-        rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
-        coversWorkflows: input.coversWorkflows === true,
-        ...(asked ?? {}),
-        reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
-      },
-      include: { attempts: true },
-    });
+    if (asked) return await addOwnerCard(data, now);
+    const row = await prisma.botActionRequest.create({ data, include: { attempts: true } });
     return { action: toView(row), created: true };
   } catch (error) {
     // Two saves with the same key at once: the second finds the first

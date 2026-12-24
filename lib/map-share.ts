@@ -17,7 +17,7 @@ import { canManageBotMcpServers } from '@/lib/bot-permissions';
 import { claimAppSlot, lockBotForApps } from '@/lib/bot-limits';
 import { endApprovalsForServers } from '@/lib/bot-actions';
 import { BotSettingsError } from '@/lib/bot-access-settings';
-import { mapBot, roleIdsOf, shareRoles, type MapBot } from '@/lib/map-share-check';
+import { mapBot, roleIdsOf, sameAppOnBrick, shareRoles, type MapBot } from '@/lib/map-share-check';
 
 export const AUDIENCES = ['everyone', 'roles', 'onlyMe'] as const;
 export type Audience = (typeof AUDIENCES)[number];
@@ -127,12 +127,20 @@ const ALL_ASK = { lookUp: 'asksFirst', make: 'asksFirst', change: 'asksFirst', d
 /** Add the caller's own connected App to a map Brick, or change who may use it and what it may do. */
 export async function setShare(botId: string, userId: string, connectionId: string, input: ShareInput): Promise<{ serverId: string; created: boolean }> {
   const bot = await managedMapBot(botId, userId);
-  const connection = await prisma.appConnection.findFirst({ where: { id: connectionId, ownerId: userId }, select: { id: true, name: true } });
+  const connection = await prisma.appConnection.findFirst({
+    where: { id: connectionId, ownerId: userId },
+    select: { id: true, name: true, source: true, providerToolkit: true, catalogKey: true, serverUrl: true },
+  });
   if (!connection) throw NOT_FOUND();
   const roleIds = input.audience === 'roles' ? await checkRoleIds(bot.room.world.universeId, input.roleIds) : [];
   return prisma.$transaction(async (tx) => {
     await lockBotForApps(tx, botId);
     const existing = await tx.botMcpServer.findFirst({ where: { botId, connectionId } });
+    const same = await sameAppOnBrick(tx, botId, connection, { exceptConnectionId: connectionId });
+    if (same) {
+      const whose = same.ownerId === userId ? `Your other ${same.name}` : same.ownerName ? `${same.ownerName}’s ${same.name}` : same.name;
+      throw new ShareError(409, `${whose} is already on this Brick. Take it off first.`);
+    }
     if (!existing) await claimAppSlot(tx, botId);
     // A grant already there through a lend was set up by whoever manages the Brick. As the owner's share it starts afresh:
     // nothing chosen on it before (headings, moved tools, confirmations, its switch) carries over

@@ -13,6 +13,7 @@ import { createMcpServerSchema, unsendableIssueMessage } from '@/lib/mcp/server-
 import { WITH_CONNECTION, addLinkSchema, connectedState, effectiveServer } from '@/lib/app-connections';
 import { sharedJobsOf } from '@/lib/app-share';
 import { isReadyMade, ownCopyOf, ownGrantsOf } from '@/lib/app-same';
+import { sameAppOnBrick } from '@/lib/map-share-check';
 
 export const runtime = 'nodejs';
 
@@ -294,6 +295,7 @@ export async function POST(
 
     // Soft cap: reject if bot already has 5 servers (atomic check+create)
     let repeated = false;
+    let taken = false;
     const server = await prisma.$transaction(async (tx) => {
       if (requestKey) {
         // A retry still returns the original grant when it filled the last slot.
@@ -310,6 +312,12 @@ export async function POST(
       }
       await claimAppSlot(tx, botId);
       if (bot.roomId) {
+        // Someone's App shared there already offers this: with both, the Brick could not tell whose to use (lib/map-share.ts)
+        const added = { source: 'map', providerToolkit: null, catalogKey: null, name: validatedData.name, serverUrl: validatedData.serverUrl };
+        if (await sameAppOnBrick(tx, botId, added, { sharedOnly: true })) {
+          taken = true;
+          return null;
+        }
         const app = await tx.appConnection.create({ data: {
           source: 'map', mapBotId: botId, requestKey, connectedById: userId, name: validatedData.name,
           serverUrl: validatedData.serverUrl, authType: validatedData.authType,
@@ -336,7 +344,7 @@ export async function POST(
       });
     });
 
-    if (!server) return NextResponse.json({ error: 'This request already added a different App.' }, { status: 409, headers: corsHeaders(request) });
+    if (!server) return NextResponse.json({ error: taken ? 'This App is already on this Brick. Take it off first.' : 'This request already added a different App.' }, { status: 409, headers: corsHeaders(request) });
     return NextResponse.json(
       {
         id: server.id,

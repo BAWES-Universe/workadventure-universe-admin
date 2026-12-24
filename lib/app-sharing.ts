@@ -12,6 +12,7 @@ import { encryptApiKey } from '@/lib/encryption';
 import { botUniverseId, startOfDay, startOfMonth } from '@/lib/app-uses';
 import { managesTeamApp } from '@/lib/app-team-access';
 import { isAppLendable } from '@/lib/app-lendable';
+import { sameAppOnBrick } from '@/lib/map-share-check';
 
 /**
  * Lending an app to a universe, and a universe's own apps (game #2001 step 7, the approved mock "Lending Apps to a team").
@@ -136,7 +137,8 @@ export async function lentTo(connectionId: string): Promise<LentTo[]> {
   for (const lend of lends) {
     const [grants, byBot, today] = await Promise.all([
       prisma.botMcpServer.findMany({
-        where: { connectionId, bot: { deletedAt: null, room: { world: { universeId: lend.universeId } } } },
+        // A map Brick its owner shares this App with themselves does not use the lend (lib/map-share.ts)
+        where: { connectionId, audience: null, bot: { deletedAt: null, room: { world: { universeId: lend.universeId } } } },
         select: { id: true, botId: true, enabled: true, bot: { select: { name: true } } },
         orderBy: { createdAt: 'asc' },
       }),
@@ -419,6 +421,9 @@ export async function grantSharedToBot(userId: string, connectionId: string, bot
       // Asked twice is the same grant, so it is never turned away for the cap
       const already = await tx.botMcpServer.findFirst({ where: { botId, connectionId } });
       if (already) return already;
+      // A person's shared App of the same kind is already there: with both, the Brick could not tell whose to use (lib/map-share.ts)
+      const app = await tx.appConnection.findUniqueOrThrow({ where: { id: connectionId } });
+      if (await sameAppOnBrick(tx, botId, app, { sharedOnly: true })) throw new AppConnectionError(409, `${app.name} is already on this Brick. Take it off first.`);
       // The same limit, held the same way, as adding an app by hand
       await claimAppSlot(tx, botId);
       return tx.botMcpServer.create({
