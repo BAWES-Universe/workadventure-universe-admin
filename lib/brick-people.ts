@@ -97,7 +97,7 @@ export async function lookUpPeople(
   const idOf = new Map(users.map((user) => [user.uuid, user.id]));
   const ids = users.map((user) => user.id);
 
-  const [cards, beenIn, settings, anyShared, noted] = await Promise.all([
+  const [cards, beenIn, settings, anyShared, noted, notedHeld] = await Promise.all([
     prisma.visitCard.findMany({ where: { userId: { in: ids } }, select: { userId: true, bio: true, links: true } }),
     worldsBeenIn(me.id),
     loadPeopleSettingsFor(ids),
@@ -111,8 +111,9 @@ export async function lookUpPeople(
       },
       select: { user1Id: true, user2Id: true },
     }),
+    prisma.heldFriendRequest.findMany({ where: { fromId: me.id, toId: { in: ids }, reason: { not: null } }, select: { toId: true } }),
   ]);
-  const notedIds = new Set(noted.flatMap((row) => [row.user1Id, row.user2Id]));
+  const notedIds = new Set([...noted.flatMap((row) => [row.user1Id, row.user2Id]), ...notedHeld.map((row) => row.toId)]);
 
   const people: FoundPerson[] = [];
   for (const person of shown) {

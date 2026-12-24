@@ -225,10 +225,11 @@ describe('POST /api/bots/:id/people/ask', () => {
     expect(cleanReason('🏴\u{e0067}\u{e0062}\u{e007f}')).toBe('🏴\u{e0067}\u{e0062}\u{e007f}');
   });
 
-  it('never tells a block apart from anyone who cannot be asked', async () => {
+  it('answers as sent when they blocked you, and they get nothing', async () => {
     row('a', 'l', 'blocked', 'l');
-    expect(await ask(hello)).toEqual({ status: 403, body: { error: 'cannot_ask' } });
-    expect(tellGameFriendsChanged).not.toHaveBeenCalled();
+    expect(await ask(hello)).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+    expect(db.friendships).toEqual([expect.objectContaining({ status: 'blocked' })]);
+    expect(db.held).toEqual([expect.objectContaining({ fromId: 'a', toId: 'l' })]);
     db.friendships.length = 0;
     expect(await ask({ ...hello, targetUuid: 'uuid-g' })).toEqual({ status: 403, body: { error: 'cannot_ask' } });
   });
