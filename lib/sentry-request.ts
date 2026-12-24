@@ -111,3 +111,11 @@ export function cleanSentryRequest<E extends object>(event: E): E {
   clean(record as Record<string, unknown>, 0, new WeakSet());
   return event;
 }
+
+/**
+ * Sentry keeps the last console lines as breadcrumbs and sends them with every error. A line can hold what somebody
+ * wrote, an email or a token, so none are kept: errors still carry their stack.
+ */
+export function withoutConsoleLines<Breadcrumb extends { category?: string }>(breadcrumb: Breadcrumb): Breadcrumb | null {
+  return breadcrumb.category === 'console' ? null : breadcrumb;
+}

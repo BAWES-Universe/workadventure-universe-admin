@@ -25,6 +25,8 @@ const server = http.createServer((request, response) => {
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk as Buffer);
       await fetch(String(process.env.PROOF_OUTGOING));
+      // A console line a route might print: none may go out with the error
+      console.info('signed in with', String(request.headers.authorization));
       Sentry.captureException(new Error(`the proof route failed on ${request.url}`));
       response.end('ok');
     },

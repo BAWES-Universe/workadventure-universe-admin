@@ -5,7 +5,7 @@ import { fork } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { cleanSentryRequest, withoutQueries } from '@/lib/sentry-request';
+import { cleanSentryRequest, withoutConsoleLines, withoutQueries } from '@/lib/sentry-request';
 
 const HEADERS = {
   authorization: 'Bearer AUTHSECRET',
@@ -143,13 +143,22 @@ describe('addresses and long texts', () => {
   });
 });
 
+describe('withoutConsoleLines', () => {
+  it('drops console lines and keeps every other breadcrumb', () => {
+    const request = { category: 'http', data: { method: 'GET' } };
+    expect(withoutConsoleLines({ category: 'console', message: 'a token' })).toBeNull();
+    expect(withoutConsoleLines(request)).toBe(request);
+  });
+});
+
 describe('both server configs', () => {
   it.each(['sentry.server.config', 'sentry.edge.config'])('%s cleans errors and traces', (file) => {
     jest.isolateModules(() => {
       const init = jest.fn();
       jest.doMock('@sentry/nextjs', () => ({ init }));
       jest.requireActual(`../../${file}`);
-      const { beforeSend, beforeSendTransaction } = init.mock.calls[0][0];
+      const { beforeBreadcrumb, beforeSend, beforeSendTransaction } = init.mock.calls[0][0];
+      expect(beforeBreadcrumb({ category: 'console', message: 'a token' })).toBeNull();
       for (const hook of [beforeSend, beforeSendTransaction]) {
         const sent = hook({ request: { url: '/api/x?token=QUERYSECRET', headers: { ...HEADERS } }, contexts: { trace: { data: attributes() } } });
         expect(JSON.stringify(sent)).not.toMatch(PRIVATE);
