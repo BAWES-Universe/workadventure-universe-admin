@@ -13,7 +13,6 @@ jest.mock('@/lib/db', () => ({
   },
 }));
 jest.mock('@/lib/oidc', () => ({ authenticateRequest: jest.fn() }));
-jest.mock('@/lib/discord', () => ({ notifyRoomAccess: jest.fn() }));
 
 import { prisma } from '@/lib/db';
 import { authenticateRequest } from '@/lib/oidc';

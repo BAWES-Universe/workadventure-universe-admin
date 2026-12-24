@@ -6,7 +6,6 @@ import { parsePlayUri } from '@/lib/utils';
 import { authenticateRequest } from '@/lib/oidc';
 import { prisma } from '@/lib/db';
 import { resolveTextureUrls, resolveCompanionTexture } from '@/lib/avatar-catalog-validator';
-import { notifyRoomAccess } from '@/lib/discord';
 import { isBotIdentifier } from '@/lib/bot-visitor';
 import { brickIsHereFor } from '@/lib/brick-visit';
 import { isLinkableGuestId, linkGuestVisits } from '@/lib/guest-sign-in-link';
@@ -655,37 +654,6 @@ export async function GET(request: NextRequest) {
         world: world,
         chatID: chatID || account?.matrixChatId || undefined,
       };
-      
-      // Send Discord webhook notification (non-blocking)
-      // Ensure we use the user record's name/email if available (prefer user record over request params)
-      // Always prefer user record values if user exists
-      const webhookUserName = account ? (account.name || userName) : userName;
-      const webhookUserEmail = account ? (account.email || userEmail) : userEmail;
-      
-      // Determine actual guest status for webhook: 
-      // - If user has membership tags, they're not a guest
-      // - If user exists and isGuest is false, they're not a guest
-      // - Otherwise, they're a guest
-      const webhookIsGuest = !account || (account.isGuest && membershipTags.length === 0);
-      
-      // Ensure membership tags are passed correctly
-      const webhookTags = membershipTags;
-      
-      notifyRoomAccess({
-        userName: webhookUserName,
-        userEmail: webhookUserEmail,
-        userUuid: visitorUuid,
-        isGuest: webhookIsGuest,
-        tags: webhookTags,
-        playUri: playUri,
-        universe: universe,
-        world: world,
-        room: room,
-        ipAddress: ipAddress,
-      }).catch((error) => {
-        // Log but don't fail the request if webhook fails
-        console.error('Failed to send Discord webhook:', error);
-      });
       
       return NextResponse.json(response);
     } catch (parseError) {
