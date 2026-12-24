@@ -2496,4 +2496,96 @@ run('the team Library (real database)', () => {
       });
     });
   });
+
+  describe('the Library asks again when it writes: someone removed or banned while their own upload ran adds nothing (release check, finding 7b)', () => {
+    let n = 0;
+    const newKeys = (before: Set<string>) => [...store.files.keys()].filter((key) => !before.has(key));
+    /** A member who is out by the time the write starts: `leave` runs when their upload is in the bucket. */
+    async function inTheMiddle(role: 'admin' | undefined, leave: (userId: string) => Promise<unknown>) {
+      const who = `mid${n++}x${tag}`;
+      await makeUser(who);
+      await join('a', who, role);
+      let left = false;
+      const files = { ...fakeFiles, put: async (...args: Parameters<typeof fakeFiles.put>) => { const done = await fakeFiles.put(...args); if (!left) { left = true; await leave(people[who].id); } return done; } };
+      return { who, ctxMid: () => ({ files, now: new Date() }) };
+    }
+    const removeFromUniverse = (userId: string) => prisma.universeMember.deleteMany({ where: { universeId: universes.a, userId } });
+    const banFromWorld = async (userId: string) => {
+      const world = await prisma.world.findFirstOrThrow({ where: { universeId: universes.a } });
+      return prisma.ban.create({ data: { userId, worldId: world.id, isActive: true } });
+    };
+
+    test('add: removed during the upload -> not found, no copy, no file left, nothing listed', async () => {
+      const { who, ctxMid } = await inTheMiddle(undefined, removeFromUniverse);
+      const source = await makeArtifact(who, { media: true });
+      const before = new Set(store.files.keys());
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id }, ctxMid()))).toBe('not_found');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      expect(newKeys(before)).toEqual([]);
+      expect(await prisma.libraryPendingFile.count({ where: { key: { startsWith: `library/${universes.a}/` } } })).toBe(0);
+    });
+
+    test('add: banned from a world during the upload -> not found, no copy', async () => {
+      const { who, ctxMid } = await inTheMiddle(undefined, banFromWorld);
+      const source = await makeArtifact(who);
+      const before = new Set(store.files.keys());
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id }, ctxMid()))).toBe('not_found');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      expect(newKeys(before)).toEqual([]);
+    });
+
+    test('add onto a shelf: an organizer who lost the right during the upload is told so, and nothing is added', async () => {
+      const { who, ctxMid } = await inTheMiddle('admin', (userId) => prisma.universeMemberRole.deleteMany({ where: { member: { universeId: universes.a, userId } } }));
+      const shelf = (await createShelf({ universeId: universes.a, person: personOf('admin'), name: `Mid ${tag} ${n}` }, ctx())).shelf;
+      const source = await makeArtifact(who);
+      const before = new Set(store.files.keys());
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id, shelfId: shelf.id }, ctxMid()))).toBe('organize_required');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      expect(newKeys(before)).toEqual([]);
+    });
+
+    test('update: removed during the upload -> not found, still one version, the new file is gone', async () => {
+      const { who, ctxMid } = await inTheMiddle(undefined, removeFromUniverse);
+      const source = await makeArtifact(who, { versions: 2 });
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id, version: 1 }, ctx())).item;
+      const before = new Set(store.files.keys());
+      expect(await refused(updateTeamCopy({ itemId: item.id, person: personOf(who), version: 2 }, ctxMid()))).toBe('not_found');
+      expect(await prisma.libraryItemVersion.count({ where: { itemId: item.id } })).toBe(1);
+      expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).latestVersion).toBe(1);
+      expect(newKeys(before)).toEqual([]);
+    });
+
+    test('shelf writes: created, placed, taken off and put in order only by someone who is still an organizer when the write starts', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      const shelf = (await createShelf({ universeId: universes.a, person: personOf('admin'), name: `Mid shelf ${tag}` }, ctx())).shelf;
+      await placeOnShelf({ shelfId: shelf.id, itemId: item.id, person: personOf('admin') }, ctx());
+      const original = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      // Each call: the person's organizer role is taken away just as the write starts
+      const calls: [string, (person: ReturnType<typeof personOf>) => Promise<unknown>][] = [
+        ['create', (person) => createShelf({ universeId: universes.a, person, name: `Never ${tag}` }, ctx())],
+        ['place', (person) => placeOnShelf({ shelfId: shelf.id, itemId: item.id, person }, ctx())],
+        ['remove', (person) => removeFromShelf({ shelfId: shelf.id, itemId: item.id, person }, ctx())],
+        ['reorder', (person) => reorderShelf({ shelfId: shelf.id, itemIds: [item.id], person }, ctx())],
+      ];
+      for (const [name, call] of calls) {
+        const who = `shelf-${name}-${n++}x${tag}`;
+        await makeUser(who);
+        await join('a', who, 'admin');
+        const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+          await prisma.universeMember.deleteMany({ where: { universeId: universes.a, userId: people[who].id } });
+          return original(...args);
+        }) as never);
+        try {
+          expect([name, await refused(call(personOf(who)))]).toEqual([name, 'not_found']);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+      expect(await prisma.libraryShelf.count({ where: { universeId: universes.a, name: `Never ${tag}` } })).toBe(0);
+      // Untouched: the shelf still holds the copy
+      expect(await prisma.libraryShelfItem.count({ where: { shelfId: shelf.id, itemId: item.id } })).toBe(1);
+    });
+  });
+
 });
