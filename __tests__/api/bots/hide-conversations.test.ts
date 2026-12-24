@@ -82,7 +82,7 @@ beforeEach(() => {
   manages.mockReset().mockResolvedValue(true);
   botIs(null);
   // No rows left under an email (#505) in these tests; a save also asks the database what time it is
-  db.$queryRaw = jest.fn(async (sql: TemplateStringsArray) => (String(sql).includes('clock_timestamp') ? [{ now: new Date() }] : []));
+  (prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mockReset().mockImplementation(async (sql: TemplateStringsArray) => (String(sql).includes('clock_timestamp') ? [{ now: new Date() }] : []));
   // No Brick in these tests was purged
   db.brickPurge.count.mockResolvedValue(0);
   db.botsConversation.findMany.mockResolvedValue([TRANSCRIPT]);
