@@ -8,6 +8,7 @@ import { getOutputStore } from '@/lib/workbench/store';
 import { ACCOUNT_DATA, SECRETS, type Entry } from '@/lib/account/registry';
 import { personOf, type Person } from '@/lib/account/ids';
 import { accountStore } from '@/lib/account/file-store';
+import { STORED } from '@/lib/brick-files';
 import { brickFileBytes } from '@/lib/account/brick-file';
 import { chatFile, chatFiles, chatMessages, ChatNotTheirs, type ChatPerson, type SentChat, type SentFile } from '@/lib/account/chat';
 import { zip, type ZipEntry } from '@/lib/account/zip';
@@ -138,7 +139,7 @@ async function* contents(person: Person, now: Date): AsyncGenerator<ZipEntry> {
 
   // Only a copy known to be theirs: a row alone can name somebody else's file (lib/brick-files.ts)
   const kept = await prisma.botFile.findMany({
-    where: { OR: [{ ownerId: person.userId }, { personRef: { in: person.refs }, ownerId: null }], uploadProven: true },
+    where: { AND: [{ OR: [{ ownerId: person.userId }, { personRef: { in: person.refs }, ownerId: null }] }, STORED] },
     select: { name: true, sizeBytes: true, bucket: true, fileId: true, url: true },
     orderBy: { createdAt: 'asc' },
   });

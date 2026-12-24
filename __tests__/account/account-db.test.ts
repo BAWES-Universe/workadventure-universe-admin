@@ -256,9 +256,10 @@ run('a person’s data file and account deletion', () => {
     const sentFile = [...entries.keys()].find((name) => name.startsWith('files/chats/'))!;
     expect(sentFile.split('/')).toHaveLength(3);
     expect(entries.get(sentFile)!.toString()).toBe('a cat');
-    // Brick files known to be theirs come along, asked of the game by where they are kept; a row that proves nothing does not
+    // Brick files known to be theirs come along (as for removing them: what they sent in a direct chat needs no mark), asked of
+    // the game by where they are kept; a row that proves nothing does not
     const kept = [...entries.keys()].filter((name) => name.startsWith('files/bricks/'));
-    expect(kept.map((name) => name.replace(/^files\/bricks\/\d+-/, '')).sort()).toEqual(['plan.pdf', 'tree.png']);
+    expect(kept.map((name) => name.replace(/^files\/bricks\/\d+-/, '')).sort()).toEqual(['cat.png', 'plan.pdf', 'tree.png']);
     const stored = (global.fetch as unknown as jest.Mock).mock.calls
       .filter(([url]) => String(url).endsWith('/chat-account/file'))
       .map(([, init]) => (JSON.parse(String((init as RequestInit).body)) as { stored?: { bucket: string; fileId: string } }).stored)

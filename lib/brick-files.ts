@@ -372,7 +372,7 @@ function storedOf(row: StoredRow): StoredFile | null {
 }
 
 /** The rows that have a stored file known to be theirs. */
-const STORED = {
+export const STORED = {
   AND: [{ OR: [{ uploadProven: true }, { chatKind: 'dm', source: 'person' }] }, { OR: [{ bucket: { not: null }, fileId: { not: null } }, { url: { not: null } }] }],
 } satisfies Prisma.BotFileWhereInput;
 /** Of those, the ones made for a direct chat: the ones that also go when a row is forgotten or its days are up. */
