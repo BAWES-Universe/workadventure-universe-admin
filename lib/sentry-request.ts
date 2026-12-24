@@ -25,11 +25,15 @@ const SIGN_IN = /\/\/[^\s/?#"`<>]*@/g;
 const NAMED_VALUE = /[?#][^?#=]*=/;
 
 // Who a person is, written into any text, addresses included: an email address, or a chat id
-// (@sara_example.test:chat.example.test), plain or encoded. A chat id is made from the email. Both need a domain that
-// ends in letters, so @scope/pkg@1.2.3 is left alone; every part has a longest length, so a long text stays cheap
+// (@sara_example.test:chat.example.test), plain or encoded. A chat id is made from the email; its server is a host name,
+// an IPv4 address or a bracketed IPv6 address. An email needs a domain that ends in letters, so pkg@1.2.3 is left alone.
+// Every part has a longest length, so a long text stays cheap
 const CHAT_ID =
-  /(?:@|%40)[\w.=+-]{1,128}(?::|%3A)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}(?::\d{1,5}|%3A\d{1,5})?/gi;
+  /(?:@|%40)(?:[\w.=+-]|%(?:2B|2F|3D)){1,128}(?::|%3A)(?:(?:\[|%5B)(?:[0-9A-F.:]|%3A){2,45}(?:\]|%5D)|[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8})(?:(?::|%3A)\d{1,5})?/gi;
 const EMAIL = /[\w.+%-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/gi;
+
+// An escaped letter, digit, - . _ or ~ means the same written out, so sara%40%65xample.test is an email too
+const PLAIN_ESCAPE = /%(?:2[DE]|3[0-9]|4[1-9A-F]|5[0-9AF]|6[1-9A-F]|7[0-9AE])/gi;
 
 /** The longest a kept header is sent. */
 const MAX_HEADER = 500;
@@ -59,7 +63,12 @@ export function withoutQueries(value: string): string {
 
 /** The same text with every email address and chat id in it masked. */
 export function withoutPeople(value: string): string {
-  return value.replace(CHAT_ID, '[chat id]').replace(EMAIL, '[email]');
+  const plain = value.includes('%')
+    ? value.replace(PLAIN_ESCAPE, (escape) => String.fromCharCode(parseInt(escape.slice(1), 16)))
+    : value;
+  const masked = plain.replace(CHAT_ID, '[chat id]').replace(EMAIL, '[email]');
+  // A text that names nobody stays as it was written
+  return masked === plain ? value : masked;
 }
 
 /** One address, cut at its first ? or #, without any name and password. */

@@ -202,7 +202,7 @@ export async function POST(
           } = memory;
 
           if (!userUuid) {
-            console.warn('Skipping memory entry without userUuid:', memory);
+            console.warn('Skipping memory entry without userUuid');
             continue; // Skip invalid entries
           }
 
@@ -247,15 +247,15 @@ export async function POST(
                 finalIsGuest = true;
                 if (process.env.NODE_ENV === 'development') {
                   if (isEmail) {
-                    console.warn(`User email ${userUuid} not found in database, treating as guest`);
+                    console.warn('User email not found in database, treating as guest');
                   } else {
-                    console.warn(`User UUID ${userUuid} not found in database, treating as guest`);
+                    console.warn('User UUID not found in database, treating as guest');
                   }
                 }
               }
             } catch (err) {
               // Database error during lookup - log but continue as guest
-              console.error(`Error looking up user (email/uuid: ${userUuid}):`, err);
+              console.error('Error looking up user:', err);
               finalIsGuest = true;
             }
           } else {
