@@ -193,7 +193,7 @@ export async function GET(request: NextRequest) {
       // The identifier is whatever the caller sent, so that account's details never go with this visit (#408): it is
       // answered, recorded and announced as the guest it is, under the name they typed, with no email, tags, chat or card.
       const account = unverifiedAccount ? null : user;
-      // Who the visit and the Discord note are about: not under the id they sent when that account wasn't verified, so
+      // Who the visit is recorded as: not under the id they sent when that account wasn't verified, so
       // it never reads as that person's (#421). A guest id made from it instead, so their visits still group as one guest's.
       const visitorUuid = unverifiedAccount ? unverifiedGuestId(finalUuid) : finalUuid;
       if (unverifiedAccount) {
@@ -568,7 +568,6 @@ export async function GET(request: NextRequest) {
       const actualIsGuestForAnalytics = !account || (account.isGuest && membershipTags.length === 0);
       
       // Bots join rooms through this same check. Their joins are reconnects, not visits, so they aren't recorded.
-      // (The Discord notification below still goes out as before.)
       if (!isBotIdentifier(finalUuid)) {
         await prisma.roomAccess.create({
           data: {
