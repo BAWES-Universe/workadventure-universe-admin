@@ -285,6 +285,19 @@ run('goals and tasks, in a real database', () => {
     expect(await changeItem(tala.brickId, watch.id, { userId: tala.uuid, action: 'reopen' }, at(5 * HOUR))).toMatchObject({ ok: true, item: { state: 'on', nextDueAt: at(6 * HOUR).toISOString() } });
   });
 
+  it('keeps a watch on while its news did not all fit, and ends it with the report that says the rest', async () => {
+    const tiam = await person('tiam');
+    const watch = await set(tiam, { kind: 'watch', words: 'My shipments', condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
+    const mine = async (now: Date) => (await claimDueRuns(now)).find((one) => one.itemId === watch.id)!;
+    const first = await mine(at(HOUR + MIN));
+    const part = runReportSchema.parse({ state: 'done', attempt: first.attempt, outcome: 'spoke', result: 'Four arrived', more: true });
+    expect(await finishRun(first.runId, part, at(HOUR + 2 * MIN))).toMatchObject({ ok: true, item: { state: 'on' } });
+    const next = await mine(at(2 * HOUR + MIN));
+    expect(await finishRun(next.runId, runReportSchema.parse({ state: 'done', attempt: next.attempt, outcome: 'spoke', result: 'Two more arrived' }), at(2 * HOUR + 2 * MIN))).toMatchObject({ ok: true, item: { state: 'done' } });
+    // The same mark is kept with a delivery, for a run that is reported only after a restart
+    expect(deliveredSchema.parse({ eventId: '$x', report: { outcome: 'spoke', result: 'Four arrived', more: true } }).report).toMatchObject({ more: true });
+  });
+
   it('hands a run that was never reported out again with the same id, then gives it up as failed', async () => {
     const yara = await person('yara');
     const item = await set(yara, { kind: 'schedule', cadence: { type: 'every', minutes: 60 } });
@@ -1031,9 +1044,9 @@ run('goals and tasks, in a real database', () => {
     // The first reply of the person's window was at NOW; it lasts 5 hours, so it ends at 11:00 UTC
     const WINDOW_ENDS = at(5 * HOUR);
 
-    async function usage(who: { id: string; brickId: string }, count: number, channel: 'dm' | 'task') {
+    async function usage(who: { id: string; brickId: string }, count: number, channel: 'dm' | 'task', brickRunId: string | null = null) {
       await prisma.botsAiProvider.upsert({ where: { providerId: 'universe-ai' }, create: { providerId: 'universe-ai', name: 'Universe AI', type: 'universe-ai', enabled: true }, update: {} });
-      await prisma.botsAiUsage.createMany({ data: Array.from({ length: count }, () => ({ botId: who.brickId, providerId: 'universe-ai', talkedPersonId: who.id, channel, timestamp: at(MIN) })) });
+      await prisma.botsAiUsage.createMany({ data: Array.from({ length: count }, () => ({ botId: who.brickId, providerId: 'universe-ai', talkedPersonId: who.id, channel, brickRunId, timestamp: at(MIN) })) });
       await prisma.replyWindow.upsert({ where: { key: `ua:person:${who.id}` }, create: { key: `ua:person:${who.id}`, startedAt: NOW }, update: { startedAt: NOW } });
     }
     const mineIn = (work: { runs: { itemId: string }[] }, ...ids: string[]) => work.runs.filter((one) => ids.includes(one.itemId));
@@ -1207,9 +1220,10 @@ run('goals and tasks, in a real database', () => {
       const lastItem = byId[byId.length - 1];
       const lastOwner = owners[watches.indexOf(lastItem)];
       await recordGrant({ personId: lastOwner.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: lastOwner.id, grantKey: `gslater-none-${randomUUID()}`, noLimit: true });
-      const work = await claimWork(at(HOUR + 25 * MIN), 50, 2);
-      expect(mineIn(work, lastItem.id)).toHaveLength(1);
-      for (const watch of byId.slice(0, 3)) expect(mineIn(work, watch.id)).toEqual([]);
+      // Each ask looks at two, and the next one carries on after them: the last is reached after enough asks
+      const seen: string[] = [];
+      for (let ask = 0; ask < 100 && !seen.includes(lastItem.id); ask++) seen.push(...mineIn(await claimWork(at(HOUR + 25 * MIN), 50, 2), ...byId.map((one) => one.id)).map((run) => run.itemId));
+      expect(seen).toEqual([lastItem.id]);
     });
 
     it('lets room that fits only some of a person’s waiting items carry on only those: the rest keep their wait and are not told again', async () => {
@@ -1423,9 +1437,41 @@ run('goals and tasks, in a real database', () => {
     it('another try of a run let in under the share goes out though its own calls have since filled it', async () => {
       const gsmid = await person('gsmid');
       const watch = await set(gsmid, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
-      expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id)).toHaveLength(1);
-      await usage(gsmid, 9, 'task');
+      const first = mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id);
+      expect(first).toHaveLength(1);
+      await usage(gsmid, 9, 'task', (await runsOf(watch.id))[0].id);
       expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toHaveLength(1);
+    });
+
+    it('another try waits when the usage was spent since the run was let in', async () => {
+      const gsspent = await person('gsspent');
+      const watch = await set(gsspent, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id)).toHaveLength(1);
+      await usage(gsspent, 30, 'dm');
+      expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
+      expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped' });
+    });
+
+    it('a run handed out on its owner\u2019s own key is checked against their usage if Universe AI ends up paying', async () => {
+      const gslate = await person('gslate');
+      await ownKey(gslate, {});
+      const watch = await set(gslate, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(gslate, 30, 'dm');
+      const [run] = mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id) as { itemId: string; runId: string; attempt: number }[];
+      // Its own key pays: nothing of Universe AI's is checked
+      expect(await checkRun(run.runId, run.attempt, at(HOUR + 3 * MIN))).toEqual({ ok: true });
+      expect(await checkRun(run.runId, run.attempt, at(HOUR + 3 * MIN), 'universe')).toEqual({ ok: false, reason: 'no_room' });
+      expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped', universeAi: false });
+      expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).nextDueAt).toEqual(at(HOUR + 8 * MIN));
+    });
+
+    it('takes such a run on as Universe AI\u2019s when there is room, and counts it from then', async () => {
+      const gsroom = await person('gsroom');
+      await ownKey(gsroom, {});
+      const watch = await set(gsroom, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const [run] = mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id) as { itemId: string; runId: string; attempt: number }[];
+      expect(await checkRun(run.runId, run.attempt, at(HOUR + 3 * MIN), 'universe')).toEqual({ ok: true });
+      expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'claimed', universeAi: true });
     });
 
     it('a run that used Universe AI stays counted when its own key works again before the next try', async () => {

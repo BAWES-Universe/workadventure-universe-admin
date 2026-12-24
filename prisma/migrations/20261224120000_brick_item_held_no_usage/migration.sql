@@ -1,2 +1,5 @@
 -- Whether a waiting goal or task waits because its owner has no Universe AI usage at all, so no screen or message names a time it carries on.
+-- Adding the column takes the table only for an instant; if it cannot have it within the wait, the migration stops and is run again.
+SET lock_timeout = '5s';
 ALTER TABLE "brick_items" ADD COLUMN "held_no_usage" BOOLEAN NOT NULL DEFAULT false;
+RESET lock_timeout;

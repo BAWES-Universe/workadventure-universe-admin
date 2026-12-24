@@ -80,7 +80,7 @@ describe('a key whose provider has no model list (#456)', () => {
 });
 
 describe('editSavedKey', () => {
-  it('moves a key to its new address on the SAME row, and never touches lends or bots', async () => {
+  it('moves a key to its new address on the SAME row, and never moves lends or bots', async () => {
     const result = await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com/v1' });
     expect(result).toEqual({ ok: true, model: 'qwen3-8b', endpoint: 'https://new.trycloudflare.com' });
     expect(probeModels).toHaveBeenCalledWith(expect.objectContaining({ kind: 'lmstudio', address: 'https://new.trycloudflare.com/v1' }));
@@ -92,7 +92,8 @@ describe('editSavedKey', () => {
     // Lends are other rows keyed on the provider; the edit only ever updates the one provider row
     // The model is on the list, so what the provider says about it is refreshed too; nothing else changes
     expect(Object.keys(call.data).sort()).toEqual(['endpoint', 'healthCheckedAt', 'model', 'settings', 'supportsVision', 'tested', 'testedAt']);
-    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    // The bots stay as they are; only their choice gets a new number, so a late reply about the old address counts for nothing
+    expect(db.bot.updateMany.mock.calls).toEqual([[{ where: { aiProviderRef: 'key-1' }, data: { aiAssignmentRev: { increment: 1 } } }]]);
   });
 
   it('changes the model, checks it is on the list, and asks the saved key for a reply from it', async () => {
@@ -362,6 +363,13 @@ describe('editSavedKey', () => {
     expect(await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com' })).toMatchObject({ ok: true });
     expect(markWorking).not.toHaveBeenCalled();
     expect(db.botsAiProvider.updateMany.mock.calls[0][0].data).toMatchObject({ tested: false });
+  });
+
+  it('keeps a Down key Down when the model refused the small and the normal ask: no reply came', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue({ ...lmStudio, downSince: new Date('2026-10-19T12:00:00Z') });
+    (probeChat as jest.Mock).mockResolvedValue({ ok: false, reason: 'request', message: 'a chat call failed (400).' });
+    expect(await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com' })).toMatchObject({ ok: true });
+    expect(markWorking).not.toHaveBeenCalled();
   });
 
   it('saves the new address and a model picked on it in one step', async () => {

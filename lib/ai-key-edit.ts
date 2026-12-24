@@ -191,6 +191,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
         ...(onList ? { supportsVision: caps.vision ?? null } : {}),
       },
     });
+    // A new address is a new choice for every bot on the key: what a reply sent to the old one reports no longer counts for it
+    if (saved.count > 0 && target.target.endpoint !== key.endpoint) await tx.bot.updateMany({ where: { aiProviderRef: id }, data: { aiAssignmentRev: { increment: 1 } } });
     // Only the model the key has now, read under the lock: one it had when this edit was opened may have been left since,
     // and a bot put on it on purpose afterwards keeps it
     const from = before?.model && before.model !== model ? before.model : null;
@@ -220,8 +222,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (count === 0) return { ok: false, status: 409, message: 'This key changed while it was checked. Open Edit again.' };
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
-  // It just answered a chat call, or only refused the small size of it, so a key that was Down is Working again. Any other failure of
-  // the second ask (the key refused, out of credit, no answer) says it is not.
-  if (key.downSince && (again.ok || refusedTinyRequest(again))) await markWorking({ providerId: key.providerId, ownerId });
+  // Only a real reply brings a Down key back. A refused request, a busy provider or no answer proves nothing: the next check decides.
+  if (key.downSince && again.ok) await markWorking({ providerId: key.providerId, ownerId });
   return { ok: true, model, endpoint: target.target.endpoint };
 }

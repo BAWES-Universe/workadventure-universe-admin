@@ -332,6 +332,21 @@ async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Pr
 }
 
 /**
+ * Marks a key tested by a real reply. The reply names the Brick's choice number and model, and both must still be the Brick's: a change of
+ * the key's address or of the model gives the number anew, so a late reply about what the key was before marks nothing. The key's row is
+ * held first, as an edit holds it, so the Brick is read after any edit that was saving.
+ */
+async function markTested(providerId: string, botId: string, model: string, assignment: number): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const key = await tx.$queryRaw<{ model: string | null }[]>`SELECT "model" FROM "bots_ai_providers" WHERE "provider_id" = ${providerId} AND "tested" = false AND "down_since" IS NULL FOR UPDATE`;
+    if (key.length === 0) return;
+    const bot = await tx.bot.findFirst({ where: { id: botId, aiProviderRef: providerId, aiAssignmentRev: assignment, deletedAt: null }, select: { aiModel: true } });
+    if (!bot || (bot.aiModel ?? key[0].model) !== model) return;
+    await tx.botsAiProvider.updateMany({ where: { providerId, tested: false }, data: { tested: true, testedAt: new Date() } });
+  });
+}
+
+/**
  * A reply on a personal key worked or failed (the bot server tells us, by bot id, only for replies it really sent
  * through the key). A success clears a run of failures; two failures in a row, or a rejection, mark the key Down. A Down
  * key is not on the replies' path, so only a check brings it back. A missing model (404) is about that bot's model only
@@ -356,8 +371,8 @@ export async function recordReply(
   if (key.downSince) return;
   if (outcome.ok) {
     if (key.failedReplies > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0 } });
-    // A real reply is the test a key saved without one was waiting for
-    if (key.tested === false) await prisma.botsAiProvider.updateMany({ where: { providerId, tested: false }, data: { tested: true, testedAt: new Date() } });
+    // A real reply is the test a key saved without one was waiting for, only when it went out on the key as it is now
+    if (key.tested === false && botId && model !== undefined && assignment !== undefined) await markTested(providerId, botId, model, assignment);
     // One reply that works is the proof the model takes that Brick's requests: it leaves the run, the others stay. A reply of a Brick that was
     // never refused changes nothing (the statement finds no entry). A passing check does not do this (the tiny request it sends is the one that passed all along).
     // ...and only that reply: a late one that went out on a model the Brick has left says nothing about the one it is on now (this key's row only,
