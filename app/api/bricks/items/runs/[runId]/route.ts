@@ -32,7 +32,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 
 /**
  * POST /api/bricks/items/runs/:runId
- *   { attempt, state: done | failed, outcome?: quiet | spoke | waiting, result?, error?, progress?: { statusLine?, steps?, waitingFor? }, reached?, ask?: unsure | date_passed,
+ *   { attempt, state: done | failed, outcome?: quiet | spoke | waiting, result?, error?, progress?: { statusLine?, steps?, waitingFor? }, reached?, ask?: unsure | date_passed, askAgain?,
  *     complete?, more?, raised?: [{ source, ref, state? }], held?: [{ source, ref, state? }] }
  * How the run went. It is recorded as reported, failed ones too; what it means for the item is applied only while the item
  * is still as it was when the run was claimed. Answers { item, applied, failuresInRow, tellPerson, askPerson }: `tellPerson` is true once, when a failure is the one Brick must tell

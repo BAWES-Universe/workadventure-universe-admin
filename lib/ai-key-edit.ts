@@ -177,8 +177,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   const count = await prisma.$transaction(async (tx) => {
     // Another Change model may have saved while this one was checked: bots it moved are on its model, so they move too. The
     // row is locked first, so a save at the same moment waits for this one and then reads the model it saved.
-    if (movesBots) await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${id} AND "owner_id" = ${ownerId} FOR UPDATE`;
-    const before = movesBots ? await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { model: true } }) : null;
+    await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${id} AND "owner_id" = ${ownerId} FOR UPDATE`;
+    const before = await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { model: true, endpoint: true } });
     const saved = await tx.botsAiProvider.updateMany({
       where: { providerId: id, ownerId, ...(typedModel === null ? { model: key.model } : {}) },
       data: {
@@ -191,11 +191,12 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
         ...(onList ? { supportsVision: caps.vision ?? null } : {}),
       },
     });
-    // A new address is a new choice for every bot on the key: what a reply sent to the old one reports no longer counts for it
-    if (saved.count > 0 && target.target.endpoint !== key.endpoint) await tx.bot.updateMany({ where: { aiProviderRef: id }, data: { aiAssignmentRev: { increment: 1 } } });
+    // A new address, or a key saved without a reply to show for it, is a new choice for every bot on it: what a reply sent before reports
+    // no longer counts for it
+    if (saved.count > 0 && before && (before.endpoint !== target.target.endpoint || !answered)) await tx.bot.updateMany({ where: { aiProviderRef: id }, data: { aiAssignmentRev: { increment: 1 } } });
     // Only the model the key has now, read under the lock: one it had when this edit was opened may have been left since,
     // and a bot put on it on purpose afterwards keeps it
-    const from = before?.model && before.model !== model ? before.model : null;
+    const from = movesBots && before?.model && before.model !== model ? before.model : null;
     if (saved.count > 0 && from) {
       const lends = await tx.aiKeyLend.findMany({ where: { providerId: id }, select: { universeId: true, models: true } });
       const closed = lends.filter((lend) => !(lendModels(lend.models)?.includes(model) ?? true)).map((lend) => lend.universeId);

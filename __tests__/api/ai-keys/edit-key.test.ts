@@ -256,14 +256,22 @@ describe('editSavedKey', () => {
     expect(lock.invocationCallOrder[0]).toBeLessThan(db.botsAiProvider.findFirst.mock.invocationCallOrder[1]);
   });
 
-  it('takes no lock when no bots can move (only the address changed)', async () => {
+  it('holds the key\u2019s row when only the address changed too, so the address it replaces is the one there now', async () => {
     await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com/v1' });
-    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives every bot on the key a new choice number when the check model was saved without a reply', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue(openai);
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini'], facts: {} });
+    (probeChat as jest.Mock).mockResolvedValue({ ok: false, reason: 'request', message: 'a chat call failed (400).' });
+    await editSavedKey('maker', 'key-2', { model: 'gpt-4o-mini' });
+    expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-2' }, data: { aiAssignmentRev: { increment: 1 } } });
   });
 
   it('brings the bots back when another tab changed the model and this one types the model the key had before', async () => {
     // Opened on gpt-4o-mini; another tab saved gpt-4.1 (key and bots) while this one was checked; this one saves gpt-4o-mini
-    db.botsAiProvider.findFirst.mockResolvedValueOnce(openai).mockResolvedValueOnce({ model: 'gpt-4.1' });
+    db.botsAiProvider.findFirst.mockResolvedValueOnce(openai).mockResolvedValueOnce({ model: 'gpt-4.1', endpoint: openai.endpoint });
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
     await editSavedKey('maker', 'key-2', { model: 'gpt-4o-mini' });
     expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
@@ -273,7 +281,7 @@ describe('editSavedKey', () => {
   it('moves the bots on the model the key has now, never one it had when this edit was opened', async () => {
     // Opened on gpt-4o-mini; another tab saved gpt-4o (and moved its bots) while this one was checked. A bot put on
     // gpt-4o-mini on purpose since then stays there; the bots on gpt-4o move to gpt-4.1
-    db.botsAiProvider.findFirst.mockResolvedValueOnce(openai).mockResolvedValueOnce({ model: 'gpt-4o' });
+    db.botsAiProvider.findFirst.mockResolvedValueOnce(openai).mockResolvedValueOnce({ model: 'gpt-4o', endpoint: openai.endpoint });
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1'], facts: {} });
     await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
     expect(db.bot.updateMany).toHaveBeenCalledTimes(2);

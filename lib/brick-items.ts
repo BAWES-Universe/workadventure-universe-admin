@@ -1463,6 +1463,8 @@ export const runReportSchema = z
     reached: z.boolean().optional(),
     /** A goal that is not sure it reached its outcome, or whose date has passed, needs to ask its person once: close it, keep going, or change it. */
     ask: z.enum(GOAL_ASKS).optional(),
+    /** The question is about something its person was never asked about, so "keep going" to an earlier one does not answer it. */
+    askAgain: z.boolean().optional(),
     /** Whether the run saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time. Left out, it counts as not complete. */
     complete: z.boolean().optional(),
     /** What the run's message carried, by the source's own ids (never a subject or words), so the next run leaves it out. */
@@ -1509,7 +1511,7 @@ export async function checkRun(runId: string, attempt: number, now: Date = new D
   if (item.revision !== run.revision) return { ok: false, reason: 'changed' };
   // Who pays is settled when the model is reached, not when the run was handed out: an own key that stopped serving in between means
   // Universe AI would pay for a run that was never checked against the person's usage
-  if (paidBy === 'universe' && !run.universeAi && !run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) return admitOnUniverse(run.id, item, now);
+  if (paidBy === 'universe' && !run.universeAi && !run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) return admitOnUniverse(run.id, attempt, item, now);
   return { ok: true };
 }
 
@@ -1517,7 +1519,7 @@ export async function checkRun(runId: string, attempt: number, now: Date = new D
 const LATE_ADMISSION_RETRY = 5 * MINUTE;
 
 /** The checks a claim makes for a run on Universe AI, for one handed out as running on its owner's own key: taken on, or dropped. */
-async function admitOnUniverse(runId: string, item: { id: string; ownerId: string }, now: Date): Promise<RunCheck> {
+async function admitOnUniverse(runId: string, attempt: number, item: { id: string; ownerId: string }, now: Date): Promise<RunCheck> {
   const [limits, universe] = await Promise.all([getBrickLimits(), getUniverseAiReplyLimits()]);
   const settings: RoomSettings = { signedIn: universe.signedIn, windowHours: universe.windowHours, goalsShare: limits.goalsShare };
   return prisma.$transaction(async (tx) => {
@@ -1526,6 +1528,10 @@ async function admitOnUniverse(runId: string, item: { id: string; ownerId: strin
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
     const run = await tx.brickItemRun.findUnique({ where: { id: runId } });
     if (!locked || !run || run.state !== 'claimed') return { ok: false as const, reason: 'finished' as const };
+    // Looked at again under the lock: it may have been handed out again, or its item changed, while this waited
+    if (run.attempts !== attempt) return { ok: false as const, reason: 'stale' as const };
+    if (run.leaseUntil <= now) return { ok: false as const, reason: 'expired' as const };
+    if (locked.revision !== run.revision) return { ok: false as const, reason: 'changed' as const };
     if (run.universeAi) return { ok: true as const };
     const room = await goalsRoom(item.ownerId, now, tx, settings, runId);
     const today = await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
@@ -1628,7 +1634,8 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // confirms it (markAsked) and asked again by a later run only while it is unconfirmed; the same question is never asked again once the
     // person answered "keep going", and later checks add none while one is open (one need is one message).
     let askPerson: GoalAsk | null = null;
-    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && !keptKinds(item).includes(report.ask)) {
+    // "Keep going" answers what it was asked about: a doubt about something new (`askAgain`) is put to them again
+    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && (report.askAgain || !keptKinds(item).includes(report.ask))) {
       if (!item.askKind || (item.askKind === report.ask && !item.askToldAt)) {
         askPerson = report.ask;
         Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null });

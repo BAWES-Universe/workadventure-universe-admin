@@ -111,7 +111,7 @@ describe('the Costs page', () => {
   });
 
   it('never calls an ask computer time when the answer does not say what was asked for', async () => {
-    const { category: _category, ...row } = report().asked[0] as Record<string, unknown>;
+    const { category: _category, ...row } = report().asked[0] as AskedRow & { category?: string };
     answer(report({ asked: [row] }));
     render(<CostsPage />);
     const asked = await screen.findByTestId('costs-asked');
