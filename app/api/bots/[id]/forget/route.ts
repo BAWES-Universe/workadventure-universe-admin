@@ -102,14 +102,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // Looked at again, now that nothing of theirs can change. Where they have a name that is not locked, all of it starts
       // over: a lock taken while others are held can cross their own Forget, which takes them in one order
       const { gone, nowAs, ownerId, addresses, theirIds, names: theirNames } = await identify(tx);
-      // A move put what it held into another row, or a Forget removed it: whoever manages picks again from what is there
-      if (gone) return 'gone' as const;
       if (theirNames.some((name) => !before.names.includes(name))) return null;
       // Their rows under the saved id or an address, any kept as history, and every other row of their account or under one of
       // its ids: a Brick can hold one under the account's own id and one under its address
       const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid })), ...theirIds.map((userUuid) => ({ userUuid })), ...(ownerId ? [{ userId: ownerId }] : [])];
       // Two accounts that had one address share these ids, and picking one person is never a Forget of the other
       const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { id: true, userUuid: true, userId: true } }) : [];
+      // A Forget removed it, or a move put what it held into an account's row: whoever manages picks again from what is there.
+      // Where the move put it into another row that names nobody, that one is still theirs
+      if (gone && family.every((row) => row.userId)) return 'gone' as const;
       // A row set aside is not what the bot server holds under the saved id: where the account with the address has no row
       // under it yet, the id is still theirs
       // The picked row itself goes whoever a save has put on it since, so its id is told to the bot server like any other
@@ -129,7 +130,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // is sent to a current bot server as the saved id. What is kept under those names still goes
       const othersIds = new Set(family.flatMap((row) => (row.id !== person.id && row.userId && row.userId !== ownerId ? [storedPlayerId(row.userUuid)] : [])));
       if (shared) othersIds.add(who);
-      const tell = (name: string) => !isSetAsideId(name) && !othersIds.has(storedPlayerId(name));
+      // But an id one of their own rows is kept under is theirs to drop, or the bot server would save what it holds back
+      const ownIds = new Set(family.flatMap((row) => (row.id === person.id || (ownerId && row.userId === ownerId) ? [row.userUuid] : [])));
+      const tell = (name: string) => !isSetAsideId(name) && (ownIds.has(storedPlayerId(name)) || !othersIds.has(storedPlayerId(name)));
       for (const userUuid of names) if (tell(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
