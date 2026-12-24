@@ -46,6 +46,28 @@ describe('the script that opens a page’s links in a new tab', () => {
     expect(await artifactFiles.get('a/1/index.html')).toBe(PAGE);
   });
 
+  it('gives a page back byte for byte, whether it was stored with the script or before there was one', async () => {
+    const pages = [
+      '',
+      PAGE,
+      `${PAGE}\n\r\n  `,
+      '\uFEFF<p>مرحبا 👋</p>',
+      '<p>open comment</p><!--',
+      '<script>never closed',
+      '<p>Mine</p><script data-universe-links>own()</script>',
+      "<script>var s='<script data-universe-links>';run()</script>",
+      withLinkOpener(PAGE).slice(PAGE.length, -1),
+    ];
+    for (const page of pages) {
+      send.mockReset().mockResolvedValue({});
+      await artifactFiles.put('a/1/index.html', page, 'text/html; charset=utf-8');
+      bucketHolds(stored());
+      expect(await artifactFiles.get('a/1/index.html')).toBe(page);
+      bucketHolds(page);
+      expect(await artifactFiles.get('a/1/index.html')).toBe(page);
+    }
+  });
+
   it('is never put on a document or a drawing', async () => {
     send.mockResolvedValue({});
     await artifactFiles.put('a/1/index.md', '# Hello', 'text/markdown; charset=utf-8');
