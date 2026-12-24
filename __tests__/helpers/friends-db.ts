@@ -14,7 +14,7 @@ export type FakeFriendship = {
   acceptedAt: Date | null;
 };
 
-type BlockRow = { blockerId: string; blockedId: string; createdAt: Date };
+type BlockRow = { blockerId: string; blockedId: string; kind: string; createdAt: Date };
 type HeldRow = { fromId: string; toId: string; reason: string | null; createdAt: Date };
 
 export const db = {
@@ -181,10 +181,10 @@ export const fakePrisma = {
     }),
   },
   playerBlock: {
-    findUnique: jest.fn(async ({ where }: { where: { blockerId_blockedId: Where } }) => db.playerBlocks.find((b) => matches(b, where.blockerId_blockedId)) ?? null),
+    findFirst: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.find((b) => matches(b, where)) ?? null),
     findMany: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.filter((b) => matches(b, where))),
-    upsert: jest.fn(async ({ where, create }: { where: { blockerId_blockedId: Where }; create: Omit<BlockRow, 'createdAt'> }) => {
-      const found = db.playerBlocks.find((b) => matches(b, where.blockerId_blockedId));
+    upsert: jest.fn(async ({ where, create }: { where: { blockerId_blockedId_kind: Where }; create: Omit<BlockRow, 'createdAt'> }) => {
+      const found = db.playerBlocks.find((b) => matches(b, where.blockerId_blockedId_kind));
       if (found) return found;
       const row = { createdAt: new Date(), ...create };
       db.playerBlocks.push(row);

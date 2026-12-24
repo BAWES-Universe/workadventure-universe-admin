@@ -331,11 +331,11 @@ export async function listFriends(me: Account): Promise<FriendsList> {
     where: { OR: [{ user1Id: me.id }, { user2Id: me.id }] },
     select: { user1Id: true, user2Id: true, status: true, requestedById: true, createdAt: true, acceptedAt: true, reason: true },
   });
-  const [held, everyday] = await Promise.all([
+  const [held, blocks] = await Promise.all([
     prisma.heldFriendRequest.findMany({ where: { fromId: me.id }, select: { toId: true, createdAt: true } }),
-    prisma.playerBlock.findMany({ where: { blockerId: me.id }, select: { blockedId: true } }),
+    prisma.playerBlock.findMany({ where: { blockerId: me.id }, select: { blockedId: true, kind: true } }),
   ]);
-  const otherIds = [...new Set([...rows.map((row) => otherId(me.id, row)), ...held.map((one) => one.toId), ...everyday.map((one) => one.blockedId)])];
+  const otherIds = [...new Set([...rows.map((row) => otherId(me.id, row)), ...held.map((one) => one.toId), ...blocks.map((one) => one.blockedId)])];
   const users = otherIds.length === 0 ? [] : await prisma.user.findMany({
     where: { id: { in: otherIds }, isGuest: false },
     select: { id: true, uuid: true, name: true, matrixChatId: true },
@@ -354,14 +354,18 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   const wokas = await wokaTexturesForMany(drawnIds).catch(() => new Map<string, WokaLayers>());
 
   const list: FriendsList = { friends: [], incoming: [], outgoing: [], blocked: [], requestBlocked: [] };
-  for (const one of everyday) {
-    const uuid = byId.get(one.blockedId)?.uuid;
-    if (uuid) list.requestBlocked.push(uuid);
+  // Your own People list Blocks of people who blocked you first: nothing else of that pair is shown
+  const alsoBlocked = new Set(blocks.filter((one) => one.kind === 'person').map((one) => one.blockedId));
+  for (const one of blocks) {
+    const user = byId.get(one.blockedId);
+    if (!user) continue;
+    if (one.kind === 'person') list.blocked.push({ uuid: user.uuid, name: user.name });
+    else list.requestBlocked.push(user.uuid);
   }
   for (const row of rows) {
     const id = otherId(me.id, row);
     const user = byId.get(id);
-    if (!user) continue;
+    if (!user || alsoBlocked.has(id)) continue;
     const relationship = relationshipFor(me.id, row);
     if (relationship === 'friends') {
       list.friends.push({
@@ -393,7 +397,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   for (const one of held) {
     const user = byId.get(one.toId);
     const relationship = relationshipFor(me.id, rows.find((row) => otherId(me.id, row) === one.toId));
-    if (!user || relationship === 'friends' || relationship === 'blocked_by_me') continue;
+    if (!user || alsoBlocked.has(one.toId) || relationship === 'friends' || relationship === 'blocked_by_me') continue;
     if (list.outgoing.some((sent) => sent.uuid === user.uuid)) continue;
     list.outgoing.push({ uuid: user.uuid, name: user.name, characterTextures: wokas.get(one.toId) ?? [], sentAt: one.createdAt.toISOString() });
   }
@@ -497,15 +501,22 @@ async function hold(fromId: string, toId: string): Promise<void> {
   });
 }
 
-async function blockRequests(me: Account, target: Account): Promise<void> {
-  const key = { blockerId: me.id, blockedId: target.id };
-  await prisma.playerBlock.upsert({ where: { blockerId_blockedId: key }, create: key, update: {} });
+/** `requests`: the everyday Block. `person`: a People list Block of someone who blocked you first (the pair's row is theirs). */
+type BlockKind = 'requests' | 'person';
+
+async function keepBlock(me: Account, target: Account, kind: BlockKind): Promise<void> {
+  const key = { blockerId: me.id, blockedId: target.id, kind };
+  await prisma.playerBlock.upsert({ where: { blockerId_blockedId_kind: key }, create: key, update: {} });
+}
+
+async function hasBlock(blockerId: string, blockedId: string, kind?: BlockKind): Promise<boolean> {
+  return !!(await prisma.playerBlock.findFirst({ where: { blockerId, blockedId, ...(kind ? { kind } : {}) }, select: { kind: true } }));
 }
 
 async function runAction(me: Account, target: Account, action: FriendAction, reason: string | null): Promise<Relationship> {
   const pair = orderedPair(me.id, target.id);
   const row = await findPair(me.id, target.id);
-  const current = relationshipFor(me.id, row);
+  const current = (await hasBlock(me.id, target.id, 'person')) ? 'blocked_by_me' : relationshipFor(me.id, row);
 
   switch (action) {
     case 'request': {
@@ -528,8 +539,7 @@ async function runAction(me: Account, target: Account, action: FriendAction, rea
       if (current === 'request_received') return accept(me, target);
 
       const blocked =
-        current === 'blocked_by_them' ||
-        !!(await prisma.playerBlock.findUnique({ where: { blockerId_blockedId: { blockerId: target.id, blockedId: me.id } } }));
+        current === 'blocked_by_them' || (await hasBlock(target.id, me.id));
       // They asked while you blocked them and you ask now: that makes you friends
       if (!blocked) {
         const waiting = await heldRequest(target.id, me.id);
@@ -560,6 +570,12 @@ async function runAction(me: Account, target: Account, action: FriendAction, rea
         return 'request_sent';
       }
       await prisma.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id, reason } });
+      // Blocked while this was being sent: the block that found no request yet leaves it to this side to take it back
+      if (await hasBlock(target.id, me.id)) {
+        await hold(me.id, target.id);
+        await prisma.friendship.deleteMany({ where: { ...pair, status: { in: OPEN_REQUEST }, requestedById: me.id } });
+        return 'request_sent';
+      }
       notifyFriendRequest(target, me);
       return 'request_sent';
     }
@@ -587,9 +603,9 @@ async function runAction(me: Account, target: Account, action: FriendAction, rea
     case 'block':
       if (current === 'blocked_by_me') return current;
       await prisma.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
-      // The pair's one row is theirs when they blocked first: yours is kept as an everyday one
+      // The pair's one row is theirs when they blocked first: yours is kept beside it
       if (current === 'blocked_by_them') {
-        await blockRequests(me, target);
+        await keepBlock(me, target, 'person');
         return 'blocked_by_me';
       }
       await hold(target.id, me.id);
@@ -608,14 +624,14 @@ async function runAction(me: Account, target: Account, action: FriendAction, rea
       await prisma.friendship.deleteMany({ where: { ...pair, status: 'blocked', requestedById: me.id } });
       return 'none';
     case 'block_requests':
-      await blockRequests(me, target);
+      await keepBlock(me, target, 'requests');
       // Waiting requests end: theirs stays on their screen only, yours is taken back
       await hold(target.id, me.id);
       await prisma.friendship.deleteMany({ where: { ...pair, status: { in: OPEN_REQUEST } } });
       await prisma.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
       return current === 'friends' || current === 'blocked_by_me' ? current : 'none';
     case 'unblock_requests':
-      await prisma.playerBlock.deleteMany({ where: { blockerId: me.id, blockedId: target.id } });
+      await prisma.playerBlock.deleteMany({ where: { blockerId: me.id, blockedId: target.id, kind: 'requests' } });
       return current;
   }
 }
@@ -651,6 +667,8 @@ async function accept(me: Account, target: Account): Promise<Relationship> {
 
 /** How the pair really stands: for the server's own decisions. What a person is told is `shownRelationship`. */
 export async function relationshipBetween(me: Account, target: Account): Promise<Relationship> {
+  if (await hasBlock(me.id, target.id, 'person')) return 'blocked_by_me';
+  if (await hasBlock(target.id, me.id, 'person')) return 'blocked_by_them';
   return relationshipFor(me.id, await findPair(me.id, target.id));
 }
 
@@ -727,10 +745,15 @@ export async function searchPeople(
     select: { user1Id: true, user2Id: true, status: true, requestedById: true },
   });
   const rowFor = new Map(rows.map((row) => [otherId(me.id, row), row]));
-  const held = await prisma.heldFriendRequest.findMany({
-    where: { fromId: me.id, toId: { in: users.map((user) => user.id) } },
-    select: { toId: true },
-  });
+  const found = users.map((user) => user.id);
+  const [held, blocks] = await Promise.all([
+    prisma.heldFriendRequest.findMany({ where: { fromId: me.id, toId: { in: found } }, select: { toId: true } }),
+    prisma.playerBlock.findMany({
+      where: { kind: 'person', OR: [{ blockerId: me.id, blockedId: { in: found } }, { blockerId: { in: found }, blockedId: me.id }] },
+      select: { blockerId: true, blockedId: true },
+    }),
+  ]);
+  const blocked = new Set(blocks.flatMap((one) => [one.blockerId, one.blockedId]));
   const heldFor = new Set(held.map((one) => one.toId));
 
   // Never fails the search: someone without a Woka here is drawn with the game's default one.
@@ -739,7 +762,7 @@ export async function searchPeople(
   const results: SearchResult[] = [];
   for (const user of users) {
     const standing = relationshipFor(me.id, rowFor.get(user.id));
-    if (standing === 'blocked_by_me' || standing === 'blocked_by_them') continue;
+    if (standing === 'blocked_by_me' || standing === 'blocked_by_them' || blocked.has(user.id)) continue;
     const relationship = standing !== 'friends' && heldFor.has(user.id) ? 'request_sent' : standing;
     const audience = sharePassportFromRows(user.preferences);
     const mayShowPlaces = audience === 'everyone' || (audience === 'friends' && relationship === 'friends');

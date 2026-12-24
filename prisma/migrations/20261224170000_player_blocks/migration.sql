@@ -2,9 +2,10 @@
 CREATE TABLE "player_blocks" (
     "blocker_id" TEXT NOT NULL,
     "blocked_id" TEXT NOT NULL,
+    "kind" TEXT NOT NULL DEFAULT 'requests',
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
-    CONSTRAINT "player_blocks_pkey" PRIMARY KEY ("blocker_id","blocked_id")
+    CONSTRAINT "player_blocks_pkey" PRIMARY KEY ("blocker_id","blocked_id","kind")
 );
 CREATE INDEX "player_blocks_blocked_id_idx" ON "player_blocks"("blocked_id");
 
