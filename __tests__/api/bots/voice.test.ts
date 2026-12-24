@@ -284,6 +284,23 @@ describe('publishing', () => {
     expect(revisions.map((r) => [r.number, r.profile.expression])).toEqual([[1, 'expressive'], [2, 'restrained']]);
   });
 
+  it('publishes what the page shows, whatever another page saved as the draft meanwhile, and turns on only that version', async () => {
+    const other = { ...FINISHED, expression: 'restrained', speech: { ...FINISHED.speech, voiceId: 'omar', voiceName: 'Omar' } };
+    await call(putDraft, 'PUT', FINISHED);
+    await call(putDraft, 'PUT', other);
+    const response = await call(publish, 'POST', { basedOn: null, profile: FINISHED });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ published: 1, revision: 1 });
+    expect(revisions[0].profile).toEqual(FINISHED);
+    // Another save stands after it: turning on the first is refused, not turned into turning on the other
+    expect((await call(publish, 'POST', { basedOn: 1 })).status).toBe(200);
+    const stale = await call(putVoice, 'PUT', { enabled: true, revision: 1 });
+    expect(stale.status).toBe(409);
+    expect(bot.voiceEnabled).toBeFalsy();
+    expect((await call(putVoice, 'PUT', { enabled: true, revision: 2 })).status).toBe(200);
+    expect((await call(publish, 'POST', { profile: { recognition: FINISHED.recognition } })).status).toBe(400);
+  });
+
   it('keeps a page left open over an older voice from bringing it back', async () => {
     await call(putDraft, 'PUT', FINISHED);
     expect((await call(publish, 'POST', { basedOn: null })).status).toBe(200);
@@ -424,6 +441,8 @@ describe('a bot that speaks on a key its maker lent', () => {
     arrange();
     const response = await saveAndPublish();
     expect(response.status).toBe(409);
+    // The same when the page sends the profile with the publish instead of saving it first
+    expect((await call(publish, 'POST', { profile: FINISHED })).status).toBe(409);
     expect(revisions).toHaveLength(0);
     expect(bot.voiceRevision).toBeNull();
   });

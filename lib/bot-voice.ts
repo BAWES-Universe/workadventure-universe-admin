@@ -380,13 +380,13 @@ async function holdVoice(tx: Prisma.TransactionClient, botId: string): Promise<{
 }
 
 /**
- * Publishes the draft as the next revision, which the bot speaks with from now on. What is looked up (the draft, the keys it names, who may use
+ * Publishes the draft, or `submitted` (what the page shows, whatever another page saved as the draft meanwhile), as the next revision, which the bot speaks with from now on. What is looked up (the draft, the keys it names, who may use
  * them) is looked up before the write begins: those lookups use the shared connection, and one made while the write's own connection is held
  * waits for a second one (a pool with none to spare never gives it, and the write runs out of time).
  */
-export async function publishVoiceDraft(botId: string, note: string | null, userId: string, basedOn?: number | null) {
-  const draft = await prisma.botVoiceDraft.findUnique({ where: { botId } });
-  const parsed = voiceProfileSchema.safeParse(draft?.profile ?? {});
+export async function publishVoiceDraft(botId: string, note: string | null, userId: string, basedOn?: number | null, submitted?: z.infer<typeof voiceDraftSchema>) {
+  const draft = submitted ?? (await prisma.botVoiceDraft.findUnique({ where: { botId } }))?.profile;
+  const parsed = voiceProfileSchema.safeParse(draft ?? {});
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     throw new BotSettingsError(400, `The voice profile isn't finished: ${issue?.path.join('.') || 'profile'} is ${issue?.code === 'invalid_type' ? 'missing' : 'not valid'}`);
@@ -394,7 +394,7 @@ export async function publishVoiceDraft(botId: string, note: string | null, user
   const { providers, lent } = await providersFor(parsed.data, await homeOf(botId));
   const problem = profileProblem(followUniverseAi(parsed.data, providers), providers, lent);
   if (problem) throw new BotSettingsError(409, problem);
-  await prisma.$transaction(async (tx) => {
+  const published = await prisma.$transaction(async (tx) => {
     // The Brick's row first, as a change of voice by asking does: the two take turns instead of holding each other
     const held = await holdVoice(tx, botId);
     // A page left open over an older voice doesn't bring it back
@@ -403,8 +403,10 @@ export async function publishVoiceDraft(botId: string, note: string | null, user
     const number = (last?.number ?? 0) + 1;
     await tx.botVoiceRevision.create({ data: { botId, number, profile: parsed.data as Prisma.InputJsonValue, note, publishedById: userId } });
     await tx.bot.update({ where: { id: botId }, data: { voiceRevision: number } });
+    return number;
   });
-  return readBotVoice(botId);
+  // The version this publish made, so the page can turn on exactly it: another save may already stand after it
+  return { ...(await readBotVoice(botId)), published };
 }
 
 /** Goes back to an earlier revision, if the providers it names still work as it says. */
@@ -420,8 +422,11 @@ export async function rollBackVoice(botId: string, number: number) {
   return readBotVoice(botId);
 }
 
-/** Turns voice on or off. On needs the universe to allow it and a published profile that works now; off always works. */
-export async function setBotVoiceEnabled(botId: string, enabled: boolean) {
+/**
+ * Turns voice on or off. On needs the universe to allow it and a published profile that works now; off always works.
+ * `revision` is the version the page means to turn on: 409 when the Brick has another one by now.
+ */
+export async function setBotVoiceEnabled(botId: string, enabled: boolean, revision?: number) {
   await homeOf(botId);
   const checked = enabled ? await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } }) : null;
   if (enabled) {
@@ -431,7 +436,10 @@ export async function setBotVoiceEnabled(botId: string, enabled: boolean) {
   }
   await prisma.$transaction(async (tx) => {
     // What was checked is what is turned on: a voice changed or taken away in the same moment means looking again
-    if (enabled && (await holdVoice(tx, botId)).voice_revision !== checked?.voiceRevision) throw new BotSettingsError(409, VOICE_CHANGED_MEANWHILE);
+    if (enabled) {
+      const held = await holdVoice(tx, botId);
+      if (held.voice_revision !== checked?.voiceRevision || (revision !== undefined && held.voice_revision !== revision)) throw new BotSettingsError(409, VOICE_CHANGED_MEANWHILE);
+    }
     await tx.bot.update({ where: { id: botId }, data: { voiceEnabled: enabled }, select: { id: true } });
   });
   return readBotVoice(botId);

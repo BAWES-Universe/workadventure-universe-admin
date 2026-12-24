@@ -231,13 +231,11 @@ export async function voicesToOffer(brickId: string, ownerId: string, ask: { lan
 const OTHER_BILL: VoiceRefusal = { ok: false, status: 409, error: 'It spoke with another voice company or model before. Change that on its page, under Voice.' };
 
 /**
- * Whether going back may put this voice on: the one it has, one of the company's own in the model it speaks in, or Universe
- * AI's starting voice. Null when it may.
+ * Whether asking may put this voice on (going back included): the one it has, or one of the company's own in the model it
+ * speaks in. Universe AI's starting voice is held to the same rule, since a super admin can pick any voice for it. Null when it may.
  */
 async function notReturnable(target: VoiceProfile, current: VoiceProfile, ownerId: string): Promise<VoiceRefusal | null> {
   if (target.speech.voiceId === current.speech.voiceId) return null;
-  const starting = await startingProfile();
-  if (starting && starting.speech.providerId === target.speech.providerId && starting.speech.voiceId === target.speech.voiceId) return null;
   try {
     if ((await voicesFor(current, ownerId)).some((voice) => voice.voiceId === target.speech.voiceId)) return null;
   } catch (error) {
@@ -325,6 +323,20 @@ export async function planVoice(brickId: string, ownerId: string, ask: VoiceAsk)
   const differs = !published || speech !== profile.speech || languageOf(next) !== languageOf(profile) || next.expression !== profile.expression;
   const wants = ask.voiceId !== undefined || ask.language !== undefined || ask.expression !== undefined;
   const publish = differs && wants ? next : undefined;
+  // With no voice yet, a change of language or style alone would put Universe AI's starting voice on: the same rule holds for it
+  if (publish && !published && speech === profile.speech) {
+    try {
+      const stock = await voicesFor(profile, ownerId);
+      if (!stock.some((voice) => voice.voiceId === speech.voiceId)) {
+        // With none to offer by asking, only the page can pick one
+        const how = stock.length ? 'ask for another voice, or set one on its page, under Voice.' : 'set one on its page, under Voice.';
+        return { ok: false, status: 409, error: `Pick its voice first: ${how}` };
+      }
+    } catch (error) {
+      if (error instanceof VoiceListRefused) return listRefused(error);
+      throw error;
+    }
+  }
   // A Brick switched on with no voice yet says nothing: a first voice by asking doesn't start it speaking
   const turn = bot.voiceEnabled && (ask.on === false || (publish !== undefined && bot.voiceRevision === null)) ? false : undefined;
   const problem = publish ? await problemWith(ownerId, publish) : null;

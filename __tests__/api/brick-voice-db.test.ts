@@ -143,7 +143,7 @@ run('a Brick changes its voice when its owner asks', () => {
     expect(await back()).toMatchObject({ ok: false, status: 409, error: expect.stringContaining('only be set on its page') });
     expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 4 });
 
-    // Universe AI's starting voice can always be gone back to
+    // Universe AI's starting voice, one of the company's own here, is gone back to like any of them
     await page(made.id, huda.id, 5, speaks('v-start'));
     await page(made.id, huda.id, 6, speaks('v-soft'));
     expect(await back()).toMatchObject({ ok: true, changed: { voice: { after: { revision: 5 } } } });
@@ -239,6 +239,24 @@ run('a Brick changes its voice when its owner asks', () => {
     await prisma.bot.update({ where: { id: made.id }, data: { voiceRevision: 1 } });
     expect(await changeItself(made.id, { userId: reem.uuid, voice: { back: true } })).toMatchObject({ ok: true });
     expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: null });
+  });
+
+  it('never puts a copied voice on because a super admin made it the starting voice', async () => {
+    const salma = await person('voice-salma');
+    const made = await makeBrick(salma.id, { name: 'Pixel' });
+    await prisma.voiceProvider.update({ where: { id: providers[0] }, data: { defaultVoiceId: 'v-copy' } });
+    try {
+      // A language alone would publish the starting voice with it
+      expect(await changeItself(made.id, { userId: salma.uuid, voice: { language: 'ar' } })).toMatchObject({ ok: false, status: 409, error: expect.stringContaining('Pick its voice first') });
+      expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: null });
+      // Nor is it gone back to
+      await page(made.id, salma.id, 1, speaks('v-copy'));
+      await page(made.id, salma.id, 2, speaks('v-soft'));
+      expect(await changeItself(made.id, { userId: salma.uuid, voice: { back: true } })).toMatchObject({ ok: false, status: 409, error: expect.stringContaining('only be set on its page') });
+      expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 2 });
+    } finally {
+      await prisma.voiceProvider.update({ where: { id: providers[0] }, data: { defaultVoiceId: 'v-start' } });
+    }
   });
 
   it('is not found for anyone but its owner', async () => {
