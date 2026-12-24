@@ -14,7 +14,7 @@ jest.mock('@/lib/db', () => ({
     userPreference: {
       findMany: jest.fn(async ({ where }: { where: { userId: string; key?: string } }) =>
         rows.filter((row) => row.userId === where.userId && (where.key === undefined || row.key === where.key))
-          .map(({ key, value }) => ({ key, value }))),
+          .map(({ key, value, updatedAt }) => ({ key, value, updatedAt }))),
       updateMany: jest.fn(async ({ where, data }: {
         where: { userId: string; key: string; NOT: { value: { equals: unknown } } };
         data: { value: unknown };
@@ -121,6 +121,9 @@ describe('/api/me/preferences', () => {
     (getSessionUser as jest.Mock).mockResolvedValue(alice);
     for (const value of ['ar-SA', 'ar-SA', 'en-US']) expect((await put({ key: 'language', value })).status).toBe(200);
     expect(showOwnersScreens).toHaveBeenCalledTimes(2);
+    // Only the first save creates the row: nothing writes after the compare-and-write, so a save cannot undo a later one
+    expect(prisma.userPreference.upsert).toHaveBeenCalledTimes(1);
+    expect(await (await put({ key: 'language', value: 'en-US' })).json()).toMatchObject({ key: 'language', value: 'en-US' });
   });
 
   it('rejects an oversized value', async () => {

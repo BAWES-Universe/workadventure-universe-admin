@@ -74,17 +74,26 @@ export async function PUT(request: NextRequest) {
 
   try {
     const jsonValue = value as Prisma.InputJsonValue;
+    const shown = { key: true, value: true, updatedAt: true } as const;
     let changed = false;
     if (key === LANGUAGE_KEY) {
       const had = (await prisma.userPreference.findMany({ where: { userId: user.id, key }, select: { key: true } })).length > 0;
-      // The database compares and writes in one step, so of two saves at once neither is taken for "as it was" when it is not
-      changed = !had || (await prisma.userPreference.updateMany({ where: { userId: user.id, key, NOT: { value: { equals: jsonValue } } }, data: { value: jsonValue } })).count > 0;
+      if (had) {
+        // The database compares and writes in one step, and nothing writes after it: of two saves at once neither is taken for
+        // "as it was" when it is not, and neither puts its value back over the other's
+        const wrote = (await prisma.userPreference.updateMany({ where: { userId: user.id, key, NOT: { value: { equals: jsonValue } } }, data: { value: jsonValue } })).count > 0;
+        if (wrote) void showOwnersScreens(user.id);
+        const [now] = await prisma.userPreference.findMany({ where: { userId: user.id, key }, select: shown });
+        if (now) return respond(request, now);
+      }
+      // A first save (or the row went away meanwhile)
+      changed = true;
     }
     const saved = await prisma.userPreference.upsert({
       where: { userId_key: { userId: user.id, key } },
       create: { userId: user.id, key, value: jsonValue },
       update: { value: jsonValue },
-      select: { key: true, value: true, updatedAt: true },
+      select: shown,
     });
     // An awake computer shows the new language now, not only at its next job. Not waited for: the save is done
     if (changed) void showOwnersScreens(user.id);
