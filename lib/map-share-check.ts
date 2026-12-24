@@ -130,7 +130,7 @@ interface AppIdentity {
   serverUrl: string;
 }
 
-const address = (url: string) => url.trim().replace(/\/+$/, '').toLowerCase();
+const address = (url: string) => url.trim().replace(/(?<!\/)\/+$/, '').toLowerCase();
 
 /** Whether two Apps would offer a Brick the same actions, so that it could not tell whose to use. */
 export function offersTheSame(a: AppIdentity, b: AppIdentity): boolean {

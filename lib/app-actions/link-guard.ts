@@ -196,7 +196,8 @@ export const NOT_ON_MAP_BRICK_WORDS = 'That is not done with an App shared on th
 /** Of what a lookup says about a sign-in, only whether the App can be used. */
 const STATUS_LIST = 'toolkit_connection_statuses';
 const STATUS_KEYS = new Set(['toolkit', 'description', 'has_active_connection']);
-const EMAIL = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.\p{L}{2,}/gu;
+// Each part has the longest an address allows, so a long answer is read in one pass
+const EMAIL = /[\p{L}\p{N}._%+-]{1,64}@[\p{L}\p{N}.-]{1,253}\.\p{L}{2,63}/gu;
 
 function withoutAccount(value: unknown, depth = 0): unknown {
   if (depth > 32) return null;
