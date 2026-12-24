@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { authenticatedFetch } from '@/lib/client-auth';
 import type { OwnerChoices } from '@/lib/app-selection';
 
 const endpoint = '/api/me/apps/connections';
@@ -13,7 +14,7 @@ export default function ConnectionsPage() {
 
   async function read() {
     const id = new URLSearchParams(window.location.search).get('botId');
-    const response = await fetch(endpoint + (id ? '?botId=' + encodeURIComponent(id) : ''), { cache: 'no-store' });
+    const response = await authenticatedFetch(endpoint + (id ? '?botId=' + encodeURIComponent(id) : ''), { cache: 'no-store' });
     if (!response.ok) throw new Error();
     const data = await response.json();
     if (id) setCard(data);
@@ -28,7 +29,7 @@ export default function ConnectionsPage() {
     if (!card || busy) return;
     setBusy(true);
     try {
-      const response = await fetch(endpoint, {
+      const response = await authenticatedFetch(endpoint, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ botId: card.botId, revision: card.revision, serverId }),
       });
