@@ -351,6 +351,9 @@ describe('editSavedKey', () => {
     const result = await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com' });
     expect(result).toMatchObject({ ok: true, model: 'qwen3-8b' });
     expect(db.botsAiProvider.updateMany).toHaveBeenCalledTimes(1);
+    // Asked once more at a normal size; still no real reply, so not marked tested
+    expect((probeChat as jest.Mock).mock.calls.at(-1)![0]).toMatchObject({ withTool: true, maxTokens: 500 });
+    expect(db.botsAiProvider.updateMany.mock.calls[0][0].data).toMatchObject({ tested: false, testedAt: null });
   });
 
   it('saves the new address and a model picked on it in one step', async () => {

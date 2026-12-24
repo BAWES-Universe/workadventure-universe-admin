@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, type ModelFactsById } from '@/lib/ai-key-models';
+import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, NORMAL_REPLY_TOKENS, type ModelFactsById } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
@@ -145,6 +145,9 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
     }
   }
 
+  // Saved although the tiny request was refused: asked once more at a normal size, and marked tested only on a real reply
+  const answered = chat.ok || (await probeChat({ kind: info.kind, address, apiKey, model, withTool: true, maxTokens: NORMAL_REPLY_TOKENS })).ok;
+
   // What the provider says about the model now in use. A saved model the list misses keeps what it had.
   const onList = models.models.includes(model);
   const caps = modelCaps(models.facts, model);
@@ -177,8 +180,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
       data: {
         endpoint: target.target.endpoint,
         model,
-        tested: true,
-        testedAt: new Date(),
+        tested: answered,
+        testedAt: answered ? new Date() : null,
         healthCheckedAt: new Date(),
         ...(probed.ok ? { settings } : {}),
         ...(onList ? { supportsVision: caps.vision ?? null } : {}),

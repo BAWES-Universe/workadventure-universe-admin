@@ -5,7 +5,7 @@ import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-
 import { whereIsBrick } from '@/lib/brick-visit';
 import { isTakenOff, standingMeeting } from '@/lib/brick-met';
 import { addNotice } from '@/lib/notices';
-import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
+import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider, OWN_KEY_PREFIX } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { RESTING_LINE, recheckIfDue } from '@/lib/ai-key-health';
 import { autoVision, keyVisionModels, readVisionPick, usableVisionKey, type VisionPick } from '@/lib/bot-vision';
@@ -92,7 +92,6 @@ const MOVED_BECAUSE: Record<Exclude<KeyForBot, { ok: true }>['reason'] | 'gone',
 };
 
 /** Every personal key's id starts with this (app/api/me/ai-keys/route.ts); a server provider's never does. */
-const OWN_KEY_PREFIX = 'key-';
 
 type BotForCredentials = NonNullable<Awaited<ReturnType<typeof loadBot>>>;
 

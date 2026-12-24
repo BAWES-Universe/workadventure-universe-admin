@@ -17,6 +17,8 @@ import { ensureDefaultBrick } from '@/lib/brick-default';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { makeBrick } from '@/lib/brick-make';
 import { saveServerLimits } from '@/lib/bot-limits';
+import { saveException } from '@/lib/credit-rules';
+import { itemsForScreen } from '@/lib/brick-item-screens';
 import { changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, type NewItemInput } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
 import { checkReplyAllowance, windowStart } from '@/lib/reply-limits';
@@ -1272,6 +1274,80 @@ run('goals and tasks, in a real database', () => {
       expect(mineIn(await claimWork(at(HOUR + 5 * MIN)), b.id)).toEqual([]);
     });
 
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const NEW_SERVER = { itemReminder: true, noUsageNotice: true };
+    /** A super admin's exception: this person's Universe AI replies are `amount`, or none. */
+    async function ownNumber(who: { id: string }, amount: number | null) {
+      await saveException({ categoryId: 'universe_ai', ...(amount === null ? { schedule: 'none' as const } : { amount, schedule: 'once' as const }), recipients: { kind: 'people', userIds: [who.id] } }, { userId: who.id, superAdmin: true }, NOW);
+    }
+    async function ownKey(who: { id: string; brickId: string }, data: { downSince?: Date; ifDown?: 'universe-ai' | 'stop' }, keyId = `key-${who.id}`) {
+      await prisma.botsAiProvider.create({ data: { providerId: keyId, name: 'Mine', type: 'openai', enabled: true, ownerId: who.id, ...data } });
+      await prisma.bot.update({ where: { id: who.brickId }, data: { aiProviderRef: keyId } });
+    }
+
+    it('a person with no usage: nothing runs, the words for it go only to a server that has them, and Run now says so without a time', async () => {
+      const gsnone = await person('gsnone');
+      await ownNumber(gsnone, null);
+      const watch = await set(gsnone, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const told = (work: { held: { itemId: string }[] }) => work.held.filter((one) => one.itemId === watch.id);
+      expect(await goalsRoom(gsnone.id, at(HOUR))).toMatchObject({ ok: false, noUsage: true });
+      const old = await claimWork(at(HOUR + 2 * MIN), 20, undefined, undefined, OLD_SERVER);
+      expect(mineIn(old, watch.id)).toEqual([]);
+      expect(told(old)).toEqual([]);
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldNoticeAt: null, heldSince: at(HOUR + 2 * MIN) });
+      const after = await claimWork(at(HOUR + 20 * MIN), 20, undefined, undefined, NEW_SERVER);
+      expect(mineIn(after, watch.id)).toEqual([]);
+      expect(told(after)).toEqual([expect.objectContaining({ noUsage: true })]);
+      // Never confirmed: offered again later, still only to a server that can word it
+      expect(told(await claimWork(at(HOUR + 40 * MIN), 20, undefined, undefined, OLD_SERVER))).toEqual([]);
+      expect(told(await claimWork(at(HOUR + 60 * MIN), 20, undefined, undefined, NEW_SERVER))).toEqual([expect.objectContaining({ noUsage: true })]);
+      expect(await runsOf(watch.id)).toHaveLength(0);
+      // The list says so too, so the screen does not say it carries on
+      expect(await listItems(gsnone.brickId, gsnone.uuid)).toMatchObject({ ok: true, items: [{ id: watch.id, noUsage: true }] });
+      expect(await itemsForScreen(gsnone.id)).toMatchObject([{ id: watch.id, noUsage: true }]);
+      const asked = await changeItem(gsnone.brickId, watch.id, { userId: gsnone.uuid, action: 'run' }, at(2 * HOUR));
+      expect(asked).toMatchObject({ ok: false, status: 409, code: 'no_usage' });
+      expect(asked).not.toHaveProperty('until');
+    });
+
+    it('holds to the number the person really has, when a super admin gave them more', async () => {
+      const gsmore = await person('gsmore');
+      await ownNumber(gsmore, 100);
+      const watch = await set(gsmore, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      // Past the 9 the signed-in number would give, inside the 30 their own number gives
+      await usage(gsmore, 12, 'task');
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toHaveLength(1);
+    });
+
+    it.each([
+      ['Down and set to use Universe AI', 'universe-ai', true, false],
+      ['Down and set to stop', 'stop', true, true],
+      ['working', 'universe-ai', false, true],
+    ] as const)('checks usage for a Brick on an own key that is %s', async (_name, ifDown, down, runs) => {
+      const who = await person(`gskey-${ifDown}-${down}`);
+      await ownKey(who, { ifDown, ...(down ? { downSince: NOW } : {}) });
+      const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(who, 9, 'task');
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toHaveLength(runs ? 1 : 0);
+    });
+
+    it('checks usage for a Brick whose own key is gone, which Universe AI will serve', async () => {
+      const gsgone = await person('gsgone');
+      await prisma.bot.update({ where: { id: gsgone.brickId }, data: { aiProviderRef: `key-gone-${gsgone.id}` } });
+      const watch = await set(gsgone, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(gsgone, 9, 'task');
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toEqual([]);
+    });
+
+    it('a picked reminder being sent holds no place in the usage, since it asks no AI', async () => {
+      const gsrem = await person('gsrem');
+      const watch = await set(gsrem, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(gsrem, 8, 'task');
+      const sent = await prisma.brickItemRun.create({ data: { itemId: watch.id, dueAt: at(MIN), claimedAt: at(MIN), leaseUntil: at(2 * HOUR), revision: 1, itemReminder: true } });
+      expect(await goalsRoom(gsrem.id, at(HOUR))).toEqual({ ok: true });
+      await prisma.brickItemRun.delete({ where: { id: sent.id } });
+    });
+
     it('the room check and the window start use only the client they are given, never another connection', async () => {
       const gstx = await person('gstx');
       const settings = { signedIn: 30, windowHours: 5, goalsShare: 30 };
@@ -1285,13 +1361,14 @@ run('goals and tasks, in a real database', () => {
         },
         replyWindow: { findUnique: async () => (seen.push('window') as unknown, { startedAt: at(0) }) },
         meterGrant: { findMany: async () => (seen.push('extra usage') as unknown, []) },
+        grantRule: { findMany: async () => (seen.push('own number') as unknown, []) },
       };
       // The global client must not be touched by either
-      const spies = [jest.spyOn(prisma, '$queryRaw'), jest.spyOn(prisma.replyWindow, 'findUnique'), jest.spyOn(prisma.meterGrant, 'findMany'), jest.spyOn(prisma.botsAiUsage, 'count')];
+      const spies = [jest.spyOn(prisma, '$queryRaw'), jest.spyOn(prisma.replyWindow, 'findUnique'), jest.spyOn(prisma.meterGrant, 'findMany'), jest.spyOn(prisma.botsAiUsage, 'count'), jest.spyOn(prisma.grantRule, 'findMany')];
       try {
         expect(await goalsRoom(gstx.id, at(HOUR), db as never, settings)).toEqual({ ok: true });
         expect(await windowStart(`ua:person:${gstx.id}`, 5, at(HOUR), db as never)).toEqual(at(HOUR));
-        expect(seen.sort()).toEqual(['extra usage', 'usage', 'window', 'window start']);
+        expect(seen.sort()).toEqual(['extra usage', 'own number', 'usage', 'window', 'window start']);
         for (const spy of spies) expect(spy).not.toHaveBeenCalled();
       } finally {
         for (const spy of spies) spy.mockRestore();

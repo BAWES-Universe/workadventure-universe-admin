@@ -7,6 +7,9 @@ import { prisma } from '@/lib/db';
  */
 export const UNIVERSE_AI_REF = 'universe-ai';
 
+/** How the id of a person's own AI key starts (lib/ai-key-pay.ts). */
+export const OWN_KEY_PREFIX = 'key-';
+
 export const UNIVERSE_AI_MISSING = 'Universe AI has no enabled provider. Enable one on the Universe AI page.';
 
 /**
