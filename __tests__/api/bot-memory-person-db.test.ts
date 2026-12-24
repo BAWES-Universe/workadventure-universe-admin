@@ -1228,12 +1228,34 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: true } });
     const answer = await managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: picked.id }), params(melodyId));
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
-    expect(answer.status).toBe(200);
+    // The row is gone and names nobody, so there is nobody to forget: the manager picks again
+    expect(answer.status).toBe(404);
     expect(await prisma.botsMemory.count({ where: { id: { in: [kept.id, own.id] } } })).toBe(2);
     // Nor is the bot server told anything new that it would read as her id: only the Forget that was waiting is there
     expect((await noticed()).filter((name) => name === email || name === saved)).toEqual([email]);
     await prisma.botsMemory.deleteMany({ where: { id: { in: [kept.id, own.id] } } });
     await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
+  });
+
+  it('a manager’s Forget tells no bot server to drop an id another account is kept under, by any name', async () => {
+    const formerly = `formerly-${tag}@example.test`;
+    const held = storedPlayerId(formerly);
+    // Their account id is an address they no longer have, and somebody else is kept under it
+    const account = await prisma.user.create({ data: { uuid: formerly, email: `moved-on-${tag}@example.test`, name: 'Moved on', isGuest: false } });
+    const picked = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: storedPlayerId(`moved-on-${tag}@example.test`), userId: account.id, isGuest: false, memories: memoryOf() } });
+    const saras = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: held, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
+    await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
+    await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: true } });
+    const answer = await managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: picked.id }), params(melodyId));
+    await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
+    expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
+    expect(await prisma.botsMemory.findUnique({ where: { id: saras.id } })).not.toBeNull();
+    const told = await noticed();
+    expect(told).toContain(picked.userUuid);
+    expect(told.filter((name) => name !== null && storedPlayerId(name) === held)).toEqual([]);
+    await prisma.botsMemory.deleteMany({ where: { id: saras.id } });
+    await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
+    await prisma.user.delete({ where: { id: account.id } });
   });
 
   it('a manager’s Forget starts over when a save names the person while it waits for their lock', async () => {
