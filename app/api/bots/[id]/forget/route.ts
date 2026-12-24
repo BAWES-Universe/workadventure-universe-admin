@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { accountOfSaved, addressesStillKept, adoptEmailRows, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
+import { accountOfSaved, addressesStillKept, adoptEmailRows, idsOfAccount, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
@@ -82,13 +82,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return [account?.email, account?.uuid].filter((ref): ref is string => !!ref && ref !== who && storedPlayerId(ref) === who);
     };
     const theirAddresses = await addressOf(prisma, pickedUserId);
+    const theirIds = await idsOfAccount(prisma, id, pickedUserId);
     const forgotten = await prisma.$transaction(async (tx) => {
       await lockRowMoves(tx, id);
       // Their address too, where the release before #505 may know them by it: what it wrote under it since the move above
       // goes as well, and a save it finishes after this checks for that name
       const addresses = [...(await addressesStillKept(tx, id, [who])), ...theirAddresses];
       // Taken before anything is read: a save waits, so the picked row is not set aside for a successor between here and the delete
-      await lockPeople(tx, id, [pickedAs, person.userUuid, who, ...addresses]);
+      await lockPeople(tx, id, [pickedAs, person.userUuid, who, ...addresses, ...theirIds]);
       // It may have been, a moment ago: it is the row they are kept in now that is forgotten, never whoever took its place
       const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
       const nowAs = now?.userUuid ?? pickedAs;
@@ -97,12 +98,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const ownerId = now ? (now.userId ?? pickedUserId) : (pickedUserId ?? (await tx.botsMemory.findFirst({ where: { botId: id, userUuid: who }, select: { userId: true } }))?.userId ?? null);
       if (ownerId !== pickedUserId) {
         const more = (await addressOf(tx, ownerId)).filter((ref) => !addresses.includes(ref));
-        await lockPeople(tx, id, more);
+        const ids = await idsOfAccount(tx, id, ownerId);
+        await lockPeople(tx, id, [...more, ...ids]);
         addresses.push(...more);
+        theirIds.push(...ids);
       }
-      // Their rows under the saved id or an address, any kept as history, and every other row of their account: a Brick can
-      // hold one under the account's own id and one under its address
-      const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid })), ...(ownerId ? [{ userId: ownerId }] : [])];
+      // Their rows under the saved id or an address, any kept as history, and every other row of their account or under one of
+      // its ids: a Brick can hold one under the account's own id and one under its address
+      const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid })), ...theirIds.map((userUuid) => ({ userUuid })), ...(ownerId ? [{ userId: ownerId }] : [])];
       // Two accounts that had one address share these ids, and picking one person is never a Forget of the other
       const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { userUuid: true, userId: true } }) : [];
       // A row set aside is not what the bot server holds under the saved id: where the account with the address has no row
@@ -116,8 +119,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // The id the row carried, their saved id and those addresses
       // A row set aside from another account's is held by no bot server: naming its address would drop the other account
       const picks = shared || nowAs.startsWith('apart-') ? [nowAs].filter((name) => !shared || name !== who) : [nowAs, person.userUuid, who, ...addresses];
-      // And the ids of their account's other rows, which no other account is kept under
-      const names = [...new Set([...picks, ...family.flatMap((row) => (ownerId && row.userId === ownerId ? [row.userUuid] : []))])];
+      // And every other id of their account, saved or not, less any another account is kept under
+      const taken = new Set(family.flatMap((row) => (row.userId && row.userId !== ownerId ? [row.userUuid] : [])));
+      const names = [...new Set([...picks, ...theirIds.filter((name) => !taken.has(name)), ...family.flatMap((row) => (ownerId && row.userId === ownerId ? [row.userUuid] : []))])];
       for (const userUuid of names) if (!isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };

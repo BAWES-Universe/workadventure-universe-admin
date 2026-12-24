@@ -26,6 +26,14 @@ export async function rememberingOf(userId: string): Promise<Remembering | null>
   return { userId: user.id, refs: [...new Set([user.uuid, storedPlayerId(user.uuid), ...(user.email ? [storedPlayerId(user.email)] : [])])], ...(user.email ? { address: user.email } : {}) };
 }
 
+/** Every id a Brick may keep an account under: the ones a person's own Forget goes by, and those of its rows. */
+export async function idsOfAccount(db: Pick<MemoryTx, 'user' | 'botsMemory'>, botId: string, userId: string | null): Promise<string[]> {
+  if (!userId) return [];
+  const account = await db.user.findUnique({ where: { id: userId }, select: { email: true, uuid: true } });
+  const kept = await db.botsMemory.findMany({ where: { botId, userId }, select: { userUuid: true } });
+  return [...new Set([...(account ? [account.uuid, storedPlayerId(account.uuid)] : []), ...(account?.email ? [storedPlayerId(account.email)] : []), ...(kept ?? []).map((row) => row.userUuid)])];
+}
+
 // One of their ids never gives them a row that names another account
 function rowsWhere(botId: string, who: Remembering): Prisma.BotsMemoryWhereInput {
   return { botId, OR: [{ userId: who.userId }, { userUuid: { in: who.refs }, userId: null }] };
