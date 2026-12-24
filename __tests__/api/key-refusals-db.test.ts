@@ -93,6 +93,34 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ downSince: null, failedReplies: 0 });
   });
 
+  // The other copy of Orbit is stood in for by what it writes: it clears the run and counts two new refusals while this one's check is out
+  it('takes a refusal back from the run it was added to, never from one started again while the key was checked', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Refused' });
+    await putOn(providerId, brick.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    const rejected = { ok: false as const, reason: 'rejected' as const, message: 'no' };
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x'], facts: {} });
+
+    // The run stays: the check finds the key dead, so the refusal is taken back
+    (probeChat as jest.Mock).mockResolvedValueOnce(rejected);
+    await recordReply(providerId, { ok: false, status: 403 }, brick.id, 'gpt-x');
+    expect(await runOf(providerId)).toEqual({});
+
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { downSince: null, downReason: null, healthCheckedAt: null } });
+    (probeChat as jest.Mock).mockImplementationOnce(async () => {
+      // Written straight to the database, as another copy's clean-up reaches this one
+      await prisma.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ARRAY[${brick.id}, ${`run:${brick.id}`}]::text[] WHERE "provider_id" = ${providerId}`;
+      await recordReply(providerId, { ok: false, status: 400 }, brick.id, 'gpt-x');
+      await recordReply(providerId, { ok: false, status: 400 }, brick.id, 'gpt-x');
+      return rejected;
+    });
+    await recordReply(providerId, { ok: false, status: 403 }, brick.id, 'gpt-x');
+    expect((await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).downSince).not.toBeNull();
+    expect(await runOf(providerId)).toEqual({ [brick.id]: 2 });
+  });
+
   it('a reply that works, or a change of model, takes out that Brick alone; a bot that is not the owner\'s own Brick counts nothing', async () => {
     const sara = await person('sara');
     const omar = await person('omar');

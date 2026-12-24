@@ -170,7 +170,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
     expect(followers).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'owner' }, select: { id: true, aiAssignmentRev: true } });
     expect(rawRun).toHaveBeenCalledTimes(1);
-    expect(rawRun.mock.calls[0].slice(1)).toEqual([['b1', 'b2'], 'key-1', ['b1', 'b2']]);
+    expect(rawRun.mock.calls[0].slice(1)).toEqual([['b1', 'b2', 'run:b1', 'run:b2'], 'key-1', ['b1', 'b2']]);
     // Same transaction: the followers' assignment revision moves with the new check model, so a late report of the old one is dropped
     expect(followersRev).toHaveBeenCalledWith({ where: { id: { in: ['b1', 'b2'] } }, data: { aiAssignmentRev: { increment: 1 } } });
     // Nothing ran outside the transaction
@@ -543,21 +543,20 @@ describe('recordReply', () => {
       if (writes === 2) expect((raw.mock.calls[1][0] as string[]).join('?')).toContain('"down_since" IS NOT NULL');
     });
 
-    it('takes nothing from a newer run when the Brick’s run was cleared while the key was checked', async () => {
+    it('takes a refusal back only from the run it was added to, by the run’s name in the database', async () => {
       const raw = prisma.$executeRaw as unknown as jest.Mock;
       raw.mockReset().mockResolvedValue(1);
-      const query = jest.fn(async (strings: string[]) => (strings.join('?').includes('FROM "bots_ai_providers"') ? [{ model: 'deepseek-chat' }] : [{ ai_provider_ref: 'key-1', ai_model: null }]));
+      const query = jest.fn(async (strings: string[]) => (strings.join('?').includes('FROM "bots_ai_providers"') ? [{ model: 'deepseek-chat', refused_bricks: {} }] : [{ ai_provider_ref: 'key-1', ai_model: null }]));
       (prisma.$transaction as jest.Mock).mockReset().mockImplementation(async (work: (tx: unknown) => unknown) => work({ $queryRaw: query, $executeRaw: raw }));
       db.findFirst.mockResolvedValue(withModel());
       probe.mockResolvedValue(list);
-      chat.mockImplementation(async () => {
-        await clearBrickRefusals('bot-1');
-        return { ok: false, reason: 'rejected', status: 403, message: 'no' };
-      });
+      chat.mockResolvedValue({ ok: false, reason: 'rejected', status: 403, message: 'no' });
       await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
-      // The count and the clear, and nothing taken back
-      expect(raw).toHaveBeenCalledTimes(2);
-      expect(raw.mock.calls.filter(([strings]) => (strings as string[]).join('?').includes('"down_since" IS NOT NULL'))).toHaveLength(0);
+      const [counted, tookBack] = raw.mock.calls;
+      const name = counted[2];
+      expect(counted[1]).toBe('run:bot-1');
+      expect((tookBack[0] as string[]).join('?')).toContain('"refused_bricks" ->> ? = ?');
+      expect(tookBack.slice(-2)).toEqual(['run:bot-1', name]);
     });
 
     it('takes a key Down from a reply’s check only while the check time is still that check’s own', async () => {
@@ -678,7 +677,7 @@ describe('recordReply', () => {
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).not.toContain('jsonb_object_keys');
       expect(sqlOf()).not.toContain('CASE');
-      expect(raw.mock.calls[0].slice(1)).toEqual(['brick-21', 'brick-21', 'key-1']);
+      expect(raw.mock.calls[0].slice(1)).toEqual(['run:brick-21', expect.any(String), 'brick-21', 'brick-21', 'key-1']);
     });
 
     it('only the key owner\'s own Bricks count: a room bot or a bot of someone else leaves the run alone', async () => {
@@ -761,7 +760,7 @@ describe('recordReply', () => {
       await recordReply('key-1', { ok: true }, 'bot-1', 'm-key');
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).toContain('"refused_bricks" - ?::text[] WHERE "provider_id" = ?');
-      expect(raw.mock.calls[0].slice(1)).toEqual([['bot-1'], 'key-1', ['bot-1']]);
+      expect(raw.mock.calls[0].slice(1)).toEqual([['bot-1', 'run:bot-1'], 'key-1', ['bot-1']]);
       expect(db.updateMany).not.toHaveBeenCalled();
       expect(clear).not.toHaveBeenCalled();
     });
@@ -785,7 +784,7 @@ describe('recordReply', () => {
       // The success path always takes the key's lock (no unlocked pre-check), but the write is guarded: it matches nothing for a Brick with no run
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).toContain('jsonb_exists_any("refused_bricks"');
-      expect(raw.mock.calls[0].slice(1)).toEqual([['bot-9'], 'key-1', ['bot-9']]);
+      expect(raw.mock.calls[0].slice(1)).toEqual([['bot-9', 'run:bot-9'], 'key-1', ['bot-9']]);
       expect(db.updateMany).not.toHaveBeenCalled();
       expect(clear).not.toHaveBeenCalled();
     });
@@ -821,7 +820,7 @@ describe('recordReply', () => {
     it('clearBrickRefusals takes one Brick out of every key that has it', async () => {
       await clearBrickRefusals('bot-1');
       expect(sqlOf()).toContain('jsonb_exists("refused_bricks"');
-      expect(raw.mock.calls[0].slice(1)).toEqual(['bot-1', 'bot-1']);
+      expect(raw.mock.calls[0].slice(1)).toEqual([['bot-1', 'run:bot-1'], 'bot-1']);
     });
 
     it('readRefusedBricks keeps only real counts', () => {

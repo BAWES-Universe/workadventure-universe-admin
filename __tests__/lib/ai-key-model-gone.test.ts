@@ -126,7 +126,7 @@ describe('moveBotOffGoneModel', () => {
     expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'maker' }, select: { id: true, aiAssignmentRev: true } });
     expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: { in: ['follower-1', 'follower-2'] } }, data: { aiAssignmentRev: { increment: 1 } } });
     const cleared = raw.mock.calls.find((call) => call[0].join('?').includes('"provider_id" = ?'));
-    expect(cleared?.slice(1)).toEqual([['follower-1', 'follower-2'], 'key-1', ['follower-1', 'follower-2']]);
+    expect(cleared?.slice(1)).toEqual([['follower-1', 'follower-2', 'run:follower-1', 'run:follower-2'], 'key-1', ['follower-1', 'follower-2']]);
     expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'deepseek/deepseek-v4-flash', aiAssignmentRev: { increment: 1 } } }));
   });
 
