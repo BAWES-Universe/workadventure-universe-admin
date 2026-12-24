@@ -88,12 +88,12 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
       if (!read.has(key)) read.set(key, files.get(key).catch(() => null));
     }
     for (const row of batch) {
-      // What it came from is not settled: its identity is not known either
-      if (unsettled.has(row.sourceId)) {
+      let same = alike(row);
+      // What it may be a repeat of is not settled: its identity is not known either
+      if (same && unsettled.has(row.sourceId)) {
         unsettled.set(row.id, row);
         continue;
       }
-      let same = alike(row);
       if (same) {
         const [own, from] = await Promise.all([read.get(row.fileKey)!, read.get(row.sourceFileKey)!]);
         if (own === null || from === null) {
@@ -107,6 +107,23 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
     }
   }
   return [...unsettled.values()];
+}
+
+/**
+ * What people can already see, or could, stays seen on every row holding the same work, so deleting one page does not make a
+ * copy new.
+ */
+async function keepSeen(userId: string): Promise<void> {
+  await prisma.$executeRaw`
+    UPDATE artifact_versions v SET shown_before = true
+    FROM artifacts a
+    WHERE a.id = v.artifact_id AND a.owner_id = ${userId} AND NOT v.shown_before AND COALESCE(v.work_id, v.id) IN (
+      SELECT COALESCE(s.work_id, s.id)
+      FROM artifact_versions s JOIN artifacts b ON b.id = s.artifact_id
+      WHERE b.owner_id = ${userId} AND (s.shown_before OR s.published_at IS NOT NULL
+        OR (b.open_scope = 'link' AND b.follows_latest AND b.published_version IS NULL))
+      UNION
+      SELECT work_id FROM library_item_versions WHERE added_by_id = ${userId} AND work_id IS NOT NULL)`;
 }
 
 /**
@@ -125,18 +142,7 @@ export async function reconcileWork(userId: string, files: Files, leaving?: stri
       WHERE l.work_id IS NULL AND i.id = l.item_id AND s.artifact_id = i.source_artifact_id AND s.number = l.source_version
         AND a.id = s.artifact_id AND (a.owner_id = ${userId} OR l.added_by_id = ${userId})
         AND NOT (s.id = ANY(${blank}::text[]))`;
-    // What people can already see, or could, stays seen on every row holding the same work, so deleting one page does not make
-    // a copy new
-    await prisma.$executeRaw`
-      UPDATE artifact_versions v SET shown_before = true
-      FROM artifacts a
-      WHERE a.id = v.artifact_id AND a.owner_id = ${userId} AND NOT v.shown_before AND COALESCE(v.work_id, v.id) IN (
-        SELECT COALESCE(s.work_id, s.id)
-        FROM artifact_versions s JOIN artifacts b ON b.id = s.artifact_id
-        WHERE b.owner_id = ${userId} AND (s.shown_before OR s.published_at IS NOT NULL
-          OR (b.open_scope = 'link' AND b.follows_latest AND b.published_version IS NULL))
-        UNION
-        SELECT work_id FROM library_item_versions WHERE added_by_id = ${userId} AND work_id IS NOT NULL)`;
+    await keepSeen(userId);
     // The last look at a page that is going: along a chain that could not be read and passes through it, what was seen at one
     // end counts as seen at the other
     const blankById = new Map(unsettled.map((row) => [row.id, row]));
@@ -167,6 +173,8 @@ export async function reconcileWork(userId: string, files: Files, leaving?: stri
         WHERE (v.id = pair.own_id OR v.work_id = pair.own_id) AND s.id = pair.source_id AND b.id = s.artifact_id
           AND (s.shown_before OR s.published_at IS NOT NULL
             OR (b.open_scope = 'link' AND b.follows_latest AND b.published_version IS NULL))`;
+      // A mark just put on the page that is going is carried to every other row holding that work before it goes
+      await keepSeen(userId);
     }
   } catch (error) {
     console.error('[DailyPublishing] Could not look at earlier versions:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error instanceof Error ? error.name : 'unknown');

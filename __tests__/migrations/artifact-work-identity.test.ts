@@ -210,6 +210,34 @@ run('the work identity of versions made before it was kept', () => {
     expect(await shown(source.rows)).toEqual([true]);
   });
 
+  it('carries a mark found at the last look to another copy of the same work', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
+    const other = await page(owner, source.id, [{ summary: 'Copy of version 1', content: 'first' }]);
+    await prisma.artifactVersion.update({ where: { id: source.rows[1] }, data: { publishedAt: new Date() } });
+    // Only the restored version's own file fails: the other copy is compared as usual
+    const failing = { get: async (key: string) => (key === `t/${source.id}/2` ? Promise.reject(new Error('gone')) : files.get(key)) };
+
+    await reconcileWork(owner, failing, source.id);
+
+    expect(await works(other.rows)).toEqual([source.rows[0]]);
+    expect(await shown(other.rows)).toEqual([true]);
+  });
+
+  it('gives a version that is plainly different its own identity even while its source cannot be read', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [
+      { content: 'first' },
+      { summary: 'Restored version 1', content: 'first' },
+      { summary: 'Restored version 2', content: 'something quite different' },
+    ]);
+    const unreadable = { get: async () => { throw new Error('bucket down'); } };
+
+    await reconcileWork(owner, unreadable);
+
+    expect(await works(source.rows.slice(1))).toEqual([null, source.rows[2]]);
+  });
+
   it('marks a copy at the end of an unreadable chain when the page it started on is deleted', async () => {
     const owner = await person();
     const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
