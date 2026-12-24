@@ -40,8 +40,9 @@ export const RELAY_FILE = '.universe/relay.json';
 export const DOCKERFILE = String.raw`FROM ${BASE_IMAGE}:${BASE_TAG}
 
 USER root
+# fonts-noto-core carries Noto Sans Arabic (and the other scripts a website may be in): without it the Home page in Arabic has no font of its own
 RUN apt-get update \
- && apt-get install -y --no-install-recommends xvfb x11vnc novnc websockify chromium x11-utils procps python3 fonts-liberation fonts-noto-color-emoji ca-certificates \
+ && apt-get install -y --no-install-recommends xvfb x11vnc novnc websockify chromium x11-utils procps python3 fonts-liberation fonts-noto-core fonts-noto-color-emoji ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY universe-up universe-supervise universe-proxy universe-fence universe-clean universe-files universe-mark universe-visits universe-cold /usr/local/bin/
 RUN chmod 0755 /usr/local/bin/universe-up /usr/local/bin/universe-supervise /usr/local/bin/universe-proxy /usr/local/bin/universe-fence /usr/local/bin/universe-clean /usr/local/bin/universe-files /usr/local/bin/universe-mark /usr/local/bin/universe-visits /usr/local/bin/universe-cold
