@@ -10,15 +10,14 @@
  * The App's owner is always let through, and must still manage the Brick at every use: someone who lost that no longer has their
  * App serving it. "Ask" goes to the owner, never to the person talking.
  */
-import { Prisma, type BotMcpServer } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
-import { findUserByIdentifier } from '@/lib/user-identifier';
-import { ADMIN_KEY, EDITOR_KEY, EVERYONE_KEY, worldAccessFor } from '@/lib/roles';
 import { claimAppSlot, lockBotForApps } from '@/lib/bot-limits';
 import { endApprovalsForServers } from '@/lib/bot-actions';
 import { BotSettingsError } from '@/lib/bot-access-settings';
+import { mapBot, roleIdsOf, shareRoles, type MapBot } from '@/lib/map-share-check';
 
 export const AUDIENCES = ['everyone', 'roles', 'onlyMe'] as const;
 export type Audience = (typeof AUDIENCES)[number];
@@ -51,116 +50,11 @@ export class ShareError extends Error {
 
 const NOT_FOUND = () => new ShareError(404, 'Not found');
 
-interface MapBot {
-  id: string;
-  name: string;
-  roomId: string;
-  createdById: string | null;
-  ownerId: string | null;
-  deletedAt: Date | null;
-  room: { name: string; world: { id: string; name: string; universeId: string; universe: { ownerId: string } } };
-}
-
-async function mapBot(botId: string): Promise<MapBot | null> {
-  const bot = await prisma.bot.findUnique({
-    where: { id: botId },
-    select: {
-      id: true,
-      name: true,
-      roomId: true,
-      createdById: true,
-      ownerId: true,
-      deletedAt: true,
-      room: { select: { name: true, world: { select: { id: true, name: true, universeId: true, universe: { select: { ownerId: true } } } } } },
-    },
-  });
-  return bot && bot.roomId && bot.room && bot.deletedAt === null ? (bot as MapBot) : null;
-}
-
 /** The map Brick, when this person manages its Apps. A Brick they don't manage looks exactly like one that does not exist. */
 export async function managedMapBot(botId: string, userId: string): Promise<MapBot> {
   const [bot, user] = await Promise.all([mapBot(botId), prisma.user.findUnique({ where: { id: userId }, select: { email: true } })]);
   if (!bot || !user || !(await canManageBotMcpServers(userId, user.email, bot))) throw NOT_FOUND();
   return bot;
-}
-
-/** The roles of the universe a share can name, in their order. Everyone is its own choice, so it is not listed. */
-export async function shareRoles(universeId: string): Promise<Array<{ id: string; key: string; name: string }>> {
-  return prisma.role.findMany({
-    where: { universeId, key: { not: EVERYONE_KEY } },
-    orderBy: { position: 'desc' },
-    select: { id: true, key: true, name: true },
-  });
-}
-
-/** The roles this person holds where the Brick stands, as they count for its own permission rules. */
-async function rolesHeld(userId: string, bot: MapBot): Promise<Set<string>> {
-  const { world } = bot.room;
-  const member = await prisma.worldMember.findFirst({ where: { worldId: world.id, userId }, select: { tags: true } });
-  const { roles } = await worldAccessFor({ userId, worldId: world.id, universeId: world.universeId, worldTags: member?.tags ?? [] });
-  const held = new Set(roles.map((role) => role.id));
-  // The universe's owner is its Admin, whether or not a row says so
-  if (world.universe.ownerId === userId) {
-    const builtIn = await prisma.role.findMany({ where: { universeId: world.universeId, key: { in: [ADMIN_KEY, EDITOR_KEY] } }, select: { id: true } });
-    for (const role of builtIn) held.add(role.id);
-  }
-  return held;
-}
-
-const roleIdsOf = (value: Prisma.JsonValue | null): string[] => (Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []);
-
-/** Who the App's owner is told is asking, and how the Brick reaches that owner. For the bot server only. */
-export interface AskOwner {
-  ownerUuid: string;
-  ownerMatrixUserId: string | null;
-  /** The asker as the card names them, such as "Sara (Staff)" */
-  askerLabel: string;
-  /** Where they asked: the room's name */
-  place: string;
-}
-
-export type ShareVerdict = { allowed: false; reason: 'gone' | 'not_owner' } | { allowed: true; ownerId: string; askOwner: AskOwner | null };
-
-/**
- * May the person asking use this shared App here, right now? Read on every use. `forOwner` is never true for a map Brick (only a
- * person's own Brick works on its own), so it is refused.
- */
-export async function checkShare(
-  row: Pick<BotMcpServer, 'botId' | 'audience' | 'audienceRoles'>,
-  connectionOwnerId: string,
-  input: { requesterKey?: string; forOwner?: boolean },
-): Promise<ShareVerdict> {
-  const bot = await mapBot(row.botId);
-  if (!bot || !row.audience) return { allowed: false, reason: 'gone' };
-  const owner = await prisma.user.findUnique({ where: { id: connectionOwnerId }, select: { id: true, uuid: true, email: true, matrixChatId: true } });
-  if (!owner || !(await canManageBotMcpServers(owner.id, owner.email, bot))) return { allowed: false, reason: 'gone' };
-  if (input.forOwner === true) return { allowed: false, reason: 'not_owner' };
-  const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
-  const signedIn = asker && !asker.isGuest ? asker : null;
-  if (signedIn?.id === owner.id) return { allowed: true, ownerId: owner.id, askOwner: null };
-
-  let roleName: string | null = null;
-  if (row.audience === 'onlyMe') return { allowed: false, reason: 'not_owner' };
-  if (row.audience === 'roles') {
-    if (!signedIn) return { allowed: false, reason: 'not_owner' };
-    const held = await rolesHeld(signedIn.id, bot);
-    const chosen = roleIdsOf(row.audienceRoles);
-    const match = (await shareRoles(bot.room.world.universeId)).find((role) => chosen.includes(role.id) && held.has(role.id));
-    if (!match) return { allowed: false, reason: 'not_owner' };
-    roleName = match.name;
-  }
-  // A guest has no account, so the card never names them by anything they typed about themselves
-  const name = signedIn?.name?.trim() || 'Someone';
-  return {
-    allowed: true,
-    ownerId: owner.id,
-    askOwner: {
-      ownerUuid: owner.uuid,
-      ownerMatrixUserId: owner.matrixChatId,
-      askerLabel: (roleName ? `${name} (${roleName})` : name).slice(0, 200),
-      place: bot.room.name,
-    },
-  };
 }
 
 export interface SharedAppView {
@@ -240,7 +134,10 @@ export async function setShare(botId: string, userId: string, connectionId: stri
     await lockBotForApps(tx, botId);
     const existing = await tx.botMcpServer.findFirst({ where: { botId, connectionId } });
     if (!existing) await claimAppSlot(tx, botId);
-    const settings = input.settings ?? (existing ? null : ALL_ASK);
+    // A grant already there through a lend was set up by whoever manages the Brick. As the owner's share it starts afresh:
+    // nothing chosen on it before (headings, moved tools, confirmations, its switch) carries over
+    const lent = existing !== null && existing.audience === null;
+    const settings = input.settings ?? (existing && !lent ? null : ALL_ASK);
     const data = {
       audience: input.audience,
       audienceRoles: input.audience === 'roles' ? roleIds : Prisma.DbNull,
@@ -252,7 +149,15 @@ export async function setShare(botId: string, userId: string, connectionId: stri
       const made = await tx.botMcpServer.create({ data: { botId, connectionId, name: connection.name, serverUrl: '', ...data } });
       return { serverId: made.id, created: true };
     }
-    await tx.botMcpServer.update({ where: { id: existing.id }, data: { ...data, policyRevision: { increment: 1 } } });
+    if (lent) await tx.botMcpTool.deleteMany({ where: { serverId: existing.id } });
+    await tx.botMcpServer.update({
+      where: { id: existing.id },
+      data: {
+        ...data,
+        ...(lent ? { enabled: true, legacyText: false, toolsCut: false, toolsSeen: null, appActionsVersion: null } : {}),
+        policyRevision: { increment: 1 },
+      },
+    });
     // A card that still waits, or an approval not started, was made under the earlier choice
     await endApprovalsForServers(tx, [existing.id]);
     return { serverId: existing.id, created: false };
@@ -267,6 +172,23 @@ export async function removeShare(botId: string, userId: string, connectionId: s
     if (!row) return;
     await endApprovalsForServers(tx, [row.id]);
     await tx.botMcpServer.delete({ where: { id: row.id } });
+  });
+}
+
+/**
+ * A Brick moved to another room by someone who is not the App's owner: "everyone" or a role there is not what the owner chose, so
+ * the share goes back to only them (their headings stay) and what waited on it ends. They can open it again for the new place.
+ */
+export async function narrowSharesAfterMove(botId: string, moverId: string | null): Promise<void> {
+  const rows = await prisma.botMcpServer.findMany({
+    where: { botId, audience: { in: ['everyone', 'roles'] } },
+    select: { id: true, connection: { select: { ownerId: true } } },
+  });
+  const ids = rows.filter((row) => !moverId || row.connection?.ownerId !== moverId).map((row) => row.id);
+  if (ids.length === 0) return;
+  await prisma.$transaction(async (tx) => {
+    await tx.botMcpServer.updateMany({ where: { id: { in: ids } }, data: { audience: 'onlyMe', audienceRoles: Prisma.DbNull, policyRevision: { increment: 1 } } });
+    await endApprovalsForServers(tx, ids);
   });
 }
 

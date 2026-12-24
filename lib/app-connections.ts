@@ -11,7 +11,7 @@ import { endApprovalsForServers } from '@/lib/bot-actions';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
 import { botUniverseId, recordUse } from '@/lib/app-uses';
-import { checkShare, type AskOwner } from '@/lib/map-share';
+import { checkShare, type AskOwner } from '@/lib/map-share-check';
 import { isAppLendable } from '@/lib/app-lendable';
 import { getManagedConnection, managesConnection } from '@/lib/app-team-access';
 import { findUserByIdentifier } from '@/lib/user-identifier';
@@ -137,7 +137,7 @@ export const useCheckSchema = z
  *  - a universe's own app, used by a bot of that universe: the row is on. Any visitor may ask the bot.
  * The answer never says what is in it or whose it is.
  */
-export async function checkAppUse(botId: string, serverId: string, input: z.infer<typeof useCheckSchema>): Promise<AppUseVerdict | null> {
+export async function checkAppUse(botId: string, serverId: string, input: z.infer<typeof useCheckSchema>, options: { listing?: boolean } = {}): Promise<AppUseVerdict | null> {
   const row = await prisma.botMcpServer.findFirst({
     where: { id: serverId, botId },
     include: { connection: true, bot: { select: { roomId: true, ownerId: true, deletedAt: true } } },
@@ -164,7 +164,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     if (!connection.ownerId) return refuse('gone');
     if (!row.enabled) return refuse('off');
     if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
-    const shared = await checkShare(row, connection.ownerId, input);
+    const shared = await checkShare(row, connection.ownerId, { ...input, listing: options.listing });
     if (!shared.allowed) return refuse(shared.reason);
     return {
       allowed: true,

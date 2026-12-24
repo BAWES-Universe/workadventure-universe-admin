@@ -103,7 +103,11 @@ export async function takeBack(ownerId: string, connectionId: string, universeId
     const locked = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "app_lends" WHERE "connection_id" = ${connectionId} AND "universe_id" = ${universeId} FOR UPDATE`;
     const lend = locked[0];
     if (!lend) return null;
-    const rows = await tx.botMcpServer.findMany({ where: { connectionId, bot: { room: { world: { universeId } } } }, select: { id: true, botId: true } });
+    const rows = await tx.botMcpServer.findMany({
+      // A map Brick the owner shares this App with themselves does not use the lend (lib/map-share.ts), so it stays
+      where: { connectionId, audience: null, bot: { room: { world: { universeId } } } },
+      select: { id: true, botId: true },
+    });
     await clearAppCheckReferences(tx, rows);
     await endApprovalsForServers(tx, rows.map((row) => row.id));
     await tx.botMcpServer.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });

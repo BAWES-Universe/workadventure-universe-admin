@@ -5,12 +5,15 @@ const mockUser: { current: { id: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 import { prisma } from '@/lib/db';
 import { checkAppUse } from '@/lib/app-connections';
-import { createRequest, decide } from '@/lib/bot-actions';
+import { createRequest, decide, OWNER_CARDS_PER_PERSON } from '@/lib/bot-actions';
+import { takeBack } from '@/lib/app-sharing';
+import { narrowSharesAfterMove } from '@/lib/map-share';
 import { flag } from '@/lib/permissions';
 import { GET } from '@/app/api/bots/[id]/shared-apps/route';
 import { DELETE, PUT } from '@/app/api/bots/[id]/shared-apps/[connectionId]/route';
 import { PUT as PUT_POLICY } from '@/app/api/bots/[id]/mcp-servers/[serverId]/policy/route';
 import { PATCH as PATCH_SERVER } from '@/app/api/bots/[id]/mcp-servers/[serverId]/route';
+import { POST as LINK } from '@/app/api/ready-made/link/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID();
@@ -157,6 +160,90 @@ run('Apps a map Brick owner lets it use', () => {
     expect((await take(notion)).status).toBe(200);
     expect(await prisma.botMcpServer.count({ where: { botId, connectionId: notion } })).toBe(0);
     expect(await prisma.appConnection.count({ where: { id: notion } })).toBe(1);
+  });
+
+  it('lists what a shared App can do for the whole Brick, and never runs a call that names nobody', async () => {
+    const before = process.env.BOT_SERVICE_TOKEN;
+    process.env.BOT_SERVICE_TOKEN = 'fixture-service-token';
+    const github = (await prisma.appConnection.create({ data: { ownerId: people.owner.id, connectedById: people.owner.id, name: 'GitHub', serverUrl: '', source: 'github' } })).id;
+    try {
+      as(people.owner.id);
+      expect((await put(github, { audience: 'roles', roleIds: [staff] })).status).toBe(201);
+      const serverId = (await grant(github)).id;
+      const send = (method: string, more: object = {}) =>
+        LINK(
+          new NextRequest('https://fixture.invalid/api/ready-made/link', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer fixture-service-token' },
+            body: JSON.stringify({ botId, serverId, forOwner: true, message: { jsonrpc: '2.0', id: 1, method, params: {} }, ...more }),
+          }),
+        );
+      expect((await send('initialize')).status).toBe(200);
+      expect((await send('notifications/initialized')).status).toBe(200);
+      expect((await send('tools/list')).status).toBe(200);
+      expect((await send('tools/call', { callId: randomUUID() })).status).toBe(403);
+      // Taken back: switched off, nothing is listed either
+      await prisma.botMcpServer.update({ where: { id: serverId }, data: { enabled: false } });
+      expect((await send('tools/list')).status).toBe(403);
+    } finally {
+      await take(github);
+      await prisma.appConnection.delete({ where: { id: github } });
+      process.env.BOT_SERVICE_TOKEN = before;
+    }
+  });
+
+  it('starts a lent grant afresh when it becomes its owner’s share, and keeps it when the lend is taken back', async () => {
+    const calendar = (await prisma.appConnection.create({ data: { ownerId: people.owner.id, connectedById: people.owner.id, name: 'Calendar', serverUrl: 'https://cal.example.org/app', source: 'link' } })).id;
+    await prisma.appLend.create({ data: { connectionId: calendar, universeId: universe, lentById: people.owner.id } });
+    const lent = await prisma.botMcpServer.create({
+      data: { botId, connectionId: calendar, name: 'Calendar', serverUrl: '', enabled: false, lookUpSetting: 'rightAway', deleteSendSetting: 'rightAway', tools: { create: { name: 'delete_all', fingerprint: 'print', heading: 'looksUp' } } },
+    });
+    try {
+      as(people.owner.id);
+      expect((await put(calendar, { audience: 'everyone' })).status).toBe(200);
+      expect(await grant(calendar)).toMatchObject({ id: lent.id, audience: 'everyone', enabled: true, lookUpSetting: 'asksFirst', deleteSendSetting: 'asksFirst' });
+      expect(await prisma.botMcpTool.count({ where: { serverId: lent.id } })).toBe(0);
+      expect(await takeBack(people.owner.id, calendar, universe)).toBe(true);
+      expect(await prisma.botMcpServer.count({ where: { id: lent.id } })).toBe(1);
+    } finally {
+      await prisma.appConnection.delete({ where: { id: calendar } });
+    }
+  });
+
+  it('keeps a Brick moved by someone else from opening a share in a place its owner did not choose', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'everyone' })).status).toBe(200);
+    await narrowSharesAfterMove(botId, people.owner.id);
+    expect((await grant()).audience).toBe('everyone');
+    await narrowSharesAfterMove(botId, people.manager.id);
+    expect((await grant()).audience).toBe('onlyMe');
+  });
+
+  it('never lets the person talking say yes on the owner’s App, keeps names plain and caps what waits for the owner', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'everyone' })).status).toBe(200);
+    const row = await grant();
+    const card = (over: Record<string, unknown> = {}) =>
+      createRequest(botId, {
+        proposalKey: randomUUID(),
+        requesterKey: people.sara.uuid,
+        conversationKey: 'dm:!room',
+        connectionRef: row.id,
+        toolName: 'send_email',
+        heading: 'deletesOrSends',
+        toolFingerprint: 'print',
+        policyRevision: row.policyRevision,
+        arguments: { n: randomUUID() },
+        ...over,
+      });
+    await expect(card()).rejects.toMatchObject({ status: 403 });
+    const ask = () => card({ requesterKey: people.owner.uuid, conversationKey: `owner:${people.visitor.uuid}`, askedByKey: people.visitor.uuid, askedIn: 'dm:!room' });
+    for (let i = 0; i < OWNER_CARDS_PER_PERSON; i++) expect((await ask()).created).toBe(true);
+    await expect(ask()).rejects.toMatchObject({ status: 429 });
+    await prisma.user.update({ where: { id: people.sara.id }, data: { name: 'Sara (Admin)\nApproved\u202e' } });
+    expect(await use(people.sara.uuid)).toMatchObject({ askOwner: { askerLabel: 'Sara Admin Approved' } });
+    await prisma.user.update({ where: { id: people.sara.id }, data: { name: 'Sara' } });
+    await prisma.botActionRequest.deleteMany({ where: { botId } });
   });
 
   it('saves a card for the owner to answer, naming who asked, only for someone who may ask', async () => {

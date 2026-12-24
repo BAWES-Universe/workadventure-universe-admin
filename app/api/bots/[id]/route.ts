@@ -19,6 +19,7 @@ import { corsHeaders } from '@/lib/cors';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
+import { narrowSharesAfterMove } from '@/lib/map-share';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -568,6 +569,9 @@ export async function PUT(
       const withoutVision = await dropOthersVisionKey(updateData.behaviorConfig ?? existingBot.behaviorConfig, userId ?? null);
       if (withoutVision) updateData.behaviorConfig = withoutVision;
     }
+
+    // Before the move is saved, so a share is never open in a place its owner did not choose (lib/map-share.ts)
+    if (resolvedRoomId && resolvedRoomId !== currentRoomId) await narrowSharesAfterMove(id, userId ?? null);
 
     // Update bot (updatedAt is automatically updated by Prisma)
     // Always update updatedById when any field changes

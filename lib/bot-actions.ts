@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { checkShare } from '@/lib/map-share';
+import { checkShare } from '@/lib/map-share-check';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { findUserByIdentifier } from '@/lib/user-identifier';
@@ -253,6 +253,18 @@ export type CreateRequestInput = z.infer<typeof createRequestSchema>;
 /** An owner's card has its own conversation too, `owner:…`: what the owner writes in chat never closes it. */
 const OWNER_KEY = 'owner:';
 
+/** Requests that may wait for an App's owner at once, from one person and on one Brick: the owner is never buried in cards. */
+export const OWNER_CARDS_PER_PERSON = 3;
+export const OWNER_CARDS_PER_BRICK = 20;
+
+/** Whether this is a shared App of someone else's: only its owner's tap can ever stand for it, however a card was made. */
+async function isOthersShare(db: Db, botId: string, connectionRef: string, requesterKey: string): Promise<boolean> {
+  const row = await db.botMcpServer.findFirst({ where: { id: connectionRef, botId, audience: { not: null } }, select: { connection: { select: { ownerId: true } } } });
+  if (!row) return false;
+  const requester = await findUserByIdentifier(requesterKey);
+  return !requester || requester.isGuest || requester.id !== row.connection?.ownerId;
+}
+
 /** Who asked, for a card that goes to the owner of a shared App. Refused unless that person may ask for it right now. */
 async function ownerAsk(botId: string, input: CreateRequestInput): Promise<{ askedByKey: string; askedIn: string; askedByLabel: string; askedPlace: string }> {
   const refused = () => new BotActionError(403, 'not_shared_owner', 'This App’s owner is not asked for that');
@@ -323,6 +335,9 @@ export async function createRequest(
   let waitMinutes = input.reviewMinutes ?? DEFAULTS.reviewMinutes;
   // An owner's card waits as a goal's does: they may be away. The same person asking the same thing again joins the waiting card
   const asked = input.askedByKey || input.askedIn || input.conversationKey.startsWith(OWNER_KEY) ? await ownerAsk(botId, input) : null;
+  if (!asked && connectionRef && (await isOthersShare(prisma, botId, connectionRef, input.requesterKey))) {
+    throw new BotActionError(403, 'not_shared_owner', 'Only the App’s owner can say yes to that');
+  }
   if (asked) {
     const waiting = await prisma.botActionRequest.findFirst({
       where: {
@@ -341,6 +356,12 @@ export async function createRequest(
       include: { attempts: true },
     });
     if (waiting) return { action: toView(waiting), created: false };
+    const open = { botId, status: 'waiting', reviewExpiresAt: { gt: now } } as const;
+    const [theirs, all] = await Promise.all([
+      prisma.botActionRequest.count({ where: { ...open, askedByKey: asked.askedByKey } }),
+      prisma.botActionRequest.count({ where: { ...open, askedByKey: { not: null } } }),
+    ]);
+    if (theirs >= OWNER_CARDS_PER_PERSON || all >= OWNER_CARDS_PER_BRICK) throw new BotActionError(429, 'too_many_waiting', 'Requests are already waiting for the owner');
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
   } else if (input.conversationKey.startsWith('task:')) {
     const itemId = TASK_KEY.exec(input.conversationKey)?.[1];
@@ -639,6 +660,11 @@ export async function claim(
     // A step of a goal or task starts only while that goal or task is going: paused, done or deleted (or its Brick switched off) since the
     // tap, nothing is sent. The card ends as cancelled, and the next check, once it is going again, asks afresh.
     if (!(await taskIsGoing(tx, row))) {
+      await move(tx, row, ['approved'], { status: 'closed', closedReason: 'cancelled', finishedAt: now }, 'cancel', null);
+      return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
+    }
+
+    if (row.connectionRef && (await isOthersShare(tx, botId, row.connectionRef, row.requesterKey))) {
       await move(tx, row, ['approved'], { status: 'closed', closedReason: 'cancelled', finishedAt: now }, 'cancel', null);
       return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     }
