@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { accountOfSaved, addressesStillKept, adoptEmailRows, forgetReportedSince, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
+import { accountOfSaved, addressesStillKept, adoptEmailRows, forgetReportedAt, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { deleteFileRows } from '@/lib/brick-files';
@@ -93,10 +93,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       await lockPeople(tx, id, [pickedAs, person.userUuid, who, ...addresses]);
       // It may have been, a moment ago: it is the row they are kept in now that is forgotten, never whoever took its place
       const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
-      // Gone because a Forget of theirs was carried out and reported while this one waited: what the Brick was given under
-      // their id since is not this request's to delete. What is older still goes: their own Forget leaves their files
-      const already = !now && (await forgetReportedSince(tx, id, [pickedAs, who], asked));
-      const older = already ? [{ createdAt: { lt: asked } }] : [];
+      // The picked row went while this one waited (the same Forget sent twice, their own Forget, or their two rows made one):
+      // what the Brick was given since is not this request's to delete. What was there still goes, so it takes only what is
+      // older than the request, or than the bot server's report where one came after it
+      const reported = now ? null : await forgetReportedAt(tx, id, [pickedAs, who], asked);
+      // A reported Forget needs no second notice
+      const already = reported !== null;
+      const cutoff = reported ?? asked;
+      const older = now ? [] : [{ createdAt: { lt: cutoff } }];
       const nowAs = now?.userUuid ?? pickedAs;
       // And whose it is now: a save may have named the account on a row that had none while this one waited
       const ownerId = now?.userId ?? pickedUserId;
@@ -127,7 +131,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       for (const name of names) {
         // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
         // people still named on it
-        if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by") AND (NOT ${already}::boolean OR "created_at" < ${asked.toISOString()}::timestamp)`;
+        if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by") AND (${!!now}::boolean OR "created_at" < ${cutoff.toISOString()}::timestamp)`;
       }
       const files = names.filter(Boolean).map((name) => ({ AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles, ...older] }));
       return { files, picked: picked.count, others: already ? 1 : others.count };
