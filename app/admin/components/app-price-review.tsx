@@ -13,6 +13,8 @@ export function AppPriceReview() {
       .then(async (response) => {
         if (!response.ok) throw new Error();
         const data: Status = await response.json();
+        // An answer that isn't the check's own shape is one that could not be read, never a crash of the Limits page around it
+        if (!Array.isArray(data?.issues) || !Array.isArray(data.unmodelled?.items)) throw new Error();
         if (active) setStatus(data);
       })
       .catch(() => { if (active) setStatus(null); });
