@@ -29,8 +29,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(),
     $executeRaw: jest.fn(),
-    // Rows left under an email (#505): none in these tests
-    $queryRaw: jest.fn(async () => []),
+    $queryRaw: jest.fn(),
     bot: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
     universe: { findUnique: jest.fn(), update: jest.fn() },
     user: { findUnique: jest.fn() },
@@ -82,6 +81,8 @@ beforeEach(() => {
   session.mockReset().mockResolvedValue({ id: 'u-sara', email: 'sara@example.com', isSuperAdmin: false });
   manages.mockReset().mockResolvedValue(true);
   botIs(null);
+  // No rows left under an email (#505) in these tests; a save also asks the database what time it is
+  db.$queryRaw = jest.fn(async (sql: TemplateStringsArray) => (String(sql).includes('clock_timestamp') ? [{ now: new Date() }] : []));
   // No Brick in these tests was purged
   db.brickPurge.count.mockResolvedValue(0);
   db.botsConversation.findMany.mockResolvedValue([TRANSCRIPT]);
