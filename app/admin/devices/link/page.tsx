@@ -30,6 +30,8 @@ interface Pairing {
   deviceName: string | null;
   botIds: string[];
   deviceId: string | null;
+  /** While it waits for the press: what the device is asking "Link to …?" about. */
+  shownAs?: string;
 }
 
 type Step =
@@ -42,10 +44,13 @@ type Step =
   | { step: 'press'; pairing: Pairing }
   | { step: 'sign-in' }
   | { step: 'linked'; pairing: Pairing; late?: boolean }
+  // How this link went is not known: it is gone, or no longer ours to ask about
+  | { step: 'unsure' }
   | { step: 'refused' };
 
 const EXPIRED = 'That ran out. Scan the square on the device again.';
 const STOPPED = 'Stopped. Nothing was linked.';
+const UNSURE = 'Check Your devices to see whether it was linked. If it wasn’t, scan the square on the device again.';
 const NOT_CANCELLED = 'We couldn’t cancel, so it may still link. Try again, or press No on the device.';
 
 /** Takes the secret out of the address and keeps it for this tab. */
@@ -111,7 +116,7 @@ export default function LinkDevicePage() {
     (pairing: Pairing) => {
       if (pairing.state === 'linked') end({ step: 'linked', pairing });
       else if (pairing.state === 'refused') end({ step: 'refused' });
-      else if (pairing.state === 'ended') end({ step: 'ended', message: STOPPED });
+      else if (pairing.state === 'ended') end({ step: 'ended', message: new Date(pairing.expiresAt) <= new Date() ? EXPIRED : STOPPED });
       else if (pairing.state === 'approved') setView({ step: 'press', pairing });
       else if (pairing.state === 'claimed') setView({ step: 'pick', pairing });
       else setView({ step: 'digits', pairing });
@@ -127,7 +132,7 @@ export default function LinkDevicePage() {
     // The link is kept: signing in again carries on with it
     else if (answer.code === 'sign_in_again') setView({ step: 'sign-in' });
     else if (answer.code === 'not_allowed') end({ step: 'blocked', message: answer.error });
-    else if (answer.code === 'bad_code') end({ step: 'ended', message: answer.error });
+    else if (answer.code === 'bad_code') end({ step: 'unsure' });
     else setView({ step: 'blocked', message: answer.error, retry: true });
   }, [follow, end]);
 
@@ -163,7 +168,7 @@ export default function LinkDevicePage() {
         if (!live) return;
         if (answer.ok) {
           if (answer.data.state !== 'approved') follow(answer.data);
-        } else if (answer.code === 'bad_code') end({ step: 'ended', message: EXPIRED });
+        } else if (answer.code === 'bad_code') end({ step: 'unsure' });
       });
     }, POLL_MS);
     return () => {
@@ -229,7 +234,7 @@ export default function LinkDevicePage() {
     setBusy(false);
     if (answer.ok) follow(answer.data);
     else if (answer.code === 'sign_in_again') setView({ step: 'sign-in' });
-    else if (answer.code === 'bad_code') end({ step: 'ended', message: EXPIRED });
+    else if (answer.code === 'bad_code') end({ step: 'unsure' });
     else setError(answer.error);
   };
 
@@ -243,7 +248,7 @@ export default function LinkDevicePage() {
       // The press on the device came first: say so, and offer to disconnect
       if (answer.data.state === 'linked') end({ step: 'linked', pairing: answer.data, late: true });
       else follow(answer.data);
-    } else if (answer.code === 'bad_code') end({ step: 'ended', message: 'That link is over. Check Your devices to see whether anything was linked.' });
+    } else if (answer.code === 'bad_code') end({ step: 'unsure' });
     else setError(NOT_CANCELLED);
   };
 
@@ -377,7 +382,7 @@ export default function LinkDevicePage() {
       <div className={styles.page}>
         <div className={styles.head} role="status">
           <h1 className={`${styles.title} orbit-display`}>Now press Link on the device</h1>
-          <p className={styles.lead}>Check that it shows your name. Nothing is linked until you press.</p>
+          <p className={styles.lead}>Check that it asks “Link to {view.pairing.shownAs}?”. Nothing is linked until you press.</p>
         </div>
         {error && (
           <p className={styles.error} role="alert">
@@ -432,6 +437,8 @@ export default function LinkDevicePage() {
           ? ['Link a device', 'Scan the square on a device to link it.']
           : view.step === 'blocked'
             ? ['Can’t link right now', view.message]
+            : view.step === 'unsure'
+              ? ['We couldn’t confirm this link', UNSURE]
             : ['Nothing was linked', view.message];
   return (
     <div className={styles.page}>
@@ -456,7 +463,7 @@ export default function LinkDevicePage() {
           Try again
         </Button>
       )}
-      <Button asChild variant="outline" size="lg">
+      <Button asChild variant={view.step === 'unsure' ? 'default' : 'outline'} size="lg">
         <Link href="/admin/devices">Your devices</Link>
       </Button>
     </div>

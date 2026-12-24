@@ -1,4 +1,4 @@
-import type { BrickDevicePairing } from '@prisma/client';
+import type { BrickDevicePairing, Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { PLAY_URL } from '@/lib/play-origin';
 import { mayLinkDevice } from './allowed';
@@ -104,6 +104,20 @@ const byDeviceCode = (deviceCode: unknown) =>
 const approvalOf = (pairing: Pick<BrickDevicePairing, 'claimedById' | 'botIds' | 'deviceName'>): string =>
   digestOf(JSON.stringify([pairing.claimedById, pairing.botIds, pairing.deviceName]));
 
+/** The device's letters are printable ASCII, and the gateway cuts a name to 40 of them. */
+const CODE_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/**
+ * Who the device asks about ("Link to …?"). A name its letters can't draw, or none, becomes a short code for this link.
+ * The phone shows the same words, so the two can be compared whatever the name is written in.
+ */
+export function nameOnDevice(name: string | null | undefined, pairingId: string, userId: string): string {
+  const trimmed = name?.trim() ?? '';
+  if (/^[\x20-\x7e]+$/.test(trimmed)) return trimmed.slice(0, 40).trim();
+  const digest = digestOf(`${pairingId}:${userId}`);
+  return `account ${[0, 1, 2, 3].map((i) => CODE_LETTERS[parseInt(digest.slice(i * 2, i * 2 + 2), 16) % CODE_LETTERS.length]).join('')}`;
+}
+
 export type DeviceState =
   | { state: 'show_code' }
   | { state: 'confirm'; owner: string; bricks: { name: string; look: string | null }[]; approval: string }
@@ -123,7 +137,7 @@ export async function pairingState(deviceCode: unknown, now: Date = new Date()):
   ]);
   if (!owner || bots.length === 0) return { state: 'ended' };
   const bricks = pairing.botIds.flatMap((id) => bots.filter((bot) => bot.id === id)).map((bot) => ({ name: bot.name, look: bot.characterTextureId }));
-  return { state: 'confirm', owner: owner.name?.trim() || 'your account', bricks, approval: approvalOf(pairing) };
+  return { state: 'confirm', owner: nameOnDevice(owner.name, pairing.id, pairing.claimedById), bricks, approval: approvalOf(pairing) };
 }
 
 export type Confirmed =
@@ -204,7 +218,7 @@ async function mayTry(who: Linker, now: Date): Promise<Refusal | null> {
 }
 
 export type OwnerState = 'open' | 'claimed' | 'approved' | 'linked' | 'refused' | 'ended';
-export type Opened = { ok: true; state: OwnerState; model: string; startedAt: Date; expiresAt: Date; deviceName: string | null; botIds: string[]; deviceId: string | null } | Refusal;
+export type Opened = { ok: true; state: OwnerState; model: string; startedAt: Date; expiresAt: Date; deviceName: string | null; botIds: string[]; deviceId: string | null; shownAs?: string } | Refusal;
 
 const view = (pairing: BrickDevicePairing): Opened => ({
   ok: true,
@@ -217,6 +231,14 @@ const view = (pairing: BrickDevicePairing): Opened => ({
   deviceId: pairing.deviceId,
 });
 
+/** The view, with what the device is asking once it waits for the press. */
+async function shownView(db: Pick<Prisma.TransactionClient, 'user'>, pairing: BrickDevicePairing): Promise<Opened> {
+  const plainView = view(pairing);
+  if (!plainView.ok || pairing.state !== 'approved' || !pairing.claimedById) return plainView;
+  const owner = await db.user.findUnique({ where: { id: pairing.claimedById }, select: { name: true } });
+  return { ...plainView, shownAs: nameOnDevice(owner?.name, pairing.id, pairing.claimedById) };
+}
+
 /** A live pairing this person may look at: one nobody has claimed, or their own. */
 const theirs = (pairing: BrickDevicePairing | null, userId: string, now: Date): pairing is BrickDevicePairing =>
   !!pairing && pairing.expiresAt > now && pairing.state !== 'ended' && (pairing.state === 'open' ? true : pairing.claimedById === userId);
@@ -226,14 +248,23 @@ export async function openPairing(who: Linker, secret: unknown, now: Date = new 
   const refused = await mayTry(who, now);
   if (refused) return refused;
   const pairing = await bySecret(secret);
-  return theirs(pairing, who.id, now) ? view(pairing) : badCode;
+  return theirs(pairing, who.id, now) ? shownView(prisma, pairing) : badCode;
 }
 
-/** Where the owner's own link has got to, asked while the phone waits for the press. Not counted as a try. */
+/**
+ * Where the owner's own link has got to, asked while the phone waits for the press. Not counted as a try. A link that
+ * ended or ran out says so for as long as its record is kept, so the phone claims "nothing was linked" only when told.
+ */
 export async function pairingStatus(who: Linker, secret: unknown, now: Date = new Date()): Promise<Opened> {
   if (!mayLinkDevice(who)) return notAllowed;
-  const pairing = await bySecret(secret);
-  return pairing && pairing.claimedById === who.id && theirs(pairing, who.id, now) ? view(pairing) : badCode;
+  let pairing = await bySecret(secret);
+  if (!pairing || pairing.claimedById !== who.id) return badCode;
+  if (pairing.expiresAt <= now) {
+    // Closed before it is read again: a press still under way is either waited for and seen, or finds it closed
+    await prisma.brickDevicePairing.updateMany({ where: { id: pairing.id, state: { in: ['claimed', 'approved'] } }, data: { state: 'ended' } });
+    pairing = await prisma.brickDevicePairing.findUnique({ where: { id: pairing.id } });
+  }
+  return pairing ? shownView(prisma, pairing) : badCode;
 }
 
 /** The owner types the six digits from the device's screen. Five wrong tries end the link being made. */
@@ -253,7 +284,7 @@ export async function sendDigits(who: Linker, secret: unknown, code: unknown, no
       await tx.brickDevicePairing.update({ where: { id: pairing.id }, data: { wrongTries, ...(wrongTries >= MAX_WRONG_TRIES ? { state: 'ended' } : {}) } });
       return badCode;
     }
-    if (pairing.state !== 'open') return view(pairing);
+    if (pairing.state !== 'open') return shownView(tx, pairing);
     return view(await tx.brickDevicePairing.update({ where: { id: pairing.id }, data: { state: 'claimed', claimedById: who.id } }));
   });
 }
@@ -276,7 +307,7 @@ export async function approvePairing(who: Linker, secret: unknown, botIds: strin
       data: { state: 'approved', botIds: picked, deviceName: name },
     });
     if (count !== 1) return badCode;
-    return view(await tx.brickDevicePairing.findUniqueOrThrow({ where: { id: found.id } }));
+    return shownView(tx, await tx.brickDevicePairing.findUniqueOrThrow({ where: { id: found.id } }));
   });
 }
 
