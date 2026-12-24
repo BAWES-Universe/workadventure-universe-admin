@@ -90,14 +90,14 @@ export function AppLimits({ grants = false, onSaved }: { grants?: boolean; onSav
       <p role="status">{message}</p>
     </div>
     {appKeys.filter(k => grants === (k === 'instantMonthlyMicros')).map(k => {
-      const [label, source, help] = appFields[k];
+      const [label, , help] = appFields[k];
       const pending = version.pending.find(c => c.key === k);
       const current = active[k];
       const start = pending ? pending.after : current ?? recommended[k];
       return <form key={k + version.revision} className="flex flex-wrap items-center gap-3 border-t pt-3"
         onSubmit={e => { e.preventDefault(); void preview(k, String(new FormData(e.currentTarget).get(k) ?? '')); }}>
         <label className="min-w-48 flex-1 text-sm" htmlFor={'app-' + k}><strong>{label}</strong>
-          <span className="block">{help}</span><span className="block text-xs text-muted-foreground">Current {show(k,current)} · Starting {show(k,recommended[k])} · {source}</span>
+          <span className="block">{help}</span><span className="block text-xs text-muted-foreground">Current {show(k,current)} · Starting {show(k,recommended[k])}</span>
           {pending && <span className="block">Scheduled {show(k,pending.after)} on {pending.effective.slice(0,10)} UTC</span>}
         </label>
         {moneyKey(k) && <span>USD</span>}
