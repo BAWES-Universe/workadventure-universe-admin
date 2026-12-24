@@ -15,6 +15,14 @@ jest.mock('@/lib/db', () => ({
       findMany: jest.fn(async ({ where }: { where: { userId: string; key?: string } }) =>
         rows.filter((row) => row.userId === where.userId && (where.key === undefined || row.key === where.key))
           .map(({ key, value }) => ({ key, value }))),
+      updateMany: jest.fn(async ({ where, data }: {
+        where: { userId: string; key: string; NOT: { value: { equals: unknown } } };
+        data: { value: unknown };
+      }) => {
+        const differing = rows.filter((row) => row.userId === where.userId && row.key === where.key && row.value !== where.NOT.value.equals);
+        for (const row of differing) row.value = data.value;
+        return { count: differing.length };
+      }),
       upsert: jest.fn(async ({ where, create, update }: {
         where: { userId_key: { userId: string; key: string } };
         create: { userId: string; key: string; value: unknown };

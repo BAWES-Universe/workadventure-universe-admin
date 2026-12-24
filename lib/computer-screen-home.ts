@@ -4,7 +4,8 @@
  *
  * Rules this keeps:
  *  - It is written as the computer's own user (the same user the agent is), never as root: Orbit never writes into the agent's folder with more rights than the agent has.
- *  - Only a machine a job holds is written to (a command to a sleeping machine would wake it). The last write of a job is made by the clean-up that already runs on the machine after it.
+ *  - Only an awake machine is written to (a command to a sleeping machine would wake it): one a job holds, and, when its owner changes language, an awake one with no job. The last write of a job is made
+ *    by the clean-up that already runs on the machine after it.
  *  - Everything in the file is plain text from fields Orbit already cleaned (the step is the same cleaned label the bar shows); the page sets all of it as text, never as markup.
  *  - It is best effort and never throws: a write that fails is logged and nothing else changes. The page keeps its last good status (or Ready).
  *  - No money, no consent and no permission is read or written here. The machine's size is the fixed shape every Brick computer is made with.
@@ -202,7 +203,7 @@ export async function untilScreenWritten(botId: string, maxMs: number = WRITE_TI
 export interface ShowOptions {
   /** Only the step moved: written at most once in `QUIET_WRITE_MS`, the latest one last. */
   quiet?: boolean;
-  /** The caller holds the machine (the clean-up after the last job): written even though no job holds it now. */
+  /** Written even though no job holds the machine: the clean-up after the last job (which is on it already), and a change of language on an awake one. */
   final?: boolean;
 }
 
@@ -341,6 +342,8 @@ async function writeOnce(botId: string, final: boolean): Promise<boolean> {
   const last = holding ? null : await prisma.computerJob.findFirst({ where: { botId, endedAt: { not: null } }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], select: jobSelect });
   const facts = { name: bot?.name ?? null, holding, last, now: new Date() };
   const status = homeStatusOf({ ...facts, language: bot?.owner?.preferences[0]?.value });
+  // With no job holding it, the machine may have been sent to rest since it was looked at: a command would wake it
+  if (!holding && (await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true } }))?.machine !== 'working') return false;
   // The take-over fence may have started while the rows were read (it waits for a write that runs at most so long): a command begun now would overlap its tries
   if (held.has(botId)) return false;
   const done = await provider.exec(row.providerRef, homeWriteCommand(status, status.lang ? homeStatusOf(facts) : undefined), { timeoutMs: WRITE_TIMEOUT_MS });

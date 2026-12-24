@@ -74,15 +74,20 @@ export async function PUT(request: NextRequest) {
 
   try {
     const jsonValue = value as Prisma.InputJsonValue;
-    const before = key === LANGUAGE_KEY ? (await prisma.userPreference.findMany({ where: { userId: user.id, key }, select: { key: true, value: true } }))[0]?.value : undefined;
+    let changed = false;
+    if (key === LANGUAGE_KEY) {
+      const had = (await prisma.userPreference.findMany({ where: { userId: user.id, key }, select: { key: true } })).length > 0;
+      // The database compares and writes in one step, so of two saves at once neither is taken for "as it was" when it is not
+      changed = !had || (await prisma.userPreference.updateMany({ where: { userId: user.id, key, NOT: { value: { equals: jsonValue } } }, data: { value: jsonValue } })).count > 0;
+    }
     const saved = await prisma.userPreference.upsert({
       where: { userId_key: { userId: user.id, key } },
       create: { userId: user.id, key, value: jsonValue },
       update: { value: jsonValue },
       select: { key: true, value: true, updatedAt: true },
     });
-    // A computer at work shows the new language now, not only at its next step. Not waited for: the save is done
-    if (key === LANGUAGE_KEY && before !== jsonValue) void showOwnersScreens(user.id);
+    // An awake computer shows the new language now, not only at its next job. Not waited for: the save is done
+    if (changed) void showOwnersScreens(user.id);
     return respond(request, saved);
   } catch (error) {
     console.error('[Preferences] Write failed:', error);
