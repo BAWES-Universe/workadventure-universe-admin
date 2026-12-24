@@ -47,7 +47,7 @@ export function AppLimits({ grants = false, onSaved }: { grants?: boolean; onSav
     <p className="text-sm">Earliest price change {effectiveDate('appUseMicros', null, 0, notice, now).toLocaleDateString('en-GB')}. Personal cuts start at renewal after notice.</p>
     {version.accountBudget && <p>The platform account sets the issuing budget. The separate rollout value is {show('rolloutBudgetMicros', view.rollout)}.</p>}
     {appKeys.filter(k => grants === (k === 'instantMonthlyMicros')).map(k => {
-      const [label, source, help] = appFields[k];
+      const [label, , help] = appFields[k];
       const pending = version.pending.find(c => c.key === k);
       const current = active[k];
       const start = pending ? pending.after : current ?? recommended[k];
@@ -55,7 +55,7 @@ export function AppLimits({ grants = false, onSaved }: { grants?: boolean; onSav
       return <form key={k + version.revision} className="flex flex-wrap items-center gap-3 border-t pt-3"
         onSubmit={e => { e.preventDefault(); void save(k, String(new FormData(e.currentTarget).get(k) ?? ''), funds); }}>
         <label className="min-w-48 flex-1 text-sm" htmlFor={'app-' + k}><strong>{label}</strong>
-          <span className="block">{help}</span><span className="block text-xs text-muted-foreground">Current {show(k,current)} · Starting {show(k,recommended[k])} · {source}</span>
+          <span className="block">{help}</span><span className="block text-xs text-muted-foreground">Current {show(k,current)} · Starting {show(k,recommended[k])}</span>
           {pending && <span className="block">Scheduled {show(k,pending.after)} on {pending.effective.slice(0,10)} UTC</span>}
         </label>
         {moneyKey(k) && <span>USD</span>}
