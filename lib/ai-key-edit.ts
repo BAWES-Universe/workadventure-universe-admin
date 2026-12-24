@@ -6,6 +6,9 @@ import { markWorking } from '@/lib/ai-key-health';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
 
+/** The most the second, normal-sized ask of a saved key may take, so the person's save is not left waiting on it. */
+const SECOND_ASK_MS = 20_000;
+
 /**
  * Changing where a saved key points, or which model it uses (#374). The row stays the same row, so its lends and the
  * bots on it stay (a bot still on the old model moves to the new one with it): a free cloudflared tunnel gets a new address every time it restarts, and revoking the key
@@ -146,7 +149,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   }
 
   // Saved although the tiny request was refused: asked once more at a normal size, and marked tested only on a real reply
-  const answered = chat.ok || (await probeChat({ kind: info.kind, address, apiKey, model, withTool: true, maxTokens: NORMAL_REPLY_TOKENS })).ok;
+  const again = chat.ok ? chat : await probeChat({ kind: info.kind, address, apiKey, model, withTool: true, maxTokens: NORMAL_REPLY_TOKENS, startedAt: Date.now(), timeoutMs: SECOND_ASK_MS });
+  const answered = again.ok;
 
   // What the provider says about the model now in use. A saved model the list misses keeps what it had.
   const onList = models.models.includes(model);
@@ -216,7 +220,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (count === 0) return { ok: false, status: 409, message: 'This key changed while it was checked. Open Edit again.' };
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
-  // It just answered a real chat call, so a key that was Down is Working again
-  if (key.downSince) await markWorking({ providerId: key.providerId, ownerId });
+  // It just answered a chat call, or only refused the small size of it, so a key that was Down is Working again. Any other failure of
+  // the second ask (the key refused, out of credit, no answer) says it is not.
+  if (key.downSince && (again.ok || refusedTinyRequest(again))) await markWorking({ providerId: key.providerId, ownerId });
   return { ok: true, model, endpoint: target.target.endpoint };
 }

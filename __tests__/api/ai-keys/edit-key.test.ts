@@ -356,6 +356,14 @@ describe('editSavedKey', () => {
     expect(db.botsAiProvider.updateMany.mock.calls[0][0].data).toMatchObject({ tested: false, testedAt: null });
   });
 
+  it('leaves a Down key Down when the second, normal-sized ask is refused for the key itself', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue({ ...lmStudio, downSince: new Date('2026-10-19T12:00:00Z') });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'request', message: 'a chat call failed (400).' }).mockResolvedValueOnce({ ok: false, reason: 'credit', message: 'Out of credit.' });
+    expect(await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com' })).toMatchObject({ ok: true });
+    expect(markWorking).not.toHaveBeenCalled();
+    expect(db.botsAiProvider.updateMany.mock.calls[0][0].data).toMatchObject({ tested: false });
+  });
+
   it('saves the new address and a model picked on it in one step', async () => {
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['llama-3.1-8b'], facts: {} });
     const result = await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com', model: 'llama-3.1-8b' });

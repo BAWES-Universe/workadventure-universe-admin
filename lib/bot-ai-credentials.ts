@@ -91,8 +91,6 @@ const MOVED_BECAUSE: Record<Exclude<KeyForBot, { ok: true }>['reason'] | 'gone',
   gone: 'The key it ran on was removed.',
 };
 
-/** Every personal key's id starts with this (app/api/me/ai-keys/route.ts); a server provider's never does. */
-
 type BotForCredentials = NonNullable<Awaited<ReturnType<typeof loadBot>>>;
 
 const loadBot = (botId: string) =>

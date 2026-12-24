@@ -24,6 +24,8 @@ const dueSchema = z.object({ kinds: z.array(z.enum(ITEM_KINDS)).max(ITEM_KINDS.l
  * with `resumesAt` and a `waitId`: Brick says so once per wait and nothing runs until then. Confirm with
  * POST /api/bricks/items/held/:itemId/told { waitId } after saying it; an unconfirmed notice is handed out again after a while, so it is never lost.
  * A reminder is never held.
+ * A `held` entry has `noUsage: true` when the person has no Universe AI usage at all: `resumesAt` is then only when it is looked at
+ * again, never a time to say.
  * The header `X-Brick-Accepts` lists what the asking server can do, comma separated: `item_reminder` (send a picked "Remind me"
  * without a model; without it none is handed out, and one already handed out and unsent is given up, still due) and
  * `no_usage_notice` (word a `held` with `noUsage`, the person having no Universe AI usage at all; without it that notice waits).

@@ -350,12 +350,14 @@ export async function recordReply(
   /** The number of the Brick's choice of key and model the reply went out on (`ai_assignment_rev`, served with its credentials), when the bot server sends it. */
   assignment?: number,
 ): Promise<void> {
-  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true } });
+  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true, tested: true } });
   if (!key) return;
   // Already Down: replies are not going through this key now, so a report says nothing new
   if (key.downSince) return;
   if (outcome.ok) {
     if (key.failedReplies > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0 } });
+    // A real reply is the test a key saved without one was waiting for
+    if (key.tested === false) await prisma.botsAiProvider.updateMany({ where: { providerId, tested: false }, data: { tested: true, testedAt: new Date() } });
     // One reply that works is the proof the model takes that Brick's requests: it leaves the run, the others stay. A reply of a Brick that was
     // never refused changes nothing (the statement finds no entry). A passing check does not do this (the tiny request it sends is the one that passed all along).
     // ...and only that reply: a late one that went out on a model the Brick has left says nothing about the one it is on now (this key's row only,

@@ -359,8 +359,11 @@ run('owner check items, actions and on-demand delivery history', () => {
     // Handed out, then the server is rolled back before it sends
     const past = new Date(after.getTime() + 60 * 60_000);
     expect(reminders(await claimWork(past, 1000, undefined, undefined, OLD_SERVER))).toEqual([]);
-    expect((await prisma.brickItemRun.findFirstOrThrow({ where: { itemId, itemReminder: true } })).state).toBe('dropped');
+    const given = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId, itemReminder: true } });
+    expect(given.state).toBe('dropped');
     expect(await prisma.brickCheckRecord.count({ where: { itemId, settlement: 'remind' } })).toBe(1);
+    // A server that can send it takes the same run back, so a message that did go out is never sent twice
+    expect(reminders(await claimWork(new Date(past.getTime() + 1000), 1000))).toMatchObject([{ runId: given.id }]);
   });
 
   it('forgetting also drops what a kept report holds back beside what it raised', async () => {

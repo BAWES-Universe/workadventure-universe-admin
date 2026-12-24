@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
-import { changeItem, itemActionSchema, readItem, viewOf, markNoUsage, type ItemKind, type ItemView, type Refused, type RunNowInfo } from '@/lib/brick-items';
+import { changeItem, itemActionSchema, readItem, viewOf, type ItemKind, type ItemView, type Refused, type RunNowInfo } from '@/lib/brick-items';
 import type { z } from 'zod';
 
 /**
@@ -34,8 +34,7 @@ export async function itemsForScreen(ownerId: string, brickId?: string): Promise
     include: { bot: { select: { name: true } } },
     orderBy: [{ nextDueAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }],
   });
-  const marked = await markNoUsage(ownerId, rows.map(viewOf));
-  const views = marked.map((view, index) => ({ view, brickName: rows[index].bot.name }));
+  const views = rows.map((row) => ({ view: viewOf(row), brickName: row.bot.name }));
   const checks = new Map<string, ItemView[]>();
   for (const { view } of views) if (view.parentId) checks.set(view.parentId, [...(checks.get(view.parentId) ?? []), view]);
   return views
