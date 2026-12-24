@@ -24,6 +24,13 @@ const SIGN_IN = /\/\/[^\s/?#"`<>]*@/g;
 // A query or fragment that names a value (?key=). Linear: one try stops at the next mark
 const NAMED_VALUE = /[?#][^?#=]*=/;
 
+// Who a person is, written into any text, addresses included: an email address, or a chat id
+// (@sara_example.test:chat.example.test), plain or encoded. A chat id is made from the email. Both need a domain that
+// ends in letters, so @scope/pkg@1.2.3 is left alone; every part has a longest length, so a long text stays cheap
+const CHAT_ID =
+  /(?:@|%40)[\w.=+-]{1,128}(?::|%3A)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}(?::\d{1,5}|%3A\d{1,5})?/gi;
+const EMAIL = /[\w.+%-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/gi;
+
 /** The longest a kept header is sent. */
 const MAX_HEADER = 500;
 
@@ -50,6 +57,11 @@ export function withoutQueries(value: string): string {
   return value.replace(SIGN_IN, '//').replace(PIECE, withoutTail);
 }
 
+/** The same text with every email address and chat id in it masked. */
+export function withoutPeople(value: string): string {
+  return value.replace(CHAT_ID, '[chat id]').replace(EMAIL, '[email]');
+}
+
 /** One address, cut at its first ? or #, without any name and password. */
 function bareAddress(value: string): string {
   return value.replace(SIGN_IN, '//').split(/[?#]/, 1)[0];
@@ -74,7 +86,7 @@ function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<obj
     } else if (typeof value === 'string' || value instanceof String) {
       // A log's message can be a String object. Only a changed text is written back
       const text = String(value);
-      const cleaned = ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text);
+      const cleaned = withoutPeople(ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text));
       if (cleaned !== text) holder[key] = cleaned;
     } else if (value !== null && typeof value === 'object') {
       // A copy: the same headers object can still be in use by the request being served
@@ -107,7 +119,7 @@ export function cleanSentryRequest<E extends object>(event: E): E {
   }
   // The trace's name also travels in the envelope's header, which is written from here
   const trace = record.sdkProcessingMetadata?.dynamicSamplingContext;
-  if (trace?.transaction) trace.transaction = withoutQueries(trace.transaction);
+  if (trace?.transaction) trace.transaction = withoutPeople(withoutQueries(trace.transaction));
   clean(record as Record<string, unknown>, 0, new WeakSet());
   return event;
 }

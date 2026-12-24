@@ -5,7 +5,7 @@ import { fork } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { cleanSentryRequest, withoutConsoleLines, withoutQueries } from '@/lib/sentry-request';
+import { cleanSentryRequest, withoutConsoleLines, withoutPeople, withoutQueries } from '@/lib/sentry-request';
 
 const HEADERS = {
   authorization: 'Bearer AUTHSECRET',
@@ -143,6 +143,39 @@ describe('addresses and long texts', () => {
   });
 });
 
+describe('who a person is', () => {
+  it.each([
+    ['PUT /api/members/sara%40example.test/chatId', 'PUT /api/members/[email]/chatId'],
+    ['/api/members/sara.al+x@example.test', '/api/members/[email]'],
+    ['/_matrix/client/v3/user/%40sara_example.test%3Achat.test/account_data', '/_matrix/client/v3/user/[chat id]/account_data'],
+    ['/profile/@sara_example.test:chat.test:8448/x', '/profile/[chat id]/x'],
+    ['no such person: Sara@Example.Test.', 'no such person: [email].'],
+    ['node_modules/@sentry/node and @scope/pkg@1.2.3 at /_/global/maps/@/uni/world', 'node_modules/@sentry/node and @scope/pkg@1.2.3 at /_/global/maps/@/uni/world'],
+  ])('%s', (text, expected) => {
+    expect(withoutPeople(text)).toBe(expected);
+  });
+
+  it("is masked in addresses too: the request, the trace's name, a span and a breadcrumb", () => {
+    const address = 'https://o.test/api/members/sara%40example.test/chatId';
+    const event = cleanSentryRequest({
+      request: { method: 'PUT', url: address },
+      transaction: 'PUT /api/members/sara@example.test/chatId',
+      sdkProcessingMetadata: { dynamicSamplingContext: { transaction: 'PUT /api/members/sara@example.test' } },
+      spans: [{ description: 'GET /profile/@sara_example.test:chat.test', data: { 'http.url': address } }],
+      breadcrumbs: [{ category: 'fetch', data: { url: address } }],
+    });
+    expect(JSON.stringify(event)).not.toMatch(/sara/i);
+    expect(event.request.url).toBe('https://o.test/api/members/[email]/chatId');
+  });
+
+  it.each(['a', 'a@', '@a:', '@a.', 'a.', 'a@a.', '@a:a.', '.%40'])('reads a long run of %s quickly', (part) => {
+    const text = part.repeat(Math.ceil(100_000 / part.length));
+    const started = performance.now();
+    withoutPeople(text);
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+});
+
 describe('withoutConsoleLines', () => {
   it('drops console lines and keeps every other breadcrumb', () => {
     const request = { category: 'http', data: { method: 'GET' } };
@@ -186,7 +219,7 @@ describe('both server configs', () => {
         ...process.env,
         SENTRY_DSN_ADMIN: `http://public@127.0.0.1:${sinkPort}/1`,
         SENTRY_TRACES_SAMPLE_RATE: '1',
-        PROOF_OUTGOING: `http://127.0.0.1:${sinkPort}/outgoing?token=OUTGOINGSECRET`,
+        PROOF_OUTGOING: `http://127.0.0.1:${sinkPort}/outgoing/members/sara%40example.test/chatId?token=OUTGOINGSECRET`,
       },
       stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
     });
@@ -215,5 +248,8 @@ describe('both server configs', () => {
     expect(sent).toContain('/api/proof/[id]');
     expect(sent).toContain('proof-agent');
     expect(sent).not.toMatch(PRIVATE);
+    // The call the app made had an email in its path
+    expect(sent).toContain('/outgoing/members/[email]/chatId');
+    expect(sent).not.toContain('sara%40');
   }, 60000);
 });
