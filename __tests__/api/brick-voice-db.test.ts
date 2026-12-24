@@ -12,6 +12,7 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 import { prisma } from '@/lib/db';
 import { makeBrick } from '@/lib/brick-make';
 import { changeItself, selfChangeSchema } from '@/lib/brick-self';
+import { publishVoiceDraft, setBotVoiceEnabled } from '@/lib/bot-voice';
 import { applyVoice, planVoice, voicesToOffer } from '@/lib/brick-voice';
 import { encryptApiKey } from '@/lib/encryption';
 
@@ -169,6 +170,75 @@ run('a Brick changes its voice when its owner asks', () => {
     expect(written).toBeNull();
     expect(await row(made.id)).toEqual(before);
     await prisma.voiceProvider.update({ where: { id: providers[0] }, data: { region: null } });
+  });
+
+  const apply = async (botId: string, ownerId: string, plan: Parameters<typeof applyVoice>[3]) => {
+    const now = await row(botId);
+    return prisma.$transaction((tx) => applyVoice(tx, botId, ownerId, plan, { voice_revision: now.voiceRevision, voice_enabled: now.voiceEnabled }));
+  };
+
+  it('takes turns with a save from the page and with the switch, in the same moment', async () => {
+    const dana = await person('voice-dana');
+    for (let round = 0; round < 8; round++) {
+      const made = await makeBrick(dana.id, { name: `Pixel ${round}` });
+      await changeItself(made.id, { userId: dana.uuid, voice: { voiceId: 'v-soft' } });
+      const draft = await prisma.botVoiceRevision.findFirstOrThrow({ where: { botId: made.id } });
+      await prisma.botVoiceDraft.create({ data: { botId: made.id, updatedById: dana.id, profile: draft.profile ?? {} } });
+      const [asked] = await Promise.all([changeItself(made.id, { userId: dana.uuid, voice: { voiceId: 'v-deep' } }), publishVoiceDraft(made.id, null, dana.id)]);
+      // The page's save never fails for it; the ask either happens or says to ask again
+      if (!asked.ok) expect(asked.status).toBe(409);
+
+      // Switched on while "talk like before" takes the only voice away: never left on with nothing to say
+      const bare = await makeBrick(dana.id, { name: `Quiet ${round}` });
+      await changeItself(bare.id, { userId: dana.uuid, voice: { voiceId: 'v-soft' } });
+      await Promise.allSettled([setBotVoiceEnabled(bare.id, true), changeItself(bare.id, { userId: dana.uuid, voice: { back: true } })]);
+      const left = await row(bare.id);
+      expect(left.voiceRevision === null && left.voiceEnabled).toBe(false);
+    }
+  });
+
+  it('never starts speech with a first voice, and gives way to the server’s settings changing or being saved', async () => {
+    const amal = await person('voice-amal');
+    const made = await makeBrick(amal.id, { name: 'Pixel' });
+    // On with no voice says nothing; asking for one doesn't make it speak
+    await switchOn(made.id);
+    expect(await changeItself(made.id, { userId: amal.uuid, voice: { voiceId: 'v-soft' } })).toMatchObject({ ok: true, changed: { voice: { after: { on: false } } } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 1 });
+
+    // Universe AI's default moves between the checks and the write
+    const planned = await planVoice(made.id, amal.id, { voiceId: 'v-deep' });
+    if (!planned.ok) throw new Error(planned.error);
+    await prisma.voiceProvider.update({ where: { id: providers[0] }, data: { defaultSpeech: false } });
+    expect(await apply(made.id, amal.id, planned.plan)).toBeNull();
+    await prisma.voiceProvider.update({ where: { id: providers[0] }, data: { defaultSpeech: true } });
+
+    // A settings save holding the company's row is not waited for
+    let release = () => {};
+    let held = () => {};
+    const holding = new Promise<void>((resolve) => (held = resolve));
+    const save = prisma.$transaction(async (tx) => {
+      await tx.voiceProvider.update({ where: { id: providers[0] }, data: { region: null } });
+      held();
+      await new Promise<void>((resolve) => (release = resolve));
+    });
+    await holding;
+    try {
+      expect(await changeItself(made.id, { userId: amal.uuid, voice: { voiceId: 'v-deep' } })).toMatchObject({ ok: false, status: 409 });
+    } finally {
+      release();
+      await save;
+    }
+    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 1 });
+  });
+
+  it('goes back to no voice even when every company it names is gone', async () => {
+    const reem = await person('voice-reem');
+    const made = await makeBrick(reem.id, { name: 'Pixel' });
+    const gone = { providerId: randomUUID(), model: 'x' };
+    await prisma.botVoiceRevision.create({ data: { botId: made.id, number: 1, publishedById: reem.id, note: 'Changed by asking (before: no voice)', profile: { recognition: gone, speech: { ...gone, voiceId: 'v' } } } });
+    await prisma.bot.update({ where: { id: made.id }, data: { voiceRevision: 1 } });
+    expect(await changeItself(made.id, { userId: reem.uuid, voice: { back: true } })).toMatchObject({ ok: true });
+    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: null });
   });
 
   it('is not found for anyone but its owner', async () => {

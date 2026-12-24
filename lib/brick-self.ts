@@ -39,7 +39,7 @@ const VOICE_MOVED = 'Its voice was changed meanwhile. Ask again.';
 
 /** Another write got there first: the same version number taken, or the two writes held each other. */
 const writtenMeanwhile = (error: unknown): boolean =>
-  (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2002' || error.code === 'P2034')) || (error instanceof Error && /deadlock/i.test(error.message));
+  (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2002' || error.code === 'P2034')) || (error instanceof Error && /deadlock|could not obtain lock|55P03/i.test(error.message));
 
 export async function changeItself(brickId: string, input: z.infer<typeof selfChangeSchema>): Promise<SelfChangeAnswer> {
   const { userId, name, characterTextureId, personality, voice } = input;

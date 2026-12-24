@@ -40,6 +40,8 @@ let savedVoiceLimits: Row | null;
 const fakeDb = () => {
   const db = {
     $transaction: async (fn: (tx: unknown) => unknown) => fn(db),
+    // The Brick's row, held while its voice is published or turned on
+    $queryRaw: async () => [{ voice_revision: bot.voiceRevision ?? null }],
     bot: {
       findUnique: async ({ where, select }: { where: { id: string }; select?: Row }) => {
         if (where.id !== bot.id) return null;
@@ -280,6 +282,15 @@ describe('publishing', () => {
     const body = await (await call(publish, 'POST')).json();
     expect(body.revision).toBe(2);
     expect(revisions.map((r) => [r.number, r.profile.expression])).toEqual([[1, 'expressive'], [2, 'restrained']]);
+  });
+
+  it('keeps a page left open over an older voice from bringing it back', async () => {
+    await call(putDraft, 'PUT', FINISHED);
+    expect((await call(publish, 'POST', { basedOn: null })).status).toBe(200);
+    const stale = await call(publish, 'POST', { basedOn: null });
+    expect(stale.status).toBe(409);
+    expect((await stale.json()).error).toBe('Its voice changed meanwhile. Look again and try again.');
+    expect((await call(publish, 'POST', { basedOn: 1 })).status).toBe(200);
   });
 
   it('says so when someone published at the same moment', async () => {

@@ -98,7 +98,11 @@ async function problemWith(ownerId: string, profile: VoiceProfile): Promise<stri
 }
 
 /** What of a voice company decides what is spoken, with which voice, on whose key. */
-const PROVIDER_STATE = { id: true, enabled: true, speech: true, recognition: true, models: true, adapter: true, ownerId: true, apiKeyEncrypted: true, region: true, endpoint: true } as const;
+const PROVIDER_STATE = {
+  id: true, enabled: true, speech: true, recognition: true, models: true, adapter: true, ownerId: true, apiKeyEncrypted: true, region: true, endpoint: true,
+  // Which company Universe AI speaks with, and its starting voice
+  defaultRecognition: true, defaultSpeech: true, defaultVoiceId: true,
+} as const;
 type ProviderState = Prisma.VoiceProviderGetPayload<{ select: typeof PROVIDER_STATE }>;
 const companiesOf = (profile: VoiceProfile) => [...new Set([profile.recognition.providerId, profile.speech.providerId])];
 const providerState = (client: Pick<Prisma.TransactionClient, 'voiceProvider'>, ids: string[]): Promise<ProviderState[]> =>
@@ -321,7 +325,8 @@ export async function planVoice(brickId: string, ownerId: string, ask: VoiceAsk)
   const differs = !published || speech !== profile.speech || languageOf(next) !== languageOf(profile) || next.expression !== profile.expression;
   const wants = ask.voiceId !== undefined || ask.language !== undefined || ask.expression !== undefined;
   const publish = differs && wants ? next : undefined;
-  const turn = ask.on === false && bot.voiceEnabled ? false : undefined;
+  // A Brick switched on with no voice yet says nothing: a first voice by asking doesn't start it speaking
+  const turn = bot.voiceEnabled && (ask.on === false || (publish !== undefined && bot.voiceRevision === null)) ? false : undefined;
   const problem = publish ? await problemWith(ownerId, publish) : null;
   if (problem) return { ok: false, status: 409, error: problem };
   const now = publish ?? published?.profile;
@@ -360,8 +365,11 @@ export async function applyVoice(
   if (plan.publish || (plan.goTo !== undefined && plan.goTo !== plan.from)) {
     // The company's settings are held and compared: a super admin or a key's owner changing them meanwhile means asking again
     const ids = plan.seen.map((company) => company.id);
-    await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "voice_providers" WHERE "id" IN (${Prisma.join(ids)}) FOR SHARE`);
-    if (!isDeepStrictEqual(await providerState(tx, ids), plan.seen)) return null;
+    // NOWAIT: a save of those settings under way is never waited for, so it can't be the one that loses a deadlock
+    if (ids.length) {
+      await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "voice_providers" WHERE "id" IN (${Prisma.join(ids)}) FOR SHARE NOWAIT`);
+      if (!isDeepStrictEqual(await providerState(tx, ids), plan.seen)) return null;
+    }
   }
   let revision = plan.from;
   if (plan.publish) {

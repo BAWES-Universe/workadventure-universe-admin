@@ -31,6 +31,8 @@ let providers: Row[];
 const fakeDb = () => {
   const db = {
     $transaction: async (fn: (tx: unknown) => unknown) => fn(db),
+    // The Brick's row, held while its voice is published or turned on
+    $queryRaw: async () => [{ voice_revision: bot.voiceRevision ?? null }],
     bot: {
       findUnique: async ({ where }: { where: { id: string } }) =>
         where.id === bot.id ? { ...bot, room: null, voiceDraft: draft, voiceRevisions: [...revisions].sort((a, b) => b.number - a.number) } : null,

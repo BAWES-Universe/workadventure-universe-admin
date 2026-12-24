@@ -1,4 +1,4 @@
-import type { Prisma, VoiceProvider } from '@prisma/client';
+import { Prisma, type VoiceProvider } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { BotSettingsError } from '@/lib/bot-access-settings';
@@ -370,12 +370,21 @@ export async function saveVoiceDraft(botId: string, profile: z.infer<typeof voic
   return readBotVoice(botId);
 }
 
+const VOICE_CHANGED_MEANWHILE = 'Its voice changed meanwhile. Look again and try again.';
+
+/** The bot's voice as it stands, held until the write is done. */
+async function holdVoice(tx: Prisma.TransactionClient, botId: string): Promise<{ voice_revision: number | null }> {
+  const [held] = await tx.$queryRaw<{ voice_revision: number | null }[]>(Prisma.sql`SELECT "voice_revision" FROM "bots" WHERE "id" = ${botId} FOR UPDATE`);
+  if (!held) throw new BotSettingsError(404, 'Brick not found');
+  return held;
+}
+
 /**
  * Publishes the draft as the next revision, which the bot speaks with from now on. What is looked up (the draft, the keys it names, who may use
  * them) is looked up before the write begins: those lookups use the shared connection, and one made while the write's own connection is held
  * waits for a second one (a pool with none to spare never gives it, and the write runs out of time).
  */
-export async function publishVoiceDraft(botId: string, note: string | null, userId: string) {
+export async function publishVoiceDraft(botId: string, note: string | null, userId: string, basedOn?: number | null) {
   const draft = await prisma.botVoiceDraft.findUnique({ where: { botId } });
   const parsed = voiceProfileSchema.safeParse(draft?.profile ?? {});
   if (!parsed.success) {
@@ -386,6 +395,10 @@ export async function publishVoiceDraft(botId: string, note: string | null, user
   const problem = profileProblem(followUniverseAi(parsed.data, providers), providers, lent);
   if (problem) throw new BotSettingsError(409, problem);
   await prisma.$transaction(async (tx) => {
+    // The Brick's row first, as a change of voice by asking does: the two take turns instead of holding each other
+    const held = await holdVoice(tx, botId);
+    // A page left open over an older voice doesn't bring it back
+    if (basedOn !== undefined && held.voice_revision !== basedOn) throw new BotSettingsError(409, VOICE_CHANGED_MEANWHILE);
     const last = await tx.botVoiceRevision.findFirst({ where: { botId }, orderBy: { number: 'desc' }, select: { number: true } });
     const number = (last?.number ?? 0) + 1;
     await tx.botVoiceRevision.create({ data: { botId, number, profile: parsed.data as Prisma.InputJsonValue, note, publishedById: userId } });
@@ -410,12 +423,17 @@ export async function rollBackVoice(botId: string, number: number) {
 /** Turns voice on or off. On needs the universe to allow it and a published profile that works now; off always works. */
 export async function setBotVoiceEnabled(botId: string, enabled: boolean) {
   await homeOf(botId);
+  const checked = enabled ? await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } }) : null;
   if (enabled) {
     // A key that is Down for now doesn't stop voice being turned on: the bot replies in text until the key answers again
     const state = await effectiveBotVoice(botId, { ignoreSwitch: true, ignoreKeyHealth: true });
     if (state.reason && state.reason !== 'key-down') throw new BotSettingsError(409, voiceReasonLine(state.reason));
   }
-  await prisma.bot.update({ where: { id: botId }, data: { voiceEnabled: enabled }, select: { id: true } });
+  await prisma.$transaction(async (tx) => {
+    // What was checked is what is turned on: a voice changed or taken away in the same moment means looking again
+    if (enabled && (await holdVoice(tx, botId)).voice_revision !== checked?.voiceRevision) throw new BotSettingsError(409, VOICE_CHANGED_MEANWHILE);
+    await tx.bot.update({ where: { id: botId }, data: { voiceEnabled: enabled }, select: { id: true } });
+  });
   return readBotVoice(botId);
 }
 
