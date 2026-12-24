@@ -254,6 +254,8 @@ export async function reserveVoiceNote(
     seconds?: unknown;
     adapters?: unknown;
     source?: unknown;
+    /** A turn spoken on a linked device (device link contract v2.2, part 8): that device's id. */
+    deviceId?: unknown;
   },
   now: Date = new Date(),
   // Set only by the call that repeats itself once, when the person turned out to have an account (see below)
@@ -267,6 +269,8 @@ export async function reserveVoiceNote(
   const seconds = wholeOf(input.seconds, 'seconds', 1, LENGTH_CEILING);
   const adapters = readAdapterList(input.adapters);
   const fingerprint = fingerprintOf(contentHash);
+  const deviceId = input.deviceId === undefined || input.deviceId === null ? null : idOf(input.deviceId, 'deviceId', 64);
+  if (deviceId && (scope !== 'bot' || !clientTurnId.startsWith(`dev:${deviceId}:`))) throw new VoiceNoteError('A device turn is a bot turn whose id names the device', 400);
 
   let personKey: string;
   let target: string;
@@ -401,7 +405,7 @@ export async function reserveVoiceNote(
     }
 
     const turn = await tx.voiceNoteTurn.create({
-      data: { scope, personKey, target, botId, universeKey, clientTurnId, fingerprint, payer: hearing.payer!, providerId: hearing.provider?.id ?? null, seconds, state: 'reserved', replySource, createdAt: now },
+      data: { scope, personKey, target, botId, universeKey, clientTurnId, deviceId, fingerprint, payer: hearing.payer!, providerId: hearing.provider?.id ?? null, seconds, state: 'reserved', replySource, createdAt: now },
     });
     return { ok: true, turn: view(turn), replay: false };
   }, SPEECH_LOCK);

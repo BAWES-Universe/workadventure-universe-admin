@@ -67,6 +67,26 @@ use of a copy is not stopped.
 A device whose `confirm` answer got lost asks `state`, sees `linked`, and signs in with its key and that secret. After
 the ten minutes `state` says `ended`; signing in still works if it was linked.
 
+## Talking
+
+One turn: hold, speak, let go. The board names it `dev:<22 characters>` (16 random bytes in base64url). Orbit puts the
+device and the seat in front of it, so the turn is one turn however often it is sent.
+
+| Route                                  | Caller     | Body                                          | Answer                                              |
+| -------------------------------------- | ---------- | --------------------------------------------- | --------------------------------------------------- |
+| `POST /api/devices/gateway/turn`       | gateway    | `{ token, seat, turn, contentHash, seconds }` | `{ ticket, expiresAt, longestSeconds }` or `{ reason }` |
+| `POST /api/devices/gateway/turn-live`  | gateway    | `{ token, turn }`                             | `{ live }`                                          |
+| `POST /api/devices/turns/redeem`       | bot server | `{ ticket }`                                  | person, Brick, device, turn id, content hash, seconds, default voice |
+
+- `contentHash` is the lowercase hex SHA-256 of the recording. `reason` is `no-brick`, `too-long` or `failed` (this turn
+  id was used for other sound).
+- A ticket is random, used once, lives 60 seconds, and Orbit keeps only its digest. Asking again for the same turn and
+  the same bytes gives a new ticket for the same turn, never a second turn.
+- The gateway asks `turn-live` before every state, caption and sound. It is `false` once the link number has gone up, or
+  the seat no longer holds that Brick. When it can't be asked, nothing is sent.
+- The turn's cost and limits are a voice note turn's (`POST /api/voice-notes/turns` with `deviceId`). The record kept
+  here holds no words and no sound, and is deleted after an hour.
+
 ## Owner routes
 
 Signed-in person, their own devices only: `GET /api/me/devices`, `PATCH|DELETE /api/me/devices/{id}`,

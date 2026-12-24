@@ -15,7 +15,9 @@ import { prisma } from '@/lib/db';
 import { signedText, digestOf } from '@/lib/brick-device/crypto';
 import { approvePairing, cancelPairing, confirmPairing, openPairing, pairingState, pairingStatus, sendDigits, startPairing, type Started } from '@/lib/brick-device/pairing';
 import { deviceByToken, issueChallenge, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
-import { changeDevice, disconnectDevice, listDevices } from '@/lib/brick-device/devices';
+import { changeDevice, disconnectDevice, listDevices, tidyDeviceRows } from '@/lib/brick-device/devices';
+import { redeemTicket, startTurn, turnIdOf, turnLive } from '@/lib/brick-device/turns';
+import { reserveVoiceNote } from '@/lib/voice-note-turns';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -397,6 +399,137 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     expect(forged).toMatchObject({ ok: false, status: 401 });
     const wrongKey = await startPairing({ publicKey: other.publicKey, algorithm: 'ES256', model: 'Test Brick', firmwareVersion: '0.6.0', challenge: answer.challenge, signature: 'AAAA' });
     expect(wrongKey).toMatchObject({ ok: false, status: 401 });
+  });
+
+  describe('a spoken turn (checks C, E and G)', () => {
+    const spoken = () => `dev:${randomBytes(16).toString('base64url')}`;
+    const hashOf = (sound: string) => digestOf(sound);
+    const ask = (token: string, seat: string, turn: string, over: { contentHash?: string; seconds?: number } = {}, now?: Date) =>
+      startTurn({ token, seat, turn, contentHash: over.contentHash ?? hashOf('sound'), seconds: over.seconds ?? 4 }, now);
+
+    async function talking(name: string) {
+      const owner = await person(name);
+      const own = await brick(owner.id);
+      const linked = await link(owner, [own]);
+      return { owner, own, ...linked, seat: linked.linked.seats[0].seat, token: linked.linked.token };
+    }
+
+    async function ticketFor(token: string, seat: string, turn: string) {
+      const answer = await ask(token, seat, turn);
+      if (!answer.ok || !('ticket' in answer)) throw new Error('no ticket');
+      return answer.ticket;
+    }
+
+    it('one ticket for one turn, used once, naming the person only to the bot server', async () => {
+      const { owner, own, deviceId, seat, token } = await talking('noura');
+      const turn = spoken();
+      const answer = await ask(token, seat, turn);
+      expect(answer).toMatchObject({ ok: true, longestSeconds: 300 });
+      // The gateway learns neither who owns the device nor which Brick it is
+      expect(JSON.stringify(answer)).not.toContain(owner.id);
+      expect(JSON.stringify(answer)).not.toContain(own);
+      if (!answer.ok || !('ticket' in answer)) throw new Error('no ticket');
+      expect(JSON.stringify(await prisma.brickDeviceTurn.findMany({ where: { deviceId } }))).not.toContain(answer.ticket);
+
+      const [first, second] = await Promise.all([redeemTicket(answer.ticket), redeemTicket(answer.ticket)]);
+      const got = first ?? second;
+      expect([first, second].filter(Boolean)).toHaveLength(1);
+      expect(got).toMatchObject({ botId: own, deviceId, turnId: turnIdOf(deviceId, seat, turn), contentHash: hashOf('sound'), seconds: 4 });
+      expect(got?.turnId).toBe(`dev:${deviceId}:${seat}:${turn.slice(4)}`);
+      expect(got?.person.uuid).toContain('noura');
+      expect(await redeemTicket(answer.ticket)).toBeNull();
+    });
+
+    it('a late ticket, another turn’s ticket and a made-up one are refused', async () => {
+      const { seat, token } = await talking('omar');
+      const late = await ticketFor(token, seat, spoken());
+      expect(await redeemTicket(late, new Date(Date.now() + 61_000))).toBeNull();
+      expect(await redeemTicket('bdu_nope')).toBeNull();
+      expect(await redeemTicket(token)).toBeNull();
+      // A newer ticket for a turn replaces the older one
+      const turn = spoken();
+      const older = await ticketFor(token, seat, turn);
+      const newer = await ticketFor(token, seat, turn);
+      expect(await redeemTicket(older)).toBeNull();
+      expect(await redeemTicket(newer)).toMatchObject({ ok: true });
+    });
+
+    it('the same turn again is the same turn; with other bytes or another seat it is refused', async () => {
+      const owner = await person('qais');
+      const [first, second] = [await brick(owner.id), await brick(owner.id)];
+      const { linked, deviceId } = await link(owner, [first, second]);
+      const turn = spoken();
+      const [one, two] = linked.seats.map((seat) => seat.seat);
+      await Promise.all([ask(linked.token, one, turn), ask(linked.token, one, turn)]);
+      expect(await prisma.brickDeviceTurn.count({ where: { deviceId } })).toBe(1);
+      expect(await ask(linked.token, one, turn, { contentHash: hashOf('other') })).toMatchObject({ ok: true, reason: 'failed' });
+      expect(await ask(linked.token, two, turn)).toMatchObject({ ok: true, reason: 'failed' });
+      expect(await prisma.brickDeviceTurn.count({ where: { deviceId } })).toBe(1);
+    });
+
+    it('refuses a seat of another device, a note too long, a bad token and a malformed ask', async () => {
+      const one = await talking('rami');
+      const two = await talking('sami');
+      expect(await ask(one.token, two.seat, spoken())).toMatchObject({ ok: true, reason: 'no-brick' });
+      expect(await ask(one.token, one.seat, spoken(), { seconds: 302 })).toMatchObject({ ok: true, reason: 'too-long', longestSeconds: 300 });
+      expect(await ask('bdt_nope', one.seat, spoken())).toMatchObject({ ok: false, status: 401 });
+      for (const bad of [ask(one.token, one.seat, 'dev:short'), ask(one.token, one.seat, spoken(), { seconds: 1.5 }), ask(one.token, one.seat, spoken(), { contentHash: 'x' })]) {
+        expect(await bad).toMatchObject({ ok: false, status: 400 });
+      }
+      expect(await prisma.brickDeviceTurn.count({ where: { deviceId: one.deviceId } })).toBe(0);
+    });
+
+    it('nothing more is live after a disconnect', async () => {
+      const { owner, deviceId, seat, token } = await talking('tala');
+      const turn = spoken();
+      const ticket = await ticketFor(token, seat, turn);
+      expect(await turnLive({ token, turn })).toEqual({ ok: true, live: true });
+      expect(await turnLive({ token, turn: spoken() })).toEqual({ ok: true, live: false });
+      expect(await disconnectDevice(owner.id, deviceId)).toEqual({ ok: true });
+      expect(await turnLive({ token, turn })).toMatchObject({ ok: false, status: 401 });
+      expect(await redeemTicket(ticket)).toBeNull();
+    });
+
+    it('a Brick handed over in the middle: nothing more, also after the device signs in again', async () => {
+      const owner = await person('walid');
+      const taker = await person('xena');
+      const [gone, kept] = [await brick(owner.id), await brick(owner.id)];
+      const { who, linked } = await link(owner, [gone, kept]);
+      const seat = linked.seats[0].seat;
+      const turn = spoken();
+      const ticket = await ticketFor(linked.token, seat, turn);
+      await prisma.bot.update({ where: { id: gone }, data: { ownerId: taker.id } });
+      expect(await redeemTicket(ticket)).toBeNull();
+      const again = await who.signIn();
+      if (!again.ok) throw new Error('no sign-in');
+      expect(await turnLive({ token: again.token, turn })).toEqual({ ok: true, live: false });
+      expect(await ask(again.token, seat, turn)).toMatchObject({ ok: true, reason: 'no-brick' });
+    });
+
+    it('a Brick turned off is not spoken to', async () => {
+      const { own, seat, token } = await talking('yusuf');
+      const turn = spoken();
+      const ticket = await ticketFor(token, seat, turn);
+      await prisma.bot.update({ where: { id: own }, data: { enabled: false } });
+      expect(await redeemTicket(ticket)).toBeNull();
+      expect(await turnLive({ token, turn })).toEqual({ ok: true, live: false });
+      expect(await ask(token, seat, spoken())).toMatchObject({ ok: true, reason: 'no-brick' });
+    });
+
+    it('a device turn’s id must name the device it is reserved for', async () => {
+      const input = { scope: 'bot', botId: 'b', userId: 'u', clientTurnId: 'dev:one:two', contentHash: 'h', seconds: 3, adapters: [], source: 'universe-ai' };
+      await expect(reserveVoiceNote({ ...input, deviceId: 'other' })).rejects.toThrow('names the device');
+      await expect(reserveVoiceNote({ ...input, scope: 'guest-brick', deviceId: 'one' })).rejects.toThrow('names the device');
+    });
+
+    it('keeps the record of a turn for an hour', async () => {
+      const { deviceId, seat, token } = await talking('zaid');
+      await ticketFor(token, seat, spoken());
+      await tidyDeviceRows(new Date(Date.now() + 59 * 60_000));
+      expect(await prisma.brickDeviceTurn.count({ where: { deviceId } })).toBe(1);
+      await tidyDeviceRows(new Date(Date.now() + 61 * 60_000));
+      expect(await prisma.brickDeviceTurn.count({ where: { deviceId } })).toBe(0);
+    });
   });
 
   describe('the changing secret (check D)', () => {

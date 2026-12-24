@@ -5,7 +5,7 @@ import { noDevice, type Refusal } from './errors';
 import { endDevice, holdOwnBricks, lockDevice } from './seats';
 import { clearLinkedNotice } from './told';
 import { keepLastSeenToTheDay } from './tokens';
-import { LIMIT_WINDOW_MS, ON_NOW_MS } from './values';
+import { LIMIT_WINDOW_MS, ON_NOW_MS, TURN_KEPT_MS } from './values';
 
 /** A person's own devices: the list, a new name, which Bricks live on one and in what order, and Disconnect. */
 
@@ -102,5 +102,6 @@ export async function tidyDeviceRows(now: Date = new Date()): Promise<void> {
   await prisma.brickDevicePairing.deleteMany({ where: { expiresAt: { lte: now } } });
   await prisma.brickDeviceChallenge.deleteMany({ where: { expiresAt: { lte: now } } });
   await prisma.brickDeviceLimit.deleteMany({ where: { windowStart: { lte: new Date(now.getTime() - LIMIT_WINDOW_MS) } } });
+  await prisma.brickDeviceTurn.deleteMany({ where: { createdAt: { lte: new Date(now.getTime() - TURN_KEPT_MS) } } });
   await keepLastSeenToTheDay(now);
 }

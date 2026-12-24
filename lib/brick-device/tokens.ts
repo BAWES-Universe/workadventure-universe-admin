@@ -132,7 +132,7 @@ export async function deviceByToken(token: unknown, now: Date = new Date()): Pro
 }
 
 /** The token is good and its device is held for the rest of the transaction. Null for every other case, alike. */
-async function holdByToken(tx: Tx, token: unknown, now: Date): Promise<{ deviceId: string; ownerId: string; linkNumber: number } | null> {
+export async function holdByToken(tx: Tx, token: unknown, now: Date): Promise<{ deviceId: string; ownerId: string; linkNumber: number } | null> {
   if (typeof token !== 'string' || !token.startsWith(PREFIX) || token.length > 200) return null;
   const found = await tx.brickDeviceToken.findUnique({ where: { digest: digestOf(token) } });
   if (!found) return null;
@@ -157,13 +157,19 @@ export async function resolveSeat(token: unknown, seat: unknown, now: Date = new
   const found = await prisma.$transaction(async (tx) => {
     const held = await holdByToken(tx, token, now);
     if (!held) return null;
-    const row = await tx.brickDeviceSeat.findFirst({
-      where: { id: seat, deviceId: held.deviceId, bot: { ownerId: held.ownerId, roomId: null, deletedAt: null, enabled: true } },
-      select: { botId: true },
-    });
-    return row ? { ...held, botId: row.botId } : null;
+    const botId = await botOnSeat(tx, held, seat);
+    return botId ? { ...held, botId } : null;
   });
   return found ? { ok: true, ...found } : deviceRefused;
+}
+
+/** The Brick on this seat of this device, when its owner still owns it and it is on. Null otherwise. */
+export async function botOnSeat(db: Pick<Tx, 'brickDeviceSeat'>, held: { deviceId: string; ownerId: string }, seat: string): Promise<string | null> {
+  const row = await db.brickDeviceSeat.findFirst({
+    where: { id: seat, deviceId: held.deviceId, bot: { ownerId: held.ownerId, roomId: null, deletedAt: null, enabled: true } },
+    select: { botId: true },
+  });
+  return row?.botId ?? null;
 }
 
 /** "Last seen" older than a week is kept to the day only. */

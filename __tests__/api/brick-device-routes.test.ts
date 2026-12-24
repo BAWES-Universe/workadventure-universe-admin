@@ -3,6 +3,7 @@ const mockOwner = jest.fn();
 const mockSession = jest.fn();
 const mockApprove = jest.fn();
 const mockOpen = jest.fn();
+const mockRedeem = jest.fn();
 jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn(async () => ({ email: 'a@example.test' })) } } }));
 jest.mock('@/lib/brick-api', () => ({ brickOwner: (...args: unknown[]) => mockOwner(...args) }));
 jest.mock('@/lib/auth-token', () => ({ getSessionId: () => 'session', getSessionData: (...args: unknown[]) => mockSession(...args) }));
@@ -11,11 +12,14 @@ jest.mock('@/lib/brick-device/pairing', () => ({
   openPairing: (...args: unknown[]) => mockOpen(...args),
 }));
 
+jest.mock('@/lib/brick-device/turns', () => ({ redeemTicket: (...args: unknown[]) => mockRedeem(...args) }));
+
 import { NextRequest } from 'next/server';
 import { fromGateway, gatewayRoute, answer } from '@/lib/brick-device/http';
 import { mayLinkDevice } from '@/lib/brick-device/allowed';
 import { POST as approve } from '@/app/api/me/devices/pairing/approve/route';
 import { POST as open } from '@/app/api/me/devices/pairing/open/route';
+import { POST as redeem } from '@/app/api/devices/turns/redeem/route';
 import { scrubDeviceSecret, scrubKeyRequest } from '@/lib/sentry-private';
 
 const request = (headers: Record<string, string> = {}, body: unknown = {}) =>
@@ -134,5 +138,26 @@ describe('error reports', () => {
     const event = scrubDeviceSecret({ request: { url: `https://orbit.test/admin/devices/link#device=${secret}` }, breadcrumbs: [{ data: { from: `/admin/login?redirect=x#device=${secret}` } }] });
     expect(JSON.stringify(event)).not.toContain(secret);
     expect(JSON.stringify(event)).toContain('#device=[secret]');
+  });
+});
+
+describe('a turn’s ticket', () => {
+  const ask = (authorization: string) => redeem(request({ authorization }, { ticket: 'bdu_one' }));
+
+  it('is taken by the bot server’s own token and no other, so the gateway can never learn whose turn it is', async () => {
+    mockRedeem.mockReset().mockResolvedValue({ ok: true, botId: 'bot-1' });
+    for (const header of ['Bearer gateway-secret', 'Bearer admin-secret', 'Bearer nope']) expect((await ask(header)).status).toBe(401);
+    expect(mockRedeem).not.toHaveBeenCalled();
+    const answer = await ask('Bearer bot-secret');
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toEqual({ botId: 'bot-1' });
+    expect(answer.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('says only Refused when the ticket is no good', async () => {
+    mockRedeem.mockReset().mockResolvedValue(null);
+    const answer = await ask('Bearer bot-secret');
+    expect(answer.status).toBe(404);
+    expect(await answer.json()).toEqual({ error: 'Refused' });
   });
 });

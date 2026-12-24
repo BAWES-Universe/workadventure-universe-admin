@@ -43,3 +43,8 @@ export const LIMITS = {
   /** One address of devices. */
   deviceAddress: 120,
 } as const;
+
+/** A turn's ticket, from the gateway's ask to the bot server taking it: one use, one minute. */
+export const TICKET_LIFE_MS = 60 * SECOND;
+/** How long the record of a spoken turn is kept. Its words and answer are never in it. */
+export const TURN_KEPT_MS = 60 * MINUTE;
