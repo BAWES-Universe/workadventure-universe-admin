@@ -173,6 +173,8 @@ export async function GET(
             // Set for a Brick's grant on a person's connection: its link and sign-in are changed on the app's own page
             connectionId: s.connectionId,
             ...(s.connection?.mapBotId === botId ? { mapApp: true } : {}),
+            // A person's App on a map Brick with an audience (lib/map-share.ts): an Ask on it goes to the App's owner
+            ...(s.audience ? { sharedByOwner: true } : {}),
             // A ready-made app: the bot server never calls its link itself (it needs the provider key, which stays in Orbit), it goes through
             // POST /api/ready-made/link. False for every other server.
             readyMade: s.connection?.source === 'ready_made' || s.connection?.source === 'github',
