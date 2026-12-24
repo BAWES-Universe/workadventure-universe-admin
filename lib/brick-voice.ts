@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { borrowUniverseAi, followUniverseAi, profileProblem, providersFor, voiceProfileSchema, type VoiceProfile } from '@/lib/bot-voice';
+import { followUniverseAi, profileProblem, providersFor, voiceProfileSchema, type VoiceProfile } from '@/lib/bot-voice';
 import { readModels, universeAiDefaults } from '@/lib/voice-providers';
 import { VoiceListRefused, languageCode, listStockVoices, type StockVoice } from '@/lib/voice-voices';
 
@@ -10,8 +10,8 @@ import { VoiceListRefused, languageCode, listStockVoices, type StockVoice } from
  * A Brick's voice, changed by its owner asking it (lib/brick-self.ts). A change saves and publishes the next revision in one
  * step, on the provider and model the Brick already speaks with (Universe AI's default for a Brick that has no voice yet):
  * never another provider, key, payer or model, and only a voice from that company's own list, so no copy of a real person's.
- * Turning voice on or off publishes a revision too, so it can be taken back. Going back names an earlier revision on the same
- * providers again; a revision never changes once published.
+ * Asking can turn voice off, never on: turning it on starts paid speech, so only the owner's own switch on the Brick's page
+ * does that. Going back names an earlier revision again, held to the same rules; a revision never changes once published.
  */
 
 /** How many voices are offered at once. */
@@ -23,8 +23,8 @@ export const voiceAskSchema = z
     /** "follow" (answers in the language spoken) or a language code. */
     language: z.string().trim().regex(/^(follow|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*)$/, 'language code looks wrong').optional(),
     expression: z.enum(['restrained', 'natural', 'expressive']).optional(),
-    /** Turn voice on or off. On only when the person said so: it is never turned on by a change of voice alone. */
-    on: z.boolean().optional(),
+    /** Turn voice off. There is no turning it on here (see above). */
+    on: z.literal(false).optional(),
     /** "Talk like before": back to the voice it had before the last change. Nothing else may be asked with it. */
     back: z.literal(true).optional(),
   })
@@ -57,10 +57,12 @@ export interface VoicePlan {
   /** What it spoke with before and speaks with after, for a draft on its page that only mirrored the voice. */
   was?: VoiceProfile;
   now?: VoiceProfile;
-  /** A new revision to publish, an earlier one to name again, or neither (voice turned on, nothing else). */
+  /** The voice company's settings as they were when the change was checked: it is written only while they stand. */
+  seen: ProviderState[];
+  /** A new revision to publish, an earlier one to name again, or neither (voice turned off, nothing else). */
   publish?: VoiceProfile;
   goTo?: number | null;
-  turn?: boolean;
+  turn?: false;
   before: VoiceState;
   after: Omit<VoiceState, 'revision'>;
 }
@@ -74,13 +76,9 @@ const stateOf = (profile: VoiceProfile | null, on: boolean): Omit<VoiceState, 'r
   on,
 });
 
-/**
- * The note a revision made by asking carries, which says where "talk like before" goes: the version before it, and how the
- * switch stood when that same change turned voice on or off. The owner reads it on the Brick's page.
- */
-const noteOf = (from: number | null, turn: boolean | undefined) =>
-  `Changed by asking (before: ${from === null ? 'no voice' : `version ${from}`}${turn === undefined ? '' : turn ? ', voice off' : ', voice on'})`;
-const NOTE = /^Changed by asking \(before: (?:no voice|version (\d+))(?:, voice (off|on))?\)$/;
+/** The note a revision made by asking carries, which says where "talk like before" goes. The owner reads it on the Brick's page. */
+const noteOf = (from: number | null) => `Changed by asking (before: ${from === null ? 'no voice' : `version ${from}`})`;
+const NOTE = /^Changed by asking \(before: (?:no voice|version (\d+))\)$/;
 
 const brickOf = async (brickId: string) =>
   prisma.bot.findUniqueOrThrow({ where: { id: brickId }, select: { voiceEnabled: true, voiceRevision: true } });
@@ -93,15 +91,18 @@ async function revisionProfile(brickId: string, number: number): Promise<{ profi
 
 const homeOfOwner = (ownerId: string) => ({ createdById: ownerId, universeId: null });
 
-/**
- * Why a profile can't be spoken with now, or null. `borrowing`: for turning voice on over a voice already published, where a
- * company that is off borrows Universe AI's, as it does when the Brick's page turns voice on.
- */
-async function problemWith(ownerId: string, profile: VoiceProfile, borrowing = false): Promise<string | null> {
+/** Why a profile can't be spoken with now, or null. */
+async function problemWith(ownerId: string, profile: VoiceProfile): Promise<string | null> {
   const { providers, lent } = await providersFor(profile, homeOfOwner(ownerId));
-  const followed = followUniverseAi(profile, providers);
-  return profileProblem(borrowing ? borrowUniverseAi(followed, providers) : followed, providers, lent);
+  return profileProblem(followUniverseAi(profile, providers), providers, lent);
 }
+
+/** What of a voice company decides what is spoken, with which voice, on whose key. */
+const PROVIDER_STATE = { id: true, enabled: true, speech: true, recognition: true, models: true, adapter: true, ownerId: true, apiKeyEncrypted: true, region: true, endpoint: true } as const;
+type ProviderState = Prisma.VoiceProviderGetPayload<{ select: typeof PROVIDER_STATE }>;
+const companiesOf = (profile: VoiceProfile) => [...new Set([profile.recognition.providerId, profile.speech.providerId])];
+const providerState = (client: Pick<Prisma.TransactionClient, 'voiceProvider'>, ids: string[]): Promise<ProviderState[]> =>
+  client.voiceProvider.findMany({ where: { id: { in: ids } }, select: PROVIDER_STATE, orderBy: { id: 'asc' } });
 
 /** What a Brick with no voice yet would speak with: Universe AI's, or null when the server has none. */
 async function startingProfile(): Promise<VoiceProfile | null> {
@@ -223,47 +224,72 @@ export async function voicesToOffer(brickId: string, ownerId: string, ask: { lan
   }
 }
 
+const OTHER_BILL: VoiceRefusal = { ok: false, status: 409, error: 'It spoke with another voice company or model before. Change that on its page, under Voice.' };
+
+/**
+ * Whether going back may put this voice on: the one it has, one of the company's own in the model it speaks in, or Universe
+ * AI's starting voice. Null when it may.
+ */
+async function notReturnable(target: VoiceProfile, current: VoiceProfile, ownerId: string): Promise<VoiceRefusal | null> {
+  if (target.speech.voiceId === current.speech.voiceId) return null;
+  const starting = await startingProfile();
+  if (starting && starting.speech.providerId === target.speech.providerId && starting.speech.voiceId === target.speech.voiceId) return null;
+  try {
+    if ((await voicesFor(current, ownerId)).some((voice) => voice.voiceId === target.speech.voiceId)) return null;
+  } catch (error) {
+    if (error instanceof VoiceListRefused) return listRefused(error);
+    throw error;
+  }
+  return { ok: false, status: 409, error: 'That earlier voice can only be set on its page, under Voice.' };
+}
+
 /**
  * Back to what the last change replaced: the note says which; a voice picked on the page goes to the one before it that differs.
- * Only ever to a voice on the same providers, so going back never changes whose key speaks or who pays.
+ * Only to a voice on the same companies and models, so going back never changes whose key speaks or what it costs, and never
+ * to a voice that couldn't be asked for. It never turns voice on.
  */
 async function planBack(brickId: string, ownerId: string): Promise<{ ok: true; plan: VoicePlan } | VoiceRefusal> {
   const bot = await brickOf(brickId);
   const none: VoiceRefusal = { ok: false, status: 400, error: 'It has no earlier voice to go back to.' };
   const current = bot.voiceRevision === null ? null : await revisionProfile(brickId, bot.voiceRevision);
   if (bot.voiceRevision === null || !current) return none;
-  const otherCompany: VoiceRefusal = { ok: false, status: 409, error: 'It spoke with another voice company before. Change that on its page, under Voice.' };
-  const sameCompany = (profile: VoiceProfile) =>
-    profile.recognition.providerId === current.profile.recognition.providerId && profile.speech.providerId === current.profile.speech.providerId;
+  const seen = await providerState(prisma, companiesOf(current.profile));
+  const { providers } = await providersFor(current.profile, homeOfOwner(ownerId));
+  const billOf = (profile: VoiceProfile) => {
+    const { recognition, speech } = followUniverseAi(profile, providers);
+    return JSON.stringify([recognition.providerId, recognition.model, speech.providerId, speech.model]);
+  };
+  const sameBill = (profile: VoiceProfile) => billOf(profile) === billOf(current.profile);
   const said = current.note ? NOTE.exec(current.note) : null;
   let goTo: number | null;
-  let switched: boolean | undefined;
   if (said) {
     goTo = said[1] ? Number(said[1]) : null;
-    if (said[2]) switched = said[2] === 'on';
   } else {
     const rows = await prisma.botVoiceRevision.findMany({ where: { botId: brickId, number: { lt: bot.voiceRevision } }, orderBy: { number: 'desc' }, select: { number: true, profile: true } });
     const different = rows.flatMap((row) => {
       const parsed = voiceProfileSchema.safeParse(row.profile);
       if (!parsed.success) return [];
       const differs = parsed.data.speech.voiceId !== current.profile.speech.voiceId || languageOf(parsed.data) !== languageOf(current.profile) || parsed.data.expression !== current.profile.expression;
-      return differs || !sameCompany(parsed.data) ? [{ number: row.number, profile: parsed.data }] : [];
+      return differs || !sameBill(parsed.data) ? [{ number: row.number, profile: parsed.data }] : [];
     });
-    const earlier = different.find((row) => sameCompany(row.profile));
-    if (!earlier) return different.length ? otherCompany : none;
+    const earlier = different.find((row) => sameBill(row.profile));
+    if (!earlier) return different.length ? OTHER_BILL : none;
     goTo = earlier.number;
   }
   const target = goTo === null ? null : await revisionProfile(brickId, goTo);
   if (goTo !== null && !target) return none;
-  if (target && !sameCompany(target.profile)) return otherCompany;
+  if (target) {
+    if (!sameBill(target.profile)) return OTHER_BILL;
+    const refused = await notReturnable(target.profile, current.profile, ownerId);
+    if (refused) return refused;
+    const problem = await problemWith(ownerId, target.profile);
+    if (problem) return { ok: false, status: 409, error: problem };
+  }
   // No voice before means voice off too: left on, it would be a Brick that says it speaks and doesn't
-  if (goTo === null) switched = false;
-  const turn = switched !== undefined && switched !== bot.voiceEnabled ? switched : undefined;
-  const problem = target ? await problemWith(ownerId, target.profile, turn === true) : null;
-  if (problem) return { ok: false, status: 409, error: problem };
+  const turn = goTo === null && bot.voiceEnabled ? false : undefined;
   const before: VoiceState = { revision: bot.voiceRevision, ...stateOf(current.profile, bot.voiceEnabled) };
   const after = stateOf(target?.profile ?? null, turn ?? bot.voiceEnabled);
-  return { ok: true, plan: { from: bot.voiceRevision, wasOn: bot.voiceEnabled, was: current.profile, now: target?.profile, goTo, turn, before, after } };
+  return { ok: true, plan: { from: bot.voiceRevision, wasOn: bot.voiceEnabled, was: current.profile, now: target?.profile, seen, goTo, turn, before, after } };
 }
 
 export async function planVoice(brickId: string, ownerId: string, ask: VoiceAsk): Promise<{ ok: true; plan: VoicePlan } | VoiceRefusal> {
@@ -271,6 +297,8 @@ export async function planVoice(brickId: string, ownerId: string, ask: VoiceAsk)
   const current = await currentOf(brickId);
   if (!current.ok) return current;
   const { bot, published, profile } = current;
+  // Read before the checks, so a setting changed during them is caught at the write
+  const seen = await providerState(prisma, companiesOf(profile));
   let speech = profile.speech;
   const changing = ask.voiceId !== undefined && ask.voiceId !== speech.voiceId;
   const asked = ask.language === 'follow' ? null : languageCode(ask.language);
@@ -291,15 +319,10 @@ export async function planVoice(brickId: string, ownerId: string, ask: VoiceAsk)
   const language: VoiceProfile['language'] = ask.language === undefined ? profile.language : ask.language === 'follow' ? { mode: 'follow' } : { mode: 'fixed', code: ask.language };
   const next: VoiceProfile = { ...profile, speech, language, expression: ask.expression ?? profile.expression };
   const differs = !published || speech !== profile.speech || languageOf(next) !== languageOf(profile) || next.expression !== profile.expression;
-  const turn = ask.on !== undefined && ask.on !== bot.voiceEnabled ? ask.on : undefined;
   const wants = ask.voiceId !== undefined || ask.language !== undefined || ask.expression !== undefined;
-  let publish: VoiceProfile | undefined;
-  // Turning voice on for a Brick that has none publishes the one it would start from
-  if (differs && (wants || (ask.on === true && !published))) publish = next;
-  // A switch alone publishes the same voice again, so "talk like before" can take it back
-  else if (turn !== undefined && published) publish = published.profile;
-  let problem = publish && publish !== published?.profile ? await problemWith(ownerId, publish) : null;
-  if (!problem && ask.on && publish === published?.profile && published) problem = await problemWith(ownerId, published.profile, true);
+  const publish = differs && wants ? next : undefined;
+  const turn = ask.on === false && bot.voiceEnabled ? false : undefined;
+  const problem = publish ? await problemWith(ownerId, publish) : null;
   if (problem) return { ok: false, status: 409, error: problem };
   const now = publish ?? published?.profile;
   const before: VoiceState = { revision: bot.voiceRevision, ...stateOf(published?.profile ?? null, bot.voiceEnabled) };
@@ -307,11 +330,13 @@ export async function planVoice(brickId: string, ownerId: string, ask: VoiceAsk)
     ...stateOf(now ?? null, turn ?? bot.voiceEnabled),
     ...(asked && listed?.languages.length && !listed.languages.includes(asked) ? { speaksLanguage: false as const } : {}),
   };
-  return { ok: true, plan: { from: bot.voiceRevision, wasOn: bot.voiceEnabled, was: published?.profile, now, ...(publish ? { publish } : {}), turn, before, after } };
+  return { ok: true, plan: { from: bot.voiceRevision, wasOn: bot.voiceEnabled, was: published?.profile, now, seen, ...(publish ? { publish } : {}), turn, before, after } };
 }
 
 /** A draft on its page that only mirrored the voice follows it, so publishing the page later doesn't bring the old voice back. */
 async function followDraft(tx: Prisma.TransactionClient, brickId: string, ownerId: string, plan: VoicePlan): Promise<void> {
+  // Held until the write is done, so an edit saved from the page at the same moment is not written over
+  await tx.$queryRaw(Prisma.sql`SELECT "bot_id" FROM "bot_voice_drafts" WHERE "bot_id" = ${brickId} FOR UPDATE`);
   const draft = await tx.botVoiceDraft.findUnique({ where: { botId: brickId }, select: { profile: true } });
   const parsed = draft ? voiceProfileSchema.safeParse(draft.profile) : null;
   // Anything else in the draft is the owner's unfinished edit, and is left as it is
@@ -332,12 +357,18 @@ export async function applyVoice(
   held: { voice_revision: number | null; voice_enabled: boolean },
 ): Promise<VoiceChange | null | undefined> {
   if (held.voice_revision !== plan.from || held.voice_enabled !== plan.wasOn) return null;
+  if (plan.publish || (plan.goTo !== undefined && plan.goTo !== plan.from)) {
+    // The company's settings are held and compared: a super admin or a key's owner changing them meanwhile means asking again
+    const ids = plan.seen.map((company) => company.id);
+    await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "voice_providers" WHERE "id" IN (${Prisma.join(ids)}) FOR SHARE`);
+    if (!isDeepStrictEqual(await providerState(tx, ids), plan.seen)) return null;
+  }
   let revision = plan.from;
   if (plan.publish) {
     const last = await tx.botVoiceRevision.findFirst({ where: { botId: brickId }, orderBy: { number: 'desc' }, select: { number: true } });
     revision = (last?.number ?? 0) + 1;
     await tx.botVoiceRevision.create({
-      data: { botId: brickId, number: revision, profile: plan.publish as Prisma.InputJsonValue, note: noteOf(plan.from, plan.turn), publishedById: ownerId },
+      data: { botId: brickId, number: revision, profile: plan.publish as Prisma.InputJsonValue, note: noteOf(plan.from), publishedById: ownerId },
     });
   } else if (plan.goTo !== undefined) {
     revision = plan.goTo;

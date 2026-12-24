@@ -11,8 +11,8 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 
 import { prisma } from '@/lib/db';
 import { makeBrick } from '@/lib/brick-make';
-import { changeItself } from '@/lib/brick-self';
-import { voicesToOffer } from '@/lib/brick-voice';
+import { changeItself, selfChangeSchema } from '@/lib/brick-self';
+import { applyVoice, planVoice, voicesToOffer } from '@/lib/brick-voice';
 import { encryptApiKey } from '@/lib/encryption';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -72,6 +72,8 @@ run('a Brick changes its voice when its owner asks', () => {
     await prisma.$disconnect();
   });
 
+  const switchOn = (id: string) => prisma.bot.update({ where: { id }, data: { voiceEnabled: true } });
+
   it('offers the company’s own voices, changes to one, and goes back step by step', async () => {
     const sara = await person('voice-sara');
     const made = await makeBrick(sara.id, { name: 'Pixel' });
@@ -84,70 +86,89 @@ run('a Brick changes its voice when its owner asks', () => {
     expect(await changeItself(made.id, { userId: sara.uuid, voice: { voiceId: 'v-copy' } })).toMatchObject({ ok: false, status: 400 });
     expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: null });
 
-    // A change of voice alone never turns voice on
+    // A change of voice never turns voice on
     const first = await changeItself(made.id, { userId: sara.uuid, voice: { voiceId: 'v-soft' } });
     expect(first).toMatchObject({ ok: true, changed: { voice: { before: { revision: null, on: false }, after: { revision: 1, name: 'Lily', on: false } } } });
     expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 1 });
 
-    const on = await changeItself(made.id, { userId: sara.uuid, voice: { on: true } });
-    expect(on).toMatchObject({ ok: true, changed: { voice: { before: { on: false }, after: { revision: 2, name: 'Lily', on: true } } } });
-    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 2 });
-
+    await switchOn(made.id);
     const second = await changeItself(made.id, { userId: sara.uuid, voice: { voiceId: 'v-deep', expression: 'restrained' } });
-    expect(second).toMatchObject({ ok: true, changed: { voice: { before: { revision: 2, name: 'Lily' }, after: { revision: 3, name: 'George', expression: 'restrained' } } } });
+    expect(second).toMatchObject({ ok: true, changed: { voice: { before: { revision: 1, name: 'Lily' }, after: { revision: 2, name: 'George', expression: 'restrained', on: true } } } });
 
     const back = await changeItself(made.id, { userId: sara.uuid, voice: { back: true } });
-    expect(back).toMatchObject({ ok: true, changed: { voice: { after: { revision: 2, name: 'Lily', on: true } } } });
-    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 2 });
-    // And again: the switch goes back off, on the same voice
-    expect(await changeItself(made.id, { userId: sara.uuid, voice: { back: true } })).toMatchObject({ ok: true, changed: { voice: { after: { revision: 1, name: 'Lily', on: false } } } });
-    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 1 });
+    expect(back).toMatchObject({ ok: true, changed: { voice: { after: { revision: 1, name: 'Lily', on: true } } } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 1 });
 
-    // Turning it on was a step of its own, then the first change: back to no voice means voice off too
+    // Back to no voice means voice off too
     const further = await changeItself(made.id, { userId: sara.uuid, voice: { back: true } });
     expect(further).toMatchObject({ ok: true, changed: { voice: { after: { revision: null, name: null, on: false } } } });
     expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: null });
     expect(await changeItself(made.id, { userId: sara.uuid, voice: { back: true } })).toMatchObject({ ok: false, status: 400 });
   });
 
-  it('turns voice on only when asked, and takes that back with the change that did it', async () => {
+  it('never turns voice on by any ask, going back included', async () => {
     const nora = await person('voice-nora');
     const made = await makeBrick(nora.id, { name: 'Pixel' });
-    await changeItself(made.id, { userId: nora.uuid, voice: { language: 'ar', on: true } });
-    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 1 });
+    expect(selfChangeSchema.safeParse({ userId: nora.uuid, voice: { on: true } }).success).toBe(false);
+    await changeItself(made.id, { userId: nora.uuid, voice: { language: 'ar' } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 1 });
     const revision = await prisma.botVoiceRevision.findFirstOrThrow({ where: { botId: made.id } });
     expect(revision.profile).toMatchObject({ speech: { voiceId: 'v-start' }, language: { mode: 'fixed', code: 'ar' } });
+    await switchOn(made.id);
+    expect(await changeItself(made.id, { userId: nora.uuid, voice: { on: false } })).toMatchObject({ ok: true, changed: { voice: { after: { on: false } } } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 1 });
     await changeItself(made.id, { userId: nora.uuid, voice: { back: true } });
     expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: null });
   });
 
-  it('takes back turning voice off and on without changing the voice, and never goes back to another company', async () => {
+  const page = async (botId: string, ownerId: string, number: number, speech: { providerId: string; model: string; voiceId: string }) => {
+    await prisma.botVoiceRevision.create({ data: { botId, number, publishedById: ownerId, profile: { recognition: { providerId: providers[1], model: 'nova-3' }, speech } } });
+    await prisma.bot.update({ where: { id: botId }, data: { voiceRevision: number } });
+  };
+  const speaks = (voiceId: string, model = 'eleven_flash_v2_5') => ({ providerId: providers[0], model, voiceId });
+
+  it('goes back only to the same company and model, and only to a voice that could be asked for', async () => {
     const huda = await person('voice-huda');
     const made = await makeBrick(huda.id, { name: 'Pixel' });
-    const pageRevision = (number: number, providerId: string, voiceId: string) =>
-      prisma.botVoiceRevision.create({
-        data: { botId: made.id, number, publishedById: huda.id, profile: { recognition: { providerId: providers[1], model: 'nova-3' }, speech: { providerId, model: 'eleven_flash_v2_5', voiceId } } },
-      });
-    await pageRevision(1, randomUUID(), 'v-elsewhere');
-    await pageRevision(2, providers[0], 'v-soft');
-    await prisma.bot.update({ where: { id: made.id }, data: { voiceRevision: 2 } });
-    await prisma.botVoiceDraft.create({ data: { botId: made.id, updatedById: huda.id, profile: (await prisma.botVoiceRevision.findFirstOrThrow({ where: { botId: made.id, number: 2 } })).profile ?? {} } });
+    const back = () => changeItself(made.id, { userId: huda.uuid, voice: { back: true } });
 
-    expect(await changeItself(made.id, { userId: huda.uuid, voice: { back: true } })).toMatchObject({ ok: false, status: 409 });
+    await page(made.id, huda.id, 1, { providerId: randomUUID(), model: 'eleven_flash_v2_5', voiceId: 'v-elsewhere' });
+    await page(made.id, huda.id, 2, speaks('v-soft'));
+    expect(await back()).toMatchObject({ ok: false, status: 409, error: expect.stringContaining('company or model') });
 
-    await changeItself(made.id, { userId: huda.uuid, voice: { on: true } });
-    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 3 });
-    await changeItself(made.id, { userId: huda.uuid, voice: { on: false } });
+    // A voice picked on the page that asking couldn't pick (a copy of someone) is not gone back to by asking
+    await page(made.id, huda.id, 3, speaks('v-copy'));
+    await page(made.id, huda.id, 4, speaks('v-deep'));
+    expect(await back()).toMatchObject({ ok: false, status: 409, error: expect.stringContaining('only be set on its page') });
     expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 4 });
-    expect(await changeItself(made.id, { userId: huda.uuid, voice: { back: true } })).toMatchObject({ ok: true, changed: { voice: { after: { on: true } } } });
-    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 3 });
 
-    // A draft that only mirrored the voice follows it
-    await changeItself(made.id, { userId: huda.uuid, voice: { voiceId: 'v-deep' } });
+    // Universe AI's starting voice can always be gone back to
+    await page(made.id, huda.id, 5, speaks('v-start'));
+    await page(made.id, huda.id, 6, speaks('v-soft'));
+    expect(await back()).toMatchObject({ ok: true, changed: { voice: { after: { revision: 5 } } } });
+  });
+
+  it('keeps a draft that mirrored the voice in step, says a language the voice lacks, and gives way to a change made meanwhile', async () => {
+    const rana = await person('voice-rana');
+    const made = await makeBrick(rana.id, { name: 'Pixel' });
+    await page(made.id, rana.id, 1, speaks('v-soft'));
+    const published = await prisma.botVoiceRevision.findFirstOrThrow({ where: { botId: made.id } });
+    await prisma.botVoiceDraft.create({ data: { botId: made.id, updatedById: rana.id, profile: published.profile ?? {} } });
+
+    await changeItself(made.id, { userId: rana.uuid, voice: { voiceId: 'v-deep' } });
     const draft = await prisma.botVoiceDraft.findUniqueOrThrow({ where: { botId: made.id } });
     expect(draft.profile).toMatchObject({ speech: { voiceId: 'v-deep' } });
-    // A language the voice doesn't list is said
-    expect(await changeItself(made.id, { userId: huda.uuid, voice: { language: 'ar' } })).toMatchObject({ ok: true, changed: { voice: { after: { speaksLanguage: false } } } });
+    expect(await changeItself(made.id, { userId: rana.uuid, voice: { language: 'ar' } })).toMatchObject({ ok: true, changed: { voice: { after: { speaksLanguage: false } } } });
+
+    // The company's settings change between the checks and the write: nothing is written
+    const planned = await planVoice(made.id, rana.id, { voiceId: 'v-soft' });
+    if (!planned.ok) throw new Error(planned.error);
+    const before = await row(made.id);
+    await prisma.voiceProvider.update({ where: { id: providers[0] }, data: { region: 'changed' } });
+    const written = await prisma.$transaction((tx) => applyVoice(tx, made.id, rana.id, planned.plan, { voice_revision: before.voiceRevision, voice_enabled: before.voiceEnabled }));
+    expect(written).toBeNull();
+    expect(await row(made.id)).toEqual(before);
+    await prisma.voiceProvider.update({ where: { id: providers[0] }, data: { region: null } });
   });
 
   it('is not found for anyone but its owner', async () => {

@@ -35,6 +35,11 @@ export type SelfChanged = { name?: Part; characterTextureId?: Part; chatInstruct
 export type SelfChangeAnswer = { ok: true; changed: SelfChanged } | { ok: false; status: 400 | 404 | 409 | 502; error: string };
 
 const NOT_THERE = { ok: false, status: 404, error: 'Brick not found' } as const;
+const VOICE_MOVED = 'Its voice was changed meanwhile. Ask again.';
+
+/** Another write got there first: the same version number taken, or the two writes held each other. */
+const writtenMeanwhile = (error: unknown): boolean =>
+  (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2002' || error.code === 'P2034')) || (error instanceof Error && /deadlock/i.test(error.message));
 
 export async function changeItself(brickId: string, input: z.infer<typeof selfChangeSchema>): Promise<SelfChangeAnswer> {
   const { userId, name, characterTextureId, personality, voice } = input;
@@ -47,7 +52,7 @@ export async function changeItself(brickId: string, input: z.infer<typeof selfCh
     if (!planned.ok) return planned;
     plan = planned.plan;
   }
-  return prisma.$transaction(async (tx) => {
+  return prisma.$transaction(async (tx): Promise<SelfChangeAnswer> => {
     // The Brick's row is held while it is read and written, so what is answered as "before" is what this save replaced, and a
     // Brick deleted or handed on a moment ago is left as it is
     const [held] = await tx.$queryRaw<{ name: string; character_texture_id: string | null; chat_instructions: string | null; voice_revision: number | null; voice_enabled: boolean }[]>(
@@ -70,7 +75,7 @@ export async function changeItself(brickId: string, input: z.infer<typeof selfCh
     const rowChanged = Object.keys(changed).length > 0;
     if (plan) {
       const said = await applyVoice(tx, brickId, ownerId, plan, held);
-      if (said === null) return { ok: false, status: 409, error: 'Its voice was changed meanwhile. Ask again.' } as const;
+      if (said === null) return { ok: false, status: 409, error: VOICE_MOVED } as const;
       if (said) changed.voice = said;
     }
     if (rowChanged) {
@@ -85,5 +90,9 @@ export async function changeItself(brickId: string, input: z.infer<typeof selfCh
       });
     }
     return { ok: true, changed } as const;
+  }).catch((error: unknown) => {
+    // A voice published or saved from the Brick's page in the same moment: nothing here was written
+    if (plan && writtenMeanwhile(error)) return { ok: false, status: 409, error: VOICE_MOVED } as const;
+    throw error;
   });
 }

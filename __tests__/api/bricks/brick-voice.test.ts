@@ -6,10 +6,12 @@ import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/bots/[id]/self/voices/route';
 import { VOICES_OFFERED, voiceAskSchema, voicesMatching, voicesToOffer } from '@/lib/brick-voice';
 import { ownerAskingThrough } from '@/lib/brick-make';
+import { changeItself } from '@/lib/brick-self';
+import { prisma } from '@/lib/db';
 
 jest.mock('@/lib/db', () => ({ prisma: {} }));
 jest.mock('@/lib/brick-make', () => ({ ...jest.requireActual('@/lib/brick-make'), ownerAskingThrough: jest.fn() }));
-jest.mock('@/lib/brick-voice', () => ({ ...jest.requireActual('@/lib/brick-voice'), voicesToOffer: jest.fn() }));
+jest.mock('@/lib/brick-voice', () => ({ ...jest.requireActual('@/lib/brick-voice'), voicesToOffer: jest.fn(), planVoice: jest.fn(async () => ({ ok: true, plan: {} })) }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 
 const owner = ownerAskingThrough as jest.Mock;
@@ -68,7 +70,10 @@ it(`offers at most ${VOICES_OFFERED}`, () => {
 });
 
 it('takes a change of voice or going back, never both, and never an empty ask', () => {
-  expect(voiceAskSchema.safeParse({ voiceId: 'adam', on: true }).success).toBe(true);
+  expect(voiceAskSchema.safeParse({ voiceId: 'adam' }).success).toBe(true);
+  // Turning voice on starts paid speech: no ask does it
+  expect(voiceAskSchema.safeParse({ on: true }).success).toBe(false);
+  expect(voiceAskSchema.safeParse({ voiceId: 'adam', on: true }).success).toBe(false);
   expect(voiceAskSchema.safeParse({ back: true }).success).toBe(true);
   expect(voiceAskSchema.safeParse({ on: false }).success).toBe(true);
   for (const wrong of [{}, { back: true, voiceId: 'adam' }, { back: true, on: false }, { language: 'english please' }, { providerId: 'p1' }]) {
@@ -94,4 +99,12 @@ it('lists voices only for the bot server and only for the owner', async () => {
   expect((await ask({ userId: 'sara', language: 'ar' })).status).toBe(200);
   expect(offer).toHaveBeenCalledWith('b1', 'owner-1', { userId: 'sara', language: 'ar' });
   expect((await ask({ language: 'ar' })).status).toBe(400);
+});
+
+it('answers that the voice moved when another write takes its place in the same moment', async () => {
+  const db = prisma as unknown as { $transaction: jest.Mock };
+  db.$transaction = jest.fn().mockRejectedValue(new Error('deadlock detected'));
+  expect(await changeItself('b1', { userId: 'sara', voice: { voiceId: 'adam' } })).toMatchObject({ ok: false, status: 409 });
+  db.$transaction.mockRejectedValue(new Error('the database is gone'));
+  await expect(changeItself('b1', { userId: 'sara', voice: { voiceId: 'adam' } })).rejects.toThrow('gone');
 });
