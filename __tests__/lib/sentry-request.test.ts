@@ -137,6 +137,12 @@ describe('addresses and long texts', () => {
     expect(performance.now() - started).toBeLessThan(50);
   });
 
+  it('masks a header before cutting it, so an email on the cut is not left in part', () => {
+    const agent = 'x '.repeat(245) + 'sara@example.test';
+    const event = cleanSentryRequest({ request: { headers: { 'user-agent': agent } } });
+    expect(event.request.headers).toEqual({ 'user-agent': 'x '.repeat(245) + '[email]' });
+  });
+
   it('sends only the start of a long header', () => {
     const event = cleanSentryRequest({ request: { headers: { 'user-agent': '/'.repeat(100_000), accept: 'a'.repeat(501) } } });
     expect(event.request.headers).toEqual({ 'user-agent': '/'.repeat(500), accept: 'a'.repeat(500) });
@@ -172,6 +178,9 @@ describe('who a person is', () => {
     ['/m/sara%40%D9%85%D8%AB%D8%A7%D9%84.%D9%85%D9%88%D9%82%D8%B9/k', '/m/[email]/k'],
     ['/m/sara%2540example.%25D9%2585%25D9%2588/k', '/m/[email]/k'],
     ['/m/sara@उदाहरण.भारत/k', '/m/[email]/k'],
+    ['@sara_example.test:مثال.موقع', '[chat id]'],
+    ['/u/%40sara_example.test%3A%D9%85%D8%AB%D8%A7%D9%84.%D9%85%D9%88%D9%82%D8%B9/x', '/u/[chat id]/x'],
+    ['/api/members/sara%2540%2565xample.test/chatId', '/api/members/[email]/chatId'],
     ['/user/%2540sara_example.test%253Achat.test/x', '/user/[chat id]/x'],
     ['sara@example.test:443', '[email]'],
     ['/api/members/sara%40example.test:443/chatId', '/api/members/[email]/chatId'],

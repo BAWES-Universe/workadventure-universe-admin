@@ -32,7 +32,7 @@ const NAMED_VALUE = /[?#][^?#=]*=/;
 // longest length, so a long text stays cheap. The chat id's name can be long: each try stops at the next @, so no letter
 // is read twice
 const CHAT_ID =
-  /(?:@|%(?:25){0,3}40)(?:[^\s:@%"<>()[\]{}\\,;?#/]|%(?!(?:25){0,3}(?:3A|40))[0-9A-F]{2}){1,2048}(?::|%(?:25){0,3}3A)(?:(?:\[|%(?:25){0,3}5B)(?:[0-9A-F.:]|%(?:25){0,3}3A){2,45}(?:\]|%(?:25){0,3}5D)|[A-Z0-9-]{1,63}(?:\.[A-Z0-9-]{1,63}){0,8})(?:(?::|%(?:25){0,3}3A)\d{1,5})?/gi;
+  /(?:@|%(?:25){0,3}40)(?:[^\s:@%"<>()[\]{}\\,;?#/]|%(?!(?:25){0,3}(?:3A|40))[0-9A-F]{2}){1,2048}(?::|%(?:25){0,3}3A)(?:(?:\[|%(?:25){0,3}5B)(?:[0-9A-F.:]|%(?:25){0,3}3A){2,45}(?:\]|%(?:25){0,3}5D)|(?:[\p{L}\p{M}\p{N}-]|%(?:25){0,3}[89A-F][0-9A-F]){1,63}(?:\.(?:[\p{L}\p{M}\p{N}-]|%(?:25){0,3}[89A-F][0-9A-F]){1,63}){0,8})(?:(?::|%(?:25){0,3}3A)\d{1,5})?/giu;
 const EMAIL =
   /[^\s:@"<>()[\]{}\\,;?#/=]{1,64}(?:@|%(?:25){0,3}40)(?:[\p{L}\p{M}\p{N}-]|%(?:25){0,3}[89A-F][0-9A-F]){1,63}(?:\.(?:[\p{L}\p{M}\p{N}-]|%(?:25){0,3}[89A-F][0-9A-F]){1,63}){0,8}\.(?:[\p{L}\p{M}]|%(?:25){0,3}[89A-F][0-9A-F]){2,72}/giu;
 
@@ -40,8 +40,9 @@ const EMAIL =
 // than EMAIL reads at once, and the rest of it is picked up from here
 const NAME_CHAR = /[^\s:@"<>()[\]{}\\,;?#/=]/;
 
-// An escaped letter, digit, - . _ or ~ means the same written out, so sara%40%65xample.test is an email too
-const PLAIN_ESCAPE = /%(?:2[DE]|3[0-9]|4[1-9A-F]|5[0-9AF]|6[1-9A-F]|7[0-9AE])/gi;
+// An escaped letter, digit, - . _ or ~ means the same written out, encoded once or several times over, so
+// sara%40%65xample.test and sara%2540%2565xample.test are emails too
+const PLAIN_ESCAPE = /%(?:25){0,3}(2[DE]|3[0-9]|4[1-9A-F]|5[0-9AF]|6[1-9A-F]|7[0-9AE])/gi;
 
 /** The longest a kept header is sent. */
 const MAX_HEADER = 500;
@@ -102,7 +103,7 @@ function masked(text: string): string {
 /** The same text with every email address and chat id in it masked. */
 export function withoutPeople(value: string): string {
   const plain = value.includes('%')
-    ? value.replace(PLAIN_ESCAPE, (escape) => String.fromCharCode(parseInt(escape.slice(1), 16)))
+    ? value.replace(PLAIN_ESCAPE, (_escape, code: string) => String.fromCharCode(parseInt(code, 16)))
     : value;
   const hidden = masked(plain);
   // A text that names nobody stays as it was written
@@ -114,11 +115,16 @@ function bareAddress(value: string): string {
   return value.replace(SIGN_IN, '//').split(/[?#]/, 1)[0];
 }
 
+// Masked before it is cut: a cut can leave the front of an email with too little after it to be known as one
+function cutHeader(value: string): string {
+  return withoutPeople(withoutQueries(value)).slice(0, MAX_HEADER);
+}
+
 function keptHeaders(headers: object): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(headers)
       .filter(([name]) => KEPT_HEADERS.has(name.toLowerCase()))
-      .map(([name, value]) => [name, typeof value === 'string' ? value.slice(0, MAX_HEADER) : value]),
+      .map(([name, value]) => [name, typeof value === 'string' ? cutHeader(value) : value]),
   );
 }
 
