@@ -14,10 +14,14 @@ setting is removed with that step.
 2. The owner opens the link (the QR code), signed in. The secret is after the `#`, so it is in no server's address log.
 3. The owner types the six digits from the device's screen, picks Bricks and names the device. A sign-in older than a day
    is asked to sign in again, when the link opens and again at approval (see "Signing in again").
-4. The device shows "Link to <name>?" with the Bricks. A press on the device, signed by its key, links it.
+4. The device shows "Link to <name>?" with the Bricks, and the phone says which words to look for. A name outside
+   printable ASCII, or none, is shown on both as "account" and a four-letter code made for this link. A press on the
+   device, signed by its key, links it.
 
 A link lasts ten minutes, is used once, and ends after five wrong tries. Wrong, used and old codes get the same answer.
-Cancel answers with where the link ended up: a press on the device that came first is shown, with Disconnect.
+Cancel answers with where the link ended up: a press on the device that came first is shown, with Disconnect. The page
+says nothing was linked only when the link's record says so; when the record is gone it says it couldn't confirm, and
+points to Your devices.
 
 ## Signing in again
 

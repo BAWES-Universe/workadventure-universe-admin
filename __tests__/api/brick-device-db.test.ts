@@ -13,7 +13,7 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 
 import { prisma } from '@/lib/db';
 import { signedText, digestOf } from '@/lib/brick-device/crypto';
-import { approvePairing, cancelPairing, confirmPairing, openPairing, pairingState, pairingStatus, sendDigits, startPairing, type Started } from '@/lib/brick-device/pairing';
+import { approvePairing, cancelPairing, confirmPairing, nameOnDevice, openPairing, pairingState, pairingStatus, sendDigits, startPairing, type Started } from '@/lib/brick-device/pairing';
 import { deviceByToken, issueChallenge, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
 import { changeDevice, disconnectDevice, listDevices, tidyDeviceRows } from '@/lib/brick-device/devices';
 import { speechReserved } from '@/lib/speech-reserved';
@@ -822,4 +822,50 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     expect(await prisma.brickDevice.count({ where: { id: deviceId } })).toBe(0);
     expect(await prisma.brickDeviceToken.count({ where: { deviceId } })).toBe(0);
   });
+
+  it('asks on the device about the name, or a code the phone shows too when its letters can’t draw the name', async () => {
+    const latin = await person('yusra');
+    const arabic = await person('zed');
+    await prisma.user.update({ where: { id: arabic.id }, data: { name: 'خالد' } });
+    for (const owner of [latin, arabic]) {
+      const who = device();
+      const started = await who.start();
+      await approve(owner, started, [await brick(owner.id)]);
+      const asked = await pairingState(started.deviceCode);
+      const phone = await pairingStatus(owner, started.secret);
+      if (asked.state !== 'confirm' || !phone.ok) throw new Error('not waiting for the press');
+      expect(phone.shownAs).toBe(asked.owner);
+      expect(asked.owner).toMatch(owner === latin ? /^yusra$/ : /^account [A-HJ-NP-Z2-9]{4}$/);
+    }
+    expect(nameOnDevice('  Sam ' + 'x'.repeat(50), 'p', 'u')).toHaveLength(40);
+    expect(nameOnDevice(null, 'p', 'u')).toMatch(/^account /);
+    expect(nameOnDevice('Zoë', 'p', 'u')).not.toBe(nameOnDevice('Zoë', 'q', 'u'));
+  });
+
+  it('a link that ran out says nothing was linked only while its record says so, and no press is taken after', async () => {
+    const owner = await person('adel');
+    const botId = await brick(owner.id);
+    const who = device();
+    const started = await who.start();
+    await approve(owner, started, [botId]);
+    const later = new Date(Date.now() + 11 * 60_000);
+
+    expect(await pairingStatus(owner, started.secret, later)).toMatchObject({ ok: true, state: 'ended' });
+    // Closed by that answer, so a press with an earlier clock is turned down too
+    expect(await who.press(started.deviceCode)).toMatchObject({ ok: false });
+    expect(await prisma.brickDevice.count({ where: { ownerId: owner.id } })).toBe(0);
+
+    await prisma.brickDevicePairing.deleteMany({ where: { claimedById: owner.id } });
+    expect(await pairingStatus(owner, started.secret, later)).toMatchObject({ ok: false, code: 'bad_code' });
+  });
+
+  it('a link that was made is still told as linked after its time', async () => {
+    const owner = await person('bader');
+    const who = device();
+    const started = await who.start();
+    await approve(owner, started, [await brick(owner.id)]);
+    expect(await who.press(started.deviceCode)).toMatchObject({ ok: true, linked: true });
+    expect(await pairingStatus(owner, started.secret, new Date(Date.now() + 11 * 60_000))).toMatchObject({ ok: true, state: 'linked' });
+  });
 });
+
