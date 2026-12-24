@@ -609,6 +609,24 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     expect(await readRequest(saraBrick, id)).toMatchObject({ arguments: {}, status: 'closed', argumentsDigest: '' });
   });
 
+  it.each(['universe-computer', 'universe-brick-team'])('saves and re-arms a card of Universe’s own (%s), which has no App row', async (ref) => {
+    setAdapterForTests(null);
+    const { botId } = await onASpareBrick(`own${randomUUID().slice(0, 4)}`);
+    const { action } = await createRequest(botId, asked(ref, 'to the computer'));
+    expect(action).toMatchObject({ status: 'waiting', connectionRef: ref });
+    await decide(botId, action.id, { actorKey: `sara-${tag}`, revision: 1, decision: 'approve' });
+    const started = await claim(botId, action.id);
+    if (!started.claimed) throw new Error('not claimed');
+    await finishAttempt(botId, action.id, { attemptId: started.attemptId, outcome: 'notSent' });
+    expect(await readRequest(botId, action.id)).toMatchObject({ status: 'approved', closedReason: null });
+  });
+
+  it('still refuses a card naming an id that is neither an App row nor one of Universe’s own', async () => {
+    setAdapterForTests(null);
+    const { botId } = await onASpareBrick(`odd${randomUUID().slice(0, 4)}`);
+    await expect(createRequest(botId, asked('universe-something', 'no such thing'))).rejects.toMatchObject({ status: 409, code: 'connection_gone' });
+  });
+
   it('closes a running card as revoked when nothing was sent and its App is gone', async () => {
     setAdapterForTests(null);
     const connection = await connected(sara, account('running'));

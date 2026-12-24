@@ -1,6 +1,7 @@
 -- Disconnecting an App removes its stored sign-in at the App company and the words on its approval cards. Three new tables, two
--- new nullable columns and two triggers. No row is changed. Give up after 5 s rather than queue work behind a long transaction (nothing
--- is applied then; run the deploy again).
+-- new nullable columns and two triggers. No row is changed. Give up after 5 s rather than queue work behind a long transaction. Nothing
+-- is applied then, but Prisma records the migration as failed and the server will not start until it is cleared with
+-- `prisma migrate resolve --rolled-back 20261223150000_disconnect_deletes`; then deploy again. Deploy at a quiet moment.
 SET lock_timeout = '5s';
 
 -- CreateTable

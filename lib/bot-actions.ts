@@ -227,9 +227,16 @@ export async function holdBricks(tx: Db, botIds: Prisma.Sql): Promise<void> {
   await tx.$queryRaw`SELECT "id" FROM "bots" WHERE "id" IN (${botIds}) ORDER BY "id" FOR KEY SHARE`;
 }
 
+/**
+ * Universe's own cards (send a file to the computer; change a shared Brick, game #2373). The game names these where an App's card names
+ * the App's row on the Brick: they have no row, so nothing can take one away. Exact matches only.
+ */
+export const BUILT_IN_CARD_REFS: ReadonlySet<string> = new Set(['universe-computer', 'universe-brick-team']);
+
 /** Whether the Brick still has the App's row a card names, holding it against removal until the transaction ends. */
 async function holdConnectionRef(tx: Db, botId: string, connectionRef: string): Promise<boolean> {
   await holdBricks(tx, Prisma.sql`${botId}`);
+  if (BUILT_IN_CARD_REFS.has(connectionRef)) return true;
   const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "bot_mcp_servers" WHERE "id" = ${connectionRef} AND "bot_id" = ${botId} FOR SHARE`;
   return rows.length > 0;
 }
