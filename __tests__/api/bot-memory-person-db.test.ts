@@ -1179,6 +1179,8 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
     expect(answer.status).toBe(200);
     expect(await prisma.botsMemory.count({ where: { id: { in: [kept.id, own.id] } } })).toBe(2);
+    // Nor is the bot server told anything new that it would read as her id: only the Forget that was waiting is there
+    expect((await noticed()).filter((name) => name === email || name === saved)).toEqual([email]);
     await prisma.botsMemory.deleteMany({ where: { id: { in: [kept.id, own.id] } } });
     await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
   });
