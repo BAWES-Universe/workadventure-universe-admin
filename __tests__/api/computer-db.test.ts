@@ -985,7 +985,7 @@ run('a Brick’s computer, in a real database', () => {
       const b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, NOW);
       if (!a.ok || !b.ok) throw new Error('no');
       // The Brick is marked deleted, but this job was made after the stop listed its jobs: it is still in line
-      await prisma.bot.update({ where: { id: sara.brickId }, data: { deletedAt: NOW, goneAt: minutes(60 * 24 * 30), enabled: false } });
+      await prisma.bot.update({ where: { id: sara.brickId }, data: { deletedAt: NOW, goneAt: minutes(60 * 24 * 30), enabled: false, enabledBeforeDelete: true } });
       // Its ending is closed (its files were handed over): a finished job whose ending is still open keeps the machine awake for its hand-over
       await prisma.computerJob.update({ where: { id: a.job.id }, data: { status: 'done', endedAt: NOW, endClosedAt: NOW } });
       const before = woke();

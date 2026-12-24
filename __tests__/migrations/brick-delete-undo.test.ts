@@ -3,6 +3,7 @@
  * No bot that exists today is touched and none is deleted by the migration; from then on only a Brick can wait deleted,
  * a deleted Brick is always off and always has its day, and a suggestion has one row per person and topic.
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -17,6 +18,9 @@ type Result = {
   offers: Record<string, number | boolean>;
   offeredAtIsSet: number;
   offersAfterAccountGone: Row[];
+  keptRows: Row[];
+  keptSwitchChecks: Record<string, boolean>;
+  undoneAgain: Row;
 };
 
 let result: Result;
@@ -68,5 +72,31 @@ describe('more Bricks, and deleting one with Undo: the migration', () => {
   it('only knows people that exist, keeps a topic short, and lets a person’s suggestions go with their account', () => {
     expect(result.offers).toMatchObject({ unknownPerson: false, topicTooLong: false });
     expect(result.offersAfterAccountGone).toEqual([{ user_id: 'omar', topic: 'recipes' }]);
+  });
+
+  describe('and the one after it, which keeps the switch Undo gives back (20261223110000)', () => {
+    it('gives up after 5 s rather than hold up every read of Bricks while it waits for its lock, and leaves the setting as it found it', () => {
+      const sql = fs.readFileSync(path.join(__dirname, '../../prisma/migrations/20261223110000_brick_deleted_keeps_switch/migration.sql'), 'utf8').replace(/^--.*$/gm, '').trim();
+      expect(sql.startsWith("SET lock_timeout = '5s';")).toBe(true);
+      expect(sql.endsWith('RESET lock_timeout;')).toBe(true);
+    });
+
+    it('had let a deleted Brick wait with no saved switch, and no longer does', () => {
+      expect(result.keptSwitchChecks.firstCheckAllowedIt).toBe(true);
+      expect(result.keptSwitchChecks.deleteWithoutASavedSwitch).toBe(false);
+      expect(result.keptSwitchChecks.savedSwitchTakenOutOfADeletedBrick).toBe(false);
+    });
+
+    it('gives a row the first check let through the safe answer, off, and leaves a Brick that kept its switch as it was', () => {
+      expect(result.keptRows).toEqual([
+        { id: 'keep1', enabled: false, enabled_before_delete: true },
+        { id: 'legacy1', enabled: false, enabled_before_delete: false },
+      ]);
+    });
+
+    it('still lets Orbit delete a Brick, keeps it off, and gives it back with Undo, and still refuses a room bot', () => {
+      expect(result.keptSwitchChecks).toMatchObject({ deleteTheWayOrbitDoesIt: true, switchADeletedBrickOn: false, undoTheWayOrbitDoesIt: true, deleteARoomBot: false });
+      expect(result.undoneAgain).toEqual({ enabled: true, enabled_before_delete: null, deleted_at: null, gone_at: null });
+    });
   });
 });

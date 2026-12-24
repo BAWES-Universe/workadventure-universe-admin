@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import * as Sentry from '@sentry/nextjs';
-import { Agent37Error, Agent37Unreached, type Agent37Client, type Instance } from '@/lib/agent37/client';
+import { Agent37Error, Agent37Unreached, type Agent37Client, type Instance, redactSecrets } from '@/lib/agent37/client';
 import type { ExecOptions } from '@/lib/computer-provider';
 import { WakeReplaced } from '@/lib/computer-wake-replaced';
 import { UNIVERSE_COLD } from '@/lib/agent37/image-files';
@@ -48,6 +48,8 @@ function world(options: { balanceUsd?: number; pastDue?: boolean } = {}) {
   /** What Agent37 holds as each machine's managed budget: the monthly cap and the remaining one-time credit (a machine not here has both at zero). */
   const budgets = new Map<string, { cap: number; credit: number }>();
   const refuse: Record<string, Error | undefined> = {};
+  /** A create whose answer is lost: by default the machine WAS made; set `makesNothing` for one that never reached Agent37. */
+  const lost = { makesNothing: false };
   const client = {
     async listInstances() {
       calls.push('list');
@@ -65,7 +67,7 @@ function world(options: { balanceUsd?: number; pastDue?: boolean } = {}) {
         const error = refuse.create;
         refuse.create = undefined;
         // A lost answer after the machine WAS made
-        if (error instanceof Agent37Unreached) instances.set('made1', { id: 'made1', status: 'running', url: 'https://made1.agent37.app', metadata: input.metadata, region: 'us' });
+        if (error instanceof Agent37Unreached && !lost.makesNothing) instances.set('made1', { id: 'made1', status: 'running', url: 'https://made1.agent37.app', metadata: input.metadata, region: 'us' });
         throw error;
       }
       const instance = { id: `m${instances.size + 1}`, status: 'running', url: `https://m${instances.size + 1}.agent37.app`, metadata: input.metadata, region: 'us' } as Instance;
@@ -182,7 +184,7 @@ function world(options: { balanceUsd?: number; pastDue?: boolean } = {}) {
   const created: Array<{ metadata?: Record<string, string>; budget?: unknown; env?: unknown; auto_sleep?: boolean; network?: unknown }> = [];
   const networks: Array<{ id: string; network: unknown }> = [];
   const usage: { day: string; totalMicros: number; instances: Array<{ id: string; totalMicros: number; computeMicros: number; awakeMinutes: number }> } = { day: '2026-11-15', totalMicros: 0, instances: [] };
-  return { client: client as unknown as Agent37Client, instances, budgets, calls, retries, execs, created, networks, usage, refuse, setHealthy: (value: boolean) => (healthy = value), setExec: (fn: (command: string) => string | { stdout: string; exitCode?: number; truncated?: boolean }) => (execOut = fn), setMark: (value: string) => (markOut = value), setColdSum: (value: string | null) => (coldSum = value), setColdInstall: (value: boolean) => (coldInstall = value), setColdInPlace: (value: string | null) => (coldInPlace = value) };
+  return { client: client as unknown as Agent37Client, instances, budgets, calls, retries, execs, created, networks, usage, refuse, lost, setHealthy: (value: boolean) => (healthy = value), setExec: (fn: (command: string) => string | { stdout: string; exitCode?: number; truncated?: boolean }) => (execOut = fn), setMark: (value: string) => (markOut = value), setColdSum: (value: string | null) => (coldSum = value), setColdInstall: (value: boolean) => (coldInstall = value), setColdInPlace: (value: string | null) => (coldInPlace = value) };
 }
 
 function provider(w: ReturnType<typeof world>, extra: { slept?: number[]; sleepLog?: string[]; image?: () => Promise<ImageState | null>; reserved?: number; copies?: ConstructorParameters<typeof Agent37ComputerProvider>[0]['copies']; clock?: { t: number } } = {}) {
@@ -242,6 +244,18 @@ describe('the Agent37 provider', () => {
     const info = await provider(w).create('bot-1');
     expect(info.ref).toBe('made1');
     expect(w.calls.filter((call) => call === 'create')).toHaveLength(1);
+  });
+
+  it('after a create whose answer was lost and made nothing, looks for the machine once, finds none, and says what happened', async () => {
+    const w = world();
+    w.refuse.create = new Agent37Unreached('TimeoutError');
+    w.lost.makesNothing = true;
+    await expect(provider(w).create('bot-1')).rejects.toBeInstanceOf(Agent37Unreached);
+    // One create (never repeated), and a look for the machine after the failure
+    const calls = w.calls;
+    expect(calls.filter((call) => call === 'create')).toHaveLength(1);
+    expect(calls.findLastIndex((call) => call.startsWith('list'))).toBeGreaterThan(calls.indexOf('create'));
+    expect(w.instances.size).toBe(0);
   });
 
   it('after a lost create that made nothing, says so and makes none', async () => {
@@ -588,6 +602,25 @@ describe('the Agent37 provider', () => {
       expect(w.calls).toContain('turn:https://m1.agent37.app:Fill the form');
     });
 
+    it('tidies the error words of a turn and of a tool, on a new turn and on a reconnected one', async () => {
+      const w = world();
+      const failed = () =>
+        new Response(
+          `event: response.tool_call.failed\ndata: ${JSON.stringify({ tool: 'browser', error: 'sent Bearer abc.DEF-123' })}\n\nevent: response.failed\ndata: ${JSON.stringify({ error: { code: 'Bearer abc.DEF-123', message: 'Bearer abc.DEF-123 was refused' } })}\n\n`,
+        );
+      Object.assign(w.client, { openTurn: async () => failed(), reattachTurn: async () => failed(), redact: (text: string) => redactSecrets(text, 'sk_live_secret') });
+      const p = provider(w);
+      await p.create('bot-1');
+      for (const events of [await p.openTurn('m1', { text: 'x' }), await p.reattachTurn('m1', 'resp-1')]) {
+        const seen = [];
+        for await (const event of events) seen.push(event);
+        expect(seen).toEqual([
+          { type: 'tool', state: 'failed', tool: 'browser', error: 'sent Bearer [removed]' },
+          { type: 'failed', code: 'Bearer [removed]', message: 'Bearer [removed] was refused' },
+        ]);
+      }
+    });
+
     it('reconnects, cancels and asks which turn is running at the same address', async () => {
       const w = world();
       const p = provider(w);
@@ -824,6 +857,23 @@ describe('getting a machine ready for a job', () => {
     // The note is written once, after the restart (a note from before it would be for the old boot)
     expect(w.execs.map((entry) => labelled(entry.command))).toEqual(['universe-up', 'universe-up', expect.stringContaining('unpack_wait='), 'mark']);
     expect(w.calls.filter((call) => call.startsWith('stop:') || call.startsWith('start:'))).toEqual(['stop:m1', 'start:m1']);
+  });
+
+  it('is not ready when the restart it made did not clear the pending restart: nothing is marked, and the next job restarts it again', async () => {
+    const w = world();
+    const p = provider(w);
+    await p.create('bot-1');
+    let runs = 0;
+    // The boot it was told by cannot be read: universe-up still says restart=1 after the restart
+    w.setExec(() => (++runs <= 2 ? 'ready=1 restart=1\n' : 'ready=1 restart=0\n'));
+    await expect(p.ready('m1')).rejects.toThrow('still needs a restart');
+    expect(w.execs.map((entry) => labelled(entry.command))).toEqual(['universe-up', 'universe-up']);
+    expect(w.calls.filter((call) => call.startsWith('stop:'))).toEqual(['stop:m1']);
+    // Asked again once the boot can be read: restarts as before and is ready
+    runs = 0;
+    w.setExec(() => (++runs === 1 ? 'ready=1 restart=1\n' : 'ready=1 restart=0\n'));
+    await expect(p.ready('m1')).resolves.toMatchObject({ bootId: BOOT });
+    expect(labelled(w.execs[w.execs.length - 1].command)).toBe('mark');
   });
 
   describe('a fresh boot', () => {

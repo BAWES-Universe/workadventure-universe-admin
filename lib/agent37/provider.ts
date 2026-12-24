@@ -455,6 +455,9 @@ export class Agent37ComputerProvider implements ComputerProvider {
       await owned();
       await this.untilHealthy(ref, instance.url);
       up = await again(await this.up(ref));
+      // Still waiting for a restart after the one just made (the machine came back on the same boot, or its boot could not be read): Hermes has not read
+      // its config, so the computer is not ready. Asked again by the next job, which restarts it once more.
+      if (up.restart) throw new Error('The computer still needs a restart');
     }
     if (!up.ready) throw new Error(`The computer is not ready${up.reason ? ` (${up.reason})` : ''}`);
     // Last, once the computer is as it should be and before any job has used it: the mark the take-over fence tells the agent's processes by (everything already
@@ -979,12 +982,12 @@ export class Agent37ComputerProvider implements ComputerProvider {
       throw new TurnNotSent(error instanceof Error ? error.message : 'The computer could not be found');
     }
     const response = await this.client.openTurn(url, input, signal);
-    return readTurn(response.body as ReadableStream<Uint8Array>);
+    return readTurn(response.body as ReadableStream<Uint8Array>, this.client.redact);
   }
 
   async reattachTurn(ref: string, responseId: string, signal?: AbortSignal): Promise<AsyncGenerator<TurnEvent>> {
     const response = await this.client.reattachTurn(await this.urlOf(ref), responseId, signal);
-    return readTurn(response.body as ReadableStream<Uint8Array>);
+    return readTurn(response.body as ReadableStream<Uint8Array>, this.client.redact);
   }
 
   async cancelTurn(ref: string, responseId: string): Promise<void> {
