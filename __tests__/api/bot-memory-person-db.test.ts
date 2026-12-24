@@ -464,6 +464,22 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, arrived)).toBe('written');
   });
 
+  it('holds a save to a Forget reported after it arrived, when this server’s clock runs ahead of the database’s', async () => {
+    const write = jest.fn(async () => 'written');
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
+    const ahead = Date.now.bind(Date);
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => ahead() + 5_000);
+    try {
+      const arrived = new Date(Date.now());
+      await settle();
+      await acknowledgeForgets(melodyId, [forget.id]);
+      expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, arrived)).toBe(false);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('writes nothing from a save whose body was still coming in when a whole Forget was reported', async () => {
     // As a Forget leaves it: the row gone, the mark waiting for the bot server
     await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: people.sara.uuid } });

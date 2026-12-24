@@ -115,7 +115,17 @@ export const FORGET_DONE_KEPT_MS = 60 * 60 * 1000;
 
 /** A whole Forget of this person was reported since this save arrived: the bot server has dropped what it was made from. */
 async function reportedSince(tx: MemoryTx, botId: string, userUuid: string, since: Date): Promise<boolean> {
-  return !!(await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }));
+  return !!(await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: await onDatabaseClock(tx, since) }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }));
+}
+
+/**
+ * A moment taken by this server's clock, as the database's clock has it: a note's time is written by the database, and the
+ * two need not agree. Only the time gone by since is read from this server, so the answer errs early, which holds the save.
+ */
+async function onDatabaseClock(tx: MemoryTx, moment: Date): Promise<Date> {
+  const [{ now }] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AT TIME ZONE 'UTC' AS "now"`;
+  // The stored times are whole milliseconds, so one more is allowed for rounding
+  return new Date(now.getTime() - (Date.now() - moment.getTime()) - 1);
 }
 
 /** A save that has waited half as long as reports are noted: the note that would stop it may be gone, so nothing is written from it. */
