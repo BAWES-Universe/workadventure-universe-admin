@@ -308,6 +308,53 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     expect(await who.press(started.deviceCode)).toMatchObject({ ok: false });
   });
 
+  it('cancel says where the link ended up: stopped, or already linked by a press that came first', async () => {
+    const owner = await person('noor');
+    const botId = await brick(owner.id);
+    const stopped = await device().start();
+    await approve(owner, stopped, [botId]);
+    await expect(cancelPairing(owner, stopped.secret)).resolves.toMatchObject({ ok: true, state: 'ended' });
+
+    const { started, deviceId } = await link(owner, [botId]);
+    await expect(cancelPairing(owner, started.secret)).resolves.toMatchObject({ ok: true, state: 'linked', deviceId });
+    // The device is still theirs to disconnect
+    await expect(listDevices(owner)).resolves.toMatchObject({ devices: [expect.objectContaining({ id: deviceId })] });
+
+    const other = await person('sami');
+    await expect(cancelPairing(other, started.secret)).resolves.toMatchObject({ ok: false, code: 'bad_code' });
+  });
+
+  it('a cancel and a press that arrive together agree on one answer', async () => {
+    const owner = await person('hala');
+    const botId = await brick(owner.id);
+    for (let round = 0; round < 5; round++) {
+      const who = device();
+      const started = await who.start();
+      await approve(owner, started, [botId]);
+      const [cancelled, pressed] = await Promise.all([cancelPairing(owner, started.secret), who.press(started.deviceCode)]);
+      const linked = (await prisma.brickDevice.count({ where: { publicKey: who.publicKey, revokedAt: null } })) === 1;
+      expect(cancelled).toMatchObject({ ok: true, state: linked ? 'linked' : 'ended' });
+      expect(pressed.ok).toBe(linked);
+    }
+  });
+
+  it('sign-ins, asks by token and a disconnect at once never wait on each other both ways', async () => {
+    const owner = await person('rami');
+    const botId = await brick(owner.id);
+    for (let round = 0; round < 5; round++) {
+      const { who, linked, deviceId } = await link(owner, [botId]);
+      const work = [
+        ...Array.from({ length: 4 }, () => deviceByToken(linked.token)),
+        who.signIn(),
+        ...Array.from({ length: 4 }, () => resolveSeat(linked.token, linked.seats[0].seat)),
+        disconnectDevice(owner.id, deviceId),
+      ];
+      // Every one is answered: a deadlock would reject
+      await expect(Promise.all(work)).resolves.toHaveLength(work.length);
+      await expect(verifyDeviceToken(linked.token)).resolves.toMatchObject({ ok: false });
+    }
+  });
+
   it('adding a Brick keeps the link number and the other seats; taking one off raises it and ends the old token', async () => {
     const owner = await person('yara');
     const [first, second] = [await brick(owner.id), await brick(owner.id)];

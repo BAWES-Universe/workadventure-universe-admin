@@ -203,7 +203,7 @@ async function mayTry(who: Linker, now: Date): Promise<Refusal | null> {
   return (await withinLimits([['account', who.id], ['ownerAddress', who.address]], now)) ? null : tooMany;
 }
 
-export type OwnerState = 'open' | 'claimed' | 'approved' | 'linked' | 'refused';
+export type OwnerState = 'open' | 'claimed' | 'approved' | 'linked' | 'refused' | 'ended';
 export type Opened = { ok: true; state: OwnerState; model: string; startedAt: Date; expiresAt: Date; deviceName: string | null; botIds: string[]; deviceId: string | null } | Refusal;
 
 const view = (pairing: BrickDevicePairing): Opened => ({
@@ -280,9 +280,16 @@ export async function approvePairing(who: Linker, secret: unknown, botIds: strin
   });
 }
 
-/** The owner changes their mind on the phone: nothing is linked, and the device is told the link ended. */
-export async function cancelPairing(who: Linker, secret: unknown): Promise<{ ok: true } | Refusal> {
+/**
+ * The owner changes their mind on the phone. The answer says where the link ended up, which the phone shows: `ended` or
+ * `refused` means nothing was linked, `linked` means the press on the device came first and the device is theirs to
+ * disconnect. A link that is gone or not theirs is `badCode`, which says nothing either way.
+ */
+export async function cancelPairing(who: Linker, secret: unknown): Promise<Opened> {
   const pairing = await bySecret(secret);
-  if (pairing) await prisma.brickDevicePairing.updateMany({ where: { id: pairing.id, claimedById: who.id, state: { in: ['claimed', 'approved'] } }, data: { state: 'ended' } });
-  return { ok: true };
+  if (!pairing) return badCode;
+  await prisma.brickDevicePairing.updateMany({ where: { id: pairing.id, claimedById: who.id, state: { in: ['claimed', 'approved'] } }, data: { state: 'ended' } });
+  // Read after the write: a press that held the row is waited for, and seen
+  const after = await prisma.brickDevicePairing.findUnique({ where: { id: pairing.id } });
+  return after && after.claimedById === who.id ? view(after) : badCode;
 }

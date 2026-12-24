@@ -13,10 +13,20 @@ setting is removed with that step.
 1. The device asks for a challenge, signs it with its key and starts a link. It shows a QR code and six digits.
 2. The owner opens the link (the QR code), signed in. The secret is after the `#`, so it is in no server's address log.
 3. The owner types the six digits from the device's screen, picks Bricks and names the device. A sign-in older than a day
-   is asked to sign in again, when the link opens and again at approval.
+   is asked to sign in again, when the link opens and again at approval (see "Signing in again").
 4. The device shows "Link to <name>?" with the Bricks. A press on the device, signed by its key, links it.
 
 A link lasts ten minutes, is used once, and ends after five wrong tries. Wrong, used and old codes get the same answer.
+Cancel answers with where the link ended up: a press on the device that came first is shown, with Disconnect.
+
+## Signing in again
+
+The sign-in's age comes from the sign-in service's `auth_time`. When it is old or missing, the page opens a window that
+signs in at the service with `prompt=login` and `max_age=0`, and Orbit reads `auth_time` from the signed ID token. The
+window hands the page a one-time proof, which counts only from the session that asked.
+
+**Before this works on a server, add `<Orbit address>/api/me/devices/confirm/callback` to the redirect addresses of
+Orbit's sign-in client.**
 
 ## Device routes
 
@@ -70,7 +80,8 @@ the ten minutes `state` says `ended`; signing in still works if it was linked.
 ## Owner routes
 
 Signed-in person, their own devices only: `GET /api/me/devices`, `PATCH|DELETE /api/me/devices/{id}`,
-`POST /api/me/devices/pairing/{open,digits,approve,status,cancel}`. Screens: You → Your devices, and
+`POST /api/me/devices/pairing/{open,digits,approve,status,cancel}`, `POST /api/me/devices/confirm` and `confirm/finish`,
+`GET /api/me/devices/confirm/callback`. Screens: You → Your devices, and
 `/admin/devices/link`.
 
 ## Trying it without a board

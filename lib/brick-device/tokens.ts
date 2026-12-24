@@ -136,6 +136,8 @@ async function holdByToken(tx: Tx, token: unknown, now: Date): Promise<{ deviceI
   if (typeof token !== 'string' || !token.startsWith(PREFIX) || token.length > 200) return null;
   const found = await tx.brickDeviceToken.findUnique({ where: { digest: digestOf(token) } });
   if (!found) return null;
+  // The same order as a sign-in and a disconnect (the device's lock, then its row), so none of them waits on another both ways
+  await lockDevice(tx, found.deviceId);
   await tx.$queryRaw`SELECT "id" FROM "brick_devices" WHERE "id" = ${found.deviceId} FOR UPDATE`;
   // Read after the row is held, so a disconnect that came first is seen
   const row = await tx.brickDeviceToken.findUnique({ where: { digest: found.digest }, include: { device: true } });
