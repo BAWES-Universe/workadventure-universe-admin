@@ -6,6 +6,7 @@ import { textReserve } from '@/lib/voice-limit-values';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Reply limits (game #1159), decided by Khalid 19 Oct and 26 Oct 2026:
@@ -190,7 +191,7 @@ export async function checkReplyAllowance(
     if (!greeting) {
       await prisma.botReplyLimitHit
         .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
-        .catch((error) => console.error('Error remembering a reached reply limit:', error));
+        .catch((error) => { console.error('Error remembering a reached reply limit:', error); reportFailure('lib/reply-limits', 'Error remembering a reached reply limit', error); });
     }
     return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who };
   }

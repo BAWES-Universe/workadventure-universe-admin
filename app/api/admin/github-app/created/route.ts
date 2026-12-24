@@ -5,6 +5,7 @@ import { gitHubRequest } from '@/lib/github/api';
 import { keptGitHubAppId, saveGitHubApp, type ManifestConversion } from '@/lib/github/app';
 import { escapeHtml, setupPage } from '@/lib/github/page';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -37,6 +38,7 @@ export async function GET(request: NextRequest) {
   const answer = await gitHubRequest<ManifestConversion>(null, `/app-manifests/${code}/conversions`, { method: 'POST' }).catch(() => null);
   if (!answer?.ok || !answer.data?.id || !answer.data.pem || !answer.data.client_secret) {
     console.error('[GitHubApp] Conversion failed:', answer?.status ?? 'no answer');
+    reportFailure('api/admin/github-app/created', 'GitHub app conversion failed', answer ?? undefined);
     return setupPage('GitHub did not finish', ['Orbit could not keep the app GitHub made. Open the setup page in Orbit again.'], 502, wayBack(true));
   }
   const app = await saveGitHubApp(answer.data, state.userId, replaces);

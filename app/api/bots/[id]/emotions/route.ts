@@ -4,6 +4,7 @@ import { botContentReadDenied, getViewer, isPrivileged } from '@/lib/access-scop
 import { corsHeaders } from '@/lib/cors';
 import { visibleUserUuid } from '@/lib/visible-identity';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -76,6 +77,7 @@ export async function GET(
     }
 
     console.error('Error getting emotions:', error);
+    reportFailure('api/bots/[id]/emotions', 'Error getting emotions', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

@@ -5,6 +5,7 @@ import { ClashRefused, OverBudget } from '@/lib/credit-rules';
 import { CreditRefused } from '@/lib/credit-values';
 import { GrantsRefused } from '@/lib/grants-admin';
 import { usd, type ExceptionSetting, type GiftScope, type Interval, type MoneyCategory, type PreviewRequest, type Recipients } from '@/lib/grants-view';
+import { reportFailure } from '@/lib/report-failure';
 
 /** What every grants route shares: only a super admin reaches them, the body is checked before it is used, and a refusal is said the same way. */
 
@@ -44,6 +45,7 @@ export function refusal(error: unknown): NextResponse | null {
 
 export const serverError = (what: string, error: unknown) => {
   console.error(`[Grants] Could not ${what}:`, error instanceof Error ? error.message : 'unknown');
+  reportFailure('lib/grants-route', what, error);
   return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
 };
 

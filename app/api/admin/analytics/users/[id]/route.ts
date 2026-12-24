@@ -3,6 +3,7 @@ import { getViewer, isPrivileged, viewerUserId, unauthorizedResponse, forbiddenR
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemUniverse } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(
   request: NextRequest,
@@ -157,6 +158,7 @@ export async function GET(
     });
   } catch (error) {
     console.error('Error fetching user analytics:', error);
+    reportFailure('api/admin/analytics/users/[id]', 'Error fetching user analytics', error);
     return NextResponse.json(
       { error: 'Failed to fetch user analytics' },
       { status: 500 }

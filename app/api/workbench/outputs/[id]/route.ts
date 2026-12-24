@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { deleteResult } from '@/lib/owned-results';
 import { openOutput } from '@/lib/workbench/executor';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -43,6 +44,7 @@ export async function DELETE(request: NextRequest, context: { params: Promise<{ 
     return (await deleteResult(id, user.id)) === 'deleted' ? NextResponse.json({ deleted: true }) : NextResponse.json({ error: 'Not found' }, { status: 404 });
   } catch (error) {
     console.error('[Results] A file could not be removed yet:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/workbench/outputs/[id]', '[Results] A file could not be removed yet', error);
     return NextResponse.json({ error: 'The file could not be removed right now. It is still listed; try again.' }, { status: 502 });
   }
 }

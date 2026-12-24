@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { reportFailure } from '@/lib/report-failure';
 
 let redisClientModule: typeof import('redis') | null = null;
 type RedisClient = ReturnType<(typeof import('redis'))['createClient']>;
@@ -66,7 +67,10 @@ class SessionStore {
         }
       }
       const client = redisClientModule.createClient({ url: redisUrl });
-      client.on('error', (error: Error) => console.error('[SessionStore] Redis error:', error.message));
+      client.on('error', (error: Error) => {
+    console.error('[SessionStore] Redis error:', error.message);
+    reportFailure('lib/session-store', 'Redis error', error);
+  });
       try {
         await client.connect();
       } catch (error) {

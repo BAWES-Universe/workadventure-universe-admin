@@ -6,6 +6,7 @@ import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
 import type { ReportReason } from '@/lib/discover-case-words';
 import { notFound } from '@/lib/discover-http';
 import { DiscoverError } from '@/lib/discover-shelves';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Abuse limits (reporting is open to any member). Industry practice for user-generated content is to cap and
@@ -257,6 +258,7 @@ export async function handleCase(number: number, action: CaseAction, seen: SeenC
     // line by the sweep (a released hold keeps its row, so what it reached is asked again), and lists never depend on it either.
     if (!committedBeforeFailure(error)) throw error;
     console.error('[Discover] Case #' + number + ' was handled; bringing the items it reaches in line failed and the sweep finishes it:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/discover-cases', '[Discover] Case #…', error);
     return { handled: true, reconciling: true };
   }
   return { handled: true };

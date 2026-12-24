@@ -5,6 +5,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { decisionConfig } from '@/lib/decisions';
 import { DecisionConfigError, PROMOTE_BODY, SAVE_BODY } from '@/lib/decisions/config';
 import { isDecisionSlot } from '@/lib/decisions/types';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -53,6 +54,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } catch (error) {
     if (error instanceof DecisionConfigError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     console.error('[Decisions] Could not change the slot:', error instanceof Error ? error.name : 'unknown');
+    reportFailure('api/admin/decisions/[slot]', '[Decisions] Could not change the slot', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

@@ -4,6 +4,7 @@
  */
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { addNotice, clearNotices } from '@/lib/notices';
+import { reportFailure } from '@/lib/report-failure';
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
@@ -18,6 +19,7 @@ export async function nameOf(db: Db, userId: string, fallback: string): Promise<
     return personName(await db.user.findUnique({ where: { id: userId }, select: { name: true } }), fallback);
   } catch (error) {
     console.error('[Ownership] Could not read a name:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/ownership-offer-ends', '[Ownership] Could not read a name', error);
     return fallback;
   }
 }
@@ -28,6 +30,7 @@ export async function tell(userId: string, dedupeKey: string, title: string, bod
     await addNotice({ userId, kind: OWNERSHIP_NOTICE, dedupeKey, title, body, badge, href: WHERE });
   } catch (error) {
     console.error('[Ownership] Could not write the notice:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/ownership-offer-ends', '[Ownership] Could not write the notice', error);
   }
 }
 
@@ -37,6 +40,7 @@ export async function clearOffered(toUserId: string, offerId: string): Promise<v
     await clearNotices(toUserId, OWNERSHIP_NOTICE, `offered:${offerId}`);
   } catch (error) {
     console.error('[Ownership] Could not clear the notice:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/ownership-offer-ends', '[Ownership] Could not clear the notice', error);
   }
 }
 

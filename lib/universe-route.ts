@@ -10,6 +10,7 @@ import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { canSeeUniverse } from '@/lib/room-visibility';
 import { accessFor, allows, worldsAllowing, type Access } from '@/lib/role-access';
 import { isBuiltInKey } from '@/lib/roles';
+import { reportFailure } from '@/lib/report-failure';
 
 export type UniverseContext =
   | { ok: true; user: SessionUser; access: Access; universe: { id: string; name: string; ownerId: string } }
@@ -45,6 +46,7 @@ export function failed(error: unknown, what: string) {
   }
   if (error instanceof SyntaxError) return badRequest('Invalid JSON');
   console.error(`Error: ${what}`, error);
+  reportFailure('lib/universe-route', what, error);
   return NextResponse.json({ error: `Failed to ${what}` }, { status: 500 });
 }
 

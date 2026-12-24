@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/db';
 import { getMeterSettings, recordMeterEvent, type RecordedEvent } from '@/lib/meter';
 import { monthOf, type MeterEventInput } from '@/lib/meter-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A spending stop for the use of connected ready-made Apps that Universe pays for (audit F3). Every other paid step already takes room
@@ -31,6 +32,7 @@ export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = 
   } catch (error) {
     // The lock or the books did not answer in time (or the write itself failed): the use is held back (nothing was called), never let through unchecked and never a server error
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-use-cap', '[AppUseCap] Could not check the limits', error);
     return { recorded: false, conflict: false, stopped: 'busy' };
   }
 }
@@ -68,6 +70,7 @@ export async function appUseHasRoom(personId: string | null, priceMicros: number
     return (await stoppedBy(prisma, personId, priceMicros, now)) === null;
   } catch (error) {
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-use-cap', '[AppUseCap] Could not check the limits', error);
     return false;
   }
 }

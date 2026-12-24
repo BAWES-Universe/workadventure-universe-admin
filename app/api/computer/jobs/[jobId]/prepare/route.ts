@@ -5,6 +5,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { prepareJob } from '@/lib/computer-broker';
 import { afterLateEvidence } from '@/lib/computer-giveback';
 import { refusalBody } from '@/lib/computer-owner';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -41,7 +42,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const { jobId } = await params;
     const done = await prepareJob(jobId, parsed.data.relay, new Date(), { run: parsed.data.run ?? null, epoch: parsed.data.epoch ?? null, relayReached: parsed.data.relayReached, relayStatus: parsed.data.relayStatus ?? null });
     // A job that is already over may have been decided before this was said: the late row can make it a give-back
-    if (!done.ok && done.reason === 'relay_unreachable') await afterLateEvidence(jobId).catch((error) => console.error('[Computer] Late evidence could not be judged:', error instanceof Error ? error.message : 'unknown'));
+    if (!done.ok && done.reason === 'relay_unreachable') await afterLateEvidence(jobId).catch((error) => { console.error('[Computer] Late evidence could not be judged:', error instanceof Error ? error.message : 'unknown'); reportFailure('api/computer/jobs/[jobId]/prepare', '[Computer] Late evidence could not be judged', error); });
     if (done.ok) return NextResponse.json({ ok: true, expiresAt: done.expiresAt.toISOString(), git: done.git }, { headers: { 'Cache-Control': 'no-store' } });
     const status = done.reason === 'not_found' ? 404 : done.reason === 'bad_relay' ? 400 : done.reason === 'failed' ? 502 : 409;
     return NextResponse.json(refusalBody(done.reason), { status });

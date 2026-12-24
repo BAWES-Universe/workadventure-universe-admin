@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { joinUniverse, roleIdsForTags } from '@/lib/universe-members';
+import { reportFailure } from '@/lib/report-failure';
 
 // POST /api/memberships/invitations/[id]/accept - Accept invitation
 export async function POST(
@@ -81,6 +82,7 @@ export async function POST(
     return NextResponse.json({ member: result.member, rolesNotGiven: result.notGiven.map((role) => role.name) });
   } catch (error) {
     console.error('Error accepting invitation:', error);
+    reportFailure('api/memberships/invitations/[id]/accept', 'Error accepting invitation', error);
     return NextResponse.json(
       { error: 'Failed to accept invitation' },
       { status: 500 }

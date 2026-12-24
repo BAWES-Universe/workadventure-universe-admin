@@ -4,6 +4,7 @@ import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Files in bot chats (game #1508): what a person sent a bot and what a bot sent them, kept so the bot can find, read and
@@ -526,5 +527,5 @@ function pruneSometimes(ctx: Context): void {
   const at = ctx.now.getTime();
   if (at - lastPruneAt < PRUNE_EVERY_MS) return;
   lastPruneAt = at;
-  void pruneGoneFiles(ctx).catch((error) => console.error('Could not clear gone bot files:', error instanceof Error ? error.message : 'unknown'));
+  void pruneGoneFiles(ctx).catch((error) => { console.error('Could not clear gone bot files:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/bot-files', 'Could not clear gone bot files', error); });
 }

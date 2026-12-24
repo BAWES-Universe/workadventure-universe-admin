@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { botReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -78,6 +79,7 @@ export async function GET(
     }
 
     console.error('Error getting conversation stats:', error);
+    reportFailure('api/bots/[id]/conversations/stats', 'Error getting conversation stats', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

@@ -10,6 +10,7 @@ import { corsHeaders } from '@/lib/cors';
 import { isAllowedServerUrl } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { endApprovalsForServers } from '@/lib/bot-actions';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -396,6 +397,7 @@ export async function PATCH(
         }
       } catch (encError) {
         console.error('Failed to encrypt authConfig:', encError);
+        reportFailure('api/bots/[id]/mcp-servers/[serverId]', 'Failed to encrypt authConfig', encError);
         return NextResponse.json(
           { error: 'Failed to encrypt auth configuration' },
           { status: 500, headers: corsHeaders(request) }
@@ -409,6 +411,7 @@ export async function PATCH(
           updateData.authConfig = encryptApiKey(validatedData.authConfig);
         } catch (encError) {
           console.error('Failed to encrypt authConfig:', encError);
+          reportFailure('api/bots/[id]/mcp-servers/[serverId]', 'Failed to encrypt authConfig', encError);
           return NextResponse.json(
             { error: 'Failed to encrypt auth configuration' },
             { status: 500, headers: corsHeaders(request) }
@@ -501,6 +504,7 @@ export async function PATCH(
       );
     }
     console.error('Error updating MCP server:', error);
+    reportFailure('api/bots/[id]/mcp-servers/[serverId]', 'Error updating MCP server', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });
   }
 }
@@ -574,6 +578,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
     console.error('Error deleting MCP server:', error);
+    reportFailure('api/bots/[id]/mcp-servers/[serverId]', 'Error deleting MCP server', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });
   }
 }

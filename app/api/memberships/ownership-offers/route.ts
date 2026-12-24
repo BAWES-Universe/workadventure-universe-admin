@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
+import { reportFailure } from '@/lib/report-failure';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,6 +39,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error fetching ownership offers:', error);
+    reportFailure('api/memberships/ownership-offers', 'Error fetching ownership offers', error);
     return NextResponse.json({ error: 'Failed to fetch ownership offers' }, { status: 500 });
   }
 }

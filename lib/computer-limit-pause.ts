@@ -9,6 +9,7 @@ import { grantsPrintIn, tellIn } from '@/lib/computer-tellings';
 import { getMeterSettings } from '@/lib/meter';
 import { roomWouldFit } from '@/lib/meter-allowance';
 import { roomFor } from '@/lib/computer-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Out of the month's computer time, or over a spending limit the person set, in the middle of a job: the job PAUSES and waits, it does not end (piece 3 of the computer job controls; Fable's decisions of 23 Nov,
@@ -102,6 +103,7 @@ export async function carryOnPaused(now: Date = new Date(), batch = 50): Promise
         if (outcome === 'carried') carried++;
       } catch (error) {
         console.error('[Computer] Could not carry on a paused job:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer-limit-pause', '[Computer] Could not carry on a paused job', error);
       }
       if (done.size >= batch) break;
     }
@@ -110,6 +112,7 @@ export async function carryOnPaused(now: Date = new Date(), batch = 50): Promise
     scanAfter = paused.length >= page && examined?.pausedAt ? { pausedAt: examined.pausedAt, id: examined.id } : null;
   } catch (error) {
     console.error('[Computer] Could not look for paused jobs to carry on:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-limit-pause', '[Computer] Could not look for paused jobs to carry on', error);
   }
   return carried;
 }
@@ -207,6 +210,7 @@ async function afterCarryOn(jobId: string, now: Date, /** The number of the paus
     );
   } catch (error) {
     console.error('[Computer] Could not tell a carried-on job is back in line:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-limit-pause', '[Computer] Could not tell a carried-on job is back in line', error);
   }
 }
 

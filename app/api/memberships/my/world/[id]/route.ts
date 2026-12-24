@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { AdministratorScopeError, leaveWorld } from '@/lib/universe-members';
+import { reportFailure } from '@/lib/report-failure';
 
 // DELETE /api/memberships/my/world/[id] - Leave world
 export async function DELETE(
@@ -76,6 +77,7 @@ export async function DELETE(
   } catch (error) {
     if (error instanceof AdministratorScopeError) return NextResponse.json({ error: error.message }, { status: 400 });
     console.error('Error leaving world:', error);
+    reportFailure('api/memberships/my/world/[id]', 'Error leaving world', error);
     return NextResponse.json(
       { error: 'Failed to leave world' },
       { status: 500 }

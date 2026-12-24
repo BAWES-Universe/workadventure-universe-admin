@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { canManageBotMcpServers, preloadBotRules, type ManageMemo } from '@/lib/bot-permissions';
 import { describeToolSignIn, type ToolSignInNoticeData } from '@/lib/tool-signin-words';
 import { KEY_NO_ANSWER_HOLDS_MS } from '@/lib/app-same';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A bot's tool sign-in that stopped working (game #1819).
@@ -153,6 +154,7 @@ async function finishServerNotices(serverId: string): Promise<void> {
     if (done) await prisma.botMcpServer.updateMany({ where: { id: serverId, noticesPendingAt: row.noticesPendingAt }, data: { noticesPendingAt: null } });
   } catch (error) {
     console.error('[ToolSignIn] Could not finish the cards of a server:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/tool-signin', '[ToolSignIn] Could not finish the cards of a server', error);
   }
 }
 
@@ -169,6 +171,7 @@ export async function finishConnectionNotices(connectionId: string): Promise<voi
     if (done) await prisma.appConnection.updateMany({ where: { id: connectionId, noticesPendingAt: row.noticesPendingAt }, data: { noticesPendingAt: null } });
   } catch (error) {
     console.error('[ToolSignIn] Could not finish the cards of a connection:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/tool-signin', '[ToolSignIn] Could not finish the cards of a connection', error);
   }
 }
 
@@ -321,7 +324,7 @@ export async function reportKeyNoAnswer(connectionId: string, at: Date): Promise
       },
       data: { noAnswerAt: at },
     })
-    .catch((error) => console.error('[ToolSignIn] Could not write that a key App did not answer:', error instanceof Error ? error.message : 'unknown'));
+    .catch((error) => { console.error('[ToolSignIn] Could not write that a key App did not answer:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/tool-signin', '[ToolSignIn] Could not write that a key App did not answer', error); });
 }
 
 /** The same report, for the connection a grant belongs to: its fields move, and the cards of every Brick that uses it follow. */

@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs';
+import { reportFailure } from '@/lib/report-failure';
 import type { Prisma, PrismaClient, Room } from '@prisma/client';
 import {
   checkWamExistsDirect, getWamPath, getWamUrl, isBlankWam, listStoredMaps, lockRoomParents, moveWam,
@@ -111,6 +112,7 @@ async function preferFurnished(storage: string, token: string, first: RoomWamAdd
     return await furnishedCopy(storage, token, first, rest);
   } catch (error) {
     console.warn('Could not compare the copies of this room map:', error);
+    reportFailure('lib/room-wam', 'Could not compare the copies of this room map', error);
   }
   return first;
 }
@@ -237,6 +239,7 @@ export async function reserveRoomAddress<T extends { worldId: string; mapUrl?: s
       if (error.code === 'P2002') throw new RoomAddressError(409, 'Room address already in use.');
     }
     console.warn('Could not reserve the new room address:', error);
+    reportFailure('lib/room-wam', 'Could not reserve the new room address', error);
     throw new RoomAddressError(503, 'Could not check this room address. Please try again.');
   }
 }

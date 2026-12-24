@@ -19,6 +19,7 @@ import {
   type OffReason,
   type ReasonCode,
 } from '@/lib/discover-reasons';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Discover listing core (10 Dec 2026): what puts a published version "On Discover", and what takes it off at once.
@@ -992,6 +993,7 @@ export async function reconcileMissingBatch(limit = 100, now: Date = new Date(),
       handled += 1;
     } catch (error) {
       console.error(`[Discover] Could not bring ${ref.kind} ${ref.id} in line:`, error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/discover', '[Discover] Could not bring … … in line', error);
     }
   }
   const last = rows[rows.length - 1];
@@ -1318,7 +1320,7 @@ export async function releaseHold(listingId: string, adminId: string, askedNow?:
   // Items the hold reached are brought in line too, whatever this call answers, so asking again after a failure finishes the job. A release that
   // released something raises a failure of that (the caller asks again); one that released nothing answers "not released" whatever the look finds
   if (released) await afterCommit(reachOthers(ref, releasedAt, adminId, liftedRows));
-  else await reachOthers(ref, releasedAt, adminId, liftedRows).catch((error) => console.error('[Discover] Could not bring the items a hold reached in line after a release that released nothing:', error instanceof Error ? error.message : 'unknown'));
+  else await reachOthers(ref, releasedAt, adminId, liftedRows).catch((error) => { console.error('[Discover] Could not bring the items a hold reached in line after a release that released nothing:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/discover', '[Discover] Could not bring the items a hold reached in line after a release tha…', error); });
   return released;
 }
 

@@ -21,6 +21,7 @@ import {
 import { getWokaList } from '@/lib/wokas'
 import { withBrickSprites } from '@/lib/brick-sprites'
 import { findUserByIdentifier } from '@/lib/user-identifier'
+import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(request: NextRequest) {
   try {
@@ -120,6 +121,7 @@ export async function GET(request: NextRequest) {
       )
     }
     console.error('Error in /api/woka/list:', error)
+    reportFailure('api/woka/list', 'Error in /api/woka/list', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

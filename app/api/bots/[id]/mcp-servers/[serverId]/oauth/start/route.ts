@@ -7,6 +7,7 @@ import { managesConnection } from '@/lib/app-team-access';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
 import { decryptApiKey } from '@/lib/encryption';
 import { corsHeaders } from '@/lib/cors';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -145,6 +146,7 @@ export async function GET(
     return NextResponse.json({ authorizeUrl: started.authorizeUrl }, { headers: corsHeaders(request) });
   } catch (error) {
     console.error('[OAuthStart] Error:', error);
+    reportFailure('api/bots/[id]/mcp-servers/[serverId]/oauth/start', '[OAuthStart] Error', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });
   }
 }

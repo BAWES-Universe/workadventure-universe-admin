@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getServerLimits } from '@/lib/bot-limits';
 import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
 import { readVoiceLimits, textReserve, voiceReplies, type VoiceLimits } from '@/lib/voice-limit-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Voice limits (#740), saved. One JSON value in app_settings ("voice-limits"): the limits and a revision that goes up with
@@ -34,6 +35,7 @@ export async function getVoiceLimits(): Promise<SavedVoiceLimits> {
     return read(row?.value);
   } catch (error) {
     console.error('[VoiceLimits] Could not read the saved limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/voice-limits', '[VoiceLimits] Could not read the saved limits', error);
     return read(null);
   }
 }

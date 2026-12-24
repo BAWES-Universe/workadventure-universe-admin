@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { universeColour } from '@/lib/universe-colour';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/room/info
@@ -87,6 +88,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error in /api/room/info:', error);
+    reportFailure('api/room/info', 'Error in /api/room/info', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

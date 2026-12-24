@@ -8,6 +8,7 @@ import { getInstantLimits, getInstantPause, saveInstantLimits } from '@/lib/inst
 import { exposureIn } from '@/lib/instant/executor';
 import { prisma } from '@/lib/db';
 import { INSTANT_LIMIT_LABELS, INSTANT_LIMIT_RANGES, INSTANT_LIMITS_RECOMMENDED, INSTANT_NEEDED, INSTANT_PRICE_VERSION, INSTANT_PRICES_READ_ON, checkInstantLimits, instantCatalog, missingInstantLimits, type InstantLimits } from '@/lib/instant/values';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -35,6 +36,7 @@ async function exposure(): Promise<{ usedMicros: number } | null> {
     return { usedMicros: await exposureIn(prisma, new Date()) };
   } catch (error) {
     console.error('[Instant] Could not read what is owed against the ceiling:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/instant', '[Instant] Could not read what is owed against the ceiling', error);
     return null;
   }
 }
@@ -63,6 +65,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(await answer());
   } catch (error) {
     console.error('[Instant] Could not read the limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/instant', '[Instant] Could not read the limits', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -79,6 +82,7 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json(await answer());
   } catch (error) {
     console.error('[Instant] Could not save the limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/instant', '[Instant] Could not save the limits', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

@@ -4,6 +4,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
 import { NOT_SYSTEM_USER } from '@/lib/system-user';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -43,6 +44,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ results: rows.map((row) => ({ id: row.id, name: row.name, detail: `${row._count.members.toLocaleString('en')} ${row._count.members === 1 ? 'member' : 'members'}` })) });
   } catch (error) {
     console.error('[Grants] Could not search:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/grants/find', '[Grants] Could not search', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

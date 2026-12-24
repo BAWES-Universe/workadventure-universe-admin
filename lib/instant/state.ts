@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { readInstantLimits, type InstantLimits } from '@/lib/instant/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What a super admin set for Instant, and whether it is paused. Both live in the app's own settings table, never in code, so
@@ -21,6 +22,7 @@ export async function getInstantLimits(db: SettingsDb = prisma): Promise<Instant
     return readInstantLimits(row?.value);
   } catch (error) {
     console.error('[Instant] Could not read the limits:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/state', '[Instant] Could not read the limits', error);
     return readInstantLimits(null);
   }
 }
@@ -69,6 +71,7 @@ export async function getInstantPause(db: SettingsDb = prisma): Promise<InstantP
   } catch (error) {
     // A pause that cannot be read is a pause: nothing runs on a guess
     console.error('[Instant] Could not read the pause:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/state', '[Instant] Could not read the pause', error);
     return { paused: true, reason: 'unreadable', at: null };
   }
 }
@@ -86,6 +89,7 @@ export async function pauseInstant(reason: string, userId: string | null = null,
     const value = state as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     console.error(`[Instant] Paused: ${reason}`);
+    reportFailure('lib/instant/state', 'Instant Apps paused');
     return state;
   };
   return within ? pause(within) : prisma.$transaction(pause);

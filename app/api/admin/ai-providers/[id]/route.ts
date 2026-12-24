@@ -6,6 +6,7 @@ import { encryptApiKey } from '@/lib/encryption';
 import { isVisionEligible } from '@/lib/vision-models';
 import { UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { ROOM_BOTS_ONLY } from '@/lib/brick';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/admin/ai-providers/:id
@@ -79,6 +80,7 @@ export async function GET(
     });
   } catch (error) {
     console.error('Error getting AI provider:', error);
+    reportFailure('api/admin/ai-providers/[id]', 'Error getting AI provider', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -254,6 +256,7 @@ export async function PATCH(
     }
 
     console.error('Error updating AI provider:', error);
+    reportFailure('api/admin/ai-providers/[id]', 'Error updating AI provider', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -309,6 +312,7 @@ export async function DELETE(
     return NextResponse.json({ status: 'deleted' });
   } catch (error) {
     console.error('Error deleting AI provider:', error);
+    reportFailure('api/admin/ai-providers/[id]', 'Error deleting AI provider', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

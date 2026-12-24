@@ -11,6 +11,7 @@ import { corsHeaders } from '@/lib/cors';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
 import { isDefaultBrick } from '@/lib/brick-default';
+import { reportFailure } from '@/lib/report-failure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -211,6 +212,7 @@ export async function GET(
     return response;
   } catch (error) {
     console.error('Error fetching bot configuration:', error);
+    reportFailure('api/bots/configuration/[id]', 'Error fetching bot configuration', error);
     const response = NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -324,6 +326,7 @@ export async function DELETE(
       return response;
     }
     console.error('Error deleting bot configuration:', error);
+    reportFailure('api/bots/configuration/[id]', 'Error deleting bot configuration', error);
     const response = NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { canSeeRoom, canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { loadPersonVisits, loadVisitorPeople, MAX_VISITS_PER_LOAD, PEOPLE_PER_PAGE, VISITS_SHOWN } from '@/lib/visitor-people';
 import { viewerWorldId } from '@/lib/viewer-world';
+import { reportFailure } from '@/lib/report-failure';
 
 export const dynamic = 'force-dynamic';
 
@@ -72,6 +73,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(result, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('Error fetching visitors:', error);
+    reportFailure('api/admin/visitors', 'Error fetching visitors', error);
     return NextResponse.json({ error: 'Failed to fetch visitors' }, { status: 500 });
   }
 }

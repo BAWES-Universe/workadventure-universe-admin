@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { VoiceKeyRefused, checkVoiceKey } from '@/lib/voice-keys';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -25,6 +26,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } catch (error) {
     if (error instanceof VoiceKeyRefused) return respond(request, { error: error.message }, error.status);
     console.error('[VoiceKeys] Check failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/voice-keys/[id]/check', '[VoiceKeys] Check failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

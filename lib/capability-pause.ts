@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getInstantPause, pauseInstant, resumeInstant } from '@/lib/instant/state';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The team's pause for each paid capability on its own: Instant, Apps and computers (spec "pause now"). A pause is one row in the
@@ -40,6 +41,7 @@ async function readRow(key: string, db: SettingsDb = prisma): Promise<Capability
   } catch (error) {
     // A pause that cannot be read is a pause: nothing new runs on a guess
     console.error(`[Pause] Could not read the pause (${key}):`, error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/capability-pause', '[Pause] Could not read the pause (…)', error);
     return { paused: true, reason: 'unreadable', at: null };
   }
 }

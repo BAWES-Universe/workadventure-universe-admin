@@ -10,6 +10,7 @@ import { BRICK_SHAPE, awakeMicrosPerMinute, dayOfRunningMicros, restingMicrosPer
 import { deleteSavedCopy, savedCopyOf, storeSavedCopy, type SavedCopyInfo } from '@/lib/agent37/saved-copies';
 import { ensureImage, imageReady, type ImageState } from '@/lib/agent37/image';
 import { COLD_CTIME_MARGIN_S, UNIVERSE_COLD } from '@/lib/agent37/image-files';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A Brick's computer on Agent37 (game #2000): the real provider behind the interface Universe already uses.
@@ -493,6 +494,7 @@ export class Agent37ComputerProvider implements ComputerProvider {
       if (seconds > 0 && seconds <= COLD_CTIME_MARGIN_S + 5) await this.pause(seconds * 1000);
     } catch (error) {
       console.error('[Computer] Could not tell how long ago the image was unpacked:', error instanceof Error ? error.message : error);
+      reportFailure('lib/agent37/provider', '[Computer] Could not tell how long ago the image was unpacked', error);
     }
   }
 
@@ -501,7 +503,10 @@ export class Agent37ComputerProvider implements ComputerProvider {
     const done = await this.client.exec(ref, 'universe-up', { timeoutMs: 90_000 });
     const ready = /(^|\n)ready=1\b/.test(done.stdout);
     const reason = /(^|\n)ready=0 reason=([a-z_]+)/.exec(done.stdout)?.[2] ?? null;
-    if (!ready) console.error('[Computer] A machine was not ready:', reason ?? `exit ${done.exitCode}`, done.stderr.slice(-300));
+    if (!ready) {
+      console.error('[Computer] A machine was not ready:', reason ?? `exit ${done.exitCode}`, done.stderr.slice(-300));
+      reportFailure('lib/agent37/provider', 'A machine was not ready');
+    }
     return { ready, restart: /\brestart=1\b/.test(done.stdout), reason };
   }
 
@@ -953,7 +958,7 @@ export class Agent37ComputerProvider implements ComputerProvider {
         await this.client.deleteInstance(instance.id);
         removed++;
       } catch (error) {
-        if (!(error instanceof Agent37Error && error.status === 404)) console.error('[Computer] Could not remove a throwaway computer:', error instanceof Error ? error.message : 'unknown');
+        if (!(error instanceof Agent37Error && error.status === 404)) { console.error('[Computer] Could not remove a throwaway computer:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/agent37/provider', '[Computer] Could not remove a throwaway computer', error); }
       }
     }
     return removed;

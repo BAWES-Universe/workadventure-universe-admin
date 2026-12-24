@@ -5,6 +5,7 @@ import { instantFundsAreWired } from '@/lib/instant/funds';
 import { getInstantLimits, getInstantPause } from '@/lib/instant/state';
 import { holdFor, instantAllowedArguments, instantAppOf, instantCatalog, missingInstantLimits, type InstantAppInfo } from '@/lib/instant/values';
 import { creditStanding } from '@/lib/credit-spend';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What a Brick may be offered: the research Apps of the table, on for every Brick's owner by default (none of them when the owner's own App of
@@ -127,6 +128,7 @@ async function researchCredit(personId: string): Promise<ResearchCredit | null> 
     return { standing, covers: (tool) => standing.availableMicros >= holdFor(tool.fromMicros, markupBps) };
   } catch (error) {
     console.error('[Instant] Could not read research credit:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/tools', '[Instant] Could not read research credit', error);
     return null;
   }
 }
@@ -182,6 +184,7 @@ async function instantToolsWhere(wanted: (toolkit: string) => boolean): Promise<
         schemas.set(row.tool, known);
       } catch (error) {
         console.error('[Instant] Could not read a tool:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/instant/tools', '[Instant] Could not read a tool', error);
         continue;
       }
     }

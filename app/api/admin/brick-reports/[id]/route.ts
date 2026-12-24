@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { REPORT_STATES, reportProblem, setReportState } from '@/lib/brick-reports';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -21,6 +22,7 @@ export async function GET(request: NextRequest, { params }: Params) {
     return NextResponse.json(problem, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('[Brick reports] Could not read a problem:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/brick-reports/[id]', '[Brick reports] Could not read a problem', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -45,6 +47,7 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     return NextResponse.json({ state: body.data.state });
   } catch (error) {
     console.error('[Brick reports] Could not move a problem:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/brick-reports/[id]', '[Brick reports] Could not move a problem', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

@@ -1,5 +1,6 @@
 import { retireFiles } from '@/lib/artifact-service';
 import { artifactFiles } from '@/lib/artifact-storage';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * How often Orbit takes the files that are waiting to go out of the bucket: those of deleted team copies and Universes, those of team
@@ -34,6 +35,7 @@ export function startLibrarySweep(run: () => Promise<unknown> = () => runLibrary
         await run();
       } catch (error) {
         console.error('[Library] Sweep failed:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/library-sweep', '[Library] Sweep failed', error);
       } finally {
         running = false;
       }

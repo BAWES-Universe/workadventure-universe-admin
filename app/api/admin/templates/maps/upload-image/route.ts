@@ -3,6 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { uploadImageToS3, generatePreviewImageKey, generateTempPreviewImageKey, listTempFilesForTemplate, listPreviewImagesForMap, deleteImageFromS3 } from '@/lib/s3-upload';
 import sharp from 'sharp';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Optimize image for web display
@@ -104,6 +105,7 @@ async function optimizeImage(buffer: Buffer, originalType: string): Promise<{ bu
     return { buffer: optimizedBuffer, contentType };
   } catch (error) {
     console.error('Error optimizing image, using original:', error);
+    reportFailure('api/admin/templates/maps/upload-image', 'Error optimizing image, using original', error);
     // If optimization fails for any reason, return original
     return { buffer, contentType: originalType };
   }
@@ -182,6 +184,7 @@ export async function POST(request: NextRequest) {
       } catch (error) {
         // Log but don't fail the upload
         console.error('Error cleaning up old temp files:', error);
+        reportFailure('api/admin/templates/maps/upload-image', 'Error cleaning up old temp files', error);
       }
     }
 
@@ -197,6 +200,7 @@ export async function POST(request: NextRequest) {
       } catch (error) {
         // Log but don't fail the upload
         console.error('Error deleting old preview images:', error);
+        reportFailure('api/admin/templates/maps/upload-image', 'Error deleting old preview images', error);
       }
     }
 
@@ -217,6 +221,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error uploading image:', error);
+    reportFailure('api/admin/templates/maps/upload-image', 'Error uploading image', error);
     
     // Extract meaningful error message
     let errorMessage = 'Internal server error';

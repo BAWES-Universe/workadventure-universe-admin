@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getViewer, unauthorizedResponse } from '@/lib/access-scope';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/universes/[id]/rank - where a public universe stands this week, by visits, among public universes.
 // `{ rank: null }` for a private universe or one nobody visited in the last 7 days. Counts only, never who visited.
@@ -28,6 +29,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     return NextResponse.json({ rank: { position, of: publicIds.length } });
   } catch (error) {
     console.error('Error fetching universe rank:', error);
+    reportFailure('api/admin/universes/[id]/rank', 'Error fetching universe rank', error);
     return NextResponse.json({ error: 'Failed to fetch rank' }, { status: 500 });
   }
 }

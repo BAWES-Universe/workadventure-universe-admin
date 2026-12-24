@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { findPlayerBan, MAX_APPEAL } from '@/lib/moderation';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A banned player's one message asking the world's admins to let them back in, sent by the game on their behalf.
@@ -37,6 +38,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error in /api/ban/appeal:', error);
+    reportFailure('api/ban/appeal', 'Error in /api/ban/appeal', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

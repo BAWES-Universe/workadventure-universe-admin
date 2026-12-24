@@ -10,6 +10,7 @@ import { purgeBrick, sweepPurges } from '@/lib/brick-purge';
 import { listBricks, listDeletedBricks, type BrickCard, type DeletedBrickCard } from '@/lib/brick-default';
 import { clearBrickRefusals, KeyMoved, lockKeysOfRun, whileKeyMoves } from '@/lib/ai-key-refusals';
 import { reconcileDiscover } from '@/lib/discover';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Deleting a Brick, with Undo (game #1996).
@@ -188,6 +189,7 @@ export async function removeGoneBricks(now: Date = new Date(), ownerId?: string,
       // The Brick is purged and its id is kept above whatever this does: a sign-in notice that cannot be updated now is not a reason to lose the rest
       await syncToolSignInNotices(id).catch((error) => {
         console.error(`[Brick delete] The sign-in notices of Brick ${id} could not be updated:`, error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/brick-delete', '[Brick delete] The sign-in notices of Brick … could not be updated', error);
       });
     }
     if (gone.length < batch) break;
@@ -198,6 +200,7 @@ export async function removeGoneBricks(now: Date = new Date(), ownerId?: string,
     await sweepPurges(now, ownerId ? removed : undefined);
   } catch (error) {
     console.error('[Brick delete] The outside deletions of purged Bricks could not be tried:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/brick-delete', '[Brick delete] The outside deletions of purged Bricks could not be tried', error);
   }
   return removed;
 }

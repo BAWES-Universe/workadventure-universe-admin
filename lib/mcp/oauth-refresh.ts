@@ -35,6 +35,7 @@ import {
   type RefreshTokenResponse,
 } from '@/lib/mcp/oauth-token';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
+import { reportFailure } from '@/lib/report-failure';
 
 export type RefreshStatus = 'fresh' | 'refreshed' | 'reconnect_required' | 'unavailable';
 
@@ -650,6 +651,7 @@ async function markTerminal(
     // which is the illusion this verdict exists to remove.
   } catch (error) {
     console.error('[OAuthRefresh] Failed to persist reconnect-required state:', error);
+    reportFailure('lib/mcp/oauth-refresh', '[OAuthRefresh] Failed to persist reconnect-required state', error);
   }
 
   // Reached when the guarded write lost to a row holding nothing usable, or when it could

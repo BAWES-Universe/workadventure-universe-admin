@@ -60,6 +60,7 @@ import {
   type LibraryAccess,
   type LibraryRights,
 } from '@/lib/library';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The team Library (rules in lib/library.ts). A team copy is an independent copy of ONE exact version of an artifact, owned by
@@ -705,7 +706,7 @@ export function resetLibraryPassClock(): void {
 function prunePassesSometimes(now: Date): void {
   if (now.getTime() - lastPassPruneAt < 60_000) return;
   lastPassPruneAt = now.getTime();
-  void prisma.libraryPass.deleteMany({ where: { expiresAt: { lte: now } } }).catch((error) => console.error('Could not clear Library passes:', error instanceof Error ? error.message : 'unknown'));
+  void prisma.libraryPass.deleteMany({ where: { expiresAt: { lte: now } } }).catch((error) => { console.error('Could not clear Library passes:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/library-service', 'Could not clear Library passes', error); });
 }
 
 /**
@@ -904,7 +905,7 @@ export async function deleteTeamCopy(itemId: string, person: Person, ctx: Contex
  */
 export async function retireLibraryFiles(ctx: Context = defaultContext()): Promise<void> {
   // One batch only: the queue is shared with other files waiting to go, and the rest is taken at the next pass
-  await retireFiles(ctx, 1).catch((error) => console.error('Could not remove the files of a deleted team copy:', error instanceof Error ? error.message : 'unknown'));
+  await retireFiles(ctx, 1).catch((error) => { console.error('Could not remove the files of a deleted team copy:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/library-service', 'Could not remove the files of a deleted team copy', error); });
 }
 
 // ---- Shelves ------------------------------------------------------------------------------------------------------

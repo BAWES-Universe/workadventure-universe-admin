@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 const createWorldSchema = z.object({
   universeId: z.string().uuid(),
@@ -285,6 +286,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching worlds:', error);
+    reportFailure('api/admin/worlds', 'Error fetching worlds', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -430,6 +432,7 @@ export async function POST(request: NextRequest) {
       );
     }
     console.error('Error creating world:', error);
+    reportFailure('api/admin/worlds', 'Error creating world', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

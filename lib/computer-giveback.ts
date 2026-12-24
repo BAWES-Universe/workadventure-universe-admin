@@ -9,6 +9,7 @@ import { callRoomKey, giveBackModelCalls } from '@/lib/computer-calls';
 import { OURS_REASONS, RELAY_REACHED, lockRelayReach, RELAY_UNREACHABLE, isInferredUnreachableRow, isRunnerNoRelayRow, readFaultRows, recordRelayUnreachable, relayReachedInRun, rowsOfRun, type FaultRow } from '@/lib/computer-faults';
 import { incidentFaultMatch } from '@/lib/computer-route-pause';
 import { retryWaitMs } from '@/lib/computer-retry';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Whether a computer job that failed is given back, and the kept record of why (table computer_give_back_decisions).
@@ -82,6 +83,7 @@ export async function readGiveBackLimits(): Promise<GiveBackLimits | null> {
       return await getInstantLimitsStrict();
     } catch (error) {
       console.error('[Computer] Could not read the limits for the bound on give-backs:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer-giveback', '[Computer] Could not read the limits for the bound on give-backs', error);
     }
   }
   return null;
@@ -303,7 +305,7 @@ export async function correctDecisionForIncident(tx: Prisma.TransactionClient, j
 
 /** The calls and credit of a job that was given back. Never throws. */
 export async function giveBackAfter(job: { id: string; personId: string }, now: Date = new Date()): Promise<void> {
-  await giveBackModelCalls(job.id, job.personId, now).catch((error) => console.error('[Computer] Could not give back a job’s model calls:', error instanceof Error ? error.message : 'unknown'));
+  await giveBackModelCalls(job.id, job.personId, now).catch((error) => { console.error('[Computer] Could not give back a job’s model calls:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer-giveback', '[Computer] Could not give back a job’s model calls', error); });
 }
 
 /**
@@ -376,6 +378,7 @@ export async function sweepGiveBackDecisions(now: Date = new Date(), batch = 50)
         if ((await resolveDecision(one.jobId, now)) === 'resolved') result.resolved++;
       } catch (error) {
         console.error('[Computer] Could not decide a give-back again:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer-giveback', '[Computer] Could not decide a give-back again', error);
         // An attempt that throws leaves the next time as it was, so the same oldest rows would be due again at the next sweep and keep every slot from the ones behind them:
         // it is rescheduled with the growing wait like one that could not be decided (guarded: only a row that is still due and still pending is moved)
         const tried = await prisma.computerGiveBackDecision.findUnique({ where: { jobId: one.jobId }, select: { attempts: true } }).catch(() => null);
@@ -401,10 +404,12 @@ export async function sweepGiveBackDecisions(now: Date = new Date(), batch = 50)
         if (told) result.alerted++;
       } catch (error) {
         console.error('[Computer] Could not tell Sentry about a long-pending give-back (the next sweep tells it):', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer-giveback', '[Computer] Could not tell Sentry about a long-pending give-back (the next sweep…', error);
       }
     }
   } catch (error) {
     console.error('[Computer] The give-back sweep failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-giveback', '[Computer] The give-back sweep failed', error);
   }
   return result;
 }
@@ -569,11 +574,13 @@ export async function sweepLateEvidence(now: Date = new Date(), batch = 50): Pro
           WHERE "job_id" = ${one.job_id}`);
       } catch (error) {
         console.error('[Computer] Could not look at late evidence again:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer-giveback', '[Computer] Could not look at late evidence again', error);
         await lateLookFailed(one.job_id, one.mark, now);
       }
     }
   } catch (error) {
     console.error('[Computer] The late evidence sweep failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-giveback', '[Computer] The late evidence sweep failed', error);
   }
   return result;
 }
@@ -608,9 +615,11 @@ async function lateLookFailed(jobId: string, mark: Date, now: Date): Promise<voi
       }, ALERT_TRANSACTION_OPTIONS);
     } catch (error) {
       console.error('[Computer] Could not tell Sentry about a failing late look (the next failing look tells it):', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer-giveback', '[Computer] Could not tell Sentry about a failing late look (the next failing lo…', error);
     }
   } catch (error) {
     console.error('[Computer] Could not reschedule a failing late look:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-giveback', '[Computer] Could not reschedule a failing late look', error);
   }
 }
 
@@ -630,6 +639,7 @@ export async function decidePendingForPurge(botId: string, now: Date = new Date(
     return (left[0]?.n ?? 0) === 0;
   } catch (error) {
     console.error('[Computer] Could not decide a Brick’s give-backs before its purge:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-giveback', '[Computer] Could not decide a Brick’s give-backs before its purge', error);
     return false;
   }
 }

@@ -5,6 +5,7 @@ import { refundHold } from '@/lib/credit-spend';
 import { retryWaitMs } from '@/lib/computer-retry';
 import { ALERT_TRANSACTION_OPTIONS, tellSentry } from '@/lib/computer-alerts';
 import { HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The refund of what a failed computer job drew from credit is an OBLIGATION until the funding books acknowledge it (table computer_refund_obligations).
@@ -106,6 +107,7 @@ export async function attemptRefundObligation(holdKey: string, now: Date = new D
     return 'owed';
   } catch (caught) {
     console.error('[Computer] Could not keep a refund obligation:', caught instanceof Error ? caught.message : 'unknown');
+    reportFailure('lib/computer-refunds', '[Computer] Could not keep a refund obligation', caught);
     return 'owed';
   }
 }
@@ -118,6 +120,7 @@ export async function settleRefundObligations(jobId: string, now: Date = new Dat
     for (const one of owed) await attemptRefundObligation(one.holdKey, now);
   } catch (error) {
     console.error('[Computer] Could not give back the credit a job drew:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-refunds', '[Computer] Could not give back the credit a job drew', error);
   }
 }
 
@@ -160,10 +163,12 @@ export async function sweepRefundObligations(now: Date = new Date(), batch = 50)
         if (told) result.alerted++;
       } catch (error) {
         console.error('[Computer] Could not tell Sentry about an overdue refund (the next sweep tells it):', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer-refunds', '[Computer] Could not tell Sentry about an overdue refund (the next sweep tells …', error);
       }
     }
   } catch (error) {
     console.error('[Computer] The refund sweep failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-refunds', '[Computer] The refund sweep failed', error);
   }
   return result;
 }

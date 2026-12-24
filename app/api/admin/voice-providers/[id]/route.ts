@@ -4,6 +4,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { VoiceProviderRefused, deleteVoiceProvider, updateVoiceProvider, updateVoiceProviderSchema, voiceProviderView } from '@/lib/voice-providers';
 import { forgetDiscovery } from '@/lib/voice-discovery';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -18,6 +19,7 @@ function failure(error: unknown, doing: string) {
     return NextResponse.json({ error: 'Another provider was just made the default. Check the list and try again' }, { status: 409 });
   }
   console.error(`[VoiceProviders] Could not ${doing}:`, error instanceof Error ? error.message : 'unknown');
+  reportFailure('api/admin/voice-providers/[id]', `[VoiceProviders] Could not ${doing}`, error);
   return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
 }
 

@@ -3,6 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { parsePlayUri } from '@/lib/utils';
 import { getSystemUserId, hiddenSystemOwnerId } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/rooms/from-play-uri?playUri=<full_play_url>
 export async function GET(request: NextRequest) {
@@ -133,6 +134,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error resolving room from playUri:', error);
+    reportFailure('api/admin/rooms/from-play-uri', 'Error resolving room from playUri', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 },

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { findPlayerBan } from '@/lib/moderation';
+import { reportFailure } from '@/lib/report-failure';
 
 type Appeal = { sentAt: string; decision: 'pending' | 'kept' | 'lifted' };
 
@@ -52,6 +53,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error in /api/ban/details:', error);
+    reportFailure('api/ban/details', 'Error in /api/ban/details', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

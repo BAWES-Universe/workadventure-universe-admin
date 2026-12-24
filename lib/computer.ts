@@ -101,6 +101,7 @@ import { CONSENT_WINDOW_MS, ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '
 import { WakeReplaced } from '@/lib/computer-wake-replaced';
 import { LONGEST_ACCOUNT_CALL_MS } from '@/lib/agent37/client';
 import { endPowerOp, openPowerOpOf, pauseWhenRowFree, powerTiming, PROVIDER_MARGIN_MS, prunePowerOps, recordPowerOp, recordPowerOpIn, rowLockWait, setRowLockWaitForTests, underPowerOp, waitForPowerOps, type OpenPowerOp } from '@/lib/computer-power';
+import { reportFailure } from '@/lib/report-failure';
 export { CONSENT_WINDOW_MS, ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { claimCommandIn, commandRow, keepOutcome, recordResumeDecision, seenCommand, settlePendingResumesIn, type Command } from '@/lib/computer-commands';
 
@@ -401,6 +402,7 @@ export async function stopComputerWork(botId: string, why: 'off' | 'deleted', no
     }
   } catch (error) {
     console.error('[Computer] Could not stop a Brick’s work:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not stop a Brick’s work', error);
   }
 }
 
@@ -424,6 +426,7 @@ async function saveCopy(botId: string, ref: string, provider: Provider): Promise
     return true;
   } catch (error) {
     console.error('[Computer] Could not save a copy of the files:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not save a copy of the files', error);
     return false;
   }
 }
@@ -570,6 +573,7 @@ async function stopAtProvider(botId: string, ref: string, provider: Provider, re
       op = await recordPowerOp(botId, ref, 'stop');
     } catch (error) {
       console.error('[Computer] A stop could not be recorded, so it was not sent:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] A stop could not be recorded, so it was not sent', error);
       return false;
     }
   }
@@ -580,6 +584,7 @@ async function stopAtProvider(botId: string, ref: string, provider: Provider, re
       // A stop that threw may still have been received: the operation stays open for the provider's margin (lib/computer-power `underPowerOp`)
       late.mayLand();
       console.error('[Computer] Could not stop a machine:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] Could not stop a machine', error);
     }
     return provider
       .awake(ref)
@@ -940,11 +945,11 @@ async function openAttempt(botId: string, personId: string, startKey: string, be
 
 /** The attempt is still beating: renewed with the start's mark. Never throws. */
 const beatAttempt = (botId: string, personId: string, startKey: string) =>
-  prisma.computerStartAttempt.updateMany({ where: { botId, personId, startKey, state: 'open' }, data: { beatAt: new Date() } }).catch((error) => console.error('[Computer] Could not renew the attempt of a start:', error instanceof Error ? error.message : 'unknown'));
+  prisma.computerStartAttempt.updateMany({ where: { botId, personId, startKey, state: 'open' }, data: { beatAt: new Date() } }).catch((error) => { console.error('[Computer] Could not renew the attempt of a start:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not renew the attempt of a start', error); });
 
 /** A start that ended with no job made (refused, expired, answered as an earlier one) lets its attempt go: it can make none any more. Never throws. */
 const closeAttempt = (botId: string, personId: string, startKey: string) =>
-  prisma.computerStartAttempt.updateMany({ where: { botId, personId, startKey, state: 'open' }, data: { state: 'expired' } }).catch((error) => console.error('[Computer] Could not close the attempt of a start:', error instanceof Error ? error.message : 'unknown'));
+  prisma.computerStartAttempt.updateMany({ where: { botId, personId, startKey, state: 'open' }, data: { state: 'expired' } }).catch((error) => { console.error('[Computer] Could not close the attempt of a start:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not close the attempt of a start', error); });
 
 /** Keeps that a start has begun, BEFORE it reads anything (so the look for it never finds neither the mark nor the job while it can still make the job). Throws when it could not be kept: the start is not made without it. The time is the app's clock, as the renewals and the look use (never the database's own default). */
 async function markStart(fence: string): Promise<string> {
@@ -953,12 +958,12 @@ async function markStart(fence: string): Promise<string> {
 
 /** Renews a start's mark: it is still going on. Never throws: a beat that is missed is made up by the next one, and a start that dies stops beating (its mark then ages out). */
 async function renewStartMark(id: string): Promise<void> {
-  await prisma.computerStartMark.updateMany({ where: { id }, data: { startedAt: new Date() } }).catch((error) => console.error('[Computer] Could not renew the mark of a start:', error instanceof Error ? error.message : 'unknown'));
+  await prisma.computerStartMark.updateMany({ where: { id }, data: { startedAt: new Date() } }).catch((error) => { console.error('[Computer] Could not renew the mark of a start:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not renew the mark of a start', error); });
 }
 
 /** Removes a start's mark once its job is saved or it ended without one. Never throws: a mark that stays stops counting by itself. */
 async function forgetStartMark(id: string): Promise<void> {
-  await prisma.computerStartMark.deleteMany({ where: { id } }).catch((error) => console.error('[Computer] Could not remove the mark of a start:', error instanceof Error ? error.message : 'unknown'));
+  await prisma.computerStartMark.deleteMany({ where: { id } }).catch((error) => { console.error('[Computer] Could not remove the mark of a start:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not remove the mark of a start', error); });
 }
 
 /** What a start's OWN attempt row decides for good (round 8): a refusal kept on it, or a job it made whose record was removed since. Null otherwise. */
@@ -1115,6 +1120,7 @@ export async function refuseAttempt(botId: string, personId: string, startKey: s
     return done.count === 1 ? 'stored' : 'decided';
   } catch (error) {
     console.error('[Computer] Could not keep the refusal of a start:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not keep the refusal of a start', error);
     return 'failed';
   }
 }
@@ -1590,6 +1596,7 @@ async function tryNewJob(input: StartInput, now: Date, created: { id: string }):
       return await afterRemoval(await removeWithRefusal(input, created.id, answer, remove), input, created.id, answer);
     } catch (error) {
       console.error('[Computer] Could not keep the refusal of a start before taking its job away:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] Could not keep the refusal of a start before taking its job away', error);
       return { ok: false, reason: 'not_kept' };
     }
   };
@@ -1712,6 +1719,7 @@ async function refuseReused(botId: string, found: { id: string; personId: string
     return await afterRemoval(await removeWithRefusal(who, found.id, answer, remove), who, found.id, answer);
   } catch (error) {
     console.error('[Computer] Could not keep the refusal of a start before taking its job away:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not keep the refusal of a start before taking its job away', error);
     return { ok: false, reason: 'not_kept' };
   }
 }
@@ -1808,6 +1816,7 @@ async function markReady(jobId: string, key: string, at: Date): Promise<boolean>
       return done === 1;
     } catch (error) {
       console.error('[Computer] Could not mark a job ready:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] Could not mark a job ready', error);
     }
   }
   return false;
@@ -1827,6 +1836,7 @@ async function settleAsleepPark(botId: string, provider: Provider, markJobId: st
     if (settled !== 'waiting') return true;
   } catch (error) {
     console.error('[Computer] Could not wake a machine to put a paused job’s browser away:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not wake a machine to put a paused job’s browser away', error);
   }
   await restIfUnheld(botId, now).catch(() => false);
   return false;
@@ -1840,11 +1850,11 @@ async function tryStart(jobId: string, now: Date, options: { /** The person's ow
   const generation = (await prisma.computerJob.findUnique({ where: { id: jobId }, select: { queueRank: true } }).catch(() => null))?.queueRank ?? null;
   const outcome = await tryStartOnce(jobId, now, options);
   // The Resume's own start has returned: what it came to is kept on its command now, before anything else can change the job or another try can reach its own decision for the same place in line (N6, N21, N22, N23)
-  if (options.decides) await recordResumeDecision(options.decides.commandId, jobId, options.decides.stretch).catch((error) => console.error('[Computer] Could not record what a Resume’s start came to:', error instanceof Error ? error.message : 'unknown'));
+  if (options.decides) await recordResumeDecision(options.decides.commandId, jobId, options.decides.stretch).catch((error) => { console.error('[Computer] Could not record what a Resume’s start came to:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not record what a Resume’s start came to', error); });
   // The start reached its decision (it ran, went back in line, was refused or failed): written by the start itself, after the job's state is final. A copy of a Resume reads a job in line with no decision on record as one that has not decided
   // yet; the queue sweep's own mark (`last_tried_at`, set BEFORE it tries) says nothing of that (CodeRabbit on #1025, O46). Written only while the job is still in the start this try began in: a stale try (a sweep that saw the job
   // paused, or in an earlier start) never marks the NEW start of a Resume as decided (CodeRabbit on #1025, N28)
-  if (generation !== null) await prisma.computerJob.updateMany({ where: { id: jobId, queueRank: generation }, data: { startDecidedAt: now } }).catch((error) => console.error('[Computer] Could not note that a start decided:', error instanceof Error ? error.message : 'unknown'));
+  if (generation !== null) await prisma.computerJob.updateMany({ where: { id: jobId, queueRank: generation }, data: { startDecidedAt: now } }).catch((error) => { console.error('[Computer] Could not note that a start decided:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not note that a start decided', error); });
   return outcome;
 }
 
@@ -2026,6 +2036,7 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
         })
         .catch((error) => {
           console.error('[Computer] Could not tell a job carried on:', error instanceof Error ? error.message : 'unknown');
+          reportFailure('lib/computer', '[Computer] Could not tell a job carried on', error);
           return null;
         });
     }
@@ -2108,6 +2119,7 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
       return 'queued';
     }
     console.error('[Computer] A machine did not start:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] A machine did not start', error);
     // Another job holds this machine (it is waking it, or working on it): its state is theirs, and this failure does not rewrite it.
     // Only when this job was the only one asking is the machine marked, so a failed second start never breaks a machine that works
     // and never resets one that is still being made.
@@ -2167,6 +2179,7 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
     // The restore and the settlement are this try's own: the command is run only while the job is still on this room and `restoring`, and the settlement writes only while that is true (a job that paused again meanwhile is no longer this try's)
     const back = await restoreProfile(job.botId, job.id, now, { reservation: key, from: 'restoring' }).catch((error) => {
       console.error('[Computer] Could not bring back a resumed job’s browser:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] Could not bring back a resumed job’s browser', error);
       return { state: 'failed' as const, reason: 'error', cookies: 0, pages: 0 };
     });
     // Its own browser is back (or a clean one is proved clean): the machine waits for nobody's park any more. Only when this try's own settlement was written (a settlement that matched no row is not "ready"), and only for the pause and
@@ -2191,6 +2204,7 @@ async function takeBaseline(jobId: string, botId: string, provider: Provider, /*
     await prisma.computerJob.updateMany({ where: { id: jobId, ...(reservation ? { reservationKey: reservation } : {}) }, data: { startFiles: parseFilesList(listed.stdout, new Date()) as unknown as Prisma.InputJsonValue } });
   } catch (error) {
     console.error('[Computer] Could not list the files a job began with:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not list the files a job began with', error);
   }
 }
 
@@ -2227,6 +2241,7 @@ async function restIfUnheld(botId: string, now: Date, exceptJobId?: string): Pro
     }, rowLockWait())
     .catch((error) => {
       console.error('[Computer] A rest could not be recorded, so it was not sent:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] A rest could not be recorded, so it was not sent', error);
       return undefined;
     });
   if (op === null) return false;
@@ -2240,6 +2255,7 @@ async function restIfUnheld(botId: string, now: Date, exceptJobId?: string): Pro
           late.mayLand();
           threw = true;
           console.error('[Computer] Could not rest a machine:', error instanceof Error ? error.message : 'unknown');
+          reportFailure('lib/computer', '[Computer] Could not rest a machine', error);
           return false;
         }
         // The look after the call: the operation is done only once the provider has been read after it
@@ -2261,7 +2277,7 @@ async function restIfUnheld(botId: string, now: Date, exceptJobId?: string): Pro
     // A job started while the machine was resting and its wake may have come before the rest: it is woken again, so it works. Through the same ticketed wake as every start (CodeRabbit on #1036, found on #1040): the ticket is taken from
     // `resting` (a start's wake in flight is waited for, never woken a second time under it, and a stop or sleep of ours that can still land is waited for), readiness is waited for, and only then does the row say `working`. A bare wake
     // here was sent outside the ticket and the power-operation fence, so it could land beside a start's own wake, or under a stop that was recorded after the rest
-    await bringUp(botId, provider, now).catch((error) => console.error('[Computer] Could not wake a machine:', error instanceof Error ? error.message : 'unknown'));
+    await bringUp(botId, provider, now).catch((error) => { console.error('[Computer] Could not wake a machine:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not wake a machine', error); });
   }
   return true;
 }
@@ -2307,7 +2323,7 @@ async function bringUp(botId: string, provider: Provider, now: Date, kept?: { ok
   await bringUpMachine(botId, provider, now, kept, stopWait);
   // The machine answered, by whichever start, hand back or turn woke it: the stretches a return banked while it was stopped start again here (Sentry on #1040: a return left pending whose machine another path woke would leave its jobs
   // without a stretch for good). Only banked jobs are started (see `restartBankedStretches`), so the job whose own start is in this very call is never touched
-  await restartBankedStretches(botId, new Date()).catch((error) => console.error('[Computer] Could not start the stretches banked while a machine was stopped:', error instanceof Error ? error.message : 'unknown'));
+  await restartBankedStretches(botId, new Date()).catch((error) => { console.error('[Computer] Could not start the stretches banked while a machine was stopped:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not start the stretches banked while a machine was stopped', error); });
 }
 
 async function bringUpMachine(botId: string, provider: Provider, now: Date, kept?: { ok: boolean }, stopWait: { ms: number; dead: boolean } = { ms: powerTiming().waitMs, dead: false }): Promise<void> {
@@ -2594,6 +2610,7 @@ async function stopLateStarts(): Promise<void> {
     const said = await withinMs(
       provider.awakeMachinesOnce!(lateStartListMs).catch((error) => {
         console.error('[Computer] The list of machines did not answer, no late start was looked for this pass:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer', '[Computer] The list of machines did not answer, no late start was looked for th…', error);
         return null;
       }),
       lateStartListMs + 1_000,
@@ -3090,6 +3107,7 @@ async function recordJobVisits(job: { id: string; botId: string; startedAt: Date
     await recordVisits(job, provider, row.providerRef, endedAt);
   } catch (error) {
     console.error('[Computer] Could not record where a job’s computer browsed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not record where a job’s computer browsed', error);
   }
 }
 
@@ -3133,6 +3151,7 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
       }
     } catch (error) {
       console.error('[Computer] Could not list the files after a job:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] Could not list the files after a job', error);
     }
     if ((await holders()) > 0) {
       void showOnScreen(botId);
@@ -3140,7 +3159,10 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     }
     const cleaned = await provider.exec(row.providerRef, 'universe-clean', { timeoutMs: 20_000 });
     // A profile that could not be removed stays marked on the machine, and the next start-up removes it before any job can use it
-    if (cleaned.exitCode !== 0 || !/(^|\n)cleaned=1\s*$/.test(cleaned.stdout)) console.error('[Computer] The browser could not be cleared after a job; it is cleared before the next one');
+    if (cleaned.exitCode !== 0 || !/(^|\n)cleaned=1\s*$/.test(cleaned.stdout)) {
+      console.error('[Computer] The browser could not be cleared after a job; it is cleared before the next one');
+      reportFailure('lib/computer', 'The browser could not be cleared after a job');
+    }
     // The clean-up brought a new browser up: its parts are saved again for the fence (it keeps only what the saved list names)
     else {
       await refreshMarkParts(botId, row.providerRef, provider);
@@ -3149,6 +3171,7 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     }
   } catch (error) {
     console.error('[Computer] Could not clear the browser after a job:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not clear the browser after a job', error);
   } finally {
     if (claimedAt) await prisma.brickComputer.updateMany({ where: { botId, cleanClaimedAt: claimedAt }, data: { cleanClaimedAt: null } }).catch(() => undefined);
   }
@@ -3507,11 +3530,11 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   report.ended = true;
   const held = job.status === 'running' || job.status === 'waiting';
   // The job's computer holds no key from here on: a call it makes after this is refused
-  await revokeJobTokens(jobId, now).catch((error) => console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'));
+  await revokeJobTokens(jobId, now).catch((error) => { console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not revoke a job’s keys', error); });
   // A turn the agent was still running is cancelled, so it does not go on working (and spending) for a job that is over
   if (outside && held && job.agentResponseId) await cancelAgentTurn(job.botId, job.agentResponseId);
   // A job that was ever paused may have its sign-ins put away: they go with its ending, whatever the ending
-  if (outside && job.pauses > 0) await dropProfile(job.botId, jobId, now).catch((error) => console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'));
+  if (outside && job.pauses > 0) await dropProfile(job.botId, jobId, now).catch((error) => { console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not drop an ended job’s browser', error); });
 
   // A job that finished well hands over the files it made while its machine is still awake for it (the file card). The time that takes is the machine held for the
   // job, so it is counted with the job's; one that cannot be handed over is only named in the message. It never holds up the end of the job for long: it is limited by time.
@@ -3534,16 +3557,17 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   } catch (error) {
     // The job is over either way: the machine still rests and the line still moves, and the sweep gives the room back
     console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not settle a job’s room', error);
   }
   // A job that ended as a failure still waiting for its give-back to be decided may have been decided while its time was being written (the decision found no event to
   // detach): it is read again NOW, after the event exists, and a given-back job's time is written against nobody (the sweep does the same for one this does not reach)
   if (status === 'failed' && endedBy === null && job.startedAt) {
     const current = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { status: true, endedBy: true } }).catch(() => null);
-    if (current && givenBackJob(current.status, current.endedBy)) await giveBackModelCalls(job.id, job.personId, now).catch((error) => console.error('[Computer] Could not give back a job’s time and model calls:', error instanceof Error ? error.message : 'unknown'));
+    if (current && givenBackJob(current.status, current.endedBy)) await giveBackModelCalls(job.id, job.personId, now).catch((error) => { console.error('[Computer] Could not give back a job’s time and model calls:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not give back a job’s time and model calls', error); });
   }
   // A job that failed on our side takes nothing from the person's month, and neither do the model calls it made, nor the credit they drew (the sweep tries again if this fails)
   if (givenBackJob(status, endedBy)) {
-    await giveBackModelCalls(job.id, job.personId, now).catch((error) => console.error('[Computer] Could not give back a job’s model calls:', error instanceof Error ? error.message : 'unknown'));
+    await giveBackModelCalls(job.id, job.personId, now).catch((error) => { console.error('[Computer] Could not give back a job’s model calls:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not give back a job’s model calls', error); });
   }
 
   // The list taken as THIS job ended is kept on the job, so a later job's list can never be read as this one's; none taken (another job still held the machine) says no files
@@ -3553,12 +3577,12 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     // Where the computer's browser went during the job is read before anything can clear it (the browser is cleared below once no job holds the machine)
     if (outside) await recordJobVisits(job, now);
     // The person's hold on the computer ends with their last job: control goes back to Brick's so the next job can start
-    await releaseIfUnheld(job.botId).catch((error) => console.error('[Computer] Could not release control:', error instanceof Error ? error.message : 'unknown'));
+    await releaseIfUnheld(job.botId).catch((error) => { console.error('[Computer] Could not release control:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not release control', error); });
     // A pause beside a job that was still working left its browser to be emptied once none is left on the machine, and the machine holds every job in line until then: this ending may be the last one, so the wipe is tried now,
     // while the machine is still awake (a job that is still on the machine makes it wait again), before the machine rests and the line moves (round 8, F)
     if (moves) {
       const pending = await pendingParkOf(job.botId).catch(() => null);
-      if (pending) await finishParkOf(job.botId, pending, guard.startNextAt ?? now).catch((error) => console.error('[Computer] Could not finish a paused job’s browser after a job ended:', error instanceof Error ? error.message : 'unknown'));
+      if (pending) await finishParkOf(job.botId, pending, guard.startNextAt ?? now).catch((error) => { console.error('[Computer] Could not finish a paused job’s browser after a job ended:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not finish a paused job’s browser after a job ended', error); });
     }
     if (outside) {
       endFiles = await closeOutIfUnheld(job.botId);
@@ -3568,7 +3592,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     }
   }
   // Everything this ending does is finished: only now may Brick tell the person how it went (its time is in the books, its files are listed)
-  await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
+  await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => { console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not mark an ending closed', error); });
   // The turn passes to the next job in line, except while a Stop is ending everything
   if (moves) await startNext(job.botId, guard.startNextAt ?? now);
 }
@@ -3591,12 +3615,14 @@ async function removeJobInputs(jobId: string, botId: string): Promise<void> {
         if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } }, data: { state: 'removed' } });
       } catch (error) {
         console.error('[Computer] Could not remove the copied files of a job:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer', '[Computer] Could not remove the copied files of a job', error);
       }
     }
     // Whatever an earlier job of this Brick left because its machine could not be reached then: a short time of its own, so the end of this job never waits for a backlog (what is left stays for the next end)
     await sweepLeftoverInputs(botId, provider, row.providerRef, jobId);
   } catch (error) {
     console.error('[Computer] Could not remove the copied files of a job:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not remove the copied files of a job', error);
   }
 }
 
@@ -3657,6 +3683,7 @@ async function handOverJobFiles(job: { id: string; botId: string; personId: stri
     }
   } catch (error) {
     console.error('[Computer] Could not hand over the files of a job:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not hand over the files of a job', error);
     return 0;
   } finally {
     // Not waiting any more, whichever way it ended (its files handed over, given up, or nothing to hand over)
@@ -3732,7 +3759,7 @@ async function recordComputerTime(job: { id: string; botId: string; personId: st
         await lockPool(tx);
         return recordMeterEvent(timeEvent, tx);
       }, { timeout: 15_000, maxWait: 15_000 });
-  await publish().catch((error) => console.error('[Computer] Could not record computer time:', error instanceof Error ? error.message : 'unknown'));
+  await publish().catch((error) => { console.error('[Computer] Could not record computer time:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not record computer time', error); });
   return cost;
 }
 
@@ -3775,7 +3802,7 @@ async function recordMissingComputerTime(now: Date, batch: number, botId?: strin
     const cost = await recordComputerTime(job, job.secondsRun, job.endedAt ?? now, { endedBy: job.endedBy as EndedBy | null, status: job.status }, undefined, job.pricedUntil);
     // Its room is closed at what it ran too, when the end that wrote the time did not get to (a room already closed stays as it closed): so the time is in the
     // books and the room is settled, never one of them only
-    await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now).catch((error) => console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown'));
+    await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now).catch((error) => { console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not settle a job’s room', error); });
   }
   await giveBackMissingModelCalls(batch, botId, now);
 }
@@ -3826,6 +3853,7 @@ async function giveBackMissingModelCalls(batch: number, botId: string | undefine
         await giveBackModelCalls(job.id, job.personId, now);
       } catch (error) {
         console.error('[Computer] Could not give back a failed job’s model calls:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer', '[Computer] Could not give back a failed job’s model calls', error);
       }
     }
     // The window stands on the last job it took (from the start, when it wrapped); with none to take it goes back to the start
@@ -3837,6 +3865,7 @@ async function giveBackMissingModelCalls(batch: number, botId: string | undefine
     }
   } catch (error) {
     console.error('[Computer] Could not look for a failed job’s model calls:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not look for a failed job’s model calls', error);
   }
 }
 
@@ -3861,23 +3890,24 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   let released = 0;
   let started = 0;
   // What the provider keeps up between jobs (the real one builds its image, a step at a time); a failure here never stops the sweep
-  await getComputerProvider()?.maintain().catch((error) => console.error('[Computer] The provider could not be kept up:', error instanceof Error ? error.message : 'unknown'));
+  await getComputerProvider()?.maintain().catch((error) => { console.error('[Computer] The provider could not be kept up:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] The provider could not be kept up', error); });
   // Give-backs that could not be decided yet (Limits, or an outside effect still to be confirmed) are decided again, and an old one is told to Sentry
-  await sweepGiveBackDecisions(now).catch((error) => console.error('[Computer] The give-back decisions could not be decided again:', error instanceof Error ? error.message : 'unknown'));
+  await sweepGiveBackDecisions(now).catch((error) => { console.error('[Computer] The give-back decisions could not be decided again:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] The give-back decisions could not be decided again', error); });
   // Evidence that was stored while a decision was being made is looked at again for every decision it is newer than (the route that stores it does not have to succeed at that)
-  await sweepLateEvidence(now).catch((error) => console.error('[Computer] Late evidence could not be looked at again:', error instanceof Error ? error.message : 'unknown'));
+  await sweepLateEvidence(now).catch((error) => { console.error('[Computer] Late evidence could not be looked at again:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Late evidence could not be looked at again', error); });
   // Refunds of credit a failed job drew are owed until the books acknowledge them: asked again with a growing wait, and an old one is told to Sentry
-  await sweepRefundObligations(now).catch((error) => console.error('[Computer] The refund obligations could not be asked again:', error instanceof Error ? error.message : 'unknown'));
+  await sweepRefundObligations(now).catch((error) => { console.error('[Computer] The refund obligations could not be asked again:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] The refund obligations could not be asked again', error); });
   // The marks of starts whose process died are deleted (they stopped counting long before)
-  await forgetOldStartMarks(now).catch((error) => console.error('[Computer] Old marks of starts could not be deleted:', error instanceof Error ? error.message : 'unknown'));
+  await forgetOldStartMarks(now).catch((error) => { console.error('[Computer] Old marks of starts could not be deleted:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Old marks of starts could not be deleted', error); });
   // A wind-down that is on goes on until every job is over and every machine is stopped and proven so
-  await continueWindDown(now, batch).catch((error) => console.error('[Computer] The wind-down could not go on:', error instanceof Error ? error.message : 'unknown'));
+  await continueWindDown(now, batch).catch((error) => { console.error('[Computer] The wind-down could not go on:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] The wind-down could not go on', error); });
   // A job that asked its person to take over and got no answer within the wait a super admin set ends, so it does not hold the
   // machine and the allowance for nobody. Read each sweep, so a changed setting counts at once, jobs already waiting included. Once the
   // person has taken over the job is theirs and is not ended here.
   // A job whose runner committed to ending it and never sent the finish (it died, or its replacement never ran) is finished first, with what it said, so it is never ended below as one nobody answered
   stopped += await completeFinishIntents(now, batch).catch((error) => {
     console.error('[Computer] Finish intents could not be completed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Finish intents could not be completed', error);
     return 0;
   });
   const { computerWait } = await getBrickLimits();
@@ -3898,10 +3928,11 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
     if (report.ended) stopped++;
   }
   // One reminder, halfway through the wait, for a job that asked its person and has had no answer: said once per wait (a line for Brick to say, so the phone notice that goes with Brick's own messages goes too)
-  await remindWaitingJobs(now, computerWait, batch).catch((error) => console.error('[Computer] Reminders could not be written:', error instanceof Error ? error.message : 'unknown'));
+  await remindWaitingJobs(now, computerWait, batch).catch((error) => { console.error('[Computer] Reminders could not be written:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Reminders could not be written', error); });
   // A job whose cutoff for our own capacity was decided (its keys ended) but that could not be ended then keeps its lease and room through the service token: it is ended here, as ours
   stopped += await endStuckCutoffs(now, batch).catch((error) => {
     console.error('[Computer] Jobs whose cutoff was decided could not be ended:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Jobs whose cutoff was decided could not be ended', error);
     return 0;
   });
   // A job waiting for its person (it asked them to take over, or they did) is not one that went quiet: the worker renews nothing
@@ -4010,7 +4041,7 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   // A machine that was being made when its job died, and never got a reference: nothing was made, so it can be tried again
   await prisma.brickComputer.updateMany({ where: { machine: 'waking', providerRef: null, updatedAt: { lte: new Date(now.getTime() - 5 * 60 * 1000) } }, data: { machine: 'none' } });
   // A change of hands a leader left half done (its lease ran out) is finished, and a computer still held after the person's jobs ended goes back to Brick's
-  await recoverControl(now, batch).catch((error) => console.error('[Computer] Control could not be recovered:', error instanceof Error ? error.message : 'unknown'));
+  await recoverControl(now, batch).catch((error) => { console.error('[Computer] Control could not be recovered:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Control could not be recovered', error); });
   // A machine that works while no job holds it (a stop that broke half way, a start that finished after a turn off) is put to rest
   // A rest that was claimed and never finished (the server stopped half way) is not left claimed: with no job holding it, it goes back to "working" and the next sweep rests it
   const stuck = await prisma.brickComputer.findMany({ where: { machine: 'resting', NOT: { providerRef: null }, restClaimedAt: { lte: new Date(now.getTime() - 5 * 60 * 1000) } }, select: { botId: true, providerRef: true, restClaimedAt: true }, take: 200 });
@@ -4023,7 +4054,7 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
     }
   }
   // Power operations older than a day say nothing more (post-0.5.0 B)
-  await prunePowerOps(now).catch((error) => console.error('[Computer] Old power operations could not be forgotten:', error instanceof Error ? error.message : 'unknown'));
+  await prunePowerOps(now).catch((error) => { console.error('[Computer] Old power operations could not be forgotten:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Old power operations could not be forgotten', error); });
   // A machine that was to be put to sleep and is not proved asleep is stopped again until it is
   const stopping = await prisma.brickComputer.findMany({ where: { machine: 'stopping', NOT: { providerRef: null } }, select: { botId: true, providerRef: true, provider: true }, take: 200 });
   for (const machine of stopping) {
@@ -4034,19 +4065,19 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   const turnHolds = await prisma.brickComputer.findMany({ where: { NOT: { turnUnprovenSince: null } }, select: { botId: true }, take: 200 });
   for (const machine of turnHolds) await settleTurnHold(machine.botId);
   // A wake whose sender died (a redeploy in the middle of it) and a start that reached the provider after its row was stopped leave a machine running that nothing counts (CodeRabbit on #1040): both are looked for here, and never block the rest of the sweep
-  await stopAbandonedWakes().catch((error) => console.error('[Computer] Abandoned wakes could not be looked for:', error instanceof Error ? error.message : 'unknown'));
-  await stopLateStarts().catch((error) => console.error('[Computer] Machines running behind a stopped row could not be looked for:', error instanceof Error ? error.message : 'unknown'));
+  await stopAbandonedWakes().catch((error) => { console.error('[Computer] Abandoned wakes could not be looked for:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Abandoned wakes could not be looked for', error); });
+  await stopLateStarts().catch((error) => { console.error('[Computer] Machines running behind a stopped row could not be looked for:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Machines running behind a stopped row could not be looked for', error); });
   const idle = await prisma.brickComputer.findMany({ where: { machine: 'working', NOT: { providerRef: null }, updatedAt: { lte: new Date(now.getTime() - 2 * 60 * 1000) } }, select: { botId: true }, take: 200 });
   for (const machine of idle) await restIfUnheld(machine.botId, now);
   // A machine a job holds is kept awake while it works
-  await keepWorkingMachinesAwake(now, batch).catch((error) => console.error('[Computer] Keep-awake failed:', error instanceof Error ? error.message : 'unknown'));
+  await keepWorkingMachinesAwake(now, batch).catch((error) => { console.error('[Computer] Keep-awake failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Keep-awake failed', error); });
   // What a job ran whose write to the books failed is written again (same event id, so never twice), and the same for a pause's time
   await recordMissingComputerTime(now, batch);
   await (await import('@/lib/computer-job-controls')).bookMissingPauses(now, batch);
   // A park nobody finished (the server stopped between a pause and putting its sign-ins away) is finished here, BEFORE anything starts below: while it is unfinished the machine carries that job's id and every other
   // job on it stays queued, so finishing it is what lets the line move. A job that carried on whose browser could not be settled is tried again, and wiped once its sign-ins are past the hours they are kept (GPT round 6, finding 7)
-  await finishPendingParks(now, batch).catch((error) => console.error('[Computer] A park left unfinished could not be finished:', error instanceof Error ? error.message : 'unknown'));
-  await recoverResumedBrowsers(now, batch).catch((error) => console.error('[Computer] The browser of a job that carried on could not be settled:', error instanceof Error ? error.message : 'unknown'));
+  await finishPendingParks(now, batch).catch((error) => { console.error('[Computer] A park left unfinished could not be finished:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] A park left unfinished could not be finished', error); });
+  await recoverResumedBrowsers(now, batch).catch((error) => { console.error('[Computer] The browser of a job that carried on could not be settled:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] The browser of a job that carried on could not be settled', error); });
   // Jobs the person's month or a limit paused carry on by themselves once more arrived (one per person per sweep, oldest first), or Brick asks first when something about them changed (piece 3)
   started += await (await import('@/lib/computer-limit-pause')).carryOnPaused(now, batch);
   // One try per Brick: the oldest job in line has the turn. Bricks tried and blocked are skipped by the next page, so a long run of
@@ -4074,10 +4105,10 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   }
   // Cold storage: idle computers are packed away, restores are proved, and a pack-away or return that stopped half way is finished or put back. It
   // talks to the provider for minutes, so the sweep waits a short while at most and it goes on by itself (one step at a time per server)
-  await settleWithin(COLD_WAIT_MS, coldStep(getComputerProvider(), now, await isWindingDown())).catch((error) => console.error('[Computer] Cold storage could not go on:', error instanceof Error ? error.message : 'unknown'));
+  await settleWithin(COLD_WAIT_MS, coldStep(getComputerProvider(), now, await isWindingDown())).catch((error) => { console.error('[Computer] Cold storage could not go on:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Cold storage could not go on', error); });
   // Last, because it talks to the provider and what is above cannot wait for that: once a day, our books against the provider's bill for the
   // day before (it only reads and reports; a bill that cannot be read is tried again later). The sweep waits for it a short while at most.
-  await settleWithin(reconcileWaitMs, reconcileComputers(now)).catch((error) => console.error('[Computer] The daily check of the books could not be made:', error instanceof Error ? error.message : 'unknown'));
+  await settleWithin(reconcileWaitMs, reconcileComputers(now)).catch((error) => { console.error('[Computer] The daily check of the books could not be made:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] The daily check of the books could not be made', error); });
   return { stopped, released, started };
 }
 
@@ -4138,7 +4169,7 @@ export async function startWindDown(by: string, now: Date = new Date()): Promise
     await prisma.appSetting.upsert({ where: { key: WIND_DOWN_KEY }, create: { key: WIND_DOWN_KEY, value }, update: { value } });
     console.warn('[Computer] A wind-down was started by', by);
   }
-  await continueWindDown(now, SWEEP_BATCH).catch((error) => console.error('[Computer] The wind-down could not go on:', error instanceof Error ? error.message : 'unknown'));
+  await continueWindDown(now, SWEEP_BATCH).catch((error) => { console.error('[Computer] The wind-down could not go on:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] The wind-down could not go on', error); });
   return windDownStatus();
 }
 
@@ -4198,6 +4229,7 @@ async function windDownBrick(botId: string, now: Date): Promise<void> {
     await stopMachine(botId, ref, provider, [...BILLED_MACHINES, 'resting']);
   } catch (error) {
     console.error('[Computer] A Brick could not be wound down yet:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] A Brick could not be wound down yet', error);
   }
 }
 
@@ -4270,7 +4302,7 @@ async function cancelAgentTurn(botId: string, responseId: string): Promise<void>
   const row = await prisma.brickComputer.findUnique({ where: { botId } });
   const provider = providerFor(row);
   if (!row?.providerRef || !provider) return;
-  await provider.cancelTurn(row.providerRef, responseId).catch((error) => console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown'));
+  await provider.cancelTurn(row.providerRef, responseId).catch((error) => { console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not cancel a turn', error); });
 }
 
 /** What the fence's check prints when nothing the agent started is left running. The fence is sent by Orbit with every call (lib/computer-fence-script.ts) together with the mark Orbit holds. */
@@ -4313,7 +4345,7 @@ async function fenceMachineHeld(botId: string, stillLeader: StillLeader | undefi
     const turns = await prisma.computerJob.findMany({ where: { botId, status: { in: ['running', 'waiting'] }, NOT: { agentResponseId: null } }, select: { id: true, agentResponseId: true } });
     for (const turn of turns) {
       if (stillLeader && !(await stillLeader())) return 'lost';
-      if (turn.agentResponseId) await provider.cancelTurn(ref, turn.agentResponseId).catch((error) => console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown'));
+      if (turn.agentResponseId) await provider.cancelTurn(ref, turn.agentResponseId).catch((error) => { console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not cancel a turn', error); });
       await prisma.computerJob.updateMany({ where: { id: turn.id, agentResponseId: turn.agentResponseId }, data: { agentResponseId: null } });
     }
     // The mark is Orbit's own (never read back from the computer, where the agent could have rewritten it). A computer row with none (a machine made ready before marks
@@ -4341,6 +4373,7 @@ async function fenceMachineHeld(botId: string, stillLeader: StillLeader | undefi
         left = FENCE_LEFT.test(check.stdout);
       } catch (error) {
         console.error('[Computer] The fence did not run:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer', '[Computer] The fence did not run', error);
       }
     }
     // A leader whose lease was taken over while it ran does not stop a machine the new leader (or the person, once it was proved) now has
@@ -4349,10 +4382,12 @@ async function fenceMachineHeld(botId: string, stillLeader: StillLeader | undefi
     // Not proved: the machine is stopped so nothing can act behind the person's back. Its files stay, and the next job wakes it. The leadership is
     // looked at again under the lock on the computer's row, together with the stop (a leader that stalls here cannot stop it after the hand-over)
     console.error('[Computer] The take-over fence could not be proved: the machine is stopped');
+    reportFailure('lib/computer', 'The take-over fence could not be proved');
     if (!(await stopMachineWhileLeader(botId, ref, provider, stillLeader))) return 'lost';
     return 'failed';
   } catch (error) {
     console.error('[Computer] The fence failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] The fence failed', error);
     return 'failed';
   }
 }
@@ -4386,6 +4421,7 @@ async function keepWorkingMachinesAwake(now: Date, batch: number): Promise<numbe
       sent++;
     } catch (error) {
       console.error('[Computer] Could not keep a machine awake:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] Could not keep a machine awake', error);
       // Tried again by the next sweep rather than five minutes from now
       await prisma.brickComputer.updateMany({ where: { botId: machine.botId, keptAwakeAt: now }, data: { keptAwakeAt: machine.keptAwakeAt } });
     }
@@ -4495,6 +4531,7 @@ export async function settleTurnHold(botId: string, exceptJobId?: string): Promi
     return true;
   } catch (error) {
     console.error('[Computer] Could not settle a machine’s turn hold:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer', '[Computer] Could not settle a machine’s turn hold', error);
     return false;
   }
 }
@@ -4735,6 +4772,7 @@ export async function wakeIfStopped(botId: string, /** How long to wait for a st
       // sender's only when the caller asks); one that outlasts the wait keeps the jobs banked and the return pending, and once nothing can land the machine is looked at again (a stop that landed leaves it stopped, and it is woken below)
       if ((await waitForPowerOps(row.providerRef, Date.now() + stopWait.ms, stopWait.dead)) === 'open') {
         console.error('[Computer] Banked jobs were not restarted, because a stop of ours may still land on their machine; they stay banked');
+        reportFailure('lib/computer', 'Banked jobs were not restarted');
         return 'pending';
       }
       row = await prisma.brickComputer.findUnique({ where: { botId } });
@@ -4760,6 +4798,7 @@ export async function wakeIfStopped(botId: string, /** How long to wait for a st
     // (the transition's lease is let go, so the sweep and the next request ask again) and the jobs stay as they are, banked
     if (error instanceof StopInFlight) {
       console.error('[Computer] A machine was not woken after a hand back, because a stop of ours may still land; the return stays pending');
+      reportFailure('lib/computer', '[Computer] A machine was not woken after a hand back, because a stop of ours ma…', error);
       return 'pending';
     }
     // A machine that was not stopped (another start is waking it, it rests, or it is broken) and could not be brought up now is no reason to end the jobs on it or to write over a wake that another start owns (Opus on #1040, N6): the banked
@@ -5179,6 +5218,7 @@ export async function recoverControl(now: Date = new Date(), batch: number = SWE
         if ((await handBackWhenScreenGone(botId, now)) === 'back') finished++;
       } catch (error) {
         console.error('[Computer] Could not hand back a computer whose screen is gone:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer', '[Computer] Could not hand back a computer whose screen is gone', error);
       }
       continue;
     }
@@ -5196,6 +5236,7 @@ export async function recoverControl(now: Date = new Date(), batch: number = SWE
       finished++;
     } catch (error) {
       console.error('[Computer] Could not finish a change of hands:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] Could not finish a change of hands', error);
     }
   }
   return finished;
@@ -5380,7 +5421,7 @@ export async function settleEffectAs(jobId: string, key: string, state: 'done' |
   if (done.superseded) return { ok: false, superseded: true };
   if (done.count > 0) {
     // A give-back that was held for this effect is decided now
-    await noteEffectSettled(jobId).catch((error) => console.error('[Computer] Could not note a settled effect:', error instanceof Error ? error.message : 'unknown'));
+    await noteEffectSettled(jobId).catch((error) => { console.error('[Computer] Could not note a settled effect:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not note a settled effect', error); });
   }
   return { ok: done.count > 0, superseded: false };
 }
@@ -5664,6 +5705,7 @@ export async function completeFinishIntents(now: Date, batch: number): Promise<n
       if (await completeIntent(intent, intent.createdAt, now)) finished += 1;
     } catch (error) {
       console.error('[Computer] Could not complete a finish the runner committed to:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/computer', '[Computer] Could not complete a finish the runner committed to', error);
     }
   }
   return finished;
@@ -5678,7 +5720,7 @@ export async function computerTimeInBooks(botId: string, now: Date = new Date())
   // A job still queued, running or waiting (the delete could not end it: that step never throws) is ended first, and the Brick waits until none is
   // left: a job that is deleted with the Brick before its time is written is time the books never had
   const active = await prisma.computerJob.findMany({ where: { botId, status: { in: ['queued', 'running', 'waiting'] } }, select: { id: true } });
-  for (const job of active) await endJob(job.id, 'stopped', 'deleted', now, false, undefined, false).catch((error) => console.error('[Computer] Could not end a job of a Brick being purged:', error instanceof Error ? error.message : 'unknown'));
+  for (const job of active) await endJob(job.id, 'stopped', 'deleted', now, false, undefined, false).catch((error) => { console.error('[Computer] Could not end a job of a Brick being purged:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not end a job of a Brick being purged', error); });
   if (active.length > 0 && (await prisma.computerJob.count({ where: { botId, status: { in: ['queued', 'running', 'waiting'] } } })) > 0) return false;
   await recordMissingComputerTime(now, SWEEP_BATCH, botId);
   // Read when called: lib/computer-job-controls builds on this module
@@ -5693,7 +5735,7 @@ export async function computerTimeInBooks(botId: string, now: Date = new Date())
   // A give-back still waiting for a decision is decided now (its jobs and fault rows go with the Brick), and never becomes a final charge
   if (!(await decidePendingForPurge(botId, now))) return false;
   // The refunds owed for this Brick's failed jobs are written first (only what is written outlives the jobs)
-  await recordRefundObligationsForBrick(botId).catch((error) => console.error('[Computer] Could not keep the refunds a Brick’s jobs owe:', error instanceof Error ? error.message : 'unknown'));
+  await recordRefundObligationsForBrick(botId).catch((error) => { console.error('[Computer] Could not keep the refunds a Brick’s jobs owe:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not keep the refunds a Brick’s jobs owe', error); });
   // A failed job's model calls that are still written against the person (or credit it drew that has not gone back) are not in the books as given back yet (the give-back above never throws, so
   // a write that failed shows here). Once the jobs are gone nothing can find those calls to give them back, so the Brick waits for the next sweep
   const owed = await prisma.$queryRaw<Array<{ n: bigint }>>(Prisma.sql`
