@@ -238,12 +238,12 @@ const SHORT: Record<PermissionKey, string> = {
   REACH_UNIVERSE: 'reach the universe',
   MODERATE_CALLS: 'moderate calls',
   MODERATE_AREA_CHATS: 'moderate area chats',
-  MANAGE_BOTS: 'manage bots',
-  CHAT_BOTS_NEARBY: 'chat with bots nearby',
-  DM_BOTS: 'DM bots',
-  SUMMON_BOTS: 'summon bots',
-  BOTS_CHANGE_THINGS: 'have bots change things',
-  BOTS_DELETE_OR_SEND: 'have bots delete or send',
+  MANAGE_BOTS: 'manage Bricks',
+  CHAT_BOTS_NEARBY: 'chat with Bricks nearby',
+  DM_BOTS: 'DM Bricks',
+  SUMMON_BOTS: 'summon Bricks',
+  BOTS_CHANGE_THINGS: 'create and edit in Apps',
+  BOTS_DELETE_OR_SEND: 'delete and send in Apps',
   ADMINISTRATOR: 'administrator',
 };
 

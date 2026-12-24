@@ -584,7 +584,7 @@ run('using a key app, in a real database', () => {
     expect(notices.length).toBeGreaterThan(0);
     expect(notices[0].badge).toBe('Key stopped working');
     expect(notices[0].body).toContain('Replace key');
-    expect(`${notices[0].title} ${notices[0].body}`).not.toMatch(/API|bot['’]s|MCP/);
+    expect(`${notices[0].title} ${notices[0].body}`).not.toMatch(/API|(bot|Brick)['’]s|MCP/);
     // A call that works again clears it
     mockSend.current = () => ({ status: 200 });
     expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(200);
