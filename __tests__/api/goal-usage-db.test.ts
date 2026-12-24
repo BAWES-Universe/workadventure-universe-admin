@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
 import { goalUsage } from '@/lib/goal-usage';
-import { goalsRoom } from '@/lib/brick-items';
+import { claimWork, goalsRoom } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { memberUsage } from '@/lib/meter-usage';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
@@ -58,7 +58,7 @@ run('goals and tasks on the Usage page', () => {
   afterAll(async () => {
     const bots = await prisma.bot.findMany({ where: { ownerId: { in: people } }, select: { id: true } });
     await prisma.botsAiUsage.deleteMany({ where: { botId: { in: bots.map((bot) => bot.id) } } });
-    await prisma.botsAiProvider.deleteMany({ where: { providerId: provider } });
+    await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [provider, `own-${tag}`, `pinned-${tag}`] } } });
     await prisma.replyWindow.deleteMany({ where: { key: { in: people.map((id) => `ua:person:${id}`) } } });
     await prisma.user.deleteMany({ where: { id: { in: people } } });
     await prisma.$disconnect();
@@ -113,11 +113,52 @@ run('goals and tasks on the Usage page', () => {
   it('counts nothing of a Brick on the person’s own key, and names it', async () => {
     const noor = await person('noor');
     await openWindow(noor);
-    await prisma.bot.update({ where: { id: noor.brickId }, data: { aiProviderRef: `key:${tag}` } });
+    await prisma.botsAiProvider.create({ data: { providerId: `own-${tag}`, name: `Own ${tag}`, type: 'openai', enabled: true, model: 'own-model', ownerId: noor.id } });
+    await prisma.bot.update({ where: { id: noor.brickId }, data: { aiProviderRef: `own-${tag}` } });
     await item(noor, { heldSince: new Date() });
     await replies(noor, total, { keyOwnerId: noor.id });
     const now = await goalUsage(noor.id);
     expect(now).toMatchObject({ state: 'ok', waiting: [], split: { chat: 0, tasks: 0, inFlight: 0 }, ownKeyBricks: [{ id: noor.brickId, name: noor.brickName }] });
+  });
+
+  it('does not call a server key the person’s own', async () => {
+    const mona = await person('mona');
+    await prisma.botsAiProvider.create({ data: { providerId: `pinned-${tag}`, name: `Pinned ${tag}`, type: 'openai', enabled: true, model: 'pinned-model' } });
+    await prisma.bot.update({ where: { id: mona.brickId }, data: { aiProviderRef: `pinned-${tag}` } });
+    expect((await goalUsage(mona.id)).ownKeyBricks).toEqual([]);
+  });
+
+  it('does not show a run whose time is over as running, or hold a place for it', async () => {
+    const sami = await person('sami');
+    await openWindow(sami);
+    const stuck = await item(sami);
+    await ran(stuck.id, { state: 'claimed', leaseUntil: new Date(Date.now() - 1000) });
+    const now = await goalUsage(sami.id);
+    expect(now.split.inFlight).toBe(0);
+    expect(now.runs).toEqual([]);
+  });
+
+  it('gives the later time when the share and the day’s runs are both used up', async () => {
+    const huda = await person('huda');
+    await openWindow(huda);
+    const { runsPerDay } = await getBrickLimits();
+    const done = await item(huda, { heldSince: new Date() });
+    const recent = new Date(Date.now() - 60_000);
+    let last = '';
+    for (let n = 0; n < runsPerDay; n += 1) last = (await ran(done.id, { claimedAt: recent })).id;
+    await replies(huda, share, { channel: 'task', brickRunId: last });
+    const now = await goalUsage(huda.id);
+    expect(now.waiting.map((one) => one.eligibleAt)).toEqual([new Date(recent.getTime() + 24 * 60 * 60_000).toISOString()]);
+  });
+
+  it('puts the figures of the card on a held notice', async () => {
+    const rami = await person('rami');
+    await openWindow(rami);
+    const due = await item(rami, { nextDueAt: new Date(Date.now() - 60_000) });
+    await replies(rami, share, { channel: 'task' });
+    await replies(rami, 2);
+    const { held } = await claimWork(new Date(), 500);
+    expect(held.find((one) => one.itemId === due.id)?.facts).toEqual({ reason: 'share_full', used: share, share, held: 0, chatLeft: total - share - 2 });
   });
 
   it('holds a place for a run that is still going, and shows it', async () => {

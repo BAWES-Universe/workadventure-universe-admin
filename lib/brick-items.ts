@@ -6,6 +6,7 @@ import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { endTaskCards } from '@/lib/bot-actions';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { runningExtra } from '@/lib/meter-grants';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { windowStart } from '@/lib/reply-limits';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
 import { checkpointsOf, historyOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
@@ -810,6 +811,31 @@ export interface HeldNotice {
   resumesAt: string;
   /** Names this wait (when it began): the confirm carries it, so a late confirm from an earlier wait marks nothing. */
   waitId: string;
+  /** The figures the card in chat shows (universe-ux #71). Left out when they can't be read: the notice still goes. */
+  facts?: HeldFacts;
+}
+
+export interface HeldFacts {
+  reason: GoalsHold;
+  /** AI steps goals and tasks used of their share, and the places runs going now still hold. */
+  used: number;
+  share: number;
+  held: number;
+  /** Universe AI replies the person still has for chat in this window. */
+  chatLeft: number;
+}
+
+/** What a held notice says in figures, from the same calculation that holds the run; undefined when nothing holds now or it can't be read. */
+async function heldFacts(ownerId: string, now: Date): Promise<HeldFacts | undefined> {
+  try {
+    const [standing, { signedIn }, extra] = await Promise.all([goalsStanding(ownerId, now), getUniverseAiReplyLimits(), runningExtra(ownerId, now)]);
+    if (!standing.hold) return undefined;
+    const perWindow = (await repliesPerWindowFor(ownerId, signedIn, now)) * (extra?.multiplier ?? 1);
+    return { reason: standing.hold, used: standing.tasks, share: standing.share, held: standing.inFlight, chatLeft: Math.max(0, perWindow - standing.chat - standing.tasks) };
+  } catch (error) {
+    console.error('[BrickItems] Could not read the figures of a held notice:', error instanceof Error ? error.message : 'unknown');
+    return undefined;
+  }
 }
 
 /**
@@ -1283,6 +1309,13 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
     } catch (error) {
       console.error('[BrickItems] Could not hand a held notice out again:', error instanceof Error ? error.message : 'unknown');
     }
+  }
+
+  // Each card's figures, read after every transaction is over so nothing waits for a connection inside one
+  for (const notice of held) {
+    const item = await prisma.brickItem.findUnique({ where: { id: notice.itemId }, select: { ownerId: true } }).catch(() => null);
+    const facts = item?.ownerId ? await heldFacts(item.ownerId, now) : undefined;
+    if (facts) notice.facts = facts;
   }
 
   // A failure notice handed out and never confirmed is handed out again once the retry interval is over. Only the ones this call made up
