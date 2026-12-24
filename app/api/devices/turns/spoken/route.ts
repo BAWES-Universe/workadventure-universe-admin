@@ -6,7 +6,8 @@ import { requireServiceToken } from '@/lib/service-tokens';
 export const runtime = 'nodejs';
 
 /**
- * POST { turnId, seconds, payer } → { recorded }. What a turn's sound took, into the books once.
+ * POST { turnId, claim, seconds, payer } → { recorded }. What a turn's sound took, into the books once; 0 also takes the
+ * claim back.
  *
  * Auth: service token only.
  */
@@ -17,8 +18,8 @@ export async function POST(request: NextRequest) {
     return answer({ error: 'Unauthorized' }, 401);
   }
   try {
-    const body = (await request.json().catch(() => null)) as { turnId?: unknown; seconds?: unknown; payer?: unknown } | null;
-    return answer({ recorded: await recordSpoken({ turnId: body?.turnId, seconds: body?.seconds, payer: body?.payer }) });
+    const body = (await request.json().catch(() => null)) as { turnId?: unknown; claim?: unknown; seconds?: unknown; payer?: unknown } | null;
+    return answer({ recorded: await recordSpoken({ turnId: body?.turnId, claim: body?.claim, seconds: body?.seconds, payer: body?.payer }) });
   } catch (error) {
     return failed('turn spoken', error);
   }

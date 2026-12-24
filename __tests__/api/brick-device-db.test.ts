@@ -22,6 +22,8 @@ import { reserveVoiceNote } from '@/lib/voice-note-turns';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+// Reserving a voice note opens the hearing key, and the database job sets no key of its own
+process.env.ENCRYPTION_KEY ||= '0'.repeat(64);
 
 const tag = randomUUID().slice(0, 8);
 const people: string[] = [];
@@ -452,7 +454,9 @@ run('linking a device to a person’s Bricks, in a real database', () => {
   describe('a spoken turn (checks C, E and G)', () => {
     const spoken = () => `dev:${randomBytes(16).toString('base64url')}`;
     const hashOf = (sound: string) => digestOf(sound);
-    const claim = (turnId: string) => claimSpeech(turnId, 20, 'universe-ai');
+    const CLAIM = 'claim-of-this-bot-server';
+    const claim = (turnId: string, name = CLAIM) => claimSpeech({ turnId, claim: name, seconds: 20, payer: 'universe-ai' });
+    const spokenAs = (input: { turnId: string; seconds: number; payer: string }, name = CLAIM) => recordSpoken({ ...input, claim: name });
     const ask = (token: string, seat: string, turn: string, over: { contentHash?: string; seconds?: number } = {}, now?: Date) =>
       startTurn({ token, seat, turn, contentHash: over.contentHash ?? hashOf('sound'), seconds: over.seconds ?? 4 }, now);
 
@@ -493,22 +497,28 @@ run('linking a device to a person’s Bricks, in a real database', () => {
 
       await prisma.voiceReplyUse.create({ data: { botId: own, turnId, personKey: `person:${owner.id}`, seconds: 60 } });
       // Nothing was claimed yet, so there is nothing to put in the books
-      expect(await recordSpoken({ turnId, seconds: 3, payer: 'universe-ai' })).toBe(false);
-      expect((await Promise.all([claim(turnId), claim(turnId)])).sort()).toEqual([false, true]);
-      expect(await claim(turnId)).toBe(false);
+      expect(await spokenAs({ turnId, seconds: 3, payer: 'universe-ai' })).toBe(false);
+      expect((await Promise.all([claim(turnId), claim(turnId, 'another-bot-server-claim')])).sort()).toEqual([false, true]);
+      const winner = (await prisma.brickDeviceTurn.findFirstOrThrow({ where: { deviceId } })).speechClaim as string;
+      const loser = winner === CLAIM ? 'another-bot-server-claim' : CLAIM;
+      // Its answer lost, the same claim is asked again and is still yes; any other is no
+      expect(await claim(turnId, winner)).toBe(true);
+      expect(await claim(turnId, loser)).toBe(false);
+      expect(await spokenAs({ turnId, seconds: 0, payer: 'universe-ai' }, loser)).toBe(false);
 
       await disconnectDevice(owner.id, deviceId);
       expect(await turnStillOn(turnId)).toBe(false);
       // The sound was made all the same: it is counted, once, and the hold it kept ends
-      expect(await recordSpoken({ turnId, seconds: 3, payer: 'universe-ai' })).toBe(true);
-      expect(await recordSpoken({ turnId, seconds: 3, payer: 'universe-ai' })).toBe(true);
+      expect(await spokenAs({ turnId, seconds: 3, payer: 'universe-ai' }, winner)).toBe(true);
+      expect(await spokenAs({ turnId, seconds: 3, payer: 'universe-ai' }, winner)).toBe(true);
+      expect(await claim(turnId, winner)).toBe(false);
       const events = await prisma.meterEvent.findMany({ where: { botId: own, kind: 'speech' } });
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({ personId: owner.id, payerKind: 'universe', unit: 'second', basis: 'unknown' });
       expect(Number(events[0].quantity)).toBe(3);
       expect((await prisma.voiceReplyUse.findFirstOrThrow({ where: { botId: own, turnId } })).seconds).toBe(0);
-      expect(await recordSpoken({ turnId, seconds: 601, payer: 'universe-ai' })).toBe(false);
-      expect(await recordSpoken({ turnId, seconds: 3, payer: 'nobody' })).toBe(false);
+      expect(await spokenAs({ turnId, seconds: 601, payer: 'universe-ai' })).toBe(false);
+      expect(await spokenAs({ turnId, seconds: 3, payer: 'nobody' })).toBe(false);
     });
 
     it('a link made without being told it can talk cannot, until it is linked again', async () => {
@@ -540,8 +550,9 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       const turn = spoken();
       await ticketFor(token, seat, turn);
       const turnId = turnIdOf(deviceId, seat, turn);
-      expect(await claimSpeech(turnId, 0, 'universe-ai')).toBe(false);
-      expect(await claimSpeech(turnId, 20, 'nobody')).toBe(false);
+      expect(await claimSpeech({ turnId, claim: CLAIM, seconds: 0, payer: 'universe-ai' })).toBe(false);
+      expect(await claimSpeech({ turnId, claim: CLAIM, seconds: 20, payer: 'nobody' })).toBe(false);
+      expect(await claim(turnId, 'short')).toBe(false);
       expect(await claim(turnId)).toBe(true);
       // The Brick goes: the count does not go with it
       await prisma.bot.delete({ where: { id: own } });
@@ -567,9 +578,43 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       await ticketFor(token, seat, turn);
       const turnId = turnIdOf(deviceId, seat, turn);
       expect(await claim(turnId)).toBe(true);
-      expect(await recordSpoken({ turnId, seconds: 0, payer: 'universe-ai' })).toBe(true);
+      expect(await spokenAs({ turnId, seconds: 0, payer: 'universe-ai' })).toBe(true);
       await tidyDeviceRows(new Date(Date.now() + 61 * 60_000));
       expect(await prisma.meterEvent.count({ where: { personId: owner.id, kind: 'speech' } })).toBe(0);
+    });
+
+    it('a claim taken back before it arrives is spent, and nothing is ever booked for it', async () => {
+      const { owner, deviceId, seat, token } = await talking('hadi');
+      const turn = spoken();
+      await ticketFor(token, seat, turn);
+      const turnId = turnIdOf(deviceId, seat, turn);
+      expect(await spokenAs({ turnId, seconds: 3, payer: 'universe-ai' })).toBe(false);
+      expect(await spokenAs({ turnId, seconds: 0, payer: 'universe-ai' })).toBe(true);
+      expect(await claim(turnId)).toBe(false);
+      await tidyDeviceRows(new Date(Date.now() + 61 * 60_000));
+      expect(await prisma.meterEvent.count({ where: { personId: owner.id, kind: 'speech' } })).toBe(0);
+    });
+
+    it('an account that goes keeps its claimed seconds in the total, under nobody’s name', async () => {
+      const { owner, own, deviceId, seat, token } = await talking('iman');
+      const turn = spoken();
+      await ticketFor(token, seat, turn);
+      expect(await claim(turnIdOf(deviceId, seat, turn))).toBe(true);
+      await prisma.bot.delete({ where: { id: own } });
+      await prisma.user.delete({ where: { id: owner.id } });
+      expect(await prisma.brickDevice.count({ where: { id: deviceId } })).toBe(0);
+
+      await tidyDeviceRows(new Date(Date.now() + 61 * 60_000));
+      const events = await prisma.meterEvent.findMany({ where: { botId: own, kind: 'speech' } });
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ personId: null, personKey: 'unknown', payerKind: 'universe' });
+      expect(Number(events[0].quantity)).toBe(20);
+    });
+
+    it('disconnecting takes the yes to talking with it, so an older server cannot bring it back', async () => {
+      const { owner, deviceId } = await talking('jude');
+      await disconnectDevice(owner.id, deviceId);
+      expect((await prisma.brickDevice.findUniqueOrThrow({ where: { id: deviceId } })).speechVersion).toBe(0);
     });
 
     it('one ticket for one turn, used once, naming the person only to the bot server', async () => {

@@ -5477,7 +5477,6 @@ model BrickDevice {
   seats  BrickDeviceSeat[]
   tokens BrickDeviceToken[]
   events BrickDeviceEvent[]
-  turns  BrickDeviceTurn[]
 
   @@index([ownerId])
   @@map("brick_devices")
@@ -5547,7 +5546,9 @@ model BrickDeviceToken {
 // No words and no sound. Rows are deleted an hour after the turn began.
 model BrickDeviceTurn {
   id              String    @id @default(uuid())
+  // No relations: a turn whose sound is not in the books yet outlives its Brick, device and account
   deviceId        String    @map("device_id")
+  ownerId         String    @map("owner_id")
   // The board's own name for the turn, "dev:<random>"
   turn            String    @db.VarChar(64)
   seatId          String    @map("seat_id") @db.VarChar(64)
@@ -5562,12 +5563,12 @@ model BrickDeviceTurn {
   // Set the one time this turn's answer is made into sound, with the longest it may take and whose key makes it, and what
   // that sound took once it is in the books. Never taken away while it is not in the books
   speechAt         DateTime? @map("speech_at")
+  // The bot server's name for that claim: only it may ask again, say what was made, or take it back
+  speechClaim      String?   @map("speech_claim") @db.VarChar(64)
   speechMaxSeconds Int?      @map("speech_max_seconds")
   speechPayer      String?   @map("speech_payer") @db.VarChar(12)
   spokenSeconds    Int?      @map("spoken_seconds")
   createdAt       DateTime  @default(now()) @map("created_at")
-
-  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
 
   @@unique([deviceId, turn])
   @@index([createdAt])

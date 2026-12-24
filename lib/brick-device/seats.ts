@@ -45,7 +45,7 @@ export async function lockDevice(tx: Db, deviceId: string): Promise<void> {
  */
 export async function endDevice(tx: Db, deviceId: string, byUserId: string, kind: 'disconnected' | 'copied', now: Date): Promise<number> {
   await tx.brickDeviceSeat.deleteMany({ where: { deviceId } });
-  const { linkNumber } = await tx.brickDevice.update({ where: { id: deviceId }, data: { revokedAt: now, linkNumber: { increment: 1 } }, select: { linkNumber: true } });
+  const { linkNumber } = await tx.brickDevice.update({ where: { id: deviceId }, data: { revokedAt: now, speechVersion: 0, linkNumber: { increment: 1 } }, select: { linkNumber: true } });
   await tx.brickDeviceToken.updateMany({ where: { deviceId, revokedAt: null }, data: { revokedAt: now } });
   await tx.brickDeviceEvent.create({ data: { deviceId, kind, byUserId, at: now } });
   return linkNumber;

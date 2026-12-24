@@ -8,7 +8,6 @@ import { withinLimits } from './limits';
 import { holdOwnBricks, lockDevice, seatsOf, type SeatView } from './seats';
 import { tellLinked } from './told';
 import { mintToken, takeChallenge } from './tokens';
-import { settleSpeech } from './turns';
 import { FIRMWARE_MAX, MAX_WRONG_TRIES, MODEL_MAX, PAIRING_LIFE_MS, POLL_SECONDS } from './values';
 
 /**
@@ -169,8 +168,6 @@ export async function confirmPairing(
 
   const ownerId = pairing.claimedById;
   if (!ownerId) return deviceRefused;
-  // Another person's ended record of this key is removed below with its turns: sound still to be counted is counted first
-  await settleSpeech({ device: { publicKey: pairing.publicKey, ownerId: { not: ownerId }, revokedAt: { not: null } } }, now);
   const done = await prisma.$transaction(async (tx) => {
     // The Bricks first, then the key and the pairing: the order a Brick delete takes them in
     const owned = await holdOwnBricks(tx, ownerId, pairing.botIds);

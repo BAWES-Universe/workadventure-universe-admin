@@ -92,8 +92,8 @@ device and the seat in front of it, so the turn is one turn however often it is 
 | `POST /api/devices/gateway/turn-live`  | gateway    | `{ token, turn }`                             | `{ live }`                                          |
 | `POST /api/devices/turns/redeem`       | bot server | `{ ticket }`                                  | person, Brick, device, turn id, content hash, seconds, default voice |
 | `POST /api/devices/turns/live`         | bot server | `{ turnId }`                                  | `{ live }`                                          |
-| `POST /api/devices/turns/speak`        | bot server | `{ turnId, seconds, payer }`                  | `{ speak }`                                         |
-| `POST /api/devices/turns/spoken`       | bot server | `{ turnId, seconds, payer }`                  | `{ recorded }`                                      |
+| `POST /api/devices/turns/speak`        | bot server | `{ turnId, claim, seconds, payer }`           | `{ speak }`                                         |
+| `POST /api/devices/turns/spoken`       | bot server | `{ turnId, claim, seconds, payer }`           | `{ recorded }`                                      |
 
 - `contentHash` is the lowercase hex SHA-256 of the recording. `reason` is `no-brick`, `too-long` or `failed` (this turn
   id was used for other sound).
@@ -104,8 +104,9 @@ device and the seat in front of it, so the turn is one turn however often it is 
 - The bot server asks `live` before every step that costs something or leaves something behind, so a disconnect stops
   the work and not only what reaches the board.
 - `speak` is yes once for a turn, so its sound is made once, also across a bot server restart. It carries the longest
-  the sound may take and whose key makes it. `spoken` puts the seconds in the books once (0 puts nothing there) and ends
-  the hold the voice reply kept on the month's speech. A claim that is never reported stays counted against the month
+  the sound may take and whose key makes it, under a random `claim` of the bot server's: when the answer is lost it asks
+  again with the same one. `spoken` puts the seconds in the books once and ends the hold the voice reply kept on the
+  month's speech; 0 puts nothing there and takes the claim back, also before the claim itself has arrived. A claim that is never reported stays counted against the month
   and is put in the books at that longest.
 - A link can talk only when its owner approved it on the screen that says so (`speech` in the approval). A link made
   before that is disconnected and linked again to talk.

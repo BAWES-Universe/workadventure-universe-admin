@@ -68,7 +68,7 @@ export async function speechReserved(tx: Tx, input: { personKey: string | null; 
     held(replies),
     personKey ? held({ ...replies, personKey }) : 0,
     tx.brickDeviceTurn.aggregate({ _sum: { speechMaxSeconds: true }, where: unreported }),
-    ownerId ? tx.brickDeviceTurn.aggregate({ _sum: { speechMaxSeconds: true }, where: { ...unreported, device: { ownerId } } }) : null,
+    ownerId ? tx.brickDeviceTurn.aggregate({ _sum: { speechMaxSeconds: true }, where: { ...unreported, ownerId } }) : null,
   ]);
   return {
     all: (allNotes._sum.seconds ?? 0) + allReplies + (allDevice._sum.speechMaxSeconds ?? 0),
