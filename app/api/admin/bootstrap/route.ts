@@ -37,7 +37,7 @@ export async function GET(request: NextRequest) {
   ] = await Promise.all([
     prisma.user.findUnique({
       where: { id: session.userId },
-      select: { id: true, uuid: true, email: true, name: true, sessionsEndedAt: true, accountDeletion: { select: { userId: true } } },
+      select: { id: true, uuid: true, email: true, name: true, sessionsEndedAt: true, accountDeletion: { select: { dueAt: true } } },
     }),
     prisma.universe.count({ where: notSystemUniverse(hidden) }),
     prisma.world.count({ where: notSystemWorld(hidden) }),
@@ -64,7 +64,13 @@ export async function GET(request: NextRequest) {
   if (!user) return NextResponse.json({ error: 'User not found' }, { status: 404 });
   const { sessionsEndedAt, accountDeletion, ...account } = user;
   // Asked to be deleted (Orbit #509): nothing of the shell is for them until they keep the account
-  if (sessionClosed(session, { sessionsEndedAt, accountDeletion })) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
+  if (sessionClosed(session, { sessionsEndedAt, accountDeletion })) {
+    // Signed in again since asking: the shell shows "Keep my account" and nothing else, rather than sending them to sign in
+    if (accountDeletion && !sessionClosed(session, { sessionsEndedAt })) {
+      return NextResponse.json({ error: 'This account is waiting to be deleted', leaving: { dueAt: accountDeletion.dueAt } }, { status: 403, headers: { 'Cache-Control': 'no-store' } });
+    }
+    return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
+  }
   // Your Woka, once for the whole shell: pages draw it from here instead of each asking again. It is decoration, so a
   // failure to read it costs nothing else.
   const woka = await wokaLayersFor(user.id).catch(() => []);

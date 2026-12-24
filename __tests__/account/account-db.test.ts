@@ -580,7 +580,10 @@ run('a person’s data file and account deletion', () => {
     const refused = await (await enter()).json();
     expect(refused).toEqual({ status: 'error', type: 'redirect', urlToRedirect: expect.stringMatching(/\/admin\/you$/) });
     expect((await bootstrap(before)).status).toBe(401);
-    expect((await bootstrap(await signedIn(s.leaver, '/api/admin/bootstrap'))).status).toBe(401);
+    // Signed in again: told the account is waiting, so the only thing shown is "Keep my account"
+    const waiting = await bootstrap(await signedIn(s.leaver, '/api/admin/bootstrap'));
+    expect(waiting.status).toBe(403);
+    expect(await waiting.json()).toMatchObject({ leaving: { dueAt: expect.any(String) } });
     await keepAccount(s.leaver.id);
     expect((await (await enter()).json()).type).not.toBe('redirect');
     expect((await bootstrap(before)).status).toBe(401);

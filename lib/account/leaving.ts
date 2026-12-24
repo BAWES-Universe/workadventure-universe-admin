@@ -28,6 +28,8 @@ export interface Shared {
   name: string;
   /** How many other people are in it. */
   people: number;
+  /** A Brick with a computer cannot be handed on yet (lib/brick-people.ts): only deleted. */
+  computer?: boolean;
 }
 
 type Db = Parameters<typeof sharedBricksToHandOn>[1];
@@ -43,6 +45,7 @@ export async function sharedThings(userId: string, db: Db = prisma): Promise<Sha
   const joined = bricks.length
     ? await db!.brickMember.groupBy({ by: ['botId'], where: { botId: { in: bricks.map((brick) => brick.id) }, state: 'joined', userId: { not: userId } }, _count: { _all: true } })
     : [];
+  const computers = bricks.length ? await db!.brickComputer.findMany({ where: { botId: { in: bricks.map((brick) => brick.id) } }, select: { botId: true } }) : [];
   return [
     ...universes.map((universe) => ({
       id: universe.id,
@@ -50,7 +53,13 @@ export async function sharedThings(userId: string, db: Db = prisma): Promise<Sha
       name: universe.name,
       people: new Set([...universe.members, ...universe.worlds.flatMap((world) => world.members)].map((member) => member.userId)).size,
     })),
-    ...bricks.map((brick) => ({ id: brick.id, kind: 'brick' as const, name: brick.name, people: joined.find((row) => row.botId === brick.id)?._count._all ?? 0 })),
+    ...bricks.map((brick) => ({
+      id: brick.id,
+      kind: 'brick' as const,
+      name: brick.name,
+      people: joined.find((row) => row.botId === brick.id)?._count._all ?? 0,
+      computer: computers.some((row) => row.botId === brick.id),
+    })),
   ];
 }
 
