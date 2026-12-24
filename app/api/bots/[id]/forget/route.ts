@@ -89,9 +89,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       await lockPeople(tx, id, [pickedAs, person.userUuid, who, ...addresses]);
       // It may have been, a moment ago: it is the row they are kept in now that is forgotten, never whoever took its place
       const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
-      // Gone because this same Forget, sent twice, was carried out and reported while this one waited: what the Brick holds
-      // under their id now was made since, and is not this request's to delete
-      if (!now && (await forgetReportedSince(tx, id, [pickedAs, who], asked))) return 1;
+      // Gone because a Forget of theirs was carried out and reported while this one waited: what the Brick was given under
+      // their id since is not this request's to delete. What is older still goes: their own Forget leaves their files
+      const already = !now && (await forgetReportedSince(tx, id, [pickedAs, who], asked));
+      const older = already ? [{ createdAt: { lt: asked } }] : [];
       const nowAs = now?.userUuid ?? pickedAs;
       // And whose it is now: a save may have named the account on a row that had none while this one waited
       const ownerId = now?.userId ?? pickedUserId;
@@ -115,17 +116,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // The id the row carried, their saved id and those addresses
       // A row set aside from another account's is held by no bot server: naming its address would drop the other account
       const names = shared || nowAs.startsWith('apart-') ? [nowAs].filter((name) => !shared || name !== who) : [...new Set([nowAs, person.userUuid, who, ...addresses])];
-      for (const userUuid of names) if (!isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
+      for (const userUuid of names) if (!already && !isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
-      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
+      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows, ...older] } }) : { count: 0 };
       for (const name of names) {
-        if (name) await tx.botFile.deleteMany({ where: { AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles] } });
+        if (name) await tx.botFile.deleteMany({ where: { AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles, ...older] } });
         // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
         // people still named on it
-        if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
+        if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by") AND (NOT ${already}::boolean OR "created_at" < ${asked.toISOString()}::timestamp)`;
       }
       // One person, even where the row picked was folded into their other one a moment ago
-      return picked.count || Math.min(others.count, 1);
+      return picked.count || (already ? 1 : Math.min(others.count, 1));
     }, { timeout: 70_000, maxWait: 10_000 });
     return json(request, { forgotten, everyone: false });
   } catch (error) {

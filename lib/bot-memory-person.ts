@@ -352,7 +352,7 @@ export async function addressesStillKept(tx: MemoryTx, botId: string, savedIds: 
 
 /**
  * The account a save writes on its row: an id, null to take the name off, undefined to leave the row as it is. A memory kept
- * under an id made from an address stays with the address, so it names an account only while that account has the address.
+ * under an id made from an address stays with the address: once another account has it, it no longer names the former one.
  * Otherwise whoever has it now could not see or forget what the Brick holds under it, and the former account would read on.
  */
 export async function accountForSave(tx: MemoryTx, botId: string, userUuid: string, sent: string | null): Promise<string | null | undefined> {
@@ -363,7 +363,10 @@ export async function accountForSave(tx: MemoryTx, botId: string, userUuid: stri
   };
   if (sent && (await hasAddress(sent))) return sent;
   const kept = (await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { userId: true } }))?.userId;
-  return kept && !(await hasAddress(kept)) ? null : undefined;
+  if ((!sent && !kept) || (kept && (await hasAddress(kept)))) return undefined;
+  // Nobody has the address now: the memory stays with the account it was made for, or nobody could see or forget it
+  if (!(await accountAddressesFor([userUuid], tx)).has(userUuid)) return kept ? undefined : (sent ?? undefined);
+  return kept ? null : undefined;
 }
 
 /**
