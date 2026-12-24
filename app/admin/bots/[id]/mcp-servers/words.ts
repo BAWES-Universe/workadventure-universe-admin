@@ -1,6 +1,6 @@
 const english = {
   title: 'Apps', add: 'Add a custom App', search: 'Search Apps', directory: 'All Apps', more: 'Show more',
-  list: 'On this bot', scope: 'Custom Apps you add here belong to this bot only.',
+  list: 'On this Brick', scope: 'Custom Apps you add here belong to this Brick only.',
   browse: 'Browse the live list. Your personal sign-ins stay private.', empty: 'No Apps found.',
   failed: 'Couldn’t load Apps.', retry: 'Try again', loading: 'Loading…', name: 'Name', actions: 'Actions',
   url: 'MCP server URL', link: 'Paste the link from the App. Continue to check how it signs in.',
@@ -13,16 +13,16 @@ const english = {
   edit: 'Edit', remove: 'Remove', save: 'Save', create: 'Add App', enabled: 'Enabled', cancel: 'Cancel',
   off: 'Disabled', test: 'Test', notTested: 'Not tested', tested: 'Test passed', partial: 'Some actions found',
   lost: 'Sign in again', noAnswer: 'App didn’t respond', stale: 'Check the sign-in', testing: 'Testing…', failedTest: 'Test failed',
-  removeTitle: 'Remove App from this bot?', removeBody: 'This bot will lose access. Other bots are unchanged.',
+  removeTitle: 'Remove App from this Brick?', removeBody: 'This Brick will lose access. Other Bricks are unchanged.',
   invalid: 'Check the address and sign-in details.', conflict: 'Review the existing App before adding another.',
-  full: 'This bot has reached its App limit.', bad: 'Couldn’t complete this action. Try again.',
-  blocked: 'Allow pop-ups to open the sign-in page.', unavailable: 'This bot is unavailable.',
+  full: 'This Brick has reached its App limit.', bad: 'Couldn’t complete this action. Try again.',
+  blocked: 'Allow pop-ups to open the sign-in page.', unavailable: 'This Brick is unavailable.',
   directoryFailed: 'Couldn’t load the directory.', discovered: 'Use this App’s sign-in page.',
 };
 type Words = typeof english;
 const arabic: Words = {
   title: 'التطبيقات', add: 'إضافة تطبيق مخصص', search: 'البحث عن تطبيقات', directory: 'كل التطبيقات', more: 'عرض المزيد',
-  list: 'تطبيقات هذا الروبوت', scope: 'التطبيقات المخصصة التي تضيفها هنا تخص هذا الروبوت وحده.',
+  list: 'تطبيقات هذا Brick', scope: 'التطبيقات المخصصة التي تضيفها هنا تخص هذا Brick وحده.',
   browse: 'تصفّح القائمة المباشرة. تظل حساباتك الشخصية خاصة.', empty: 'لم نعثُر على تطبيقات.',
   failed: 'تعذّر تحميل التطبيقات.', retry: 'أعد المحاولة', loading: 'جارٍ التحميل…', name: 'الاسم', actions: 'الإجراءات',
   url: 'عنوان خادم MCP', link: 'ألصق الرابط من التطبيق، ثم تابع للتحقق من طريقة تسجيل الدخول.',
@@ -35,10 +35,10 @@ const arabic: Words = {
   edit: 'تعديل', remove: 'إزالة', save: 'حفظ', create: 'إضافة التطبيق', enabled: 'مفعّل', cancel: 'إلغاء',
   off: 'معطّل', test: 'اختبار', notTested: 'لم يُختبر', tested: 'نجح الاختبار', partial: 'عُثر على بعض الإجراءات',
   lost: 'أعد تسجيل الدخول', noAnswer: 'لم يستجب التطبيق', stale: 'تحقق من تسجيل الدخول', testing: 'جارٍ الاختبار…', failedTest: 'فشل الاختبار',
-  removeTitle: 'إزالة التطبيق من هذا الروبوت؟', removeBody: 'لن يتمكن هذا الروبوت من استخدام التطبيق. لن تتأثر الروبوتات الأخرى.',
+  removeTitle: 'إزالة التطبيق من هذا Brick؟', removeBody: 'لن يتمكن هذا Brick من استخدام التطبيق. لن تتأثر Bricks الأخرى.',
   invalid: 'تحقق من الرابط وبيانات تسجيل الدخول.', conflict: 'راجع التطبيق الحالي قبل إضافة تطبيق آخر.',
-  full: 'بلغ هذا الروبوت الحد الأقصى للتطبيقات.', bad: 'تعذّر إتمام الإجراء. أعد المحاولة.',
-  blocked: 'اسمح بالنوافذ المنبثقة لفتح صفحة تسجيل الدخول.', unavailable: 'هذا الروبوت غير متاح.',
+  full: 'بلغ هذا Brick الحد الأقصى للتطبيقات.', bad: 'تعذّر إتمام الإجراء. أعد المحاولة.',
+  blocked: 'اسمح بالنوافذ المنبثقة لفتح صفحة تسجيل الدخول.', unavailable: 'هذا Brick غير متاح.',
   directoryFailed: 'تعذّر تحميل قائمة التطبيقات.', discovered: 'استخدم صفحة تسجيل الدخول الخاصة بهذا التطبيق.',
 };
 

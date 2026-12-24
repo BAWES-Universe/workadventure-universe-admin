@@ -2,7 +2,8 @@ import { PrismaClient } from '@prisma/client';
 import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import 'dotenv/config';
-import { checkWamExists, createWamFile, getWamUrl, getWamPath } from '../lib/map-storage';
+import { createWamFile } from '../lib/map-storage';
+import { discoveryBinding, findRoomWam, reserveRoomAddress, RoomAddressError, roomWamAddresses } from '../lib/room-wam';
 
 // Ensure DATABASE_URL is set
 if (!process.env.DATABASE_URL) {
@@ -22,13 +23,11 @@ const prisma = new PrismaClient({
   log: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
 });
 
-/**
- * Seed default universe, world, and room with the default map
- * This ensures there's always a default space available for users
- */
-async function main() {
-  console.log('🌱 Starting database seed...');
+// Set when the default room could not be created for a reason that another run can get past.
+let defaultRoomFailed = false;
 
+/** Provision the default space only when its address is available or the room already exists. */
+async function seedDefaultRoom(): Promise<boolean> {
   const defaultMapUrl = process.env.BASE_START_MAP_URL || 'https://rveiio.github.io/BAWES-virtual/office.tmj';
   
   // Check if default universe already exists
@@ -83,31 +82,6 @@ async function main() {
       });
       room = existingRoom || undefined;
     }
-    if (!room) {
-      room = await prisma.room.create({
-        data: {
-          worldId: world.id,
-          slug: 'default',
-          name: 'Default Room',
-          description: 'Default room with the default map',
-          mapUrl: defaultMapUrl,
-          isPublic: true,
-          authenticationMandatory: false,
-        },
-      });
-      console.log('✓ Created default room with map:', defaultMapUrl);
-    } else {
-      // Update room if mapUrl is missing
-      if (!room.mapUrl) {
-        room = await prisma.room.update({
-          where: { id: room.id },
-          data: { mapUrl: defaultMapUrl },
-        });
-        console.log('✓ Updated default room with map:', defaultMapUrl);
-      } else {
-        console.log('✓ Default room already exists');
-      }
-    }
   } else {
     // Create a system user for the default universe
     // In a real system, you might want to use a specific system user UUID
@@ -150,20 +124,49 @@ async function main() {
       },
     });
     console.log('✓ Created default world');
+  }
 
-    // Create default room with the default map
-    room = await prisma.room.create({
-      data: {
-        worldId: world.id,
-        slug: 'default',
-        name: 'Default Room',
-        description: 'Default room with the default map',
-        mapUrl: defaultMapUrl,
-        isPublic: true,
-        authenticationMandatory: false,
-      },
+  if (!room) {
+    const worldId = world.id;
+    try {
+      room = await reserveRoomAddress(prisma, universe.slug, world.slug, 'default', tx => tx.room.create({
+        data: {
+          worldId,
+          slug: 'default',
+          name: 'Default Room',
+          description: 'Default room with the default map',
+          mapUrl: defaultMapUrl,
+          isPublic: true,
+          authenticationMandatory: false,
+        },
+      }));
+      console.log('✓ Created default room with map:', defaultMapUrl);
+    } catch (error) {
+      if (!(error instanceof RoomAddressError)) throw error;
+      // 409: the address is taken, and stays so. Anything else is worth running again.
+      if (error.status !== 409) defaultRoomFailed = true;
+      console.warn('Skipping default room:', error.message);
+      return false;
+    }
+  } else if (!room.mapUrl) {
+    const defaultRoom = {
+      id: room.id, worldId: world.id, slug: 'default',
+      world: { slug: 'default', universe: { slug: 'default' } },
+    };
+    const updated = await prisma.room.updateMany({
+      where: { ...defaultRoom, mapUrl: room.mapUrl },
+      data: { mapUrl: defaultMapUrl },
     });
-    console.log('✓ Created default room with map:', defaultMapUrl);
+    if (updated.count) console.log('✓ Updated default room with map:', defaultMapUrl);
+    // Another seed or an editor may have selected the map first. Discover against
+    // the current selection only while this is still the default room.
+    room = await prisma.room.findUnique({ where: defaultRoom });
+    if (!room?.mapUrl) {
+      console.warn('Skipping storage setup because the default room changed.');
+      return false;
+    }
+  } else {
+    console.log('✓ Default room already exists');
   }
 
   // Create WAM file in map-storage if configured
@@ -171,21 +174,6 @@ async function main() {
   const mapStorageApiToken = process.env.MAP_STORAGE_API_TOKEN;
   const playUrl = process.env.PLAY_URL;
   
-  // Extract domain from PLAY_URL or use environment variable, fallback to default
-  let domain: string;
-  if (process.env.DEFAULT_DOMAIN) {
-    domain = process.env.DEFAULT_DOMAIN;
-  } else if (playUrl) {
-    try {
-      const playUrlObj = new URL(playUrl);
-      domain = playUrlObj.hostname;
-    } catch {
-      domain = 'workadventure.localhost'; // Fallback if PLAY_URL is invalid
-    }
-  } else {
-    domain = 'workadventure.localhost'; // Fallback if PLAY_URL is not set
-  }
-
   // Ensure universe, world, and room are defined before using them
   if (!universe || !world || !room) {
     throw new Error('Failed to create or find universe, world, or room during seeding');
@@ -193,34 +181,18 @@ async function main() {
 
   if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
     try {
-      const wamPath = getWamPath(domain, universe.slug, world.slug, room.slug);
-      const computedWamUrl = getWamUrl(domain, universe.slug, world.slug, room.slug, publicMapStorageUrl);
-      
-      // Check if WAM already exists
-      const wamExists = await checkWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
-      
-      if (!wamExists) {
-        // Create WAM file in map-storage
-        await createWamFile(
-          publicMapStorageUrl,
-          wamPath,
-          defaultMapUrl,
-          mapStorageApiToken,
-          playUrl
-        );
-        
-        // Update room with wamUrl
-        await prisma.room.update({
-          where: { id: room.id },
-          data: { wamUrl: computedWamUrl },
-        });
-        
-        console.log('✓ Created WAM file in map-storage:', computedWamUrl);
+      const addresses = roomWamAddresses(
+        publicMapStorageUrl, new URL(playUrl).hostname, universe.slug, world.slug, room.slug, room.wamUrl
+      );
+      const existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
+      if (!existing) {
+        await createWamFile(prisma, room, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl);
+        console.log('✓ Room map ready:', addresses[0].url);
       } else {
         // WAM exists, update room with the URL
         await prisma.room.update({
-          where: { id: room.id },
-          data: { wamUrl: computedWamUrl },
+          where: discoveryBinding(room, existing.url, universe.slug, world.slug, existing.url !== addresses[0].url),
+          data: { wamUrl: existing.url },
         });
         console.log('✓ WAM file already exists in map-storage, updated room with URL');
       }
@@ -231,7 +203,14 @@ async function main() {
     console.log('ℹ️  Map-storage not configured, WAM file will be created on first room access');
   }
 
-  // Seed room templates
+  return true;
+}
+
+async function main() {
+  console.log('🌱 Starting database seed...');
+  const hasDefaultRoom = await seedDefaultRoom();
+
+  // These catalogs are independent of the default room and map storage.
   await seedRoomTemplates();
 
   // Seed default avatar catalog (woka textures + companions)
@@ -243,9 +222,14 @@ async function main() {
     console.warn('⚠️  Failed to seed avatar catalog:', avatarErr instanceof Error ? avatarErr.message : String(avatarErr));
   }
 
+  if (defaultRoomFailed) {
+    // The catalogs above are seeded. Fail the run so that it is not taken for a complete one.
+    console.error('❌ The default room was not created. Run the seed again once map-storage answers.');
+    process.exitCode = 1;
+    return;
+  }
   console.log('✅ Database seed completed successfully!');
-  console.log(`   Default room URL: /@/default/default/default`);
-  console.log(`   Map URL: ${defaultMapUrl}`);
+  if (hasDefaultRoom) console.log(`   Default room URL: /@/default/default/default`);
 }
 
 /**

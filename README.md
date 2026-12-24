@@ -562,3 +562,11 @@ docker-compose up -d
 
 See [docs/SETUP.md](./docs/SETUP.md#production-deployment) for deployment instructions.
 
+## License
+
+Orbit is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [`LICENSE`](LICENSE). If you run a changed version of Orbit as a network service, the AGPL requires you to offer its source to the people who use it.
+
+Orbit is its own project, not a fork of WorkAdventure. It works with [WorkAdventure Universe](https://github.com/BAWES-Universe/workadventure-universe), which is a fork of WorkAdventure and carries WorkAdventure's own license. See that repository for its terms.
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+

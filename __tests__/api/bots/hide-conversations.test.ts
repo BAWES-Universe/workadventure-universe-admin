@@ -167,9 +167,9 @@ describe('off: everything answers as it did', () => {
 
 describe('on: nobody reads text, super admins included', () => {
   it.each([
-    ['the bot is set to Private', [true, false]],
+    ['the Brick is set to Private', [true, false]],
     ['the universe hides them', [null, true]],
-    ['the universe hides them even though the bot says Normal', [false, true]],
+    ['the universe hides them even though the Brick says Normal', [false, true]],
   ] as const)('hides the transcripts when %s', async (_name, [choice, universe]) => {
     botIs(choice, universe);
     session.mockResolvedValue({ id: 'u-root', email: 'root@example.com', isSuperAdmin: true });
@@ -366,7 +366,7 @@ describe('the setting', () => {
     botIs(null, true);
     const refused = await call(putPrivacy, 'PUT', { body: { choice: 'normal' } });
     expect(refused.status).toBe(409);
-    expect((await refused.json()).error).toMatch(/telemetry is off for every bot in this universe/);
+    expect((await refused.json()).error).toMatch(/telemetry is off for every Brick in this universe/);
     expect(db.bot.update).not.toHaveBeenCalled();
     expect((await call(putPrivacy, 'PUT', { body: { choice: 'follow' } })).status).toBe(200);
     expect((await call(putPrivacy, 'PUT', { body: { choice: 'private' } })).status).toBe(200);
