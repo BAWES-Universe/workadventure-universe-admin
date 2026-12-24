@@ -189,6 +189,26 @@ run('voice notes for every bot, in a real database', () => {
   });
 
   describe('reserving', () => {
+    it('keeps a device turn’s words only until it is answered, a chat note’s beside its answer', async () => {
+      const answeredWords = async (changes: Record<string, unknown>) => {
+        const clientTurnId = (changes.clientTurnId as string | undefined) ?? turnId();
+        const ask = { clientTurnId, contentHash: randomUUID(), ...changes };
+        const user = `kept-${randomUUID()}`;
+        const turn = turnOf(await reserve(user, ask));
+        const hearing = await leaseVoiceNoteStage(turn.id, { stage: 'hearing', adapters: ADAPTERS });
+        if (!hearing.granted) throw new Error('not heard');
+        await recordVoiceNote(turn.id, { event: 'heard', generation: hearing.generation, transcript: 'what was said' });
+        const answering = await leaseVoiceNoteStage(turn.id, { stage: 'answer', adapters: ADAPTERS });
+        if (!answering.granted) throw new Error('not answered');
+        expect(answering.transcript).toBe('what was said');
+        await recordVoiceNote(turn.id, { event: 'answered', generation: answering.generation, answer: 'the answer' });
+        const again = await reserve(user, ask);
+        return again.ok && 'answer' in again ? again.answer : null;
+      };
+      expect(await answeredWords({})).toEqual({ transcript: 'what was said', answer: 'the answer' });
+      expect(await answeredWords({ deviceId: 'device-1', clientTurnId: `dev:device-1:seat:${randomUUID()}` })).toEqual({ transcript: '', answer: 'the answer' });
+    });
+
     it('counts a person\'s Universe AI note minutes and the bot\'s day, and says when it carries on', async () => {
       const sara = `sara-${randomUUID()}`;
       for (let n = 0; n < 3; n += 1) expect(await reserve(sara)).toMatchObject({ ok: true, replay: false, turn: { state: 'reserved', payer: 'universe-ai', seconds: 60 } });

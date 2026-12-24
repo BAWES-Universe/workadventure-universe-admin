@@ -16,7 +16,7 @@ import { signedText, digestOf } from '@/lib/brick-device/crypto';
 import { approvePairing, cancelPairing, confirmPairing, openPairing, pairingState, pairingStatus, sendDigits, startPairing, type Started } from '@/lib/brick-device/pairing';
 import { deviceByToken, issueChallenge, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
 import { changeDevice, disconnectDevice, listDevices, tidyDeviceRows } from '@/lib/brick-device/devices';
-import { redeemTicket, startTurn, turnIdOf, turnLive } from '@/lib/brick-device/turns';
+import { claimSpeech, recordSpoken, redeemTicket, startTurn, turnIdOf, turnLive, turnStillOn } from '@/lib/brick-device/turns';
 import { reserveVoiceNote } from '@/lib/voice-note-turns';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 
@@ -419,6 +419,48 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       if (!answer.ok || !('ticket' in answer)) throw new Error('no ticket');
       return answer.ticket;
     }
+
+    it('signing in, asking for turns and disconnecting at once never deadlock', async () => {
+      const { who, owner, deviceId, seat, token } = await talking('deadlock');
+      const outcomes: PromiseSettledResult<unknown>[] = [];
+      let current = token;
+      for (let round = 0; round < 12; round++) {
+        const [signed, ...asked] = await Promise.allSettled([who.signIn(), ...Array.from({ length: 6 }, () => ask(current, seat, spoken()))]);
+        outcomes.push(signed, ...asked);
+        if (signed.status === 'fulfilled' && (signed.value as { ok: boolean }).ok) current = (signed.value as { token: string }).token;
+      }
+      outcomes.push(...(await Promise.allSettled([disconnectDevice(owner.id, deviceId), ...Array.from({ length: 6 }, () => ask(current, seat, spoken()))])));
+      expect(outcomes.filter((outcome) => outcome.status === 'rejected')).toEqual([]);
+    }, 60_000);
+
+    it('the bot server may work on a turn until the device is disconnected, and speaks its answer once', async () => {
+      const { owner, own, deviceId, seat, token } = await talking('speaking');
+      const turn = spoken();
+      await ticketFor(token, seat, turn);
+      const turnId = turnIdOf(deviceId, seat, turn);
+      expect(await turnStillOn(turnId)).toBe(true);
+      expect(await turnStillOn(turnIdOf(deviceId, seat, spoken()))).toBe(false);
+      expect(await turnStillOn('dev:nothing')).toBe(false);
+
+      await prisma.voiceReplyUse.create({ data: { botId: own, turnId, personKey: `person:${owner.id}`, seconds: 60 } });
+      // Nothing was claimed yet, so there is nothing to put in the books
+      expect(await recordSpoken({ turnId, seconds: 3, payer: 'universe-ai' })).toBe(false);
+      expect((await Promise.all([claimSpeech(turnId), claimSpeech(turnId)])).sort()).toEqual([false, true]);
+      expect(await claimSpeech(turnId)).toBe(false);
+
+      await disconnectDevice(owner.id, deviceId);
+      expect(await turnStillOn(turnId)).toBe(false);
+      // The sound was made all the same: it is counted, once, and the hold it kept ends
+      expect(await recordSpoken({ turnId, seconds: 3, payer: 'universe-ai' })).toBe(true);
+      expect(await recordSpoken({ turnId, seconds: 3, payer: 'universe-ai' })).toBe(true);
+      const events = await prisma.meterEvent.findMany({ where: { botId: own, kind: 'speech' } });
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ personId: owner.id, payerKind: 'universe', unit: 'second', basis: 'unknown' });
+      expect(Number(events[0].quantity)).toBe(3);
+      expect((await prisma.voiceReplyUse.findFirstOrThrow({ where: { botId: own, turnId } })).seconds).toBe(0);
+      expect(await recordSpoken({ turnId, seconds: 601, payer: 'universe-ai' })).toBe(false);
+      expect(await recordSpoken({ turnId, seconds: 3, payer: 'nobody' })).toBe(false);
+    });
 
     it('one ticket for one turn, used once, naming the person only to the bot server', async () => {
       const { owner, own, deviceId, seat, token } = await talking('noura');

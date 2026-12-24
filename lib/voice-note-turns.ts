@@ -307,7 +307,8 @@ export async function reserveVoiceNote(
   if (seconds > limits.longestNoteSeconds + MEASURE_SLACK_SECONDS) return { ok: false, reason: 'too-long', longestSeconds: limits.longestNoteSeconds };
 
   // Who pays is fixed here, for this attempt. Throws BotSettingsError(404) for a bot that isn't there
-  const hearing = scope === 'bot' ? await botHearing(botId!, adapters) : await universeAiHearing(adapters);
+  // A turn spoken on a device is heard only by what the owner chose: no Universe AI standing in for their key
+  const hearing = scope === 'bot' ? await botHearing(botId!, adapters, { noStandIn: !!deviceId }) : await universeAiHearing(adapters);
   if (hearing.route === 'none' || !hearing.payer) return { ok: false, reason: 'no-hearing' };
 
   // The note and its answer are one reply, checked before anything is heard: the bot's own daily cap whatever it answers on, and
@@ -651,7 +652,8 @@ export async function recordVoiceNote(id: string, input: Record<string, unknown>
       holding('answering');
       if (typeof input.answer !== 'string') throw new VoiceNoteError('answer is required', 400);
       const kept = turn.buffer ? openBuffer(turn.id, turn.buffer) : null;
-      const value = { transcript: kept?.transcript ?? '', answer: input.answer };
+      // A device turn's words have done their work once there is an answer: they are not kept beside it
+      const value = { transcript: turn.deviceId ? '' : (kept?.transcript ?? ''), answer: input.answer };
       if (Buffer.byteLength(JSON.stringify(value)) > BUFFER_MAX_BYTES) throw new VoiceNoteError(`The answer and its words are over ${BUFFER_MAX_BYTES / 1024} KB`, 400);
       const buffer = sealBuffer(turn.id, value);
       // Under the lock every reservation counts under (as is the reply's usage row, app/api/bots/ai-usage/route.ts): a reservation reads the notes

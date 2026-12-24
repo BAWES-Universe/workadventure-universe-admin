@@ -13,6 +13,8 @@ CREATE TABLE "brick_device_turns" (
     "seconds" INTEGER NOT NULL,
     "ticket_digest" VARCHAR(64),
     "ticket_expires_at" TIMESTAMP(3),
+    "speech_at" TIMESTAMP(3),
+    "spoken_seconds" INTEGER,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "brick_device_turns_pkey" PRIMARY KEY ("id")

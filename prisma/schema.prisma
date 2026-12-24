@@ -5557,6 +5557,9 @@ model BrickDeviceTurn {
   // The one ticket the gateway may hand the bot server: a digest only, gone once used
   ticketDigest    String?   @unique @map("ticket_digest") @db.VarChar(64)
   ticketExpiresAt DateTime? @map("ticket_expires_at")
+  // Set the one time this turn's answer is made into sound, and what that sound took once it is in the books
+  speechAt        DateTime? @map("speech_at")
+  spokenSeconds   Int?      @map("spoken_seconds")
   createdAt       DateTime  @default(now()) @map("created_at")
 
   device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)

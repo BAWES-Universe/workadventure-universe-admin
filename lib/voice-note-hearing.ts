@@ -103,7 +103,7 @@ function ownerKeyCanHear(profile: VoiceProfile, row: VoiceProvider, lent: string
  * What this bot hears voice notes with now. Throws BotSettingsError(404) for a bot that isn't there (a deleted Brick, a room bot
  * with no room), as the voice routes do.
  */
-export async function botHearing(botId: string, adapters: Set<string>): Promise<NoteHearing> {
+export async function botHearing(botId: string, adapters: Set<string>, { noStandIn = false }: { noStandIn?: boolean } = {}): Promise<NoteHearing> {
   const home = await homeOf(botId);
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } });
   const revision = bot?.voiceRevision != null ? await prisma.botVoiceRevision.findUnique({ where: { botId_number: { botId, number: bot.voiceRevision } } }) : null;
@@ -114,6 +114,8 @@ export async function botHearing(botId: string, adapters: Set<string>): Promise<
   const language = profile.language.mode === 'fixed' ? profile.language.code : null;
   const row = providers.get(profile.recognition.providerId);
   const unusableOwnKey = async () => {
+    // Asked not to stand in: what the owner chose hears it, or nothing does. Who pays never changes by itself
+    if (noStandIn) return NOTHING('own-key-unusable');
     const fallback = await universeAiHearing(adapters, undefined, language);
     return fallback.route === 'none' ? fallback : { ...fallback, reason: 'own-key-unusable' as const };
   };
@@ -127,7 +129,8 @@ export async function botHearing(botId: string, adapters: Set<string>): Promise<
   // still exists but is not here to use (its lend was removed, or it is another person's) is still "a key that can't be used", so say so
   if (!row) {
     const named = await prisma.voiceProvider.findUnique({ where: { id: profile.recognition.providerId }, select: { ownerId: true } });
-    if (named && named.ownerId !== null) return unusableOwnKey();
+    // A key that is gone altogether was somebody's choice too
+    if (named ? named.ownerId !== null : noStandIn) return unusableOwnKey();
   }
   return universeAiHearing(adapters, row ? { row, model: profile.recognition.model } : undefined, language);
 }
