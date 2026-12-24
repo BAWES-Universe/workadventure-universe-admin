@@ -6,7 +6,7 @@ import { YourAccount } from '@/app/admin/components/your-account';
 import LeavingPage from '@/app/admin/components/leaving-page';
 import { accountCopy } from '@/app/admin/components/account-copy';
 
-const account = { file: 'none', fileSize: null, fileUntil: null, blocked: [] as unknown[], undoDays: 15, language: null as string | null, administrator: false, signInHost: 'sign-in.example' };
+const account = { file: 'none', fileSize: null as number | null, fileUntil: null as string | null, blocked: [] as unknown[], undoDays: 15, language: null as string | null, administrator: false, signInHost: 'sign-in.example' };
 let state = { ...account };
 const asked: { url: string; method: string; body: Record<string, unknown> }[] = [];
 let answers: Record<string, { status: number; body: unknown }> = {};
@@ -54,6 +54,25 @@ describe('Download my data and Delete my account', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Make my file' }));
     await screen.findByText(accountCopy('en').t.fileMaking);
     expect(asked.find((one) => one.url === '/api/me/account/file')!.body).toEqual({ proof: 'p'.repeat(43) });
+  });
+
+  it('downloads a ready file from the delete sheet instead of making it again, and says when one is being made', async () => {
+    state = { ...account, file: 'ready', fileSize: 10, fileUntil: '2027-01-08T00:00:00.000Z' };
+    const { unmount } = render(<YourAccount />);
+    await signInAgain('Delete my account');
+    await answerFromWindow('delete');
+    fireEvent.click(screen.getByRole('button', { name: 'Download my data first' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+    await waitFor(() => expect(asked.filter((one) => one.url === '/api/me/account/confirm').at(-1)!.body).toEqual({ purpose: 'download' }));
+    unmount();
+
+    state = { ...account, file: 'making' };
+    popup.location.href = '';
+    render(<YourAccount />);
+    await signInAgain('Delete my account');
+    await answerFromWindow('delete');
+    expect(screen.queryByRole('button', { name: 'Download my data first' })).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe(accountCopy('en').t.fileMaking);
   });
 
   it('keeps Delete off until the person says what happens to their messages', async () => {

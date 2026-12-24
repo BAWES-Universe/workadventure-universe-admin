@@ -48,12 +48,8 @@ async function answer(body: object): Promise<Record<string, unknown>> {
   return data;
 }
 
-/** Never had one that anyone could find. */
-const noChat = (person: ChatPerson): boolean => !person.chatId && !person.email;
-
 /** `working`: closing takes a while; ask again. Throws when it has to be tried again. */
 export async function askChat(task: ChatTask): Promise<'done' | 'working'> {
-  if (noChat(task)) return 'done';
   return (await answer(task)).state as 'done' | 'working';
 }
 
@@ -71,7 +67,6 @@ export interface SentFile {
 
 /** What they sent in chats, a page at a time, joined back into one list of chats. */
 export async function chatMessages(person: ChatPerson): Promise<SentChat[]> {
-  if (noChat(person)) return [];
   const chats = new Map<string, SentChat>();
   let cursor: unknown;
   do {
@@ -87,10 +82,14 @@ export async function chatMessages(person: ChatPerson): Promise<SentChat[]> {
 }
 
 export async function chatFiles(person: ChatPerson): Promise<SentFile[]> {
-  if (noChat(person)) return [];
   return (await answer({ ...person, action: 'files' })).files as SentFile[];
 }
 
 export async function chatFile(person: ChatPerson, id: string): Promise<Uint8Array> {
   return new Uint8Array(await (await game('/chat-account/file', { ...person, id })).arrayBuffer());
+}
+
+/** A file a Brick keeps under the uploader's bucket and id: only the game knows where the uploader is. */
+export async function uploaderFile(person: ChatPerson, stored: { bucket: string; fileId: string }): Promise<Uint8Array> {
+  return new Uint8Array(await (await game('/chat-account/file', { ...person, stored })).arrayBuffer());
 }

@@ -123,12 +123,19 @@ export function safeGet(checked: CheckedAddress, options: SafeGetOptions = {}): 
  * route falls back to IPv4), with the name still used for the certificate.
  */
 export function safeRequest(checked: CheckedAddress, options: SafeRequestOptions = {}): Promise<SafeGetResult> {
+  return safeBytes(checked, options).then((result) => (result.ok ? { ok: true, status: result.status, body: result.bytes.toString('utf8') } : result));
+}
+
+export type SafeBytesResult = { ok: true; status: number; bytes: Buffer; location?: string } | Extract<SafeGetResult, { ok: false }>;
+
+/** `safeRequest`, with the answer as the bytes that came and, for a redirect, where it points (still never followed here). */
+export function safeBytes(checked: CheckedAddress, options: SafeRequestOptions = {}): Promise<SafeBytesResult> {
   const { timeoutMs = 10_000, maxBytes = 1_000_000, headers = {}, method = 'GET', body } = options;
   const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
   const { url, addresses } = checked;
-  return new Promise<SafeGetResult>((resolve) => {
+  return new Promise<SafeBytesResult>((resolve) => {
     let settled = false;
-    const finish = (result: SafeGetResult) => {
+    const finish = (result: SafeBytesResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
@@ -161,7 +168,7 @@ export function safeRequest(checked: CheckedAddress, options: SafeRequestOptions
           }
           chunks.push(chunk);
         });
-        response.on('end', () => finish({ ok: true, status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+        response.on('end', () => finish({ ok: true, status: response.statusCode ?? 0, bytes: Buffer.concat(chunks), location: response.headers?.location }));
         response.on('error', () => finish({ ok: false, reason: 'unreachable' }));
       },
     );

@@ -8,7 +8,7 @@ import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
 import { revokeAtApp } from '@/lib/mcp/revoke';
 import { accountStore } from '@/lib/account/file-store';
 import { postHogIngestHost } from '@/lib/artifact-analytics/events';
-import { askChat, type ChatTask } from '@/lib/account/chat';
+import { askChat, ChatNotTheirs, type ChatTask } from '@/lib/account/chat';
 
 /**
  * What an erased account leaves outside Orbit's database: sign-ins to take back at Apps, the person at PostHog, the list of
@@ -50,8 +50,18 @@ async function erasePostHog(distinctIds: string[]): Promise<void> {
   if (!response.ok) throw new Error(`PostHog answered ${response.status}`);
 }
 
-/** Whether the row that asked for a step is still wanted: "Keep my account" takes it back. */
-const stillAsked = async (id: string): Promise<boolean> => (await prisma.accountCleanup.count({ where: { id } })) > 0;
+/**
+ * "Keep my account" takes the lock's row back, but a lock already on its way may land after the unlock, also when its answer was
+ * lost. So another unlock is written down, to be tried until it works, unless they asked to be deleted again meanwhile.
+ */
+async function unlockIfKept(id: string, code: string, lock: ChatTask): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const [person] = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "users" WHERE "uuid" = ${lock.subject} FOR UPDATE`;
+    if (!person || (await tx.accountCleanup.count({ where: { id } })) > 0) return;
+    if (await tx.accountDeletion.findUnique({ where: { userId: person.id }, select: { userId: true } })) return;
+    await queueCleanups(tx, code, [{ kind: 'chat-account', payload: { ...lock, action: 'unlock' } }], new Date());
+  });
+}
 
 /**
  * Throws when it has to be tried again. Returns when it is done, or when there is nothing anyone could do there; 'working'
@@ -59,10 +69,11 @@ const stillAsked = async (id: string): Promise<boolean> => (await prisma.account
  */
 async function run(id: string, code: string, task: Cleanup): Promise<'working' | void> {
   if (task.kind === 'chat-account') {
-    if ((await askChat(task.payload)) === 'working') return 'working';
-    // They kept the account while the lock was on its way
-    if (task.payload.action === 'lock' && !(await stillAsked(id))) await askChat({ ...task.payload, action: 'unlock' });
-    return;
+    try {
+      return (await askChat(task.payload)) === 'working' ? 'working' : undefined;
+    } finally {
+      if (task.payload.action === 'lock') await unlockIfKept(id, code, task.payload);
+    }
   }
   if (task.kind === 'app-signin') {
     const config = parseOAuthConfig(decryptApiKey(task.payload.authConfig)) as { revocationUrl?: unknown; accessToken?: string; refreshToken?: string } | null;
@@ -108,6 +119,15 @@ export async function runCleanups(now: Date = new Date(), batch = 50, only?: { c
       await prisma.accountCleanup.deleteMany({ where: { id: row.id } });
       done += 1;
     } catch (error) {
+      // Asking again cannot change it (the tries allow for a mistake at the chat server being put right): reported once, and
+      // the row goes, so their email and chat address are not kept for something that will never be done
+      if (error instanceof ChatNotTheirs && row.attempts + 1 >= LOUD_AFTER) {
+        await prisma.accountCleanup.deleteMany({ where: { id: row.id } });
+        console.error('[Account] A chat account could not be shown to be theirs, so it was left as it is. Account:', row.code);
+        Sentry.captureException(new Error('A chat account was left as it is: it could not be shown to be the person’s'), { tags: { area: 'account', step: 'cleanup' }, extra: { account: row.code } });
+        failed += 1;
+        continue;
+      }
       failed += 1;
       const message = error instanceof Error ? error.message.slice(0, 200) : 'unknown';
       await prisma.accountCleanup.updateMany({ where: { id: row.id }, data: { lastError: message } });

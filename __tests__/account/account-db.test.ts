@@ -256,6 +256,14 @@ run('a person’s data file and account deletion', () => {
     const sentFile = [...entries.keys()].find((name) => name.startsWith('files/chats/'))!;
     expect(sentFile.split('/')).toHaveLength(3);
     expect(entries.get(sentFile)!.toString()).toBe('a cat');
+    // Brick files known to be theirs come along, asked of the game by where they are kept; a row that proves nothing does not
+    const kept = [...entries.keys()].filter((name) => name.startsWith('files/bricks/'));
+    expect(kept.map((name) => name.replace(/^files\/bricks\/\d+-/, '')).sort()).toEqual(['plan.pdf', 'tree.png']);
+    const stored = (global.fetch as unknown as jest.Mock).mock.calls
+      .filter(([url]) => String(url).endsWith('/chat-account/file'))
+      .map(([, init]) => (JSON.parse(String((init as RequestInit).body)) as { stored?: { bucket: string; fileId: string } }).stored)
+      .filter(Boolean);
+    expect(stored).toEqual(expect.arrayContaining([{ bucket: 'chat', fileId: `tree-${s.tag}` }, { bucket: 'chat', fileId: `plan-${s.tag}` }]));
   });
 
   it('waits rather than hand over a file without the chats, and says so when the chat account is not theirs', async () => {
@@ -702,6 +710,34 @@ run('a person’s data file and account deletion', () => {
     await prisma.accountCleanup.deleteMany({ where: { id: row.id } });
   });
 
+  it.each(['its answer is lost', 'the unlock after it fails'])('never leaves a kept account locked: the lock lands late and %s', async (how) => {
+    const s = await seed();
+    game();
+    const calls = global.fetch as unknown as jest.Mock;
+    const plain = calls.getMockImplementation()!;
+    let locked = false;
+    let down = false;
+    calls.mockImplementation(async (url: URL | string, init?: RequestInit) => {
+      const body = String(url).endsWith('/chat-account') ? JSON.parse(init!.body as string) : {};
+      if (body.subject !== s.leaver.uuid) return plain(url, init);
+      if (down) return new Response('', { status: 502 });
+      if (body.action === 'unlock') locked = false;
+      if (body.action === 'lock') {
+        await keepAccount(s.leaver.id);
+        locked = true;
+        down = how !== 'its answer is lost';
+        if (!down) throw new Error('The operation was aborted due to timeout');
+      }
+      return plain(url, init);
+    });
+    await requestDeletion(s.leaver.id, 'keep');
+    await runCleanups(new Date(Date.now() + 1000));
+    down = false;
+    await runCleanups(new Date(Date.now() + 10 * 60_000));
+    expect(locked).toBe(false);
+    expect(await chatRows(s.leaver.id)).toEqual([]);
+  });
+
   it.each(['keep', 'erase'] as const)('closes the chat account at the end, as chosen (%s), and waits while the game works', async (messages) => {
     const s = await seed();
     let asked = game('working');
@@ -715,6 +751,21 @@ run('a person’s data file and account deletion', () => {
     asked = game('done');
     await runCleanups(new Date(Date.now() + 2 * 60_000));
     expect(askedFor(asked, s.leaver.uuid).at(-1)).toMatchObject({ action: messages });
+    expect(await chatRows(s.leaver.id)).toEqual([]);
+  });
+
+  it('stops asking about a chat account that is not theirs, and keeps nothing of them for it', async () => {
+    const s = await seed();
+    game();
+    const calls = global.fetch as unknown as jest.Mock;
+    calls.mockImplementation(async (url: URL | string) => (String(url).endsWith('/chat-account') ? new Response('{}', { status: 409 }) : new Response('{}', { status: 202 })));
+    await requestDeletion(s.leaver.id, 'keep');
+    let at = Date.now() + 1000;
+    for (let i = 0; i < 4; i++, at += 24 * 60 * 60 * 1000) {
+      await runCleanups(new Date(at));
+      expect(await chatRows(s.leaver.id)).toHaveLength(1);
+    }
+    await runCleanups(new Date(at));
     expect(await chatRows(s.leaver.id)).toEqual([]);
   });
 

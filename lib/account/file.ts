@@ -8,6 +8,7 @@ import { getOutputStore } from '@/lib/workbench/store';
 import { ACCOUNT_DATA, SECRETS, type Entry } from '@/lib/account/registry';
 import { personOf, type Person } from '@/lib/account/ids';
 import { accountStore } from '@/lib/account/file-store';
+import { brickFileBytes } from '@/lib/account/brick-file';
 import { chatFile, chatFiles, chatMessages, ChatNotTheirs, type ChatPerson, type SentChat, type SentFile } from '@/lib/account/chat';
 import { zip, type ZipEntry } from '@/lib/account/zip';
 
@@ -69,18 +70,19 @@ const ABOUT = `Your Universe data.
 
 data.json    Everything kept about you in Universe, table by table. "people" gives the names behind the ids of friends and follows.
 chats.json   What you sent in chat rooms and direct chats, chat by chat. Other people's messages are not in it.
-files/       Your artifacts, files your jobs made for you, and files you sent in chats (files/chats/).
+files/       Your artifacts, files your jobs made for you, files you sent in chats (files/chats/), and files you sent
+             to Bricks or they made for you (files/bricks/).
 
 Not in this file:
 - The words of encrypted messages. Universe cannot read them, so they are listed with their time only, and files sent in encrypted chats cannot be opened.
-- Other files you sent to Bricks. data.json lists them.
+- A Brick's copy of a file that cannot be shown to be yours. data.json lists every file a Brick keeps for you.
 - Keys and passwords of any kind.
 - Other people's emails or addresses, and reports other people made.
 `;
 
-/** Past this the ZIP would be too large to open, so later chat files are named instead. */
-const CHAT_FILES_BYTES = 3 * 1024 ** 3;
-const CHAT_FILES = 50_000;
+/** Past this the ZIP would be too large to open, so later files of chats and Bricks are named instead. */
+const SENT_FILES_BYTES = 3 * 1024 ** 3;
+const SENT_FILES = 50_000;
 
 /**
  * What they sent in chats. When the chat server cannot be reached this throws, so the file is made again later rather than
@@ -121,16 +123,33 @@ async function* contents(person: Person, now: Date): AsyncGenerator<ZipEntry> {
   const who = { subject: person.uuid, email: person.email, chatId: person.matrixChatId };
   const sent = await chatsOf(who);
   const notes: string[] = [];
+  let total = 0;
+  let taken = 0;
+  const room = (size: number) => (total += size) <= SENT_FILES_BYTES && ++taken <= SENT_FILES;
   if (!sent) notes.push('Your chats could not be checked as yours, so they are not in this file. Ask us about them.');
   else {
     yield { name: 'chats.json', bytes: Buffer.from(json(sent.chats.map(({ name, messages }) => ({ chat: name || 'Chat without a name', messages })))) };
-    let total = 0;
     for (const [index, sentFile] of sent.files.entries()) {
       const name = `files/chats/${index + 1}-${safe(sentFile.name)}`;
-      total += sentFile.size;
-      if (total > CHAT_FILES_BYTES || index >= CHAT_FILES) missing.push(name);
-      else yield* file(name, () => chatFile(who, sentFile.id));
+      if (room(sentFile.size)) yield* file(name, () => chatFile(who, sentFile.id));
+      else missing.push(name);
     }
+  }
+
+  // Only a copy known to be theirs: a row alone can name somebody else's file (lib/brick-files.ts)
+  const kept = await prisma.botFile.findMany({
+    where: { OR: [{ ownerId: person.userId }, { personRef: { in: person.refs }, ownerId: null }], uploadProven: true },
+    select: { name: true, sizeBytes: true, bucket: true, fileId: true, url: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  const seen = new Set<string>();
+  for (const row of kept) {
+    const store = row.bucket && row.fileId ? `${row.bucket}/${row.fileId}` : row.url;
+    if (!store || seen.has(store)) continue;
+    seen.add(store);
+    const name = `files/bricks/${seen.size}-${safe(row.name)}`;
+    if (room(row.sizeBytes ?? 0)) yield* file(name, () => brickFileBytes(who, row));
+    else missing.push(name);
   }
 
   yield { name: 'data.json', bytes: Buffer.from(json({ madeAt: now.toISOString(), people: await namesOfFriends(tables, person.userId), tables })) };

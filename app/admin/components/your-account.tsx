@@ -310,7 +310,11 @@ export function YourAccount() {
         </div>
         <p className="text-sm leading-snug">{t.address}</p>
         <p className="text-sm leading-snug text-muted-foreground">{t.stays(account.signInHost)} {t.older}</p>
-        <button type="button" className="justify-self-start text-sm font-semibold underline underline-offset-4" onClick={() => signInFirst('file')}>{t.first}</button>
+        {account.file === 'making' ? (
+          <p role="status" className="text-sm font-semibold">{t.fileMaking}</p>
+        ) : (
+          <button type="button" className="justify-self-start text-sm font-semibold underline underline-offset-4" onClick={() => signInFirst(account.file === 'ready' ? 'download' : 'file')}>{t.first}</button>
+        )}
         {wrong}
         {two(quiet(t.keepAccount), <Button variant="destructive" className="h-12 rounded-full" disabled={!messages || busy} onClick={remove}>{t.del}</Button>)}
         <p className="text-center text-xs text-muted-foreground">{messages ? t.undo(goneOn) : t.pick}</p>
