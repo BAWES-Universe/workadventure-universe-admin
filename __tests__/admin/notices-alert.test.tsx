@@ -12,7 +12,7 @@ import { NoticesAlert } from '@/app/admin/components/notices-alert';
 import { ATTENTION_CHANGED_EVENT } from '@/app/admin/components/shell/attention-badge';
 
 const down = { id: 'n1', kind: 'ai-key-down', title: 'My LM Studio is down', body: 'Since 2:14 PM. Guide and Nora reply on Universe AI until it’s back.', badge: 'Down', href: '/admin/you/ai-keys' };
-const moved = { id: 'n2', kind: 'ai-key-moved', title: 'Sam’s bot moved to Universe AI', body: 'Its key was revoked.', badge: null, href: null };
+const moved = { id: 'n2', kind: 'ai-key-moved', title: 'Sam’s Brick moved to Universe AI', body: 'Its key was revoked.', badge: null, href: null };
 
 function answer(notices: unknown[], dismiss: { ok: boolean; status?: number } = { ok: true, status: 200 }) {
   fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
@@ -42,7 +42,7 @@ describe('NoticesAlert', () => {
     expect(screen.getByText('Down')).toBeTruthy();
     expect(screen.getByText(/Guide and Nora reply on Universe AI/)).toBeTruthy();
     expect(screen.getByRole('link', { name: /My LM Studio is down/ }).getAttribute('href')).toBe('/admin/you/ai-keys');
-    expect(screen.getByText('Sam’s bot moved to Universe AI')).toBeTruthy();
+    expect(screen.getByText('Sam’s Brick moved to Universe AI')).toBeTruthy();
     expect(screen.getAllByTestId('notice')).toHaveLength(2);
   });
 
@@ -53,7 +53,7 @@ describe('NoticesAlert', () => {
     render(<NoticesAlert />);
     fireEvent.click(await screen.findByRole('button', { name: 'Dismiss: My LM Studio is down' }));
     await waitFor(() => expect(screen.queryByText('My LM Studio is down')).toBeNull());
-    expect(screen.getByText('Sam’s bot moved to Universe AI')).toBeTruthy();
+    expect(screen.getByText('Sam’s Brick moved to Universe AI')).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledWith('/api/me/notices/n1', { method: 'DELETE' });
     expect(changed).toHaveBeenCalled();
     window.removeEventListener(ATTENTION_CHANGED_EVENT, changed);
@@ -93,7 +93,7 @@ describe('NoticesAlert', () => {
       render(<NoticesAlert />);
       expect(await screen.findByText('Tavily Researcher can’t use Tavily and Attio')).toBeTruthy();
       expect(screen.getByText('Sign-in expired')).toBeTruthy();
-      expect(screen.getByText(/In autonode-labs\. Both stopped accepting this bot’s sign-in \(/)).toBeTruthy();
+      expect(screen.getByText(/In autonode-labs\. Both stopped accepting this Brick’s sign-in \(/)).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Reconnect Tavily' })).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Reconnect Attio' })).toBeTruthy();
       expect(screen.queryByRole('link')).toBeNull();
