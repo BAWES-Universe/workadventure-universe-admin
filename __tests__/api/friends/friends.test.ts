@@ -262,7 +262,12 @@ describe('/api/friends', () => {
     it('can block back without learning they blocked first', async () => {
       await action('a', 'b', 'block');
       expect((await action('b', 'a', 'block')).body).toEqual({ relationship: 'blocked_by_me' });
-      await action('a', 'b', 'unblock');
+      // Theirs looks and works like any Block, before and after the first one is lifted
+      for (const lift of [false, true]) {
+        if (lift) await action('a', 'b', 'unblock');
+        expect(await friendsOf('b')).toMatchObject({ blocked: [{ uuid: 'uuid-a' }], outgoing: [], requestBlocked: [] });
+        expect(await action('b', 'a', 'request')).toEqual({ status: 403, body: { error: 'blocked' } });
+      }
       expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
       expect((await friendsOf('b')).incoming).toEqual([]);
     });
