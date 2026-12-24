@@ -425,9 +425,9 @@ const runInfo = (run: { id: string; state: string }, replay: boolean): RunNowInf
 
 /** Whether a Run now request, or a run already queued, may use this item as it is: on, or paused by the owner themselves. */
 /** A run the owner asked for that was dropped before the bot server was ever handed it (0 tries): it never ran, so it never counts in the runs a day. */
-const NEVER_RAN = { state: 'dropped', attempts: 0 } as const;
+export const NEVER_RAN = { state: 'dropped', attempts: 0 } as const;
 /** Only what Universe AI ran counts in a person's runs a day (a run records it: `universeAi`): a Brick on their own key is never limited by them, and what it ran is never counted, whatever key it has later. */
-const UNIVERSE_AI_RUN = { universeAi: true } as const;
+export const UNIVERSE_AI_RUN = { universeAi: true } as const;
 
 const manualMayRun = (item: { state: string; pausedBy: string | null }): boolean => item.state === 'on' || (item.state === 'paused' && (item.pausedBy === 'owner' || item.pausedBy === null));
 
@@ -713,27 +713,48 @@ export interface RoomSettings {
   goalsShare: number;
 }
 
+/** Why a goal or check of a person can't use Universe AI now: the whole window is used up, or goals and tasks have used their share of it. */
+export type GoalsHold = 'window_full' | 'share_full';
+
+/** Where a person's goals and tasks stand in the running window: the one calculation that both holds a run and says why on the Usage page. */
+export interface GoalsStanding {
+  /** A super admin gave extra usage with no personal limit: nothing is held, and no total or share applies. */
+  noLimit: boolean;
+  /** The replies of one window that goals work their share out of: the usual amount, times any extra running. */
+  total: number;
+  /** The part of goals and tasks, as a percent of the total (the Limits row), and the steps that comes to. */
+  percent: number;
+  share: number;
+  /** The window that is running; null when none is, and then nothing has been counted. */
+  windowStart: Date | null;
+  resumesAt: Date | null;
+  /** What was counted in the window: replies in chat, steps of goals and tasks, and the places runs still hold. */
+  chat: number;
+  tasks: number;
+  inFlight: number;
+  hold: GoalsHold | null;
+}
+
 /**
- * Whether a watch, briefing or goal of this person may use their Universe AI now (game #2002). A model run on Universe AI is usage of
- * the owner in the same window as their chat, and goals and tasks may use only a share of it (a Limits row), so live chat always keeps
- * room: no while the window is used up, or goals and tasks have used their share. Read only: a check never starts a window. A Brick
- * on its owner's own key uses its key and is never held here. Returns when it carries on.
+ * Read only: a check never starts a window. A Brick on its owner's own key uses its key, so what it does is not counted here.
  */
-export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings): Promise<{ ok: true } | { ok: false; resumesAt: Date }> {
+export async function goalsStanding(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings): Promise<GoalsStanding> {
   // A caller inside a transaction passes it, and the settings it has already read, so nothing here takes another connection from the pool
   const [{ signedIn, windowHours }, { goalsShare }, extra] = await Promise.all([
     settings ?? getUniverseAiReplyLimits(),
     settings ?? getBrickLimits(),
     runningExtra(ownerId, now, db),
   ]);
+  const idle = { windowStart: null, resumesAt: null, chat: 0, tasks: 0, inFlight: 0, hold: null };
   // Extra usage a super admin gave (game #1999) raises the person's window while it runs, a multiple of the usual or no limit, so goals and
   // tasks and their share rise with it, exactly as chat does: a person with room on their usage bar is never held
-  if (extra?.noLimit) return { ok: true };
+  if (extra?.noLimit) return { noLimit: true, total: 0, percent: goalsShare, share: 0, ...idle };
   const total = signedIn * (extra?.multiplier ?? 1);
+  const share = Math.max(1, Math.floor((total * goalsShare) / 100));
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
   const ends = window ? new Date(window.startedAt.getTime() + windowHours * 60 * MINUTE) : null;
   // No window, or one that has ended, has nothing counted in it
-  if (!window || !ends || ends <= now) return { ok: true };
+  if (!window || !ends || ends <= now) return { noLimit: false, total, percent: goalsShare, share, ...idle };
   // What was used and what runs still hold are read in ONE statement, so both come from the same snapshot: a call recorded while this reads is
   // either counted as usage or still holds its run's place, never neither. A run still holds its place until a call of its own that is counted
   // here (the same rows the task count takes: a task call, not an error, not a greeting, not on a personal key, inside the window) has been written, so a failed call
@@ -748,11 +769,22 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
         WHERE r."state" = 'claimed' AND r."lease_until" > ${now}
           AND i."owner_id" = ${ownerId} AND i."kind" <> 'reminder' AND b."ai_provider_ref" = ${UNIVERSE_AI_REF}
           AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
+  const counted = Number(rows[0]?.counted ?? 0);
+  const tasks = Number(rows[0]?.counted_tasks ?? 0);
   const inFlight = Number(rows[0]?.in_flight ?? 0);
-  const used = Number(rows[0]?.counted ?? 0) + inFlight;
-  const byTasks = Number(rows[0]?.counted_tasks ?? 0) + inFlight;
-  const share = Math.max(1, Math.floor((total * goalsShare) / 100));
-  return used >= total || byTasks >= share ? { ok: false, resumesAt: ends } : { ok: true };
+  const hold: GoalsHold | null = counted + inFlight >= total ? 'window_full' : tasks + inFlight >= share ? 'share_full' : null;
+  return { noLimit: false, total, percent: goalsShare, share, windowStart: window.startedAt, resumesAt: ends, chat: counted - tasks, tasks, inFlight, hold };
+}
+
+/**
+ * Whether a watch, briefing or goal of this person may use their Universe AI now (game #2002). A model run on Universe AI is usage of
+ * the owner in the same window as their chat, and goals and tasks may use only a share of it (a Limits row), so live chat always keeps
+ * room: no while the window is used up, or goals and tasks have used their share. A Brick on its owner's own key is never held here.
+ * Returns when it carries on.
+ */
+export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings): Promise<{ ok: true } | { ok: false; resumesAt: Date }> {
+  const { hold, resumesAt } = await goalsStanding(ownerId, now, db, settings);
+  return hold && resumesAt ? { ok: false, resumesAt } : { ok: true };
 }
 
 /**
@@ -760,7 +792,7 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
  * call, not a greeting, not a look at an image, inside the window. A run handed out and not finished holds one place until a row like this names it (the bot server
  * names the run on the call); a bot server that does not name the run leaves it holding its place, which can only hold too early, never too late.
  */
-function countedUsage(ownerId: string, since: Date): Prisma.Sql {
+export function countedUsage(ownerId: string, since: Date): Prisma.Sql {
   return Prisma.sql`a."talked_person_id" = ${ownerId} AND a."key_owner_id" IS NULL AND a."error" = false AND a."greeting" = false AND a."image_read" = false AND a."timestamp" >= ${since}`;
 }
 
