@@ -782,6 +782,18 @@ run('the team Library (real database)', () => {
       expect((await credits([source.id])).map((row) => [row.personal, row.team])).toEqual([[false, false]]);
     });
 
+    it('still finds a team revision written without the identity, while the upgrade was rolling out', async () => {
+      await makeUniverse('rolling', 'owner');
+      await join('rolling', 'maker');
+      const source = await makeArtifact('maker', { versions: 2 });
+      const added = await addTeamCopy({ universeId: universes.rolling, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 2 }, ctx());
+      await prisma.libraryItemVersion.updateMany({ where: { itemId: added.item.id }, data: { workId: null } });
+      await prisma.dailyPublication.deleteMany({ where: { artifactId: source.id } });
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 1 }, ctx());
+      expect((await credits([source.id])).map((row) => [row.personal, row.team])).toEqual([[false, false]]);
+    });
+
     it('gives a team one day for a page, its copy and its restored versions, also from before the record', async () => {
       await makeUniverse('once', 'owner');
       await join('once', 'maker');

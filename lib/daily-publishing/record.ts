@@ -42,6 +42,15 @@ export async function workOf(db: Db, artifactId: string, version: number): Promi
 }
 
 /**
+ * The team revisions that hold this work. One written while the upgrade was rolling out carries no identity, so it is still
+ * found by the page and version it was copied from.
+ */
+const holding = (work: string, artifactId: string, version: number): Prisma.LibraryItemVersionWhereInput[] => [
+  { workId: work },
+  { workId: null, sourceVersion: version, item: { sourceArtifactId: artifactId } },
+];
+
+/**
  * Whether people could already see the work in this version: published, shown by a link that showed every change, or given to
  * a team Library. Read BEFORE the write that publishes.
  */
@@ -51,7 +60,7 @@ export async function wasShown(db: Db, userId: string, artifactId: string, versi
   if (rows.some((row) => Boolean(row.publishedAt) || row.shownBefore === true)) return true;
   // The record and the Library revisions both outlive a deleted page
   return Boolean(await db.dailyPublication.findFirst({ where: { userId, workId: work, action: 'publish' }, select: { userId: true } })) ||
-    Boolean(await db.libraryItemVersion.findFirst({ where: { addedById: userId, workId: work }, select: { id: true } }));
+    Boolean(await db.libraryItemVersion.findFirst({ where: { addedById: userId, OR: holding(work, artifactId, version) }, select: { id: true } }));
 }
 
 /** The zone a Game sends with an action: one it cannot mean is dropped, never a reason to refuse the action. */
@@ -107,7 +116,7 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   if (team && teamId !== null) {
     // Given to this team before the record existed. The revision being recorded is already written, so it is left out
     team = !(await tx.libraryItemVersion.findFirst({
-      where: { addedById: userId, workId, item: { universeId: teamId }, NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
+      where: { addedById: userId, item: { universeId: teamId }, OR: holding(workId, artifactId, version), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
       select: { id: true },
     }));
   }
