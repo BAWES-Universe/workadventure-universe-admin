@@ -85,8 +85,9 @@ export async function replaceCheckModelOfKey(
   key: { providerId: string; ownerId: string | null; model?: string | null; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown },
   model: string,
   data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
+  only: Prisma.BotsAiProviderWhereInput = {},
 ): Promise<number> {
-  return (await replaceCheckModelFollowing(key, model, data)).count;
+  return (await replaceCheckModelFollowing(key, model, data, only)).count;
 }
 
 /** The same, and says which Bricks followed the check model to the new one in that same transaction (none when nothing was saved or the model stayed). */
@@ -94,10 +95,11 @@ export async function replaceCheckModelFollowing(
   key: { providerId: string; ownerId: string | null; model?: string | null; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown },
   model: string,
   data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
+  only: Prisma.BotsAiProviderWhereInput = {},
 ): Promise<{ count: number; followers: FollowingBrick[] }> {
   return prisma.$transaction(async (tx) => {
     const saved = await tx.botsAiProvider.updateMany({
-      where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null, ...keyConfigWhere(key) },
+      where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null, ...keyConfigWhere(key), ...only },
       data: { model, ...data },
     });
     // A check that leaves the model as it was changes nobody's choice

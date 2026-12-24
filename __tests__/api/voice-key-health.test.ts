@@ -81,6 +81,7 @@ beforeEach(() => {
   Object.assign(prisma, {
     voiceProvider: { ...table, findMany: async ({ where }: { where: { ownerId: string } }) => rows.filter((r) => r.ownerId === where.ownerId) },
     voiceKeyUsage: { findMany: async () => [], upsert: usageUpsert },
+    $transaction: async (work: (tx: unknown) => unknown) => work(prisma),
     bot: { findMany: async () => [] },
     botVoiceRevision: { findMany: async () => [] },
   });

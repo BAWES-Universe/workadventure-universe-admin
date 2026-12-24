@@ -397,11 +397,13 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, claim }:
   if (!(await keyConfigStillCurrent(key))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
   if (result.ok) {
     // The new check model is saved first: a save that fails leaves a Down key Down, so the next due check tries again
-    if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
+    if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}, claimed))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
     if (key.downSince) await markWorking(key);
     await prisma.botsAiProvider.updateMany({ where: { ...asChecked, ...claimed }, data: { healthCheckedAt: new Date() } });
-  } else if (!(await markDown(key, result.reason, new Date(), claimed)) && !claim) {
-    // A check claimed for a reply that marks nothing was overtaken by newer state, which is left as it is.
+  } else if (!(await markDown(key, result.reason, new Date(), claimed))) {
+    // A check claimed for a reply that marks nothing was overtaken by newer state, which is left as it is: its answer is no word on
+    // the key as it is now, so nothing is done with it
+    if (claim) return { ok: false, busy: true, message: result.message };
     // Already Down: a plainer "stopped" never replaces a better explanation, but a rejection, no credit or a missing model does.
     await prisma.botsAiProvider.updateMany({
       where: asChecked,
@@ -418,7 +420,7 @@ export const KEY_CHANGED_WHILE_CHECKED = 'The key was changed while it was being
  * The key's check model went and another one answered: it is saved with what the provider says about it (#575). False when the key's address,
  * secret or kind changed while it was checked: the answer was about the old ones, nothing was saved, and the check must not be recorded.
  */
-async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Promise<boolean> {
+async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts, only: Prisma.BotsAiProviderWhereInput): Promise<boolean> {
   const caps = cleanFacts(facts);
   // The check took a while: settings saved meanwhile (a new label, say) are kept
   const saved = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
@@ -427,7 +429,7 @@ async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Pr
   else delete settings.caps;
   // The key's row and the Bricks that follow its check model change together (lib/ai-key-refusals.ts): the refusals they had on the old model are not the
   // new one's, and are taken out in the same step. Bricks on a model of their own keep theirs, and so does a check that leaves the model as it was
-  const count = await replaceCheckModelOfKey(key, model, { settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null });
+  const count = await replaceCheckModelOfKey(key, model, { settings: settings as Prisma.InputJsonValue, supportsVision: caps.vision ?? null }, only);
   // Nothing saved: the key's configuration changed meanwhile (the check says nothing about the new one), or someone changed the model (theirs stands)
   if (count === 0) return await keyConfigStillCurrent(key);
   forgetKeyModels(key.providerId);
@@ -439,9 +441,15 @@ async function saveCheckModel(key: KeyRow, model: string, facts: ModelFacts): Pr
  * reported, before anything is waited for: a check for it is claimed, and counts, only while the key still carries that name.
  */
 async function nameRefusalRun(key: KeyRow): Promise<string | null> {
-  const asRead = { providerId: key.providerId, downSince: null, ...keyConfigWhere(key) };
-  await prisma.botsAiProvider.updateMany({ where: { ...asRead, ownerId: { not: null }, checkClaim: null }, data: { checkClaim: randomUUID() } });
-  return (await prisma.botsAiProvider.findUnique({ where: asRead, select: { checkClaim: true } }))?.checkClaim ?? null;
+  const asRead = { providerId: key.providerId, ownerId: { not: null }, downSince: null, ...keyConfigWhere(key) };
+  return await prisma.$transaction(async (tx) => {
+    // A write that changes nothing takes the key's row until the transaction ends, so no reply that works lands between naming
+    // the run and reading the name
+    const held = await tx.botsAiProvider.updateMany({ where: asRead, data: { refusedInARow: { increment: 0 } } });
+    if (held.count === 0) return null;
+    await tx.botsAiProvider.updateMany({ where: { ...asRead, checkClaim: null }, data: { checkClaim: randomUUID() } });
+    return (await tx.botsAiProvider.findUnique({ where: asRead, select: { checkClaim: true } }))?.checkClaim ?? null;
+  });
 }
 
 /**
@@ -480,8 +488,9 @@ async function countRefusedReply(key: KeyRow): Promise<number> {
 
 /** Whether this Brick may be served on this key now, by the rule its credentials go by. */
 async function mayRunOn(key: Pick<KeyRow, 'providerId' | 'ownerId'>, botId: string): Promise<boolean> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true } });
-  if (!bot || bot.deletedAt) return false;
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true, aiProviderRef: true } });
+  // Read here, not taken from the report: a Brick moved to another key meanwhile spends nothing on the one it left
+  if (!bot || bot.deletedAt || bot.aiProviderRef !== key.providerId) return false;
   return (await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot })).ok;
 }
 

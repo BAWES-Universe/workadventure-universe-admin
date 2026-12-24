@@ -158,6 +158,24 @@ run('a key\'s refused replies, in a real database', () => {
     expect((await read()).downSince).not.toBeNull();
   });
 
+  it('a check overtaken by a reply that works replaces no model either', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test', model: 'gpt-x' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-y'], facts: {} });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockImplementationOnce(async () => {
+      await recordReply(providerId, { ok: true });
+      return { ok: true };
+    });
+    await recordReply(providerId, { ok: false, status: 403 });
+    expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ model: 'gpt-x', downSince: null, checkClaim: null });
+    // A check whose claim stands does replace a model that went
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { healthCheckedAt: null } });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockResolvedValueOnce({ ok: true });
+    await recordReply(providerId, { ok: false, status: 403 });
+    expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ model: 'gpt-y', downSince: null });
+  });
+
   it('a reply that works, or a change of model, takes out that Brick alone; a bot that is not the owner\'s own Brick counts nothing', async () => {
     const sara = await person('sara');
     const omar = await person('omar');

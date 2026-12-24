@@ -99,15 +99,18 @@ async function turnedAway(row: SavedKey): Promise<boolean> {
  */
 async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, status: number, now: Date, mayCheck: () => Promise<boolean>) {
   const asRead = { adapter: row.adapter, apiKeyEncrypted: row.apiKeyEncrypted, endpoint: row.endpoint, region: row.region };
-  // Names the refusals since a call last worked (a call that works clears the name). Read before anything is waited for: a check is
-  // claimed, and counts, only while the key still carries that name
   const working = { ...personal(id), ...asRead, downSince: null };
-  await prisma.voiceProvider.updateMany({ where: { ...working, checkClaim: null }, data: { checkClaim: randomUUID() } });
-  const claim = (await prisma.voiceProvider.findFirst({ where: working, select: { checkClaim: true } }))?.checkClaim;
   // Counted before the company is waited for, so a call that works meanwhile clears this one with the rest. On the key as it was read:
-  // a report about a key edited since adds nothing to the new one's run
+  // a report about a key edited since adds nothing to the new one's run.
+  // In the same transaction the refusals since a call last worked are named (a call that works clears the name): the count takes the
+  // key's row, so the name read is the one this refusal joined. A check is claimed, and counts, only while the key still carries it
   const run = refusals(part);
-  await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null }, data: { [run]: { increment: 1 } } });
+  const claim = await prisma.$transaction(async (tx) => {
+    const counted = await tx.voiceProvider.updateMany({ where: working, data: { [run]: { increment: 1 } } });
+    if (counted.count === 0) return null;
+    await tx.voiceProvider.updateMany({ where: { ...working, checkClaim: null }, data: { checkClaim: randomUUID() } });
+    return (await tx.voiceProvider.findFirst({ where: working, select: { checkClaim: true } }))?.checkClaim ?? null;
+  });
   // Down only while the run is still long enough, decided in that statement: a call that worked meanwhile has ended it
   if (await markDown(id, status === 402 ? 'credit' : 'errors', part, now, { ...asRead, [run]: { gte: REFUSED_IN_A_ROW_TO_DOWN } })) return;
   if (!claim || !(await mayCheck())) return;
@@ -146,10 +149,9 @@ export async function reportVoiceKeyCall(
         });
       }
     } else {
-      // Only this job's failures and refusals in a row are over
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0 } });
-      // A check still out, for either job, was asked about a key that has worked since, so its claim goes
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, checkClaim: { not: null } }, data: { checkClaim: null } });
+      // Only this job's failures and refusals in a row are over. A check still out, for either job, was asked about a key that has
+      // worked since, so its claim goes in the same write
+      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }, { checkClaim: { not: null } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0, checkClaim: null } });
     }
   } else if (!key.downSince && (outcome.status === 402 || outcome.status === 403)) {
     await checkRefusedCall(id, part, key, outcome.status, now, mayCheck);
