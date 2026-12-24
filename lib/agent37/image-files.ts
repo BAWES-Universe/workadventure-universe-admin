@@ -27,7 +27,7 @@
 import { HOME_FALLBACK_URL, HOME_PAGE, HOME_PAGE_PATH, HOME_POLICY } from '@/lib/agent37/home-page';
 
 /** Goes up when anything in the image changes; the machine's own set-up (`universe-up`) is redone when it differs from the one it saw. */
-export const IMAGE_SETUP_VERSION = '5';
+export const IMAGE_SETUP_VERSION = '6';
 
 /** The base image. A dated tag is better for reproducible builds; the registered image is pinned by digest at build anyway. */
 export const BASE_IMAGE = 'ghcr.io/agent37-platform/hermes-base';
@@ -57,6 +57,96 @@ RUN mkdir -p /usr/local/share/universe \
 # Hermes' browser tool drives the visible Chromium that the screen shows
 ENV DISPLAY=:99 BROWSER_CDP_URL=http://127.0.0.1:9222 AGENT37_SCREEN_GEOMETRY=1440x900
 USER node
+`;
+
+/** Makes every window the browser has cover the whole screen, through the browser's own DevTools (loopback). Run inline by universe-up. */
+const UNIVERSE_FIT_PY = String.raw`import base64
+import http.client
+import json
+import os
+import socket
+import struct
+import sys
+
+WIDTH = int(sys.argv[1])
+HEIGHT = int(sys.argv[2])
+
+
+def read_exact(sock, count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise EOFError("closed")
+        data += chunk
+    return data
+
+
+def send(sock, text):
+    payload = text.encode()
+    head = bytearray([0x81])
+    if len(payload) < 126:
+        head.append(0x80 | len(payload))
+    else:
+        head.append(0x80 | 126)
+        head += struct.pack(">H", len(payload))
+    mask = os.urandom(4)
+    sock.sendall(bytes(head) + mask + bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload)))
+
+
+def receive(sock):
+    while True:
+        first, second = read_exact(sock, 2)
+        length = second & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", read_exact(sock, 2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", read_exact(sock, 8))[0]
+        data = read_exact(sock, length)
+        if first & 0x0F == 1:
+            return json.loads(data.decode())
+
+
+connection = http.client.HTTPConnection("127.0.0.1", 9222, timeout=5)
+connection.request("GET", "/json/version")
+path = "/" + json.loads(connection.getresponse().read())["webSocketDebuggerUrl"].split("/", 3)[3]
+sock = socket.create_connection(("127.0.0.1", 9222), timeout=5)
+key = base64.b64encode(os.urandom(16)).decode()
+sock.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1:9222\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (path, key)).encode())
+reply = b""
+while b"\r\n\r\n" not in reply:
+    reply += sock.recv(1)
+if b" 101 " not in reply.split(b"\r\n")[0]:
+    raise SystemExit("devtools refused")
+counter = [0]
+
+
+def call(method, params=None):
+    counter[0] += 1
+    send(sock, json.dumps({"id": counter[0], "method": method, "params": params or {}}))
+    while True:
+        message = receive(sock)
+        if message.get("id") == counter[0]:
+            if "error" in message:
+                raise RuntimeError(message["error"].get("message", "error"))
+            return message.get("result", {})
+
+
+done = set()
+for target in call("Target.getTargets")["targetInfos"]:
+    if target.get("type") != "page":
+        continue
+    window = call("Browser.getWindowForTarget", {"targetId": target["targetId"]})
+    if window["windowId"] in done:
+        continue
+    done.add(window["windowId"])
+    bounds = window["bounds"]
+    # A window already over the whole screen is left as it is (a person's own full screen too)
+    if bounds.get("windowState") in ("maximized", "fullscreen") and bounds.get("width", 0) >= WIDTH - 2 and bounds.get("height", 0) >= HEIGHT - 2:
+        continue
+    call("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": {"windowState": "normal"}})
+    call("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": {"windowState": "maximized"}})
+    print("fitted window %s to the screen" % window["windowId"])
 `;
 
 export const UNIVERSE_UP = String.raw`#!/bin/sh
@@ -169,12 +259,22 @@ fi
 # -threads: without it x11vnc waits about 2.3 seconds before it answers each NEW viewer (timed 6 Dec on a real computer: 2.3 s, and 0.1 s with it), and every
 # screen that opens pays that wait
 run x11vnc x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -nopw -quiet -threads
+# The browser's window is as big as the screen that really is there, whatever that is: the base image's own screen is not always the size this script
+# was told (AGENT37_SCREEN_GEOMETRY is only what a screen of our own is started with), and a window sized for the told size covers only part of a bigger
+# screen, so the person's view shows a small page in a black box. A screen whose size cannot be read keeps the told size.
+SCREEN="$(DISPLAY=:99 xdpyinfo 2>/dev/null | awk '/dimensions:/ {print $2; exit}')"
+case "$SCREEN" in
+  [1-9]*x[1-9]*) WIDTH="$(echo "$SCREEN" | cut -dx -f1)"; HEIGHT="$(echo "$SCREEN" | cut -dx -f2)" ;;
+esac
 run websockify websockify --web /usr/share/novnc 6901 127.0.0.1:5900
 # The browser always starts on Home: this runs again after every clean-up and every restart of the browser, so every job starts on it. A machine whose Home file is
 # missing still opens on a small page of ours (never a blank tab)
 HOME_URL="file://__HOME_PAGE_PATH__"
 [ -f "__HOME_PAGE_PATH__" ] || HOME_URL="__HOME_FALLBACK_URL__"
+FIT=0
+[ "$CHILD" = "1" ] || FIT=1
 if ! pgrep -x chromium >/dev/null 2>&1; then
+  FIT=1
   nohup setsid chromium --user-data-dir="$HOME_DIR/.config/universe-chromium" --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
     --no-sandbox --test-type --disable-dev-shm-usage --no-first-run --no-default-browser-check --hide-crash-restore-bubble --start-maximized \
     --window-position=0,0 --window-size="$WIDTH,$HEIGHT" "$HOME_URL" >>"$LOGS/chromium.log" 2>&1 </dev/null &
@@ -207,6 +307,14 @@ while [ "$i" -lt 100 ]; do
   i=$((i+1))
 done
 if ! answers 9222; then echo "ready=0 reason=browser"; exit 1; fi
+# Every window the browser has covers the whole screen: when the browser was just started, and when a person or Orbit brings the computer up (after a
+# restore or a hand-over; a browser that was already running when this image arrived has the old size). The supervisor's own runs leave it alone, so a
+# window is never forced back every few seconds. A failure here never stops the computer from being ready: the browser's own flags have already sized it.
+if [ "$FIT" = "1" ]; then
+  python3 - "$WIDTH" "$HEIGHT" >>"$LOGS/fit.log" 2>&1 <<'FITEND' || true
+__FIT_PY__
+FITEND
+fi
 if ! answers __PORT__; then echo "ready=0 reason=model_address"; exit 1; fi
 if ! answers 6901; then echo "ready=0 reason=screen"; exit 1; fi
 
@@ -220,7 +328,8 @@ exit 0
   .replace(/__VERSION__/g, IMAGE_SETUP_VERSION)
   .replace(/__PORT__/g, String(LOCAL_MODEL_PORT))
   .replace(/__HOME_PAGE_PATH__/g, HOME_PAGE_PATH)
-  .replace(/__HOME_FALLBACK_URL__/g, () => HOME_FALLBACK_URL);
+  .replace(/__HOME_FALLBACK_URL__/g, () => HOME_FALLBACK_URL)
+  .replace('__FIT_PY__\n', () => UNIVERSE_FIT_PY);
 
 export const UNIVERSE_PROXY = String.raw`#!/usr/bin/env python3
 # The model address on this computer: 127.0.0.1:__PORT__. Hermes talks to it as if it were any OpenAI-format server and holds no real key.

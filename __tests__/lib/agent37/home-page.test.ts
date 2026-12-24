@@ -3,7 +3,13 @@
  * itself does with what Orbit writes for it (run for real in a page of its own, with the status file served the way the machine would).
  * What cannot be run here (the real browser's policy, the window, the screen on a phone) is proved on the first real machine.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { JSDOM, ResourceLoader, VirtualConsole } from 'jsdom';
 
 import { DOCKERFILE, IMAGE_SETUP_VERSION, imageFiles } from '@/lib/agent37/image-files';
@@ -61,7 +67,7 @@ describe('what the image holds for the Home page', () => {
   });
 
   it('goes up one in the set-up version, and the script is still well formed', () => {
-    expect(Number(IMAGE_SETUP_VERSION)).toBeGreaterThanOrEqual(5);
+    expect(Number(IMAGE_SETUP_VERSION)).toBeGreaterThanOrEqual(6);
     const run = spawnSync('sh', ['-n'], { input: up(), encoding: 'utf8' });
     expect(run.status).toBe(0);
   });
@@ -204,5 +210,154 @@ describe('the Home page itself', () => {
       expect(page.text('state')).toBe(state);
       page.dom.window.close();
     }
+  });
+});
+
+const have = (command: string) => spawnSync('sh', ['-c', `command -v ${command}`]).status === 0;
+const python = have('python3') ? it : it.skip;
+
+describe('the browser window covers the whole screen of the computer', () => {
+  /** The lines of universe-up that read the real screen size, run in a real shell with a screen of the given size (or none). */
+  const sizeFor = (screen: string | null) => {
+    const lines = up().split('\n');
+    const from = lines.findIndex((line) => line.startsWith('SCREEN="$('));
+    const to = lines.findIndex((line, i) => i > from && line === 'esac');
+    const chosen = lines.slice(from, to + 1).join('\n');
+    const dir = mkdtempSync(join(tmpdir(), 'universe-screen-'));
+    try {
+      const fake = screen === null ? '#!/bin/sh\nexit 1\n' : `#!/bin/sh\necho "  dimensions:    ${screen} pixels (488x305 millimeters)"\n`;
+      writeFileSync(join(dir, 'xdpyinfo'), fake, { mode: 0o755 });
+      const run = spawnSync('sh', ['-c', `WIDTH=1440\nHEIGHT=900\n${chosen}\nprintf '%sx%s' "$WIDTH" "$HEIGHT"`], { encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+      return run.stdout;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it('sizes the window from the screen that is there, before the browser starts, and does not trust the told size alone', () => {
+    const script = up();
+    expect(script).toContain("xdpyinfo 2>/dev/null | awk '/dimensions:/");
+    expect(script.indexOf('SCREEN="$(')).toBeGreaterThan(script.indexOf('run x11vnc'));
+    expect(script.indexOf('SCREEN="$(')).toBeLessThan(script.indexOf('nohup setsid chromium'));
+    expect(DOCKERFILE).toContain('x11-utils');
+  });
+
+  it('a bigger screen than the told one gives the window the bigger size (a 1440x900 window on a 1920x1200 screen was the black box)', () => {
+    expect(sizeFor('1920x1200')).toBe('1920x1200');
+    expect(sizeFor('1440x900')).toBe('1440x900');
+  });
+
+  it('a screen whose size cannot be read keeps the told size', () => {
+    expect(sizeFor(null)).toBe('1440x900');
+    expect(sizeFor('garbage')).toBe('1440x900');
+    expect(sizeFor('0x0')).toBe('1440x900');
+  });
+
+  it('brings every window over the screen when the browser starts or a person or Orbit brings the computer up, and never from the supervisor', () => {
+    const script = up();
+    expect(script).toContain('FIT=0\n[ "$CHILD" = "1" ] || FIT=1');
+    expect(script.indexOf('FIT=1\n  nohup setsid chromium')).toBeGreaterThan(-1);
+    expect(script).toContain('if [ "$FIT" = "1" ]; then');
+    expect(script).toContain("python3 - \"$WIDTH\" \"$HEIGHT\" >>\"$LOGS/fit.log\" 2>&1 <<'FITEND' || true");
+    // After the browser answers, and before the computer says ready
+    expect(script.indexOf('if [ "$FIT" = "1" ]')).toBeGreaterThan(script.indexOf('if ! answers 9222; then echo "ready=0 reason=browser"'));
+    expect(script.indexOf('if [ "$FIT" = "1" ]')).toBeLessThan(script.indexOf('echo "ready=1'));
+    // Only the browser's own window state is touched: no input, no page, no script run in a page
+    const fit = fitScript();
+    expect(fit).not.toMatch(/Input\.|Runtime\.|Page\.|Target\.attach|Emulation\./);
+    expect(fit).toContain('Browser.setWindowBounds');
+  });
+
+  const fitScript = () => {
+    const match = up().match(/<<'FITEND' \|\| true\n([\s\S]*?)\nFITEND\n/);
+    expect(match).not.toBeNull();
+    return match![1];
+  };
+
+  /** A browser's DevTools that keeps its window where the test says, and records every call it is asked for. */
+  const devtools = async (window: { windowState: string; width: number; height: number }) => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const server = createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/devtools/browser/test` }));
+      } else {
+        res.statusCode = 404;
+        res.end();
+      }
+    });
+    server.on('upgrade', (req, socket) => {
+      const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      let buffer = Buffer.alloc(0);
+      const reply = (message: unknown) => {
+        const data = Buffer.from(JSON.stringify(message));
+        const head = data.length < 126 ? Buffer.from([0x81, data.length]) : Buffer.from([0x81, 126, data.length >> 8, data.length & 255]);
+        socket.write(Buffer.concat([head, data]));
+      };
+      socket.on('data', (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        for (;;) {
+          if (buffer.length < 2) return;
+          let length = buffer[1] & 0x7f;
+          let offset = 2;
+          if (length === 126) {
+            length = buffer.readUInt16BE(2);
+            offset = 4;
+          }
+          if (buffer.length < offset + 4 + length) return;
+          const mask = buffer.subarray(offset, offset + 4);
+          const body = Buffer.from(buffer.subarray(offset + 4, offset + 4 + length).map((byte, i) => byte ^ mask[i % 4]));
+          buffer = buffer.subarray(offset + 4 + length);
+          const { id, method, params } = JSON.parse(body.toString());
+          calls.push({ method, params });
+          if (method === 'Target.getTargets') {
+            reply({ id, result: { targetInfos: [{ targetId: 'a', type: 'page' }, { targetId: 'b', type: 'page' }, { targetId: 'w', type: 'service_worker' }] } });
+          } else if (method === 'Browser.getWindowForTarget') {
+            reply({ id, result: { windowId: 7, bounds: { left: 0, top: 0, ...window } } });
+          } else reply({ id, result: {} });
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return { calls, port: (server.address() as AddressInfo).port, close: () => server.close() };
+  };
+
+  const runFit = async (window: { windowState: string; width: number; height: number }, screen: [number, number]) => {
+    const dir = mkdtempSync(join(tmpdir(), 'universe-fit-'));
+    const fake = await devtools(window);
+    try {
+      // The script talks to port 9222 in the image; here it is pointed at the test's own browser
+      writeFileSync(join(dir, 'fit.py'), fitScript().split('9222').join(String(fake.port)));
+      const child = spawn('python3', ['-I', join(dir, 'fit.py'), String(screen[0]), String(screen[1])], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (data) => (out += data));
+      const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
+      return { code, out, calls: fake.calls.map((call) => call.method + ' ' + JSON.stringify(call.params.bounds ?? {})) };
+    } finally {
+      fake.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  python('a window smaller than the screen is made normal and then maximized, once for each window', async () => {
+    const result = await runFit({ windowState: 'normal', width: 1440, height: 900 }, [1920, 1200]);
+    expect(result.code).toBe(0);
+    expect(result.calls.filter((call) => call.startsWith('Browser.setWindowBounds'))).toEqual([
+      'Browser.setWindowBounds {"windowState":"normal"}',
+      'Browser.setWindowBounds {"windowState":"maximized"}',
+    ]);
+    expect(result.out).toContain('fitted window 7');
+  });
+
+  python('a window that already covers the screen is left alone', async () => {
+    const full = await runFit({ windowState: 'maximized', width: 1920, height: 1200 }, [1920, 1200]);
+    expect(full.code).toBe(0);
+    expect(full.calls.some((call) => call.startsWith('Browser.setWindowBounds'))).toBe(false);
+    const fullScreen = await runFit({ windowState: 'fullscreen', width: 1920, height: 1200 }, [1920, 1200]);
+    expect(fullScreen.calls.some((call) => call.startsWith('Browser.setWindowBounds'))).toBe(false);
+    // Maximized but not over the screen (the screen is bigger than when it was maximized): fitted again
+    const stale = await runFit({ windowState: 'maximized', width: 1440, height: 900 }, [1920, 1200]);
+    expect(stale.calls.filter((call) => call.startsWith('Browser.setWindowBounds'))).toHaveLength(2);
   });
 });
