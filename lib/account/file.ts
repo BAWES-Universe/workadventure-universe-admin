@@ -8,11 +8,13 @@ import { getOutputStore } from '@/lib/workbench/store';
 import { ACCOUNT_DATA, SECRETS, type Entry } from '@/lib/account/registry';
 import { personOf, type Person } from '@/lib/account/ids';
 import { accountStore } from '@/lib/account/file-store';
+import { chatFile, chatFiles, chatMessages, ChatNotTheirs, type ChatPerson, type SentChat, type SentFile } from '@/lib/account/chat';
 import { zip, type ZipEntry } from '@/lib/account/zip';
 
 /**
  * "Download my data" (Orbit #508): one ZIP with everything Universe keeps about a person. `data.json` holds their rows, table by
- * table; `files/` holds what they made. Never in it: keys, sign-ins, other people's emails or addresses, or who reported them.
+ * table; `chats.json` what they sent in chats; `files/` what they made and sent. Never in it: keys, sign-ins, other people's
+ * emails or addresses, their messages, or who reported them.
  */
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -65,15 +67,33 @@ async function bytesOf(key: string): Promise<Uint8Array> {
 
 const ABOUT = `Your Universe data.
 
-data.json  Everything kept about you in Universe, table by table. "people" gives the names behind the ids of friends and follows.
-files/     Your artifacts, and files your jobs made for you.
+data.json    Everything kept about you in Universe, table by table. "people" gives the names behind the ids of friends and follows.
+chats.json   What you sent in chat rooms and direct chats, chat by chat. Other people's messages are not in it.
+files/       Your artifacts, files your jobs made for you, and files you sent in chats (files/chats/).
 
 Not in this file:
-- Messages in chat rooms and direct chats between people. They are kept by the chat server, and encrypted chats cannot be read by Universe at all.
-- Files you sent in chats. data.json lists them.
+- The words of encrypted messages. Universe cannot read them, so they are listed with their time only, and files sent in encrypted chats cannot be opened.
+- Other files you sent to Bricks. data.json lists them.
 - Keys and passwords of any kind.
 - Other people's emails or addresses, and reports other people made.
 `;
+
+/** Past this the ZIP would be too large to open, so later chat files are named instead. */
+const CHAT_FILES_BYTES = 3 * 1024 ** 3;
+const CHAT_FILES = 50_000;
+
+/**
+ * What they sent in chats. When the chat server cannot be reached this throws, so the file is made again later rather than
+ * handed over without it. An account the chat server does not tie to them is said so in the file instead: it will not change.
+ */
+async function chatsOf(who: ChatPerson): Promise<{ chats: SentChat[]; files: SentFile[] } | null> {
+  try {
+    return { chats: await chatMessages(who), files: await chatFiles(who) };
+  } catch (error) {
+    if (error instanceof ChatNotTheirs) return null;
+    throw error;
+  }
+}
 
 async function* contents(person: Person, now: Date): AsyncGenerator<ZipEntry> {
   const tables = await personRows(person);
@@ -98,8 +118,24 @@ async function* contents(person: Person, now: Date): AsyncGenerator<ZipEntry> {
   const results = await prisma.ownedResult.findMany({ where: { ownerId: person.userId }, select: { id: true, name: true, storageKey: true } });
   for (const result of results) yield* file(`files/results/${result.id.slice(0, 8)}-${safe(result.name)}`, () => getOutputStore().get(result.storageKey));
 
+  const who = { subject: person.uuid, email: person.email, chatId: person.matrixChatId };
+  const sent = await chatsOf(who);
+  const notes: string[] = [];
+  if (!sent) notes.push('Your chats could not be checked as yours, so they are not in this file. Ask us about them.');
+  else {
+    yield { name: 'chats.json', bytes: Buffer.from(json(sent.chats.map(({ name, messages }) => ({ chat: name || 'Chat without a name', messages })))) };
+    let total = 0;
+    for (const [index, sentFile] of sent.files.entries()) {
+      const name = `files/chats/${index + 1}-${safe(sentFile.name)}`;
+      total += sentFile.size;
+      if (total > CHAT_FILES_BYTES || index >= CHAT_FILES) missing.push(name);
+      else yield* file(name, () => chatFile(who, sentFile.id));
+    }
+  }
+
   yield { name: 'data.json', bytes: Buffer.from(json({ madeAt: now.toISOString(), people: await namesOfFriends(tables, person.userId), tables })) };
-  yield { name: 'about.txt', bytes: Buffer.from(missing.length ? `${ABOUT}\nThese files could not be read this time:\n${missing.join('\n')}\n` : ABOUT) };
+  if (missing.length) notes.push(`These files could not be put in this time:\n${missing.join('\n')}`);
+  yield { name: 'about.txt', bytes: Buffer.from([ABOUT, ...notes].join('\n') + (notes.length ? '\n' : '')) };
 }
 
 export interface FileState {

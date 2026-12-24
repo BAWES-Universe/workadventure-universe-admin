@@ -208,8 +208,16 @@ run('a person’s data file and account deletion', () => {
     process.env.POSTHOG_PROJECT_ID = '1';
     process.env.PLAY_URL = 'https://play.test';
     process.env.ADMIN_API_TOKEN = 'admin-token';
-    // PostHog accepts; the game has closed the chat account
-    global.fetch = jest.fn(async (url: URL | string) => (String(url).endsWith('/chat-account') ? Response.json({ state: 'done' }) : new Response('{}', { status: 202 }))) as unknown as typeof fetch;
+    // PostHog accepts; the game has closed the chat account, and they sent two messages over two pages and one file
+    global.fetch = jest.fn(async (url: URL | string, init?: RequestInit) => {
+      if (String(url).endsWith('/chat-account/file')) return new Response('a cat');
+      if (!String(url).endsWith('/chat-account')) return new Response('{}', { status: 202 });
+      const asked = JSON.parse(String(init?.body)) as { action: string; cursor?: unknown };
+      const message = (text: string) => ({ id: '!a:chat.test', name: 'Team', messages: [{ at: '2026-01-01T00:00:00.000Z', kind: 'message', text }] });
+      if (asked.action === 'messages') return Response.json({ state: 'done', chats: [message(asked.cursor ? 'second' : 'first')], ...(asked.cursor ? {} : { next: { room: '!a:chat.test', from: 't2' } }) });
+      if (asked.action === 'files') return Response.json({ state: 'done', files: [{ id: 'abc', name: '../cat.png', size: 5 }] });
+      return Response.json({ state: 'done' });
+    }) as unknown as typeof fetch;
   });
   beforeEach(() => files.clear());
   afterAll(async () => {
@@ -243,6 +251,33 @@ run('a person’s data file and account deletion', () => {
     expect(text).not.toContain('secret-auth');
     expect([...entries.keys()].filter((name) => name.startsWith('files/artifacts/'))).toHaveLength(1);
     expect(entries.get([...entries.keys()].find((name) => name.startsWith('files/results/'))!)!.toString()).toBe('ticket');
+    const chats = JSON.parse(entries.get('chats.json')!.toString()) as { chat: string; messages: { text: string }[] }[];
+    expect(chats.map((chat) => [chat.chat, chat.messages.map((message) => message.text)])).toEqual([['Team', ['first', 'second']]]);
+    const sentFile = [...entries.keys()].find((name) => name.startsWith('files/chats/'))!;
+    expect(sentFile.split('/')).toHaveLength(3);
+    expect(entries.get(sentFile)!.toString()).toBe('a cat');
+  });
+
+  it('waits rather than hand over a file without the chats, and says so when the chat account is not theirs', async () => {
+    const s = await seed();
+    const answering = global.fetch;
+    const answer = (status: number) => (global.fetch = jest.fn(async () => new Response('{}', { status })) as unknown as typeof fetch);
+    try {
+      await requestFile(s.leaver.id);
+      answer(502);
+      expect(await makeFile(s.leaver.id)).toBe('failed');
+      expect((await fileState(s.leaver.id)).status).toBe('making');
+      answer(409);
+      expect(await makeFile(s.leaver.id, new Date(Date.now() + 3_600_000))).toBe('ready');
+      const opened = await openFile(s.leaver.id);
+      const chunks: Buffer[] = [];
+      for await (const chunk of opened!.body) chunks.push(Buffer.from(chunk));
+      const entries = unzip(Buffer.concat(chunks));
+      expect(entries.has('chats.json')).toBe(false);
+      expect(entries.get('about.txt')!.toString()).toContain('could not be checked as yours');
+    } finally {
+      global.fetch = answering;
+    }
   });
 
   it('can read, delete and rewrite every table the list names', async () => {
@@ -634,7 +669,7 @@ run('a person’s data file and account deletion', () => {
     calls.mockImplementation(async (url: URL | string, init?: RequestInit) => {
       if (!String(url).endsWith('/chat-account')) return new Response('{}', { status: 202 });
       asked.push(JSON.parse(init!.body as string));
-      return Response.json({ state });
+      return Response.json({ state, chats: [], files: [] });
     });
     return asked;
   }
