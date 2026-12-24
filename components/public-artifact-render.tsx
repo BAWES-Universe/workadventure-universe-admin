@@ -16,26 +16,20 @@ function visible(frame: HTMLIFrameElement): boolean {
     style.visibility === 'visible' && style.opacity !== '0' && style.display !== 'none';
 }
 
-// A browser fires iframe load even for error pages. An opaque response, including a cross-origin file whose
-// status the browser withholds, is unknown. A second fetch could succeed even when the frame failed.
-function succeeded(frame: HTMLIFrameElement, markdown: boolean): boolean {
+// What a served page says to its parent once it has loaded (the script added to it, lib/page-links.ts), and the question
+// that asks a page that may have loaded before anyone here was listening.
+const DRAWN = 'universe-artifact-drawn';
+
+// A browser fires iframe load even for error pages, and hides the status of a file on another origin, so only the page
+// itself can say it was drawn. It is given no token, and one that can say so is running. A page without the line, and a
+// drawing shown as a file, stay unknown. A second fetch could succeed even when the frame failed.
+function succeeded(frame: HTMLIFrameElement, markdown: boolean, drawn: boolean): boolean {
   if (markdown) {
     // DocumentFrame sets this only after its own CSP-pinned script measured this exact, inline document.
-    // No App code can run there. Never take readiness messages from a scriptable App.
+    // No App code can run there.
     return frame.hasAttribute('srcdoc') && !!frame.style.getPropertyValue('--document-height');
   }
-  if (!frame.src) return false;
-  // Only for the document that was asked for. An App that replaced itself before its first load makes the replacement fire that load, and the
-  // original's 200 entry would still be there. A same-origin frame (the only one whose status is readable) shows its current address; a frame
-  // that moved to another origin throws, which is also "not the document that was asked for".
-  try {
-    if (frame.contentWindow?.location.href !== frame.src) return false;
-  } catch {
-    return false;
-  }
-  const files = (performance.getEntriesByName(frame.src, 'resource') as PerformanceResourceTiming[])
-    .filter((entry) => entry.name === frame.src && entry.initiatorType === 'iframe');
-  return files.length === 1 && files[0].responseStatus === 200;
+  return drawn;
 }
 
 async function report(artifactId: string, { renderToken, signedIn }: PublicOpening) {
@@ -60,7 +54,7 @@ async function report(artifactId: string, { renderToken, signedIn }: PublicOpeni
 export function PublicArtifactRender({ artifactId, opening, markdown }: { artifactId: string; opening: PublicOpening; markdown: boolean }) {
   const sent = useRef<string | null>(null);
   useEffect(() => {
-    if (window.top !== window || !performance.getEntriesByType || !performance.getEntriesByName) return;
+    if (window.top !== window || !performance.getEntriesByType) return;
     const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
     if (navigation?.type !== 'navigate' || ('activationStart' in navigation && navigation.activationStart)) return;
     if (document.visibilityState !== 'visible' || ('prerendering' in document && document.prerendering)) return;
@@ -70,6 +64,7 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
     // Hydration can start after either the frame or the entire document finished loading.
     let loaded = document.readyState === 'complete';
     let cancelled = false;
+    let drawn = false;
     let paint: number | undefined;
     function cancel() {
       cancelled = true;
@@ -77,12 +72,12 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
     }
     function check() {
       if (!frame || cancelled || !loaded || paint !== undefined || !visible(frame)) return;
-      if (markdown && !succeeded(frame, true)) return;
+      if (!succeeded(frame, markdown, drawn)) return;
       // Let a paint happen between checks. A hidden, replaced or reloaded frame never reports.
       paint = requestAnimationFrame(() => {
         if (!visible(frame)) return;
         paint = requestAnimationFrame(() => {
-          if (cancelled || !visible(frame) || !succeeded(frame, markdown)) return;
+          if (cancelled || !visible(frame) || !succeeded(frame, markdown, drawn)) return;
           sent.current = opening.renderToken;
           void report(artifactId, opening);
         });
@@ -97,6 +92,14 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
       loaded = true;
       check();
     }
+    function heard(event: MessageEvent) {
+      // Only the frame's own window, and only those words
+      if (markdown || !frame || event.source !== frame.contentWindow || event.data?.universe !== DRAWN) return;
+      drawn = true;
+      check();
+    }
+    window.addEventListener('message', heard);
+    if (!markdown) frame.contentWindow?.postMessage({ universe: `${DRAWN}?` }, '*');
     const measured = markdown ? new MutationObserver(check) : undefined;
     measured?.observe(frame, { attributes: true, attributeFilter: ['style'] });
     frame.addEventListener('load', loadedOnce);
@@ -111,6 +114,7 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
       frame.removeEventListener('load', loadedOnce);
       frame.removeEventListener('error', cancel);
       window.removeEventListener('load', hostLoaded);
+      window.removeEventListener('message', heard);
       document.removeEventListener('visibilitychange', cancel);
       window.removeEventListener('pagehide', cancel);
     };
