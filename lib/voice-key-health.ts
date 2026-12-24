@@ -1,9 +1,10 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { startOfMonth } from '@/lib/ai-keys';
 import { decryptApiKey } from '@/lib/encryption';
 import { checkVoiceKeyWithCompany } from '@/lib/voice-key-check';
 import { isOwnSpeechAdapter, loadOwnSpeechServer } from '@/lib/voice-own-server';
-import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, clearRefused, countRefused, judgeFailedReply, type DownReason, type ReplyVerdict } from '@/lib/ai-key-health';
+import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, REFUSED_IN_A_ROW_TO_DOWN, judgeFailedReply, type DownReason, type ReplyVerdict } from '@/lib/ai-key-health';
 
 /**
  * Is a person's voice key working (#749), and what do its bots do while it isn't: they carry on in text until it is back (the
@@ -41,6 +42,9 @@ const personal = (id: string) => ({ id, ownerId: { not: null } });
 /** The job a call was for: a key that does both is judged per job, so one job working does not hide the other failing. */
 export type VoicePart = 'recognition' | 'speech';
 const counter = (part: VoicePart) => (part === 'recognition' ? 'failedRecognition' : 'failedSpeech');
+const refusals = (part: VoicePart) => (part === 'recognition' ? 'refusedRecognition' : 'refusedSpeech');
+/** Every run of a key, over: what a change of its state starts again from. */
+const NO_RUNS = { failedRecognition: 0, failedSpeech: 0, refusedRecognition: 0, refusedSpeech: 0 };
 
 /**
  * One voice reply a key paid for this month (UTC, the month a text key's usage uses), for the bot that spoke. A bot that is gone
@@ -65,11 +69,12 @@ type SavedKey = { adapter: string; apiKeyEncrypted: string | null; endpoint: str
  * Marks a Working key Down, once. `part` is the job whose calls failed, null when the provider turned the whole key away.
  * `asRead` limits it to the key as it was asked about: one replaced meanwhile is not marked for the old one.
  */
-async function markDown(id: string, reason: DownReason, part: VoicePart | null, now: Date, asRead: Partial<SavedKey> & { healthCheckedAt?: Date } = {}) {
-  await prisma.voiceProvider.updateMany({
-    where: { ...personal(id), ...asRead, downSince: null },
-    data: { downSince: now, downReason: reason, downPart: part, failedRecognition: 0, failedSpeech: 0, healthCheckedAt: now },
+async function markDown(id: string, reason: DownReason, part: VoicePart | null, now: Date, only: Prisma.VoiceProviderWhereInput = {}): Promise<boolean> {
+  const flipped = await prisma.voiceProvider.updateMany({
+    where: { ...personal(id), ...only, downSince: null },
+    data: { downSince: now, downReason: reason, downPart: part, ...NO_RUNS, healthCheckedAt: now },
   });
+  return flipped.count > 0;
 }
 
 /** Whether the company (or the person's own speech server) turns the saved key away. No answer, or any other answer, is not a no. */
@@ -86,8 +91,6 @@ async function turnedAway(row: SavedKey): Promise<boolean> {
   return !checked.ok && checked.reason === 'refused';
 }
 
-const voiceRun = (id: string, part: VoicePart, row: SavedKey) => `voice:${id}:${part}:${JSON.stringify([row.adapter, row.apiKeyEncrypted, row.endpoint, row.region])}`;
-
 /**
  * A Working key's call answered 402 or 403, which may be about the words that were to be spoken or heard. The refusal counts
  * toward a run for this job, and a long enough run marks the key Down. Until then the key is asked about, at most once in
@@ -95,11 +98,12 @@ const voiceRun = (id: string, part: VoicePart, row: SavedKey) => `voice:${id}:${
  */
 async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, status: number, now: Date) {
   const asRead = { adapter: row.adapter, apiKeyEncrypted: row.apiKeyEncrypted, endpoint: row.endpoint, region: row.region };
-  // Counted before the company is waited for, so a call that works meanwhile clears this one with the rest
-  if (countRefused(voiceRun(id, part, row))) {
-    await markDown(id, status === 402 ? 'credit' : 'errors', part, now, asRead);
-    return;
-  }
+  // Counted before the company is waited for, so a call that works meanwhile clears this one with the rest. On the key as it was read:
+  // a report about a key edited since adds nothing to the new one's run
+  const run = refusals(part);
+  await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null }, data: { [run]: { increment: 1 } } });
+  // Down only while the run is still long enough, decided in that statement: a call that worked meanwhile has ended it
+  if (await markDown(id, status === 402 ? 'credit' : 'errors', part, now, { ...asRead, [run]: { gte: REFUSED_IN_A_ROW_TO_DOWN } })) return;
   const claimed = await prisma.voiceProvider.updateMany({
     where: { ...personal(id), ...asRead, downSince: null, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
     data: { healthCheckedAt: now },
@@ -116,19 +120,18 @@ export async function reportVoiceKeyCall(id: string, part: VoicePart, outcome: V
   const key = await prisma.voiceProvider.findFirst({ where: personal(id), select: { id: true, downSince: true, downPart: true, adapter: true, apiKeyEncrypted: true, endpoint: true, region: true } });
   if (!key) return null;
   if (outcome.ok) {
-    clearRefused(voiceRun(id, part, key));
     if (part === 'speech' && outcome.botId) await countVoiceReply(id, outcome.botId, now);
     if (key.downSince) {
       // A Down key is Working again when the job that failed works; a key the provider turned away whole, when any job does
       if (!key.downPart || key.downPart === part) {
         await prisma.voiceProvider.updateMany({
           where: { ...personal(id), downSince: { not: null } },
-          data: { downSince: null, downReason: null, downPart: null, failedRecognition: 0, failedSpeech: 0, healthCheckedAt: now },
+          data: { downSince: null, downReason: null, downPart: null, ...NO_RUNS, healthCheckedAt: now },
         });
       }
     } else {
-      // Only this job's failures in a row are over
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: null, [counter(part)]: { gt: 0 } }, data: { [counter(part)]: 0 } });
+      // Only this job's failures and refusals in a row are over
+      await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0 } });
     }
   } else if (!key.downSince && (outcome.status === 402 || outcome.status === 403)) {
     await checkRefusedCall(id, part, key, outcome.status, now);

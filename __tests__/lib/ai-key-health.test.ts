@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
-import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, forgetRefusedRuns, clearRefusedOfKey, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
+import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, forgetModelTurns, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
@@ -27,7 +27,7 @@ const checked = (key: KeyRow) => ({ providerId: key.providerId, endpoint: key.en
 const downNow = (key: KeyRow, over: Partial<KeyRow> = {}): KeyRow => ({ ...key, downSince: new Date('2026-10-19T12:00:00Z'), ...over });
 
 beforeEach(() => {
-  forgetRefusedRuns();
+  forgetModelTurns();
   for (const fn of [...Object.values(db), notice, clear, probe, chat]) fn.mockReset();
   db.updateMany.mockResolvedValue({ count: 1 });
   // The key as it is saved now: the one each test checked, unless a test says it was edited meanwhile
@@ -420,6 +420,21 @@ describe('recordReply', () => {
     const list = { ok: true, models: ['deepseek-chat'], facts: {} };
     const withModel = (over: Partial<KeyRow & { failedReplies: number }> = {}) => row({ model: 'deepseek-chat', ...over });
     const downWrites = () => db.updateMany.mock.calls.filter(([call]) => call.data.downSince instanceof Date);
+    /** The key's run of 402s, as its row holds it: added to by `update`, ended by a working reply or a change of state. */
+    let refused = 0;
+    beforeEach(() => {
+      refused = 0;
+      db.update.mockImplementation(async ({ data }: { data: { refusedInARow?: unknown } }) => {
+        if (data.refusedInARow) refused += 1;
+        return { refusedInARow: refused, failedReplies: 1 };
+      });
+      db.updateMany.mockImplementation(async ({ data }: { data: { refusedInARow?: number } }) => {
+        if (data.refusedInARow === 0) refused = 0;
+        return { count: 1 };
+      });
+    });
+    /** The key as `recordReply` reads it, with the run it has now. */
+    const readWithRun = (over: Record<string, unknown> = {}) => db.findFirst.mockImplementation(async () => ({ ...withModel(over), refusedInARow: refused }));
 
     it('leaves the key Working, and counts nothing, when a check with our own words answers', async () => {
       db.findFirst.mockResolvedValue(withModel());
@@ -462,11 +477,12 @@ describe('recordReply', () => {
       chat.mockResolvedValue({ ok: true });
       await recordReply('key-1', { ok: false, status: 402 });
       expect(downWrites()).toHaveLength(0);
-      expect(db.update).not.toHaveBeenCalled();
+      // Counted on the key as it was read, never as a failed reply
+      expect(db.update).toHaveBeenCalledWith({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null }, data: { refusedInARow: { increment: 1 } }, select: { refusedInARow: true } });
     });
 
     it('marks the key Down as "credit" after several 402s in a row that the short check passed', async () => {
-      db.findFirst.mockResolvedValue(withModel());
+      readWithRun();
       probe.mockResolvedValue(list);
       chat.mockResolvedValue({ ok: true });
       for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
@@ -477,7 +493,7 @@ describe('recordReply', () => {
     });
 
     it('starts that run again when a reply works, and never runs up one for 403s', async () => {
-      db.findFirst.mockResolvedValue(withModel());
+      readWithRun();
       probe.mockResolvedValue(list);
       chat.mockResolvedValue({ ok: true });
       for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
@@ -497,7 +513,7 @@ describe('recordReply', () => {
     });
 
     it('does not put a 402 back into the run when a reply works while its check is waited for', async () => {
-      db.findFirst.mockResolvedValue(withModel());
+      readWithRun();
       probe.mockResolvedValue(list);
       chat.mockResolvedValue({ ok: true });
       chat.mockImplementationOnce(async () => {
@@ -508,14 +524,12 @@ describe('recordReply', () => {
       expect(downWrites()).toHaveLength(0);
     });
 
-    it('starts that run again when the key’s address changes', async () => {
-      db.findFirst.mockResolvedValue(withModel());
+    it('takes the key Down only while the run is still long enough, decided in that statement', async () => {
+      readWithRun();
       probe.mockResolvedValue(list);
       chat.mockResolvedValue({ ok: true });
-      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
-      db.findFirst.mockResolvedValue(withModel({ endpoint: 'https://new.example.com' }));
-      await recordReply('key-1', { ok: false, status: 402 });
-      expect(downWrites()).toHaveLength(0);
+      for (let n = 0; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
+      expect(downWrites()[0][0].where).toMatchObject({ downSince: null, refusedInARow: { gte: REFUSED_IN_A_ROW_TO_DOWN } });
     });
 
     it.each(['unreachable', 'busy', 'other'])('does not take the key Down on one check that came to nothing ("%s")', async (reason) => {
@@ -565,16 +579,6 @@ describe('recordReply', () => {
       await recordReply('key-1', forbidden);
       const claimedAt = db.updateMany.mock.calls[0][0].data.healthCheckedAt;
       expect(downWrites()[0][0].where.healthCheckedAt).toBe(claimedAt);
-    });
-
-    it('starts the run of five again once the key is edited', async () => {
-      db.findFirst.mockResolvedValue(withModel());
-      probe.mockResolvedValue(list);
-      chat.mockResolvedValue({ ok: true });
-      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
-      clearRefusedOfKey('text', 'key-1');
-      await recordReply('key-1', { ok: false, status: 402 });
-      expect(downWrites()).toHaveLength(0);
     });
 
     it('counts a 403 the check passed as that Brick’s request turned down', async () => {

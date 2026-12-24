@@ -49,47 +49,24 @@ export type ReplyVerdict = { counts: false } | { counts: true; down?: DownReason
 /**
  * A call can pass the key check and still be refused because of the key: a 402 on a key too low on credit for a real reply, or a
  * voice job the key may not do while the company's free call takes it. This many in a row, with no working call between, mark the
- * key Down (Envoy's default for consecutive errors). Kept in memory: a restart starts the count again.
+ * key Down (Envoy's default for consecutive errors). Counted on the key's row, so every copy of Orbit adds to the same run.
  */
 export const REFUSED_IN_A_ROW_TO_DOWN = 5;
-const refusedRuns = new Map<string, number>();
-const RUNS_KEPT = 1000;
-
-/** One more refused in this run. True when the run is long enough, and the run then starts again. */
-export function countRefused(run: string): boolean {
-  const count = (refusedRuns.get(run) ?? 0) + 1;
-  // Moved to the end, so the run forgotten first is the one quiet longest
-  refusedRuns.delete(run);
-  if (count >= REFUSED_IN_A_ROW_TO_DOWN) return true;
-  refusedRuns.set(run, count);
-  if (refusedRuns.size > RUNS_KEPT) refusedRuns.delete(refusedRuns.keys().next().value as string);
-  return false;
-}
-
-export const clearRefused = (run: string) => void refusedRuns.delete(run);
-/** An edited key starts its runs again, even one moved back to an address it was on before. */
-export function clearRefusedOfKey(use: 'text' | 'voice', id: string): void {
-  for (const run of refusedRuns.keys()) if (run.startsWith(`${use}:${id}:`)) refusedRuns.delete(run);
-}
-export const forgetRefusedRuns = () => {
-  refusedRuns.clear();
-  turns.clear();
-};
+/** The most keys whose turn among their Bricks' models is remembered. */
+const TURNS_KEPT = 1000;
 
 /** Where each key's next check starts among its Bricks' models, when there are more than one check can ask. */
 const turns = new Map<string, number>();
+export const forgetModelTurns = () => turns.clear();
 function inTurn(providerId: string, models: string[]): string[] {
   const tries = ANSWER_TRIES - 1;
   if (models.length <= tries) return models;
   const start = (turns.get(providerId) ?? 0) % models.length;
   turns.delete(providerId);
   turns.set(providerId, (start + tries) % models.length);
-  if (turns.size > RUNS_KEPT) turns.delete(turns.keys().next().value as string);
+  if (turns.size > TURNS_KEPT) turns.delete(turns.keys().next().value as string);
   return [...models.slice(start), ...models.slice(0, start)];
 }
-
-/** A text key's run: by its address, secret and kind too, so a key that is edited or replaced starts again. */
-const textRun = (key: Pick<KeyRow, 'providerId' | 'apiKeyEncrypted' | 'endpoint' | 'settings'>) => `text:${key.providerId}:${keyConfigOf(key)}`;
 
 export function judgeFailedReply(status: number | undefined, rejected = false): ReplyVerdict {
   if (rejected || status === 401 || status === 403) return { counts: true, down: 'rejected' };
@@ -170,14 +147,15 @@ async function tellOwner(key: KeyRow, since: Date, reason: DownReason) {
 }
 
 /**
- * Marks a Working key Down, once: only the call that flips it writes the notice. Returns true if it flipped. `claimedAt` is the check
- * time a reply's check was claimed with: a key that went Down and came back, or was checked again, since then is left alone.
+ * Marks a Working key Down, once: only the call that flips it writes the notice. Returns true if it flipped. `only` holds it to what
+ * the decision stood on, decided in the same statement: the check time a reply's check was claimed with (a key that went Down and came
+ * back, or was checked again, since then is left alone), or a run of refusals that is still long enough.
  */
-export async function markDown(key: KeyRow, reason: DownReason, now = new Date(), claimedAt?: Date): Promise<boolean> {
+export async function markDown(key: KeyRow, reason: DownReason, now = new Date(), only: Prisma.BotsAiProviderWhereInput = {}): Promise<boolean> {
   const flipped = await prisma.botsAiProvider.updateMany({
     // Only the key as it was read (its address, secret and kind): a check or a reply about an address that was edited since says nothing about the new one
-    where: { providerId: key.providerId, ownerId: { not: null }, downSince: null, ...keyConfigWhere(key), ...(claimedAt ? { healthCheckedAt: claimedAt } : {}) },
-    data: { downSince: now, downReason: reason, failedReplies: 0, healthCheckedAt: now },
+    where: { providerId: key.providerId, ownerId: { not: null }, downSince: null, ...keyConfigWhere(key), ...only },
+    data: { downSince: now, downReason: reason, failedReplies: 0, refusedInARow: 0, healthCheckedAt: now },
   });
   if (flipped.count === 0) return false;
   await tellOwner(key, now, reason);
@@ -189,7 +167,7 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
 }
 
-import { clearBricksRefusals, keyConfigOf, keyConfigStillCurrent, keyConfigWhere, replaceCheckModelOfKey, runNameOf } from '@/lib/ai-key-refusals';
+import { clearBricksRefusals, keyConfigStillCurrent, keyConfigWhere, replaceCheckModelOfKey, runNameOf } from '@/lib/ai-key-refusals';
 export { clearBrickRefusals, clearBricksRefusals } from '@/lib/ai-key-refusals';
 
 /** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
@@ -269,7 +247,7 @@ export async function markWorking(key: Pick<KeyRow, 'providerId' | 'ownerId'> & 
     // A key that carries the configuration it was checked with is marked Working only while it still has it (Edit key, which has just saved the new one, carries none)
     // One that carries the outage it was read in ends only that one
     where: { providerId: key.providerId, ownerId: { not: null }, downSince: key.downSince ?? { not: null }, ...(key.endpoint !== undefined && key.apiKeyEncrypted !== undefined ? keyConfigWhere({ endpoint: key.endpoint, apiKeyEncrypted: key.apiKeyEncrypted, settings: key.settings }) : {}) },
-    data: { downSince: null, downReason: null, failedReplies: 0, healthCheckedAt: now },
+    data: { downSince: null, downReason: null, failedReplies: 0, refusedInARow: 0, healthCheckedAt: now },
   });
   if (flipped.count === 0) return false;
   if (key.ownerId) {
@@ -410,7 +388,7 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, claimedA
     if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
     if (key.downSince) await markWorking(key);
     await prisma.botsAiProvider.updateMany({ where: asChecked, data: { healthCheckedAt: new Date() } });
-  } else if (!(await markDown(key, result.reason, new Date(), claimedAt))) {
+  } else if (!(await markDown(key, result.reason, new Date(), claimedAt ? { healthCheckedAt: claimedAt } : {}))) {
     // Already Down: a plainer "stopped" never replaces a better explanation, but a rejection, no credit or a missing model does.
     await prisma.botsAiProvider.updateMany({
       where: { ...asChecked, ...(claimedAt ? { downSince: { not: null } } : {}) },
@@ -464,6 +442,17 @@ async function checkAfterReply(key: KeyRow, now = new Date()): Promise<KeyCheck 
   return claimed.count > 0 ? await checkAndRecord(key, { afterReply: true, claimedAt: now }) : null;
 }
 
+/** One more 402 in this key's run, in one statement; the run's length now. A report about a key edited or Down since adds nothing. */
+async function countRefusedReply(key: KeyRow): Promise<number> {
+  const bumped = await prisma.botsAiProvider
+    .update({ where: { providerId: key.providerId, ownerId: { not: null }, downSince: null, ...keyConfigWhere(key) }, data: { refusedInARow: { increment: 1 } }, select: { refusedInARow: true } })
+    .catch((error: unknown) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') return null;
+      throw error;
+    });
+  return bumped?.refusedInARow ?? 0;
+}
+
 /**
  * A reply on a personal key worked or failed (the bot server tells us, by bot id, only for replies it really sent
  * through the key). A success clears a run of failures; two failures in a row, or a rejection, mark the key Down (a 402 or 403 only
@@ -484,13 +473,13 @@ export async function recordReply(
   /** The number of the Brick's choice of key and model the reply went out on (`ai_assignment_rev`, served with its credentials), when the bot server sends it. */
   assignment?: number,
 ): Promise<void> {
-  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true } });
+  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true, refusedInARow: true } });
   if (!key) return;
   // Already Down: replies are not going through this key now, so a report says nothing new
   if (key.downSince) return;
   if (outcome.ok) {
-    clearRefused(textRun(key));
-    if (key.failedReplies > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0 } });
+    // A reply that works ends both runs
+    if (key.failedReplies > 0 || key.refusedInARow > 0) await prisma.botsAiProvider.updateMany({ where: { providerId }, data: { failedReplies: 0, ...(key.refusedInARow > 0 ? { refusedInARow: 0 } : {}) } });
     // One reply that works is the proof the model takes that Brick's requests: it leaves the run, the others stay. A reply of a Brick that was
     // never refused changes nothing (the statement finds no entry). A passing check does not do this (the tiny request it sends is the one that passed all along).
     // ...and only that reply: a late one that went out on a model the Brick has left says nothing about the one it is on now (this key's row only,
@@ -511,8 +500,8 @@ export async function recordReply(
     let noted: string | null = null;
     if (outcome.status === 403) noted = await noteRefusal(key, botId, model, assignment);
     // A key low on credit can pass the short check while its real replies keep getting a 402
-    else if (countRefused(textRun(key))) {
-      await markDown(key, 'credit');
+    else if ((await countRefusedReply(key)) >= REFUSED_IN_A_ROW_TO_DOWN) {
+      await markDown(key, 'credit', new Date(), { refusedInARow: { gte: REFUSED_IN_A_ROW_TO_DOWN } });
       return;
     }
     const check = await checkAfterReply(key);

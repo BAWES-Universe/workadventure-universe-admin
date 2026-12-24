@@ -121,6 +121,24 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await runOf(providerId)).toEqual({ [brick.id]: 2 });
   });
 
+  // Counted on the key's row, so reports served by different copies of Orbit add to one run and a working reply on any of them ends it
+  it('takes a key Down on the fifth 402 in a row the check passed, and a reply that works starts the run again', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x'], facts: {} });
+    (probeChat as jest.Mock).mockResolvedValue({ ok: true });
+    const read = () => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    for (let n = 0; n < 4; n++) await recordReply(providerId, { ok: false, status: 402 });
+    expect(await read()).toMatchObject({ refusedInARow: 4, downSince: null });
+    await recordReply(providerId, { ok: true });
+    expect(await read()).toMatchObject({ refusedInARow: 0, downSince: null });
+    // Reports landing together are each counted
+    await Promise.all(Array.from({ length: 5 }, () => recordReply(providerId, { ok: false, status: 402 })));
+    expect(await read()).toMatchObject({ downReason: 'credit', refusedInARow: 0 });
+    expect((await read()).downSince).not.toBeNull();
+  });
+
   it('a reply that works, or a change of model, takes out that Brick alone; a bot that is not the owner\'s own Brick counts nothing', async () => {
     const sara = await person('sara');
     const omar = await person('omar');

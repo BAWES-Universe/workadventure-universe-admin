@@ -2,7 +2,7 @@ import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, type ModelFactsById } from '@/lib/ai-key-models';
-import { clearRefusedOfKey, markWorking } from '@/lib/ai-key-health';
+import { markWorking } from '@/lib/ai-key-health';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
 
@@ -180,6 +180,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
         tested: true,
         testedAt: new Date(),
         healthCheckedAt: new Date(),
+        // The edited key starts its run of refused replies again
+        refusedInARow: 0,
         ...(probed.ok ? { settings } : {}),
         ...(onList ? { supportsVision: caps.vision ?? null } : {}),
       },
@@ -213,7 +215,6 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (count === 0) return { ok: false, status: 409, message: 'This key changed while it was checked. Open Edit again.' };
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
-  clearRefusedOfKey('text', id);
   // It just answered a real chat call, so a key that was Down is Working again
   if (key.downSince) await markWorking({ providerId: key.providerId, ownerId });
   return { ok: true, model, endpoint: target.target.endpoint };

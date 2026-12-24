@@ -2332,6 +2332,9 @@ model BotsAiProvider {
   downSince         DateTime? @map("down_since")
   downReason        String?  @map("down_reason") @db.VarChar(20)
   failedReplies     Int      @default(0) @map("failed_replies")
+  // Replies in a row answered 402 that a passing check could not explain; five mark it Down. Here, not in a process's memory, so every
+  // copy of Orbit counts the same run. A reply that works, an edit and a change of state set it back to 0.
+  refusedInARow     Int      @default(0) @map("refused_in_a_row")
   healthCheckedAt   DateTime? @map("health_checked_at")
   // Replies in a row the provider turned down as a request it will not take (a 400, say), counted for each of the owner's
   // own Bricks: { "<brick id>": count }, for as many Bricks as the owner has. The key is not Down for it and nothing moves, but the key shows
@@ -3694,6 +3697,9 @@ model VoiceProvider {
   downPart           String?  @map("down_part") @db.VarChar(12)
   failedRecognition  Int      @default(0) @map("failed_recognition")
   failedSpeech       Int      @default(0) @map("failed_speech")
+  // Calls of each job answered 402 or 403 in a row, which the company's free call may not explain; five mark the key Down.
+  refusedRecognition Int      @default(0) @map("refused_recognition")
+  refusedSpeech      Int      @default(0) @map("refused_speech")
   healthCheckedAt    DateTime? @map("health_checked_at")
   // The limits its owner changed for bots that use their key (#783): only the values they set (turnSeconds, replyCharacters, replySeconds,
   // listenMinutesPerDay); anything not there follows the server's voice limits. Null = none changed.

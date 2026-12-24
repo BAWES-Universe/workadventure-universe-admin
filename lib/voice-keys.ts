@@ -11,7 +11,6 @@ import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits } from '@/lib/voice-limits';
 import { checkVoiceKeyLimits, readVoiceKeyLimits, savedVoiceKeyLimits, VOICE_KEY_LIMIT_NAMES, type VoiceKeyLimitValues } from '@/lib/voice-limit-values';
 import { healthOf, askForVoiceKeyTry, type VoiceKeyHealth } from '@/lib/voice-key-health';
-import { clearRefusedOfKey } from '@/lib/ai-key-health';
 import { loadVoiceKeyLists } from '@/lib/voice-key-check';
 import { OWN_SPEECH_ENTRY, OWN_SPEECH_LABEL, OWN_SPEECH_NAME, checkOwnSpeechEndpoint, isOwnSpeechAdapter, loadOwnSpeechServer, ownSpeechEndpoint, ownSpeechKey, type OwnSpeechStep } from '@/lib/voice-own-server';
 
@@ -397,7 +396,7 @@ export async function createVoiceKey(ownerId: string, input: z.infer<typeof crea
 }
 
 /** A key or address changed: its record of failures starts clean, so it is tried at once, not after the old one's wait. */
-const CLEAN_HEALTH = { downSince: null, downReason: null, downPart: null, failedRecognition: 0, failedSpeech: 0, healthCheckedAt: null };
+const CLEAN_HEALTH = { downSince: null, downReason: null, downPart: null, failedRecognition: 0, failedSpeech: 0, refusedRecognition: 0, refusedSpeech: 0, healthCheckedAt: null };
 
 /**
  * Where an own speech server now answers (a cloudflared tunnel gets a new address when it restarts). Nothing is saved until the
@@ -504,8 +503,6 @@ export async function updateVoiceKey(ownerId: string, id: string, input: z.infer
       }
     }
   });
-  // A new secret or address starts the runs of refused calls again
-  if (input.apiKey !== undefined || endpoint !== undefined) clearRefusedOfKey('voice', id);
   const row = await owned(id, ownerId);
   if (!row) throw new VoiceKeyRefused('Key not found', 404);
   return summary(row, ownerId);

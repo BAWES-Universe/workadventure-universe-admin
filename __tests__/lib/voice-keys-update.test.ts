@@ -5,10 +5,8 @@
 import { prisma } from '@/lib/db';
 import { getVoiceLimits } from '@/lib/voice-limits';
 import { updateVoiceKey } from '@/lib/voice-keys';
-import { clearRefusedOfKey } from '@/lib/ai-key-health';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
-jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), clearRefusedOfKey: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: (value: string) => value, encryptApiKey: (value: string) => value }));
 jest.mock('@/lib/voice-limits', () => ({ getVoiceLimits: jest.fn() }));
 jest.mock('@/lib/db', () => ({
@@ -50,8 +48,9 @@ it('reads the server’s limits before the save begins, not while the save holds
 
 it('starts a key’s runs of refused calls again when its secret is replaced', async () => {
   const row = { id: 'k1', ownerId: 'u1', adapter: 'elevenlabs', recognition: false, speech: true, models: [], hiddenModels: null, voiceLimits: null };
-  db.$transaction.mockImplementation(async (run: (client: unknown) => unknown) => run({ $queryRaw: jest.fn(async () => []), voiceProvider: { findFirst: jest.fn(async () => row), update: jest.fn() } }));
+  const update = jest.fn();
+  db.$transaction.mockImplementation(async (run: (client: unknown) => unknown) => run({ $queryRaw: jest.fn(async () => []), voiceProvider: { findFirst: jest.fn(async () => row), update } }));
   db.voiceProvider.findFirst.mockResolvedValueOnce(row).mockResolvedValue(null);
   await updateVoiceKey('u1', 'k1', { apiKey: 'sk-new-secret' } as never).catch(() => undefined);
-  expect(clearRefusedOfKey).toHaveBeenCalledWith('voice', 'k1');
+  expect(update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ refusedRecognition: 0, refusedSpeech: 0 }) }));
 });

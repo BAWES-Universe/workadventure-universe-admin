@@ -10,7 +10,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { startOfMonth } from '@/lib/ai-keys';
 import { claimVoiceKeyTry, reportVoiceKeyCall } from '@/lib/voice-key-health';
-import { forgetRefusedRuns, REFUSED_IN_A_ROW_TO_DOWN } from '@/lib/ai-key-health';
+import { REFUSED_IN_A_ROW_TO_DOWN } from '@/lib/ai-key-health';
 import { voiceProviderTable, type ProviderRow } from '../helpers/voice-provider-rows';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
@@ -46,6 +46,8 @@ const row = (changes: ProviderRow = {}): ProviderRow => ({
   downPart: null,
   failedRecognition: 0,
   failedSpeech: 0,
+  refusedRecognition: 0,
+  refusedSpeech: 0,
   healthCheckedAt: null,
   apiKeyEncrypted: 'enc',
   endpoint: null,
@@ -66,7 +68,6 @@ const THEN = at(0);
 
 beforeEach(() => {
   process.env.BOT_SERVICE_TOKEN = 'service-secret';
-  forgetRefusedRuns();
   rows = [row(), row({ id: 'server', ownerId: null })];
   usage = new Map();
   usageUpsert.mockClear();
@@ -192,14 +193,6 @@ describe('what the bot server reports', () => {
       });
       for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(1));
       await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(2));
-      expect(rows[0].downSince).toBeNull();
-    });
-
-    it('starts the run again when the key’s server address changes', async () => {
-      asked(200);
-      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));
-      rows[0].endpoint = 'https://new.example.com';
-      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(2));
       expect(rows[0].downSince).toBeNull();
     });
 
