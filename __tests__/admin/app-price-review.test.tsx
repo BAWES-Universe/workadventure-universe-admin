@@ -25,3 +25,9 @@ it('makes the report fetch failure visible', async () => {
   expect((await screen.findByRole('alert')).textContent).toMatch(/could not be read/);
   expect(screen.queryByText(/private/)).toBeNull();
 });
+
+it('reads an answer in the wrong shape as one that could not be read, never a crash', async () => {
+  (authenticatedFetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+  render(<AppPriceReview />);
+  expect((await screen.findByRole('alert')).textContent).toMatch(/could not be read/);
+});
