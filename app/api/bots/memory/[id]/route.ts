@@ -226,7 +226,7 @@ export async function POST(
     // Saved under an id that is never their email (#505); `sentAs` finds their account
     const sent = (Array.isArray(memories) ? memories : []).map((memory: any) => ({ ...memory, sentAs: memory.userUuid, userUuid: storedPlayerId(String(memory.userUuid)) }));
     // Memory an address's former account left in the bot server is dropped, not written; its Forget is read just below
-    await forgetFormerHolders(botId, [...sent, ...(body.userUuid ? [{ userId: body.userId, userUuid: storedPlayerId(String(body.userUuid)) }] : [])]);
+    await forgetFormerHolders(botId, [...sent, ...(body.userUuid ? [{ userId: body.userId, userUuid: storedPlayerId(String(body.userUuid)) }] : [])], arrived);
 
     // People the owner asked the bot to forget (#435): their entries are not saved, and the bot server is told to drop
     // them from what it keeps in memory. A bot that nobody asked to forget anything has no rows here, so this changes

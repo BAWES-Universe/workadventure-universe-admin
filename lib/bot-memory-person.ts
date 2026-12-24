@@ -106,12 +106,22 @@ export async function lockPeople(tx: MemoryTx, botId: string, userUuids: string[
 export const FORGET_DONE_KEPT_MS = 60 * 60 * 1000;
 
 /**
+ * A save that no longer speaks for what the bot server holds of a person: a whole Forget was reported since it arrived, or
+ * it has waited half as long as those reports are noted, so the note that would say so may be gone.
+ */
+async function overtaken(tx: MemoryTx, botId: string, userUuid: string, since: Date): Promise<boolean> {
+  if (await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } })) return true;
+  // Looked at after the notes were read, so none of this save's could have been dropped before that read
+  return Date.now() - since.getTime() >= FORGET_DONE_KEPT_MS / 2;
+}
+
+/**
  * One rule for what is written to a person's memory row: the save and every Forget run under the same lock, and a save
  * takes out what was forgotten as it is when it writes, not as it was when the save began. Whatever a Forget wrote before
  * the lock was given is read here; whatever comes after waits until the save is written, and then takes it out.
  * `since` is when the save arrived: a whole Forget the bot server has reported since then holds too, as the save was made
- * from what it held before it dropped the person. A save that has waited half as long as those notes are kept is not
- * written at all: the note that would stop it may be gone.
+ * from what it held before it dropped the person. Such a save (overtaken) does nothing at all: it asks for no second Forget
+ * either, which would take what the person has said to the Brick since the first one.
  */
 export async function saveMemoryRow<T>(botId: string, userUuid: string, memories: unknown, write: (tx: MemoryTx, memories: unknown) => Promise<T>, named?: unknown, since?: Date): Promise<T | null | false> {
   return prisma.$transaction(async (tx) => {
@@ -119,6 +129,7 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
     // purge that begins now waits for this write and deletes it. null: purged, nothing was written.
     if (await purgedUnderLock(tx, botId)) return null;
     await lockPeople(tx, botId, [userUuid]);
+    if (since && (await overtaken(tx, botId, userUuid, since))) return false;
     // A whole Forget already waiting, of this person or of everyone, asked for since this save was checked. One this save asks for itself just below is not it
     const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
     await setApartFormer(tx, botId, userUuid);
@@ -129,9 +140,6 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
       return false;
     }
     if (waiting) return false;
-    if (since && (await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }))) return false;
-    // Looked at after the notes were read, so none of this save's could have been dropped before that read
-    if (since && Date.now() - since.getTime() >= FORGET_DONE_KEPT_MS / 2) return false;
     const rows = memories ? await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } }) : [];
     const keys: ForgottenKey[] = rows.map(({ itemKey, createdAt }) => ({ itemKey, createdAt }));
     return write(tx, keys.length > 0 ? withoutForgotten(memories, keys) : memories);
@@ -521,7 +529,7 @@ export async function setFormerRowsApart(botId: string): Promise<void> {
  * start. It is not written, or whoever has the address now would be shown it: the old row is set aside, and a whole Forget
  * has the bot server drop what it holds and start clean.
  */
-export async function forgetFormerHolders(botId: string, saves: { userId?: unknown; userUuid: string }[]): Promise<void> {
+export async function forgetFormerHolders(botId: string, saves: { userId?: unknown; userUuid: string }[], since?: Date): Promise<void> {
   for (const { userId, userUuid } of saves) {
     const namesFormer = typeof userId === 'string' && userId !== '' && !(await mayNameAccount(userId, userUuid));
     if (!namesFormer && !(await formerRowAt(prisma, botId, userUuid))) continue;
@@ -530,7 +538,8 @@ export async function forgetFormerHolders(botId: string, saves: { userId?: unkno
       await lockPeople(tx, botId, [userUuid]);
       // Under the lock: a row another save set aside meanwhile has had its Forget, and asks for no second one
       await setApartFormer(tx, botId, userUuid);
-      if (namesFormer) await turnAway(tx, botId, userUuid, userId as string);
+      // Not for a save the bot server has answered since: it dropped that copy, and what it holds now is the new holder's
+      if (namesFormer && !(since && (await overtaken(tx, botId, userUuid, since)))) await turnAway(tx, botId, userUuid, userId as string);
     });
   }
 }

@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { FORGET_DONE_KEPT_MS, lockPeople } from '@/lib/bot-memory-person';
+import { purgedUnderLock } from '@/lib/brick-purge-lock';
 import { isEmailId, nameForBotServer, storedPlayerId, type BotServerAsker } from './player-id';
 
 /**
@@ -196,6 +197,8 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
   // Together: were the email one gone and its twin left, the same report sent again could no longer tell that they were one
   return prisma.$transaction(
     async (tx) => {
+      // A Brick's purge takes its Forgets and their notes: after one that committed first, nothing is left to note
+      if (await purgedUnderLock(tx, botId)) return 0;
       let removed = 0;
       const reported = new Set(ids);
       const now = new Date();
