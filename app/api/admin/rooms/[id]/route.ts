@@ -10,6 +10,7 @@ import {
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { isStaleSave, STALE_PAGE } from '@/lib/stale-save';
 
 class MapSwitchError extends Error {}
 
@@ -20,6 +21,13 @@ const updateRoomSchema = z.object({
   mapUrl: z.string().url().optional().nullable().or(z.literal('')),
   templateMapId: z.string().uuid().optional().nullable(),
   isPublic: z.boolean().optional(),
+  // What the page loaded, for the settings a stale page must not put back (lib/stale-save.ts).
+  loaded: z.object({
+    slug: z.string(),
+    isPublic: z.boolean(),
+    mapUrl: z.string().nullable(),
+    templateMapId: z.string().nullable(),
+  }).partial().optional(),
 });
 
 // GET /api/admin/rooms/[id]
@@ -321,6 +329,12 @@ export async function PATCH(
       mapUrl = data.mapUrl || undefined;
     }
     // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
+    
+    if (!isAdminToken && isStaleSave(data.loaded, existing, {
+      slug: data.slug, isPublic: data.isPublic, mapUrl, templateMapId,
+    })) {
+      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
+    }
     
     const updateData: typeof data = {};
     if (data.slug !== undefined && data.slug !== existing.slug) updateData.slug = data.slug;

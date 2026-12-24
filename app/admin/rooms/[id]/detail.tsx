@@ -18,6 +18,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { useErrorInView } from '@/app/admin/hooks/use-error-in-view';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -100,6 +101,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const errorRef = useErrorInView(error);
   const [isEditing, setIsEditing] = useState(false);
   const [analytics, setAnalytics] = useState<any>(null);
   const [waNavigating, setWaNavigating] = useState(false);
@@ -348,7 +350,11 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(requestBody),
+        body: JSON.stringify({
+          ...requestBody,
+          // Orbit refuses to change these when someone else has changed them since this page loaded.
+          loaded: { slug: room.slug, isPublic: room.isPublic, mapUrl: room.mapUrl, templateMapId: room.templateMapId ?? null },
+        }),
       });
 
       if (!response.ok) {
@@ -656,11 +662,13 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       )}
 
       {error && (
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Error</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
+        <div ref={errorRef}>
+          <Alert variant="destructive">
+            <AlertCircle className="h-4 w-4" />
+            <AlertTitle>Error</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        </div>
       )}
 
       {isEditing ? (

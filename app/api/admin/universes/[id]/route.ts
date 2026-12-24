@@ -12,6 +12,7 @@ import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
+import { isStaleSave, STALE_PAGE } from '@/lib/stale-save';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -26,6 +27,13 @@ const updateUniverseSchema = z.object({
   allowVoiceBots: z.boolean().optional(),
   // Visiting Bricks (game #2005): whether people may bring their own Brick along here.
   allowVisitingBricks: z.boolean().optional(),
+  // What the page loaded, for the settings a stale page must not put back (lib/stale-save.ts).
+  loaded: z.object({
+    slug: z.string(),
+    isPublic: z.boolean(),
+    hideBotConversations: z.boolean(),
+    allowVisitingBricks: z.boolean(),
+  }).partial().optional(),
 });
 
 // GET /api/admin/universes/[id] - Get a single universe
@@ -241,6 +249,15 @@ export async function PATCH(
       );
     }
     
+    if (!isAdminToken && isStaleSave(data.loaded, existing, {
+      slug: data.slug,
+      isPublic: data.isPublic,
+      hideBotConversations: data.hideBotConversations,
+      allowVisitingBricks: data.allowVisitingBricks,
+    })) {
+      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
+    }
+
     // Check if slug is being changed and already exists
     if (data.slug && data.slug !== existing.slug) {
       if (!validWamSegment(data.slug)) {

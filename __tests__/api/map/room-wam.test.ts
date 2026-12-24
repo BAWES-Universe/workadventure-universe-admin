@@ -208,7 +208,8 @@ describe('room WAM storage requests', () => {
     bytes = undefined;
     jest.mocked(prisma.$queryRaw).mockResolvedValueOnce([]);
     const result = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
-    expect(result.status).toBe(409);
+    expect(result.status).toBe(200);
+    expect((await result.json()).code).toBe('ROOM_CHANGED');
     expect(writes).toEqual([]);
   });
 
@@ -220,8 +221,9 @@ describe('room WAM storage requests', () => {
       return room;
     });
     const result = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
-    expect(result.status).toBe(409);
-    expect((await result.json()).wamUrl).toBeUndefined();
+    // A successful answer, or the game shows "Connection error" in place of this message.
+    expect(result.status).toBe(200);
+    expect((await result.json())).toEqual(expect.objectContaining({ status: 'error', type: 'error', code: 'ROOM_CHANGED' }));
     expect(writes).toEqual([]);
   });
 
@@ -338,7 +340,7 @@ describe('room WAM storage requests', () => {
       return realFetch(url, init);
     });
     const response = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
-    expect(response.status).toBe(second === 200 ? 200 : 503);
+    expect(response.status).toBe(200);
     const data = await response.json();
     if (second === 200) {
       expect(data.wamUrl).toBe(wamUrl);

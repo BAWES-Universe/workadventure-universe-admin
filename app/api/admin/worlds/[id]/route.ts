@@ -8,6 +8,7 @@ import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
+import { isStaleSave, STALE_PAGE } from '@/lib/stale-save';
 
 const updateWorldSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -16,6 +17,8 @@ const updateWorldSchema = z.object({
   isPublic: z.boolean().optional(),
   featured: z.boolean().optional(),
   thumbnailUrl: z.string().url().optional().nullable().or(z.literal('')),
+  // What the page loaded, for the settings a stale page must not put back (lib/stale-save.ts).
+  loaded: z.object({ slug: z.string(), isPublic: z.boolean() }).partial().optional(),
 });
 
 // GET /api/admin/worlds/[id]
@@ -204,6 +207,10 @@ export async function PATCH(
 
     if (refusesFeaturedChange(canFeature, data.featured, existing.featured)) {
       return NextResponse.json({ error: FEATURED_FORBIDDEN }, { status: 403 });
+    }
+
+    if (!isAdminToken && isStaleSave(data.loaded, existing, { slug: data.slug, isPublic: data.isPublic })) {
+      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
     }
     
     // Check if slug is being changed and already exists

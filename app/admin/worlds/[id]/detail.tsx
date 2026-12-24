@@ -11,6 +11,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { useErrorInView } from '@/app/admin/hooks/use-error-in-view';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -99,6 +100,7 @@ function WorldDetail({ view }: { view: WorldView }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const errorRef = useErrorInView(error);
   const [isEditing, setIsEditing] = useState(false);
   const [analytics, setAnalytics] = useState<{ totalAccesses: number } | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -221,16 +223,27 @@ function WorldDetail({ view }: { view: WorldView }) {
 
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
+
+      if (!world) return;
+      // Only what was edited is sent: a form left open must not put someone else's change back.
+      const changes: Partial<World> = {};
+      if (formData.slug !== world.slug) changes.slug = formData.slug;
+      if (formData.name !== world.name) changes.name = formData.name;
+      if ((formData.description || null) !== (world.description || null)) changes.description = formData.description || null;
+      if ((formData.thumbnailUrl || null) !== (world.thumbnailUrl || null)) changes.thumbnailUrl = formData.thumbnailUrl || null;
+      if (formData.isPublic !== world.isPublic) changes.isPublic = formData.isPublic;
+      if (formData.featured !== world.featured) changes.featured = formData.featured;
+      if (Object.keys(changes).length === 0) {
+        setIsEditing(false);
+        return;
+      }
+
       const response = await authenticatedFetch(`/api/admin/worlds/${id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          ...formData,
-          description: formData.description || null,
-          thumbnailUrl: formData.thumbnailUrl || null,
-        }),
+        body: JSON.stringify({ ...changes, loaded: { slug: world.slug, isPublic: world.isPublic } }),
       });
 
       if (!response.ok) {
@@ -381,11 +394,13 @@ function WorldDetail({ view }: { view: WorldView }) {
       )}
 
       {error && (
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Error</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
+        <div ref={errorRef}>
+          <Alert variant="destructive">
+            <AlertCircle className="h-4 w-4" />
+            <AlertTitle>Error</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        </div>
       )}
 
       {isEditing ? (

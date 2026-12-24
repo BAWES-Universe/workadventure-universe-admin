@@ -15,6 +15,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { useErrorInView } from '@/app/admin/hooks/use-error-in-view';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -85,6 +86,7 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const errorRef = useErrorInView(error);
   const [isEditing, setIsEditing] = useState(false);
   const [analytics, setAnalytics] = useState<any>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -203,21 +205,34 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
 
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
+
+      if (!universe) return;
+      // Only what was edited is sent: a form left open must not put someone else's change back.
+      // ownerId is never sent: it belongs to the owner and cannot be changed here.
+      const hideBotConversations = universe.hideBotConversations === true;
+      const allowVisitingBricks = universe.allowVisitingBricks !== false;
+      const changes: Partial<Universe> = {};
+      if (formData.slug !== universe.slug) changes.slug = formData.slug;
+      if (formData.name !== universe.name) changes.name = formData.name;
+      if ((formData.description || null) !== (universe.description || null)) changes.description = formData.description || null;
+      if ((formData.thumbnailUrl || null) !== (universe.thumbnailUrl || null)) changes.thumbnailUrl = formData.thumbnailUrl || null;
+      if (formData.isPublic !== universe.isPublic) changes.isPublic = formData.isPublic;
+      if (formData.featured !== universe.featured) changes.featured = formData.featured;
+      if (formData.hideBotConversations !== hideBotConversations) changes.hideBotConversations = formData.hideBotConversations;
+      if (formData.allowVisitingBricks !== allowVisitingBricks) changes.allowVisitingBricks = formData.allowVisitingBricks;
+      if (Object.keys(changes).length === 0) {
+        setIsEditing(false);
+        return;
+      }
+
       const response = await authenticatedFetch(`/api/admin/universes/${id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          slug: formData.slug,
-          name: formData.name,
-          description: formData.description || null,
-          thumbnailUrl: formData.thumbnailUrl || null,
-          isPublic: formData.isPublic,
-          featured: formData.featured,
-          hideBotConversations: formData.hideBotConversations,
-          allowVisitingBricks: formData.allowVisitingBricks,
-          // ownerId is not included - it belongs to the owner and cannot be changed
+          ...changes,
+          loaded: { slug: universe.slug, isPublic: universe.isPublic, hideBotConversations, allowVisitingBricks },
         }),
       });
 
@@ -350,11 +365,13 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
       )}
 
       {error && (
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Error</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
+        <div ref={errorRef}>
+          <Alert variant="destructive">
+            <AlertCircle className="h-4 w-4" />
+            <AlertTitle>Error</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        </div>
       )}
 
       {isEditing ? (
