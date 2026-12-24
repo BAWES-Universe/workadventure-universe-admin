@@ -298,6 +298,28 @@ run('goals and tasks, in a real database', () => {
     expect(deliveredSchema.parse({ eventId: '$x', report: { outcome: 'spoke', result: 'Four arrived', more: true } }).report).toMatchObject({ more: true });
   });
 
+  it('ends a watch after its one more look finds nothing, but not while it waits for an OK, and not once it was reopened', async () => {
+    const lark = await person('lark');
+    const told = async (words: string) => {
+      const watch = await set(lark, { kind: 'watch', words, condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
+      const [first] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === watch.id);
+      await markDelivered(first.runId, `$${watch.id}`, at(HOUR + 2 * MIN), { outcome: 'spoke', result: 'One arrived', more: true });
+      expect(await finishRun(first.runId, runReportSchema.parse({ state: 'done', attempt: first.attempt, outcome: 'spoke', result: 'One arrived', more: true }), at(HOUR + 2 * MIN))).toMatchObject({ item: { state: 'on' } });
+      return watch;
+    };
+    const look = async (itemId: string, extra: Record<string, unknown>) => {
+      const [run] = (await claimDueRuns(at(2 * HOUR + 3 * MIN))).filter((one) => one.itemId === itemId);
+      return finishRun(run.runId, runReportSchema.parse({ state: 'done', attempt: run.attempt, outcome: 'quiet', result: 'Nothing new', ...extra }), at(2 * HOUR + 4 * MIN));
+    };
+    const [plain, waits, again] = [await told('My shipments'), await told('My parcels'), await told('My letters')];
+    await changeItem(lark.brickId, again.id, { userId: lark.uuid, action: 'done' }, at(HOUR + 3 * MIN));
+    await changeItem(lark.brickId, again.id, { userId: lark.uuid, action: 'reopen' }, at(HOUR + 4 * MIN));
+    await prisma.brickItem.update({ where: { id: again.id }, data: { nextDueAt: at(2 * HOUR) } });
+    expect(await look(plain.id, {})).toMatchObject({ item: { state: 'done', result: 'One arrived' } });
+    expect(await look(waits.id, { progress: { waitingFor: 'Your OK' } })).toMatchObject({ item: { state: 'on' } });
+    expect(await look(again.id, {})).toMatchObject({ item: { state: 'on' } });
+  });
+
   it('keeps a watch on when its delivery said more was left and the report of a bot server from before says nothing of it', async () => {
     const juno = await person('juno');
     const watch = await set(juno, { kind: 'watch', words: 'My shipments', condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });

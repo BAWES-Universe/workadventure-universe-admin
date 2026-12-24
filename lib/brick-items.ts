@@ -1073,6 +1073,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
 
   // Runs handed out and never reported
   const lapsed = await prisma.brickItemRun.findMany({ where: { state: 'claimed', leaseUntil: { lte: now }, ...(kindList ? { item: { kind: { in: kindList } } } : {}) }, orderBy: { leaseUntil: 'asc' }, take: limit, select: { id: true, itemId: true } });
+  // How much of the batch was worked through: a run dropped or given up counts like one handed out
+  let worked = lapsed.length;
   for (const { id, itemId } of lapsed) {
     try {
       const again = await prisma.$transaction(async (tx) => {
@@ -1162,7 +1164,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   // one passes (the Brick on, the item as it was asked, the room in their usage, their runs a day, one at a time per person), then handed out
   // with the same lease. One that cannot start is dropped, with why: it never waits for later, so a tap is never run unexpectedly hours after
   // it. Before the scheduled ones, so a person's tap is never behind a full batch.
-  const queued = await prisma.brickItemRun.findMany({ where: { state: 'queued', ...(kindList ? { item: { kind: { in: kindList } } } : {}) }, orderBy: [{ claimedAt: 'asc' }, { id: 'asc' }], take: roomLeft(limit, out.length), select: { id: true, itemId: true } });
+  const queued = await prisma.brickItemRun.findMany({ where: { state: 'queued', ...(kindList ? { item: { kind: { in: kindList } } } : {}) }, orderBy: [{ claimedAt: 'asc' }, { id: 'asc' }], take: roomLeft(limit, worked), select: { id: true, itemId: true } });
   for (const { id, itemId } of queued) {
     try {
       const claimed = await prisma.$transaction(async (tx) => {
@@ -1172,6 +1174,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (!locked.length) return null;
         const run = await tx.brickItemRun.findUniqueOrThrow({ where: { id }, include: RUN_INCLUDE });
         const drop = async (why: string) => {
+          worked += 1;
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: why, finishedAt: now } });
           return null;
         };
@@ -1201,7 +1204,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
         return handed;
       });
-      if (claimed) out.push(claimedOf(claimed));
+      if (claimed) {
+        worked += 1;
+        out.push(claimedOf(claimed));
+      }
     } catch (error) {
       // One that could not be taken (a deadlock Postgres broke, a dropped connection) stays queued and is looked at again by the next ask
       console.error('[BrickItems] Could not hand out a run that was asked for:', error instanceof Error ? error.message : 'unknown');
@@ -1266,7 +1272,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         WHERE j."owner_id" = i."owner_id" AND j."kind" <> 'reminder' AND r."universe_ai" AND r."state" <> 'queued' AND NOT (r."state" = 'dropped' AND r."attempts" = 0) AND r."claimed_at" > ${new Date(now.getTime() - DAY)}
       ) < ${limits.runsPerDay})
     ORDER BY i."next_due_at" ASC, i."id" ASC
-    LIMIT ${roomLeft(limit, out.length)}`);
+    LIMIT ${roomLeft(limit, worked)}`);
   for (const { id } of due) {
     let claimed: Prisma.BrickItemRunGetPayload<{ include: typeof RUN_INCLUDE }> | null = null;
     let notice: HeldNotice | null = null;
@@ -1660,8 +1666,17 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
         Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null });
       }
     }
-    if (oneOffSent || watchSpoke || goalReached) {
-      Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: report.result ?? item.result, ...NOT_HELD, ...(goalReached ? NOT_ASKING : {}), revision: { increment: 1 } });
+    // A watch kept on for one more look (its last message left something) ends with that look when it finds nothing new, unless it
+    // waits for their OK. Only a message from the watch as it is now counts: reopened or changed, it starts again
+    let lookedAgain: string | null = null;
+    if (kind === 'watch' && report.state === 'done' && report.outcome === 'quiet' && !report.progress?.waitingFor) {
+      const said = await tx.brickItemRun.findFirst({ where: { itemId: item.id, id: { not: runId }, revision: item.revision, deliveredAt: { not: null } }, orderBy: { deliveredAt: 'desc' }, select: { deliveredReport: true } });
+      const last = readDeliveredReport(said?.deliveredReport);
+      lookedAgain = last?.more ? last.result : null;
+    }
+    if (oneOffSent || watchSpoke || lookedAgain !== null || goalReached) {
+      // A look that found nothing says nothing of its own: what the watch last said stays
+      Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: lookedAgain ?? report.result ?? item.result, ...NOT_HELD, ...(goalReached ? NOT_ASKING : {}), revision: { increment: 1 } });
       if (goalReached) await moveChecks(tx, item.id, ['on', 'paused'], { state: 'done', pausedBy: null, doneAt: now }, now, false);
       await endTaskCards(tx, item.botId, item.id, now);
     }
