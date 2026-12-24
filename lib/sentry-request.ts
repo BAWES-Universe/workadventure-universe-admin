@@ -5,7 +5,13 @@
  * It is a list of what is kept, not of what is removed, so a header the app or a proxy adds later is left out too.
  */
 
-const KEPT_HEADERS = new Set(['user-agent', 'content-type', 'content-length', 'accept', 'host']);
+const KEPT_HEADERS = new Set([
+  "user-agent",
+  "content-type",
+  "content-length",
+  "accept",
+  "host",
+]);
 
 // Span and breadcrumb attributes (and anything somebody logged) that are a header, a body, a query or a visitor's address
 const DROPPED_KEY =
@@ -28,20 +34,32 @@ const NAMED_VALUE = /[?#][^?#=]*=/;
 // (@sara_example.test:chat.example.test), plain, encoded or encoded twice. A chat id is made from the email; its server is
 // a host name, an IPv4 address or a bracketed IPv6 address. An email needs a domain that ends in letters, so pkg@1.2.3 is
 // left alone. The name in front may hold any letter and signs like ' (o'neil), but nothing that ends a word in an address
-// or a log line. Every part has a longest length, so a long text stays cheap
+// or a log line. Every part has a longest length, so a long text stays cheap. The chat id's name can be long: each try
+// stops at the next @, so no letter is read twice
 const CHAT_ID =
-  /(?:@|%(?:25){0,3}40)(?:[^\s:@%"<>()[\]{}\\,;?#/]|%(?!(?:25){0,3}(?:3A|40))[0-9A-F]{2}){1,128}(?::|%(?:25){0,3}3A)(?:(?:\[|%(?:25){0,3}5B)(?:[0-9A-F.:]|%(?:25){0,3}3A){2,45}(?:\]|%(?:25){0,3}5D)|[A-Z0-9-]{1,63}(?:\.[A-Z0-9-]{1,63}){0,8})(?:(?::|%(?:25){0,3}3A)\d{1,5})?/gi;
+  /(?:@|%(?:25){0,3}40)(?:[^\s:@%"<>()[\]{}\\,;?#/]|%(?!(?:25){0,3}(?:3A|40))[0-9A-F]{2}){1,1024}(?::|%(?:25){0,3}3A)(?:(?:\[|%(?:25){0,3}5B)(?:[0-9A-F.:]|%(?:25){0,3}3A){2,45}(?:\]|%(?:25){0,3}5D)|[A-Z0-9-]{1,63}(?:\.[A-Z0-9-]{1,63}){0,8})(?:(?::|%(?:25){0,3}3A)\d{1,5})?/gi;
 const EMAIL =
   /[^\s:@"<>()[\]{}\\,;?#/=]{1,64}(?:@|%(?:25){0,3}40)(?:[\p{L}\p{N}-]|%[89A-F][0-9A-F]){1,63}(?:\.(?:[\p{L}\p{N}-]|%[89A-F][0-9A-F]){1,63}){0,8}\.\p{L}{2,24}/giu;
 
+// What the name in front of an email may hold. An encoded letter takes three characters or more, so a name can be longer
+// than EMAIL reads at once, and the rest of it is picked up from here
+const NAME_CHAR = /[^\s:@"<>()[\]{}\\,;?#/=]/;
+
 // An escaped letter, digit, - . _ or ~ means the same written out, so sara%40%65xample.test is an email too
-const PLAIN_ESCAPE = /%(?:2[DE]|3[0-9]|4[1-9A-F]|5[0-9AF]|6[1-9A-F]|7[0-9AE])/gi;
+const PLAIN_ESCAPE =
+  /%(?:2[DE]|3[0-9]|4[1-9A-F]|5[0-9AF]|6[1-9A-F]|7[0-9AE])/gi;
 
 /** The longest a kept header is sent. */
 const MAX_HEADER = 500;
 
 // Not read: the SDK's own working notes (they hold the live request), and code positions, which are not addresses
-const NOT_READ = new Set(['sdkProcessingMetadata', 'stacktrace', 'debug_meta', 'sdk', 'modules']);
+const NOT_READ = new Set([
+  "sdkProcessingMetadata",
+  "stacktrace",
+  "debug_meta",
+  "sdk",
+  "modules",
+]);
 
 /** How deep a record is read. What is deeper is not sent. */
 const MAX_DEPTH = 12;
@@ -51,16 +69,21 @@ const MAX_DEPTH = 12;
  * mark with nothing after it ends a sentence, and stays.
  */
 function withoutTail(piece: string): string {
-  const slash = piece.indexOf('/');
+  const slash = piece.indexOf("/");
   const afterSlash = slash < 0 ? -1 : piece.slice(slash).search(/[?#]/);
-  const marks = [afterSlash < 0 ? -1 : slash + afterSlash, piece.search(NAMED_VALUE)];
-  const cut = Math.min(...marks.filter((mark) => mark >= 0 && mark < piece.length - 1));
+  const marks = [
+    afterSlash < 0 ? -1 : slash + afterSlash,
+    piece.search(NAMED_VALUE),
+  ];
+  const cut = Math.min(
+    ...marks.filter((mark) => mark >= 0 && mark < piece.length - 1),
+  );
   return cut === Infinity ? piece : piece.slice(0, cut);
 }
 
 /** The same text with the query, fragment and any name and password cut from every address in it. */
 export function withoutQueries(value: string): string {
-  return value.replace(SIGN_IN, '//').replace(PIECE, withoutTail);
+  return value.replace(SIGN_IN, "//").replace(PIECE, withoutTail);
 }
 
 /**
@@ -69,15 +92,22 @@ export function withoutQueries(value: string): string {
  */
 function masked(text: string): string {
   const found: [number, number, string][] = [];
-  for (const [pattern, mask] of [
-    [CHAT_ID, '[chat id]'],
-    [EMAIL, '[email]'],
-  ] as const) {
-    for (const match of text.matchAll(pattern)) found.push([match.index ?? 0, (match.index ?? 0) + match[0].length, mask]);
+  for (const match of text.matchAll(CHAT_ID)) {
+    const at = match.index ?? 0;
+    found.push([at, at + match[0].length, "[chat id]"]);
+  }
+  let read = 0;
+  for (const match of text.matchAll(EMAIL)) {
+    let start = match.index ?? 0;
+    const end = start + match[0].length;
+    // Back to where the name begins, never past the address before, so the text is walked once
+    while (start > read && NAME_CHAR.test(text[start - 1])) start--;
+    found.push([start, end, "[email]"]);
+    read = end;
   }
   if (found.length === 0) return text;
   found.sort((a, b) => a[0] - b[0]);
-  let out = '';
+  let out = "";
   let done = 0;
   for (const [start, end, mask] of found) {
     if (start >= done) out += text.slice(done, start) + mask;
@@ -88,8 +118,10 @@ function masked(text: string): string {
 
 /** The same text with every email address and chat id in it masked. */
 export function withoutPeople(value: string): string {
-  const plain = value.includes('%')
-    ? value.replace(PLAIN_ESCAPE, (escape) => String.fromCharCode(parseInt(escape.slice(1), 16)))
+  const plain = value.includes("%")
+    ? value.replace(PLAIN_ESCAPE, (escape) =>
+        String.fromCharCode(parseInt(escape.slice(1), 16)),
+      )
     : value;
   const hidden = masked(plain);
   // A text that names nobody stays as it was written
@@ -98,34 +130,46 @@ export function withoutPeople(value: string): string {
 
 /** One address, cut at its first ? or #, without any name and password. */
 function bareAddress(value: string): string {
-  return value.replace(SIGN_IN, '//').split(/[?#]/, 1)[0];
+  return value.replace(SIGN_IN, "//").split(/[?#]/, 1)[0];
 }
 
 function keptHeaders(headers: object): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(headers)
       .filter(([name]) => KEPT_HEADERS.has(name.toLowerCase()))
-      .map(([name, value]) => [name, typeof value === 'string' ? value.slice(0, MAX_HEADER) : value]),
+      .map(([name, value]) => [
+        name,
+        typeof value === "string" ? value.slice(0, MAX_HEADER) : value,
+      ]),
   );
 }
 
-function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<object>): void {
+function clean(
+  holder: Record<string, unknown>,
+  depth: number,
+  seen: WeakSet<object>,
+): void {
   if (seen.has(holder)) return;
   seen.add(holder);
   for (const [key, value] of Object.entries(holder)) {
     if (depth === 0 && NOT_READ.has(key)) continue;
-    if (key === 'stacktrace') continue;
+    if (key === "stacktrace") continue;
     if (DROPPED_KEY.test(key)) {
       delete holder[key];
-    } else if (typeof value === 'string' || value instanceof String) {
+    } else if (typeof value === "string" || value instanceof String) {
       // A log's message can be a String object. Only a changed text is written back
       const text = String(value);
-      const cleaned = withoutPeople(ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text));
+      const cleaned = withoutPeople(
+        ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text),
+      );
       if (cleaned !== text) holder[key] = cleaned;
-    } else if (value !== null && typeof value === 'object') {
+    } else if (value !== null && typeof value === "object") {
       // A copy: the same headers object can still be in use by the request being served
-      const next = key === 'headers' && !Array.isArray(value) ? (holder[key] = keptHeaders(value)) : value;
-      if (depth + 1 > MAX_DEPTH) holder[key] = '[too deep to read]';
+      const next =
+        key === "headers" && !Array.isArray(value)
+          ? (holder[key] = keptHeaders(value))
+          : value;
+      if (depth + 1 > MAX_DEPTH) holder[key] = "[too deep to read]";
       else clean(next as Record<string, unknown>, depth + 1, seen);
     }
   }
@@ -153,7 +197,8 @@ export function cleanSentryRequest<E extends object>(event: E): E {
   }
   // The trace's name also travels in the envelope's header, which is written from here
   const trace = record.sdkProcessingMetadata?.dynamicSamplingContext;
-  if (trace?.transaction) trace.transaction = withoutPeople(withoutQueries(trace.transaction));
+  if (trace?.transaction)
+    trace.transaction = withoutPeople(withoutQueries(trace.transaction));
   clean(record as Record<string, unknown>, 0, new WeakSet());
   return event;
 }
@@ -162,6 +207,8 @@ export function cleanSentryRequest<E extends object>(event: E): E {
  * Sentry keeps the last console lines as breadcrumbs and sends them with every error. A line can hold what somebody
  * wrote, an email or a token, so none are kept: errors still carry their stack.
  */
-export function withoutConsoleLines<Breadcrumb extends { category?: string }>(breadcrumb: Breadcrumb): Breadcrumb | null {
-  return breadcrumb.category === 'console' ? null : breadcrumb;
+export function withoutConsoleLines<Breadcrumb extends { category?: string }>(
+  breadcrumb: Breadcrumb,
+): Breadcrumb | null {
+  return breadcrumb.category === "console" ? null : breadcrumb;
 }
