@@ -69,44 +69,10 @@ describe('the public artifact page', () => {
     expect(HEIGHT_SCRIPT).not.toMatch(/cookie|storage|fetch|XMLHttp|location/);
   });
 
-  it('draws only pictures written into the document: one from a web address is a link to it', () => {
-    const doc = markdownDocument('![Chart](https://pictures.example/c.png)\n\n![Dot](data:image/png;base64,AAAA)\n\n[![Badge](https://pictures.example/b.png)](https://site.example/)');
-    expect(doc).toContain("img-src data:;");
-    const body = doc.split('<body>')[1].split('<div id="paper"')[0];
-    expect(body).toContain('<a href="https://pictures.example/c.png">Chart</a>');
-    expect(body).toContain('<img src="data:image/png;base64,AAAA" alt="Dot">');
-    expect(body).toContain('<a href="https://site.example/">Badge</a>');
-    expect(body.match(/<img/g)).toHaveLength(1);
-  });
-
-  it("escapes a picture's name once, and no name adds a tag", () => {
-    const body = (markdown: string) => markdownDocument(markdown).split('<body>')[1].split('<div id="paper"')[0];
-    const name = 'a "q" & <b>';
-    const shown = 'a &quot;q&quot; &amp; &lt;b&gt;';
-    expect(body(`![${name}](https://pictures.example/c.png)`)).toContain(`<a href="https://pictures.example/c.png">${shown}</a>`);
-    expect(body(`![${name}](data:image/png;base64,AAAA)`)).toContain(`alt="${shown}"`);
-    expect(body(`[![${name}](https://pictures.example/c.png)](https://site.example/)`)).toContain(`<a href="https://site.example/">${shown}</a>`);
-    expect(body(`![${name}](other:thing)`)).toContain(shown);
-    const hostile = [
-      '![<img src=x onerror=alert(1)>](https://pictures.example/c.png)',
-      '![" onerror="alert(1)](data:image/png;base64,AAAA)',
-      '![<script>](other:thing)',
-      '[![<iframe>](https://pictures.example/c.png)](https://site.example/)',
-      '![x][r]\n\n[r]: https://pictures.example/c.png?a="><meta>',
-    ];
-    for (const markdown of hostile) {
-      expect(body(markdown)).not.toMatch(/<(script|iframe|meta|b)\b|<img src=x|\sonerror="/i);
-    }
-  });
-
-  it('turns a picture inside a link into words at any depth, so a link never holds a link', () => {
-    const body = (markdown: string) => markdownDocument(markdown).split('<body>')[1].split('<div id="paper"')[0];
-    for (const inside of ['**![B](https://p.example/b.png)**', '_~~![B](https://p.example/b.png)~~_', 'see **the ![B](https://p.example/b.png)**']) {
-      const drawn = body(`[${inside}](https://s.example/)`);
-      expect(drawn.match(/<a /g)).toHaveLength(1);
-      expect(drawn).not.toContain('p.example');
-      expect(drawn).toContain('B');
-    }
+  it('draws a picture from another website, as the document wrote it', () => {
+    const doc = markdownDocument('![Chart](https://pictures.example/c.png)');
+    expect(doc).toContain('img-src https: data:;');
+    expect(doc).toContain('<img src="https://pictures.example/c.png" alt="Chart">');
   });
 
   it('holds the frame of a page in a holder page on Orbit, and frames it directly on the shared page', () => {

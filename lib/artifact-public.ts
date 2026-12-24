@@ -1,4 +1,4 @@
-import { Marked, type Token } from 'marked';
+import { Marked } from 'marked';
 
 /**
  * The one script a document carries: it tells the page how tall the document is on screen and how tall it is on paper at a
@@ -19,28 +19,9 @@ const escapeText = (text: string): string =>
  * document (a meta refresh that sends the frame to another address, a form, a script, a frame) therefore never reaches the
  * page as a tag at all, whatever the document's policy says.
  */
-/** A link's words with every picture in them, however deep (bold, struck), turned into its own words. */
-const wordsOnly = (tokens: Token[]): Token[] =>
-  tokens.map((token) => {
-    // A picture's words arrive escaped already; its address does not
-    if (token.type === 'image') return { type: 'text', raw: token.raw, text: token.text || escapeText(token.href) };
-    return 'tokens' in token && token.tokens ? ({ ...token, tokens: wordsOnly(token.tokens) } as Token) : token;
-  });
-
 const documents = new Marked({
-  // A picture that is itself a link, like a badge, stays inside its own link: as its words
-  walkTokens: (token) => {
-    if (token.type === 'link' && token.tokens) token.tokens = wordsOnly(token.tokens);
-  },
   renderer: {
     html: (html: string) => escapeText(html),
-    // Only a picture written into the document itself is drawn. One from a web address is a link to it, as in the docs
-    // window in the game, so opening a document asks nothing of another site.
-    // `text` is the picture's name as the Markdown reader hands it over: escaped already
-    image: (href: string, _title: string | null, text: string) => {
-      if (/^data:image\//i.test(href)) return `<img src="${escapeText(href)}" alt="${text}">`;
-      return /^https?:\/\//i.test(href) ? `<a href="${escapeText(href)}">${text || escapeText(href)}</a>` : text;
-    },
   },
 });
 
@@ -70,8 +51,8 @@ export const KEEP_SINGLE_LINE_BREAKS = true;
 
 /**
  * A document for the public link page: the Markdown drawn as HTML, in a page of its own that the page shows in an iframe
- * without its own origin. The document's own policy blocks everything but styles, pictures written into it and the one
- * script above (by its hash), so nothing a document says can run or reach anything of the viewer.
+ * without its own origin. The document's own policy blocks everything but styles, https images and the one script above
+ * (by its hash), so nothing a document says can run or reach anything of the viewer.
  *
  * A single new line inside a paragraph, a list item or a quote is drawn as a line break (`KEEP_SINGLE_LINE_BREAKS`), the same as the
  * docs window in the game, so one document reads the same in both. Lists, code blocks, tables and two-space breaks
@@ -80,7 +61,7 @@ export const KEEP_SINGLE_LINE_BREAKS = true;
 export function markdownDocument(markdown: string): string {
   const html = documents.parse(markdown, { async: false, gfm: true, breaks: KEEP_SINGLE_LINE_BREAKS }) as string;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'sha256-${HEIGHT_SCRIPT_HASH}'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; script-src 'sha256-${HEIGHT_SCRIPT_HASH}'">
 <base target="_blank">
 <style>
 :root { color-scheme: dark; }
