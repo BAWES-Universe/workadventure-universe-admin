@@ -75,7 +75,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const still = await prisma.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
     const pickedAs = still?.userUuid ?? person.userUuid;
     // Whose the picked row is, taken from that row alone and never changed once known. A save by whoever has the address
-    // since can put their own name on the row, and they were not picked. Where the row is gone, no other row says
+    // since can put their own name on the row, and they were not picked. So the person is their account where the row says
+    // it, and else the row itself: with neither there is nobody to forget, and nothing is written
     const pickedUserId = person.userId ?? movedAs ?? still?.userId ?? null;
     const who = storedPlayerId(currentIdOf(pickedAs));
     const history = earlierIdOf(who);
@@ -83,6 +84,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const identify = async (tx: Prisma.TransactionClient) => {
       const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
       const ownerId = pickedUserId ?? now?.userId ?? null;
+      const gone = !now && !ownerId;
       const account = ownerId ? await tx.user.findUnique({ where: { id: ownerId }, select: { email: true, uuid: true } }) : null;
       // Their address too, where the release before #505 may know them by it: what it wrote under it since the move above
       // goes as well, and a save it finishes after this checks for that name
@@ -90,7 +92,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const addresses = [...new Set([...(await addressesStillKept(tx, id, [who])), ...own])];
       const theirIds = await idsOfAccount(tx, id, ownerId);
       const nowAs = now?.userUuid ?? pickedAs;
-      return { nowAs, ownerId, addresses, theirIds, names: [pickedAs, person.userUuid, who, nowAs, ...addresses, ...theirIds] };
+      return { gone, nowAs, ownerId, addresses, theirIds, names: [pickedAs, person.userUuid, who, nowAs, ...addresses, ...theirIds] };
     };
     const forget = () => prisma.$transaction(async (tx) => {
       await lockRowMoves(tx, id);
@@ -99,7 +101,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       await lockPeople(tx, id, before.names);
       // Looked at again, now that nothing of theirs can change. Where they have a name that is not locked, all of it starts
       // over: a lock taken while others are held can cross their own Forget, which takes them in one order
-      const { nowAs, ownerId, addresses, theirIds, names: theirNames } = await identify(tx);
+      const { gone, nowAs, ownerId, addresses, theirIds, names: theirNames } = await identify(tx);
+      // A move put what it held into another row, or a Forget removed it: whoever manages picks again from what is there
+      if (gone) return 'gone' as const;
       if (theirNames.some((name) => !before.names.includes(name))) return null;
       // Their rows under the saved id or an address, any kept as history, and every other row of their account or under one of
       // its ids: a Brick can hold one under the account's own id and one under its address
@@ -121,9 +125,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // And every other id of their account, saved or not, less any another account is kept under
       const taken = new Set(family.flatMap((row) => (row.userId && row.userId !== ownerId ? [row.userUuid] : [])));
       const names = [...new Set([...picks, ...theirIds.filter((name) => !taken.has(name)), ...family.flatMap((row) => (ownerId && row.userId === ownerId ? [row.userUuid] : []))])];
-      // Where the saved id is the other account's, no notice that a bot server would read as that id is written, whatever
-      // name it is under: an address is sent to a current bot server as the saved id. What is kept under those names still goes
-      const tell = (name: string) => !isSetAsideId(name) && !(shared && storedPlayerId(name) === who);
+      // No notice that a bot server would read as an id another account is kept under, whatever name it is under: an address
+      // is sent to a current bot server as the saved id. What is kept under those names still goes
+      const othersIds = new Set(family.flatMap((row) => (row.id !== person.id && row.userId && row.userId !== ownerId ? [storedPlayerId(row.userUuid)] : [])));
+      if (shared) othersIds.add(who);
+      const tell = (name: string) => !isSetAsideId(name) && !othersIds.has(storedPlayerId(name));
       for (const userUuid of names) if (tell(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
@@ -140,6 +146,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     let forgotten = await forget();
     for (let again = 0; forgotten === null && again < 2; again++) forgotten = await forget();
     if (forgotten === null) throw new Error('Who to forget kept changing');
+    if (forgotten === 'gone') return json(request, { error: 'The Brick does not remember that person.' }, 404);
     return json(request, { forgotten, everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
