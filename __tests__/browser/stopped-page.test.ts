@@ -8,7 +8,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import type { Browser, Page } from 'playwright';
-import { heldPageDocument, SHARED_PAGE_LEFT_SCRIPT } from '@/lib/shared-page-policy';
+import { heldPageDocument, sharedPageLeftScript, sharedPagePolicy } from '@/lib/shared-page-policy';
 import { withLinkOpener } from '@/lib/page-links';
 
 const inBrowser = process.env.BROWSER_TEST === 'yes' ? describe : describe.skip;
@@ -37,7 +37,7 @@ async function bundle(): Promise<string> {
         import { createElement } from 'react';
         import { createRoot } from 'react-dom/client';
         import { ArtifactPageFrame } from '@/components/artifact-frame';
-        createRoot(document.getElementById('root')).render(createElement(ArtifactPageFrame, window.frameProps));
+        createRoot(document.getElementById('root')).render(createElement(ArtifactPageFrame, { ...window.frameProps, again: () => { window.askedAgain = (window.askedAgain || 0) + 1; } }));
       `,
       resolveDir: root,
       loader: 'js',
@@ -74,10 +74,10 @@ inBrowser('a page that tries to go to another website', () => {
       const address = `${files}/page/index.html`;
       const props = { title: 'Menu', url: address, sandbox: held ? `${PAGE_SANDBOX} allow-same-origin` : PAGE_SANDBOX, className: 'frame', ...(held ? { held: heldPageDocument(address, 'Menu', PAGE_SANDBOX) } : {}) };
       return {
-        ...(held ? {} : { policy: `frame-src 'self' ${files}` }),
+        ...(held ? {} : { policy: sharedPagePolicy(files) }),
         body:
           `<!doctype html><style>#root,.frame{display:block;width:600px;height:500px;border:0}</style>` +
-          (held ? '' : `<script>${SHARED_PAGE_LEFT_SCRIPT}</script><iframe class="early" sandbox="${PAGE_SANDBOX}" src="${address}"></iframe>`) +
+          (held ? '' : `<script>${sharedPageLeftScript(address)}</script><iframe class="early" sandbox="${PAGE_SANDBOX}" src="${address}"></iframe>`) +
           `<div id="root"></div><script>window.frameProps=${JSON.stringify(props).replace(/</g, '\\u003c')}</script><script src="/bundle.js"></script>`,
       };
     });
@@ -115,6 +115,8 @@ inBrowser('a page that tries to go to another website', () => {
       await tab.getByTestId('artifactLeftBack').click();
       await artifact(tab, where).getByText('Dinner').waitFor();
       expect(await tab.getByTestId('artifactLeft').count()).toBe(0);
+      // The page that gave the address is asked for a new one: a private page's is made for one drawing
+      expect(await tab.evaluate(() => (window as unknown as { askedAgain?: number }).askedAgain)).toBe(1);
       await tab.context().close();
     }, 30_000);
 
@@ -138,6 +140,45 @@ inBrowser('a page that tries to go to another website', () => {
       await tab.context().close();
     }, 30_000);
   });
+
+  describe.each(['/held', '/shared'] as const)('on %s, further', (where) => {
+    it('keeps the page for a mail or phone address, from a link or its script, and for what it made itself', async () => {
+      const tab = await open(
+        where,
+        `<a href="mailto:a@example.test">Mail</a> <a href="">Again</a><p>Dinner</p><button onclick="location.href='tel:+100'">Call</button>` +
+          `<button onclick="location.href=window.URL.createObjectURL(new Blob(['<p>Made here</p><img src=${other}/x.png>'],{type:'text/html'}))">Make</button>`
+      );
+      const shown = artifact(tab, where);
+      await shown.getByRole('button', { name: 'Call' }).click();
+      await shown.getByRole('link', { name: 'Again' }).click();
+      await shown.getByText('Dinner').waitFor();
+      expect(tab.context().pages()).toHaveLength(1);
+      await shown.getByRole('link', { name: 'Mail' }).click();
+      await tab.waitForTimeout(500);
+      expect(await tab.getByTestId('artifactLeft').count()).toBe(0);
+      // The shared page's own header holds no `blob:`, as before
+      if (where === '/held') {
+        await shown.getByRole('button', { name: 'Make' }).click();
+        await shown.getByText('Made here').waitFor();
+        expect(asked).toBe(0);
+      }
+      await tab.context().close();
+    }, 30_000);
+
+    it('is stopped at another page of the file host, and names no website for it', async () => {
+      const tab = await open(where, '<script>setTimeout(() => (location.href = "/another/index.html"), 800)</script>');
+      await tab.getByTestId('artifactLeft').waitFor();
+      expect(await tab.getByTestId('artifactLeftSite').count()).toBe(0);
+      expect(await tab.getByTestId('artifactLeftOpen').count()).toBe(0);
+      await tab.context().close();
+    }, 30_000);
+  });
+
+  it('cannot be kept from saying so by the name a script gives itself', async () => {
+    const tab = await open('/held', `<script>setTimeout(() => (location.href = "${other}/next"), 800)\n//# sourceURL=${orbit}/extension:x</script>`);
+    await tab.getByTestId('artifactLeft').waitFor();
+    await tab.context().close();
+  }, 30_000);
 
   it('is heard on the shared page although it left before the screen’s code had started', async () => {
     const tab = await open('/shared', `<meta http-equiv="refresh" content="0;url=${other}/next">`);

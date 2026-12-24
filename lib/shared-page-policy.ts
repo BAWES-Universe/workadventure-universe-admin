@@ -1,3 +1,6 @@
+/** Mail, phone and message apps: a link or a script may open them beside a page, which stays where it is. */
+const APPS = 'mailto: tel: sms: whatsapp:';
+
 /**
  * The Content-Security-Policy of the shared page (/a/:id): never framed itself, and the frames it holds are only its own
  * (a document's, drawn from its text) or the address the artifacts' files are served from. A document that somehow sent
@@ -11,7 +14,7 @@ export function sharedPagePolicy(artifactsPublicUrl: string | undefined = proces
   } catch {
     origin = undefined;
   }
-  return `frame-ancestors 'none'; frame-src ${["'self'", origin].filter(Boolean).join(' ')};`;
+  return `frame-ancestors 'none'; frame-src ${["'self'", origin].filter(Boolean).join(' ')} ${APPS};`;
 }
 
 /** Text that is safe inside a quoted value. */
@@ -26,14 +29,8 @@ export const ARTIFACT_LEFT = 'universe-artifact-left';
  */
 const onStopped = (report: string): string =>
   `addEventListener("securitypolicyviolation",function(event){` +
-  `if(String(event.effectiveDirective||event.violatedDirective).indexOf("frame-src")!==0||/extension:/.test(String(event.sourceFile)))return;` +
+  `if(String(event.effectiveDirective||event.violatedDirective).indexOf("frame-src")!==0)return;` +
   `var to=String(event.blockedURI);${report}})`;
-
-/**
- * For the shared link page, which frames the artifact itself: it is in the page before the frame is, so a page that leaves
- * at once is heard although Orbit's own code has not started yet.
- */
-export const SHARED_PAGE_LEFT_SCRIPT = onStopped(`window.artifactLeftFor=to;dispatchEvent(new Event("${ARTIFACT_LEFT}"))`);
 
 /** The one address, written as a policy source. `;` and `,` would end it, so they are written as codes. */
 function sourceOf(address: string): string {
@@ -55,10 +52,31 @@ function sourceOf(address: string): string {
 export function heldPageDocument(address: string, title: string, sandbox: string): string {
   return (
     `<!doctype html><html><head><meta charset="utf-8">` +
-    `<meta http-equiv="Content-Security-Policy" content="${quoted(`frame-src ${sourceOf(address)}`)}">` +
+    `<meta http-equiv="Content-Security-Policy" content="${quoted(onlyThePage(address))}">` +
     `<style>html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}</style>` +
     `<script>${onStopped(`parent.postMessage({universe:"${ARTIFACT_LEFT}",to:to},"*")`)}</script>` +
     `</head><body><iframe title="${quoted(title)}" src="${quoted(address)}" sandbox="${quoted(sandbox)}" referrerpolicy="no-referrer"></iframe>` +
     `</body></html>`
+  );
+}
+
+/** What an artifact's frame may hold: its own address, the apps, and what the page made itself (`blob:`, under its own lock). */
+const onlyThePage = (address: string): string => {
+  const source = sourceOf(address);
+  return source === "'none'" ? `frame-src ${source}` : `frame-src ${source} blob: ${APPS}`;
+};
+
+/**
+ * For the shared link page, which frames the artifact itself. It goes in the page before the frame does, so a page that
+ * leaves at once is heard although Orbit's own code has not started yet. It also narrows that page's frames to the one
+ * artifact: the header can name only the whole file host.
+ */
+export function sharedPageLeftScript(address: string): string {
+  const policy = JSON.stringify(onlyThePage(address)).replace(/</g, '\\u003c');
+  return (
+    `(function(){var rule=document.createElement("meta");rule.httpEquiv="Content-Security-Policy";rule.content=${policy};` +
+    `document.head.appendChild(rule);` +
+    onStopped(`window.artifactLeftFor=to;dispatchEvent(new Event("${ARTIFACT_LEFT}"))`) +
+    `})()`
   );
 }
