@@ -2,12 +2,16 @@
  * A page (an artifact of the kinds `app` and `page`) is shown in a frame that holds its own address and nothing else, so
  * an ordinary link to a website would be stopped there. This small script, added to the file as it is served, opens such a
  * link (and a mail, phone or message link) in a new tab instead. A link to a part of the same page stays in the page, and a link that already names another
- * tab is left as it is.
+ * tab is left as it is. The script also tells the window holding the page that it has loaded (`universe-artifact-drawn`):
+ * the window cannot see that for itself on a file of another origin.
  *
  * It is part of what is served, never of what was written: it goes on when a page is stored and comes off when the page is
  * read back (Code view, downloads, edits).
  */
-const OPENER = `<script data-universe-links>addEventListener("click", function (event) {
+const OPENER = `<script data-universe-links>addEventListener("load", function () {
+  if (parent !== window) parent.postMessage({ universe: "universe-artifact-drawn" }, "*");
+});
+addEventListener("click", function (event) {
   var link = (event.composedPath ? event.composedPath() : [event.target]).find(function (node) {
     return (node.localName === "a" || node.localName === "area") && (node.hasAttribute("href") || node.hasAttribute("xlink:href"));
   });

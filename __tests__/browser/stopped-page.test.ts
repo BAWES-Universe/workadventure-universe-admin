@@ -104,6 +104,21 @@ inBrowser('a page that tries to go to another website', () => {
   const artifact = (tab: Page, where: '/held' | '/shared') =>
     where === '/held' ? tab.frameLocator('iframe[data-artifact-frame]').frameLocator('iframe') : tab.frameLocator('iframe[data-artifact-frame]');
 
+  it('tells the shared page that it is drawn, once it has loaded', async () => {
+    body = '<p>Dinner</p>';
+    const context = await browser.newContext();
+    await context.addInitScript(() => {
+      addEventListener('message', (event) => {
+        const frame = document.querySelector('iframe[data-artifact-frame]') as HTMLIFrameElement | null;
+        if (event.data?.universe === 'universe-artifact-drawn' && event.source === frame?.contentWindow) (window as unknown as { drawn: boolean }).drawn = true;
+      });
+    });
+    const tab = await context.newPage();
+    await tab.goto(`${orbit}/shared`);
+    await tab.waitForFunction(() => (window as unknown as { drawn?: boolean }).drawn, undefined, { timeout: 10_000 });
+    await context.close();
+  }, 30_000);
+
   describe.each(['/held', '/shared'] as const)('on %s', (where) => {
     it('is stopped, and the screen names the other website until the page is asked for again', async () => {
       const tab = await open(where, `<p>Dinner</p><script>setTimeout(() => (location.href = "${other}/next"), 800)</script>`);
