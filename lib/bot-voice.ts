@@ -41,10 +41,11 @@ const language = z.discriminatedUnion('mode', [
 
 /**
  * How the Brick's words reach people (approved items 59 and 60). Both are left out unless someone changes them, and left out means
- * as before: it says the answer up to the longest spoken reply, and the chat opens as it answers. `aloud: "short"` says the answer
- * in a sentence or two ("read it all" reads it all); `words: "above"` shows what it says above it and leaves the chat closed.
+ * as before: it says the answer up to the longest spoken reply and that the rest is in the chat, and the chat opens as it answers.
+ * `aloud: "all"` reads every answer whole, in parts: only for a Brick that speaks on its owner's own voice key, since Universe AI
+ * doesn't pay for it (see ownKeyProblem). `words: "above"` shows what it says above it and leaves the chat closed.
  */
-const aloud = z.enum(['all', 'short']);
+const aloud = z.literal('all');
 const words = z.enum(['chat', 'above']);
 
 /** A finished profile: what a revision holds. */
@@ -389,7 +390,15 @@ async function lentKeysFor(botId: string, home: Home) {
  */
 function asStored<T extends { aloud?: VoiceProfile['aloud']; words?: VoiceProfile['words'] }>(profile: T) {
   const { aloud: said, words: shown, ...rest } = profile;
-  return { ...rest, ...(said && said !== 'all' ? { aloud: said } : {}), ...(shown && shown !== 'chat' ? { words: shown } : {}) };
+  return { ...rest, ...(said ? { aloud: said } : {}), ...(shown && shown !== 'chat' ? { words: shown } : {}) };
+}
+
+/** Why a profile that reads every answer whole is refused: Universe AI doesn't pay for it. */
+const NEEDS_OWN_KEY = '“All of it” needs your own voice key for speaking';
+
+/** NEEDS_OWN_KEY when the profile reads every answer whole and `speakerOwnerId` (who owns the key it speaks on) isn't the Brick's own person. */
+function ownKeyProblem(profile: { aloud?: VoiceProfile['aloud'] }, speakerOwnerId: string | null | undefined, home: Home): string | null {
+  return profile.aloud && (!speakerOwnerId || speakerOwnerId !== home.createdById) ? NEEDS_OWN_KEY : null;
 }
 
 /**
@@ -421,7 +430,13 @@ async function goingLiveProblem(botId: string, profile: VoiceProfile, providers:
 
 /** Saves the draft in place of the one there. It only has to be well formed: finishing it is for publishing. */
 export async function saveVoiceDraft(botId: string, profile: z.infer<typeof voiceDraftSchema>, userId: string) {
-  await homeOf(botId);
+  const home = await homeOf(botId);
+  // A draft that hasn't picked who speaks yet is checked when it is published
+  if (profile.aloud && profile.speech?.providerId) {
+    const speaker = await prisma.voiceProvider.findUnique({ where: { id: profile.speech.providerId }, select: { ownerId: true } });
+    const refused = ownKeyProblem(profile, speaker?.ownerId, home);
+    if (refused) throw new BotSettingsError(409, refused);
+  }
   await prisma.botVoiceDraft.upsert({
     where: { botId },
     create: { botId, profile: asStored(profile) as Prisma.InputJsonValue, updatedById: userId },
@@ -442,8 +457,9 @@ export async function publishVoiceDraft(botId: string, note: string | null, user
     const issue = parsed.error.issues[0];
     throw new BotSettingsError(400, `The voice profile isn't finished: ${issue?.path.join('.') || 'profile'} is ${issue?.code === 'invalid_type' ? 'missing' : 'not valid'}`);
   }
-  const { providers, lent } = await providersFor(parsed.data, await homeOf(botId));
-  const problem = await goingLiveProblem(botId, parsed.data, providers, lent);
+  const home = await homeOf(botId);
+  const { providers, lent } = await providersFor(parsed.data, home);
+  const problem = (await goingLiveProblem(botId, parsed.data, providers, lent)) ?? ownKeyProblem(parsed.data, providers.get(parsed.data.speech.providerId)?.ownerId, home);
   if (problem) throw new BotSettingsError(409, problem);
   await prisma.$transaction(async (tx) => {
     const last = await tx.botVoiceRevision.findFirst({ where: { botId }, orderBy: { number: 'desc' }, select: { number: true } });
@@ -460,8 +476,9 @@ export async function rollBackVoice(botId: string, number: number) {
   if (!revision) throw new BotSettingsError(404, 'That revision doesn\'t exist');
   const parsed = voiceProfileSchema.safeParse(revision.profile);
   if (!parsed.success) throw new BotSettingsError(409, 'That revision can\'t be read');
-  const { providers, lent } = await providersFor(parsed.data, await homeOf(botId));
-  const problem = await goingLiveProblem(botId, parsed.data, providers, lent);
+  const home = await homeOf(botId);
+  const { providers, lent } = await providersFor(parsed.data, home);
+  const problem = (await goingLiveProblem(botId, parsed.data, providers, lent)) ?? ownKeyProblem(parsed.data, providers.get(parsed.data.speech.providerId)?.ownerId, home);
   if (problem) throw new BotSettingsError(409, problem);
   await prisma.bot.update({ where: { id: botId }, data: { voiceRevision: number } });
   return readBotVoice(botId);
@@ -491,6 +508,18 @@ const REASON_LINES: Record<Exclude<VoiceOffReason, 'key-down'>, string> = {
 
 /** The line a person is told when voice can't be turned on. */
 export const voiceReasonLine = (reason: Exclude<VoiceOffReason, 'key-down'>) => REASON_LINES[reason];
+
+/**
+ * The profile as the bot server is given it: `aloud` only while the Brick speaks on its owner's own key that works. When the key
+ * is Down (and this turn only tries it again), or a server provider speaks, it is left out and the Brick behaves as the default.
+ * `providers` holds a key only when this Brick may speak on it (providersFor).
+ */
+function readingAllOnlyOnOwnKey(profile: VoiceProfile, providers: Map<string, VoiceProvider>): VoiceProfile {
+  if (!profile.aloud) return profile;
+  const speaker = providers.get(profile.speech.providerId);
+  const down = Boolean(speaker?.downSince) && speaker?.downPart !== 'recognition';
+  return speaker?.ownerId && !down ? profile : { ...profile, aloud: undefined };
+}
 
 /**
  * Whether the bot speaks right now and with what: voice is on for it, its universe allows voice bots, it has a published
@@ -527,7 +556,7 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
     reason,
     ...(await payersOf(profile)),
     revision,
-    profile,
+    profile: profile && readingAllOnlyOnOwnKey(profile, keys),
     // Only for "key-down": since when and why the key is down, for the line a person reads
     down: down ? { since: down.downSince, reason: down.downReason } : null,
     // The voice limits this bot's turns run under: the server's, with a lent key's own for the job it does (#783)

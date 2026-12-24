@@ -25,7 +25,7 @@ A profile:
   "speech": { "providerId": "…", "model": "…", "voiceId": "…", "voiceName": "…" },
   "expression": "restrained" | "natural" | "expressive",
   "language": { "mode": "follow" } | { "mode": "fixed", "code": "ar-KW" },
-  "aloud": "all" | "short",
+  "aloud": "all",
   "words": "chat" | "above"
 }
 ```
@@ -34,9 +34,11 @@ A profile:
 starts at `natural` and `language` at `follow`.
 
 `aloud` and `words` are how what it says reaches people. Both are optional and have no default: left out, the bot says its
-answer up to the longest spoken reply and the chat opens as it answers. `short`: it says the answer in a sentence or two
-(warnings, costs and questions are still said), and "read it all" has it read the whole answer. `above`: what it says shows
-above it and the chat stays closed. The chat has every word either way. The game reads both from `GET /voice/active`.
+answer up to the longest spoken reply, then that the rest is in the chat, and the chat opens as it answers. `aloud: "all"`:
+every answer is read whole, in parts. Universe AI does not pay for that, so it is refused (409 on draft, publish and roll
+back) unless speaking is on the maker's (a Brick's owner's) own voice key, and `GET /voice/active` leaves it out while that
+key is down (the turn that only tries it again). `above`: what it says shows above it and the chat stays closed. The chat has
+every word either way. The game reads both from `GET /voice/active`.
 
 ## People with Manage bots for the bot
 
