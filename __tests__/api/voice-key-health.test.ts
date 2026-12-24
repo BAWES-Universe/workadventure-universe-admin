@@ -50,6 +50,7 @@ const row = (changes: ProviderRow = {}): ProviderRow => ({
   failedSpeech: 0,
   refusedRecognition: 0,
   refusedSpeech: 0,
+  checkClaim: null,
   healthCheckedAt: null,
   apiKeyEncrypted: 'enc',
   endpoint: null,
@@ -217,6 +218,16 @@ describe('what the bot server reports', () => {
       jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
         await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(2));
         await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(3));
+        return new Response('{}', { status: 401 });
+      });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));
+      expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 1 });
+    });
+
+    it('drops the check’s answer after a call that worked, even when all of it happens in one instant', async () => {
+      jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
+        await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(1));
+        await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));
         return new Response('{}', { status: 401 });
       });
       await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));

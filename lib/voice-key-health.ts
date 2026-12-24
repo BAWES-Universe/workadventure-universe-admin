@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { startOfMonth } from '@/lib/ai-keys';
@@ -44,7 +45,7 @@ export type VoicePart = 'recognition' | 'speech';
 const counter = (part: VoicePart) => (part === 'recognition' ? 'failedRecognition' : 'failedSpeech');
 const refusals = (part: VoicePart) => (part === 'recognition' ? 'refusedRecognition' : 'refusedSpeech');
 /** Every run of a key, over: what a change of its state starts again from. */
-const NO_RUNS = { failedRecognition: 0, failedSpeech: 0, refusedRecognition: 0, refusedSpeech: 0 };
+const NO_RUNS = { failedRecognition: 0, failedSpeech: 0, refusedRecognition: 0, refusedSpeech: 0, checkClaim: null };
 
 /**
  * One voice reply a key paid for this month (UTC, the month a text key's usage uses), for the bot that spoke. A bot that is gone
@@ -105,12 +106,13 @@ async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, stat
   // Down only while the run is still long enough, decided in that statement: a call that worked meanwhile has ended it
   if (await markDown(id, status === 402 ? 'credit' : 'errors', part, now, { ...asRead, [run]: { gte: REFUSED_IN_A_ROW_TO_DOWN } })) return;
   if (!(await mayCheck())) return;
+  const claim = randomUUID();
   const claimed = await prisma.voiceProvider.updateMany({
     where: { ...personal(id), ...asRead, downSince: null, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
-    data: { healthCheckedAt: now },
+    data: { healthCheckedAt: now, checkClaim: claim },
   });
-  // Only while the check time is still this claim's: a key that went Down and came back since then is left alone
-  if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, { ...asRead, healthCheckedAt: now });
+  // Only while this claim still stands: after a call that worked, or a key that went Down and came back, the answer no longer counts
+  if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, { ...asRead, checkClaim: claim });
 }
 
 /**
@@ -140,11 +142,9 @@ export async function reportVoiceKeyCall(
         });
       }
     } else {
-      // A check still out for a refusal of this job was asked about a key that has worked since, so its answer no longer counts. The
-      // check time moves to now, which only puts the next check off
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, [refusals(part)]: { gt: 0 } }, data: { healthCheckedAt: now } });
-      // Only this job's failures and refusals in a row are over
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0 } });
+      // Only this job's failures and refusals in a row are over. A check still out was asked about a key that has worked since, so its
+      // claim goes with them
+      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0, checkClaim: null } });
     }
   } else if (!key.downSince && (outcome.status === 402 || outcome.status === 403)) {
     await checkRefusedCall(id, part, key, outcome.status, now, mayCheck);
