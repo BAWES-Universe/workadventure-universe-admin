@@ -2,6 +2,7 @@ import { DRIFT_EVERY_MS } from '@/lib/app-price-terms';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import { checkPendingAppReceipts, repairAppResolutions } from '@/lib/app-use-accounting';
+import { alertReceiptCollisions } from '@/lib/app-use-collisions';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { evaluatePause, lateRunsDueWhere, reconcileRun, sweepGoodwill, type GoodwillSweep } from '@/lib/instant/executor';
 import { getInstantFunds, type InstantFunds } from '@/lib/instant/funds';
@@ -151,6 +152,10 @@ export async function sweepInstant(deps: { funds?: InstantFunds; adapter?: Ready
   // The same execution-log API covers quick connect. Never call the App to resolve an uncertain response.
   if (adapter?.instant) await checkPendingAppReceipts(adapter.instant, BATCH).catch(() => {
     console.error('[Apps] Could not read pending receipts.');
+  });
+  // A receipt that matched two calls is told to admins once each (never needs the provider)
+  await alertReceiptCollisions(now).catch(() => {
+    console.error('[Apps] Could not tell admins about shared receipts.');
   });
   return { looked: open.length, receipts, goodwill, paused, reporting, sessions, drift, pageOrders };
 }

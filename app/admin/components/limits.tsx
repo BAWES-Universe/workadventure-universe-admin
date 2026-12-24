@@ -1262,12 +1262,31 @@ export function exposureStatus(ceilingMicros: number | null, usedMicros: number 
   return left === 0 ? `Used ${asDollars(usedMicros)} of ${asDollars(ceilingMicros)} this month: new runs stop until next month or a higher number.` : `Used ${asDollars(usedMicros)} of ${asDollars(ceilingMicros)} this month, ${asDollars(left)} left.`;
 }
 
-export function instantLimits(views: InstantLimitViews, usedMicros: number | null = null): Limit[] {
+/** How many provider receipts matched two calls (/api/admin/instant `receiptCollisions`), or null when the answer does not say. */
+export interface ReceiptCollisions {
+  days: number;
+  recent: number;
+  total: number;
+}
+export function readReceiptCollisions(answer: unknown): ReceiptCollisions | null {
+  const found = (answer as { receiptCollisions?: Partial<ReceiptCollisions> | null } | null)?.receiptCollisions;
+  const whole = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  return found && whole(found.days) && whole(found.recent) && whole(found.total) ? { days: found.days, recent: found.recent, total: found.total } : null;
+}
+
+/** The line under the Instant ceiling: a provider receipt id should name one call, so each one that named two is counted, and admins are alerted at the first of a day. */
+export function collisionStatus(found: ReceiptCollisions | null | undefined): string | undefined {
+  if (!found) return undefined;
+  const times = (count: number) => (count === 1 ? '1 receipt' : `${count} receipts`);
+  return `${times(found.recent)} matched two calls in the last ${found.days} days (${found.total} in all). Admins are alerted at the first one each day, with one summary of the rest.`;
+}
+
+export function instantLimits(views: InstantLimitViews, usedMicros: number | null = null, collisions: ReceiptCollisions | null = null): Limit[] {
   return Object.entries(views).map(([key, view]) => {
     const scale = instantScale(view.unit);
     const unset = view.value === null;
     return {
-      ...(key === 'exposureCeilingMicros' ? { status: exposureStatus(view.value, usedMicros) } : {}),
+      ...(key === 'exposureCeilingMicros' ? { status: [exposureStatus(view.value, usedMicros), collisionStatus(collisions)].filter(Boolean).join(' ') || undefined } : {}),
       id: key,
       label: view.label,
       hint: view.hint,
@@ -1697,6 +1716,7 @@ export function UniverseAiLimits() {
   // Instant Apps' own limits come from their own route; when it is not there (or not readable) the group is simply not shown
   const [instant, setInstant] = useState<InstantLimitViews | null>(null);
   const [instantUsed, setInstantUsed] = useState<number | null>(null);
+  const [instantCollisions, setInstantCollisions] = useState<ReceiptCollisions | null>(null);
   // Code jobs' own limits, the same way
   const [codeJobs, setCodeJobs] = useState<CodeJobLimitViews | null>(null);
 
@@ -1749,6 +1769,7 @@ export function UniverseAiLimits() {
       const views = readInstantLimits(body);
       if (views) setInstant(views);
       setInstantUsed(readInstantExposure(body));
+      setInstantCollisions(readReceiptCollisions(body));
     } catch {
       // Not shown until it can be read
     }
@@ -1797,6 +1818,7 @@ export function UniverseAiLimits() {
     const views = readInstantLimits(result.data);
     if (views) setInstant(views);
     setInstantUsed(readInstantExposure(result.data));
+    setInstantCollisions(readReceiptCollisions(result.data));
     addToast({ description: 'Saved', variant: 'success', duration: 2000 });
     return true;
   }
@@ -1880,9 +1902,9 @@ export function UniverseAiLimits() {
             limits={[...(allowance ? [computerAllowanceLimit(allowance.micros)] : []), ...brickLimits(limits.bricks)]}
             onChange={(id, value) => (id === COMPUTER_ALLOWANCE_ID ? saveAllowance(value) : save({ bricks: { [id]: value } }))}
           />
-          {instant && <LimitGroup title="Instant Apps" note="Apps that work without connecting anything. Universe pays for each run, so each limit is yours to set. Instant Apps do not run until the required ones have a number." limits={instantLimits(instant, instantUsed)} onChange={saveInstant} />}
+          {instant && <LimitGroup title="Instant Apps" note="Apps that work without connecting anything. Universe pays for each run, so each limit is yours to set. Instant Apps do not run until the required ones have a number." limits={instantLimits(instant, instantUsed, instantCollisions)} onChange={saveInstant} />}
           {codeJobs && <LimitGroup title="Apps: code jobs" note="Short pieces of code an App's Brick may run in a separate, temporary workspace with no access to anyone's accounts. They are on by default, with these starting values; change any of them here. A job stops at its time and size limits, whatever it was doing." limits={codeJobLimits(codeJobs)} onChange={saveCodeJobs} />}
-          <AppLimits />
+          <AppLimits onSaved={loadAllowance} />
           <AppPriceReview />
           {allowance && rollout && <p className="text-sm">{rolloutStatus(money.rolloutBudgetMicros ?? null, rollout)}</p>}
           {voiceFailed ? (
