@@ -34,6 +34,20 @@ const carried = (media: unknown): unknown[] =>
 const AT_A_TIME = 8;
 
 /**
+ * Gives a version its identity. While it was blank, a restore, a copy, a team copy or the record may have named it as the
+ * work itself; those are the earlier work too, and are moved onto it in the same step.
+ */
+async function settle(userId: string, id: string, workId: string): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    await tx.artifactVersion.updateMany({ where: { id, workId: null }, data: { workId } });
+    if (workId === id) return;
+    await tx.artifactVersion.updateMany({ where: { workId: id }, data: { workId } });
+    await tx.libraryItemVersion.updateMany({ where: { workId: id, addedById: userId }, data: { workId } });
+    await tx.dailyPublication.updateMany({ where: { userId, workId: id }, data: { workId } });
+  });
+}
+
+/**
  * A summary that reads "Restored version 2" or "Copy of version 2" is free text, so it only says where to look: the version is
  * that work again when its file and what it carries are the same. Otherwise it is work of its own, and is marked so. Answers
  * with the versions that could not be told apart yet, which stay blank and are looked at again the next time.
@@ -84,7 +98,7 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
         same = own === from;
       }
       const source = same ? await prisma.artifactVersion.findUnique({ where: { id: row.sourceId }, select: { workId: true } }) : null;
-      await prisma.artifactVersion.updateMany({ where: { id: row.id, workId: null }, data: { workId: same ? (source?.workId ?? row.sourceId) : row.id } });
+      await settle(userId, row.id, same ? (source?.workId ?? row.sourceId) : row.id);
     }
   }
   return [...unsettled.values()];
@@ -117,12 +131,23 @@ export async function reconcileWork(userId: string, files: Files, leaving?: stri
           OR (b.open_scope = 'link' AND b.follows_latest AND b.published_version IS NULL))
         UNION
         SELECT work_id FROM library_item_versions WHERE added_by_id = ${userId} AND work_id IS NOT NULL)`;
-    // The last look at a page that is going: a copy of something seen on it, which could not be read, counts as seen
-    const last = unsettled.filter((row) => row.sourceArtifactId === leaving);
+    // The last look at a page that is going: a copy that could not be read, of something seen on the way back, counts as seen
+    const blankById = new Map(unsettled.map((row) => [row.id, row]));
+    const last: { own: string; source: string }[] = [];
+    for (const row of unsettled) {
+      const back: string[] = [];
+      let through = false;
+      // A restore of a restore of a copy: each step names an earlier version, so this ends
+      for (let at: Candidate | undefined = row; at; at = blankById.get(at.sourceId)) {
+        back.push(at.sourceId);
+        through ||= at.sourceArtifactId === leaving;
+      }
+      if (through) last.push(...back.map((source) => ({ own: row.id, source })));
+    }
     if (last.length) {
       await prisma.$executeRaw`
         UPDATE artifact_versions v SET shown_before = true
-        FROM unnest(${last.map((row) => row.id)}::text[], ${last.map((row) => row.sourceId)}::text[]) AS pair(own_id, source_id),
+        FROM unnest(${last.map((pair) => pair.own)}::text[], ${last.map((pair) => pair.source)}::text[]) AS pair(own_id, source_id),
              artifact_versions s, artifacts b
         WHERE v.id = pair.own_id AND s.id = pair.source_id AND b.id = s.artifact_id AND (s.shown_before OR s.published_at IS NOT NULL
           OR (b.open_scope = 'link' AND b.follows_latest AND b.published_version IS NULL))`;

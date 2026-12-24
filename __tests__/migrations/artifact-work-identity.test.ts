@@ -150,6 +150,39 @@ run('the work identity of versions made before it was kept', () => {
     said.mockRestore();
   });
 
+  it('moves what was made from a version while it could not be read onto the earlier work once it can', async () => {
+    const owner = await person();
+    const identifier = (await prisma.user.findUniqueOrThrow({ where: { id: owner } })).uuid;
+    const original = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
+    // What a restore of version 2, its team copy and its record would have stored while version 2 was still blank
+    const held = original.rows[1];
+    stored.set(`t/${original.id}/2`, 'first');
+    const later = (await prisma.artifactVersion.create({ data: { artifactId: original.id, number: 3, summary: 'Restored version 2', workId: held, fileKey: `t/${original.id}/2`, sizeBytes: 5 } })).id;
+    await prisma.dailyPublisher.create({ data: { userId: owner, timeZone: 'UTC' } });
+    await prisma.dailyPublication.create({ data: {
+      userId: owner, requestId: identifier, artifactId: original.id, version: 2, workId: held, trigger: 'person', action: 'publish', destination: 'link',
+      succeededAt: new Date(), timeZone: 'UTC', localDate: '2026-12-24', personal: true, team: false, dayEarned: true, teamDayEarned: false,
+    } });
+
+    await reconcileWork(owner, files);
+
+    const first = original.rows[0];
+    expect(await works([held, later])).toEqual([first, first]);
+    expect(await prisma.dailyPublication.findFirstOrThrow({ where: { userId: owner } })).toMatchObject({ workId: first });
+  });
+
+  it('marks a copy at the end of an unreadable chain when the page it started on is deleted', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
+    const copy = await page(owner, source.id, [{ summary: 'Copy of version 2', content: 'first' }]);
+    await prisma.artifactVersion.update({ where: { id: source.rows[0] }, data: { publishedAt: new Date() } });
+    const unreadable = { get: async () => { throw new Error('bucket down'); } };
+
+    await reconcileWork(owner, unreadable, source.id);
+
+    expect(await shown(copy.rows)).toEqual([true]);
+  });
+
   it('counts an unreadable copy of a public page as seen when that page is deleted', async () => {
     const owner = await person();
     const source = await page(owner, null, [{ content: 'first' }]);
