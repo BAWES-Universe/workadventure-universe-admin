@@ -110,10 +110,10 @@ async function reportedSince(tx: MemoryTx, botId: string, userUuid: string, sinc
   return !!(await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }));
 }
 
-/** Whether a whole Forget under any of these ids was reported since a request began. */
-export async function forgetReportedSince(tx: MemoryTx, botId: string, userUuids: string[], since: Date): Promise<boolean> {
-  for (const userUuid of new Set(userUuids)) if (await reportedSince(tx, botId, userUuid, since)) return true;
-  return false;
+/** When the first whole Forget under any of these ids was reported after a request began, or null where none was. */
+export async function forgetReportedAt(tx: MemoryTx, botId: string, userUuids: string[], since: Date): Promise<Date | null> {
+  const first = await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid: { in: userUuids } }, { userUuid: null }] }, orderBy: { doneAt: 'asc' }, select: { doneAt: true } });
+  return first?.doneAt ?? null;
 }
 
 /** A save that has waited half as long as reports are noted: the note that would stop it may be gone, so nothing is written from it. */
