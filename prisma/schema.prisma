@@ -1656,6 +1656,9 @@ model BotMcpServer {
   // lost fields above are then read from the connection and never copied, and what is kept here is the Brick's own: its
   // four headings, its tools and their confirmations, its switch. Null for every app set up on a bot as before.
   connectionId       String?   @map("connection_id")
+  // Set only when a map Brick's owner let it use their own connected App: who may use it there (everyone | roles | onlyMe)
+  audience           String?   @db.VarChar(10)
+  audienceRoles      Json?     @map("audience_roles")
   // A ready-made App's grant whose rows are the App's actions (lib/app-actions): the version of the App's list they were made from. Null
   // until a reader that knows App actions (GET .../tools?actions=1) first reads it: until then its rows stay as the bot server saved them.
   appActionsVersion  Int?      @map("app_actions_version")
@@ -3569,6 +3572,10 @@ model BotActionRequest {
   rememberScope   Json?     @map("remember_scope")
   // The card also said "This changes a GitHub Actions workflow" (Change workflow files, consensus 9 Dec 2026): its tap is that OK too.
   coversWorkflows Boolean   @default(false) @map("covers_workflows")
+  // A card that asks the App's owner and not the person talking: who asked (their key), how the card names them, and their chat
+  askedByKey      String?   @map("asked_by_key") @db.VarChar(400)
+  askedByLabel    String?   @map("asked_by_label") @db.VarChar(200)
+  askedIn         String?   @map("asked_in") @db.VarChar(400)
   status          String    @default("waiting") @db.VarChar(20)
   closedReason    String?   @map("closed_reason") @db.VarChar(20)
   // Goes up with every change; a tap carries the one it saw.

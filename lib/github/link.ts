@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { isSharedOnMapBot } from '@/lib/map-share';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
@@ -195,7 +196,8 @@ export async function linkGitHub(
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: GITHUB_SOURCE }, select: { id: true } });
   if (!connection) return { status: 'gone' };
   const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true } });
-  if (!bot || bot.roomId !== null || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
+  // A person's own Brick, or a map Brick they let use this App (lib/map-share.ts; the use check before this decided who is asking)
+  if (!bot || (bot.roomId === null ? bot.ownerId !== input.ownerId : !(await isSharedOnMapBot(input.botId, input.connectionId)))) return { status: 'not_owner' };
   // What this Brick may do with each GitHub action (lib/github/judge.ts): the second guard after the bot server's gate. An action that is
   // Off is never listed and never runs; Asks first is the gate's to ask (its card), so it runs once the call comes here
   const judge = method === 'tools/list' || method === 'tools/call' ? await gitHubJudgeFor(input.botId, input.connectionId) : null;

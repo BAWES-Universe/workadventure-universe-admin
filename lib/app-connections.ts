@@ -11,6 +11,7 @@ import { endApprovalsForServers } from '@/lib/bot-actions';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
 import { botUniverseId, recordUse } from '@/lib/app-uses';
+import { checkShare, type AskOwner } from '@/lib/map-share';
 import { isAppLendable } from '@/lib/app-lendable';
 import { getManagedConnection, managesConnection } from '@/lib/app-team-access';
 import { findUserByIdentifier } from '@/lib/user-identifier';
@@ -91,6 +92,8 @@ export interface AppUseVerdict {
   reason?: AppUseRefusal;
   /** True when this is a person's connection (a grant); false for an app set up on a bot as before, which this does not decide. */
   viaConnection: boolean;
+  /** Set when someone other than the owner uses an App shared on a map Brick: who an Ask card goes to (lib/map-share.ts). */
+  askOwner?: AskOwner;
   /** True when the app was made through the ready-made adapter: its use is paid by the universe, not the person (the meter's payer). */
   readyMade?: boolean;
   /** Who pays for this use: a person's own app lent to a universe is the lender's; a universe's own app is counted for that universe. */
@@ -155,6 +158,21 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
       if (!asker || asker.isGuest || asker.id !== connection.connectedById) return refuse('not_owner');
     }
     return { allowed: true, viaConnection: true };
+  }
+  // A person's own App on a map Brick they chose to let use it (lib/map-share.ts): its audience decides, on every use
+  if (row.audience) {
+    if (!connection.ownerId) return refuse('gone');
+    if (!row.enabled) return refuse('off');
+    if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+    const shared = await checkShare(row, connection.ownerId, input);
+    if (!shared.allowed) return refuse(shared.reason);
+    return {
+      allowed: true,
+      viaConnection: true,
+      paidBy: { kind: 'person', personId: shared.ownerId },
+      ...(connection.source === 'ready_made' || connection.source === 'github' ? { readyMade: true } : {}),
+      ...(shared.askOwner ? { askOwner: shared.askOwner } : {}),
+    };
   }
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
   if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');

@@ -41,7 +41,8 @@ run('map App upgrade', () => {
     `);
     before = (await grants()).rows;
     tools = (await toolRows()).rows;
-    const upgraded = deploy(db);
+    // Up to this migration only: a later one adds columns of its own to the same rows
+    const upgraded = deploy(db, stage(manifest.shipping.migrations.filter((name) => name <= migration)));
     expect({ status: upgraded.status, tail: upgraded.out.slice(-300) }).toMatchObject({ status: 0 });
   });
   afterAll(() => dropThrowaway(db));
