@@ -9,6 +9,7 @@ jest.mock('@/lib/db', () => ({
     universe: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     world: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     room: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
+    roomTemplateMap: { findUnique: jest.fn() },
     bot: { findMany: jest.fn().mockResolvedValue([]) }, // Hide bot conversations (#435): no bot hides, so a delete is just the delete
     user: { findUnique: jest.fn() },
     ownershipOffer: { findUnique: jest.fn().mockResolvedValue(null) },
@@ -156,4 +157,42 @@ it.each([
   const response = await save('room', { ...selection, loaded: { mapUrl: 'https://maps.example.test/old.tmj', templateMapId: null } });
   expect(response.status).toBe(409);
   expect(db.room.update).not.toHaveBeenCalled();
+});
+
+it.each(['hideBotConversations', 'allowVisitingBricks'])('takes a change to %s from a page that loaded what is saved', async (setting) => {
+  db.universe.findUnique.mockResolvedValue({ ...universeRow, [setting]: true });
+  expect((await save('universe', { [setting]: false, loaded: { [setting]: true } })).status).toBe(200);
+  expect(db.universe.update).toHaveBeenCalledWith(expect.objectContaining({ data: { [setting]: false } }));
+});
+
+it('does not write an unchanged visibility or address back', async () => {
+  for (const place of ['universe', 'world', 'room'] as Place[]) {
+    expect((await save(place, { name: 'N', slug: old[place], isPublic: true })).status).toBe(200);
+    expect(db[place].update).toHaveBeenCalledWith(expect.objectContaining({ data: { name: 'N' } }));
+  }
+});
+
+describe('a room on a template map', () => {
+  const url = 'https://maps.example.test/office.tmj';
+  const [first, second] = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'];
+  beforeEach(() => {
+    // Two templates that share one map address: only the template id tells them apart.
+    db.roomTemplateMap.findUnique.mockResolvedValue({ mapUrl: url, isActive: true });
+    db.room.findUnique.mockResolvedValue({ ...roomRow, mapUrl: url, templateMapId: second });
+  });
+
+  it('refuses to put the old template back', async () => {
+    for (const loaded of [undefined, { mapUrl: url, templateMapId: first }]) {
+      expect((await save('room', { templateMapId: first, loaded })).status).toBe(409);
+    }
+    expect(db.room.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a page that chose it again', { mapUrl: url, templateMapId: second }],
+    ['an old page that only repeats it', undefined],
+  ])('takes the saved template from %s', async (_name, loaded) => {
+    expect((await save('room', { templateMapId: second, loaded })).status).toBe(200);
+    expect(db.room.update).toHaveBeenCalled();
+  });
 });

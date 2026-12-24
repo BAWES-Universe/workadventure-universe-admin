@@ -339,9 +339,12 @@ describe('room WAM storage requests', () => {
       if (init?.method === 'PUT') return new Response(null, { status: 403 });
       return realFetch(url, init);
     });
+    const report = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const response = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
     expect(response.status).toBe(200);
     const data = await response.json();
+    // Reported once per room for the life of the process, so only the first refused case sees it.
+    if (second === 404) expect(report).toHaveBeenCalledWith(expect.stringContaining('Could not create a room map'), expect.anything());
     if (second === 200) {
       expect(data.wamUrl).toBe(wamUrl);
       expect(prisma.room.update).toHaveBeenNthCalledWith(2, repair);

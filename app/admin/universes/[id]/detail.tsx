@@ -222,6 +222,8 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
       if (formData.allowVisitingBricks !== allowVisitingBricks) changes.allowVisitingBricks = formData.allowVisitingBricks;
       if (Object.keys(changes).length === 0) {
         setIsEditing(false);
+        // An earlier save may have landed without its answer: show what is saved now.
+        await fetchUniverse();
         return;
       }
 
@@ -241,8 +243,8 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
         throw new Error(data.error || 'Failed to update universe');
       }
 
-      const updated = await response.json();
-      setUniverse((current) => (current ? { ...current, ...updated } : updated));
+      // The page and its form are refreshed together. Taking only the answer here would leave the form older than
+      // what the page says it loaded, if the refresh then failed.
       setIsEditing(false);
       await fetchUniverse();
     } catch (err) {

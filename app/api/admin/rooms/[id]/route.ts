@@ -272,6 +272,11 @@ export async function PATCH(
       }
     }
     
+    // Before the other checks, so a stale page hears that it is stale. The map is checked once it is resolved.
+    if (!isAdminToken && isStaleSave(data.loaded, existing, { slug: data.slug, isPublic: data.isPublic })) {
+      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
+    }
+    
     // Check if slug is being changed and already exists
     if (data.slug && data.slug !== existing.slug) {
       const slugExists = await prisma.room.findUnique({
@@ -330,9 +335,7 @@ export async function PATCH(
     }
     // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
     
-    if (!isAdminToken && isStaleSave(data.loaded, existing, {
-      slug: data.slug, isPublic: data.isPublic, mapUrl, templateMapId,
-    })) {
+    if (!isAdminToken && isStaleSave(data.loaded, existing, { mapUrl, templateMapId })) {
       return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
     }
     
@@ -347,7 +350,8 @@ export async function PATCH(
     if (templateMapId !== undefined) {
       updateData.templateMapId = templateMapId;
     }
-    if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
+    // Written only when it differs, so it cannot undo a change that lands between the read above and this write.
+    if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
     
     const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
     const play = configuredPlayUrl();

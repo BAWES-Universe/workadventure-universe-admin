@@ -342,6 +342,8 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       }
       if (Object.keys(requestBody).length === 0) {
         setIsEditing(false);
+        // An earlier save may have landed without its answer: show what is saved now.
+        await fetchRoom();
         return;
       }
 
@@ -362,8 +364,8 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
         throw new Error(data.error || 'Failed to update room');
       }
 
-      const updated = await response.json();
-      setRoom((current) => (current ? { ...current, ...updated } : updated));
+      // The page and its form are refreshed together. Taking only the answer here would leave the form older than
+      // what the page says it loaded, if the refresh then failed.
       setIsEditing(false);
       await fetchRoom();
     } catch (err) {
@@ -488,18 +490,11 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       }
 
       const data = await response.json();
-      setRoom({
-        ...room,
-        isStarred: data.isStarred,
-        starCount: data.starCount,
-      });
+      // Only the star: a save may have reloaded the room since the click.
+      setRoom((current) => (current ? { ...current, isStarred: data.isStarred, starCount: data.starCount } : current));
     } catch (err) {
       // Revert on error
-      setRoom({
-        ...room,
-        isStarred: previousIsStarred,
-        starCount: previousStarCount,
-      });
+      setRoom((current) => (current ? { ...current, isStarred: previousIsStarred, starCount: previousStarCount } : current));
       alert(err instanceof Error ? err.message : 'Failed to toggle star');
     } finally {
       setTogglingStar(false);

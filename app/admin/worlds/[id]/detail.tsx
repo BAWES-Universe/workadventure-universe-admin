@@ -235,6 +235,8 @@ function WorldDetail({ view }: { view: WorldView }) {
       if (formData.featured !== world.featured) changes.featured = formData.featured;
       if (Object.keys(changes).length === 0) {
         setIsEditing(false);
+        // An earlier save may have landed without its answer: show what is saved now.
+        await fetchWorld();
         return;
       }
 
@@ -251,8 +253,8 @@ function WorldDetail({ view }: { view: WorldView }) {
         throw new Error(data.error || 'Failed to update world');
       }
 
-      const updated = await response.json();
-      setWorld((current) => (current ? { ...current, ...updated } : updated));
+      // The page and its form are refreshed together. Taking only the answer here would leave the form older than
+      // what the page says it loaded, if the refresh then failed.
       setIsEditing(false);
       await fetchWorld();
     } catch (err) {

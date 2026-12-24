@@ -250,6 +250,12 @@ export async function GET(request: NextRequest) {
           }
           // A refused creation needs a confirmed file before advertising it as ready.
           if (error instanceof WamCreationRejected) {
+            // The answer is a successful one (below), so the game reports nothing: say it here.
+            reportRoomStorage(
+              'Could not create a room map in map-storage. Check the token and the service.',
+              `${universeSlug}/${worldSlug}/${roomSlug}`,
+              { error: String(error) }
+            );
             const unavailable: ErrorApiData = {
               status: 'error', type: 'error', code: 'WAM_NOT_READY',
               title: 'Room not ready', subtitle: 'Please try again.',

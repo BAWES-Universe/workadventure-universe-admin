@@ -237,6 +237,15 @@ export async function PATCH(
       );
     }
 
+    if (!isAdminToken && isStaleSave(data.loaded, existing, {
+      slug: data.slug,
+      isPublic: data.isPublic,
+      hideBotConversations: data.hideBotConversations,
+      allowVisitingBricks: data.allowVisitingBricks,
+    })) {
+      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
+    }
+
     if (refusesFeaturedChange(canFeature, data.featured, existing.featured)) {
       return NextResponse.json({ error: FEATURED_FORBIDDEN }, { status: 403 });
     }
@@ -249,15 +258,6 @@ export async function PATCH(
       );
     }
     
-    if (!isAdminToken && isStaleSave(data.loaded, existing, {
-      slug: data.slug,
-      isPublic: data.isPublic,
-      hideBotConversations: data.hideBotConversations,
-      allowVisitingBricks: data.allowVisitingBricks,
-    })) {
-      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
-    }
-
     // Check if slug is being changed and already exists
     if (data.slug && data.slug !== existing.slug) {
       if (!validWamSegment(data.slug)) {
@@ -290,15 +290,17 @@ export async function PATCH(
     }
     
     const updateData: any = {};
-    if (data.slug !== undefined) updateData.slug = data.slug;
+    // Address, visibility and the two switches are written only when they differ, so a page that did not mean to
+    // change them cannot undo a change that lands between the read above and this write.
+    if (data.slug !== undefined && data.slug !== existing.slug) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
     if (data.ownerId !== undefined) updateData.ownerId = data.ownerId;
-    if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
+    if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
     if (data.featured !== undefined) updateData.featured = data.featured;
-    if (data.hideBotConversations !== undefined) updateData.hideBotConversations = data.hideBotConversations;
+    if (data.hideBotConversations !== undefined && data.hideBotConversations !== existing.hideBotConversations) updateData.hideBotConversations = data.hideBotConversations;
     if (data.allowVoiceBots !== undefined) updateData.allowVoiceBots = data.allowVoiceBots;
-    if (data.allowVisitingBricks !== undefined) updateData.allowVisitingBricks = data.allowVisitingBricks;
+    if (data.allowVisitingBricks !== undefined && data.allowVisitingBricks !== existing.allowVisitingBricks) updateData.allowVisitingBricks = data.allowVisitingBricks;
     if (data.thumbnailUrl !== undefined) {
       updateData.thumbnailUrl = data.thumbnailUrl || null;
     }
