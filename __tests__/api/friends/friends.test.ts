@@ -259,7 +259,20 @@ describe('/api/friends', () => {
       expect((await friendsOf('b')).friends).toHaveLength(1);
     });
 
-    it('can block back without learning they blocked first', async () => {
+    it('takes the everyday Block, and its undo, by chat address, for someone who is away', async () => {
+    const omar = db.users.find((user) => user.uuid === 'uuid-b')!;
+    omar.matrixChatId = '@omar:chat';
+    const byChat = (kind: string) =>
+      send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@omar:chat', action: kind }).then((res) => res.status);
+    expect(await byChat('block_requests')).toBe(200);
+    expect((await friendsOf('a')).requestBlocked).toEqual(['uuid-b']);
+    expect(await byChat('unblock_requests')).toBe(200);
+    expect((await friendsOf('a')).requestBlocked).toEqual([]);
+    // Only for those two
+    expect(await byChat('request')).toBe(404);
+  });
+
+  it('can block back without learning they blocked first', async () => {
       await action('a', 'b', 'block');
       expect((await action('b', 'a', 'block')).body).toEqual({ relationship: 'blocked_by_me' });
       // Theirs looks and works like any Block, before and after the first one is lifted

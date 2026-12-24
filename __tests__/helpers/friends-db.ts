@@ -75,6 +75,10 @@ function pick<T extends Record<string, unknown>>(row: T, select?: Record<string,
 
 export const fakePrisma = {
   user: {
+    findFirst: jest.fn(async ({ where, select }: { where: Where; select?: Record<string, unknown> }) => {
+      const user = db.users.find((u) => matches(u, where));
+      return user ? pick(user, select) : null;
+    }),
     findUnique: jest.fn(async ({ where, select }: { where: { uuid?: string; id?: string }; select?: Record<string, unknown> }) => {
       const user = db.users.find((u) => (where.uuid !== undefined ? u.uuid === where.uuid : u.id === where.id));
       return user ? pick(user, select) : null;
