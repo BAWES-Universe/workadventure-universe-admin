@@ -38,6 +38,8 @@ type Step =
   | { step: 'loading' }
   | { step: 'none' }
   | { step: 'ended'; message: string }
+  // It was linked and the person ended it here
+  | { step: 'disconnected' }
   | { step: 'blocked'; message: string; retry?: boolean }
   | { step: 'digits'; pairing: Pairing }
   | { step: 'pick'; pairing: Pairing }
@@ -231,9 +233,12 @@ export default function LinkDevicePage() {
     setBusy(true);
     setError(null);
     const answer = await post('approve', { secret: secret.current, botIds: picked, name: name.trim() });
+    // Turned down because the link is over: its record, when there is one, says how it ended
+    const last = !answer.ok && answer.code === 'bad_code' ? await post('status', { secret: secret.current }) : null;
     setBusy(false);
     if (answer.ok) follow(answer.data);
     else if (answer.code === 'sign_in_again') setView({ step: 'sign-in' });
+    else if (last?.ok) follow(last.data);
     else if (answer.code === 'bad_code') end({ step: 'unsure' });
     else setError(answer.error);
   };
@@ -261,7 +266,7 @@ export default function LinkDevicePage() {
       () => false,
     );
     setBusy(false);
-    if (done) end({ step: 'ended', message: 'Disconnected. It is no longer linked.' });
+    if (done) end({ step: 'disconnected' });
     else setError('We couldn’t disconnect it. Try again.');
   };
 
@@ -439,7 +444,9 @@ export default function LinkDevicePage() {
             ? ['Can’t link right now', view.message]
             : view.step === 'unsure'
               ? ['We couldn’t confirm this link', UNSURE]
-            : ['Nothing was linked', view.message];
+              : view.step === 'disconnected'
+                ? ['Disconnected', 'It is no longer linked.']
+                : ['Nothing was linked', view.message];
   return (
     <div className={styles.page}>
       <div className={styles.head} role="alert">
