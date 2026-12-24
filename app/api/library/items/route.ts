@@ -1,4 +1,4 @@
-import { artifactRoute } from '@/lib/artifact-http';
+import { artifactRoute, gameZone } from '@/lib/artifact-http';
 import { libraryAddSchema } from '@/lib/library-http';
 import { addTeamCopy } from '@/lib/library-service';
 
@@ -13,4 +13,6 @@ export const runtime = 'nodejs';
  * Response: { item, version, you }. 409 already_in_library (with itemId) when it is there already; 403 no_authority for a copy
  * of someone else's work.
  */
-export const POST = artifactRoute('POST /api/library/items', 'game', libraryAddSchema, (body) => addTeamCopy(body));
+export const POST = artifactRoute('POST /api/library/items', 'game', libraryAddSchema, (body, _params, _media, headers) =>
+  addTeamCopy({ ...body, timeZone: gameZone(headers) }),
+);

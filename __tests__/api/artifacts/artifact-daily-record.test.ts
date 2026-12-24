@@ -1,5 +1,5 @@
-import { publishArtifact, resetPruneClock, restoreVersion, setSharing, makeArtifact, changeArtifact, unpublishArtifact } from '@/lib/artifact-service';
-import { addBot, addUser, db, fakeFiles } from '../../helpers/artifacts-db';
+import { publishArtifact, resetPruneClock, restoreVersion, setSharing, makeArtifact, changeArtifact, unpublishArtifact, copyArtifact, deleteArtifact } from '@/lib/artifact-service';
+import { addBot, addUser, db, fakeFiles, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
@@ -65,6 +65,61 @@ describe('the daily record of publishing', () => {
     db.pins.push({ userId: 'owner', artifactId: id, version: 1 });
     await setSharing(id, viewer, { openScope: 'chat' }, at('2026-12-20T10:00:00Z'));
     expect(receipts().at(-1)).toMatchObject({ action: 'share', version: 1, destination: 'link' });
+    expect(db.pins).toEqual([]);
+  });
+
+  const change = (id: string, content: string, moment: string, summary?: string) =>
+    changeArtifact({ artifactId: id, botId: 'bot1', content, summary, person: viewer.person, chat: viewer.chat } as never, at(moment));
+  const earned = () => db.publications.filter((row) => row.dayEarned).map((row) => row.version);
+
+  // An older link showed every version: however that mode ends, none of them is new work afterwards
+  it.each([
+    ['unpublishing', async (id: string) => void (await unpublishArtifact(id, viewer, at('2026-12-20T10:00:00Z')))],
+    ['making it Public', async (id: string) => void (await setSharing(id, viewer, { openScope: 'public' }, at('2026-12-20T10:00:00Z')))],
+    ['publishing', async (id: string) => void (await publishArtifact(id, viewer, { version: 2 }, at('2026-12-20T10:00:00Z')))],
+  ])('earns nothing for a version an older link had shown, after %s', async (_name, end) => {
+    const id = await shared();
+    await change(id, '<p>two</p>', '2026-12-20T08:30:00Z');
+    legacyLink(id);
+    await end(id);
+    await publishArtifact(id, viewer, { version: 1 }, at('2026-12-21T09:00:00Z'));
+    await publishArtifact(id, viewer, { version: 2 }, at('2026-12-22T09:00:00Z'));
+    expect(earned()).toEqual([]);
+  });
+
+  it('earns nothing for publishing an unchanged copy of one’s own public page, and a day for a changed one', async () => {
+    const id = await shared();
+    await publishArtifact(id, viewer, {}, at('2026-12-20T09:00:00Z'));
+    const copy = (await copyArtifact(id, viewer, 1, at('2026-12-21T08:00:00Z'))).artifact.id;
+    await setSharing(copy, viewer, { openScope: 'link' }, at('2026-12-21T08:30:00Z'));
+    await publishArtifact(copy, viewer, {}, at('2026-12-21T09:00:00Z'));
+    expect(earned()).toEqual([1]);
+    await change(copy, '<p>new work</p>', '2026-12-22T08:00:00Z');
+    await publishArtifact(copy, viewer, { version: 2 }, at('2026-12-22T09:00:00Z'));
+    expect(earned()).toEqual([1, 2]);
+  });
+
+  it('takes a restored copy and its source as one work, whichever is published first and whatever a summary says', async () => {
+    const id = await shared();
+    await change(id, '<p>two</p>', '2026-12-20T08:30:00Z');
+    await restoreVersion(id, 1, viewer, at('2026-12-20T08:45:00Z'));
+    await publishArtifact(id, viewer, { version: 3 }, at('2026-12-20T09:00:00Z'));
+    await publishArtifact(id, viewer, { version: 1 }, at('2026-12-21T09:00:00Z'));
+    // A summary that only reads like a restore is new work
+    await change(id, '<p>three</p>', '2026-12-22T08:00:00Z', 'Restored version 1');
+    await publishArtifact(id, viewer, { version: 4 }, at('2026-12-22T09:00:00Z'));
+    expect(earned()).toEqual([3, 4]);
+  });
+
+  it('records a published page put back on its link, and a public page deleted, leaving no pin', async () => {
+    const id = await shared();
+    await publishArtifact(id, viewer, {}, at('2026-12-20T09:00:00Z'));
+    await setSharing(id, viewer, { openScope: 'chat' }, at('2026-12-20T10:00:00Z'));
+    await setSharing(id, viewer, { openScope: 'public' }, at('2026-12-20T11:00:00Z'));
+    expect(receipts().at(-1)).toMatchObject({ action: 'relist', version: 1, destination: 'discover' });
+    db.pins.push({ userId: 'owner', artifactId: id, version: 1 });
+    await deleteArtifact(id, viewer, at('2026-12-20T12:00:00Z'));
+    expect(receipts().at(-1)).toMatchObject({ action: 'unpublish', version: 1 });
     expect(db.pins).toEqual([]);
   });
 

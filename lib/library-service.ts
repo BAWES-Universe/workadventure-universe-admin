@@ -6,7 +6,7 @@ import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles } from '@/lib/artifact-storage';
 import { getServerLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
-import { publishedBefore, recordPublish, zoneOf } from '@/lib/daily-publishing/record';
+import { recordPublish, sameWork, zoneOf } from '@/lib/daily-publishing/record';
 import {
   ArtifactError,
   MAX_NAME_LENGTH,
@@ -467,7 +467,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const kind = source.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? 'Untitled';
   // Asked before the write: a version already shown by link counts for the team, not as new work of the person's own
-  const previouslyPublished = linkFollowsLatest(source) || (await publishedBefore(prisma, source.id, row));
+  const previouslyPublished = linkFollowsLatest(source) || (await sameWork(prisma, source.id, row.number)).shown;
   const content = await files.get(row.fileKey);
   const itemId = randomUUID();
   const fileKey = libraryFileKey(input.universeId, itemId, 1, kind);
@@ -580,7 +580,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const kind = item.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? item.title;
   const next = item.latestVersion + 1;
-  const previouslyPublished = linkFollowsLatest(source) || (await publishedBefore(prisma, source.id, row));
+  const previouslyPublished = linkFollowsLatest(source) || (await sameWork(prisma, source.id, row.number)).shown;
   const content = await files.get(row.fileKey);
   const fileKey = libraryFileKey(item.universeId, item.id, next, kind);
   const media = placeMedia(fileKey, { keep: mediaOf(row), add: [] });

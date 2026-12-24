@@ -278,6 +278,8 @@ const client: Row = {
     },
   },
   dailyPublisher: { update: async () => ({}) },
+  // What a team Library already holds of a page: the artifact tests give a team nothing
+  libraryItemVersion: { findFirst: async () => null },
   dailyProfilePin: {
     deleteMany: async ({ where }: Row) => {
       const before = db.pins.length;

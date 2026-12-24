@@ -286,6 +286,10 @@ model ArtifactVersion {
   title        String?  @db.VarChar(120)
   // The last time this version was published (Publish round 2): "Was published <time>" in Version history. Null for one that never was.
   publishedAt  DateTime? @map("published_at")
+  // The version a restore copied to make this one. Both hold the same work (lib/daily-publishing)
+  restoredFrom Int?      @map("restored_from")
+  // People could already see this work before this row: publishing it is not new work
+  shownBefore  Boolean   @default(false) @map("shown_before")
   // Who asked for this version: the person (null for a guest) and the name they had then
   askedById    String?  @map("asked_by_id")
   askedByName  String?  @map("asked_by_name") @db.VarChar(100)

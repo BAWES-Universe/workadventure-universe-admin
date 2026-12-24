@@ -33,24 +33,28 @@ export function localDay(at: Date, timeZone: string): string {
   return new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
 }
 
-// Written by restoreVersion (lib/artifact-service.ts) on the version it makes from an older one
-const RESTORED = /^Restored version ([1-9]\d*)$/;
-type Version = { number: number; publishedAt: Date | null; summary: string | null };
-
 /**
- * Whether this version, or one it was restored from, has been published. A restore copies an older version under a new number,
- * and publishing that copy is not new work. Read BEFORE the write that publishes.
+ * The versions of one page that hold the same work as this one (a restore copies an older version under a new number), and
+ * whether that work has been public: published, shown by a link that showed every change, or given to a team Library.
+ * Read `shown` BEFORE the write that publishes.
  */
-export async function publishedBefore(db: Pick<Prisma.TransactionClient, 'artifactVersion'>, artifactId: string, version: Version): Promise<boolean> {
-  let current: Version | null = version;
-  while (current) {
-    if (current.publishedAt) return true;
-    const from: number = Number(RESTORED.exec(current.summary ?? '')?.[1]);
-    // Always an older number, so the walk ends
-    if (!(from < current.number)) return false;
-    current = await db.artifactVersion.findUnique({ where: { artifactId_number: { artifactId, number: from } } });
-  }
-  return false;
+export async function sameWork(db: Prisma.TransactionClient, artifactId: string, version: number): Promise<{ versions: number[]; shown: boolean }> {
+  const all = await db.artifactVersion.findMany({ where: { artifactId }, select: { number: true, publishedAt: true, restoredFrom: true, shownBefore: true } });
+  const from = new Map(all.map((row) => [row.number, row.restoredFrom]));
+  const firstOf = (number: number) => {
+    let first = number;
+    // Always to an older number, so the walk ends
+    for (let older = from.get(first); older && older < first; older = from.get(first)) first = older;
+    return first;
+  };
+  const root = firstOf(version);
+  const family = all.filter((row) => firstOf(row.number) === root);
+  const versions = family.length ? family.map((row) => row.number) : [version];
+  const shown = family.some((row) => Boolean(row.publishedAt) || row.shownBefore === true) ||
+    // Recorded here, or (from before the record) still standing in a team Library
+    Boolean(await db.dailyPublication.findFirst({ where: { artifactId, version: { in: versions }, action: 'publish' }, select: { userId: true } })) ||
+    Boolean(await db.libraryItemVersion.findFirst({ where: { sourceVersion: { in: versions }, item: { sourceArtifactId: artifactId } }, select: { id: true } }));
+  return { versions, shown };
 }
 
 /** The zone a Game sends with an action: one it cannot mean is dropped, never a reason to refuse the action. */
@@ -95,8 +99,9 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   const localDate = localDay(succeededAt, timeZone);
   const teamId = event.teamId ?? null;
   const creditable = action === 'publish';
+  // A restored copy of work that was already recorded is that work again
   const history = creditable ? await tx.dailyPublication.findMany({
-    where: { userId, artifactId, version, action: 'publish' },
+    where: { userId, artifactId, version: { in: (await sameWork(tx, artifactId, version)).versions }, action: 'publish' },
     select: { teamId: true },
   }) : [];
   const personal = creditable && !event.previouslyPublished && !history.length;
