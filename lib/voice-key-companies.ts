@@ -149,6 +149,12 @@ export interface VoiceListSpec {
   description: (string | { join: string[] })[];
   /** Fields holding language codes or locales ("en", "ar-KW"). */
   languages: string[];
+  /**
+   * Which of the list are the company's own voices, never a copy of a real person's that someone made: all of them (`true`), or
+   * those whose `field` holds one of `values`. Only these may be picked by asking a Brick (lib/brick-voice.ts). Left out where a
+   * list can't be told apart: its voices are picked on the Brick's page.
+   */
+  stock?: true | { field: string; values: string[] };
   /** The field holding a sample's address. */
   preview?: string;
   /** The sample is served only with the key: then it must be at the company's own address, and is fetched through Orbit. */
@@ -536,6 +542,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'Name',
           description: [{ join: ['Gender', 'LanguageName'] }],
           languages: ['LanguageCode', 'AdditionalLanguageCodes[]'],
+          stock: true,
           // Each voice works with some engines only (Joanna with all four, Danielle without standard…)
           model: 'SupportedEngines[]',
         },
@@ -609,6 +616,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           name: 'DisplayName',
           description: [{ join: ['Gender', 'LocaleName'] }],
           languages: ['Locale', 'SecondaryLocaleList[]'],
+          stock: true,
         },
       },
     },
@@ -820,6 +828,7 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           description: [{ join: ['metadata.accent', 'metadata.age', 'metadata.tags[]'] }],
           languages: ['languages[]'],
           preview: 'metadata.sample',
+          stock: true,
         },
       },
     },
@@ -858,6 +867,8 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           description: ['description', { join: ['labels.descriptive', 'labels.accent', 'labels.gender', 'labels.age'] }],
           languages: ['verified_languages[].language', 'verified_languages[].locale', 'labels.language'],
           preview: 'preview_url',
+          // Its own voices and ones designed from a description; `cloned` and `professional` are copies of real people
+          stock: { field: 'category', values: ['premade', 'generated'] },
         },
       },
     },

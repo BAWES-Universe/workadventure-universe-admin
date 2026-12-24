@@ -56,6 +56,8 @@ interface Listed {
   languages: string[];
   preview: string | null;
   previewNeedsKey: boolean;
+  /** The company's own voice, not a copy someone made (VoiceListSpec.stock). */
+  stock?: boolean;
   /** The speaking models this voice belongs to, when the company ties voices to models (Groq's Orpheus, Rime, Amazon Polly's engines): one of them is used. */
   models?: string[];
 }
@@ -255,6 +257,7 @@ async function listFromSpec(call: Call, spec: VoiceListSpec, speechModels: strin
           // A sample served with the key must be at the company's own address: the key never goes to one a listing names
           preview: sample && (!spec.previewNeedsKey || new URL(sample).host === host) ? sample : null,
           previewNeedsKey: spec.previewNeedsKey === true,
+          stock: spec.stock === true || (!!spec.stock && spec.stock.values.includes(String(fields[spec.stock.field] ?? ''))),
           ...(models.length ? { models } : {}),
         });
       }
@@ -379,6 +382,7 @@ async function listedFor(provider: VoiceProvider, job: VoiceJob = speakingJob(pr
       languages: voice.languages ?? [],
       preview: null,
       previewNeedsKey: false,
+      stock: true,
       ...(voice.model ? { models: [voice.model] } : {}),
     }));
   }
@@ -405,6 +409,22 @@ async function listedFor(provider: VoiceProvider, job: VoiceJob = speakingJob(pr
   // Oldest first, since a deleted-then-set entry goes last
   while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value as string);
   return voices;
+}
+
+/** A voice that may be picked by asking. `models`: the only models it speaks in, when the company ties voices to models. */
+export interface StockVoice {
+  voiceId: string;
+  name: string;
+  description: string;
+  languages: string[];
+  models?: string[];
+}
+
+/** The company's own voices on one provider, for speaking or for talking live. None where its list can't be told from copies. */
+export async function listStockVoices(provider: VoiceProvider, job: 'speech' | 'talk'): Promise<StockVoice[]> {
+  return (await listedFor(provider, job))
+    .filter((voice) => voice.stock)
+    .map(({ voiceId, name, description, languages, models }) => ({ voiceId, name, description, languages, ...(models ? { models } : {}) }));
 }
 
 interface Source {
