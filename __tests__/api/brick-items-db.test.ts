@@ -1004,12 +1004,17 @@ run('goals and tasks, in a real database', () => {
       expect(await changeItem(who.brickId, reminder.id, { userId: who.uuid, action: 'keep' }, at(4 * HOUR))).toMatchObject({ ok: false, code: 'wrong_state' });
     });
 
-    it('keep going does not answer a doubt about something they were never asked about', async () => {
+    it('keep going does not silence a goal that finds its outcome later, which asks again once a day at most', async () => {
       const { who, goal } = await newGoal('asknew');
       await markAsked((await check(goal, 1, unsure)).runId);
       await changeItem(who.brickId, goal.id, { userId: who.uuid, action: 'keep' }, at(HOUR + 5 * MIN));
       expect((await check(goal, 2, unsure)).askPerson).toBeNull();
-      expect((await check(goal, 3, { ...unsure, askAgain: true })).askPerson).toBe('unsure');
+      const askedAt = (when: Date) => prisma.brickItem.update({ where: { id: goal.id }, data: { askToldAt: when } });
+      // Asked an hour ago: not yet
+      await askedAt(at(2 * HOUR));
+      expect((await check(goal, 3, { ...unsure, askAgain: true })).askPerson).toBeNull();
+      await askedAt(at(-2 * DAY));
+      expect((await check(goal, 4, { ...unsure, askAgain: true })).askPerson).toBe('unsure');
     });
 
     it('closing it or changing it answers it too, and a changed or reopened goal can ask afresh', async () => {

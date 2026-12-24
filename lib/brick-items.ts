@@ -705,7 +705,8 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         if (row.state !== 'on' && row.state !== 'paused') return wrongState(row.state);
         if (!row.askKind) return { ok: true as const, item: viewOf(row) };
         const kept = [...new Set([...keptKinds(row), row.askKind])].join(',');
-        return finish({ ...NOT_ASKING, askKept: kept });
+        // When it was asked stays: it is what "once a day" is counted from
+        return finish({ ...NOT_ASKING, askToldAt: row.askToldAt, askKept: kept });
       }
     }
   });
@@ -1659,8 +1660,9 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // confirms it (markAsked) and asked again by a later run only while it is unconfirmed; the same question is never asked again once the
     // person answered "keep going", and later checks add none while one is open (one need is one message).
     let askPerson: GoalAsk | null = null;
-    // "Keep going" answers what it was asked about: a doubt about something new (`askAgain`) is put to them again
-    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && (report.askAgain || !keptKinds(item).includes(report.ask))) {
+    // "Keep going" answers what it was asked about. A check that found the outcome since (`askAgain`) may ask again, once a day at most
+    const again = report.askAgain && (!item.askToldAt || now.getTime() - item.askToldAt.getTime() >= DAY);
+    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && (again || !keptKinds(item).includes(report.ask))) {
       if (!item.askKind || (item.askKind === report.ask && !item.askToldAt)) {
         askPerson = report.ask;
         Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null });
