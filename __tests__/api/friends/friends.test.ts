@@ -189,10 +189,9 @@ describe('/api/friends', () => {
     expect((await action('a', 'b', 'block')).body).toEqual({ relationship: 'blocked_by_me' });
     expect(db.friendships).toEqual([expect.objectContaining({ status: 'blocked', requestedById: 'a', acceptedAt: null })]);
 
-    expect(await action('b', 'a', 'request')).toEqual({ status: 403, body: { error: 'blocked' } });
     expect(await action('a', 'b', 'request')).toEqual({ status: 403, body: { error: 'blocked' } });
-    expect((await action('b', 'a', 'unblock')).body).toEqual({ relationship: 'blocked_by_them' });
-    expect((await action('b', 'a', 'block')).body).toEqual({ relationship: 'blocked_by_them' });
+    // The blocked side is never told
+    expect((await action('b', 'a', 'unblock')).body).toEqual({ relationship: 'none' });
     expect(db.friendships[0].requestedById).toBe('a');
 
     expect((await friendsOf('a')).blocked).toEqual([{ uuid: 'uuid-b', name: 'Bilal' }]);
@@ -201,6 +200,72 @@ describe('/api/friends', () => {
 
     expect((await action('a', 'b', 'unblock')).body).toEqual({ relationship: 'none' });
     expect(db.friendships).toHaveLength(0);
+  });
+
+  describe('a request to someone who blocked you', () => {
+    for (const kind of ['block', 'block_requests']) {
+      it(`looks sent, and they get nothing (${kind})`, async () => {
+        await action('a', 'b', kind);
+        expect((await action('b', 'a', 'request')).body).toEqual({ relationship: 'request_sent' });
+        expect((await friendsOf('b')).outgoing).toEqual([expect.objectContaining({ uuid: 'uuid-a', name: 'Alice' })]);
+        const theirs = await friendsOf('a');
+        expect(theirs.incoming).toEqual([]);
+        expect(theirs.outgoing).toEqual([]);
+        expect(notifyFriendRequest).not.toHaveBeenCalled();
+        // Asking again, and cancelling, work as for any waiting request
+        expect((await action('b', 'a', 'request')).body).toEqual({ relationship: 'request_sent' });
+        expect((await action('b', 'a', 'cancel')).body).toEqual({ relationship: 'none' });
+        expect((await friendsOf('b')).outgoing).toEqual([]);
+      });
+
+      it(`keeps a request that was already waiting on its sender's screen only (${kind})`, async () => {
+        await action('b', 'a', 'request');
+        await action('a', 'b', kind);
+        expect((await friendsOf('a')).incoming).toEqual([]);
+        expect((await friendsOf('b')).outgoing).toEqual([expect.objectContaining({ uuid: 'uuid-a' })]);
+        expect((await action('a', 'b', 'accept')).status).toBe(409);
+      });
+    }
+
+    it('meets the same rules as anyone, so no answer gives the block away', async () => {
+      await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-a', settings: { friendRequestsFrom: 'nobody' } });
+      await action('a', 'b', 'block_requests');
+      expect(await action('b', 'a', 'request')).toEqual({ status: 403, body: { error: 'not_accepting_requests' } });
+      expect(db.held).toEqual([]);
+    });
+
+    it('counts towards the waiting requests one person can have', async () => {
+      for (let i = 0; i < MAX_OPEN_REQUESTS; i++) db.held.push({ fromId: 'b', toId: `z${i}`, createdAt: new Date() });
+      expect(await action('b', 'a', 'request')).toEqual({ status: 429, body: { error: 'too_many_open_requests' } });
+    });
+
+    it('stays unsent after an unblock, and asking them yourself then makes you friends', async () => {
+      await action('a', 'b', 'block_requests');
+      await action('b', 'a', 'request');
+      await action('a', 'b', 'unblock_requests');
+      expect((await friendsOf('a')).incoming).toEqual([]);
+      expect((await friendsOf('b')).outgoing).toHaveLength(1);
+      expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'friends' });
+      expect(db.held).toEqual([]);
+      expect((await friendsOf('b')).outgoing).toEqual([]);
+    });
+
+    it('an everyday block leaves a friendship as it is, and is listed for whoever made it', async () => {
+      await action('a', 'b', 'request');
+      await action('b', 'a', 'accept');
+      expect((await action('a', 'b', 'block_requests')).body).toEqual({ relationship: 'friends' });
+      expect((await friendsOf('a')).requestBlocked).toEqual(['uuid-b']);
+      expect((await friendsOf('b')).requestBlocked).toEqual([]);
+      expect((await friendsOf('b')).friends).toHaveLength(1);
+    });
+
+    it('can block back without learning they blocked first', async () => {
+      await action('a', 'b', 'block');
+      expect((await action('b', 'a', 'block')).body).toEqual({ relationship: 'blocked_by_me' });
+      await action('a', 'b', 'unblock');
+      expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
+      expect((await friendsOf('b')).incoming).toEqual([]);
+    });
   });
 
   it('by default anyone signed in can send a request', async () => {
