@@ -1456,10 +1456,7 @@ export async function restoreVersion(id: string, number: number, viewer: Viewer,
     prisma.$transaction(async (tx) => {
       const moved = await tx.artifact.updateMany({ where: { id: artifact.id, latestVersion: artifact.latestVersion }, data: { latestVersion: next, title } });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
-      if (isOpenByLink(artifact)) {
-        await recordOwnerAction(tx, who.userId, { artifactId: artifact.id, version: next, action: 'restore', destination: destinationOf(artifact), previouslyPublished: true, succeededAt: now });
-      }
-      return tx.artifactVersion.create({
+      const made = await tx.artifactVersion.create({
         data: {
           artifactId: artifact.id,
           number: next,
@@ -1473,6 +1470,11 @@ export async function restoreVersion(id: string, number: number, viewer: Viewer,
           media: media.files as unknown as Prisma.InputJsonValue,
         },
       });
+      // After the version is written: the record names the work it holds
+      if (isOpenByLink(artifact)) {
+        await recordOwnerAction(tx, who.userId, { artifactId: artifact.id, version: next, action: 'restore', destination: destinationOf(artifact), previouslyPublished: true, succeededAt: now });
+      }
+      return made;
     }),
   );
   const fresh = await loadArtifact(artifact.id, now);

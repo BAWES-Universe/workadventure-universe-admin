@@ -6,7 +6,11 @@ import { prisma } from '@/lib/db';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const migration = readFileSync(join(process.cwd(), 'prisma/migrations/20261224160000_artifact_work_identity/migration.sql'), 'utf8');
-const backfill = migration.slice(migration.indexOf('WITH RECURSIVE'));
+// The statements that fill the new columns, one at a time
+const backfill = [
+  migration.slice(migration.indexOf('WITH RECURSIVE'), migration.indexOf('-- What people could already see')),
+  migration.slice(migration.indexOf('UPDATE "artifact_versions" v SET "shown_before"')),
+];
 
 run('the work identity of versions made before it was kept', () => {
   afterAll(() => prisma.$disconnect());
@@ -28,7 +32,7 @@ run('the work identity of versions made before it was kept', () => {
       const original = await page(owner, null, [null, 'Changed', 'Restored version 1', 'Restored version 3', 'Restored version 9']);
       const copy = await page(owner, original.id, ['Copy of version 4', 'Changed', 'Restored version 1']);
       const theirs = await page(other, original.id, ['Copy of version 1']);
-      await tx.$executeRawUnsafe(backfill);
+      for (const statement of backfill) await tx.$executeRawUnsafe(statement);
       const works = async (ids: string[]) => {
         const rows = await tx.artifactVersion.findMany({ where: { id: { in: ids } }, select: { id: true, workId: true } });
         return ids.map((id) => rows.find((row) => row.id === id)!.workId);
@@ -37,6 +41,24 @@ run('the work identity of versions made before it was kept', () => {
       expect(await works(original.rows)).toEqual([null, null, first, first, null]);
       expect(await works(copy.rows)).toEqual([first, null, first]);
       expect(await works(theirs.rows)).toEqual([null]);
+
+      const shown = async (ids: string[]) => {
+        const rows = await tx.artifactVersion.findMany({ where: { id: { in: ids } }, select: { id: true, shownBefore: true } });
+        return ids.map((id) => rows.find((row) => row.id === id)!.shownBefore);
+      };
+      // Nothing was public, so nothing is marked
+      expect(await shown([...original.rows, ...copy.rows])).toEqual(Array(8).fill(false));
+
+      // Published once: every row holding that work is marked, in the copy too. A link that shows every change marks all of
+      // its page and the copies of it
+      await tx.artifactVersion.update({ where: { id: first }, data: { publishedAt: new Date() } });
+      const live = await page(owner, null, [null, 'Changed']);
+      await tx.artifact.update({ where: { id: live.id }, data: { openScope: 'link', followsLatest: true } });
+      const ofLive = await page(owner, live.id, ['Copy of version 2']);
+      for (const statement of backfill) await tx.$executeRawUnsafe(statement);
+      expect(await shown(original.rows)).toEqual([true, false, true, true, false]);
+      expect(await shown(copy.rows)).toEqual([true, false, true]);
+      expect(await shown([...live.rows, ...ofLive.rows, ...theirs.rows])).toEqual([true, true, true, false]);
       throw rolledBack;
     })).rejects.toBe(rolledBack);
   });

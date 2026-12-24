@@ -30,3 +30,19 @@ WITH RECURSIVE "came_from" AS (
 UPDATE "artifact_versions" v SET "work_id" = w."from_id"
 FROM "walk" w
 WHERE w."id" = v."id" AND NOT EXISTS (SELECT 1 FROM "came_from" f WHERE f."id" = w."from_id");
+
+-- What people could already see at this release stays seen, for every row holding the same work: published, on a link that
+-- still shows every change, or in a team Library. Marked on the rows, so deleting one page later does not make a copy new
+UPDATE "artifact_versions" v SET "shown_before" = true
+WHERE COALESCE(v."work_id", v."id") IN (
+  SELECT COALESCE(s."work_id", s."id")
+  FROM "artifact_versions" s
+  JOIN "artifacts" a ON a."id" = s."artifact_id"
+  WHERE s."published_at" IS NOT NULL
+     OR (a."open_scope" = 'link' AND a."follows_latest" AND a."published_version" IS NULL)
+  UNION
+  SELECT COALESCE(s."work_id", s."id")
+  FROM "library_item_versions" l
+  JOIN "library_items" i ON i."id" = l."item_id"
+  JOIN "artifact_versions" s ON s."artifact_id" = i."source_artifact_id" AND s."number" = l."source_version"
+);
