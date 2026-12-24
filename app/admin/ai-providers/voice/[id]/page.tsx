@@ -211,7 +211,7 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
   async function setEnabled(next: boolean) {
     setBusy(true);
     setProblem(null);
-    const refused = await change({ enabled: next, ...(next ? {} : matches.body) });
+    const refused = await change({ enabled: next });
     setBusy(false);
     setTurningOff(false);
     if (refused) setProblem(refused);

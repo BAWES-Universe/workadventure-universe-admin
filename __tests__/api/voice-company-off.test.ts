@@ -172,7 +172,7 @@ describe('a speaking Brick whose voice company is off', () => {
   });
 
   it('can still have its other settings changed, and keeps its own voice saved', async () => {
-    const response = await change({ ...PROFILE, expression: 'expressive', words: 'above', language: { mode: 'fixed', code: 'en' } });
+    const response = await change({ ...PROFILE, expression: 'expressive', language: { mode: 'fixed', code: 'en' } });
     expect(response.status).toBe(200);
     expect(bot.voiceRevision).toBe(2);
     expect(revisions[1].profile.speech).toEqual(PROFILE.speech);
@@ -202,7 +202,7 @@ describe('a speaking Brick whose voice company is off', () => {
 });
 
 describe('a Brick in text while its company is off', () => {
-  const edited = { ...PROFILE, expression: 'expressive', words: 'above' };
+  const edited = { ...PROFILE, expression: 'expressive' };
   const row = (id: string) => providers.find((p) => p.id === id)!;
   const changesAndGoesBack = async (profile: unknown = edited) => {
     expect(await speaks()).toBe('text');
@@ -212,8 +212,9 @@ describe('a Brick in text while its company is off', () => {
     expect(bot.voiceRevision).toBe(1);
   };
 
-  it('can be edited when its match is “answer in text”', async () => {
-    await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': null } } });
+  it('can be edited when its match is “answer in text” (the new company lists no voice)', async () => {
+    listed.mockImplementation(async (id: string) => (id === 'cart' ? [] : LISTS[id]));
+    await patch('eleven', { enabled: false });
     await changesAndGoesBack();
   });
 
@@ -298,20 +299,7 @@ describe('the new company’s voices can’t be read', () => {
     expect(await speaks()).toBe('cart:katie');
   });
 
-  it('keeps what the super admin changed: text stays text, a picked voice is used once it can be checked', async () => {
-    unreadable.add('cart');
-    await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': null } } });
-    expect(await speaks()).toBe('text');
-    await patch('eleven', { enabled: true });
-    await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': 'ronald' } } });
-    unreadable.clear();
-    waitOver();
-    await speaks();
-    await settle();
-    expect(await speaks()).toBe('cart:ronald');
-  });
-
-  it('still means text when the list is read and nothing speaks the language', async () => {
+  it('still matches a voice when none lists the fixed language', async () => {
     revisions[0].profile = { ...PROFILE, language: { mode: 'fixed', code: 'fr' } };
     unreadable.add('cart');
     await patch('eleven', { enabled: false });
@@ -319,7 +307,7 @@ describe('the new company’s voices can’t be read', () => {
     waitOver();
     await speaks();
     await settle();
-    expect(await speaks()).toBe('text');
+    expect(await speaks()).toBe('cart:brooke');
   });
 
   it('after Universe AI moves on to it, borrows its starting voice and is matched later', async () => {
@@ -375,20 +363,7 @@ describe('the voices of the company going off can’t be read', () => {
     expect(await speaks()).toBe('third:wanda');
   });
 
-  it('uses what the super admin picked, and matches it again from its own voice after a move', async () => {
-    await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': 'ronald' } } });
-    expect(await speaks()).toBe('cart:ronald');
-    await patch('third', { defaultSpeech: true });
-    expect(await speaks()).toBe('third:ivy');
-    unreadable.clear();
-    await later();
-    expect(await speaks()).toBe('third:wanda');
-  });
-
-  it('keeps a pick of text, and still matches a fixed language at once', async () => {
-    await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': null } } });
-    expect(await speaks()).toBe('text');
-    await patch('eleven', { enabled: true });
+  it('still matches a fixed language at once', async () => {
     revisions[0].profile = { ...PROFILE, language: { mode: 'fixed', code: 'en' } };
     await patch('eleven', { enabled: false });
     expect(await speaks()).toBe('cart:ronald');
@@ -409,7 +384,7 @@ describe('Universe AI moves its speaking company while a company is being turned
 
   it('doesn’t leave the matches naming the old one: the Brick speaks, and is matched on the new one', async () => {
     movesWhileListsAreRead();
-    expect((await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': 'ronald' } } })).status).toBe(200);
+    expect((await patch('eleven', { enabled: false })).status).toBe(200);
     expect((settings.get('voice.offMatches.eleven') as Row).toProviderId).toBe('third');
     expect(await speaks()).toBe('third:ivy');
     await settle();
@@ -421,7 +396,9 @@ describe('turned on and off at nearly the same time', () => {
   it('a late Enable leaves the newer Disable’s matches', async () => {
     await patch('eleven', { enabled: false });
     afterCommit = async () => {
-      await patch('eleven', { enabled: false, voiceMatches: { toProviderId: 'cart', voices: { 'brick-1': 'ronald' } } });
+      // The newer Disable is told apart by what it matches: the company lists only this voice by then
+      listed.mockImplementation(async (id: string) => (id === 'cart' ? [voice('ronald', 'man')] : LISTS[id]));
+      await patch('eleven', { enabled: false });
     };
     await patch('eleven', { enabled: true });
     expect(providers.find((p) => p.id === 'eleven')!.enabled).toBe(false);

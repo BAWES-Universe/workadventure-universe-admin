@@ -84,8 +84,6 @@ export const updateVoiceProviderSchema = z
     defaultSpeech: fields.defaultSpeech,
     defaultVoiceId: fields.defaultVoiceId,
     defaultVoiceName: fields.defaultVoiceName,
-    // With enabled: false, the voices picked for its Bricks while it is off (lib/voice-match.ts); not kept on the provider
-    voiceMatches: z.object({ toProviderId: z.string().min(1).max(100), voices: z.record(z.string().max(100), z.string().min(1).max(255).nullable()) }).strict(),
   })
   .partial()
   .strict();

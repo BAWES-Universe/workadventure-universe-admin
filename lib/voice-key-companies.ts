@@ -174,7 +174,7 @@ export interface VoiceCompanyJob {
   /** The company's own host for this job, as the bot server calls it when no address is typed. */
   /**
    * Every voice speaks every language, so the company names none with its voices (xAI, Google, Soniox). Matching voices (item 63)
-   * then takes any of them for any language; a company without this and without languages is never matched on its own.
+   * then counts each of them as listing any language.
    */
   everyLanguage?: boolean;
   host: string;

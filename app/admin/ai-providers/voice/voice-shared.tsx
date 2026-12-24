@@ -185,7 +185,7 @@ export const botsOn = (provider: Pick<ServerVoiceProvider, 'bots'>) => provider.
 type Answer<T> = { ok: true; data: T } | { ok: false; error: string; status: number };
 
 /** One call to Orbit as the signed-in super admin. The error is a sentence to show as it is. */
-export async function callOrbit<T = Record<string, unknown>>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, body?: unknown): Promise<Answer<T>> {
+export async function callOrbit<T = Record<string, unknown>>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', url: string, body?: unknown): Promise<Answer<T>> {
   try {
     const { authenticatedFetch } = await import('@/lib/client-auth');
     const response = await authenticatedFetch(url, { method, headers: body === undefined ? undefined : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });

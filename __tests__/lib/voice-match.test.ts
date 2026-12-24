@@ -1,6 +1,6 @@
 /**
- * Turning a voice company off gives each Brick the closest voice on Universe AI's speaking company (item 63): the same
- * language, then man or woman, then tone; no match means text. Nothing here calls a company.
+ * Turning a voice company off gives each Brick the closest voice on Universe AI's speaking company (item 63): one that lists the
+ * same language first, then man or woman, then tone. Language never blocks a match. Nothing here calls a company.
  */
 import type { VoiceProvider } from '@prisma/client';
 import { borrowUniverseAi, type VoiceProfile } from '@/lib/bot-voice';
@@ -64,7 +64,7 @@ describe('the closest voice', () => {
     expect(genderOf('neutral', 'Bright')).toBeNull();
   });
 
-  it('keeps the language, then man or woman, then tone', () => {
+  it('prefers the language, then man or woman, then tone', () => {
     const want = { language: 'en', gender: 'woman' as const, tone: ['warm'] };
     expect(closestVoice(want, NEW)?.voiceId).toBe('brooke');
     // Man or woman counts before tone
@@ -73,20 +73,27 @@ describe('the closest voice', () => {
     expect(closestVoice({ ...want, tone: [] }, NEW, new Map([['brooke', 2]]))?.voiceId).toBe('katie');
   });
 
-  it('never picks another language, or one whose language nobody says', () => {
-    expect(closestVoice({ language: 'fr', gender: 'man', tone: [] }, NEW)).toBeNull();
-    expect(closestVoice({ language: null, gender: 'man', tone: [] }, NEW)).toBeNull();
-    expect(closestVoice({ language: 'en', gender: null, tone: [] }, [voice('x', { languages: [] })])).toBeNull();
-    // Unless the company's voices all speak every language (xAI, Google, Soniox)
-    expect(closestVoice({ language: 'fr', gender: null, tone: [] }, [voice('eve', { languages: [], everyLanguage: true })])?.voiceId).toBe('eve');
+  it('prefers a voice that lists the language over a closer one that doesn’t', () => {
+    expect(closestVoice({ language: 'ar', gender: 'man', tone: ['deep'] }, NEW)?.voiceId).toBe('hana');
+    // A voice of a company whose voices all speak every language (xAI, Google, Soniox) counts as listing it
+    expect(closestVoice({ language: 'fr', gender: null, tone: [] }, [voice('ivy'), voice('eve', { languages: [], everyLanguage: true })])?.voiceId).toBe('eve');
+  });
+
+  it('still picks by man or woman, then tone, when no voice lists the language or the language isn’t known', () => {
+    for (const language of ['fr', null]) {
+      expect(closestVoice({ language, gender: 'man', tone: [] }, NEW)?.voiceId).toBe('ronald');
+      expect(closestVoice({ language, gender: 'woman', tone: ['warm'] }, NEW)?.voiceId).toBe('brooke');
+    }
+    expect(closestVoice({ language: 'en', gender: null, tone: [] }, [voice('x', { languages: [] })])?.voiceId).toBe('x');
+    expect(closestVoice({ language: 'en', gender: null, tone: [] }, [])).toBeNull();
   });
 });
 
 describe('turning a company off', () => {
-  it('matches each Brick on Universe AI’s speaking company, and none where no voice speaks its language', async () => {
+  it('matches each Brick on Universe AI’s speaking company, also where no voice lists its language', async () => {
     const plan = await planOffMatches('eleven');
     expect(plan.to?.id).toBe('cart');
-    expect(plan.bricks.map((each) => [each.botId, each.match])).toEqual([['mais', 'brooke'], ['concierge', 'ronald'], ['salma', 'hana'], ['louis', null]]);
+    expect(plan.bricks.map((each) => [each.botId, each.match])).toEqual([['mais', 'brooke'], ['concierge', 'ronald'], ['salma', 'hana'], ['louis', 'ronald']]);
     expect(db.appSetting.upsert).not.toHaveBeenCalled();
   });
 
@@ -95,13 +102,22 @@ describe('turning a company off', () => {
     expect((await planOffMatches('eleven')).bricks[0].match).toBe('hana');
   });
 
-  it('saves the closest voices with the super admin’s picks over them, and ignores a voice the company doesn’t list', async () => {
-    const saved = await offMatchesToSave('eleven', { toProviderId: 'cart', voices: { mais: 'katie', concierge: null, salma: 'nobody' } });
+  const savedVoices = async () => {
+    const saved = await offMatchesToSave('eleven');
     expect(saved!.toProviderId).toBe('cart');
-    expect(Object.fromEntries(Object.entries(saved!.voices).map(([id, each]) => [id, each.voice?.voiceId ?? null]))).toEqual({ mais: 'katie', concierge: null, salma: 'hana', louis: null });
+    return Object.fromEntries(Object.entries(saved!.voices).map(([id, each]) => [id, each.voice?.voiceId ?? null]));
+  };
+
+  it('saves the closest voice for each', async () => {
+    expect(await savedVoices()).toEqual({ mais: 'brooke', concierge: 'ronald', salma: 'hana', louis: 'ronald' });
   });
 
-  it('answers in text when the new company’s voices can’t be read', async () => {
+  it('saves none only when the new company lists no voice at all', async () => {
+    listed.mockImplementation(async (id: string) => (id === 'eleven' ? OLD : []));
+    expect(await savedVoices()).toEqual({ mais: null, concierge: null, salma: null, louis: null });
+  });
+
+  it('matches none while the new company’s voices can’t be read', async () => {
     listed.mockImplementation(async (id: string) => {
       if (id === 'eleven') return OLD;
       throw new VoiceListRefused('Cartesia can’t be reached.', 502);
@@ -113,10 +129,10 @@ describe('turning a company off', () => {
 
   it('saves nothing for a default, which can’t be turned off, or with no other company to speak', async () => {
     db.voiceProvider.findUnique.mockResolvedValue(row({ id: 'eleven', defaultSpeech: true }));
-    expect(await offMatchesToSave('eleven', undefined)).toBeNull();
+    expect(await offMatchesToSave('eleven')).toBeNull();
     db.voiceProvider.findUnique.mockResolvedValue(eleven);
     db.voiceProvider.findFirst.mockResolvedValue(null);
-    expect(await offMatchesToSave('eleven', undefined)).toBeNull();
+    expect(await offMatchesToSave('eleven')).toBeNull();
   });
 
   it('matches again, from what the old voice was like, when Universe AI moves its speaking company', async () => {

@@ -5,15 +5,14 @@ import { languageCode, matchVoices, VoiceListRefused, type MatchVoice } from '@/
 import { hasUndecided, providersWithOffMatches, readOffMatches, retryIsDue, withProviderHeld, writeOffMatches, type OffMatches } from '@/lib/voice-off-matches';
 
 /**
- * The closest voice for each Brick when a voice company is turned off (item 63): the same language first, then man or woman,
- * then tone. A voice in another language, or one whose language the company doesn't say (unless all its voices speak every
- * language), is never picked on its own: that Brick answers in text unless a super admin picks a voice for it. Only the
- * companies' free voice lists are read.
+ * The closest voice for each Brick when a voice company is turned off (item 63): one that lists the same language first, then
+ * man or woman, then tone. Language never blocks a match: a company's language tag is not a limit, since its models speak every
+ * language they support. Only the companies' free voice lists are read.
  */
 
 export type Gender = 'woman' | 'man' | null;
 export interface Want {
-  /** The language it must speak; null when nothing says, so only a voice that speaks every language is picked. */
+  /** The language preferred: the one fixed for the Brick, else its old voice's first; null when nothing says. */
   language: string | null;
   gender: Gender;
   tone: string[];
@@ -44,15 +43,16 @@ export const traitsOf = (voice: Pick<MatchVoice, 'description' | 'gender'>): { g
 });
 
 /**
- * The closest of `voices`, or null when none speaks the language. Man or woman counts before tone; between equals, one that
- * fewer Bricks were given (`used`), then the company's own order.
+ * The closest of `voices`, or null when there are none. One that lists the language comes first; with none, the rest are still
+ * matched. Then man or woman counts before tone; between equals, one that fewer Bricks were given (`used`), then the company's
+ * own order.
  */
 export function closestVoice(want: Want, voices: MatchVoice[], used: ReadonlyMap<string, number> = new Map()): MatchVoice | null {
   let best: { voice: MatchVoice; score: number[] } | null = null;
   for (const voice of voices) {
-    if (!voice.everyLanguage && !(want.language && voice.languages.includes(want.language))) continue;
+    const speaks = voice.everyLanguage === true || (want.language !== null && voice.languages.includes(want.language));
     const { gender, tone } = traitsOf(voice);
-    const score = [want.gender !== null && gender === want.gender ? 1 : 0, tone.filter((word) => want.tone.includes(word)).length, -(used.get(voice.voiceId) ?? 0)];
+    const score = [speaks ? 1 : 0, want.gender !== null && gender === want.gender ? 1 : 0, tone.filter((word) => want.tone.includes(word)).length, -(used.get(voice.voiceId) ?? 0)];
     const better = best === null || score.findIndex((value, index) => value !== best!.score[index]);
     if (best === null || (better !== -1 && score[better as number] > best.score[better as number])) best = { voice, score };
   }
@@ -102,7 +102,7 @@ export interface PlannedBrick {
   voiceOn: boolean;
   from: { voiceId: string; name: string };
   want: Want;
-  /** The voice it would get, or null: it would answer in text, or `later`. */
+  /** The voice it would get, or null: the new company lists none or its list can't be read, or `later`. */
   match: string | null;
   /** Its own voice couldn't be read and no language is fixed: it borrows the starting voice and is matched later. */
   later: boolean;
@@ -174,42 +174,24 @@ export async function planOffMatches(providerId: string): Promise<OffPlan> {
   };
 }
 
-/** What a super admin changed in the sheet, for the company it showed: a voice id, or null for text. */
-export type Picks = { toProviderId: string; voices: Record<string, string | null> };
-
 const stored = (voice: MatchVoice | undefined | null) => (voice ? { voiceId: voice.voiceId, voiceName: voice.name, model: voice.model } : null);
 
 /**
- * The voices a company's Bricks are to speak with while it is off, for turning it off: the closest ones, with the super admin's
- * picks over them (those made for another company than the one they borrow now are left out). When the new company's voices
- * can't be read, only a pick of text is decided: the rest is left for later. So is a Brick with no pick whose own voice
- * couldn't be read and has no fixed language. Null when there is nothing to save. The caller saves it while it holds the
- * provider (saveOffMatches).
+ * The voices a company's Bricks are to speak with while it is off, for turning it off: the closest ones. When the new company's
+ * voices can't be read nothing is decided: it is left for later. So is a Brick whose own voice couldn't be read and has no fixed
+ * language. Null when there is nothing to save. The caller saves it while it holds the provider (saveOffMatches).
  */
-export async function offMatchesToSave(providerId: string, picks: Picks | undefined): Promise<OffMatches | null> {
+export async function offMatchesToSave(providerId: string): Promise<OffMatches | null> {
   const row = await prisma.voiceProvider.findUnique({ where: { id: providerId } });
   // A default can't be turned off (the save refuses it), so nothing is matched for one
   if (!row || row.ownerId !== null || !row.speech || !row.enabled || row.defaultSpeech || row.defaultRecognition) return null;
   const plan = await planOffMatches(providerId);
   if (!plan.to || plan.bricks.length === 0) return null;
-  const chosen = picks?.toProviderId === plan.to.id ? picks.voices : {};
   const byId = new Map(plan.voices.map((voice) => [voice.voiceId, voice]));
   const voices: OffMatches['voices'] = {};
   for (const brick of plan.bricks) {
-    const pick = Object.hasOwn(chosen, brick.botId) ? chosen[brick.botId] : undefined;
     const kept = { want: brick.want, ...(brick.later ? { oldVoiceId: brick.from.voiceId } : {}) };
-    if (plan.failure) {
-      voices[brick.botId] = pick === null ? { ...kept, voice: null } : { ...kept, ...(pick ? { pick } : {}) };
-      continue;
-    }
-    // A pick the company doesn't list is ignored: the closest voice stands
-    const picked = pick != null && byId.has(pick) ? pick : null;
-    if (brick.later && pick !== null && picked === null) {
-      voices[brick.botId] = kept;
-      continue;
-    }
-    const voiceId = pick === null ? null : (picked ?? brick.match);
-    voices[brick.botId] = { ...kept, voice: stored(voiceId === null ? null : byId.get(voiceId)) };
+    voices[brick.botId] = plan.failure || brick.later ? kept : { ...kept, voice: stored(brick.match === null ? null : byId.get(brick.match)) };
   }
   const value = { toProviderId: plan.to.id, voices };
   return hasUndecided(value) ? { ...value, triedAt: new Date().toISOString() } : value;
@@ -217,7 +199,7 @@ export async function offMatchesToSave(providerId: string, picks: Picks | undefi
 
 /**
  * Saves what offMatchesToSave gave, in the transaction that turns the company off. Universe AI's speaking company may have moved
- * while the voice lists were read: those voices and picks then belong to the wrong one, so nothing is decided for the new one.
+ * while the voice lists were read: those voices then belong to the wrong one, so nothing is decided for the new one.
  * The Bricks borrow its starting voice and are matched on it from their next turn.
  */
 export async function saveOffMatches(providerId: string, matches: OffMatches, userId: string, tx: Prisma.TransactionClient): Promise<void> {
@@ -247,17 +229,15 @@ async function matchAgain(providerId: string, to: VoiceProvider, userId: string 
         const read = entry.oldVoiceId !== undefined && old !== null && (!old.failure || old.noList);
         const want = read ? wantOf(old.voices.find((voice) => voice.voiceId === entry.oldVoiceId), null) : entry.want;
         const waits = entry.oldVoiceId !== undefined && !read;
-        // A pick was made among one company's voices: it doesn't carry to another
-        return { botId, waits, pick: moved ? undefined : entry.pick, kept: { want, ...(waits ? { oldVoiceId: entry.oldVoiceId } : {}) } };
+        return { botId, waits, kept: { want, ...(waits ? { oldVoiceId: entry.oldVoiceId } : {}) } };
       });
     const voices: OffMatches['voices'] = { ...saved.voices };
     if (next.failure) {
-      for (const { botId, pick, kept } of open) voices[botId] = { ...kept, ...(pick ? { pick } : {}) };
+      for (const { botId, kept } of open) voices[botId] = kept;
     } else {
       const matches = matchAll(open.map(({ botId, kept }) => ({ key: JSON.stringify(kept.want) || botId, want: kept.want })), next.voices);
-      open.forEach(({ botId, waits, pick, kept }, index) => {
-        const picked = next.voices.find((voice) => voice.voiceId === pick);
-        voices[botId] = waits && !picked ? { ...kept, ...(pick ? { pick } : {}) } : { ...kept, voice: stored(picked ?? matches[index]) };
+      open.forEach(({ botId, waits, kept }, index) => {
+        voices[botId] = waits ? kept : { ...kept, voice: stored(matches[index]) };
       });
     }
     const value = { toProviderId: to.id, voices };

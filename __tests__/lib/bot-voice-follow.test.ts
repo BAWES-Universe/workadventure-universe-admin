@@ -306,6 +306,14 @@ describe('what the bot server and the publish and roll back routes see', () => {
     expect(active.profile?.speech).toEqual({ providerId: 'eleven', model: 'eleven_v4_turbo', voiceId: 'brooke', voiceName: 'Brooke' });
   });
 
+  it('swaps nothing for a bot on Universe AI’s two defaults: it speaks with what it published, and no setting is read', async () => {
+    rows(ears, provider({ ...mouth, defaultSpeech: true }));
+    db.botVoiceRevision.findUnique.mockResolvedValue({ number: 1, profile: profile() });
+    const { profile: served } = await effectiveBotVoice('b1');
+    expect([served?.recognition.providerId, served?.speech.providerId, served?.speech.voiceId]).toEqual(['soniox', 'eleven', 'sarah']);
+    expect(prisma.appSetting.findUnique).not.toHaveBeenCalled();
+  });
+
   it('keeps a bot on a company that is off in text when Universe AI has no starting voice', async () => {
     const off = provider({ id: 'cart', adapter: 'cartesia', name: 'Cartesia', enabled: false, models: [{ id: 'sonic-3', kind: 'speech' }] });
     db.botVoiceRevision.findUnique.mockResolvedValue({ number: 1, profile: profile({ speech: { providerId: 'cart', model: 'sonic-3', voiceId: 'katie' } }) });

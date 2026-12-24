@@ -41,8 +41,7 @@ export async function GET(request: NextRequest, { params }: Context) {
  * `defaultRecognition` / `defaultSpeech` make it the default for listening / speaking and take that from the one that had it.
  * A default must be on, hold its key and do its job.
  *
- * Turning a speaking provider off (`enabled: false`) saves the closest voice for each Brick on it (lib/voice-match.ts),
- * with `voiceMatches: { toProviderId, voices: { botId: voiceId | null } }` over them for the ones a super admin changed; on
+ * Turning a speaking provider off (`enabled: false`) saves the closest voice for each Brick on it (lib/voice-match.ts); on
  * again drops them.
  */
 export async function PATCH(request: NextRequest, { params }: Context) {
@@ -55,7 +54,7 @@ export async function PATCH(request: NextRequest, { params }: Context) {
     const id = (await params).id;
     // The companies' voice lists are read before the provider is held; the matches are saved and dropped while it is, with the
     // change itself, so a late Enable never drops a newer Disable's matches
-    const matches = parsed.data.enabled === false ? await offMatchesToSave(id, parsed.data.voiceMatches) : null;
+    const matches = parsed.data.enabled === false ? await offMatchesToSave(id) : null;
     const saved = await updateVoiceProvider(id, parsed.data, async (tx) => {
       if (matches) await saveOffMatches(id, matches, user.id, tx);
       if (parsed.data.enabled === true) await forgetOffMatches(id, tx);

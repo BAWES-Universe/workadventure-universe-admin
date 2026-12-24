@@ -17,9 +17,9 @@ const schema = z.object({
   toProviderId: z.string(),
   // By Brick: what its own voice was like, and the voice it speaks with meanwhile (null: none matched, so it answers in text).
   // With no `voice`, nothing is decided, because that company's voices couldn't be read: the Brick borrows the starting voice
-  // until they can be. `pick` is the voice the super admin picked for it, still to be looked up. `oldVoiceId` is its own voice,
-  // kept when `want` couldn't be taken from it because the company going off didn't give its list
-  voices: z.record(z.string(), z.object({ want, voice: matched.nullable().optional(), pick: z.string().optional(), oldVoiceId: z.string().optional() })),
+  // until they can be. `oldVoiceId` is its own voice, kept when `want` couldn't be taken from it because the company going off
+  // didn't give its list
+  voices: z.record(z.string(), z.object({ want, voice: matched.nullable().optional(), oldVoiceId: z.string().optional() })),
   // When those voices were last asked for
   triedAt: z.string().optional(),
 });

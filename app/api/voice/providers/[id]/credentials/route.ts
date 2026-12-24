@@ -5,7 +5,6 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 import { effectiveBotVoice, ownServerLentToBot } from '@/lib/bot-voice';
 import { isOwnSpeechAdapter } from '@/lib/voice-own-server';
-import { readLiveChoice } from '@/lib/voice-live-choice';
 
 export const runtime = 'nodejs';
 
@@ -39,15 +38,13 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     if (!row.enabled) return NextResponse.json({ error: 'Provider is not enabled' }, { status: 400 });
     // A speech server on a person's own computer may have no key (game #1874); every other provider needs one
     if (!row.apiKeyEncrypted && !isOwnSpeechAdapter(row.adapter)) return NextResponse.json({ error: 'Provider has no key' }, { status: 400 });
-    // The server provider Universe AI talks live with (item 65) listens and speaks, whatever it was set up to do
-    const live = row.ownerId === null && !(row.recognition && row.speech) && (await readLiveChoice())?.providerId === row.id;
     return NextResponse.json(
       {
         id: row.id,
         adapter: row.adapter,
         name: row.name,
-        recognition: live || row.recognition,
-        speech: live || row.speech,
+        recognition: row.recognition,
+        speech: row.speech,
         endpoint: row.endpoint,
         region: row.region,
         models: row.models,

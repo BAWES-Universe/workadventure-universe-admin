@@ -12,7 +12,7 @@ export async function OPTIONS(request: NextRequest) {
 /**
  * PUT /api/bots/:id/voice/draft { recognition?: { providerId, model }, speech?: { providerId, model, voiceId, voiceName? },
  * expression?: "restrained" | "natural" | "expressive", language?: { mode: "follow" } | { mode: "fixed", code },
- * aloud?: "all", words?: "chat" | "above" }
+ * aloud?: "all" }
  * Saves the draft voice profile in place of the one there. Any part may be left out; publishing is what needs all of it.
  * `aloud: "all"` is refused (409) unless speaking is on the Brick's owner's own voice key.
  * Response: the same as GET /api/bots/:id/voice.

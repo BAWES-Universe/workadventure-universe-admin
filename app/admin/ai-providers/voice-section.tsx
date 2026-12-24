@@ -7,7 +7,7 @@
 
 import { useEffect, useState, type ReactNode } from 'react';
 import Link from 'next/link';
-import { AudioLines, Ear, Info, Loader2, Mic, Pause, Play, Plus, Search } from 'lucide-react';
+import { AudioLines, Ear, Info, Loader2, Pause, Play, Plus, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PickCard, Radio } from '@/components/ui/choice';
@@ -19,7 +19,6 @@ import { FormSheet } from '../components/form-sheet';
 import { EnabledPill } from './components/provider-state';
 import { OffBody, useOffMatches } from './voice/voice-matches';
 import { useSamples } from './voice/voice-samples';
-import { LiveSheet, useLiveVoice } from './voice/voice-live-sheet';
 import {
   Caption,
   DefaultPills,
@@ -45,7 +44,7 @@ import {
 } from './voice/voice-shared';
 
 /** One "Universe AI listens / speaks with" row: what it is now and a Change button. */
-function DefaultRow({ icon, label, value, hint, onChange, testId, disabled, go = 'Change' }: { icon: ReactNode; label: string; value: ReactNode; hint: ReactNode; onChange: () => void; testId: string; disabled?: boolean; go?: string }) {
+function DefaultRow({ icon, label, value, hint, onChange, testId, disabled }: { icon: ReactNode; label: string; value: ReactNode; hint: ReactNode; onChange: () => void; testId: string; disabled?: boolean }) {
   return (
     <div className="flex min-h-16 w-full items-center gap-3.5 rounded-[14px] border border-border bg-card px-3.5 py-3" data-testid={testId}>
       <span className="shrink-0 text-foreground/85">{icon}</span>
@@ -55,7 +54,7 @@ function DefaultRow({ icon, label, value, hint, onChange, testId, disabled, go =
         <span className="text-xs leading-snug text-muted-foreground">{hint}</span>
       </span>
       <Button variant="outline" className="h-11 shrink-0 px-4" disabled={disabled} onClick={onChange}>
-        {go}
+        Change
       </Button>
     </div>
   );
@@ -420,7 +419,7 @@ function OffSheet({ provider, providers, onClose, onSaved }: { provider: ServerV
     if (!provider) return;
     setBusy(true);
     setFailure(null);
-    const answer = await callOrbit('PATCH', `/api/admin/voice-providers/${encodeURIComponent(provider.id)}`, { enabled: false, ...matches.body });
+    const answer = await callOrbit('PATCH', `/api/admin/voice-providers/${encodeURIComponent(provider.id)}`, { enabled: false });
     setBusy(false);
     if (!answer.ok) {
       setFailure(answer.error);
@@ -443,9 +442,7 @@ function OffSheet({ provider, providers, onClose, onSaved }: { provider: ServerV
 export function VoiceSection() {
   const { providers, failed, loading, reload } = useVoiceProviders();
   const { addToast } = useToast();
-  const [sheet, setSheet] = useState<'listen' | 'speak' | 'live' | null>(null);
-  const liveVoice = useLiveVoice();
-  const live = liveVoice.view?.live ?? null;
+  const [sheet, setSheet] = useState<'listen' | 'speak' | null>(null);
   const [off, setOff] = useState<ServerVoiceProvider | null>(null);
   const [toggling, setToggling] = useState<string | null>(null);
 
@@ -510,18 +507,6 @@ export function VoiceSection() {
               disabled={loading}
               onChange={() => setSheet('speak')}
             />
-            {liveVoice.view && (
-              <DefaultRow
-                testId="default-live"
-                icon={<Mic size={22} aria-hidden="true" />}
-                label="Universe AI talks live with"
-                value={live ? [live.voiceName, live.name, live.modelName].join(' · ') : 'Nothing yet'}
-                hint={live ? (live.problem ?? `One voice that listens and speaks. It takes over from the two above. ${live.price ?? 'Price not set'}`) : 'One voice that listens and speaks. If you pick one, it takes over from the two above.'}
-                go={live ? 'Change' : 'Choose'}
-                disabled={loading}
-                onChange={() => setSheet('live')}
-              />
-            )}
           </div>
           <Caption>Voice providers</Caption>
           <div className="grid min-w-0 gap-0.5">
@@ -563,7 +548,6 @@ export function VoiceSection() {
       )}
       <ListenSheet open={sheet === 'listen'} providers={providers ?? []} onClose={() => setSheet(null)} onSaved={reload} />
       <SpeakSheet open={sheet === 'speak'} providers={providers ?? []} onClose={() => setSheet(null)} onSaved={reload} />
-      <LiveSheet open={sheet === 'live'} view={liveVoice.view} providers={providers ?? []} onClose={() => setSheet(null)} onSaved={liveVoice.reload} />
       <OffSheet key={off?.id ?? 'none'} provider={off} providers={providers ?? []} onClose={() => setOff(null)} onSaved={reload} />
     </section>
   );

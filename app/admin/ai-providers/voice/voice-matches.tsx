@@ -2,22 +2,18 @@
 
 /*
  * The closest voice for each Brick, in the Disable sheets (item 63): what each would speak with while its company is off, played
- * before confirming, with Change to pick another or have it answer in text.
+ * before confirming. A Brick's maker can pick another voice on its own page.
  */
 
 import { useEffect, useState } from 'react';
-import { ArrowRight, Pause, Play, Search } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Radio } from '@/components/ui/choice';
+import { ArrowRight, Pause, Play } from 'lucide-react';
 import { LoadingRows } from '../../components/ds';
 import { useSamples } from './voice-samples';
-import { FIELD_HINT, OffJobRows, Refused, bots, callOrbit, type OffJob } from './voice-shared';
+import { OffJobRows, Refused, bots, callOrbit, type OffJob } from './voice-shared';
 
 interface MatchVoice {
   voiceId: string;
   name: string;
-  description: string;
   languages: string[];
   everyLanguage?: boolean;
   previewUrl: string | null;
@@ -44,9 +40,6 @@ export interface OffPlan {
   voices: MatchVoice[];
 }
 
-/** What a super admin changed, by Brick: a voice id, or null for text. */
-type Changes = Record<string, string | null>;
-
 const LANGUAGE_NAMES = typeof Intl !== 'undefined' && 'DisplayNames' in Intl ? new Intl.DisplayNames(['en'], { type: 'language' }) : null;
 const languageName = (code: string) => {
   try {
@@ -57,91 +50,28 @@ const languageName = (code: string) => {
 };
 
 const SHOWN_BRICKS = 3;
-const SHOWN_VOICES = 100;
 
-/**
- * The plan for turning a speaking company off, and what was changed in it. `body` is what the PATCH sends beside
- * `enabled: false`: only what was changed here. The rest is matched as it is saved, so a voice list that couldn't be read for
- * this screen never saves "text" for anyone.
- */
+/** The plan for turning a speaking company off. The matches are made again as it is saved, so nothing is sent from here. */
 export function useOffMatches(providerId: string | null) {
   const [loaded, setLoaded] = useState<{ id: string; plan: OffPlan | null; error: string | null } | null>(null);
-  const [edited, setEdited] = useState<{ id: string | null; changes: Changes }>({ id: null, changes: {} });
   useEffect(() => {
     if (!providerId) return;
     let current = true;
     void callOrbit<OffPlan>('GET', `/api/admin/voice-providers/${encodeURIComponent(providerId)}/matches`).then((answer) => {
       if (current) setLoaded({ id: providerId, plan: answer.ok && Array.isArray(answer.data.bricks) ? answer.data : null, error: answer.ok ? null : answer.error });
     });
-    // Closed: the next opening reads the list again, with nothing changed
+    // Closed: the next opening reads the list again
     return () => {
       current = false;
       setLoaded(null);
-      setEdited({ id: null, changes: {} });
     };
   }, [providerId]);
-  const changes = edited.id === providerId ? edited.changes : {};
   const mine = loaded && loaded.id === providerId ? loaded : null;
-  const plan = mine?.plan ?? null;
-  const body =
-    plan?.to && plan.bricks.length > 0
-      ? { voiceMatches: { toProviderId: plan.to.id, voices: changes } }
-      : {};
-  return {
-    plan,
-    error: mine?.error ?? null,
-    loading: providerId !== null && !mine,
-    changes,
-    change: (botId: string, voiceId: string | null) => setEdited({ id: providerId, changes: { ...changes, [botId]: voiceId } }),
-    body,
-  };
+  return { plan: mine?.plan ?? null, error: mine?.error ?? null, loading: providerId !== null && !mine };
 }
 
-/** The voices of the company the Bricks move to, to pick another for one Brick, or text. */
-function Picker({ voices, picked, onPick, brick }: { voices: MatchVoice[]; picked: string | null; onPick: (voiceId: string | null) => void; brick: string }) {
-  const [find, setFind] = useState('');
-  const samples = useSamples();
-  const needle = find.trim().toLowerCase();
-  const matching = needle === '' ? voices : voices.filter((voice) => `${voice.name} ${voice.description} ${voice.languages.map(languageName).join(' ')}`.toLowerCase().includes(needle));
-  const row = (id: string | null, title: string, line: string, voice?: MatchVoice) => (
-    <div key={id ?? 'text'} className="flex min-h-12 items-center gap-2 border-t border-foreground/10 ps-3 first:border-t-0">
-      <button type="button" role="radio" aria-checked={picked === id} onClick={() => onPick(id)} className="flex min-h-11 min-w-0 flex-1 items-center gap-3 text-start">
-        <Radio checked={picked === id} />
-        <span className="grid min-w-0 flex-1">
-          <strong className="text-sm font-semibold [overflow-wrap:anywhere]">{title}</strong>
-          {line && <span className="line-clamp-1 text-xs text-muted-foreground">{line}</span>}
-        </span>
-      </button>
-      {voice?.previewUrl ? (
-        <button type="button" aria-label={`${samples.playing === voice.voiceId ? 'Stop' : 'Play'} ${voice.name}`} onClick={() => void samples.play(voice)} className="grid h-11 w-11 shrink-0 place-content-center rounded-full hover:bg-foreground/[0.08]">
-          {samples.playing === voice.voiceId ? <Pause size={16} aria-hidden="true" /> : <Play size={16} aria-hidden="true" />}
-        </button>
-      ) : (
-        <span className="w-11 shrink-0" aria-hidden="true" />
-      )}
-    </div>
-  );
-  return (
-    <div className="grid gap-2 border-t border-foreground/10 p-3">
-      {voices.length > 6 && (
-        <div className="relative">
-          <Search size={16} aria-hidden="true" className="absolute start-3.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
-          <Input type="search" aria-label="Search voices" placeholder={`Search ${voices.length.toLocaleString('en')} voices`} value={find} onChange={(event) => setFind(event.target.value)} className="h-11 rounded-full ps-10" />
-        </div>
-      )}
-      <div role="radiogroup" aria-label={`Voice for ${brick}`} className="max-h-[220px] overflow-auto rounded-xl border border-foreground/10">
-        {row(null, 'Answer in text', '')}
-        {matching.slice(0, SHOWN_VOICES).map((voice) => row(voice.voiceId, voice.name, [voice.languages.map(languageName).join(', '), voice.description].filter(Boolean).join(' · '), voice))}
-      </div>
-      {matching.length > SHOWN_VOICES && <p className={FIELD_HINT}>Showing {SHOWN_VOICES} of {matching.length.toLocaleString('en')}. Search to narrow them.</p>}
-      {samples.failed && <Refused>{samples.failed}</Refused>}
-    </div>
-  );
-}
-
-function MatchList({ name, to, plan, changes, change }: { name: string; to: string; plan: OffPlan; changes: Changes; change: (botId: string, voiceId: string | null) => void }) {
+function MatchList({ name, to, plan }: { name: string; to: string; plan: OffPlan }) {
   const [all, setAll] = useState(false);
-  const [changing, setChanging] = useState<string | null>(null);
   const samples = useSamples();
   const list = plan.bricks.filter((brick) => brick.voiceOn);
   const one = list.length === 1;
@@ -161,17 +91,12 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
       )}
       <ul className="m-0 grid max-h-[46dvh] min-w-0 list-none overflow-auto rounded-2xl border border-foreground/10 p-0">
         {(all ? list : list.slice(0, SHOWN_BRICKS)).map((brick) => {
-          const picked = Object.hasOwn(changes, brick.botId) ? changes[brick.botId] : brick.match;
-          const voice = picked ? byId.get(picked) : undefined;
-          const waits = Boolean(plan.failure || brick.later) && !Object.hasOwn(changes, brick.botId);
+          const voice = brick.match ? byId.get(brick.match) : undefined;
+          const waits = Boolean(plan.failure || brick.later);
           const language = brick.want.language && voice && (voice.everyLanguage || voice.languages.includes(brick.want.language)) ? brick.want.language : (voice?.languages[0] ?? null);
           const said = voice
             ? [voice.gender === 'woman' ? 'Woman' : voice.gender === 'man' ? 'Man' : '', voice.tone, language ? languageName(language) : ''].filter(Boolean).join(', ')
-            : Object.hasOwn(changes, brick.botId) || waits
-              ? ''
-              : brick.want.language
-                ? `No ${languageName(brick.want.language)} voice found on ${to}`
-                : 'Its language isn’t known';
+            : '';
           return (
             <li key={brick.botId} className="min-w-0 border-t border-foreground/10 first:border-t-0" data-testid="off-match">
               <div className="flex min-h-16 items-center gap-3 px-3 py-2">
@@ -190,20 +115,14 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
                   </span>
                   {said && <span className="text-[13px] text-muted-foreground">{said}</span>}
                 </span>
-                {plan.voices.length > 0 && (
-                  <Button type="button" variant="ghost" className="h-11 shrink-0 px-2 text-[13px]" aria-expanded={changing === brick.botId} aria-label={`Change ${brick.name}’s voice`} onClick={() => setChanging(changing === brick.botId ? null : brick.botId)}>
-                    {changing === brick.botId ? 'Done' : 'Change'}
-                  </Button>
-                )}
                 {voice?.previewUrl ? (
                   <button type="button" aria-label={`${samples.playing === voice.voiceId ? 'Stop' : 'Play'} ${voice.name} for ${brick.name}`} onClick={() => void samples.play(voice)} className="grid h-11 w-11 shrink-0 place-content-center rounded-full hover:bg-foreground/[0.08]">
-                    {samples.playing === voice.voiceId ? <Pause size={18} aria-hidden="true" /> : <Play size={18} aria-hidden="true" />}
+                    {samples.playing === voice.voiceId ? <Pause size={18} fill="currentColor" aria-hidden="true" /> : <Play size={18} fill="currentColor" aria-hidden="true" />}
                   </button>
                 ) : (
                   <span className="w-11 shrink-0" aria-hidden="true" />
                 )}
               </div>
-              {changing === brick.botId && <Picker voices={plan.voices} picked={waits ? '' : picked} brick={brick.name} onPick={(voiceId) => change(brick.botId, voiceId)} />}
             </li>
           );
         })}
@@ -217,7 +136,7 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
       </ul>
       {samples.failed && <Refused>{samples.failed}</Refused>}
       <p className="text-sm text-muted-foreground">
-        Turn {name} on again and {one ? 'it gets its own voice' : 'they get their own voices'} back.
+        Turn {name} on again and {one ? 'it gets its own voice' : 'they get their own voices'} back. A Brick’s maker can pick another voice on its own page.
       </p>
     </div>
   );
@@ -227,7 +146,7 @@ function MatchList({ name, to, plan, changes, change }: { name: string; to: stri
  * The body of a Disable sheet: the jobs as before, with speaking shown Brick by Brick when another company can take its voices.
  */
 export function OffBody({ name, jobs, matches }: { name: string; jobs: OffJob[]; matches: ReturnType<typeof useOffMatches> }) {
-  const { plan, loading, error, changes, change } = matches;
+  const { plan, loading, error } = matches;
   const listed = Boolean(plan?.to && plan.bricks.some((brick) => brick.voiceOn));
   const speaks = jobs.some((job) => job.job === 'speech');
   return (
@@ -235,7 +154,7 @@ export function OffBody({ name, jobs, matches }: { name: string; jobs: OffJob[];
       <OffJobRows jobs={jobs.filter((job) => !(job.job === 'speech' && (listed || loading)))} />
       {speaks && loading && <LoadingRows label="the closest voices" rows={2} />}
       {speaks && error && <Refused>{error}</Refused>}
-      {speaks && listed && plan?.to && <MatchList name={name} to={plan.to.name} plan={plan} changes={changes} change={change} />}
+      {speaks && listed && plan?.to && <MatchList name={name} to={plan.to.name} plan={plan} />}
     </>
   );
 }

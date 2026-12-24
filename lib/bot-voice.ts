@@ -9,7 +9,6 @@ import { fixedVoiceModel, modelDoes, talksLive, voicesTiedToModels } from '@/lib
 import { lendModelId, readLendModels } from '@/lib/voice-keys';
 import { isOwnSpeechAdapter } from '@/lib/voice-own-server';
 import { offMatchFor, type OffMatch } from '@/lib/voice-off-matches';
-import { talkingLive } from '@/lib/voice-live-choice';
 import { claimVoiceKeyTry, healthOf, tryIsDue } from '@/lib/voice-key-health';
 import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits, servedVoiceLimits } from '@/lib/voice-limits';
@@ -40,22 +39,20 @@ const language = z.discriminatedUnion('mode', [
 ]);
 
 /**
- * How the Brick's words reach people (approved items 59 and 60). Both are left out unless someone changes them, and left out means
- * as before: it says the answer up to the longest spoken reply and that the rest is in the chat, and the chat opens as it answers.
- * `aloud: "all"` reads every answer whole, in parts: only for a Brick that speaks on its owner's own voice key, since Universe AI
- * doesn't pay for it (see ownKeyProblem). `words: "above"` shows what it says above it and leaves the chat closed.
+ * How much of an answer is said aloud (approved item 59). Left out unless someone changes it, and left out means as before: it
+ * says the answer up to the longest spoken reply and that the rest is in the chat. `aloud: "all"` reads every answer whole, in
+ * parts: only for a Brick that speaks on its owner's own voice key, since Universe AI doesn't pay for it (see ownKeyProblem).
  */
 const aloud = z.literal('all');
-const words = z.enum(['chat', 'above']);
 
 /** A finished profile: what a revision holds. */
 export const voiceProfileSchema = z
-  .object({ recognition: recognitionPart, speech: speechPart, expression: expression.default('natural'), language: language.default({ mode: 'follow' }), aloud: aloud.optional(), words: words.optional() })
+  .object({ recognition: recognitionPart, speech: speechPart, expression: expression.default('natural'), language: language.default({ mode: 'follow' }), aloud: aloud.optional() })
   .strict();
 
 /** A draft: the same, with any part not chosen yet. */
 export const voiceDraftSchema = z
-  .object({ recognition: recognitionPart.partial().strict(), speech: speechPart.partial().strict(), expression, language, aloud, words })
+  .object({ recognition: recognitionPart.partial().strict(), speech: speechPart.partial().strict(), expression, language, aloud })
   .partial()
   .strict();
 
@@ -384,15 +381,6 @@ async function lentKeysFor(botId: string, home: Home) {
   });
 }
 
-/**
- * A profile as it is written: `aloud` and `words` only when they differ from what leaving them out means. The schema is strict,
- * so an admin app from before them can't read a profile that holds them.
- */
-function asStored<T extends { aloud?: VoiceProfile['aloud']; words?: VoiceProfile['words'] }>(profile: T) {
-  const { aloud: said, words: shown, ...rest } = profile;
-  return { ...rest, ...(said ? { aloud: said } : {}), ...(shown && shown !== 'chat' ? { words: shown } : {}) };
-}
-
 /** Why a profile that reads every answer whole is refused: Universe AI doesn't pay for it. */
 const NEEDS_OWN_KEY = '“All of it” needs your own voice key for speaking';
 
@@ -439,8 +427,8 @@ export async function saveVoiceDraft(botId: string, profile: z.infer<typeof voic
   }
   await prisma.botVoiceDraft.upsert({
     where: { botId },
-    create: { botId, profile: asStored(profile) as Prisma.InputJsonValue, updatedById: userId },
-    update: { profile: asStored(profile) as Prisma.InputJsonValue, updatedById: userId },
+    create: { botId, profile: profile as Prisma.InputJsonValue, updatedById: userId },
+    update: { profile: profile as Prisma.InputJsonValue, updatedById: userId },
   });
   return readBotVoice(botId);
 }
@@ -464,7 +452,7 @@ export async function publishVoiceDraft(botId: string, note: string | null, user
   await prisma.$transaction(async (tx) => {
     const last = await tx.botVoiceRevision.findFirst({ where: { botId }, orderBy: { number: 'desc' }, select: { number: true } });
     const number = (last?.number ?? 0) + 1;
-    await tx.botVoiceRevision.create({ data: { botId, number, profile: asStored(parsed.data) as Prisma.InputJsonValue, note, publishedById: userId } });
+    await tx.botVoiceRevision.create({ data: { botId, number, profile: parsed.data as Prisma.InputJsonValue, note, publishedById: userId } });
     await tx.bot.update({ where: { id: botId }, data: { voiceRevision: number } });
   });
   return readBotVoice(botId);
@@ -578,9 +566,7 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
   // company a super admin turned off borrows what Universe AI uses now until it is on again
   const speaker = providers.get(parsed.data.speech.providerId);
   const match = speaker && speaker.ownerId === null && !speaker.enabled ? await offMatchFor(speaker.id, botId) : undefined;
-  const apart = borrowUniverseAi(followUniverseAi(parsed.data, providers), providers, match);
-  // Universe AI's live voice, when a super admin picked one, takes over from its two defaults (item 65)
-  const profile = (await talkingLive(apart, providers)) ?? apart;
+  const profile = borrowUniverseAi(followUniverseAi(parsed.data, providers), providers, match);
   if (profileProblem(profile, providers, lent)) return result('provider', revision.number);
   if (!options.ignoreKeyHealth) {
     const ids = [...new Set([profile.recognition.providerId, profile.speech.providerId])];

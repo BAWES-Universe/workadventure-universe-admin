@@ -259,27 +259,23 @@ describe('publishing', () => {
     expect(revisions[0].profile).toMatchObject({ expression: 'natural', language: { mode: 'follow' } });
   });
 
-  it('keeps where the words show, only when someone chose it', async () => {
+  it('has no setting for where the words show, so the served profile holds none', async () => {
     await saveAndPublish();
-    expect(revisions[0].profile).not.toHaveProperty('aloud');
-    expect(revisions[0].profile).not.toHaveProperty('words');
-    expect((await call(putDraft, 'PUT', { ...FINISHED, words: 'above' })).status).toBe(200);
-    await call(publish, 'POST');
     expect((await call(putVoice, 'PUT', { enabled: true })).status).toBe(200);
-    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).profile).toEqual({ ...FINISHED, words: 'above' });
-  });
-
-  // The schema is strict, so an admin app from before this setting can't read a profile that holds it
-  it('writes no words setting when it is what leaving it out means, even when the page sends it', async () => {
-    expect((await call(putDraft, 'PUT', { ...FINISHED, words: 'chat' })).status).toBe(200);
-    expect(draft!.profile).toEqual(FINISHED);
-    // A draft saved before this is published without it too
-    draft!.profile = { ...FINISHED, words: 'chat' };
-    expect((await call(publish, 'POST', { note: 'First' })).status).toBe(200);
+    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).profile).toEqual(FINISHED);
     expect(revisions[0].profile).toEqual(FINISHED);
   });
 
-  it.each([{ aloud: 'some' }, { aloud: 'short' }, { words: 'beside' }])('refuses %o', async (change) => {
+  it('takes any voice in any language: a fixed language nothing lists is published and served', async () => {
+    const arabic = { ...FINISHED, language: { mode: 'fixed', code: 'ar-KW' } };
+    expect((await call(putDraft, 'PUT', arabic)).status).toBe(200);
+    expect((await call(publish, 'POST')).status).toBe(200);
+    expect((await call(putVoice, 'PUT', { enabled: true })).status).toBe(200);
+    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toMatchObject({ speaks: true, profile: arabic });
+    expect((await call(rollback, 'POST', { number: 1 })).status).toBe(200);
+  });
+
+  it.each([{ aloud: 'some' }, { aloud: 'short' }, { words: 'above' }, { words: 'chat' }])('refuses %o', async (change) => {
     expect((await call(putDraft, 'PUT', { ...FINISHED, ...change })).status).toBe(400);
   });
 
