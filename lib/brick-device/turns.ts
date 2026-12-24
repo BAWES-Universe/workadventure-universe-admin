@@ -15,7 +15,7 @@ import { universeAiDefaults } from '@/lib/voice-providers';
 import { digestOf, isDigest, randomSecret } from './crypto';
 import { badRequest, deviceRefused, type Refusal } from './errors';
 import { botOnSeat, holdByToken } from './tokens';
-import { TICKET_LIFE_MS } from './values';
+import { SPEECH_CONSENT, TICKET_LIFE_MS } from './values';
 
 /** The board's own name for a turn: 16 random bytes in base64url. */
 const TURN = /^dev:[A-Za-z0-9_-]{22}$/;
@@ -30,6 +30,10 @@ export type TurnTicket =
   /** The turn can't start. `no-brick`: the seat's Brick can't be spoken to now. `failed`: this turn id was used for other sound. */
   | { ok: true; reason: 'no-brick' | 'too-long' | 'failed'; longestSeconds: number }
   | Refusal;
+
+/** Whether this link's owner was told that the device can talk, and what that uses. */
+const mayTalk = async (tx: Prisma.TransactionClient, deviceId: string): Promise<boolean> =>
+  (await tx.brickDevice.count({ where: { id: deviceId, speechVersion: { gte: SPEECH_CONSENT } } })) > 0;
 
 /**
  * A ticket for one turn. Asked again for the same turn and the same bytes (the link dropped, or the ticket ran out) it
@@ -47,7 +51,7 @@ export async function startTurn(input: { token: unknown; seat: unknown; turn: un
     if (!held) return deviceRefused;
     // `holdByToken` holds the device (its lock, then its row) to the end of this transaction, so two asks for one turn make one record
     const botId = await botOnSeat(tx, held, seat);
-    if (!botId) return { ok: true, reason: 'no-brick', longestSeconds };
+    if (!botId || !(await mayTalk(tx, held.deviceId))) return { ok: true, reason: 'no-brick', longestSeconds };
     if (seconds > longestSeconds + MEASURE_SLACK_SECONDS) return { ok: true, reason: 'too-long', longestSeconds };
 
     const where = { deviceId_turn: { deviceId: held.deviceId, turn } };
@@ -107,7 +111,7 @@ export async function redeemTicket(ticket: unknown, now: Date = new Date()): Pro
     const { count } = await tx.brickDeviceTurn.updateMany({ where: { id: row.id, ticketDigest, ticketExpiresAt: { gt: now } }, data: { ticketDigest: null, ticketExpiresAt: null } });
     if (count !== 1) return null;
     const device = await tx.brickDevice.findUnique({ where: { id: row.deviceId }, include: { owner: { select: { uuid: true, name: true, matrixChatId: true } } } });
-    if (!device || device.revokedAt || device.linkNumber !== row.linkNumber) return null;
+    if (!device || device.revokedAt || device.linkNumber !== row.linkNumber || device.speechVersion < SPEECH_CONSENT) return null;
     if ((await botOnSeat(tx, { deviceId: device.id, ownerId: device.ownerId }, row.seatId)) !== row.botId) return null;
     return { row, owner: device.owner };
   });
@@ -136,7 +140,7 @@ async function workable(db: Prisma.TransactionClient, turnId: unknown) {
   if (!named) return null;
   const [, deviceId, seatId, random] = named;
   const row = await db.brickDeviceTurn.findUnique({ where: { deviceId_turn: { deviceId, turn: `dev:${random}` } }, include: { device: true } });
-  if (!row || row.seatId !== seatId || row.device.revokedAt || row.device.linkNumber !== row.linkNumber) return null;
+  if (!row || row.seatId !== seatId || row.device.revokedAt || row.device.linkNumber !== row.linkNumber || row.device.speechVersion < SPEECH_CONSENT) return null;
   if ((await botOnSeat(db, { deviceId, ownerId: row.device.ownerId }, seatId)) !== row.botId) return null;
   return row;
 }
@@ -146,42 +150,38 @@ export async function turnStillOn(turnId: unknown): Promise<boolean> {
   return prisma.$transaction(async (tx) => !!(await workable(tx, turnId)));
 }
 
-/** The one time a turn's answer may be made into sound. A second ask, also after a bot server restart, is no. */
-export async function claimSpeech(turnId: unknown, now: Date = new Date()): Promise<boolean> {
+/**
+ * The one time a turn's answer may be made into sound. A second ask, also after a bot server restart, is no. It is kept with
+ * the longest the sound may take and whose key makes it, so it is counted even if the bot server never says what it took.
+ */
+export async function claimSpeech(turnId: unknown, seconds: unknown, payer: unknown, now: Date = new Date()): Promise<boolean> {
+  if (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 1 || seconds > VOICE_RANGES.replySeconds.max) return false;
+  if (payer !== 'universe-ai' && payer !== 'owner') return false;
   return prisma.$transaction(async (tx) => {
     const row = await workable(tx, turnId);
     if (!row) return false;
-    const { count } = await tx.brickDeviceTurn.updateMany({ where: { id: row.id, speechAt: null }, data: { speechAt: now } });
+    const { count } = await tx.brickDeviceTurn.updateMany({ where: { id: row.id, speechAt: null }, data: { speechAt: now, speechMaxSeconds: seconds, speechPayer: payer } });
     return count === 1;
   });
 }
 
-/**
- * What a turn's sound took, into the books once, whoever's key made it. Taken also after a disconnect: the sound was
- * made. The hold its voice reply kept on the month's speech ends here, as the seconds are now in the books.
- */
-export async function recordSpoken(input: { turnId: unknown; seconds: unknown; payer: unknown }, now: Date = new Date()): Promise<boolean> {
-  const named = typeof input.turnId === 'string' ? TURN_ID.exec(input.turnId) : null;
-  const { seconds, payer } = input;
-  if (!named || typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 0 || seconds > VOICE_RANGES.replySeconds.max) return false;
-  if (payer !== 'universe-ai' && payer !== 'owner') return false;
-  const [, deviceId, seatId, random] = named;
-  const turnId = named[0];
-  return prisma.$transaction(async (tx) => {
-    await lockSpeech(tx);
-    const row = await tx.brickDeviceTurn.findUnique({ where: { deviceId_turn: { deviceId, turn: `dev:${random}` } }, include: { device: true } });
-    if (!row || row.seatId !== seatId || !row.speechAt) return false;
-    const { count } = await tx.brickDeviceTurn.updateMany({ where: { id: row.id, spokenSeconds: null }, data: { spokenSeconds: seconds } });
-    // Reported already
-    if (count !== 1) return true;
-    const personId = row.device.ownerId;
-    const paidByOwner = payer === 'owner';
+type SpokenRow = Prisma.BrickDeviceTurnGetPayload<{ include: { device: true } }>;
+
+/** The seconds of one claimed turn, into the books once. Call it under `lockSpeech`, in the same transaction. */
+async function book(tx: Prisma.TransactionClient, row: SpokenRow, seconds: number, payer: 'universe-ai' | 'owner', occurredAt: Date): Promise<void> {
+  const { count } = await tx.brickDeviceTurn.updateMany({ where: { id: row.id, spokenSeconds: null }, data: { spokenSeconds: seconds } });
+  // Reported already
+  if (count !== 1) return;
+  const personId = row.device.ownerId;
+  const paidByOwner = payer === 'owner';
+  // Nothing was made: nothing is put in the books
+  if (seconds > 0) {
     await recordMeterEvent(
       {
         eventId: `speech:device:${row.id}`,
         kind: 'speech',
         pool: 'chat',
-        occurredAt: now,
+        occurredAt,
         personKey: `person:${personId}`,
         personId,
         botId: row.botId,
@@ -199,7 +199,41 @@ export async function recordSpoken(input: { turnId: unknown; seconds: unknown; p
       },
       tx,
     );
-    await tx.voiceReplyUse.updateMany({ where: { botId: row.botId, turnId }, data: { seconds: 0 } });
+  }
+  await tx.voiceReplyUse.updateMany({ where: { botId: row.botId, turnId: turnIdOf(row.deviceId, row.seatId, row.turn) }, data: { seconds: 0 } });
+}
+
+/**
+ * What a turn's sound took, into the books once, whoever's key made it. Taken also after a disconnect: the sound was
+ * made. The hold its voice reply kept on the month's speech ends here, as the seconds are now in the books.
+ */
+export async function recordSpoken(input: { turnId: unknown; seconds: unknown; payer: unknown }, now: Date = new Date()): Promise<boolean> {
+  const named = typeof input.turnId === 'string' ? TURN_ID.exec(input.turnId) : null;
+  const { seconds, payer } = input;
+  if (!named || typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 0 || seconds > VOICE_RANGES.replySeconds.max) return false;
+  if (payer !== 'universe-ai' && payer !== 'owner') return false;
+  const [, deviceId, seatId, random] = named;
+  return prisma.$transaction(async (tx) => {
+    await lockSpeech(tx);
+    const row = await tx.brickDeviceTurn.findUnique({ where: { deviceId_turn: { deviceId, turn: `dev:${random}` } }, include: { device: true } });
+    if (!row || row.seatId !== seatId || !row.speechAt) return false;
+    await book(tx, row, seconds, payer, now);
     return true;
   }, SPEECH_LOCK);
+}
+
+/**
+ * Sound that was claimed and never reported (the bot server stopped, or could not reach Orbit): counted as the longest it
+ * may have been, on the day it was claimed. A report that comes later changes nothing.
+ */
+export async function settleSpeech(where: Prisma.BrickDeviceTurnWhereInput, now: Date = new Date()): Promise<void> {
+  const open = await prisma.brickDeviceTurn.findMany({ where: { AND: [where, { speechAt: { not: null }, spokenSeconds: null }] }, select: { id: true } });
+  for (const { id } of open) {
+    await prisma.$transaction(async (tx) => {
+      await lockSpeech(tx);
+      const row = await tx.brickDeviceTurn.findUnique({ where: { id }, include: { device: true } });
+      if (!row?.speechAt) return;
+      await book(tx, row, row.speechMaxSeconds ?? VOICE_RANGES.replySeconds.max, row.speechPayer === 'owner' ? 'owner' : 'universe-ai', row.speechAt ?? now);
+    }, SPEECH_LOCK);
+  }
 }

@@ -6,7 +6,8 @@ import { requireServiceToken } from '@/lib/service-tokens';
 export const runtime = 'nodejs';
 
 /**
- * POST { turnId } → { speak }. The one time a turn's answer may be made into sound.
+ * POST { turnId, seconds, payer } → { speak }. The one time a turn's answer may be made into sound; `seconds` is the
+ * longest it may take and `payer` whose key makes it.
  *
  * Auth: service token only.
  */
@@ -17,8 +18,8 @@ export async function POST(request: NextRequest) {
     return answer({ error: 'Unauthorized' }, 401);
   }
   try {
-    const body = (await request.json().catch(() => null)) as { turnId?: unknown } | null;
-    return answer({ speak: await claimSpeech(body?.turnId) });
+    const body = (await request.json().catch(() => null)) as { turnId?: unknown; seconds?: unknown; payer?: unknown } | null;
+    return answer({ speak: await claimSpeech(body?.turnId, body?.seconds, body?.payer) });
   } catch (error) {
     return failed('turn speak', error);
   }

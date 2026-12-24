@@ -48,3 +48,9 @@ export const LIMITS = {
 export const TICKET_LIFE_MS = 60 * SECOND;
 /** How long the record of a spoken turn is kept. Its words and answer are never in it. */
 export const TURN_KEPT_MS = 60 * MINUTE;
+
+/**
+ * What a person was told when they linked a device. 1: whoever holds it can talk to the Bricks, and what that uses. A link
+ * made under anything older can't talk until its owner disconnects it and links it again.
+ */
+export const SPEECH_CONSENT = 1;

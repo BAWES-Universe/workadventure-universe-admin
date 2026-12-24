@@ -1136,7 +1136,6 @@ model Bot {
   // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
   sideBySideToldAt DateTime? @map("side_by_side_told_at")
   deviceSeats BrickDeviceSeat[]
-  deviceTurns BrickDeviceTurn[]
 
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
@@ -5471,6 +5470,8 @@ model BrickDevice {
   createdAt          DateTime  @default(now()) @map("created_at")
   lastSeenAt         DateTime? @map("last_seen_at")
   revokedAt          DateTime? @map("revoked_at")
+  // What the owner was told when the link was made (lib/brick-device/values.ts SPEECH_CONSENT)
+  speechVersion      Int       @default(0) @map("speech_version")
 
   owner  User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   seats  BrickDeviceSeat[]
@@ -5516,6 +5517,7 @@ model BrickDevicePairing {
   claimedById      String?  @map("claimed_by_id")
   botIds           String[] @default([]) @map("bot_ids")
   deviceName       String?  @map("device_name") @db.VarChar(40)
+  speechVersion    Int      @default(0) @map("speech_version")
   deviceId         String?  @map("device_id")
   createdAt        DateTime @default(now()) @map("created_at")
   expiresAt        DateTime @map("expires_at")
@@ -5557,16 +5559,17 @@ model BrickDeviceTurn {
   // The one ticket the gateway may hand the bot server: a digest only, gone once used
   ticketDigest    String?   @unique @map("ticket_digest") @db.VarChar(64)
   ticketExpiresAt DateTime? @map("ticket_expires_at")
-  // Set the one time this turn's answer is made into sound, and what that sound took once it is in the books
-  speechAt        DateTime? @map("speech_at")
-  spokenSeconds   Int?      @map("spoken_seconds")
+  // Set the one time this turn's answer is made into sound, with the longest it may take and whose key makes it, and what
+  // that sound took once it is in the books. Never taken away while it is not in the books
+  speechAt         DateTime? @map("speech_at")
+  speechMaxSeconds Int?      @map("speech_max_seconds")
+  speechPayer      String?   @map("speech_payer") @db.VarChar(12)
+  spokenSeconds    Int?      @map("spoken_seconds")
   createdAt       DateTime  @default(now()) @map("created_at")
 
   device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  bot    Bot         @relation(fields: [botId], references: [id], onDelete: Cascade)
 
   @@unique([deviceId, turn])
-  @@index([botId])
   @@index([createdAt])
   @@map("brick_device_turns")
 }

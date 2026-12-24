@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { authenticatedFetch } from '@/lib/client-auth';
 import type { DeviceList } from '@/lib/brick-device/devices';
-import { DEFAULT_DEVICE_NAME, NAME_MAX } from '@/lib/brick-device/values';
+import { DEFAULT_DEVICE_NAME, NAME_MAX, SPEECH_CONSENT } from '@/lib/brick-device/values';
 import { timeAgo } from '@/lib/time-ago';
 import { LoadingRows } from '../../components/ds';
 import { useOrbitFrame } from '../../orbit-frame-context';
@@ -225,7 +225,7 @@ export default function LinkDevicePage() {
     if (busy || picked.length === 0) return;
     setBusy(true);
     setError(null);
-    const answer = await post('approve', { secret: secret.current, botIds: picked, name: name.trim() });
+    const answer = await post('approve', { secret: secret.current, botIds: picked, name: name.trim(), speech: SPEECH_CONSENT });
     setBusy(false);
     if (answer.ok) follow(answer.data);
     else if (answer.code === 'sign_in_again') setView({ step: 'sign-in' });

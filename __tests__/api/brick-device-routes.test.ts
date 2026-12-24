@@ -92,7 +92,16 @@ describe('approving a link', () => {
     mockSession.mockResolvedValue({ authTime: Math.floor(Date.now() / 1000) - 60 });
     const response = await approve(request({}, body));
     expect(response.status).toBe(200);
-    expect(mockApprove).toHaveBeenCalledWith(expect.objectContaining({ id: 'user-1' }), body.secret, ['brick-1'], 'Pocket Brick');
+    expect(mockApprove).toHaveBeenCalledWith(expect.objectContaining({ id: 'user-1' }), body.secret, ['brick-1'], 'Pocket Brick', 0);
+  });
+
+  it('passes on that the screen said the device can talk, and takes nothing else for it', async () => {
+    mockSession.mockResolvedValue({ authTime: Math.floor(Date.now() / 1000) - 60 });
+    expect((await approve(request({}, { ...body, speech: 1 }))).status).toBe(200);
+    expect(mockApprove).toHaveBeenLastCalledWith(expect.anything(), body.secret, ['brick-1'], 'Pocket Brick', 1);
+    mockApprove.mockClear();
+    expect((await approve(request({}, { ...body, speech: 2 }))).status).toBe(400);
+    expect(mockApprove).not.toHaveBeenCalled();
   });
 });
 
