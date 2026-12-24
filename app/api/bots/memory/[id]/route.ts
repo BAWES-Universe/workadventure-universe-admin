@@ -255,7 +255,8 @@ export async function POST(
               }
             } catch (err) {
               // Database error during lookup - log but continue as guest
-              console.error('Error looking up user:', err);
+              // The kind of failure only: a database error can quote what was looked up
+              console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
               finalIsGuest = true;
             }
           } else {
@@ -359,7 +360,8 @@ export async function POST(
               }
             } catch (err) {
               // Database error during lookup - log but continue as guest
-              console.error('Error looking up user:', err);
+              // The kind of failure only: a database error can quote what was looked up
+              console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
               finalIsGuest = true;
             }
           } else {

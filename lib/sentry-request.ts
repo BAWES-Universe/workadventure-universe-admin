@@ -63,14 +63,37 @@ export function withoutQueries(value: string): string {
   return value.replace(SIGN_IN, '//').replace(PIECE, withoutTail);
 }
 
+/**
+ * Both are looked for in the same text and the places they cover are joined: in sara@example.test:443 the chat id rule
+ * finds @example.test:443, and masking that first would leave sara behind.
+ */
+function masked(text: string): string {
+  const found: [number, number, string][] = [];
+  for (const [pattern, mask] of [
+    [CHAT_ID, '[chat id]'],
+    [EMAIL, '[email]'],
+  ] as const) {
+    for (const match of text.matchAll(pattern)) found.push([match.index ?? 0, (match.index ?? 0) + match[0].length, mask]);
+  }
+  if (found.length === 0) return text;
+  found.sort((a, b) => a[0] - b[0]);
+  let out = '';
+  let done = 0;
+  for (const [start, end, mask] of found) {
+    if (start >= done) out += text.slice(done, start) + mask;
+    done = Math.max(done, end);
+  }
+  return out + text.slice(done);
+}
+
 /** The same text with every email address and chat id in it masked. */
 export function withoutPeople(value: string): string {
   const plain = value.includes('%')
     ? value.replace(PLAIN_ESCAPE, (escape) => String.fromCharCode(parseInt(escape.slice(1), 16)))
     : value;
-  const masked = plain.replace(CHAT_ID, '[chat id]').replace(EMAIL, '[email]');
+  const hidden = masked(plain);
   // A text that names nobody stays as it was written
-  return masked === plain ? value : masked;
+  return hidden === plain ? value : hidden;
 }
 
 /** One address, cut at its first ? or #, without any name and password. */

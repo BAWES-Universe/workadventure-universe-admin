@@ -168,6 +168,11 @@ describe('who a person is', () => {
     ['@zoësara_example.test:chat.test', '[chat id]'],
     ['/api/members/sara%2540example.test', '/api/members/[email]'],
     ['/user/%2540sara_example.test%253Achat.test/x', '/user/[chat id]/x'],
+    ['sara@example.test:443', '[email]'],
+    ['/api/members/sara%40example.test:443/chatId', '/api/members/[email]/chatId'],
+    ['failed for sara@example.test:retry', 'failed for [email]'],
+    ['/x%20%40sara.al_example.test%3Achat.test/y', '/[email]/y'],
+    ['sara@example.test, @sara_example.test:chat.test', '[email], [chat id]'],
   ])('%s', (text, expected) => {
     expect(withoutPeople(text)).toBe(expected);
   });
