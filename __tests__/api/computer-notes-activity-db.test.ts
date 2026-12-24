@@ -417,6 +417,34 @@ run('notes to a running job, Activity, and Brick’s door (computers full plan, 
       expect(await said()).not.toHaveProperty('background');
     });
 
+    it('says when the runner last reported, even when the step repeats and adds no line (game #2170): Last update is the last report; CONTROL: a worker that was replaced moves nothing', async () => {
+      const { sara, jobId, epoch } = await running('a-background-at');
+      const said = async () => {
+        const activity = await jobActivity(sara.brickId, sara.id, jobId);
+        return activity.ok ? activity.job : undefined;
+      };
+      const clock = async (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+      await reportProgressAs(jobId, { stepDone: 1, label: 'Working on the computer', background: true }, { epoch });
+      const first = await said();
+      expect(first?.backgroundAt).toBeInstanceOf(Date);
+      await clock(30);
+      // The same terminal step again: Activity keeps one line, but the last report is later
+      await reportProgressAs(jobId, { stepDone: 2, label: 'Working on the computer', background: true }, { epoch });
+      const second = await said();
+      expect(second!.backgroundAt!.getTime()).toBeGreaterThan(first!.backgroundAt!.getTime());
+      const activity = await jobActivity(sara.brickId, sara.id, jobId);
+      expect(activity.ok && activity.steps.filter((step) => step.kind === 'step')).toHaveLength(1);
+      // A worker that was replaced moves nothing
+      await clock(30);
+      await reportProgressAs(jobId, { stepDone: 3, label: 'Working on the computer', background: true }, { epoch: epoch + 5 });
+      expect((await said())!.backgroundAt!.getTime()).toBe(second!.backgroundAt!.getTime());
+      // A job whose runner said nothing has neither
+      const other = await running('a-background-at-none');
+      await reportProgressAs(other.jobId, { stepDone: 1, label: 'Opening the site' }, { epoch: other.epoch });
+      const none = await jobActivity(other.sara.brickId, other.sara.id, other.jobId);
+      expect(none.ok && none.job).not.toHaveProperty('backgroundAt');
+    });
+
     it('a job that is over takes no new step, and keeps the ones it has', async () => {
       const { jobId, epoch } = await running('a-over');
       await reportProgressAs(jobId, { stepDone: 1, label: 'Step one' }, { epoch });

@@ -2628,7 +2628,7 @@ export async function reportProgressAs(jobId: string, progress: { stepDone: numb
       stepDone,
       ...(stepTotal !== undefined ? { stepTotal } : {}),
       // A report that names a step also says whether it has no browser page (the runner knows the tool); one that does not say (an older runner) leaves it unsaid, never the previous step's answer
-      ...(progress.label !== undefined ? { stepLabel: cleanStepLabel(progress.label), stepBackground: progress.background ?? null } : {}),
+      ...(progress.label !== undefined ? { stepLabel: cleanStepLabel(progress.label), stepBackground: progress.background ?? null, stepReportedAt: new Date() } : {}),
     },
   });
   // Activity: a new step the owner reported is kept in the job's list of steps (the same owner rule, in its own conditional write)

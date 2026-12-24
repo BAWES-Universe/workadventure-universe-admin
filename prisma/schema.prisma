@@ -4027,6 +4027,8 @@ model ComputerJob {
   /// Whether the step in hand is work that has no browser page to show (commands, installs, long runs), as the runner says with its progress report (game #2170, Watch's "Background activity" panel).
   /// Null = not said (an older runner, or no step yet): Watch then keeps showing the screen as it always did. Set with every report that carries a label, so a later browser step clears it.
   stepBackground Boolean?  @map("step_background")
+  /// When the runner last reported a step (a report that carried a label), so Watch can say "Last update at" for the last report, not the last NEW label: every terminal step reads the same, and a repeat adds no line to Activity. Null = none yet, or reported by an older Orbit.
+  stepReportedAt DateTime? @map("step_reported_at")
   // What it waits for: details, signin, upload, pay, submit or answer
   waitingFor     String?   @map("waiting_for") @db.VarChar(10)
   /// The job waited for its person at a step where something of theirs goes out or is paid (details, upload, pay, submit) at least once. Never cleared: Brick's report says "nothing was
