@@ -116,6 +116,12 @@ inBrowser('a page that tries to go to another website', () => {
     const tab = await context.newPage();
     await tab.goto(`${orbit}/shared`);
     await tab.waitForFunction(() => (window as unknown as { drawn?: boolean }).drawn, undefined, { timeout: 10_000 });
+    // A window that started listening late asks, and is answered again
+    await tab.evaluate(() => {
+      (window as unknown as { drawn: boolean }).drawn = false;
+      document.querySelector<HTMLIFrameElement>('iframe[data-artifact-frame]')?.contentWindow?.postMessage({ universe: 'universe-artifact-drawn?' }, '*');
+    });
+    await tab.waitForFunction(() => (window as unknown as { drawn?: boolean }).drawn, undefined, { timeout: 10_000 });
     await context.close();
   }, 30_000);
 
