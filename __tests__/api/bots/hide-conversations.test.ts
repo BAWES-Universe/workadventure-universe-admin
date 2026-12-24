@@ -420,6 +420,7 @@ describe('Forget', () => {
     botIs(true);
     db.botsMemory.findFirst.mockResolvedValue({ id: 5, userUuid: 'bob@example.com', userId: 'user-bob' });
     db.botsMemory.deleteMany.mockResolvedValue({ count: 1 });
+    db.botsMemory.updateMany.mockResolvedValue({ count: 1 });
     const response = await call(forget, 'POST', { body: { memoryId: 5 } });
     expect(await response.json()).toEqual({ forgotten: 1, everyone: false });
     expect(db.botsMemory.findFirst).toHaveBeenCalledWith({ where: { id: 5, botId: 'bot-1' }, select: { id: true, userUuid: true, userId: true } });
@@ -434,10 +435,9 @@ describe('Forget', () => {
       data: { memories: expect.anything(), userName: null, emotions: expect.anything(), lastEmotionUpdate: null },
     });
     expect(db.botsMemory.updateMany.mock.invocationCallOrder[0]).toBeLessThan(db.botFile.deleteMany.mock.invocationCallOrder[0]);
-    // The picked row is the last to be deleted, after the files
-    expect(db.botsMemory.deleteMany).toHaveBeenLastCalledWith({ where: { id: 5 } });
+    // The picked row is the last to be deleted, after the files, and only while nothing was written to it since
+    expect(db.botsMemory.deleteMany).toHaveBeenLastCalledWith({ where: { id: 5, memories: { equals: expect.anything() }, emotions: { equals: expect.anything() } } });
     expect(Math.max(...db.botFile.deleteMany.mock.invocationCallOrder)).toBeLessThan(Math.max(...db.botsMemory.deleteMany.mock.invocationCallOrder));
-    expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { id: 5 } });
     // And that they were there when someone else's file was put in a chat (game #1993), for this bot's files alone
     // (the first raw call is the per-person lock a Forget takes; this is the seen-by one)
     const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw.mock.calls as [string[], ...unknown[]][];
@@ -451,6 +451,7 @@ describe('Forget', () => {
     botIs(true);
     db.botsMemory.findFirst.mockResolvedValue({ id: 5, userUuid: 'bob@example.com' });
     db.botsMemory.deleteMany.mockResolvedValue({ count: 0 });
+    db.botsMemory.updateMany.mockResolvedValue({ count: 0 });
     const response = await call(forget, 'POST', { body: { memoryId: 5 } });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ forgotten: 0, everyone: false });

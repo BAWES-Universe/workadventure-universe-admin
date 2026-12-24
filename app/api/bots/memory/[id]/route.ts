@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { accountForSave, adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { accountForSave, accountIsGone, adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
 import { isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
@@ -254,6 +254,9 @@ export async function POST(
           // Purged while this save was running: nothing more is written
           if (await isPurged(botId)) break;
 
+          // An account that was deleted: nothing is written of theirs, and the people after them are still saved
+          if (await accountIsGone(userId)) continue;
+
           // Determine if user is logged in
           const userIsLogged = isGuest === false || isLogged === true;
 
@@ -363,7 +366,7 @@ export async function POST(
         // IMPORTANT: Always store full memory data when provided, regardless of saveType
         // saveType is just metadata for logging/analytics, not a signal to skip storing full memory
         const storedUuid = body.userUuid ? storedPlayerId(String(body.userUuid)) : '';
-        if (saveType === 'immediate' && body.emotions && body.userUuid && !forgets(body.userUuid) && !forgets(storedUuid)) {
+        if (saveType === 'immediate' && body.emotions && body.userUuid && !forgets(body.userUuid) && !forgets(storedUuid) && !(await accountIsGone(body.userId))) {
           // Try to match userUuid to User table
           let finalUserId: string | null = body.userId || null;
           let finalIsGuest = true;

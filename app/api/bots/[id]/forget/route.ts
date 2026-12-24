@@ -122,7 +122,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const names = shared || nowAs.startsWith('apart-') ? [nowAs].filter((name) => !shared || name !== who) : [...new Set([nowAs, person.userUuid, who, ...addresses])];
       for (const userUuid of names) if (!already && !isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       // The picked row is emptied here and goes last, once their files have, so pressing Forget again finishes a step that failed
-      await tx.botsMemory.updateMany({ where: { id: person.id }, data: { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null } });
+      const picked = await tx.botsMemory.updateMany({ where: { id: person.id }, data: { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, id: { not: person.id }, AND: [{ OR: theirs }, ownRows, ...older] } }) : { count: 0 };
       for (const name of names) {
         // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
@@ -130,13 +130,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by") AND (NOT ${already}::boolean OR "created_at" < ${asked.toISOString()}::timestamp)`;
       }
       const files = names.filter(Boolean).map((name) => ({ AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles, ...older] }));
-      return { files, others: already ? 1 : others.count };
+      return { files, picked: picked.count, others: already ? 1 : others.count };
     }, { timeout: 70_000, maxWait: 10_000 });
     for (const where of rest.files) await deleteFileRows(where);
     // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
-    const picked = await prisma.botsMemory.deleteMany({ where: { id: person.id } });
+    // Only while it is still empty: what they said since the bot server dropped them is not this Forget's to delete.
+    await prisma.botsMemory.deleteMany({ where: { id: person.id, memories: { equals: Prisma.DbNull }, emotions: { equals: Prisma.DbNull } } });
     // One person, even where the row picked was folded into their other one a moment ago
-    return json(request, { forgotten: picked.count || Math.min(rest.others, 1), everyone: false });
+    return json(request, { forgotten: rest.picked || Math.min(rest.others, 1), everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
     console.error('Error forgetting bot memory:', error);

@@ -354,6 +354,11 @@ export async function addressesStillKept(tx: MemoryTx, botId: string, savedIds: 
   return found.flatMap(({ ref }) => (wanted.has(storedPlayerId(ref)) ? [ref] : []));
 }
 
+/** Whether a save names an account that has been deleted: the bot server still held a copy of theirs. */
+export async function accountIsGone(userId: unknown): Promise<boolean> {
+  return typeof userId === 'string' && userId !== '' && (await prisma.user.count({ where: { id: userId } })) === 0;
+}
+
 /**
  * The account a save writes on its row: an id, null to take the name off, undefined to leave the row as it is. A memory kept
  * under an id made from an address stays with the address: once another account has it, it no longer names the former one.
