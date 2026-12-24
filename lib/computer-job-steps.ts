@@ -75,7 +75,8 @@ export interface ActivityItem {
   at: Date;
 }
 
-export type Activity = { ok: true; job: { id: string; title: string; status: string }; steps: ActivityItem[] } | { ok: false; reason: 'not_found' };
+/** `endedBy` says who or what stopped a stopped job (null while it goes on, or when it finished): the game says "Didn't work" only for a stop that was not the person's. */
+export type Activity = { ok: true; job: { id: string; title: string; status: string; endedBy: string | null }; steps: ActivityItem[] } | { ok: false; reason: 'not_found' };
 
 /** The words of a pause line, by who or what paused it (decisions 23 Nov, section 2). Never a number or a price. */
 const PAUSED_WORDS: Record<string, string> = {
@@ -98,7 +99,7 @@ export async function jobActivity(botId: string, ownerId: string, jobId: string)
     stepsOf(job.id),
     prisma.computerJobNote.findMany({ where: { jobId }, orderBy: { seq: 'asc' }, select: { seq: true, text: true, createdAt: true } }),
     prisma.computerJobPause.findMany({ where: { jobId }, orderBy: { n: 'asc' }, select: { n: true, why: true, at: true } }),
-    prisma.computerJob.findUnique({ where: { id: jobId }, select: { queuedFor: true, pausedAt: true, pausedWhy: true } }),
+    prisma.computerJob.findUnique({ where: { id: jobId }, select: { queuedFor: true, pausedAt: true, pausedWhy: true, endedBy: true } }),
   ]);
   const lines: Omit<ActivityItem, 'seq'>[] = [
     ...steps.map((step) => ({ key: `step:${step.seq}`, kind: 'step' as const, label: step.label, detail: null, at: step.at })),
@@ -111,5 +112,5 @@ export async function jobActivity(botId: string, ownerId: string, jobId: string)
     lines.push({ key: 'paused:now', kind: 'pause', label: pausedWords(now.pausedWhy), detail: null, at: now.pausedAt });
   }
   lines.sort((a, b) => a.at.getTime() - b.at.getTime() || ORDER[a.kind] - ORDER[b.kind] || a.key.localeCompare(b.key));
-  return { ok: true, job: { id: job.id, title: job.title, status: job.status }, steps: lines.map((line, index) => ({ ...line, seq: index + 1 })) };
+  return { ok: true, job: { id: job.id, title: job.title, status: job.status, endedBy: now?.endedBy ?? null }, steps: lines.map((line, index) => ({ ...line, seq: index + 1 })) };
 }
