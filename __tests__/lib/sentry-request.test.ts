@@ -104,12 +104,18 @@ const LONG = [
   ['dots', 'a.'.repeat(50_000)],
   ['schemes', 'a://'.repeat(25_000)],
   ['marks', 'a/?'.repeat(33_000)],
+  ['named marks', 'a?b'.repeat(33_000)],
+  ['double slashes', '//a'.repeat(33_000)],
 ] as const;
 
 describe('addresses and long texts', () => {
   it.each([
     ["GET https://x.example.test/o'neil?token=QUERYSECRET", "GET https://x.example.test/o'neil"],
     ['a/b?token=QUERYSECRET', 'a/b'],
+    ['//user:PASSSECRET@x.example.test/a', '//x.example.test/a'],
+    ['GET models?api_key=QUERYSECRET', 'GET models'],
+    ['models#access_token=QUERYSECRET', 'models'],
+    ['?next=/a&token=QUERYSECRET', ''],
     ['./a?token=QUERYSECRET', './a'],
     ['#/room?token=QUERYSECRET', '#/room'],
     ['{"url":"/a?token=QUERYSECRET"}', '{"url":"/a"}'],

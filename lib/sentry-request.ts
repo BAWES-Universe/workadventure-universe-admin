@@ -19,7 +19,10 @@ const ADDRESS_KEY = /^(?:url|url\.full|http\.url|http\.target|request_path)$/;
 const PIECE = /[^\s"`<>]+/g;
 
 // The name and password written into an address
-const SIGN_IN = /:\/\/[^\s/?#"`<>]*@/g;
+const SIGN_IN = /\/\/[^\s/?#"`<>]*@/g;
+
+// A query or fragment that names a value (?key=). Linear: one try stops at the next mark
+const NAMED_VALUE = /[?#][^?#=]*=/;
 
 /** The longest a kept header is sent. */
 const MAX_HEADER = 500;
@@ -30,22 +33,26 @@ const NOT_READ = new Set(['sdkProcessingMetadata', 'stacktrace', 'debug_meta', '
 /** How deep a record is read. What is deeper is not sent. */
 const MAX_DEPTH = 12;
 
-/** A run of text cut at the first ? or # after a slash. A mark with nothing after it ends a sentence, and stays. */
+/**
+ * A run of text without its tail: from the first ? or # after a slash, or from one that names a value, slash or not. A
+ * mark with nothing after it ends a sentence, and stays.
+ */
 function withoutTail(piece: string): string {
   const slash = piece.indexOf('/');
-  if (slash < 0) return piece;
-  const mark = piece.slice(slash).search(/[?#]/);
-  return mark < 0 || slash + mark === piece.length - 1 ? piece : piece.slice(0, slash + mark);
+  const afterSlash = slash < 0 ? -1 : piece.slice(slash).search(/[?#]/);
+  const marks = [afterSlash < 0 ? -1 : slash + afterSlash, piece.search(NAMED_VALUE)];
+  const cut = Math.min(...marks.filter((mark) => mark >= 0 && mark < piece.length - 1));
+  return cut === Infinity ? piece : piece.slice(0, cut);
 }
 
 /** The same text with the query, fragment and any name and password cut from every address in it. */
 export function withoutQueries(value: string): string {
-  return value.replace(SIGN_IN, '://').replace(PIECE, withoutTail);
+  return value.replace(SIGN_IN, '//').replace(PIECE, withoutTail);
 }
 
 /** One address, cut at its first ? or #, without any name and password. */
 function bareAddress(value: string): string {
-  return value.replace(SIGN_IN, '://').split(/[?#]/, 1)[0];
+  return value.replace(SIGN_IN, '//').split(/[?#]/, 1)[0];
 }
 
 function keptHeaders(headers: object): Record<string, unknown> {

@@ -351,15 +351,15 @@ export async function POST(
                 finalIsGuest = true;
                 if (process.env.NODE_ENV === 'development') {
                   if (isEmail) {
-                    console.warn(`User email ${body.userUuid} not found in database, treating as guest`);
+                    console.warn('User email not found in database, treating as guest');
                   } else {
-                    console.warn(`User UUID ${body.userUuid} not found in database, treating as guest`);
+                    console.warn('User UUID not found in database, treating as guest');
                   }
                 }
               }
             } catch (err) {
               // Database error during lookup - log but continue as guest
-              console.error(`Error looking up user (email/uuid: ${body.userUuid}):`, err);
+              console.error('Error looking up user:', err);
               finalIsGuest = true;
             }
           } else {
