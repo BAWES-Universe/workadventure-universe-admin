@@ -1389,6 +1389,22 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await prisma.botMemoryForget.count({ where: { botId: melodyId } })).toBe(0);
   });
 
+  it('still has a former account’s copy dropped by a save that only waited too long to be written', async () => {
+    const saved = storedPlayerId(`sara-${tag}@example.test`);
+    const write = jest.fn(async () => 'written');
+    const long = new Date(Date.now() - 31 * 60 * 1000);
+    for (const act of [
+      () => saveMemoryRow(melodyId, saved, null, write, people.omar.id, long),
+      () => forgetFormerHolders(melodyId, [{ userId: people.omar.id, userUuid: saved }], long),
+    ]) {
+      await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
+      await act();
+      expect(await prisma.botMemoryForget.count({ where: { botId: melodyId, userUuid: saved } })).toBe(1);
+    }
+    expect(write).not.toHaveBeenCalled();
+    await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
+  });
+
   it('notes nothing for a Brick that has been purged', async () => {
     const botId = `purged-${tag}`;
     const forget = await prisma.botMemoryForget.create({ data: { botId, userUuid: people.sara.uuid } });
