@@ -105,10 +105,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // its ids: a Brick can hold one under the account's own id and one under its address
       const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid })), ...theirIds.map((userUuid) => ({ userUuid })), ...(ownerId ? [{ userId: ownerId }] : [])];
       // Two accounts that had one address share these ids, and picking one person is never a Forget of the other
-      const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { userUuid: true, userId: true } }) : [];
+      const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { id: true, userUuid: true, userId: true } }) : [];
       // A row set aside is not what the bot server holds under the saved id: where the account with the address has no row
       // under it yet, the id is still theirs
-      const holder = family.find((row) => row.userUuid === who)?.userId ?? (ownerId && isSetAsideId(nowAs) ? await accountOfSaved(tx, id, who) : undefined);
+      // The picked row itself goes whoever a save has put on it since, so its id is told to the bot server like any other
+      const holder = family.find((row) => row.userUuid === who && row.id !== person.id)?.userId ?? (ownerId && isSetAsideId(nowAs) ? await accountOfSaved(tx, id, who) : undefined);
       // The saved id is in use by the other account: the bot server is not told to drop whoever it holds under it
       const shared = !!holder && holder !== ownerId;
       // Picking a row that names no account is never a Forget of an account's rows

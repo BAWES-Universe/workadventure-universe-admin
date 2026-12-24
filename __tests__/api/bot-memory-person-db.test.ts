@@ -1159,6 +1159,8 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await prisma.botsMemory.findUnique({ where: { id: omars.id } })).toBeNull();
     expect(await prisma.botsMemory.findUnique({ where: { id: saras.id } })).not.toBeNull();
     expect(await noticed()).not.toContain(`sara-own-${tag}`);
+    // The row that was picked goes whoever is on it now, so the bot server is told to drop it too
+    expect(await noticed()).toContain(saved);
     await prisma.botsMemory.deleteMany({ where: { id: saras.id } });
     await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
   });
