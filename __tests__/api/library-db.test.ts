@@ -14,7 +14,7 @@ import { ensureBuiltInRoles } from '@/lib/roles';
 import { flag } from '@/lib/permissions';
 import { joinUniverse, leaveUniverse } from '@/lib/universe-members';
 import { ArtifactError } from '@/lib/artifacts';
-import { publishArtifact, servePrivateFile, setSharing, UNKNOWN_OUTCOME_WAIT_MS, unpublishArtifact, WRITE_ROOM_MS } from '@/lib/artifact-service';
+import { copyArtifact, deleteArtifact, publishArtifact, restoreVersion, servePrivateFile, setSharing, UNKNOWN_OUTCOME_WAIT_MS, unpublishArtifact, WRITE_ROOM_MS } from '@/lib/artifact-service';
 import { artifactFiles } from '@/lib/artifact-storage';
 import {
   addTeamCopy,
@@ -736,6 +736,56 @@ run('the team Library (real database)', () => {
         // Nothing was published by then, so it names the latest version
         { action: 'share', destination: 'link', version: 2, teamCopyVersion: null, teamId: null, personal: false, team: false, timeZone: 'Asia/Kuwait' },
       ]);
+    });
+  });
+
+  describe('the daily record counts one piece of work once', () => {
+    const viewer = () => ({ person: personOf('maker'), inChat: false, chat: { kind: 'nearby' as const, ref: 'bubble-1' } });
+    const day = (moment: string) => ({ files: fakeFiles, now: new Date(moment) });
+    const credits = (ids: string[]) => prisma.dailyPublication.findMany({
+      where: { artifactId: { in: ids }, action: 'publish' },
+      orderBy: { succeededAt: 'asc' },
+      select: { artifactId: true, personal: true, team: true },
+    });
+    const published = async (id: string, moment: string) => {
+      await setSharing(id, viewer(), { openScope: 'link' }, day(moment));
+      await publishArtifact(id, viewer(), {}, day(moment));
+    };
+
+    it('gives a copy made before either was public no day of its own, also after the original is deleted', async () => {
+      await makeUniverse('copies', 'owner');
+      await join('copies', 'maker');
+      const original = await makeArtifact('maker', { openScope: 'link' });
+      const early = (await copyArtifact(original.id, viewer(), 1, day('2026-12-01T08:00:00Z'))).artifact.id;
+      const spare = (await copyArtifact(original.id, viewer(), 1, day('2026-12-01T08:00:00Z'))).artifact.id;
+      await published(original.id, '2026-12-01T09:00:00Z');
+      await published(early, '2026-12-02T09:00:00Z');
+      await deleteArtifact(original.id, viewer(), day('2026-12-02T10:00:00Z'));
+      await published(spare, '2026-12-03T09:00:00Z');
+      expect(await credits([original.id, early, spare])).toEqual([
+        { artifactId: original.id, personal: true, team: false },
+        { artifactId: early, personal: false, team: false },
+        { artifactId: spare, personal: false, team: false },
+      ]);
+    });
+
+    it('gives a team one day for a page, its copy and its restored versions, also from before the record', async () => {
+      await makeUniverse('once', 'owner');
+      await join('once', 'maker');
+      const source = await makeArtifact('maker', { openScope: 'link' });
+      const added = await addTeamCopy({ universeId: universes.once, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      const copy = (await copyArtifact(source.id, viewer(), 1, ctx())).artifact.id;
+      await addTeamCopy({ universeId: universes.once, person: personOf('maker'), artifactId: copy, version: 1 }, ctx());
+      expect((await credits([source.id, copy])).map((row) => row.team)).toEqual([true, false]);
+      // A team copy from before the record: the Library still holds it, the record does not
+      await prisma.dailyPublication.deleteMany({ where: { artifactId: { in: [source.id, copy] } } });
+      await setSharing(source.id, viewer(), { openScope: 'link' }, ctx());
+      await prisma.artifact.update({ where: { id: source.id }, data: { latestVersion: 2 } });
+      const first = await prisma.artifactVersion.findUniqueOrThrow({ where: { artifactId_number: { artifactId: source.id, number: 1 } } });
+      await prisma.artifactVersion.create({ data: { artifactId: source.id, number: 2, title: 'Later', fileKey: first.fileKey, sizeBytes: first.sizeBytes, askedById: first.askedById } });
+      await restoreVersion(source.id, 1, viewer(), ctx());
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 3 }, ctx());
+      expect(await credits([source.id])).toEqual([{ artifactId: source.id, personal: false, team: false }]);
     });
   });
 

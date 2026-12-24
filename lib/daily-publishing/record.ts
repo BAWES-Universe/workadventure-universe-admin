@@ -33,28 +33,36 @@ export function localDay(at: Date, timeZone: string): string {
   return new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
 }
 
+type Db = Prisma.TransactionClient;
+
+/** One piece of work, however many rows hold it: a restore and a copy of one's own page carry the id of the row it first appeared in. */
+export async function workOf(db: Db, artifactId: string, version: number): Promise<string> {
+  const row = await db.artifactVersion.findUnique({ where: { artifactId_number: { artifactId, number: version } }, select: { id: true, workId: true } });
+  return row ? (row.workId ?? row.id) : `${artifactId}:${version}`;
+}
+
+const rowsOf = (db: Db, work: string) => db.artifactVersion.findMany({
+  where: { OR: [{ id: work }, { workId: work }] },
+  select: { artifactId: true, number: true, publishedAt: true, shownBefore: true },
+});
+
+/** The team Library revisions this person made from any of those rows. */
+const givenFrom = (userId: string, rows: { artifactId: string; number: number }[], teamId?: string): Prisma.LibraryItemVersionWhereInput => ({
+  addedById: userId,
+  OR: rows.map((row) => ({ sourceVersion: row.number, item: { sourceArtifactId: row.artifactId, ...(teamId ? { universeId: teamId } : {}) } })),
+});
+
 /**
- * The versions of one page that hold the same work as this one (a restore copies an older version under a new number), and
- * whether that work has been public: published, shown by a link that showed every change, or given to a team Library.
- * Read `shown` BEFORE the write that publishes.
+ * Whether people could already see the work in this version: published, shown by a link that showed every change, or given to
+ * a team Library. Read BEFORE the write that publishes.
  */
-export async function sameWork(db: Prisma.TransactionClient, artifactId: string, version: number): Promise<{ versions: number[]; shown: boolean }> {
-  const all = await db.artifactVersion.findMany({ where: { artifactId }, select: { number: true, publishedAt: true, restoredFrom: true, shownBefore: true } });
-  const from = new Map(all.map((row) => [row.number, row.restoredFrom]));
-  const firstOf = (number: number) => {
-    let first = number;
-    // Always to an older number, so the walk ends
-    for (let older = from.get(first); older && older < first; older = from.get(first)) first = older;
-    return first;
-  };
-  const root = firstOf(version);
-  const family = all.filter((row) => firstOf(row.number) === root);
-  const versions = family.length ? family.map((row) => row.number) : [version];
-  const shown = family.some((row) => Boolean(row.publishedAt) || row.shownBefore === true) ||
-    // Recorded here, or (from before the record) still standing in a team Library
-    Boolean(await db.dailyPublication.findFirst({ where: { artifactId, version: { in: versions }, action: 'publish' }, select: { userId: true } })) ||
-    Boolean(await db.libraryItemVersion.findFirst({ where: { sourceVersion: { in: versions }, item: { sourceArtifactId: artifactId } }, select: { id: true } }));
-  return { versions, shown };
+export async function wasShown(db: Db, userId: string, artifactId: string, version: number): Promise<boolean> {
+  const work = await workOf(db, artifactId, version);
+  const rows = await rowsOf(db, work);
+  if (rows.some((row) => Boolean(row.publishedAt) || row.shownBefore === true)) return true;
+  // The record outlives a deleted page; a Library revision from before the record still stands there
+  if (await db.dailyPublication.findFirst({ where: { userId, workId: work, action: 'publish' }, select: { userId: true } })) return true;
+  return rows.length > 0 && Boolean(await db.libraryItemVersion.findFirst({ where: givenFrom(userId, rows), select: { id: true } }));
 }
 
 /** The zone a Game sends with an action: one it cannot mean is dropped, never a reason to refuse the action. */
@@ -99,13 +107,22 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   const localDate = localDay(succeededAt, timeZone);
   const teamId = event.teamId ?? null;
   const creditable = action === 'publish';
-  // A restored copy of work that was already recorded is that work again
+  // A restored or copied version of work that was already recorded is that work again
+  const workId = await workOf(tx, artifactId, version);
   const history = creditable ? await tx.dailyPublication.findMany({
-    where: { userId, artifactId, version: { in: (await sameWork(tx, artifactId, version)).versions }, action: 'publish' },
+    where: { userId, workId, action: 'publish' },
     select: { teamId: true },
   }) : [];
   const personal = creditable && !event.previouslyPublished && !history.length;
-  const team = creditable && teamId !== null && !history.some(row => row.teamId === teamId);
+  let team = creditable && teamId !== null && !history.some(row => row.teamId === teamId);
+  if (team && teamId !== null) {
+    // Given to this team before the record existed. The revision being recorded is already written, so it is left out
+    const rows = await rowsOf(tx, workId);
+    team = !rows.length || !(await tx.libraryItemVersion.findFirst({
+      where: { ...givenFrom(userId, rows, teamId), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
+      select: { id: true },
+    }));
+  }
   const dayEarned = personal && !(await tx.dailyPublication.findFirst({
     where: { userId, localDate, dayEarned: true }, select: { userId: true },
   }));
@@ -122,7 +139,7 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
     }
   }
   return tx.dailyPublication.create({ data: {
-    userId, requestId, artifactId, version, trigger, action, destination, teamId, teamCopyId: event.teamCopyId ?? null, teamCopyVersion: event.teamCopyVersion ?? null,
+    userId, requestId, artifactId, version, workId, trigger, action, destination, teamId, teamCopyId: event.teamCopyId ?? null, teamCopyVersion: event.teamCopyVersion ?? null,
     timeZone, localDate, succeededAt, personal, team, dayEarned, teamDayEarned,
   } });
 }

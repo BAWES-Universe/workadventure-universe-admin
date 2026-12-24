@@ -286,8 +286,8 @@ model ArtifactVersion {
   title        String?  @db.VarChar(120)
   // The last time this version was published (Publish round 2): "Was published <time>" in Version history. Null for one that never was.
   publishedAt  DateTime? @map("published_at")
-  // The version a restore copied to make this one. Both hold the same work (lib/daily-publishing)
-  restoredFrom Int?      @map("restored_from")
+  // The version row this work first appeared in, on a restore or a copy of one's own page; null: this row (lib/daily-publishing)
+  workId       String?   @map("work_id")
   // People could already see this work before this row: publishing it is not new work
   shownBefore  Boolean   @default(false) @map("shown_before")
   // Who asked for this version: the person (null for a guest) and the name they had then
@@ -306,6 +306,7 @@ model ArtifactVersion {
 
   @@unique([artifactId, number])
   @@index([askedById])
+  @@index([workId])
   @@map("artifact_versions")
 }
 
@@ -5296,6 +5297,8 @@ model DailyPublication {
   requestId   String @map("request_id")
   artifactId  String @map("artifact_id")
   version     Int
+  // The work that version holds (ArtifactVersion.workId or its own id), kept here so it outlives the page
+  workId      String? @map("work_id")
   trigger     String
   action      String
   destination String
@@ -5313,6 +5316,7 @@ model DailyPublication {
 
   @@id([userId, requestId])
   @@index([userId, artifactId, version])
+  @@index([userId, workId])
   @@index([userId, localDate])
   @@index([teamId, localDate, userId])
   @@map("daily_publications")
