@@ -1,6 +1,7 @@
 import { prisma } from './db';
 import { validateAccessToken } from './oidc';
 import { sessionStore } from './session-store';
+import { claimBans } from './account/bans';
 
 export interface SessionExchangeResponse {
   version: 2;
@@ -56,6 +57,9 @@ export async function exchangeOidcAccessToken(accessToken: string): Promise<Sess
       data: { uuid: subject, email, name: suggestedName, isGuest: false },
     });
   }
+  // A ban that outlived an earlier account of this sign-in is theirs again (Orbit #509). At every sign-in, so a claim that
+  // failed once is made the next time
+  await claimBans(user);
 
   const created = await sessionStore.createSession({
     userId: user.id,

@@ -4,6 +4,8 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { json } from '@/lib/bot-access-api';
 import { corsHeaders } from '@/lib/cors';
+import { activeMember } from '@/lib/brick-people';
+import { askForMore } from '@/lib/meter-requests';
 
 export const runtime = 'nodejs';
 
@@ -16,6 +18,9 @@ export async function OPTIONS(request: NextRequest) {
  * "Ask <bot>'s maker" on the limit card (game #1159 step 3): a signed-in person who has used their Universe AI replies on
  * this bot asks its maker to run it on their own key. Counted once per person and window; the maker sees how many asked,
  * never who, and never anything they said. Nothing to ask when the person has not reached a limit on this bot.
+ *
+ * Someone in a Brick a team shares asks Universe instead: their replies are their own, never the holder's key, so the ask goes
+ * where extra usage is given (the person's page in Orbit).
  *
  * Auth: the signed-in person themselves.
  */
@@ -34,7 +39,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         })
       : null;
     if (!hit) return json(request, { error: 'Nothing to ask for' }, 404);
-    if (!hit.askedAt) await prisma.botReplyLimitHit.update({ where: { id: hit.id }, data: { askedAt: new Date() } });
+    // `askedAt` is what the maker's usage page counts as "asked the maker", so a teammate's ask to Universe is not marked there
+    if (await activeMember(id, session.id)) await askForMore(session.id, new Date(), 'replies');
+    else if (!hit.askedAt) await prisma.botReplyLimitHit.update({ where: { id: hit.id }, data: { askedAt: new Date() } });
     return json(request, { asked: true });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'reply-limits' } });

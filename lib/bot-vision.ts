@@ -1,7 +1,7 @@
 import type { BotsAiProvider, Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { checkKeyForBot, KEY_FOR_BOT_TEXT, type BotForKey } from '@/lib/ai-key-pay';
+import { checkKeyForBot, KEY_FOR_BOT_TEXT, type BotForKey, type KeyForBot } from '@/lib/ai-key-pay';
 import { recheckIfDue } from '@/lib/ai-key-health';
 import { resolveVisionSupport } from '@/lib/vision-models';
 import { UNIVERSE_AI_MISSING, resolveUniverseAiProvider } from '@/lib/universe-ai';
@@ -80,12 +80,13 @@ export type AnotherProblem = 'gone' | 'no-owner' | 'other-owner' | 'not-lent' | 
 export async function usableVisionKey(
   pick: Extract<VisionPick, { choice: 'another' }>,
   bot: BotForKey,
-  options: { recheck?: boolean; mainKeyOwnerId?: string | null } = {}
+  /** `memberId`: the teammate answered on this key of their own (lib/brick-own-key.ts), so it need not be one that may run the Brick. */
+  options: { recheck?: boolean; mainKeyOwnerId?: string | null; memberId?: string } = {}
 ): Promise<{ ok: true; key: BotsAiProvider } | { ok: false; problem: AnotherProblem; key: BotsAiProvider | null }> {
   const key = await prisma.botsAiProvider.findUnique({ where: { providerId: pick.keyId } });
   if (!key || !key.ownerId) return { ok: false, problem: 'gone', key: null };
   if (options.mainKeyOwnerId && options.mainKeyOwnerId !== key.ownerId) return { ok: false, problem: 'other-owner', key };
-  const verdict = await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot });
+  const verdict: KeyForBot = options.memberId === key.ownerId ? { ok: true, lendModels: null } : await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot });
   if (!verdict.ok) return { ok: false, problem: verdict.reason, key };
   // A model the lend there leaves out (#575) is not one this bot may use, for images either
   if (!keyVisionModels(key).includes(pick.model) || (verdict.lendModels && !verdict.lendModels.includes(pick.model))) return { ok: false, problem: 'no-model', key };

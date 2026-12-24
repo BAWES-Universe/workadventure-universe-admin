@@ -1,3 +1,4 @@
+import { isLeaving } from '@/lib/account/leaving-check';
 import { prisma } from '@/lib/db';
 import { has } from '@/lib/permissions';
 import { permissionsForWorld } from '@/lib/roles';
@@ -22,6 +23,8 @@ export interface LendableUniverse {
 
 /** How this person may lend to this universe: as its owner, with Manage bots in one of its worlds, or not at all. */
 export async function lendAccess(userId: string, universeId: string): Promise<LendAccess | null> {
+  // Somebody who asked for their account to be deleted lends nothing: their keys and Apps stop at once (Orbit #509)
+  if (await isLeaving(userId)) return null;
   const universe = await prisma.universe.findUnique({
     where: { id: universeId },
     select: { ownerId: true, worlds: { select: { id: true } } },

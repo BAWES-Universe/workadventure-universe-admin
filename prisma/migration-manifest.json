@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261217112000_discover_facts_actions_validate",
-    "count": 251,
+    "lastMigration": "20261224090000_bot_file_upload_proven",
+    "count": 259,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -427,7 +427,15 @@
       "20261217100000_brick_usage_requests",
       "20261217110000_discover_browse",
       "20261217111000_discover_facts_actions",
-      "20261217112000_discover_facts_actions_validate"
+      "20261217112000_discover_facts_actions_validate",
+      "20261222120000_bot_rows_without_email",
+      "20261222120500_bot_memory_forgets_done",
+      "20261222170000_brick_people",
+      "20261223060000_brick_instructions_note",
+      "20261223110000_brick_member_key",
+      "20261223110100_brick_member_key_validate",
+      "20261223120000_account_data",
+      "20261224090000_bot_file_upload_proven"
     ]
   }
 }

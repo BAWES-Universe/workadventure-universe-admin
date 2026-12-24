@@ -15,6 +15,7 @@ jest.mock('@/lib/db', () => ({
     $transaction: jest.fn(),
   },
 }));
+jest.mock('@/lib/account/leaving-check', () => ({ isLeaving: jest.fn(async () => false) }));
 jest.mock('@/lib/roles', () => ({ permissionsForWorld: jest.fn() }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn() }));
 jest.mock('@/lib/universe-ai', () => ({ ...jest.requireActual('@/lib/universe-ai'), resolveUniverseAiProvider: jest.fn() }));

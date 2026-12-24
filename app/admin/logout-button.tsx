@@ -8,22 +8,26 @@ import { cn } from '@/lib/utils';
 const LOGOUT_SUPPRESSION_KEY = 'orbit_auth_suppressed';
 
 /** Signs out of Orbit (the game session stays as it is). */
+export async function signOut(): Promise<void> {
+  try {
+    await authenticatedFetch('/api/auth/logout', { method: 'POST' });
+  } catch (error) {
+    console.error('Logout error:', error);
+    // Local logout still succeeds if server revocation is temporarily unavailable.
+  } finally {
+    clearClientSession();
+    sessionStorage.setItem(LOGOUT_SUPPRESSION_KEY, 'true');
+    window.location.replace('/admin/login');
+  }
+}
+
 export default function LogoutButton({ className }: { className?: string }) {
   const [loading, setLoading] = useState(false);
 
   async function handleLogout() {
     setLoading(true);
-    try {
-      await authenticatedFetch('/api/auth/logout', { method: 'POST' });
-    } catch (error) {
-      console.error('Logout error:', error);
-      // Local logout still succeeds if server revocation is temporarily unavailable.
-    } finally {
-      clearClientSession();
-      sessionStorage.setItem(LOGOUT_SUPPRESSION_KEY, 'true');
-      setLoading(false);
-      window.location.replace('/admin/login');
-    }
+    await signOut();
+    setLoading(false);
   }
 
   return (

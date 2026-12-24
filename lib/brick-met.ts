@@ -121,6 +121,8 @@ export async function revokeMet(brickId: string, ownerId: string, personId: stri
   const brick = await prisma.bot.findUnique({ where: { id: brickId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
   if (!brick || !ownsBrick(brick, ownerId) || brick.deletedAt !== null) return null;
   if (personId === ownerId) return 0;
+  // An invitation not answered yet is taken back with it, so nobody is left listed as invited who cannot join
+  const unask = () => prisma.brickMember.updateMany({ where: { botId: brickId, state: 'invited', ...(personId ? { userId: personId } : {}) }, data: { state: 'removed', endedAt: now } });
   if (personId) {
     const person = await prisma.user.findUnique({ where: { id: personId }, select: { id: true } });
     if (!person) return null;
@@ -129,9 +131,17 @@ export async function revokeMet(brickId: string, ownerId: string, personId: stri
       create: { botId: brickId, userId: personId, roomId: null, metAt: null, lastMetAt: null, revokedAt: now },
       update: { revokedAt: now },
     });
+    await unask();
     return 1;
   }
-  return (await prisma.brickMet.updateMany({ where: { botId: brickId, revokedAt: null }, data: { revokedAt: now } })).count;
+  // Everyone includes the people it is shared with, met or not: each gets a row to be taken off in
+  const members = await prisma.brickMember.findMany({ where: { botId: brickId, state: { in: ['joined', 'invited'] } }, select: { userId: true } });
+  if (members.length > 0) {
+    await prisma.brickMet.createMany({ data: members.map(({ userId }) => ({ botId: brickId, userId, roomId: null, metAt: null, lastMetAt: null })), skipDuplicates: true });
+  }
+  const { count } = await prisma.brickMet.updateMany({ where: { botId: brickId, revokedAt: null }, data: { revokedAt: now } });
+  await unask();
+  return count;
 }
 
 /** The owner lets a person they took off write to the Brick again. They are as if they had never been taken off: they have to have met it. */

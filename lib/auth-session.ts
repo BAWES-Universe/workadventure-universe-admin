@@ -16,6 +16,15 @@ export interface SessionUser {
  * Get current user from session token (checks Authorization header first, then cookie)
  */
 export async function getSessionUser(request: NextRequest): Promise<SessionUser | null> {
+  const user = await getAccountSession(request);
+  // Asked to be deleted (Orbit #509): signed in only to keep the account, so every other page and call is closed to them
+  if (!user || user.leaving) return null;
+  const { leaving: _leaving, ...session } = user;
+  return session;
+}
+
+/** The session, also of an account that waits to be deleted. Only the account's own routes and /api/auth/me use this. */
+export async function getAccountSession(request: NextRequest): Promise<(SessionUser & { leaving: { dueAt: Date } | null }) | null> {
   try {
     // Check for session ID in cookie or URL
     const sessionId = getSessionId(request);
@@ -39,10 +48,13 @@ export async function getSessionUser(request: NextRequest): Promise<SessionUser 
         uuid: true,
         email: true,
         name: true,
+        sessionsEndedAt: true,
+        accountDeletion: { select: { dueAt: true } },
       },
     });
 
-    if (!user) {
+    // A session made before a deletion was asked for is over, also after "Keep my account"
+    if (!user || (user.sessionsEndedAt && session.createdAt < user.sessionsEndedAt.getTime())) {
       return null;
     }
 
@@ -53,6 +65,7 @@ export async function getSessionUser(request: NextRequest): Promise<SessionUser 
       name: user.name,
       tags: session.tags || [],
       isSuperAdmin: isSuperAdmin(user.email),
+      leaving: user.accountDeletion ? { dueAt: user.accountDeletion.dueAt } : null,
     };
   } catch (error) {
     console.error('Get session user error:', error instanceof Error ? error.message : 'Unknown error');

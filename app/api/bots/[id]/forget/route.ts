@@ -1,10 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { accountOfSaved, addressesStillKept, adoptEmailRows, idsOfAccount, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
+import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
+import { deleteFileRows } from '@/lib/brick-files';
 import { corsHeaders } from '@/lib/cors';
 
 export const runtime = 'nodejs';
@@ -35,6 +39,9 @@ export async function OPTIONS(request: NextRequest) {
  *
  * Only for a bot that hides its conversations: a manager who can read them uses the usual cleanup.
  *
+ * A Forget takes everything there is of the person when it runs, so one sent twice, or beside their own Forget, also takes
+ * what arrived in between.
+ *
  * Auth: whoever manages the bot.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -50,29 +57,108 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return json(request, { error: 'Forget is for Bricks whose chat telemetry is off.' }, 409);
     }
 
+    // In each case the mark is written first, together with the memory going: a bot server that reports the mark and loads the
+    // Brick again is handed nothing, and a file added from then on is refused, or takes itself out again. The files follow
     if ('everyone' in parsed.data) {
-      const [, deleted] = await prisma.$transaction([
+      const [, , deleted] = await prisma.$transaction([
+        lockRowMoves(prisma, id),
         prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
         prisma.botsMemory.deleteMany({ where: { botId: id } }),
-        prisma.botFile.deleteMany({ where: forgetFilesWhere(id, 'everyone') }),
       ]);
+      await deleteFileRows(forgetFilesWhere(id, 'everyone'));
       return json(request, { forgotten: deleted.count, everyone: true });
     }
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
+    // A row the release before #505 left under their email is moved first, so the Forget is of the person, not of one row.
+    // The picked row keeps its number, so a request cut off here can be sent again
+    const movedAs = await adoptEmailRows(id, person.id);
+    // Read again: the move may have changed the id the picked row is kept under
+    const still = await prisma.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
+    const pickedAs = still?.userUuid ?? person.userUuid;
+    // Whose the picked row is, taken from that row alone and never changed once known. A save by whoever has the address
+    // since can put their own name on the row, and they were not picked. So the person is their account where the row says
+    // it, and else the row itself: with neither there is nobody to forget, and nothing is written
+    const pickedUserId = person.userId ?? movedAs ?? still?.userId ?? null;
+    const who = storedPlayerId(currentIdOf(pickedAs));
+    const history = earlierIdOf(who);
+    // Who the person is: their account and every name it goes by. A row that names no account may get one while this waits
+    const identify = async (tx: Prisma.TransactionClient) => {
+      const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
+      const ownerId = pickedUserId ?? now?.userId ?? null;
+      const gone = !now && !ownerId;
+      const account = ownerId ? await tx.user.findUnique({ where: { id: ownerId }, select: { email: true, uuid: true } }) : null;
+      // Their address too, where the release before #505 may know them by it: what it wrote under it since the move above
+      // goes as well, and a save it finishes after this checks for that name
+      const own = [account?.email, account?.uuid].filter((ref): ref is string => !!ref && ref !== who && storedPlayerId(ref) === who);
+      const addresses = [...new Set([...(await addressesStillKept(tx, id, [who])), ...own])];
+      const theirIds = await idsOfAccount(tx, id, ownerId);
+      const nowAs = now?.userUuid ?? pickedAs;
+      return { gone, nowAs, ownerId, addresses, theirIds, names: [pickedAs, person.userUuid, who, nowAs, ...addresses, ...theirIds] };
+    };
+    const forget = () => prisma.$transaction(async (tx) => {
+      await lockRowMoves(tx, id);
+      const before = await identify(tx);
+      // Taken before anything is deleted: a save waits, so the picked row is not set aside for a successor in between
+      await lockPeople(tx, id, before.names);
+      // Looked at again, now that nothing of theirs can change. Where they have a name that is not locked, all of it starts
+      // over: a lock taken while others are held can cross their own Forget, which takes them in one order
+      const { gone, nowAs, ownerId, addresses, theirIds, names: theirNames } = await identify(tx);
+      if (theirNames.some((name) => !before.names.includes(name))) return null;
+      // Their rows under the saved id or an address, any kept as history, and every other row of their account or under one of
+      // its ids: a Brick can hold one under the account's own id and one under its address
+      const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid })), ...theirIds.map((userUuid) => ({ userUuid })), ...(ownerId ? [{ userId: ownerId }] : [])];
+      // Two accounts that had one address share these ids, and picking one person is never a Forget of the other
+      const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { id: true, userUuid: true, userId: true } }) : [];
+      // A Forget removed it, or a move put what it held into an account's row: whoever manages picks again from what is there.
+      // Where the move put it into another row that names nobody, that one is still theirs
+      if (gone && family.every((row) => row.userId)) return 'gone' as const;
+      // A row set aside is not what the bot server holds under the saved id: where the account with the address has no row
+      // under it yet, the id is still theirs
+      // The picked row itself goes whoever a save has put on it since, so its id is told to the bot server like any other
+      const holder = family.find((row) => row.userUuid === who && row.id !== person.id)?.userId ?? (ownerId && isSetAsideId(nowAs) ? await accountOfSaved(tx, id, who) : undefined);
+      // The saved id is in use by the other account: the bot server is not told to drop whoever it holds under it
+      const shared = !!holder && holder !== ownerId;
+      // Picking a row that names no account is never a Forget of an account's rows
+      const ownRows = { OR: [{ userId: null }, ...(ownerId ? [{ userId: ownerId }] : [])] };
+      const ownFiles = { OR: [{ ownerId: null }, ...(ownerId ? [{ ownerId }] : [])] };
+      // The id the row carried, their saved id and those addresses
+      // A row set aside from another account's is held by no bot server: naming its address would drop the other account
+      const picks = shared || nowAs.startsWith('apart-') ? [nowAs].filter((name) => !shared || name !== who) : [nowAs, person.userUuid, who, ...addresses];
+      // And every other id of their account, saved or not, less any another account is kept under
+      const taken = new Set(family.flatMap((row) => (row.userId && row.userId !== ownerId ? [row.userUuid] : [])));
+      const names = [...new Set([...picks, ...theirIds.filter((name) => !taken.has(name)), ...family.flatMap((row) => (ownerId && row.userId === ownerId ? [row.userUuid] : []))])];
+      // No notice that a bot server would read as an id another account is kept under, whatever name it is under: an address
+      // is sent to a current bot server as the saved id. What is kept under those names still goes
+      const othersIds = new Set(family.flatMap((row) => (row.id !== person.id && row.userId && row.userId !== ownerId ? [storedPlayerId(row.userUuid)] : [])));
+      if (shared) othersIds.add(who);
+      // But an id one of their own rows is kept under is theirs to drop, or the bot server would save what it holds back
+      const ownIds = new Set(family.flatMap((row) => (row.id === person.id || (ownerId && row.userId === ownerId) ? [row.userUuid] : [])));
+      const tell = (name: string) => !isSetAsideId(name) && (ownIds.has(storedPlayerId(name)) || !othersIds.has(storedPlayerId(name)));
+      for (const userUuid of names) if (tell(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
+      // The picked row is emptied here and goes last, once their files have, so pressing Forget again finishes a step that failed
+      const picked = await tx.botsMemory.updateMany({ where: { id: person.id }, data: { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null } });
+      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, id: { not: person.id }, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
+      for (const name of names) {
+        // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
+        // people still named on it
+        if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
+      }
+      const files = names.filter(Boolean).map((name) => ({ AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles] }));
+      return { files, picked: picked.count, others: others.count };
+    }, { timeout: 70_000, maxWait: 10_000 });
+    // It starts over only when a save named them in between, so once is the most that happens in practice
+    let rest = await forget();
+    for (let again = 0; rest === null && again < 2; again++) rest = await forget();
+    if (rest === null) throw new Error('Who to forget kept changing');
+    if (rest === 'gone') return json(request, { error: 'The Brick does not remember that person.' }, 404);
+    for (const where of rest.files) await deleteFileRows(where);
     // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
-    const [, deleted] = await prisma.$transaction([
-      prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),
-      prisma.botsMemory.deleteMany({ where: { id: person.id } }),
-      prisma.botFile.deleteMany({ where: forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId }) }),
-      // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
-      // people still named on it
-      ...(person.userUuid
-        ? [prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`]
-        : []),
-    ]);
-    return json(request, { forgotten: deleted.count, everyone: false });
+    // Only while it is still empty: what they said since the bot server dropped them is not this Forget's to delete.
+    await prisma.botsMemory.deleteMany({ where: { id: person.id, memories: { equals: Prisma.DbNull }, emotions: { equals: Prisma.DbNull } } });
+    // One person, even where the row picked was folded into their other one a moment ago
+    return json(request, { forgotten: rest.picked || Math.min(rest.others, 1), everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
     console.error('Error forgetting bot memory:', error);

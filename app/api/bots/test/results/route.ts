@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { corsHeaders } from '@/lib/cors';
-import { whileNotPurged } from '@/lib/brick-purge-lock';
+import { whileBotStands } from '@/lib/brick-purge-lock';
 
 export const runtime = 'nodejs';
 
@@ -60,7 +60,7 @@ export async function POST(request: NextRequest) {
           passed,
         },
       });
-    if (botId) await whileNotPurged(botId, (tx) => write(tx));
+    if (botId) await whileBotStands(botId, (tx) => write(tx));
     else await write(prisma);
 
     return NextResponse.json(

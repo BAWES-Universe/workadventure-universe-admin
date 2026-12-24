@@ -96,14 +96,17 @@ export async function POST(request: NextRequest) {
     // Fire-and-forget: Don't await, just start the operation
     // This ensures bot operation isn't blocked if tracking fails
     (async () => {
-      // A model call a goal or task made is the usage of the Brick's owner whoever the bot server names (it may name nobody), so it is
+      // A model call a goal or task made is the usage of whoever's goal or task it is (the Brick may have been handed on since it began), whoever the bot server names (it may name nobody), so it is
       // always counted in their window and against the share goals and tasks may use. Looked up here, with the write, so a failed lookup is
       // handled like any other failure of this report and never stops it: the row is still written, as the bot server named the person
       let person = named;
       if (task) {
         try {
-          const brick = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true } });
-          if (brick?.ownerId) person = { personId: brick.ownerId, guest: false };
+          const run = typeof sentRunId === 'string' && sentRunId
+            ? await prisma.brickItemRun.findFirst({ where: { id: sentRunId.slice(0, 36), item: { botId } }, select: { item: { select: { ownerId: true } } } })
+            : null;
+          const ownerId = run?.item.ownerId ?? (await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true } }))?.ownerId;
+          if (ownerId) person = { personId: ownerId, guest: false };
         } catch (err) {
           console.error('Error looking up whose Brick made a task call:', err);
         }

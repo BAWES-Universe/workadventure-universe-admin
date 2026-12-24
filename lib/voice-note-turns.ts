@@ -6,10 +6,13 @@ import { checkSpeechCap } from '@/lib/speech-cap';
 import { lockSpeech, speechReserved, SPEECH_LOCK, NOTE_START_MS } from '@/lib/speech-reserved';
 import { getVoiceLimits } from '@/lib/voice-limits';
 import { VOICE_RANGES, savedVoiceKeyLimits } from '@/lib/voice-limit-values';
-import { checkReplyAllowance, type ReplyAllowance, type ReplySlot } from '@/lib/reply-limits';
+import { checkReplyAllowance, closeRepliesAsk, type ReplyAllowance, type ReplySlot } from '@/lib/reply-limits';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { placeFor } from '@/lib/guest-brick';
 import { botHearing, universeAiHearing, type NoteHearing } from '@/lib/voice-note-hearing';
+import { activeMember } from '@/lib/brick-people';
+import { lendUniversesFor, lentUniverseFor } from '@/lib/brick-lend';
+import { chosenKey } from '@/lib/brick-own-key';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 
 /**
@@ -303,7 +306,14 @@ export async function reserveVoiceNote(
   if (seconds > limits.longestNoteSeconds + MEASURE_SLACK_SECONDS) return { ok: false, reason: 'too-long', longestSeconds: limits.longestNoteSeconds };
 
   // Who pays is fixed here, for this attempt. Throws BotSettingsError(404) for a bot that isn't there
-  const hearing = scope === 'bot' ? await botHearing(botId!, adapters) : await universeAiHearing(adapters);
+  // A teammate on a shared Brick is heard on the holder's voice key only where it is lent for them (lib/brick-lend.ts);
+  // anyone else is heard as they always were. A note said nearby names its room, a direct message names none
+  const teammate = scope === 'bot' ? await teammateOf(botId!, personKey) : null;
+  const where = { roomUrl: typeof input.roomUrl === 'string' ? input.roomUrl : null, nearby: typeof input.roomUrl === 'string' && !!input.roomUrl };
+  const others = teammate ? { universeIds: await lendUniversesFor(botId!, teammate, where) } : undefined;
+  const hearing = scope === 'bot' ? await botHearing(botId!, adapters, others ? { others } : {}) : await universeAiHearing(adapters);
+  // Kept with the turn, so it is heard later on the same lend or not on the holder's key at all
+  if (scope === 'bot' && hearing.lentIn) universeKey = hearing.lentIn;
   if (hearing.route === 'none' || !hearing.payer) return { ok: false, reason: 'no-hearing' };
 
   // The note and its answer are one reply, checked before anything is heard: the bot's own daily cap whatever it answers on, and
@@ -312,8 +322,20 @@ export async function reserveVoiceNote(
   const slots: ReplySlot[] = [];
   let replySource: 'universe-ai' | 'provider' | 'own-key' | null = null;
   if (scope === 'bot') {
-    const source = input.source;
-    if (source !== 'universe-ai' && source !== 'provider' && source !== 'own-key') throw new VoiceNoteError('source must be universe-ai, provider or own-key', 400);
+    if (input.source !== 'universe-ai' && input.source !== 'provider' && input.source !== 'own-key') throw new VoiceNoteError('source must be universe-ai, provider or own-key', 400);
+    // The bot server says what the Brick answers on for its holder. A teammate is answered on the holder's key only where it is
+    // lent for them (lib/bot-ai-credentials.ts), and on their own allowance otherwise, so their note is checked and counted that way
+    let source: 'universe-ai' | 'provider' | 'own-key' = input.source;
+    const mine = teammate ? await chosenKey(botId!, teammate) : null;
+    if (mine) {
+      // On a key of their own, unless it is gone, or down and set to let Universe AI stand in. One set to stop rests: nothing
+      // of the reply is Universe AI's, so it is never counted there or met with "Ask for more"
+      const key = await prisma.botsAiProvider.findFirst({ where: { providerId: mine.keyId, ownerId: mine.ownerId }, select: { downSince: true, ifDown: true } });
+      source = key && (!key.downSince || key.ifDown === 'stop') ? 'own-key' : 'universe-ai';
+    } else if (teammate) {
+      const bot = input.source === 'own-key' ? await prisma.bot.findUnique({ where: { id: botId! }, select: { id: true, ownerId: true, aiProviderRef: true } }) : null;
+      source = bot && (await lentUniverseFor(bot, teammate, where)) ? 'own-key' : 'universe-ai';
+    }
     replySource = source;
     const allowance = await checkReplyAllowance(botId!, { userId, isGuest: input.isGuest, source }, now, slots);
     if (!allowance.allowed) return { ok: false, reason: 'reply-limit', allowance };
@@ -352,7 +374,7 @@ export async function reserveVoiceNote(
       const used = await tx.botsAiUsage.count({ where: slot.usage });
       if (used + onTheWay >= slot.limit) {
         await tx.botReplyLimitHit.createMany({ data: [slot.hit], skipDuplicates: true });
-        return { ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who } };
+        return { ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who, ...(slot.team ? { team: true, ...(slot.ownKey ? { ownKey: true } : {}) } : {}) } };
       }
     }
 
@@ -405,7 +427,10 @@ export async function reserveVoiceNote(
     });
     return { ok: true, turn: view(turn), replay: false };
   }, SPEECH_LOCK);
-  return reserved === AGAIN ? reserveVoiceNote(input, now, true) : reserved;
+  if (reserved === AGAIN) return reserveVoiceNote(input, now, true);
+  // Only a note that got its reply slot shows they are being answered again
+  if (reserved.ok && replySource !== null && replySource !== 'own-key' && personKey.startsWith('person:')) await closeRepliesAsk(personKey.slice('person:'.length), now);
+  return reserved;
 }
 
 /** Gives back a reservation that was never used: its seconds stop counting, on the bot's day too. */
@@ -451,6 +476,23 @@ async function failUnused(turn: VoiceNoteTurn) {
   });
 }
 
+/** Whether the sender is one of the Brick's team, not its holder (lib/brick-people.ts). */
+async function isTeammate(botId: string, personKey: string): Promise<boolean> {
+  return personKey.startsWith('person:') && !!(await activeMember(botId, personKey.slice('person:'.length)));
+}
+
+/** The sender's Orbit id when they are one of the Brick's team, else null. */
+async function teammateOf(botId: string, personKey: string): Promise<string | null> {
+  return (await isTeammate(botId, personKey)) ? personKey.slice('person:'.length) : null;
+}
+
+/** A turn's hearing again. A teammate's, only on the lend it was reserved on: a note on their own allowance stays there. */
+async function turnHearing(turn: VoiceNoteTurn, adapters: Set<string>): Promise<NoteHearing> {
+  if (!(await isTeammate(turn.botId!, turn.personKey))) return botHearing(turn.botId!, adapters);
+  const universeIds = turn.payer === 'owner' && turn.universeKey ? [turn.universeKey] : [];
+  return botHearing(turn.botId!, adapters, { others: { universeIds } });
+}
+
 /**
  * The hearing for a turn now: the same payer and the same provider it was reserved with, or nothing. A key swapped since was never
  * checked against its own day, and a hearing being looked up is only ever looked up at the provider that took the note.
@@ -460,7 +502,7 @@ async function hearingFor(turn: VoiceNoteTurn, adapters: Set<string>): Promise<N
   // be asked again, never given up on
   const now =
     turn.scope === 'bot'
-      ? await botHearing(turn.botId!, adapters).catch((error: unknown) => {
+      ? await turnHearing(turn, adapters).catch((error: unknown) => {
           if (error instanceof BotSettingsError && error.status === 404) return null;
           throw error;
         })

@@ -230,7 +230,7 @@ export type NoteOutcome =
   | { sent: false; reason: 'limit' | 'unknown_brick' };
 
 /** A one-way hash of who was in the chat, marked only `g:` for a guest or `p:` for someone signed in: guests count less, since a guest id is cheap to change. */
-const personHash = (key: string) => `${key.startsWith('guest:') ? 'g' : 'p'}:${createHash('sha256').update(`brick-report:${key}`).digest('hex').slice(0, 32)}`;
+export const reportPersonHash = (key: string) => `${key.startsWith('guest:') ? 'g' : 'p'}:${createHash('sha256').update(`brick-report:${key}`).digest('hex').slice(0, 32)}`;
 const keyHash = (key: string) => createHash('sha256').update(`brick-report-take-back:${key}`).digest('hex');
 const dayOf = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 
@@ -329,7 +329,7 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
         problemId,
         botId: bot.id,
         ref: input.ref,
-        personKey: input.personKey ? personHash(input.personKey) : null,
+        personKey: input.personKey ? reportPersonHash(input.personKey) : null,
         kind: note.kind,
         area: note.area,
         operation: note.operation,
@@ -489,12 +489,12 @@ export async function withdrawUndelivered(now: Date = new Date()): Promise<numbe
 }
 
 /**
- * Empties the words a person sent with notes, for when their account is deleted (nothing in Orbit deletes an account today; whatever does
- * must call this, see lib/bot-privacy.ts). Their notes stay counted, product-only; their person hash is one-way, so it is recomputed here.
+ * Empties the words a person sent with notes (erasing an account does the same through lib/account/registry.ts, for every id they are
+ * kept under). Their notes stay counted, product-only; their person hash is one-way, so it is recomputed here.
  * Takes the account's User.uuid (the game's id the hash was made from, `person:<uuid>`), never User.id: with User.id nothing matches.
  */
 export async function forgetReportWordsOf(userUuid: string): Promise<number> {
-  const done = await prisma.brickReportNote.updateMany({ where: { personKey: personHash(`person:${userUuid}`), words: { not: '' } }, data: { words: '', wordsAt: null } });
+  const done = await prisma.brickReportNote.updateMany({ where: { personKey: reportPersonHash(`person:${userUuid}`), words: { not: '' } }, data: { words: '', wordsAt: null } });
   return done.count;
 }
 
