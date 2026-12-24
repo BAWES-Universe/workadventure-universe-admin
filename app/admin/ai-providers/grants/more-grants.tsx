@@ -16,7 +16,7 @@ const products: Record<ExtraProduct, string> = {
 };
 
 type Person = { id: string; name: string; woka?: string[] };
-type Ask = { id: string; personId: string; name: string; woka: string[]; product: ExtraProduct; requestedAt: string; shared?: boolean };
+type Ask = { id: string; personId: string; name: string; woka: string[]; product: ExtraProduct; requestedAt: string; shared?: boolean; told?: boolean };
 type Decision = { action: 'give' | 'everyone' | 'later'; product: ExtraProduct; requestId?: string; personId?: string };
 type Command = Decision & { commandId: string };
 const date = (stamp: string) => new Date(stamp).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -108,8 +108,8 @@ export function MoreGrants({ onSaved }: { onSaved: () => void }) {
                   <time className="text-sm text-muted-foreground" dateTime={ask.requestedAt}>{date(ask.requestedAt)}</time>
                 </div>
               </div>
-              {ask.shared && <p className="text-sm">The limit everyone shares is used up, so giving more would change nothing. Raise it and they’re told.</p>}
-              <div className="flex flex-wrap gap-2">
+              {ask.shared && <p className="text-sm">The limit everyone shares is used up, so giving more would change nothing. {ask.told ? 'Raise it and they’re told.' : 'Raise it, then answer here.'}</p>}
+              <div className="flex flex-col gap-2">
                 {ask.shared ? (
                   <Button asChild className={button}><Link href="/admin/ai-providers">Open Limits</Link></Button>
                 ) : (

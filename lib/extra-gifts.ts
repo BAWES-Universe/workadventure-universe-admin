@@ -10,7 +10,7 @@ import { extraLotPrefix } from './extra-room';
 import { getMeterSettings, getMeterSettingsStrict } from './meter';
 import { NOT_SYSTEM_USER_SQL } from './system-user';
 import { endUsageWait } from './usage-waits';
-import { appUseHasRoom, sharedAppLimitUsedUp } from './app-use-cap';
+import { appRoomForMany, sharedAppLimitUsedUp } from './app-use-cap';
 
 export type ExtraProduct = 'apps' | 'instant' | 'goals';
 export class ExtraGiftError extends Error {}
@@ -41,6 +41,18 @@ export async function requestExtra(input: { personId: string; botId?: string | n
   });
 }
 
+/** The people whose open wait is for the shared limit and whose own share has room for the step: raising it is all they need. */
+async function toldOnRaise(personIds: string[], now: Date): Promise<Set<string>> {
+  if (personIds.length === 0) return new Set();
+  const waits = await prisma.$queryRaw<{ person_id: string; need: bigint | null }[]>`
+    SELECT person_id, need_micros AS need FROM usage_waits
+    WHERE person_id = ANY(${personIds}::text[]) AND product = 'apps' AND shared AND ended_at IS NULL AND resumes_at > ${now} AND limit_micros IS NOT NULL`;
+  const room = await appRoomForMany(waits.map(wait => wait.person_id), now);
+  const told = new Set<string>();
+  for (const wait of waits) if (await room.ownShareFits(wait.person_id, Number(wait.need ?? 0) || 1)) told.add(wait.person_id);
+  return told;
+}
+
 export async function pendingExtraRequests() {
   const requests = await prisma.meterRequest.findMany({
     where: { answeredAt: null, what: { in: Object.values(requestKind) } },
@@ -51,9 +63,11 @@ export async function pendingExtraRequests() {
   for (const row of requests) {
     if (productFor(row.what) === 'apps' && await sharedAppLimitUsedUp(prisma, new Date(), [row.personId])) shared.add(row.id);
   }
+  // Of those, who raising it would tell by itself: stopped by the shared limit, with room left in their own share
+  const told = await toldOnRaise(requests.filter(row => shared.has(row.id)).map(row => row.personId), new Date());
   return requests.map(row => ({
     id: row.id, personId: row.personId, botId: row.askedByBrickId, product: productFor(row.what)!, requestedAt: row.createdAt.toISOString(),
-    ...(shared.has(row.id) ? { shared: true as const } : {}),
+    ...(shared.has(row.id) ? { shared: true as const, ...(told.has(row.personId) ? { told: true as const } : {}) } : {}),
   }));
 }
 
@@ -70,17 +84,25 @@ export async function answerRaisedShared(now = new Date()): Promise<void> {
     FROM meter_requests r
     JOIN usage_waits w ON w.person_id = r.person_id AND w.product = 'apps' AND w.shared AND w.ended_at IS NULL
     WHERE r.what = ${requestKind.apps} AND r.answered_at IS NULL AND w.resumes_at > ${now} AND w.limit_micros < ${ceiling}::bigint`;
+  if (asked.length === 0) return;
+  // Answering writes no App use, so one read of the month serves everyone asked about here
+  const room = await appRoomForMany(asked.map(ask => ask.person_id), now);
   for (const ask of asked) {
-    if (!await appUseHasRoom(ask.person_id, Number(ask.need ?? 0) || 1, now)) continue;
-    await prisma.$transaction(async tx => {
-      // In turn with an admin answering the same request
-      await lockName(tx, 'extra:decisions');
-      const { count } = await tx.meterRequest.updateMany({ where: { id: ask.id, answeredAt: null }, data: { answeredAt: now } });
-      if (!count) return;
-      const note = { id: randomUUID(), personId: ask.person_id, product: 'apps' as const, botId: ask.bot_id, at: now.toISOString() };
-      await tx.appSetting.create({ data: { key: 'extra.alert.' + note.id, value: { ...note, expiresAt: monthEnd(now).toISOString() } } });
-      await endUsageWait(tx, ask.person_id, 'apps', 'gift', now);
-    });
+    try {
+      if (!await room.fits(ask.person_id, Number(ask.need ?? 0) || 1)) continue;
+      await prisma.$transaction(async tx => {
+        // In turn with an admin answering the same request
+        await lockName(tx, 'extra:decisions');
+        const { count } = await tx.meterRequest.updateMany({ where: { id: ask.id, answeredAt: null }, data: { answeredAt: now } });
+        if (!count) return;
+        const note = { id: randomUUID(), personId: ask.person_id, product: 'apps' as const, botId: ask.bot_id, at: now.toISOString() };
+        await tx.appSetting.create({ data: { key: 'extra.alert.' + note.id, value: { ...note, expiresAt: monthEnd(now).toISOString() } } });
+        await endUsageWait(tx, ask.person_id, 'apps', 'gift', now);
+      });
+    } catch (error) {
+      // One request that cannot be answered now is tried again next time, and never holds up the others
+      console.error('[Apps] Could not answer a request after the shared limit was raised:', error instanceof Error ? error.message : 'unknown');
+    }
   }
 }
 

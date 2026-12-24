@@ -96,3 +96,15 @@ it('never claims to have given more when a different admin already answered the 
   expect(await screen.findByText('This request was already answered.')).toBeInTheDocument();
   expect(screen.queryByText(/gift was already recorded/i)).toBeNull();
 });
+
+it.each([
+  [{ shared: true, told: true }, 'Raise it and they’re told.'],
+  [{ shared: true }, 'Raise it, then answer here.'],
+])('with the shared limit used up (%j) offers Limits, not a gift, and says who hears by themselves', async (state, words) => {
+  mockFetch.mockReset().mockResolvedValue(reply({ requests: [{ ...pending, product: 'apps', ...state }] }));
+  render(<MoreGrants onSaved={saved} />);
+  const row = await screen.findByRole('listitem');
+  expect(row).toHaveTextContent('so giving more would change nothing. ' + words);
+  expect(within(row).getByRole('link', { name: 'Open Limits' })).toBeInTheDocument();
+  expect(within(row).queryByRole('button', { name: give('Sam') })).not.toBeInTheDocument();
+});

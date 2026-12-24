@@ -25,9 +25,9 @@ export async function GET(request: NextRequest) {
     });
     const names = new Map(accounts.map(person => [person.id, person.name?.trim() || 'Someone']));
     const wokas = await wokaLayersForMany(accounts.map(person => person.id)).catch(() => new Map<string, string[]>());
-    const requests = pending.flatMap(({ id, personId, product, requestedAt, shared }) => {
+    const requests = pending.flatMap(({ id, personId, product, requestedAt, shared, told }) => {
       const name = names.get(personId);
-      return name ? [{ id, personId, product, requestedAt, name, woka: wokas.get(personId) ?? [], ...(shared ? { shared } : {}) }] : [];
+      return name ? [{ id, personId, product, requestedAt, name, woka: wokas.get(personId) ?? [], ...(shared ? { shared } : {}), ...(told ? { told } : {}) }] : [];
     });
     return reply({ requests });
   } catch {

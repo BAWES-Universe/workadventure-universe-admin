@@ -1,4 +1,3 @@
-import { extraLotPrefix } from '@/lib/extra-room';
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
@@ -85,6 +84,17 @@ run('allowance notices and gifts, disposable database', () => {
       await holdMonthly(personId,botId,'apps',null,{shared:true,needMicros:1000,limitMicros:0});
       await requestExtra({personId,botId,product:'apps'});
       expect(await told()).toEqual([]);
+      // Grants says they will be told only when raising it is all they need: not while their own share is empty too
+      expect((await open())[0]).toMatchObject({shared:true});
+      expect((await open())[0]).not.toHaveProperty('told');
+      await saveMeterSettings({appUseMemberCeilingMicros:1000},personId);
+      expect((await open())[0]).toMatchObject({shared:true,told:true});
+      // Nor when what they asked about was their own allowance and the shared one ran out afterwards
+      await prisma.usageWait.updateMany({where:{personId},data:{shared:false}});
+      expect((await open())[0]).toMatchObject({shared:true});
+      expect((await open())[0]).not.toHaveProperty('told');
+      await prisma.usageWait.updateMany({where:{personId},data:{shared:true}});
+      await saveMeterSettings({appUseMemberCeilingMicros:0},personId);
 
       // Raised, but their own share has no room: the admin still has this one to answer
       await saveMeterSettings({appUseCeilingMicros:1_000_000_000},personId);
