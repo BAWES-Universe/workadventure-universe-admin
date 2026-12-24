@@ -25,7 +25,7 @@ const own: KeyRow = { ...hosted, providerId: 'key-2', name: 'My LM Studio', endp
 /** What a write on the key as it was checked is limited to: its row, and the address, secret and kind it was checked with */
 const checked = (key: KeyRow) => ({ providerId: key.providerId, endpoint: key.endpoint, apiKeyEncrypted: key.apiKeyEncrypted, settings: { path: ['kind'], equals: (key.settings as { kind: string }).kind } });
 /** The one write of a reply that works: it ends the runs of the key as it was read, and matches nothing when there are none */
-const endsRuns = () => ({ where: { ...checked(hosted), downSince: null, OR: [{ failedReplies: { gt: 0 } }, { refusedInARow: { gt: 0 } }] }, data: { failedReplies: 0, refusedInARow: 0 } });
+const endsRuns = () => ({ where: { ...checked(hosted), downSince: null, OR: [{ failedReplies: { gt: 0 } }, { refusedInARow: { gt: 0 } }, { checkClaim: { not: null } }] }, data: { failedReplies: 0, refusedInARow: 0, checkClaim: null } });
 const downNow = (key: KeyRow, over: Partial<KeyRow> = {}): KeyRow => ({ ...key, downSince: new Date('2026-10-19T12:00:00Z'), ...over });
 
 beforeEach(() => {
@@ -35,7 +35,7 @@ beforeEach(() => {
   // The key as it is saved now: the one each test checked, unless a test says it was edited meanwhile
   db.findUnique.mockImplementation(async ({ where }: { where: { providerId: string } }) => {
     const now = where.providerId === own.providerId ? own : hosted;
-    return { endpoint: now.endpoint, apiKeyEncrypted: now.apiKeyEncrypted, settings: now.settings };
+    return { endpoint: now.endpoint, apiKeyEncrypted: now.apiKeyEncrypted, settings: now.settings, checkClaim: 'run-1' };
   });
   notice.mockResolvedValue(true);
   // No Brick of the owner's is on the key, unless a test says so
@@ -581,8 +581,28 @@ describe('recordReply', () => {
       db.findFirst.mockResolvedValue(withModel());
       probe.mockResolvedValue({ ok: false, reason: 'rejected', message: 'no' });
       await recordReply('key-1', forbidden);
-      const claimedAt = db.updateMany.mock.calls[0][0].data.healthCheckedAt;
-      expect(downWrites()[0][0].where.healthCheckedAt).toBe(claimedAt);
+      const claimedAt = db.updateMany.mock.calls[1][0].data.healthCheckedAt;
+      expect(downWrites()[0][0].where).toMatchObject({ healthCheckedAt: claimedAt, checkClaim: 'run-1' });
+    });
+
+    it('names the run of refusals first, and claims the check only while the key still carries that name', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      await recordReply('key-1', forbidden);
+      const [[name], [claim], [passed]] = db.updateMany.mock.calls;
+      expect(name).toEqual({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null, checkClaim: null }, data: { checkClaim: expect.any(String) } });
+      expect(claim.where).toMatchObject({ checkClaim: 'run-1' });
+      // ...and what the check then writes is limited to its own claim, so a reply that worked meanwhile leaves it nothing to write
+      expect(passed.where).toEqual({ ...checked(hosted), healthCheckedAt: claim.data.healthCheckedAt, checkClaim: 'run-1' });
+    });
+
+    it('checks nothing when a reply worked before the name could be read', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      db.findUnique.mockResolvedValue({ checkClaim: null });
+      await recordReply('key-1', forbidden);
+      expect(probe).not.toHaveBeenCalled();
+      expect(db.updateMany).toHaveBeenCalledTimes(1);
     });
 
     it('counts a 403 the check passed as that Brick’s request turned down', async () => {
@@ -618,16 +638,17 @@ describe('recordReply', () => {
       db.findFirst.mockResolvedValue(withModel());
       await recordReply('key-1', { ok: false, status: 403 }, 'bot-1');
       expect(probe).not.toHaveBeenCalled();
-      expect(db.updateMany).not.toHaveBeenCalled();
+      // The run of refusals is named; no check is claimed
+      expect(db.updateMany.mock.calls.filter(([write]) => write.data.healthCheckedAt)).toHaveLength(0);
     });
 
     it('writes nothing more when newer state overtook the check before it ended', async () => {
       db.findFirst.mockResolvedValue(withModel());
-      db.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+      db.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
       probe.mockResolvedValue({ ok: false, reason: 'rejected', message: 'no' });
       await recordReply('key-1', forbidden);
-      // The claim of the check, and the Down write that found its claim gone
-      expect(db.updateMany).toHaveBeenCalledTimes(2);
+      // The name of the run, the claim of the check, and the Down write that found its claim gone
+      expect(db.updateMany).toHaveBeenCalledTimes(3);
     });
 
     it.each([
@@ -656,8 +677,8 @@ describe('recordReply', () => {
       await recordReply('key-1', forbidden);
       expect(probe).not.toHaveBeenCalled();
       expect(chat).not.toHaveBeenCalled();
-      expect(db.updateMany).toHaveBeenCalledTimes(1);
-      const { where, data } = db.updateMany.mock.calls[0][0];
+      expect(db.updateMany).toHaveBeenCalledTimes(2);
+      const { where, data } = db.updateMany.mock.calls[1][0];
       expect(where).toMatchObject({ providerId: 'key-1', downSince: null });
       expect(where.OR[0]).toEqual({ healthCheckedAt: null });
       expect(data.healthCheckedAt.getTime()).toBeGreaterThanOrEqual(before);
@@ -1169,6 +1190,30 @@ describe('checkKey and checkAndRecord', () => {
       chat.mockClear();
       await checkKey(downNow(hosted));
       expect(chat.mock.calls.map(([call]) => call.model).slice(0, 3)).toEqual(['m4', 'm5', 'm1']);
+    });
+
+    it('asks its owner’s Brick models when the provider’s list is empty, on a Down key with no saved model', async () => {
+      probe.mockResolvedValue({ ok: false, empty: true, reason: 'other', message: 'no models' });
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'm1' }]);
+      chat.mockResolvedValue({ ok: true });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
+      expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'm1', withTool: true }));
+    });
+
+    it('says what the empty list says when no Brick names a model, and when the key has a model of its own', async () => {
+      probe.mockResolvedValue({ ok: false, empty: true, reason: 'other', message: 'no models' });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: false, reason: 'stopped', message: 'no models' });
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'm1' }]);
+      expect(await checkKey(downNow(withModel(hosted)))).toEqual({ ok: false, reason: 'stopped', message: 'no models' });
+      expect(chat).not.toHaveBeenCalled();
+    });
+
+    it('asks a Brick’s own model even when the list says it calls no tools: the reply decides', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['m1'], facts: { m1: { tools: false } } });
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'm1' }]);
+      chat.mockResolvedValue({ ok: true });
+      expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
+      expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'm1' }));
     });
 
     it.each([

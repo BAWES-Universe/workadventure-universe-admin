@@ -99,20 +99,24 @@ async function turnedAway(row: SavedKey): Promise<boolean> {
  */
 async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, status: number, now: Date, mayCheck: () => Promise<boolean>) {
   const asRead = { adapter: row.adapter, apiKeyEncrypted: row.apiKeyEncrypted, endpoint: row.endpoint, region: row.region };
+  // Names the refusals since a call last worked (a call that works clears the name). Read before anything is waited for: a check is
+  // claimed, and counts, only while the key still carries that name
+  const working = { ...personal(id), ...asRead, downSince: null };
+  await prisma.voiceProvider.updateMany({ where: { ...working, checkClaim: null }, data: { checkClaim: randomUUID() } });
+  const claim = (await prisma.voiceProvider.findFirst({ where: working, select: { checkClaim: true } }))?.checkClaim;
   // Counted before the company is waited for, so a call that works meanwhile clears this one with the rest. On the key as it was read:
   // a report about a key edited since adds nothing to the new one's run
   const run = refusals(part);
   await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null }, data: { [run]: { increment: 1 } } });
   // Down only while the run is still long enough, decided in that statement: a call that worked meanwhile has ended it
   if (await markDown(id, status === 402 ? 'credit' : 'errors', part, now, { ...asRead, [run]: { gte: REFUSED_IN_A_ROW_TO_DOWN } })) return;
-  if (!(await mayCheck())) return;
-  const claim = randomUUID();
+  if (!claim || !(await mayCheck())) return;
   const claimed = await prisma.voiceProvider.updateMany({
-    where: { ...personal(id), ...asRead, downSince: null, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
-    data: { healthCheckedAt: now, checkClaim: claim },
+    where: { ...working, checkClaim: claim, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
+    data: { healthCheckedAt: now },
   });
   // Only while this claim still stands: after a call that worked, or a key that went Down and came back, the answer no longer counts
-  if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, { ...asRead, checkClaim: claim });
+  if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, { ...asRead, healthCheckedAt: now, checkClaim: claim });
 }
 
 /**
@@ -142,9 +146,10 @@ export async function reportVoiceKeyCall(
         });
       }
     } else {
-      // Only this job's failures and refusals in a row are over. A check still out was asked about a key that has worked since, so its
-      // claim goes with them
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0, checkClaim: null } });
+      // Only this job's failures and refusals in a row are over
+      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0 } });
+      // A check still out, for either job, was asked about a key that has worked since, so its claim goes
+      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, checkClaim: { not: null } }, data: { checkClaim: null } });
     }
   } else if (!key.downSince && (outcome.status === 402 || outcome.status === 403)) {
     await checkRefusedCall(id, part, key, outcome.status, now, mayCheck);

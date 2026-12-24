@@ -2,7 +2,9 @@
 -- Constant defaults: no row is rewritten. The lock is brief, and a lock that can't be had soon fails the deploy rather than queueing behind it.
 SET lock_timeout = '5s';
 
-ALTER TABLE "bots_ai_providers" ADD COLUMN "refused_in_a_row" INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE "bots_ai_providers"
+  ADD COLUMN "refused_in_a_row" INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN "check_claim" TEXT;
 
 ALTER TABLE "voice_providers"
   ADD COLUMN "refused_recognition" INTEGER NOT NULL DEFAULT 0,

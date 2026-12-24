@@ -182,6 +182,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
         healthCheckedAt: new Date(),
         // The edited key starts its run of refused replies again
         refusedInARow: 0,
+        checkClaim: null,
         ...(probed.ok ? { settings } : {}),
         ...(onList ? { supportsVision: caps.vision ?? null } : {}),
       },

@@ -91,7 +91,7 @@ describe('editSavedKey', () => {
     expect(call.data).toMatchObject({ endpoint: 'https://new.trycloudflare.com', model: 'qwen3-8b', tested: true });
     // Lends are other rows keyed on the provider; the edit only ever updates the one provider row
     // The model is on the list, so what the provider says about it is refreshed too; nothing else changes
-    expect(Object.keys(call.data).sort()).toEqual(['endpoint', 'healthCheckedAt', 'model', 'refusedInARow', 'settings', 'supportsVision', 'tested', 'testedAt']);
+    expect(Object.keys(call.data).sort()).toEqual(['checkClaim', 'endpoint', 'healthCheckedAt', 'model', 'refusedInARow', 'settings', 'supportsVision', 'tested', 'testedAt']);
     expect(db.bot.updateMany).not.toHaveBeenCalled();
   });
 

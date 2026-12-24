@@ -94,7 +94,7 @@ export type ModelFacts = {
   output?: number;
 };
 export type ModelFactsById = Record<string, ModelFacts>;
-export type ProbeModelsResult = { ok: true; models: string[]; facts: ModelFactsById } | { ok: false; message: string; reason: ProbeFailure; noList?: true };
+export type ProbeModelsResult = { ok: true; models: string[]; facts: ModelFactsById } | { ok: false; message: string; reason: ProbeFailure; noList?: true; empty?: true };
 
 /**
  * What a provider's 400 or 422 says when the problem is the model (it does not exist, or this key may not use it) and not the
@@ -277,6 +277,7 @@ export async function probeModels(input: KeyTargetInput & { apiKey?: unknown }):
     return {
       ok: false,
       reason: 'other',
+      empty: true,
       message: info.group === 'own-computer' ? 'It answered, but no model is loaded. Load one in your server first.' : `${info.label} has no models for this key.`,
     };
   }

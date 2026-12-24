@@ -2335,6 +2335,7 @@ model BotsAiProvider {
   // Replies in a row answered 402 that a passing check could not explain; five mark it Down. Here, not in a process's memory, so every
   // copy of Orbit counts the same run. A reply that works, an edit and a change of state set it back to 0.
   refusedInARow     Int      @default(0) @map("refused_in_a_row")
+  checkClaim        String?  @map("check_claim")
   healthCheckedAt   DateTime? @map("health_checked_at")
   // Replies in a row the provider turned down as a request it will not take (a 400, say), counted for each of the owner's
   // own Bricks: { "<brick id>": count }, for as many Bricks as the owner has. The key is not Down for it and nothing moves, but the key shows

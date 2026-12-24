@@ -234,6 +234,25 @@ describe('what the bot server reports', () => {
       expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 1 });
     });
 
+    it('drops a speech check’s answer when listening worked while its company was asked', async () => {
+      jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
+        await reportVoiceKeyCall('k1', 'recognition', { ok: true }, at(2));
+        return new Response('{}', { status: 401 });
+      });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));
+      expect(rows[0]).toMatchObject({ downSince: null, checkClaim: null, refusedSpeech: 1 });
+    });
+
+    it.each(['speech', 'recognition'] as const)('asks the company nothing when a %s call works while the report waits to learn whether it may', async (part) => {
+      const fetched = asked(401);
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1), async () => {
+        await reportVoiceKeyCall('k1', part, { ok: true }, at(2));
+        return true;
+      });
+      expect(fetched).not.toHaveBeenCalled();
+      expect(rows[0]).toMatchObject({ downSince: null, healthCheckedAt: null });
+    });
+
     it('lets a late working call of a replaced key end no run of the new one', async () => {
       const stale = { ...rows[0], apiKeyEncrypted: 'enc-old' };
       rows[0].refusedSpeech = 4;

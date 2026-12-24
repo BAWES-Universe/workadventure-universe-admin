@@ -139,6 +139,25 @@ run('a key\'s refused replies, in a real database', () => {
     expect((await read()).downSince).not.toBeNull();
   });
 
+  it('a reply that works while a refusal’s check is out leaves that check nothing to write', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x'], facts: {} });
+    const read = () => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    (probeChat as jest.Mock).mockImplementationOnce(async () => {
+      await recordReply(providerId, { ok: true });
+      return { ok: false, reason: 'rejected', message: 'no' };
+    });
+    await recordReply(providerId, { ok: false, status: 403 });
+    expect(await read()).toMatchObject({ downSince: null, checkClaim: null });
+    // The next refusal, past the wait, is checked afresh and its answer counts
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { healthCheckedAt: null } });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'rejected', message: 'no' });
+    await recordReply(providerId, { ok: false, status: 403 });
+    expect((await read()).downSince).not.toBeNull();
+  });
+
   it('a reply that works, or a change of model, takes out that Brick alone; a bot that is not the owner\'s own Brick counts nothing', async () => {
     const sara = await person('sara');
     const omar = await person('omar');
