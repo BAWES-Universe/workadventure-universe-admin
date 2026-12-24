@@ -105,23 +105,22 @@ export async function lockPeople(tx: MemoryTx, botId: string, userUuids: string[
 /** How long a reported Forget is noted (lib/forget-notes-sweep.ts). A save may only be written while every note that could stop it is still kept. */
 export const FORGET_DONE_KEPT_MS = 60 * 60 * 1000;
 
-/**
- * A save that no longer speaks for what the bot server holds of a person: a whole Forget was reported since it arrived, or
- * it has waited half as long as those reports are noted, so the note that would say so may be gone.
- */
-async function overtaken(tx: MemoryTx, botId: string, userUuid: string, since: Date): Promise<boolean> {
-  if (await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } })) return true;
-  // Looked at after the notes were read, so none of this save's could have been dropped before that read
-  return Date.now() - since.getTime() >= FORGET_DONE_KEPT_MS / 2;
+/** A whole Forget of this person was reported since this save arrived: the bot server has dropped what it was made from. */
+async function reportedSince(tx: MemoryTx, botId: string, userUuid: string, since: Date): Promise<boolean> {
+  return !!(await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }));
 }
+
+/** A save that has waited half as long as reports are noted: the note that would stop it may be gone, so nothing is written from it. */
+const waitedTooLong = (since: Date): boolean => Date.now() - since.getTime() >= FORGET_DONE_KEPT_MS / 2;
 
 /**
  * One rule for what is written to a person's memory row: the save and every Forget run under the same lock, and a save
  * takes out what was forgotten as it is when it writes, not as it was when the save began. Whatever a Forget wrote before
  * the lock was given is read here; whatever comes after waits until the save is written, and then takes it out.
  * `since` is when the save arrived: a whole Forget the bot server has reported since then holds too, as the save was made
- * from what it held before it dropped the person. Such a save (overtaken) does nothing at all: it asks for no second Forget
- * either, which would take what the person has said to the Brick since the first one.
+ * from what it held before it dropped the person. Such a save does nothing at all: it asks for no second Forget either,
+ * which would take what the person has said to the Brick since the first one. One that has only waited too long writes
+ * nothing, but still has a former account's copy dropped: nothing says the bot server has done that.
  */
 export async function saveMemoryRow<T>(botId: string, userUuid: string, memories: unknown, write: (tx: MemoryTx, memories: unknown) => Promise<T>, named?: unknown, since?: Date): Promise<T | null | false> {
   return prisma.$transaction(async (tx) => {
@@ -132,7 +131,7 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
     // A whole Forget already waiting, of this person or of everyone, asked for since this save was checked. One this save asks for itself just below is not it
     const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
     // After the look above: a report takes the Forget away and notes it in one go, so one of the two looks sees it
-    if (since && (await overtaken(tx, botId, userUuid, since))) return false;
+    if (since && (await reportedSince(tx, botId, userUuid, since))) return false;
     await setApartFormer(tx, botId, userUuid);
     // The account this save is for may have lost the address since it was checked: whoever has it now keeps their row, and the bot
     // server drops the copy it holds, or its next save would be taken for theirs. false: not written.
@@ -140,7 +139,8 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
       await turnAway(tx, botId, userUuid, named, waiting !== null);
       return false;
     }
-    if (waiting) return false;
+    // Its age is looked at after the notes were read, so none of this save's could have been dropped before that read
+    if (waiting || (since && waitedTooLong(since))) return false;
     const rows = memories ? await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } }) : [];
     const keys: ForgottenKey[] = rows.map(({ itemKey, createdAt }) => ({ itemKey, createdAt }));
     return write(tx, keys.length > 0 ? withoutForgotten(memories, keys) : memories);
@@ -542,7 +542,7 @@ export async function forgetFormerHolders(botId: string, saves: { userId?: unkno
       // Not for a save the bot server has answered since: it dropped that copy, and what it holds now is the new holder's
       if (!namesFormer) return;
       const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
-      if (!(since && (await overtaken(tx, botId, userUuid, since)))) await turnAway(tx, botId, userUuid, userId as string, waiting !== null);
+      if (!(since && (await reportedSince(tx, botId, userUuid, since)))) await turnAway(tx, botId, userUuid, userId as string, waiting !== null);
     });
   }
 }

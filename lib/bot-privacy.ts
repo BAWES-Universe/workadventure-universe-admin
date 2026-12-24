@@ -221,7 +221,8 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
       }
       return removed;
     },
-    { timeout: 30_000 },
+    // It may have to wait for a purge that is running, which has up to a minute
+    { timeout: 70_000, maxWait: 10_000 },
   );
 }
 
