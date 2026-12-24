@@ -18,6 +18,7 @@ import { findUserByIdentifier } from '@/lib/user-identifier';
 import { ADMIN_KEY, EDITOR_KEY, EVERYONE_KEY, worldAccessFor } from '@/lib/roles';
 import { claimAppSlot, lockBotForApps } from '@/lib/bot-limits';
 import { endApprovalsForServers } from '@/lib/bot-actions';
+import { BotSettingsError } from '@/lib/bot-access-settings';
 
 export const AUDIENCES = ['everyone', 'roles', 'onlyMe'] as const;
 export type Audience = (typeof AUDIENCES)[number];
@@ -209,7 +210,8 @@ export async function listShares(botId: string, userId: string) {
         ]
       : [],
   );
-  const added = new Set(shares.map((share) => share.connectionId));
+  // An App the Brick already has, shared or lent, is not offered again
+  const added = new Set((await prisma.botMcpServer.findMany({ where: { botId, connectionId: { not: null } }, select: { connectionId: true } })).map((row) => row.connectionId));
   return {
     bot: { id: bot.id, name: bot.name, room: bot.room.name },
     roles,
@@ -266,6 +268,19 @@ export async function removeShare(botId: string, userId: string, connectionId: s
     await endApprovalsForServers(tx, [row.id]);
     await tx.botMcpServer.delete({ where: { id: row.id } });
   });
+}
+
+/**
+ * What a shared App may do is its owner's choice alone: another manager of the Brick may turn it off or take it off, and may
+ * never change its headings, move its tools or switch it back on. Does nothing for a grant that is not a share.
+ */
+export async function assertOwnShare(botId: string, serverId: string, personId: string): Promise<void> {
+  const row = await prisma.botMcpServer.findFirst({
+    where: { id: serverId, botId, audience: { not: null } },
+    select: { connection: { select: { ownerId: true, owner: { select: { name: true } } } } },
+  });
+  if (!row?.connection || row.connection.ownerId === personId) return;
+  throw new BotSettingsError(403, `Only ${row.connection.owner?.name?.trim() || 'the person whose App this is'} can change what it does`);
 }
 
 /** Whether this map Brick has a share of this connection: the ready-made and GitHub links serve a map Brick only then. */

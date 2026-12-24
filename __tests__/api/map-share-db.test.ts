@@ -9,6 +9,8 @@ import { createRequest, decide } from '@/lib/bot-actions';
 import { flag } from '@/lib/permissions';
 import { GET } from '@/app/api/bots/[id]/shared-apps/route';
 import { DELETE, PUT } from '@/app/api/bots/[id]/shared-apps/[connectionId]/route';
+import { PUT as PUT_POLICY } from '@/app/api/bots/[id]/mcp-servers/[serverId]/policy/route';
+import { PATCH as PATCH_SERVER } from '@/app/api/bots/[id]/mcp-servers/[serverId]/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID();
@@ -122,6 +124,24 @@ run('Apps a map Brick owner lets it use', () => {
     // Changing only who may use it keeps what was chosen for what it may do
     expect((await put(gmail, { audience: 'roles', roleIds: [staff] })).status).toBe(200);
     expect(await grant()).toMatchObject({ lookUpSetting: 'rightAway', changeSetting: 'off' });
+  });
+
+  it('leaves what a shared App may do to its owner: another manager can switch it off and nothing else', async () => {
+    const serverId = (await grant()).id;
+    const params = { params: Promise.resolve({ id: botId, serverId }) };
+    const policy = () => PUT_POLICY(req('PUT', { changesThings: 'rightAway' }), params);
+    const turn = (enabled: boolean) => PATCH_SERVER(req('PATCH', { enabled }), params);
+    as(people.manager.id);
+    const refused = await policy();
+    expect(refused.status).toBe(403);
+    expect((await refused.json()).error).toBe('Only owner can change what it does');
+    expect((await turn(false)).status).toBe(200);
+    expect((await turn(true)).status).toBe(403);
+    expect(await grant()).toMatchObject({ changeSetting: 'off', enabled: false });
+    as(people.owner.id);
+    expect((await turn(true)).status).toBe(200);
+    expect((await policy()).status).toBe(200);
+    expect(await grant()).toMatchObject({ changeSetting: 'rightAway', enabled: true });
   });
 
   it('stops serving an App whose owner no longer manages the Brick, and another manager can take it off', async () => {

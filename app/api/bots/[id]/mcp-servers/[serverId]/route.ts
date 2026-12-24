@@ -11,6 +11,8 @@ import { corsHeaders } from '@/lib/cors';
 import { isAllowedServerUrl } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { endApprovalsForServers } from '@/lib/bot-actions';
+import { assertOwnShare } from '@/lib/map-share';
+import { BotSettingsError } from '@/lib/bot-access-settings';
 
 export const runtime = 'nodejs';
 
@@ -214,6 +216,9 @@ export async function PATCH(
     if (unsendable) {
       return NextResponse.json({ error: unsendable }, { status: 400, headers: corsHeaders(request) });
     }
+
+    // A shared App switched off stays off until its owner switches it on again
+    if (validatedData.enabled === true && userId) await assertOwnShare(botId, serverId, userId);
 
     // A Brick's grant on a person's connection (game #2001) keeps only what is the Brick's own: its switch. The app's name,
     // link, sign-in, key and headers are changed on the app's own page, for every Brick at once.
@@ -530,6 +535,9 @@ export async function PATCH(
         { error: 'Invalid input data', details: error.issues },
         { status: 400, headers: corsHeaders(request) }
       );
+    }
+    if (error instanceof BotSettingsError) {
+      return NextResponse.json({ error: error.message }, { status: error.status, headers: corsHeaders(request) });
     }
     console.error('Error updating MCP server:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });
