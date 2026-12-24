@@ -110,12 +110,6 @@ async function reportedSince(tx: MemoryTx, botId: string, userUuid: string, sinc
   return !!(await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }));
 }
 
-/** When the first whole Forget under any of these ids was reported after a request began, or null where none was. */
-export async function forgetReportedAt(tx: MemoryTx, botId: string, userUuids: string[], since: Date): Promise<Date | null> {
-  const first = await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: since }, OR: [{ userUuid: { in: userUuids } }, { userUuid: null }] }, orderBy: { doneAt: 'asc' }, select: { doneAt: true } });
-  return first?.doneAt ?? null;
-}
-
 /** A save that has waited half as long as reports are noted: the note that would stop it may be gone, so nothing is written from it. */
 const waitedTooLong = (since: Date): boolean => Date.now() - since.getTime() >= FORGET_DONE_KEPT_MS / 2;
 
@@ -403,7 +397,7 @@ interface Moved {
  * Whose a memory written under `sentAs` is: the account its row names, or else the one with that address, now or (as its
  * own id) from before it changed. The migration works it out the same way.
  */
-async function ownerOf(tx: MemoryTx, sentAs: string, row: { userId: string | null } | null): Promise<string | null> {
+export async function ownerOf(tx: MemoryTx, sentAs: string, row: { userId: string | null } | null): Promise<string | null> {
   if (row?.userId) return row.userId;
   const account = (await tx.user.findUnique({ where: { email: sentAs }, select: { id: true } })) ?? (await tx.user.findUnique({ where: { uuid: sentAs }, select: { id: true } }));
   return account?.id ?? null;

@@ -40,11 +40,16 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!parsed.success) return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues }, { status: 400, headers: corsHeaders(request) });
     const now = Date.now();
     const at = parsed.data.at === undefined ? undefined : new Date(Math.min(now, parsed.data.at));
-    await adoptEmailRows(botId);
+    const failed = (error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown');
+    let unmoved: unknown;
+    await adoptEmailRows(botId).catch((error: unknown) => (unmoved = error));
+    // Kept even where the rows could not move, so nothing puts the thing back before the bot server says it again
     await forgetItemKey(botId, storedPlayerId(parsed.data.userUuid), parsed.data.itemKey, parsed.data.kind, at);
+    // Then refused, so the bot server does say it again
+    if (unmoved) throw unmoved;
     // Again, now that the Forget is there: a row the release before #505 wrote in between is moved and loses the thing too.
     // The Forget is kept by now, so a failure here never reports it as not done: the next move takes the thing out
-    await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
+    await adoptEmailRows(botId).catch(failed);
     return NextResponse.json({ forgotten: true }, { headers: corsHeaders(request) });
   } catch (error: unknown) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') {

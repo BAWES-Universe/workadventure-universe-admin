@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { accountOfSaved, addressesStillKept, adoptEmailRows, forgetReportedAt, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
+import { accountOfSaved, addressesStillKept, adoptEmailRows, lockPeople, lockRowMoves, ownerOf } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { deleteFileRows } from '@/lib/brick-files';
@@ -39,6 +39,9 @@ export async function OPTIONS(request: NextRequest) {
  *
  * Only for a bot that hides its conversations: a manager who can read them uses the usual cleanup.
  *
+ * A Forget takes everything there is of the person when it runs, so one sent twice, or beside their own Forget, also takes
+ * what arrived in between.
+ *
  * Auth: whoever manages the bot.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -66,7 +69,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return json(request, { forgotten: deleted.count, everyone: true });
     }
 
-    const asked = new Date();
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
     // A row the release before #505 left under their email is moved first, so the Forget is of the person, not of one row.
@@ -93,17 +95,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       await lockPeople(tx, id, [pickedAs, person.userUuid, who, ...addresses]);
       // It may have been, a moment ago: it is the row they are kept in now that is forgotten, never whoever took its place
       const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
-      // The picked row went while this one waited (the same Forget sent twice, their own Forget, or their two rows made one):
-      // what the Brick was given since is not this request's to delete. What was there still goes, so it takes only what is
-      // older than the request, or than the bot server's report where one came after it
-      const reported = now ? null : await forgetReportedAt(tx, id, [pickedAs, who], asked);
-      // A reported Forget needs no second notice
-      const already = reported !== null;
-      const cutoff = reported ?? asked;
-      const older = now ? [] : [{ createdAt: { lt: cutoff } }];
       const nowAs = now?.userUuid ?? pickedAs;
-      // And whose it is now: a save may have named the account on a row that had none while this one waited
-      const ownerId = now?.userId ?? pickedUserId;
+      // And whose it is now: a save may have named the account on a row that had none while this one waited, and a row under
+      // an address that was made one with another meanwhile was its account's
+      const ownerId = now ? (now.userId ?? pickedUserId) : (pickedUserId ?? (await ownerOf(tx, person.userUuid, null)));
       if (ownerId !== pickedUserId) {
         const more = (await addressOf(tx, ownerId)).filter((ref) => !addresses.includes(ref));
         await lockPeople(tx, id, more);
@@ -124,17 +119,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // The id the row carried, their saved id and those addresses
       // A row set aside from another account's is held by no bot server: naming its address would drop the other account
       const names = shared || nowAs.startsWith('apart-') ? [nowAs].filter((name) => !shared || name !== who) : [...new Set([nowAs, person.userUuid, who, ...addresses])];
-      for (const userUuid of names) if (!already && !isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
+      for (const userUuid of names) if (!isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       // The picked row is emptied here and goes last, once their files have, so pressing Forget again finishes a step that failed
       const picked = await tx.botsMemory.updateMany({ where: { id: person.id }, data: { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null } });
-      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, id: { not: person.id }, AND: [{ OR: theirs }, ownRows, ...older] } }) : { count: 0 };
+      const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, id: { not: person.id }, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
       for (const name of names) {
         // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
         // people still named on it
-        if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by") AND (${!!now}::boolean OR "created_at" < ${cutoff.toISOString()}::timestamp)`;
+        if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
       }
-      const files = names.filter(Boolean).map((name) => ({ AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles, ...older] }));
-      return { files, picked: picked.count, others: already ? 1 : others.count };
+      const files = names.filter(Boolean).map((name) => ({ AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles] }));
+      return { files, picked: picked.count, others: others.count };
     }, { timeout: 70_000, maxWait: 10_000 });
     for (const where of rest.files) await deleteFileRows(where);
     // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
