@@ -30,7 +30,10 @@ export async function seatsOf(db: Pick<Db, 'brickDeviceSeat'>, deviceId: string,
   return seats.map((seat) => ({ seat: seat.id, name: seat.bot.name, look: seat.bot.characterTextureId }));
 }
 
-/** One lock for every change to a device, so that two of the owner's own taps never interleave. */
+/**
+ * One lock for every change to a device, so that two of the owner's own taps never interleave. Whoever also holds the
+ * device's row takes this first. Taking it twice in one transaction is harmless.
+ */
 export async function lockDevice(tx: Db, deviceId: string): Promise<void> {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-device:${deviceId}`}))`;
 }

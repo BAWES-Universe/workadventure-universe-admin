@@ -45,8 +45,7 @@ export async function startTurn(input: { token: unknown; seat: unknown; turn: un
   return prisma.$transaction(async (tx): Promise<TurnTicket> => {
     const held = await holdByToken(tx, token, now);
     if (!held) return deviceRefused;
-    // `holdByToken` holds the device's row to the end of this transaction, so two asks for one turn make one record.
-    // Nothing that holds that row goes on to ask for `lockDevice`: signing in and disconnecting take them the other way round
+    // `holdByToken` holds the device (its lock, then its row) to the end of this transaction, so two asks for one turn make one record
     const botId = await botOnSeat(tx, held, seat);
     if (!botId) return { ok: true, reason: 'no-brick', longestSeconds };
     if (seconds > longestSeconds + MEASURE_SLACK_SECONDS) return { ok: true, reason: 'too-long', longestSeconds };

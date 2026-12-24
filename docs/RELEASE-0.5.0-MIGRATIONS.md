@@ -414,7 +414,7 @@ the statements it sends keep working against the new columns, which are all null
 249. `20261217110000_discover_browse`
 250. `20261217111000_discover_facts_actions`
 251. `20261217112000_discover_facts_actions_validate`
-252. `20261224090000_brick_devices`
+252. `20261224100000_brick_devices`
 253. `20261224120000_brick_device_turns`
 <!-- migrations:end -->
 

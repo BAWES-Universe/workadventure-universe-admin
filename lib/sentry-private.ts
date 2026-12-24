@@ -121,6 +121,8 @@ export function scrubKeyRequest<E extends object>(event: E): E {
     delete request.cookies;
     delete request.headers;
     delete request.query_string;
+    // The sign-in service's answer to signing in again comes in the address
+    if (typeof request.url === 'string' && isDeviceRequest(request.url)) request.url = request.url.split('?')[0];
   }
   // The breadcrumbs the SDK keeps of a failed fetch carry its request body too
   const breadcrumbs = (event as { breadcrumbs?: { data?: { url?: unknown; request_body?: unknown } }[] }).breadcrumbs;

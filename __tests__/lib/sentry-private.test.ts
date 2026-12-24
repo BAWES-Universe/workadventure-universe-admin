@@ -2,7 +2,8 @@
  * The address of a private artifact's file holds its pass (game #1994). Nothing about a request for one is traced, and
  * an error that happens while serving one is reported without the pass.
  */
-import { isPrivateFileTrace, scrubPrivateAddress, tracesSamplerAt, withoutPass } from '@/lib/sentry-private';
+import {
+  scrubKeyRequest, isPrivateFileTrace, scrubPrivateAddress, tracesSamplerAt, withoutPass } from '@/lib/sentry-private';
 
 const PASS = 'q3J8mZ0kV1xY2wT4uS6rP8oN0lK2jH4gF6dS8aQ0zX1';
 const ORIGIN = 'https://orbit.example.test';
@@ -91,5 +92,12 @@ describe('errors', () => {
     const event: { request?: { url?: string }; message: string } = { message: 'boom' };
     expect(scrubPrivateAddress(event)).toBe(event);
     expect(scrubPrivateAddress({ request: {}, transaction: '' })).toEqual({ request: {}, transaction: '' });
+  });
+});
+
+describe('signing in again before linking a device', () => {
+  it('sends an error without the sign-in service’s answer in the address', () => {
+    const event = { request: { url: 'https://orbit.example.test/api/me/devices/confirm/callback?code=abc&state=def', query_string: 'code=abc&state=def' } };
+    expect(JSON.stringify(scrubKeyRequest(event))).not.toContain('abc');
   });
 });

@@ -428,7 +428,7 @@
       "20261217110000_discover_browse",
       "20261217111000_discover_facts_actions",
       "20261217112000_discover_facts_actions_validate",
-      "20261224090000_brick_devices",
+      "20261224100000_brick_devices",
       "20261224120000_brick_device_turns"
     ]
   }
