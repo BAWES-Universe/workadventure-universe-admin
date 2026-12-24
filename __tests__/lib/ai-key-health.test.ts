@@ -24,6 +24,8 @@ const hosted: KeyRow = {
 const own: KeyRow = { ...hosted, providerId: 'key-2', name: 'My LM Studio', endpoint: 'https://lm.example.com', apiKeyEncrypted: null, settings: { kind: 'lmstudio' } };
 /** What a write on the key as it was checked is limited to: its row, and the address, secret and kind it was checked with */
 const checked = (key: KeyRow) => ({ providerId: key.providerId, endpoint: key.endpoint, apiKeyEncrypted: key.apiKeyEncrypted, settings: { path: ['kind'], equals: (key.settings as { kind: string }).kind } });
+/** The one write of a reply that works: it ends the runs of the key as it was read, and matches nothing when there are none */
+const endsRuns = () => ({ where: { ...checked(hosted), downSince: null, OR: [{ failedReplies: { gt: 0 } }, { refusedInARow: { gt: 0 } }] }, data: { failedReplies: 0, refusedInARow: 0 } });
 const downNow = (key: KeyRow, over: Partial<KeyRow> = {}): KeyRow => ({ ...key, downSince: new Date('2026-10-19T12:00:00Z'), ...over });
 
 beforeEach(() => {
@@ -593,6 +595,27 @@ describe('recordReply', () => {
       expect((raw.mock.calls[0][0] as string[]).join('?')).toContain('jsonb_set("refused_bricks"');
     });
 
+    it('keeps the Brick’s count when the check could not tell whether the key is Down', async () => {
+      const raw = prisma.$executeRaw as unknown as jest.Mock;
+      raw.mockReset().mockResolvedValue(1);
+      (prisma.$queryRaw as unknown as jest.Mock).mockReset().mockImplementation(async (strings: string[]) => (strings.join('?').includes('FROM "bots_ai_providers"') ? [{ model: 'deepseek-chat' }] : [{ ai_provider_ref: 'key-1', ai_model: null }]));
+      (prisma.$transaction as jest.Mock).mockReset().mockImplementation(async (work: (tx: unknown) => unknown) => work({ $queryRaw: prisma.$queryRaw, $executeRaw: raw }));
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue({ ok: false, reason: 'busy', message: 'busy' });
+      await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
+      // The one write is the count going up: nothing takes it back
+      expect(raw).toHaveBeenCalledTimes(1);
+    });
+
+    it('writes nothing more when newer state overtook the check before it ended', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      db.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+      probe.mockResolvedValue({ ok: false, reason: 'rejected', message: 'no' });
+      await recordReply('key-1', forbidden);
+      // The claim of the check, and the Down write that found its claim gone
+      expect(db.updateMany).toHaveBeenCalledTimes(2);
+    });
+
     it.each([
       [{ ok: true }, 0],
       [{ ok: false, reason: 'rejected', status: 403, message: 'no' }, 1],
@@ -765,7 +788,7 @@ describe('recordReply', () => {
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).toContain('"refused_bricks" - ?::text[] WHERE "provider_id" = ?');
       expect(raw.mock.calls[0].slice(1)).toEqual([['bot-1', 'run:bot-1'], 'key-1', ['bot-1']]);
-      expect(db.updateMany).not.toHaveBeenCalled();
+      expect(db.updateMany.mock.calls).toEqual([[endsRuns()]]);
       expect(clear).not.toHaveBeenCalled();
     });
 
@@ -789,7 +812,7 @@ describe('recordReply', () => {
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).toContain('jsonb_exists_any("refused_bricks"');
       expect(raw.mock.calls[0].slice(1)).toEqual([['bot-9', 'run:bot-9'], 'key-1', ['bot-9']]);
-      expect(db.updateMany).not.toHaveBeenCalled();
+      expect(db.updateMany.mock.calls).toEqual([[endsRuns()]]);
       expect(clear).not.toHaveBeenCalled();
     });
 
@@ -798,7 +821,7 @@ describe('recordReply', () => {
       await recordReply('key-1', { ok: true }, 'bot-1', 'm-key');
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).toContain('jsonb_exists_any("refused_bricks"');
-      expect(db.updateMany).not.toHaveBeenCalled();
+      expect(db.updateMany.mock.calls).toEqual([[endsRuns()]]);
     });
 
     it('a rejected key is Down at once, not a refusal', async () => {
@@ -852,13 +875,13 @@ describe('recordReply', () => {
   it('a good reply resets the run of failures', async () => {
     db.findFirst.mockResolvedValue(row({ failedReplies: 1 }));
     await recordReply('key-1', { ok: true });
-    expect(db.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-1' }, data: { failedReplies: 0 } });
+    expect(db.updateMany).toHaveBeenCalledWith(endsRuns());
   });
 
-  it('a good reply on a healthy key writes nothing', async () => {
+  it('a good reply on a healthy key changes nothing', async () => {
     db.findFirst.mockResolvedValue(row());
     await recordReply('key-1', { ok: true });
-    expect(db.updateMany).not.toHaveBeenCalled();
+    expect(db.updateMany.mock.calls).toEqual([[endsRuns()]]);
     expect(db.update).not.toHaveBeenCalled();
   });
 
@@ -931,7 +954,7 @@ describe('checkKey and checkAndRecord', () => {
       probe.mockResolvedValue({ ok: true, models: ['m'] });
       chat.mockResolvedValue({ ok: false, reason: 'other', message: 'DeepSeek lists its models, but a chat call to deepseek-v4-flash failed (404). Check the model.' });
       expect(await checkAndRecord(erred(hosted))).toMatchObject({ ok: false, reason: 'stopped' });
-      expect(chat).toHaveBeenCalledWith({ kind: 'deepseek', address: 'https://api.deepseek.com', apiKey: 'sk-secret', model: 'deepseek-v4-flash' });
+      expect(chat).toHaveBeenCalledWith({ kind: 'deepseek', address: 'https://api.deepseek.com', apiKey: 'sk-secret', model: 'deepseek-v4-flash', maxTokens: 500 });
       expect(clear).not.toHaveBeenCalled();
     });
 
@@ -976,17 +999,27 @@ describe('checkKey and checkAndRecord', () => {
       expect(chat).toHaveBeenCalledTimes(1);
     });
 
-    it('a Down key whose model refuses the tiny request comes back only on a reply at a normal size, and is otherwise left as it is', async () => {
+    it('a Down key is asked at a normal reply size, and a model that refuses even that leaves it as it is', async () => {
       probe.mockResolvedValue({ ok: true, models: ['something-else'] });
-      chat.mockResolvedValueOnce(badRequest).mockResolvedValueOnce({ ok: true });
+      chat.mockResolvedValue({ ok: true });
       expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: true });
       expect(chat).toHaveBeenLastCalledWith(expect.objectContaining({ maxTokens: 500 }));
       chat.mockResolvedValue(badRequest);
       expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: false, busy: true, message: badRequest.message });
-      // The second ask can also say what is really wrong with the key
-      chat.mockReset();
-      chat.mockResolvedValueOnce(badRequest).mockResolvedValueOnce({ ok: false, reason: 'credit', message: 'DeepSeek says this key is out of credit.' });
-      expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toMatchObject({ ok: false, reason: 'credit' });
+      chat.mockResolvedValue({ ok: false, reason: 'other', badRequest: true, message: 'refused on the other route' });
+      expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: false, busy: true, message: 'refused on the other route' });
+      // A Working key is still asked the tiny request
+      chat.mockClear();
+      chat.mockResolvedValue({ ok: true });
+      expect(await checkKey(withModel(hosted))).toEqual({ ok: true });
+      expect(chat.mock.calls[0][0]).not.toHaveProperty('maxTokens');
+    });
+
+    it('a Down key with no saved model has its listed models asked at a normal reply size too', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['deepseek-chat'] });
+      chat.mockResolvedValue({ ok: true });
+      expect(await checkKey(downNow({ ...hosted, model: null }, { downReason: 'credit' }))).toMatchObject({ ok: true });
+      expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'deepseek-chat', withTool: true, maxTokens: 500 }));
     });
 
     it('a key whose provider lists its models to anyone (Vercel AI Gateway) is asked to chat on every check', async () => {

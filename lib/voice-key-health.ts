@@ -121,17 +121,22 @@ export async function reportVoiceKeyCall(id: string, part: VoicePart, outcome: V
   if (!key) return null;
   if (outcome.ok) {
     if (part === 'speech' && outcome.botId) await countVoiceReply(id, outcome.botId, now);
+    // What follows is written on the key as it was read: one edited since keeps its own state and runs
+    const asRead = { adapter: key.adapter, apiKeyEncrypted: key.apiKeyEncrypted, endpoint: key.endpoint, region: key.region };
     if (key.downSince) {
       // A Down key is Working again when the job that failed works; a key the provider turned away whole, when any job does
       if (!key.downPart || key.downPart === part) {
         await prisma.voiceProvider.updateMany({
-          where: { ...personal(id), downSince: { not: null } },
+          where: { ...personal(id), ...asRead, downSince: { not: null } },
           data: { downSince: null, downReason: null, downPart: null, ...NO_RUNS, healthCheckedAt: now },
         });
       }
     } else {
+      // A check still out for a refusal of this job was asked about a key that has worked since, so its answer no longer counts. The
+      // check time moves to now, which only puts the next check off
+      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, [refusals(part)]: { gt: 0 } }, data: { healthCheckedAt: now } });
       // Only this job's failures and refusals in a row are over
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0 } });
+      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0 } });
     }
   } else if (!key.downSince && (outcome.status === 402 || outcome.status === 403)) {
     await checkRefusedCall(id, part, key, outcome.status, now);

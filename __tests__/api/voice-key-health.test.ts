@@ -196,6 +196,25 @@ describe('what the bot server reports', () => {
       expect(rows[0].downSince).toBeNull();
     });
 
+    it('leaves a key Working when a call worked and another was refused while its company was asked', async () => {
+      jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
+        await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(2));
+        await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(3));
+        return new Response('{}', { status: 401 });
+      });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));
+      expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 1 });
+    });
+
+    it('lets a late working call of a replaced key end no run of the new one', async () => {
+      const stale = { ...rows[0], apiKeyEncrypted: 'enc-old' };
+      rows[0].refusedSpeech = 4;
+      const findFirst = prisma.voiceProvider.findFirst.bind(prisma.voiceProvider);
+      jest.spyOn(prisma.voiceProvider, 'findFirst').mockImplementationOnce((async () => stale) as never).mockImplementation(findFirst as never);
+      await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(1));
+      expect(rows[0].refusedSpeech).toBe(4);
+    });
+
     it('leaves a replaced key its own check when a late report was read before the change', async () => {
       const fetched = asked(200);
       const stale = { ...rows[0], apiKeyEncrypted: 'enc-old' };
