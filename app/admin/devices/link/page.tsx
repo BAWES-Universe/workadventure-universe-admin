@@ -350,7 +350,7 @@ export default function LinkDevicePage() {
                 <strong>
                   {view.pairing.model}, started {timeAgo(new Date(view.pairing.startedAt))}. Only link it if it is in your hand.
                 </strong>{' '}
-                It will show your name and the Bricks you pick to anyone holding it. It can’t talk to them, change anything or spend money.
+                Anyone holding it sees your name and the Bricks you pick, and can talk to them. That uses your AI and voice allowance, or bills your own keys, and the answers show in your chat. It can’t use Apps, change your Bricks or buy anything.
               </span>
             </div>
           </>
