@@ -16,7 +16,8 @@ WHERE "description" = 'Stage with audience seating and broadcast focus.'
 -- 2. The new maps, for each template that exists. A map already there under the same name is left as it is.
 -- 3. The placeholders these replace leave the list, only in a template that just got new maps: running this again by
 -- hand does not switch off a placeholder that someone has switched back on. The rows stay, so rooms made from them
--- still say which map they started from. A placeholder that a super admin pointed at another map stays listed.
+-- still say which map they started from. A placeholder is one of these four entries on the empty island (the seed's) or
+-- on the outside test map the live list points them at; one pointed at any other map stays listed.
 WITH added AS (
 INSERT INTO "room_template_maps"
   ("id", "template_id", "slug", "name", "description", "map_url", "preview_image_url", "size_label",
@@ -54,6 +55,8 @@ SET "is_active" = false, "updated_at" = now()
 FROM "room_templates" t
 WHERE old."template_id" = t."id"
   AND old."template_id" IN (SELECT "template_id" FROM added)
-  AND old."map_url" = 'https://bawes-universe.github.io/universe-maps/universe-empty.tmj'
+  AND old."map_url" IN (
+    'https://bawes-universe.github.io/universe-maps/universe-empty.tmj',
+    'https://bozbyte.github.io/boz-test/space.tmj')
   AND (t."slug", old."slug") IN (
     ('work-room', 'standard'), ('work-room', 'support-desk'), ('social-room', 'lounge'), ('knowledge-room', 'classroom'));
