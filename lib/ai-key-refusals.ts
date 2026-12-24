@@ -3,11 +3,32 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
 /**
+ * A hold on a Brick's run while something that added to it is still being worked out: a run that is cleared meanwhile is a new one
+ * from then on, and what was added to the old one is not taken from it. Kept in memory, as the runs of five are (lib/ai-key-health.ts).
+ */
+export type RunHold = { botId: string; cleared: boolean };
+const holds = new Set<RunHold>();
+
+export function holdRun(botId: string): RunHold {
+  const hold = { botId, cleared: false };
+  holds.add(hold);
+  return hold;
+}
+
+export const releaseRun = (hold: RunHold) => void holds.delete(hold);
+
+/** Told after the clearing statement, so a report it waited behind is marked too. */
+function runsCleared(botIds: string[]) {
+  for (const hold of holds) if (botIds.includes(hold.botId)) hold.cleared = true;
+}
+
+/**
  * A Brick's refusals are over: a reply worked, or its owner changed its model or its key (the old run says nothing about the new
  * choice), or the Brick is deleted. Takes just that Brick out, from every key, in one statement (`db` is the transaction a delete runs in).
  */
 export async function clearBrickRefusals(botId: string, db: Pick<typeof prisma, '$executeRaw'> = prisma): Promise<void> {
   await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botId}::text WHERE jsonb_exists("refused_bricks", ${botId})`;
+  runsCleared([botId]);
 }
 
 /**
@@ -20,9 +41,11 @@ export async function clearBricksRefusals(botIds: string[], db: Pick<typeof pris
   if (botIds.length === 0) return;
   if (scope.onlyKey) {
     await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botIds}::text[] WHERE "provider_id" = ${scope.onlyKey} AND jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
+    runsCleared(botIds);
     return;
   }
   await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botIds}::text[] WHERE jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
+  runsCleared(botIds);
 }
 
 /**

@@ -65,7 +65,7 @@ type SavedKey = { adapter: string; apiKeyEncrypted: string | null; endpoint: str
  * Marks a Working key Down, once. `part` is the job whose calls failed, null when the provider turned the whole key away.
  * `asRead` limits it to the key as it was asked about: one replaced meanwhile is not marked for the old one.
  */
-async function markDown(id: string, reason: DownReason, part: VoicePart | null, now: Date, asRead: Partial<SavedKey> = {}) {
+async function markDown(id: string, reason: DownReason, part: VoicePart | null, now: Date, asRead: Partial<SavedKey> & { healthCheckedAt?: Date } = {}) {
   await prisma.voiceProvider.updateMany({
     where: { ...personal(id), ...asRead, downSince: null },
     data: { downSince: now, downReason: reason, downPart: part, failedRecognition: 0, failedSpeech: 0, healthCheckedAt: now },
@@ -104,7 +104,8 @@ async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, stat
     where: { ...personal(id), ...asRead, downSince: null, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
     data: { healthCheckedAt: now },
   });
-  if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, asRead);
+  // Only while the check time is still this claim's: a key that went Down and came back since then is left alone
+  if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, { ...asRead, healthCheckedAt: now });
 }
 
 /**

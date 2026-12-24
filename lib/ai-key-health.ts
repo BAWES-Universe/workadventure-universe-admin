@@ -66,7 +66,26 @@ export function countRefused(run: string): boolean {
 }
 
 export const clearRefused = (run: string) => void refusedRuns.delete(run);
-export const forgetRefusedRuns = () => refusedRuns.clear();
+/** An edited key starts its runs again, even one moved back to an address it was on before. */
+export function clearRefusedOfKey(use: 'text' | 'voice', id: string): void {
+  for (const run of refusedRuns.keys()) if (run.startsWith(`${use}:${id}:`)) refusedRuns.delete(run);
+}
+export const forgetRefusedRuns = () => {
+  refusedRuns.clear();
+  turns.clear();
+};
+
+/** Where each key's next check starts among its Bricks' models, when there are more than one check can ask. */
+const turns = new Map<string, number>();
+function inTurn(providerId: string, models: string[]): string[] {
+  const tries = ANSWER_TRIES - 1;
+  if (models.length <= tries) return models;
+  const start = (turns.get(providerId) ?? 0) % models.length;
+  turns.delete(providerId);
+  turns.set(providerId, (start + tries) % models.length);
+  if (turns.size > RUNS_KEPT) turns.delete(turns.keys().next().value as string);
+  return [...models.slice(start), ...models.slice(0, start)];
+}
 
 /** A text key's run: by its address, secret and kind too, so a key that is edited or replaced starts again. */
 const textRun = (key: Pick<KeyRow, 'providerId' | 'apiKeyEncrypted' | 'endpoint' | 'settings'>) => `text:${key.providerId}:${keyConfigOf(key)}`;
@@ -149,11 +168,14 @@ async function tellOwner(key: KeyRow, since: Date, reason: DownReason) {
   }
 }
 
-/** Marks a Working key Down, once: only the call that flips it writes the notice. Returns true if it flipped. */
-export async function markDown(key: KeyRow, reason: DownReason, now = new Date()): Promise<boolean> {
+/**
+ * Marks a Working key Down, once: only the call that flips it writes the notice. Returns true if it flipped. `claimedAt` is the check
+ * time a reply's check was claimed with: a key that went Down and came back, or was checked again, since then is left alone.
+ */
+export async function markDown(key: KeyRow, reason: DownReason, now = new Date(), claimedAt?: Date): Promise<boolean> {
   const flipped = await prisma.botsAiProvider.updateMany({
     // Only the key as it was read (its address, secret and kind): a check or a reply about an address that was edited since says nothing about the new one
-    where: { providerId: key.providerId, ownerId: { not: null }, downSince: null, ...keyConfigWhere(key) },
+    where: { providerId: key.providerId, ownerId: { not: null }, downSince: null, ...keyConfigWhere(key), ...(claimedAt ? { healthCheckedAt: claimedAt } : {}) },
     data: { downSince: now, downReason: reason, failedReplies: 0, healthCheckedAt: now },
   });
   if (flipped.count === 0) return false;
@@ -166,7 +188,7 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
 }
 
-import { clearBricksRefusals, keyConfigOf, keyConfigStillCurrent, keyConfigWhere, replaceCheckModelOfKey } from '@/lib/ai-key-refusals';
+import { clearBricksRefusals, holdRun, keyConfigOf, keyConfigStillCurrent, keyConfigWhere, releaseRun, replaceCheckModelOfKey, type RunHold } from '@/lib/ai-key-refusals';
 export { clearBrickRefusals, clearBricksRefusals } from '@/lib/ai-key-refusals';
 
 /** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
@@ -188,12 +210,15 @@ export function readRefusedBricks(value: unknown): Record<string, number> {
  * meanwhile leaves nothing to count. There is no fixed limit on Bricks: only the owner's own live Bricks can be in the list, and a
  * Brick that is deleted takes its entry out (`clearBrickRefusals`), so it never holds more than the owner has.
  */
-async function noteRefusal(key: KeyRow, botId?: string, model?: string, assignment?: number): Promise<boolean> {
+async function noteRefusal(key: KeyRow, botId?: string, model?: string, assignment?: number): Promise<RunHold | null> {
   // A report that does not say which model the reply went out on cannot be placed on the Brick's current choice, so it never changes the run
-  if (!botId || !key.ownerId || model === undefined) return false;
+  if (!botId || !key.ownerId || model === undefined) return null;
   const ownerId = key.ownerId;
-  return await prisma.$transaction(async (tx) => {
+  let hold: RunHold | null = null;
+  const counted = await prisma.$transaction(async (tx) => {
     if (!(await stillOnThisChoice(tx, key.providerId, ownerId, botId, model, assignment))) return false;
+    // Held before the count is written: whatever clears the run from here on is seen
+    hold = holdRun(botId);
     // Only while the key is still Working, decided in this statement (the key's row is held): a key marked Down between the read that began this
     // report and now hides its runs until it recovers, so nothing is written to them meanwhile
     const written = await tx.$executeRaw`
@@ -201,11 +226,20 @@ async function noteRefusal(key: KeyRow, botId?: string, model?: string, assignme
       SET "refused_bricks" = jsonb_set("refused_bricks", ARRAY[${botId}]::text[], to_jsonb(COALESCE(("refused_bricks" ->> ${botId})::int, 0) + 1))
       WHERE "provider_id" = ${key.providerId} AND "owner_id" IS NOT NULL AND "down_since" IS NULL`;
     return written > 0;
+  }).catch((error: unknown) => {
+    if (hold) releaseRun(hold);
+    throw error;
   });
+  if (counted) return hold;
+  if (hold) releaseRun(hold);
+  return null;
 }
 
 /** Takes one refusal back from a Brick's run, when the check it asked for found that the key itself is Down: that was no word on the request. */
-async function takeBackRefusal(providerId: string, botId: string): Promise<void> {
+async function takeBackRefusal(providerId: string, hold: RunHold): Promise<void> {
+  // The run it was added to is gone: what is there now is a newer one
+  if (hold.cleared) return;
+  const botId = hold.botId;
   await prisma.$executeRaw`
     UPDATE "bots_ai_providers"
     SET "refused_bricks" = CASE WHEN COALESCE(("refused_bricks" ->> ${botId})::int, 0) > 1
@@ -262,7 +296,8 @@ export type KeyCheck =
  * not on the list is asked too (a list can miss an alias that chat accepts, so the chat reply decides, not the list).
  * A model list can answer while chat does not (the model was removed, the credit ran out).
  *
- * A Down key saved with no check model is asked on the models its provider lists, and comes back only when one replies.
+ * A Down key saved with no check model is asked on its owner's Bricks' models and the ones its provider lists, and comes back
+ * only when one replies.
  *
  * Since #575 the saved model is only the key's check model: bots pick their own. When the provider no longer has it but
  * lists others, one of those (its suggested model, else the first) becomes the check model and is asked instead, so a key
@@ -289,8 +324,9 @@ export async function checkKey(key: KeyRow, { askChat = false }: { askChat?: boo
     const listed = models.ok ? models.models.filter((model) => known?.[model]?.tools !== false) : [];
     // Its owner's Bricks may be on a model that is not among the few listed ones that get asked, so theirs go first
     const own = (await ownBrickModels(key, info.kind)).filter((model) => known?.[model]?.tools !== false);
-    // ...but never all the tries: one is left for the list, the provider's suggested model first
-    const first = own.slice(0, ANSWER_TRIES - 1);
+    // ...but never all the tries: one is left for the list, the provider's suggested model first. With more than that, each check
+    // starts where the last one stopped, so every one is asked in turn
+    const first = inTurn(key.providerId, own).slice(0, ANSWER_TRIES - 1);
     const spare = info.suggestedModel && listed.includes(info.suggestedModel) ? [info.suggestedModel] : [];
     const facts = { ...known };
     for (const model of first.length > 0 ? [...first, ...spare] : []) facts[model] = { ...facts[model], tools: true };
@@ -328,7 +364,6 @@ async function ownBrickModels(key: KeyRow, kind: string): Promise<string[]> {
     select: { aiModel: true },
     distinct: ['aiModel'],
     orderBy: { aiModel: 'asc' },
-    take: ANSWER_TRIES,
   });
   return bricks.flatMap((brick) => (brick.aiModel ? [cleanModelId(brick.aiModel, kind)] : []));
 }
@@ -360,8 +395,9 @@ const KEY_SELECT = {
  * `afterReply`: a reply asked for the check, so a reply is asked for, and the key goes Down only when the provider says it is
  * rejected, out of credit or without its model. One unanswered check is not enough, as one unanswered reply is not.
  * Only a key that was Down when it was read is brought back: one that went Down while the check ran stays Down for the next due check.
+ * `claimedAt` (a reply's check): see `markDown`.
  */
-export async function checkAndRecord(key: KeyRow, { afterReply = false }: { afterReply?: boolean } = {}): Promise<KeyCheck> {
+export async function checkAndRecord(key: KeyRow, { afterReply = false, claimedAt }: { afterReply?: boolean; claimedAt?: Date } = {}): Promise<KeyCheck> {
   const result = await checkKey(key, { askChat: afterReply });
   // Every write below is on the key as it was checked (its address, secret and kind): an edit that lands meanwhile is never marked Down or Working for what the OLD address said
   const asChecked = { providerId: key.providerId, ...keyConfigWhere(key) };
@@ -377,10 +413,10 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false }: { afte
     if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
     if (key.downSince) await markWorking(key);
     await prisma.botsAiProvider.updateMany({ where: asChecked, data: { healthCheckedAt: new Date() } });
-  } else if (!(await markDown(key, result.reason))) {
+  } else if (!(await markDown(key, result.reason, new Date(), claimedAt))) {
     // Already Down: a plainer "stopped" never replaces a better explanation, but a rejection, no credit or a missing model does.
     await prisma.botsAiProvider.updateMany({
-      where: asChecked,
+      where: { ...asChecked, ...(claimedAt ? { downSince: { not: null } } : {}) },
       data: result.reason === 'stopped' || result.reason === 'errors' ? { healthCheckedAt: new Date() } : { healthCheckedAt: new Date(), downReason: result.reason },
     });
   }
@@ -428,7 +464,7 @@ async function checkAfterReply(key: KeyRow, now = new Date()): Promise<KeyCheck 
     },
     data: { healthCheckedAt: now },
   });
-  return claimed.count > 0 ? await checkAndRecord(key, { afterReply: true }) : null;
+  return claimed.count > 0 ? await checkAndRecord(key, { afterReply: true, claimedAt: now }) : null;
 }
 
 /**
@@ -475,21 +511,28 @@ export async function recordReply(
   if (outcome.status === 402 || outcome.status === 403) {
     // What this reply adds to a run is added before the check is waited for, so a reply that works meanwhile clears it with the rest
     // A 403 is also that Brick's request turned down (written only while the key is Working)
-    let noted = false;
+    let noted: RunHold | null = null;
     if (outcome.status === 403) noted = await noteRefusal(key, botId, model, assignment);
     // A key low on credit can pass the short check while its real replies keep getting a 402
     else if (countRefused(textRun(key))) {
       await markDown(key, 'credit');
       return;
     }
-    const check = await checkAfterReply(key);
-    if (noted && botId && check && !check.ok) await takeBackRefusal(providerId, botId);
+    try {
+      const check = await checkAfterReply(key);
+      if (noted && check && !check.ok) await takeBackRefusal(providerId, noted);
+    } finally {
+      if (noted) releaseRun(noted);
+    }
     return;
   }
   const verdict = judgeFailedReply(outcome.status, outcome.rejected === true);
   if (!verdict.counts) {
     // Counted for nothing toward Down (the key is not the problem), but a run of them is what the owner is told about
-    if (!outcome.rejected && isModelRefusal(outcome.status)) await noteRefusal(key, botId, model, assignment);
+    if (!outcome.rejected && isModelRefusal(outcome.status)) {
+      const hold = await noteRefusal(key, botId, model, assignment);
+      if (hold) releaseRun(hold);
+    }
     return;
   }
   if (verdict.down) {

@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
-import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, forgetRefusedRuns, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
+import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, forgetRefusedRuns, clearRefusedOfKey, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
@@ -543,6 +543,41 @@ describe('recordReply', () => {
       if (writes === 2) expect((raw.mock.calls[1][0] as string[]).join('?')).toContain('"down_since" IS NOT NULL');
     });
 
+    it('takes nothing from a newer run when the Brick’s run was cleared while the key was checked', async () => {
+      const raw = prisma.$executeRaw as unknown as jest.Mock;
+      raw.mockReset().mockResolvedValue(1);
+      const query = jest.fn(async (strings: string[]) => (strings.join('?').includes('FROM "bots_ai_providers"') ? [{ model: 'deepseek-chat' }] : [{ ai_provider_ref: 'key-1', ai_model: null }]));
+      (prisma.$transaction as jest.Mock).mockReset().mockImplementation(async (work: (tx: unknown) => unknown) => work({ $queryRaw: query, $executeRaw: raw }));
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockImplementation(async () => {
+        await clearBrickRefusals('bot-1');
+        return { ok: false, reason: 'rejected', status: 403, message: 'no' };
+      });
+      await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
+      // The count and the clear, and nothing taken back
+      expect(raw).toHaveBeenCalledTimes(2);
+      expect(raw.mock.calls.filter(([strings]) => (strings as string[]).join('?').includes('"down_since" IS NOT NULL'))).toHaveLength(0);
+    });
+
+    it('takes a key Down from a reply’s check only while the check time is still that check’s own', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue({ ok: false, reason: 'rejected', message: 'no' });
+      await recordReply('key-1', forbidden);
+      const claimedAt = db.updateMany.mock.calls[0][0].data.healthCheckedAt;
+      expect(downWrites()[0][0].where.healthCheckedAt).toBe(claimedAt);
+    });
+
+    it('starts the run of five again once the key is edited', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await recordReply('key-1', { ok: false, status: 402 });
+      clearRefusedOfKey('text', 'key-1');
+      await recordReply('key-1', { ok: false, status: 402 });
+      expect(downWrites()).toHaveLength(0);
+    });
+
     it('counts a 403 the check passed as that Brick’s request turned down', async () => {
       const raw = prisma.$executeRaw as unknown as jest.Mock;
       raw.mockReset().mockResolvedValue(1);
@@ -1057,6 +1092,17 @@ describe('checkKey and checkAndRecord', () => {
       expect(asked.slice(0, 3)).toEqual(['m1', 'm2', 'm3']);
       expect(asked).toHaveLength(4);
       expect(['a', 'b', 'deepseek-v4-flash']).toContain(asked[3]);
+    });
+
+    it('asks every model its owner’s Bricks name over a few checks when they are more than one check can ask', async () => {
+      probe.mockResolvedValue({ ok: true, models: [], facts: {} });
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue(['m1', 'm2', 'm3', 'm4', 'm5'].map((aiModel) => ({ aiModel })));
+      chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
+      await checkKey(downNow(hosted));
+      expect(chat.mock.calls.map(([call]) => call.model).slice(0, 3)).toEqual(['m1', 'm2', 'm3']);
+      chat.mockClear();
+      await checkKey(downNow(hosted));
+      expect(chat.mock.calls.map(([call]) => call.model).slice(0, 3)).toEqual(['m4', 'm5', 'm1']);
     });
 
     it.each([

@@ -174,6 +174,17 @@ describe('what the bot server reports', () => {
       expect(rows[0].downSince).toBeNull();
     });
 
+    it('leaves a key Working that went Down and came back while its company was asked', async () => {
+      jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
+        await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 401 }, at(2));
+        expect(rows[0].downSince).toEqual(at(2));
+        await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(3));
+        return new Response('{}', { status: 401 });
+      });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1));
+      expect(rows[0]).toMatchObject({ downSince: null, downReason: null });
+    });
+
     it('does not put a refusal back into the run when the job works while its company is asked', async () => {
       jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
         await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(0));

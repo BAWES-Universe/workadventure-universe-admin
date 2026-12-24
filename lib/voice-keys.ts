@@ -11,6 +11,7 @@ import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits } from '@/lib/voice-limits';
 import { checkVoiceKeyLimits, readVoiceKeyLimits, savedVoiceKeyLimits, VOICE_KEY_LIMIT_NAMES, type VoiceKeyLimitValues } from '@/lib/voice-limit-values';
 import { healthOf, askForVoiceKeyTry, type VoiceKeyHealth } from '@/lib/voice-key-health';
+import { clearRefusedOfKey } from '@/lib/ai-key-health';
 import { loadVoiceKeyLists } from '@/lib/voice-key-check';
 import { OWN_SPEECH_ENTRY, OWN_SPEECH_LABEL, OWN_SPEECH_NAME, checkOwnSpeechEndpoint, isOwnSpeechAdapter, loadOwnSpeechServer, ownSpeechEndpoint, ownSpeechKey, type OwnSpeechStep } from '@/lib/voice-own-server';
 
@@ -503,6 +504,8 @@ export async function updateVoiceKey(ownerId: string, id: string, input: z.infer
       }
     }
   });
+  // A new secret or address starts the runs of refused calls again
+  if (input.apiKey !== undefined || endpoint !== undefined) clearRefusedOfKey('voice', id);
   const row = await owned(id, ownerId);
   if (!row) throw new VoiceKeyRefused('Key not found', 404);
   return summary(row, ownerId);

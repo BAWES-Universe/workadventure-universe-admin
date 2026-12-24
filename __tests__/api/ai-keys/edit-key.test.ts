@@ -9,7 +9,7 @@ import { PATCH } from '@/app/api/me/ai-keys/[id]/route';
 import { POST as listModels } from '@/app/api/me/ai-keys/[id]/models/route';
 import { editSavedKey, listModelsForSavedKey } from '@/lib/ai-key-edit';
 import { probeChat, probeModels, allowKeyAttempt } from '@/lib/ai-key-models';
-import { markWorking } from '@/lib/ai-key-health';
+import { markWorking, clearRefusedOfKey } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => {
   const prisma: Record<string, unknown> = { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() }, bot: { updateMany: jest.fn(), findMany: jest.fn() }, $executeRaw: jest.fn(), aiKeyLend: { findMany: jest.fn() }, $queryRaw: jest.fn() };
@@ -19,7 +19,7 @@ jest.mock('@/lib/db', () => {
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn((value: string) => value.replace('enc:', '')) }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
-jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), markWorking: jest.fn() }));
+jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), markWorking: jest.fn(), clearRefusedOfKey: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({
   ...jest.requireActual('@/lib/ai-key-models'),
   probeModels: jest.fn(),
@@ -83,6 +83,8 @@ describe('editSavedKey', () => {
   it('moves a key to its new address on the SAME row, and never touches lends or bots', async () => {
     const result = await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com/v1' });
     expect(result).toEqual({ ok: true, model: 'qwen3-8b', endpoint: 'https://new.trycloudflare.com' });
+    // Its run of refused replies starts again with the edit
+    expect(clearRefusedOfKey).toHaveBeenCalledWith('text', 'key-1');
     expect(probeModels).toHaveBeenCalledWith(expect.objectContaining({ kind: 'lmstudio', address: 'https://new.trycloudflare.com/v1' }));
     expect(probeChat).toHaveBeenCalledWith(expect.objectContaining({ address: 'https://new.trycloudflare.com/v1', model: 'qwen3-8b' }));
     expect(db.botsAiProvider.updateMany).toHaveBeenCalledTimes(1);

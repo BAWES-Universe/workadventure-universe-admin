@@ -249,6 +249,12 @@ describe('POST /api/me/ai-keys/:id/check (Check now)', () => {
     expect(await (await run()).json()).toEqual({ status: 'down', message: 'My LM Studio went down while it was being checked. Check it again.' });
   });
 
+  it('says not found when the key was removed while a passing check ran', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValueOnce(ownKey).mockResolvedValueOnce(null);
+    (checkAndRecord as jest.Mock).mockResolvedValue({ ok: true });
+    expect((await run()).status).toBe(404);
+  });
+
   it('says down, with the reason in plain words, when it fails', async () => {
     db.botsAiProvider.findFirst.mockResolvedValue(ownKey);
     (checkAndRecord as jest.Mock).mockResolvedValue({ ok: false, reason: 'stopped', message: 'It didn’t answer. Is the server running and the tunnel up?' });

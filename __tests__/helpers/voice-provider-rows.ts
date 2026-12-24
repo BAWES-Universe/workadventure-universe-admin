@@ -14,6 +14,7 @@ const is = (value: unknown, test: unknown): boolean => {
     if ('gt' in t) return (value as number) > (t.gt as number);
     if ('lt' in t) return value !== null && value !== undefined && (value as Date).getTime() < (t.lt as Date).getTime();
   }
+  if (test instanceof Date) return value instanceof Date && value.getTime() === test.getTime();
   return (value ?? null) === test;
 };
 
