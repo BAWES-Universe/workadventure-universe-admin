@@ -40,6 +40,8 @@ beforeEach(() => {
   notice.mockResolvedValue(true);
   // No Brick of the owner's is on the key, unless a test says so
   (prisma.bot.findMany as jest.Mock).mockReset().mockResolvedValue([]);
+  // The Brick a report names is its key owner's own, so it may be served on the key
+  (prisma.bot.findUnique as jest.Mock).mockReset().mockResolvedValue({ id: 'bot-1', createdById: 'owner', roomId: null, ownerId: 'owner', deletedAt: null });
 });
 
 describe('markDown', () => {
@@ -605,6 +607,18 @@ describe('recordReply', () => {
       await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
       // The one write is the count going up: nothing takes it back
       expect(raw).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['is not there', null],
+      ['was deleted', { id: 'bot-1', createdById: 'owner', roomId: null, ownerId: 'owner', deletedAt: new Date() }],
+      ['may not run on the key', { id: 'bot-1', createdById: 'other', roomId: null, ownerId: 'other', deletedAt: null }],
+    ])('spends no check on the key for a Brick that %s', async (_name, bot) => {
+      (prisma.bot.findUnique as jest.Mock).mockResolvedValue(bot);
+      db.findFirst.mockResolvedValue(withModel());
+      await recordReply('key-1', { ok: false, status: 403 }, 'bot-1');
+      expect(probe).not.toHaveBeenCalled();
+      expect(db.updateMany).not.toHaveBeenCalled();
     });
 
     it('writes nothing more when newer state overtook the check before it ended', async () => {

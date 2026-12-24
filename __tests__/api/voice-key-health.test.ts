@@ -7,6 +7,7 @@ import { NextRequest } from 'next/server';
 import { POST as report } from '@/app/api/voice/providers/[id]/health/route';
 import { POST as check } from '@/app/api/me/voice-keys/[id]/check/route';
 import { getSessionUser } from '@/lib/auth-session';
+import { effectiveBotVoice } from '@/lib/bot-voice';
 import { prisma } from '@/lib/db';
 import { startOfMonth } from '@/lib/ai-keys';
 import { claimVoiceKeyTry, reportVoiceKeyCall } from '@/lib/voice-key-health';
@@ -17,6 +18,7 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: () => 'sk-voice', encryptApiKey: (value: string) => value }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: {} }));
+jest.mock('@/lib/bot-voice', () => ({ ...jest.requireActual('@/lib/bot-voice'), effectiveBotVoice: jest.fn() }));
 jest.mock('@/lib/voice-keys', () => ({
   ...jest.requireActual('@/lib/voice-keys'),
   voiceKeyCompanies: async () => [],
@@ -58,7 +60,9 @@ const row = (changes: ProviderRow = {}): ProviderRow => ({
 
 const asGame = { Authorization: 'Bearer service-secret' };
 /** What the bot server reports for a call: speaking, unless a test says otherwise. */
-const call = (outcome: Record<string, unknown>, part: 'speech' | 'recognition' = 'speech', id = 'k1') => send(report, { part, ...outcome }, asGame, id);
+const call = (outcome: Record<string, unknown>, part: 'speech' | 'recognition' = 'speech', id = 'k1') => send(report, { part, ...(outcome.ok === false ? { botId: 'b1' } : {}), ...outcome }, asGame, id);
+/** The bot a failed report names speaks with the key `id` for both jobs, unless a test says otherwise. */
+const speaksWithKey = (id: string, speaks = true) => (effectiveBotVoice as jest.Mock).mockResolvedValue({ speaks, profile: { recognition: { providerId: id }, speech: { providerId: id } } });
 const send = (route: typeof report | typeof check, body?: unknown, headers: Record<string, string> = asGame, id = 'k1') =>
   route(new NextRequest('http://localhost:3333/api/x', { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }), {
     params: Promise.resolve({ id }),
@@ -71,6 +75,7 @@ beforeEach(() => {
   rows = [row(), row({ id: 'server', ownerId: null })];
   usage = new Map();
   usageUpsert.mockClear();
+  speaksWithKey('k1');
   const table = voiceProviderTable(() => rows);
   Object.assign(prisma, {
     voiceProvider: { ...table, findMany: async ({ where }: { where: { ownerId: string } }) => rows.filter((r) => r.ownerId === where.ownerId) },
@@ -117,6 +122,18 @@ describe('what the bot server reports', () => {
 
   describe('a 402 or 403, which may be about the words of one call', () => {
     const asked = (status: number) => jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('{}', { status }));
+    it('has the company asked only for a bot that is named and speaks with the key', async () => {
+      const fetched = asked(401);
+      await call({ ok: false, status: 403, botId: undefined });
+      speaksWithKey('another');
+      await call({ ok: false, status: 403 });
+      speaksWithKey('k1', false);
+      await call({ ok: false, status: 403 });
+      expect(fetched).not.toHaveBeenCalled();
+      // The refusals are counted all the same
+      expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 3 });
+    });
+
     it('leaves the key Working, and counts nothing, when its company still takes the key', async () => {
       const fetched = asked(200);
       expect(await (await call({ ok: false, status: 403, rejected: true })).json()).toMatchObject({ status: 'working' });

@@ -3,6 +3,8 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { reportVoiceKeyCall } from '@/lib/voice-key-health';
+import { effectiveBotVoice } from '@/lib/bot-voice';
+import { BotSettingsError } from '@/lib/bot-access-settings';
 
 export const runtime = 'nodejs';
 
@@ -12,6 +14,18 @@ const outcomeSchema = z.union([
   z.object({ part, ok: z.literal(true), botId: botId.optional() }).strict(),
   z.object({ part, ok: z.literal(false), status: z.number().int().min(100).max(599).optional(), rejected: z.boolean().optional(), botId: botId.optional() }).strict(),
 ]);
+
+/** Whether the named bot speaks with this key now, the rule the key is served by. No bot named, or one that isn't there, does not. */
+async function speaksWith(botId: string | undefined, providerId: string): Promise<boolean> {
+  if (!botId) return false;
+  try {
+    const voice = await effectiveBotVoice(botId, { ignoreKeyHealth: true });
+    return voice.speaks && !!voice.profile && [voice.profile.recognition.providerId, voice.profile.speech.providerId].includes(providerId);
+  } catch (error) {
+    if (error instanceof BotSettingsError) return false;
+    throw error;
+  }
+}
 
 /**
  * POST /api/voice/providers/:id/health { part, ok: true, botId? } | { part, ok: false, status?, rejected?, botId? }
@@ -24,7 +38,7 @@ const outcomeSchema = z.union([
  *
  * `botId` (optional, on a call that worked) names the bot it was for: a speaking call that worked and names a bot is one voice reply
  * counted for that key, bot and month ("This month" on the AI keys page). A report without it works as before and counts nothing.
- * The bot server names the bot on a failed call too; it changes nothing.
+ * The bot server names the bot on a failed call too. A 402 or 403 has the company asked about the key only when that bot speaks with it now.
  *
  * Auth: service token only.
  */
@@ -33,7 +47,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     requireServiceToken(request);
     const parsed = outcomeSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return NextResponse.json({ error: 'Send { part, ok: true, botId? } or { part, ok: false, status?, rejected?, botId? }' }, { status: 400 });
-    const health = await reportVoiceKeyCall((await params).id, parsed.data.part, parsed.data);
+    const { id } = await params;
+    const health = await reportVoiceKeyCall(id, parsed.data.part, parsed.data, new Date(), () => speaksWith(parsed.data.botId, id));
     if (!health) return NextResponse.json({ error: 'Provider not found' }, { status: 404 });
     return NextResponse.json(health, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {

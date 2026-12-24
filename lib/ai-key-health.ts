@@ -167,6 +167,7 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
   await clearNotices(ownerId, KIND_NOTICE, noticePrefix(providerId));
 }
 
+import { checkKeyForBot } from '@/lib/ai-key-pay';
 import { clearBricksRefusals, keyConfigStillCurrent, keyConfigWhere, replaceCheckModelOfKey, runNameOf } from '@/lib/ai-key-refusals';
 export { clearBrickRefusals, clearBricksRefusals } from '@/lib/ai-key-refusals';
 
@@ -458,6 +459,13 @@ async function countRefusedReply(key: KeyRow): Promise<number> {
   return bumped?.refusedInARow ?? 0;
 }
 
+/** Whether this Brick may be served on this key now, by the rule its credentials go by. */
+async function mayRunOn(key: Pick<KeyRow, 'providerId' | 'ownerId'>, botId: string): Promise<boolean> {
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true } });
+  if (!bot || bot.deletedAt) return false;
+  return (await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot })).ok;
+}
+
 /**
  * A reply on a personal key worked or failed (the bot server tells us, by bot id, only for replies it really sent
  * through the key). A success clears a run of failures; two failures in a row, or a rejection, mark the key Down (a 402 or 403 only
@@ -513,6 +521,8 @@ export async function recordReply(
       await markDown(key, 'credit', new Date(), { refusedInARow: { gte: REFUSED_IN_A_ROW_TO_DOWN } });
       return;
     }
+    // A check spends a call on the owner's key, so it is made only for a Brick that may be served on that key now
+    if (botId && !(await mayRunOn(key, botId))) return;
     const check = await checkAfterReply(key);
     // Only a check that says the key itself is Down: one that could not tell leaves the Brick's run as it is
     if (noted && botId && check && !check.ok && !('busy' in check) && check.reason !== 'stopped') await takeBackRefusal(providerId, botId, noted);
