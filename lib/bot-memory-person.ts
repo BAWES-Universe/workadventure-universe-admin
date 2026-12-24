@@ -129,14 +129,15 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
     // purge that begins now waits for this write and deletes it. null: purged, nothing was written.
     if (await purgedUnderLock(tx, botId)) return null;
     await lockPeople(tx, botId, [userUuid]);
-    if (since && (await overtaken(tx, botId, userUuid, since))) return false;
     // A whole Forget already waiting, of this person or of everyone, asked for since this save was checked. One this save asks for itself just below is not it
     const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
+    // After the look above: a report takes the Forget away and notes it in one go, so one of the two looks sees it
+    if (since && (await overtaken(tx, botId, userUuid, since))) return false;
     await setApartFormer(tx, botId, userUuid);
     // The account this save is for may have lost the address since it was checked: whoever has it now keeps their row, and the bot
     // server drops the copy it holds, or its next save would be taken for theirs. false: not written.
     if (typeof named === 'string' && named !== '' && !(await mayNameAccount(named, userUuid, tx))) {
-      await turnAway(tx, botId, userUuid, named);
+      await turnAway(tx, botId, userUuid, named, waiting !== null);
       return false;
     }
     if (waiting) return false;
@@ -496,9 +497,9 @@ async function queueWholeForget(tx: MemoryTx, botId: string, userUuid: string): 
  * save would replace what is saved for whoever has the address now: that row is kept as their history first, where it is
  * known whose it is.
  */
-async function turnAway(tx: MemoryTx, botId: string, userUuid: string, former: string): Promise<void> {
+async function turnAway(tx: MemoryTx, botId: string, userUuid: string, former: string, waiting: boolean): Promise<void> {
   await keepAsHistory(tx, botId, userUuid, former);
-  await queueWholeForget(tx, botId, userUuid);
+  if (!waiting) await queueWholeForget(tx, botId, userUuid);
 }
 
 /** The ids a former account's row was moved off: each has its whole Forget waiting now. */
@@ -539,7 +540,9 @@ export async function forgetFormerHolders(botId: string, saves: { userId?: unkno
       // Under the lock: a row another save set aside meanwhile has had its Forget, and asks for no second one
       await setApartFormer(tx, botId, userUuid);
       // Not for a save the bot server has answered since: it dropped that copy, and what it holds now is the new holder's
-      if (namesFormer && !(since && (await overtaken(tx, botId, userUuid, since)))) await turnAway(tx, botId, userUuid, userId as string);
+      if (!namesFormer) return;
+      const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
+      if (!(since && (await overtaken(tx, botId, userUuid, since)))) await turnAway(tx, botId, userUuid, userId as string, waiting !== null);
     });
   }
 }

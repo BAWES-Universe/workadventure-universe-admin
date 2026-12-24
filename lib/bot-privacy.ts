@@ -197,8 +197,9 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
   // Together: were the email one gone and its twin left, the same report sent again could no longer tell that they were one
   return prisma.$transaction(
     async (tx) => {
-      // A Brick's purge takes its Forgets and their notes: after one that committed first, nothing is left to note
-      if (await purgedUnderLock(tx, botId)) return 0;
+      // A Brick's purge takes its notes too: after one that committed first nothing is noted, so none stays behind. A Forget
+      // pressed while the purge ran can still be here, and is removed like any other
+      const purged = await purgedUnderLock(tx, botId);
       let removed = 0;
       const reported = new Set(ids);
       const now = new Date();
@@ -208,7 +209,7 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
         const told = (await tx.botMemoryForget.findMany({ where: { botId, id: { in: part } }, select: { userUuid: true, createdAt: true } })) ?? [];
         const { count } = await tx.botMemoryForget.deleteMany({ where: { botId, id: { in: part } } });
         removed += count;
-        if (told.length > 0) await tx.botMemoryForgetDone.createMany({ data: told.map(({ userUuid }) => ({ botId, userUuid: userUuid === null ? null : storedPlayerId(userUuid), doneAt: now })) });
+        if (told.length > 0 && !purged) await tx.botMemoryForgetDone.createMany({ data: told.map(({ userUuid }) => ({ botId, userUuid: userUuid === null ? null : storedPlayerId(userUuid), doneAt: now })) });
         const twins = told.flatMap(({ userUuid, createdAt }) => (userUuid && isEmailId(userUuid) ? [{ userUuid: storedPlayerId(userUuid), createdAt: { lte: createdAt } }] : []));
         if (twins.length === 0) continue;
         // A twin that was reported too, and would have gone with a later part, is counted here: by what this delete took, as
