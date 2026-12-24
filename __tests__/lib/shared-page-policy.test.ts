@@ -9,7 +9,7 @@ describe('the policy of the shared page', () => {
   it('is never framed, and its frames are its own or the address the files are served from', () => {
     const policy = sharedPagePolicy('https://files.example/artifacts/');
     expect(sourcesOf(policy, 'frame-ancestors')).toEqual(["'none'"]);
-    expect(sourcesOf(policy, 'frame-src')).toEqual(["'self'", 'https://files.example', 'mailto:', 'tel:', 'sms:', 'whatsapp:']);
+    expect(sourcesOf(policy, 'frame-src')).toEqual(["'self'", 'https://files.example', 'blob:', 'mailto:', 'tel:', 'sms:', 'whatsapp:']);
   });
 
   it('allows the address a public Page is served from, as the storage gives it', () => {
@@ -22,8 +22,8 @@ describe('the policy of the shared page', () => {
   });
 
   it('keeps to its own frames when no address is given or the address is not one', () => {
-    expect(sourcesOf(sharedPagePolicy(''), 'frame-src')).toEqual(["'self'", 'mailto:', 'tel:', 'sms:', 'whatsapp:']);
-    expect(sourcesOf(sharedPagePolicy('not a url'), 'frame-src')).toEqual(["'self'", 'mailto:', 'tel:', 'sms:', 'whatsapp:']);
+    expect(sourcesOf(sharedPagePolicy(''), 'frame-src')).toEqual(["'self'", 'blob:', 'mailto:', 'tel:', 'sms:', 'whatsapp:']);
+    expect(sourcesOf(sharedPagePolicy('not a url'), 'frame-src')).toEqual(["'self'", 'blob:', 'mailto:', 'tel:', 'sms:', 'whatsapp:']);
   });
 
   it('is put on a shared page when the request comes in, from the address the running server has', () => {

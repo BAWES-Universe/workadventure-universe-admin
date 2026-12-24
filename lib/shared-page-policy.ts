@@ -14,7 +14,8 @@ export function sharedPagePolicy(artifactsPublicUrl: string | undefined = proces
   } catch {
     origin = undefined;
   }
-  return `frame-ancestors 'none'; frame-src ${["'self'", origin].filter(Boolean).join(' ')} ${APPS};`;
+  // `blob:` is what a page made itself: it keeps the page's own lock
+  return `frame-ancestors 'none'; frame-src ${["'self'", origin].filter(Boolean).join(' ')} blob: ${APPS};`;
 }
 
 /** Text that is safe inside a quoted value. */
@@ -24,8 +25,8 @@ const quoted = (text: string): string => text.replace(/&/g, '&amp;').replace(/"/
 export const ARTIFACT_LEFT = 'universe-artifact-left';
 
 /**
- * Hands `report` the address the browser stopped an artifact's frame from going to. A frame some browser extension put
- * on the page is not the artifact leaving.
+ * Hands `report` the address the browser stopped an artifact's frame from going to. Every stop counts, one for a frame a
+ * browser extension put there included: a script can give itself an extension's name, so the name cannot be believed.
  */
 const onStopped = (report: string): string =>
   `addEventListener("securitypolicyviolation",function(event){` +

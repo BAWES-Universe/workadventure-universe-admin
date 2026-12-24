@@ -177,12 +177,9 @@ inBrowser('a page that tries to go to another website', () => {
       await shown.getByRole('link', { name: 'Mail' }).click();
       await tab.waitForTimeout(500);
       expect(await tab.getByTestId('artifactLeft').count()).toBe(0);
-      // The shared page's own header holds no `blob:`, as before
-      if (where === '/held') {
-        await shown.getByRole('button', { name: 'Make' }).click();
-        await shown.getByText('Made here').waitFor();
-        expect(asked).toBe(0);
-      }
+      await shown.getByRole('button', { name: 'Make' }).click();
+      await shown.getByText('Made here').waitFor();
+      expect(asked).toBe(0);
       await tab.context().close();
     }, 30_000);
 

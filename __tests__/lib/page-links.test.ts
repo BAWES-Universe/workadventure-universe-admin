@@ -1,12 +1,13 @@
 import { withLinkOpener, withoutLinkOpener } from '@/lib/page-links';
 import { artifactFiles } from '@/lib/artifact-storage';
-import { storePagesAgain } from '@/lib/page-links-backfill';
+import { bucketPages, storePagesAgain } from '@/lib/page-links-backfill';
 
 const send = jest.fn();
 jest.mock('@aws-sdk/client-s3', () => ({
   S3Client: jest.fn(() => ({ send: (command: unknown) => send(command) })),
-  PutObjectCommand: jest.fn((input: unknown) => ({ input })),
-  GetObjectCommand: jest.fn((input: unknown) => ({ input })),
+  PutObjectCommand: jest.fn((input: object) => ({ kind: 'put', input })),
+  GetObjectCommand: jest.fn((input: object) => ({ kind: 'get', input })),
+  DeleteObjectCommand: jest.fn((input: object) => ({ kind: 'delete', input })),
 }));
 
 beforeAll(() => {
@@ -76,25 +77,86 @@ describe('the script that opens a page’s links in a new tab', () => {
 });
 
 describe('storing older pages again', () => {
-  const rows = [{ id: 'a', fileKey: 'a/1/index.html' }, { id: 'b', fileKey: 'b/1/index.html' }];
-  const db = () => ({ artifactVersion: { findMany: jest.fn().mockResolvedValueOnce(rows).mockResolvedValue([]) } });
-  const files = () => ({ get: jest.fn().mockResolvedValue(PAGE), put: jest.fn().mockResolvedValue(undefined) });
+  type Command = { kind: 'put' | 'get' | 'delete'; input: { Key: string; Body?: string; IfMatch?: string; ContentType?: string; CacheControl?: string } };
+  const files = new Map<string, { text: string; mark: string }>();
+  let writes = 0;
 
-  it('only counts unless told to write', async () => {
-    const stored = files();
-    expect(await storePagesAgain(db() as never, stored, false)).toEqual({ pages: 2, failed: 0 });
-    expect(stored.put).not.toHaveBeenCalled();
+  /** A bucket that honours `IfMatch` as S3 and R2 do, unless told not to. */
+  function bucket({ honoursCondition = true, afterRead = () => {} }: { honoursCondition?: boolean; afterRead?: (key: string) => void } = {}) {
+    send.mockImplementation(async ({ kind, input }: Command) => {
+      const held = files.get(input.Key);
+      if (kind === 'delete') {
+        files.delete(input.Key);
+        return {};
+      }
+      if (kind === 'get') {
+        if (!held) throw Object.assign(new Error('NoSuchKey'), { $metadata: { httpStatusCode: 404 } });
+        afterRead(input.Key);
+        return { ETag: held.mark, Body: { transformToString: async () => held.text } };
+      }
+      if (honoursCondition && input.IfMatch !== undefined && held?.mark !== input.IfMatch) {
+        throw Object.assign(new Error('refused'), { $metadata: { httpStatusCode: held ? 412 : 404 } });
+      }
+      files.set(input.Key, { text: input.Body as string, mark: `"${++writes}"` });
+      return {};
+    });
+  }
+  const holds = (key: string, text: string) => files.set(key, { text, mark: `"${++writes}"` });
+  const rows = ['a', 'b', 'c'].map((id) => ({ id, fileKey: `${id}/1/index.html` }));
+  const db = () => ({ artifactVersion: { findMany: jest.fn().mockResolvedValueOnce(rows).mockResolvedValue([]) } });
+  const puts = () => send.mock.calls.filter(([command]) => (command as Command).kind === 'put');
+
+  beforeEach(() => {
+    files.clear();
+    holds('a/1/index.html', PAGE);
+    holds('b/1/index.html', withLinkOpener(PAGE));
   });
 
-  it('stores each page as it was written, asks only for pages, and carries on past one that fails', async () => {
-    const stored = files();
-    stored.get.mockRejectedValueOnce(new Error('gone'));
+  it('only counts unless told to write, and counts only the pages that lack the script', async () => {
+    bucket();
+    const lines: string[] = [];
+    expect(await storePagesAgain(db() as never, bucketPages(), false, (line) => lines.push(line))).toEqual({ lacking: 1, stored: 0, already: 1, gone: 1, failed: 0 });
+    expect(puts()).toHaveLength(0);
+    expect(lines).toEqual([]);
+  });
+
+  it('stores the pages that lack it, over the copy read, and names versions and never addresses', async () => {
+    bucket();
+    const lines: string[] = [];
     const database = db();
-    const quiet = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    expect(await storePagesAgain(database as never, stored, true)).toEqual({ pages: 2, failed: 1 });
-    expect(stored.put.mock.calls).toEqual([['b/1/index.html', PAGE, 'text/html; charset=utf-8']]);
+    expect(await storePagesAgain(database as never, bucketPages(), true, (line) => lines.push(line))).toEqual({ lacking: 1, stored: 1, already: 1, gone: 1, failed: 0 });
+    expect(files.get('a/1/index.html')?.text).toBe(withLinkOpener(PAGE));
+    expect(puts()).toHaveLength(1);
+    expect((puts()[0][0] as Command).input).toMatchObject({ Key: 'a/1/index.html', ContentType: 'text/html; charset=utf-8', CacheControl: 'public, max-age=31536000, immutable' });
+    expect((puts()[0][0] as Command).input.IfMatch).toBeDefined();
+    expect(lines).toEqual(['stored a']);
     expect(database.artifactVersion.findMany.mock.calls[0][0].where).toEqual({ artifact: { kind: { in: ['app', 'page'] } } });
-    expect(database.artifactVersion.findMany.mock.calls[1][0].where.id).toEqual({ gt: 'b' });
-    quiet.mockRestore();
+    expect(database.artifactVersion.findMany.mock.calls[1][0].where.id).toEqual({ gt: 'c' });
+  });
+
+  it('never puts back a page removed between the read and the write', async () => {
+    bucket({ afterRead: (key) => files.delete(key) });
+    const lines: string[] = [];
+    expect(await storePagesAgain(db() as never, bucketPages(), true, (line) => lines.push(line))).toMatchObject({ stored: 0, gone: 2, failed: 0 });
+    expect(files.has('a/1/index.html')).toBe(false);
+    expect(lines).toEqual(['left alone a: it changed or was removed']);
+  });
+
+  it('carries on past a page that cannot be read, and says which version', async () => {
+    const lines: string[] = [];
+    const pages = bucketPages();
+    bucket();
+    const read = jest.fn(pages.read).mockRejectedValueOnce(new TypeError('secret/key'));
+    expect(await storePagesAgain(db() as never, { ...pages, read }, true, (line) => lines.push(line))).toMatchObject({ failed: 1, already: 1, gone: 1 });
+    expect(lines).toEqual(['failed a: TypeError']);
+  });
+
+  it('checks first that the bucket refuses a write over a removed file, and leaves nothing behind', async () => {
+    for (const honoursCondition of [true, false]) {
+      files.clear();
+      bucket({ honoursCondition });
+      expect(await bucketPages().refusesRemoved()).toBe(honoursCondition);
+      expect(files.size).toBe(0);
+    }
   });
 });

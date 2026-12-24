@@ -54,12 +54,15 @@ export function artifactBucket(): { s3: S3Client; bucket: string } {
   return s3();
 }
 
+/** How every file is served: a file at a key never changes. */
+export const FILE_CACHE = 'public, max-age=31536000, immutable';
+
 export const artifactFiles: ArtifactFiles = {
   async put(key, body, contentType) {
     const { s3: s3Client, bucket } = s3();
     // A page is stored as it is served: with the script that opens its links in a new tab (lib/page-links.ts)
     const stored = typeof body === 'string' && contentType.startsWith('text/html') ? withLinkOpener(body) : body;
-    await s3Client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: stored, ContentType: contentType, CacheControl: 'public, max-age=31536000, immutable' }));
+    await s3Client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: stored, ContentType: contentType, CacheControl: FILE_CACHE }));
   },
   async get(key) {
     const { s3: s3Client, bucket } = s3();
