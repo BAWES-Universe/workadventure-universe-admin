@@ -1,5 +1,6 @@
 import * as Sentry from "@sentry/nextjs";
 import { scrubKeyRequest, scrubPrivateAddress, tracesSamplerAt } from "./lib/sentry-private";
+import { withoutCredentials } from "./lib/sentry-credentials";
 import { cleanSentryRequest, withoutConsoleLines } from "./lib/sentry-request";
 
 Sentry.init({
@@ -10,7 +11,7 @@ Sentry.init({
   tracesSampler: tracesSamplerAt(parseFloat(process.env.SENTRY_TRACES_SAMPLE_RATE || "0.1")),
   beforeBreadcrumb: withoutConsoleLines,
   // Errors and traces alike: a request goes out with its method, path and a few harmless headers, nothing more
-  beforeSend: (event) => cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event))),
-  beforeSendTransaction: (event) => cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event))),
+  beforeSend: (event) => withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event)))),
+  beforeSendTransaction: (event) => withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event)))),
   debug: false,
 });

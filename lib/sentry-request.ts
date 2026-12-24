@@ -9,7 +9,7 @@ const KEPT_HEADERS = new Set(['user-agent', 'content-type', 'content-length', 'a
 
 // Span and breadcrumb attributes (and anything somebody logged) that are a header, a body, a query or a visitor's address
 const DROPPED_KEY =
-  /^(?:http\.(?:request|response)\.(?:header|body)(?:\..*)?|(?:url|http)\.(?:query|fragment)|http\.client_ip|client\.(?:address|port)|user\.ip_address|(?:net|network)(?:\.sock)?\.peer\.(?:addr|address|ip)|ip_address|cookies?|set-cookie|authorization|proxy-authorization|x-forwarded-for|x-real-ip|cf-connecting-ip|true-client-ip|forwarded|x-hub-signature(?:-256)?|query_string|request_body|response_body)$/i;
+  /^(?:http\.(?:request|response)\.(?:header|body)(?:\..*)?|(?:url|http)\.(?:query|fragment)|http\.client_ip|client\.(?:address|port)|user\.ip_address|(?:net|network)(?:\.sock)?\.peer\.(?:addr|address|ip)|ip_address|cookies?|set-cookie|authorization|proxy-authorization|x-forwarded-for|x-real-ip|cf-connecting-ip|true-client-ip|forwarded|x-hub-signature(?:-256)?|query_string|body|request_?body|response_?body)$/i;
 
 // Attributes whose whole value is one address
 const ADDRESS_KEY = /^(?:url|url\.full|http\.url|http\.target|request_path)$/;

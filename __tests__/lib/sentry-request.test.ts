@@ -232,8 +232,8 @@ describe('withoutConsoleLines', () => {
   });
 });
 
-describe('both server configs', () => {
-  it.each(['sentry.server.config', 'sentry.edge.config'])('%s cleans errors and traces', (file) => {
+describe('every setup', () => {
+  it.each(['sentry.server.config', 'sentry.edge.config', 'instrumentation-client'])('%s cleans errors and traces', (file) => {
     jest.isolateModules(() => {
       const init = jest.fn();
       jest.doMock('@sentry/nextjs', () => ({ init }));
@@ -243,6 +243,13 @@ describe('both server configs', () => {
       for (const hook of [beforeSend, beforeSendTransaction]) {
         const sent = hook({ request: { url: '/api/x?token=QUERYSECRET', headers: { ...HEADERS } }, contexts: { trace: { data: attributes() } } });
         expect(JSON.stringify(sent)).not.toMatch(PRIVATE);
+        const deeper = hook({
+          message: 'the sink refused Bearer abcdefgh12345678',
+          extra: { job: { config: [{ apiKey: 'KEYSECRET', password: 'PASSSECRET' }] } },
+          breadcrumbs: [{ category: 'fetch', data: { method: 'POST', body: 'BODYSECRET', requestBody: 'BODYSECRET', response_body: 'BODYSECRET' } }],
+        });
+        expect(JSON.stringify(deeper)).not.toMatch(/abcdefgh12345678|KEYSECRET|PASSSECRET|BODYSECRET/);
+        expect(deeper.breadcrumbs[0].data).toEqual({ method: 'POST' });
       }
       jest.dontMock('@sentry/nextjs');
     });
