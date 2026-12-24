@@ -14,7 +14,12 @@ export type FakeFriendship = {
   acceptedAt: Date | null;
 };
 
+type BlockRow = { blockerId: string; blockedId: string; createdAt: Date };
+type HeldRow = { fromId: string; toId: string; reason: string | null; createdAt: Date };
+
 export const db = {
+  playerBlocks: [] as BlockRow[],
+  held: [] as HeldRow[],
   users: [] as FakeUser[],
   friendships: [] as FakeFriendship[],
   preferences: [] as { userId: string; key: string; value: unknown }[],
@@ -30,6 +35,8 @@ export const db = {
   visits: [] as { userId: string; worldId: string; worldName: string; accessedAt: Date }[],
   rooms: [] as { universe: string; universeName: string; world: string; worldName: string; slug: string; name: string }[],
   reset() {
+    this.playerBlocks.length = 0;
+    this.held.length = 0;
     this.rooms.length = 0;
     this.users.length = 0;
     this.friendships.length = 0;
@@ -173,8 +180,50 @@ export const fakePrisma = {
       return { count: before - keep.length };
     }),
   },
+  playerBlock: {
+    findUnique: jest.fn(async ({ where }: { where: { blockerId_blockedId: Where } }) => db.playerBlocks.find((b) => matches(b, where.blockerId_blockedId)) ?? null),
+    findMany: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.filter((b) => matches(b, where))),
+    upsert: jest.fn(async ({ where, create }: { where: { blockerId_blockedId: Where }; create: Omit<BlockRow, 'createdAt'> }) => {
+      const found = db.playerBlocks.find((b) => matches(b, where.blockerId_blockedId));
+      if (found) return found;
+      const row = { createdAt: new Date(), ...create };
+      db.playerBlocks.push(row);
+      return row;
+    }),
+    deleteMany: jest.fn(async ({ where }: { where: Where }) => remove(db.playerBlocks, where)),
+  },
+  heldFriendRequest: {
+    findUnique: jest.fn(async ({ where }: { where: { fromId_toId: Where } }) => db.held.find((h) => matches(h, where.fromId_toId)) ?? null),
+    findMany: jest.fn(async ({ where }: { where: Where }) => db.held.filter((h) => matches(h, where)).map((h) => ({ ...h }))),
+    count: jest.fn(async ({ where }: { where: Where }) => db.held.filter((h) => matches(h, where)).length),
+    create: jest.fn(async ({ data }: { data: Omit<HeldRow, 'createdAt'> }) => {
+      const row = { createdAt: new Date(), ...data };
+      db.held.push(row);
+      return row;
+    }),
+    upsert: jest.fn(async ({ where, create }: { where: { fromId_toId: Where }; create: HeldRow }) => {
+      const found = db.held.find((h) => matches(h, where.fromId_toId));
+      if (found) return found;
+      db.held.push({ ...create });
+      return create;
+    }),
+    updateMany: jest.fn(async ({ where, data }: { where: Where; data: Partial<HeldRow> }) => {
+      const rows = db.held.filter((h) => matches(h, where));
+      for (const row of rows) Object.assign(row, data);
+      return { count: rows.length };
+    }),
+    deleteMany: jest.fn(async ({ where }: { where: Where }) => remove(db.held, where)),
+  },
   $transaction: jest.fn(async (writes: Promise<unknown>[]) => Promise.all(writes)),
 };
+
+function remove<T extends object>(rows: T[], where: Where) {
+  const keep = rows.filter((row) => !matches(row as Record<string, unknown>, where));
+  const count = rows.length - keep.length;
+  rows.length = 0;
+  rows.push(...keep);
+  return { count };
+}
 
 export function addUser(id: string, name: string, extra: Partial<FakeUser> = {}): FakeUser {
   const user = { id, uuid: `uuid-${id}`, name, matrixChatId: `@${id}:chat`, isGuest: false, ...extra };
