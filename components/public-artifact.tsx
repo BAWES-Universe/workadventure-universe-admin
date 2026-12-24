@@ -1,6 +1,7 @@
 import { artifactKindLabel } from '@/lib/artifact-labels';
 import { markdownDocument } from '@/lib/artifact-public';
-import { heldPageDocument } from '@/lib/shared-page-policy';
+import { heldPageDocument, SHARED_PAGE_LEFT_SCRIPT } from '@/lib/shared-page-policy';
+import { ArtifactPageFrame } from '@/components/artifact-frame';
 import type { PublicView } from '@/lib/artifact-service';
 import { PublicArtifactRender, type PublicOpening } from '@/components/public-artifact-render';
 import { PagePaymentsBridge } from '@/components/page-payments-bridge';
@@ -68,8 +69,8 @@ const HOLDER_SANDBOX = `${PAGE_SANDBOX} allow-same-origin`;
 /** `held`: on a page of Orbit's own, where the frame sits in a holder page (see `heldPageDocument`). */
 function ArtifactFrame({ view, className, held = false }: { view: PublicView; className: string; held?: boolean }) {
   if (view.content !== null) return <DocumentFrame title={view.title} html={markdownDocument(view.content)} className={className} />;
-  const address = held && view.url ? { srcDoc: heldPageDocument(view.url, view.title, PAGE_SANDBOX) } : { src: view.url ?? undefined };
-  return <iframe title={view.title} sandbox={address.srcDoc ? HOLDER_SANDBOX : PAGE_SANDBOX} {...address} referrerPolicy="no-referrer" data-artifact-frame className={className} />;
+  const holder = held && view.url ? heldPageDocument(view.url, view.title, PAGE_SANDBOX) : undefined;
+  return <ArtifactPageFrame title={view.title} url={view.url} held={holder} sandbox={holder ? HOLDER_SANDBOX : PAGE_SANDBOX} className={className} />;
 }
 
 /** The artifact's header and its locked box, the same as the game's window: view only. */
@@ -101,6 +102,8 @@ export function ArtifactBox({ view }: { view: PublicView }) {
 export function PublicArtifact({ view, universeUrl, artifactId, opening }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening }) {
   return (
     <main data-shared-page className="fixed inset-0 bg-[#0A0814] print:relative print:inset-auto" data-testid="publicArtifact">
+      {/* In the page before the frame is, see the script's own note */}
+      {view.content === null ? <script dangerouslySetInnerHTML={{ __html: SHARED_PAGE_LEFT_SCRIPT }} /> : null}
       <ArtifactFrame view={view} className="block size-full border-0" />
       {artifactId && opening ? <PublicArtifactRender artifactId={artifactId} opening={opening} markdown={view.content !== null} /> : null}
       {artifactId && view.url !== null ? <PagePaymentsBridge artifactId={artifactId} version={view.version} /> : null}

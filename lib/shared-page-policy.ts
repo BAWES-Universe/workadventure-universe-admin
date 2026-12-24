@@ -17,6 +17,24 @@ export function sharedPagePolicy(artifactsPublicUrl: string | undefined = proces
 /** Text that is safe inside a quoted value. */
 const quoted = (text: string): string => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+/** What tells a page of Orbit's that an artifact tried to go to another website (see components/artifact-frame.tsx). */
+export const ARTIFACT_LEFT = 'universe-artifact-left';
+
+/**
+ * Hands `report` the address the browser stopped an artifact's frame from going to. A frame some browser extension put
+ * on the page is not the artifact leaving.
+ */
+const onStopped = (report: string): string =>
+  `addEventListener("securitypolicyviolation",function(event){` +
+  `if(String(event.effectiveDirective||event.violatedDirective).indexOf("frame-src")!==0||/extension:/.test(String(event.sourceFile)))return;` +
+  `var to=String(event.blockedURI);${report}})`;
+
+/**
+ * For the shared link page, which frames the artifact itself: it is in the page before the frame is, so a page that leaves
+ * at once is heard although Orbit's own code has not started yet.
+ */
+export const SHARED_PAGE_LEFT_SCRIPT = onStopped(`window.artifactLeftFor=to;dispatchEvent(new Event("${ARTIFACT_LEFT}"))`);
+
 /** The one address, written as a policy source. `;` and `,` would end it, so they are written as codes. */
 function sourceOf(address: string): string {
   try {
@@ -31,13 +49,15 @@ function sourceOf(address: string): string {
 /**
  * The page an artifact's frame is held in on Orbit's own pages. Those are reached without a new request, so the header of
  * the shared page cannot cover them: the artifact sits in a small page whose policy lets its one frame hold the
- * artifact's address and nothing else. The game holds its artifact frames the same way.
+ * artifact's address and nothing else, and which tells the page around it when the artifact tried to go elsewhere. The
+ * game holds its artifact frames the same way.
  */
 export function heldPageDocument(address: string, title: string, sandbox: string): string {
   return (
     `<!doctype html><html><head><meta charset="utf-8">` +
     `<meta http-equiv="Content-Security-Policy" content="${quoted(`frame-src ${sourceOf(address)}`)}">` +
     `<style>html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}</style>` +
+    `<script>${onStopped(`parent.postMessage({universe:"${ARTIFACT_LEFT}",to:to},"*")`)}</script>` +
     `</head><body><iframe title="${quoted(title)}" src="${quoted(address)}" sandbox="${quoted(sandbox)}" referrerpolicy="no-referrer"></iframe>` +
     `</body></html>`
   );

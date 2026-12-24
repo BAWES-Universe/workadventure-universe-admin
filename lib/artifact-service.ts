@@ -69,6 +69,7 @@ import {
   readCookie,
   sameHash,
 } from '@/lib/artifact-pass';
+import { withLinkOpener } from '@/lib/page-links';
 
 /**
  * Live artifacts (game #1422, Orbit #622): the list of what bots made for people, the versions of each, and who may
@@ -1664,7 +1665,9 @@ export async function servePrivateFile(request: PrivateFileRequest, ctx: Context
     };
     const cookie = await tieToBrowser(pass, request, tokenHash, now);
     if (cookie) headers['Set-Cookie'] = cookie;
-    return { status: 200, headers, body: await files.get(row.fileKey) };
+    const text = await files.get(row.fileKey);
+    // Added here too, so a page stored before has it as well
+    return { status: 200, headers, body: kind === 'svg' ? text : withLinkOpener(text) };
   }
 
   const media = mediaOf(row).find((file) => file.name === request.name);
