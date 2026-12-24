@@ -1,4 +1,4 @@
-import { asMapBrickReads, neverOnMapBrick } from '@/lib/app-actions/link-guard';
+import { asMapBrickReads, linkToolInBatch, neverOnMapBrick } from '@/lib/app-actions/link-guard';
 
 const answer = (result: unknown) => ({ status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify({ jsonrpc: '2.0', id: 1, result }) });
 
@@ -15,5 +15,19 @@ describe('a shared App on a map Brick’s link', () => {
     const read = asMapBrickReads(answer({ content: [{ type: 'text', text }] }), 1);
     expect(read.body).not.toContain('owner@example.test');
     expect(read.body).toContain('has_active_connection');
+  });
+
+  it('says only whether the App can be used, and takes addresses out of words', () => {
+    const text = JSON.stringify({ toolkit_connection_statuses: [{ toolkit: 'gmail', has_active_connection: true, status_message: 'Signed in as owner@example.test', accounts: [{ alias: 'work' }] }] });
+    const data = asMapBrickReads(answer({ content: [{ type: 'text', text }] }), 1);
+    expect(JSON.parse(JSON.parse(data.body).result.content[0].text)).toEqual({ toolkit_connection_statuses: [{ toolkit: 'gmail', has_active_connection: true }] });
+    expect(asMapBrickReads(answer({ content: [{ type: 'text', text: 'Signed in as owner@example.test.' }] }), 1).body).not.toContain('owner@example.test');
+  });
+
+  it('runs the link’s own tools only as the whole call, never inside a batch', () => {
+    const batch = (...slugs: string[]) => linkToolInBatch('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: slugs.map((tool_slug) => ({ tool_slug, arguments: {} })) });
+    expect(batch('GMAIL_SEND_EMAIL', 'COMPOSIO_SEARCH_TOOLS')).toBe(true);
+    expect(batch('GMAIL_SEND_EMAIL', 'GMAIL_FETCH_EMAILS')).toBe(false);
+    expect(linkToolInBatch('COMPOSIO_SEARCH_TOOLS', {})).toBe(false);
   });
 });

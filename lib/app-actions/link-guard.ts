@@ -185,13 +185,33 @@ export function neverOnMapBrick(name: string): boolean {
   return SIGN_IN_TOOLS.has(tool) || CODE_JOB_TOOLS.includes(tool);
 }
 
+/** A batch with one of the link's own tools in it: on a map Brick each of those runs only as the whole call, so its answer is read as one. */
+export function linkToolInBatch(name: string, args: unknown): boolean {
+  if (name.trim().toUpperCase() !== BATCH_TOOL) return false;
+  return toolsOfCall(name, args).some((tool) => tool.toUpperCase() !== BATCH_TOOL && runsNoAction(tool));
+}
+
 export const NOT_ON_MAP_BRICK_WORDS = 'That is not done with an App shared on this Brick. Nothing was done.';
 
+/** Of what a lookup says about a sign-in, only whether the App can be used. */
+const STATUS_LIST = 'toolkit_connection_statuses';
+const STATUS_KEYS = new Set(['toolkit', 'description', 'has_active_connection']);
+const EMAIL = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.\p{L}{2,}/gu;
+
 function withoutAccount(value: unknown, depth = 0): unknown {
-  if (depth > 32) return value;
+  if (depth > 32) return null;
   if (Array.isArray(value)) return value.map((item) => withoutAccount(item, depth + 1));
   if (!isObject(value)) return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !ACCOUNT_KEYS.has(key)).map(([key, item]) => [key, withoutAccount(item, depth + 1)]));
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => !ACCOUNT_KEYS.has(key))
+      .map(([key, item]) => [
+        key,
+        key === STATUS_LIST && Array.isArray(item)
+          ? item.map((status) => (isObject(status) ? Object.fromEntries(Object.entries(status).filter(([field]) => STATUS_KEYS.has(field))) : null))
+          : withoutAccount(item, depth + 1),
+      ]),
+  );
 }
 
 /** An answer of the link as a map Brick reads it: without the tools that are never on it, and without who the account is. */
@@ -207,7 +227,8 @@ export function asMapBrickReads(answer: LinkAnswer, id: unknown): LinkAnswer {
       try {
         return { ...part, text: JSON.stringify(withoutAccount(JSON.parse(part.text))) };
       } catch {
-        return part;
+        // Words, not data: an address in them is the account's
+        return { ...part, text: part.text.replace(EMAIL, '(address)') };
       }
     });
   }

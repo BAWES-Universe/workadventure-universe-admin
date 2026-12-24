@@ -293,6 +293,8 @@ export const taskConversationKey = (itemId: string) => `task:${itemId}`;
  * Someone with no account can come back as someone new, so all of them share one person's allowance.
  */
 async function addOwnerCard(data: Prisma.BotActionRequestUncheckedCreateInput, now: Date): Promise<{ action: ActionView; created: boolean }> {
+  // Looked up before the Brick is held: a second connection taken inside the transaction can leave the pool with none
+  const asker = await findUserByIdentifier(data.askedByKey ?? '');
   return prisma.$transaction(async (tx) => {
     await lockBotForApps(tx, data.botId);
     const open = { botId: data.botId, status: 'waiting', reviewExpiresAt: { gt: now } } as const;
@@ -311,7 +313,6 @@ async function addOwnerCard(data: Prisma.BotActionRequestUncheckedCreateInput, n
       include: { attempts: true },
     });
     if (waiting) return { action: toView(waiting), created: false };
-    const asker = await findUserByIdentifier(data.askedByKey ?? '');
     const [theirs, all] = await Promise.all([
       tx.botActionRequest.count({ where: { ...open, ...(asker && !asker.isGuest ? { askedByKey: data.askedByKey } : { askedByLabel: 'Someone' }) } }),
       tx.botActionRequest.count({ where: { ...open, askedByKey: { not: null } } }),

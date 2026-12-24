@@ -279,6 +279,18 @@ run('Apps a map Brick owner lets it use', () => {
     await prisma.botActionRequest.deleteMany({ where: { botId } });
   });
 
+  it('can always narrow a share that is there, even when the same App came to the Brick another way', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'everyone' })).status).toBe(200);
+    const theirs = (await prisma.appConnection.create({ data: { ownerId: people.manager.id, connectedById: people.manager.id, name: 'Mail', serverUrl: 'https://sample.example.org/gmail', source: 'link' } })).id;
+    try {
+      await prisma.botMcpServer.create({ data: { botId, connectionId: theirs, name: 'Mail', serverUrl: '', audience: 'onlyMe' } });
+      expect((await put(gmail, { audience: 'onlyMe' })).status).toBe(200);
+    } finally {
+      await prisma.appConnection.delete({ where: { id: theirs } });
+    }
+  });
+
   it('saves a card for the owner to answer, naming who asked, only for someone who may ask', async () => {
     as(people.owner.id);
     expect((await put(gmail, { audience: 'roles', roleIds: [staff], settings: { lookUp: 'asksFirst', make: 'asksFirst', change: 'asksFirst', deleteSend: 'asksFirst' } })).ok).toBe(true);

@@ -26,7 +26,7 @@ import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
 import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
-import { actionsOfCall, asMapBrickReads, neverOnMapBrick, NOT_ON_MAP_BRICK_WORDS, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { actionsOfCall, asMapBrickReads, linkToolInBatch, neverOnMapBrick, NOT_ON_MAP_BRICK_WORDS, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
 /**
  * Ready-made apps through the adapter (game #2001, step 8). Everything here answers "not there" while the adapter is off (no
@@ -426,7 +426,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     const params = input.message.params && typeof input.message.params === 'object' ? (input.message.params as Record<string, unknown>) : {};
     if (typeof params.name !== 'string' || !params.name || !input.callId) return { status: 'refused' };
     // On a map Brick, where other people talk to it: nothing that changes the owner's sign-in or runs code over their account
-    if (bot.roomId !== null && toolsOfCall(params.name, params.arguments).some(neverOnMapBrick)) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_ON_MAP_BRICK_WORDS) };
+    if (bot.roomId !== null && (toolsOfCall(params.name, params.arguments).some(neverOnMapBrick) || linkToolInBatch(params.name, params.arguments))) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_ON_MAP_BRICK_WORDS) };
     // Code runs only as a code job (lib/workbench): Orbit's own three tools are answered here, and the provider's own sandbox tools, alone or
     // inside a batch, are refused on every link (a run sent that way has no deadline, no Limits and no cancel, and could reach the person's accounts).
     // Neither is counted here: a job is counted once, when it ends, and a refusal runs nothing.
@@ -605,7 +605,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   if (!bot || (bot.roomId === null ? bot.ownerId !== input.ownerId : !(await isSharedOnMapBot(input.botId, input.connectionId)))) return { status: 'not_owner' };
   // The provider's own sandbox is never reached, here as on the link (alone or inside a batch): nothing is counted
   if (touchesSandbox(input.tool, input.arguments)) return { status: 'done', ok: false, data: { error: 'This App does not run code itself.' } };
-  if (bot.roomId !== null && toolsOfCall(input.tool, input.arguments).some(neverOnMapBrick)) return { status: 'done', ok: false, data: { error: NOT_ON_MAP_BRICK_WORDS } };
+  if (bot.roomId !== null && (toolsOfCall(input.tool, input.arguments).some(neverOnMapBrick) || linkToolInBatch(input.tool, input.arguments))) return { status: 'done', ok: false, data: { error: NOT_ON_MAP_BRICK_WORDS } };
   // An action that is Off for this Brick never runs, and nothing is counted
   const judge = await actionJudgeFor(input.botId, input.connectionId);
   if (judge) {

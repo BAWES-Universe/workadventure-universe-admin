@@ -136,7 +136,8 @@ export async function setShare(botId: string, userId: string, connectionId: stri
   return prisma.$transaction(async (tx) => {
     await lockBotForApps(tx, botId);
     const existing = await tx.botMcpServer.findFirst({ where: { botId, connectionId } });
-    const same = await sameAppOnBrick(tx, botId, connection, { exceptConnectionId: connectionId });
+    // Asked only when something is added here: a share that is there can always be narrowed, whatever else came to the Brick since
+    const same = !existing || existing.audience === null ? await sameAppOnBrick(tx, botId, connection, { exceptConnectionId: connectionId }) : null;
     if (same) {
       const whose = same.ownerId === userId ? `Your other ${same.name}` : same.ownerName ? `${same.ownerName}’s ${same.name}` : same.name;
       throw new ShareError(409, `${whose} is already on this Brick. Take it off first.`);
