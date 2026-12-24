@@ -124,7 +124,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // And every other id of their account, saved or not, less any another account is kept under
       const taken = new Set(family.flatMap((row) => (row.userId && row.userId !== ownerId ? [row.userUuid] : [])));
       const names = [...new Set([...picks, ...theirIds.filter((name) => !taken.has(name)), ...family.flatMap((row) => (ownerId && row.userId === ownerId ? [row.userUuid] : []))])];
-      for (const userUuid of names) if (!isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
+      // Where the saved id is the other account's, no notice that a bot server would read as that id is written, whatever
+      // name it is under: an address is sent to a current bot server as the saved id. What is kept under those names still goes
+      const tell = (name: string) => !isSetAsideId(name) && !(shared && storedPlayerId(name) === who);
+      for (const userUuid of names) if (tell(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       // The picked row is emptied here and goes last, once their files have, so pressing Forget again finishes a step that failed
       const picked = await tx.botsMemory.updateMany({ where: { id: person.id }, data: { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, id: { not: person.id }, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
