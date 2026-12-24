@@ -171,6 +171,45 @@ run('the work identity of versions made before it was kept', () => {
     expect(await prisma.dailyPublication.findFirstOrThrow({ where: { userId: owner } })).toMatchObject({ workId: first });
   });
 
+  it('moves a row stranded on a version another request had just settled, with nothing left to compare', async () => {
+    const owner = await person();
+    const original = await page(owner, null, [{ content: 'first' }, { content: 'first' }]);
+    const [first, second] = original.rows;
+    await prisma.artifactVersion.update({ where: { id: first }, data: { workId: first } });
+    await prisma.artifactVersion.update({ where: { id: second }, data: { workId: first } });
+    stored.set(`t/${original.id}/2`, 'first');
+    const late = (await prisma.artifactVersion.create({ data: { artifactId: original.id, number: 3, workId: second, fileKey: `t/${original.id}/2`, sizeBytes: 5 } })).id;
+
+    await reconcileWork(owner, files);
+
+    expect(await works([late])).toEqual([first]);
+  });
+
+  it('keeps what was seen on both sides of a page deleted while a file cannot be read', async () => {
+    const owner = await person();
+    const unreadable = { get: async () => { throw new Error('bucket down'); } };
+    // A public page, a copy of it, and a copy of that copy made by this release while the middle one was still blank
+    const a = await page(owner, null, [{ content: 'first' }]);
+    const b = await page(owner, a.id, [{ summary: 'Copy of version 1', content: 'first' }]);
+    stored.set(`t/${b.id}/1`, 'first');
+    const c = await page(owner, b.id, [{ content: 'first' }]);
+    await prisma.artifactVersion.update({ where: { id: c.rows[0] }, data: { workId: b.rows[0] } });
+    await prisma.artifactVersion.update({ where: { id: a.rows[0] }, data: { publishedAt: new Date() } });
+
+    await reconcileWork(owner, unreadable, b.id);
+
+    expect(await shown(c.rows)).toEqual([true]);
+
+    // And the other way round: the copy that goes was the public one
+    const source = await page(owner, null, [{ content: 'second' }]);
+    const copy = await page(owner, source.id, [{ summary: 'Copy of version 1', content: 'second' }]);
+    await prisma.artifactVersion.update({ where: { id: copy.rows[0] }, data: { publishedAt: new Date() } });
+
+    await reconcileWork(owner, unreadable, copy.id);
+
+    expect(await shown(source.rows)).toEqual([true]);
+  });
+
   it('marks a copy at the end of an unreadable chain when the page it started on is deleted', async () => {
     const owner = await person();
     const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);

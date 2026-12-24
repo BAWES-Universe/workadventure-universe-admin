@@ -14,6 +14,7 @@ interface Files {
 
 interface Candidate {
   id: string;
+  artifactId: string;
   fileKey: string;
   sizeBytes: number;
   media: unknown;
@@ -34,17 +35,21 @@ const carried = (media: unknown): unknown[] =>
 const AT_A_TIME = 8;
 
 /**
- * Gives a version its identity. While it was blank, a restore, a copy, a team copy or the record may have named it as the
- * work itself; those are the earlier work too, and are moved onto it in the same step.
+ * While a version was blank, a restore, a copy, a team copy or the record may have named it as the work itself, also from a
+ * request running at the same moment as the one that gave it its identity. Those are the earlier work too, and are moved
+ * onto it. Only a row written that way names a version whose work is another one, so this changes nothing else.
  */
-async function settle(userId: string, id: string, workId: string): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    await tx.artifactVersion.updateMany({ where: { id, workId: null }, data: { workId } });
-    if (workId === id) return;
-    await tx.artifactVersion.updateMany({ where: { workId: id }, data: { workId } });
-    await tx.libraryItemVersion.updateMany({ where: { workId: id, addedById: userId }, data: { workId } });
-    await tx.dailyPublication.updateMany({ where: { userId, workId: id }, data: { workId } });
-  });
+async function follow(userId: string): Promise<void> {
+  await prisma.$executeRaw`
+    UPDATE artifact_versions v SET work_id = s.work_id
+    FROM artifacts a, artifact_versions s
+    WHERE a.id = v.artifact_id AND a.owner_id = ${userId} AND s.id = v.work_id AND s.work_id <> s.id`;
+  await prisma.$executeRaw`
+    UPDATE library_item_versions l SET work_id = s.work_id
+    FROM artifact_versions s WHERE l.added_by_id = ${userId} AND s.id = l.work_id AND s.work_id <> s.id`;
+  await prisma.$executeRaw`
+    UPDATE daily_publications p SET work_id = s.work_id
+    FROM artifact_versions s WHERE p.user_id = ${userId} AND s.id = p.work_id AND s.work_id <> s.id`;
 }
 
 /**
@@ -54,7 +59,7 @@ async function settle(userId: string, id: string, workId: string): Promise<void>
  */
 async function settleRestoresAndCopies(userId: string, files: Files): Promise<Candidate[]> {
   const candidates = await prisma.$queryRaw<Candidate[]>`
-    SELECT v.id, v.file_key AS "fileKey", v.size_bytes AS "sizeBytes", v.media, s.id AS "sourceId",
+    SELECT v.id, v.artifact_id AS "artifactId", v.file_key AS "fileKey", v.size_bytes AS "sizeBytes", v.media, s.id AS "sourceId",
            s.artifact_id AS "sourceArtifactId", s.file_key AS "sourceFileKey", s.size_bytes AS "sourceSizeBytes", s.media AS "sourceMedia"
     FROM artifacts a
     JOIN artifact_versions v ON v.artifact_id = a.id AND v.work_id IS NULL
@@ -62,7 +67,7 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
       AND s.number = substring(v.summary from '^Restored version ([1-9][0-9]{0,8})$')::int
     WHERE a.owner_id = ${userId}
     UNION ALL
-    SELECT v.id, v.file_key, v.size_bytes, v.media, s.id, s.artifact_id, s.file_key, s.size_bytes, s.media
+    SELECT v.id, v.artifact_id, v.file_key, v.size_bytes, v.media, s.id, s.artifact_id, s.file_key, s.size_bytes, s.media
     FROM artifacts a
     JOIN artifacts o ON o.id = a.copied_from_id AND o.owner_id = a.owner_id
     JOIN artifact_versions v ON v.artifact_id = a.id AND v.number = 1 AND v.work_id IS NULL
@@ -98,7 +103,7 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
         same = own === from;
       }
       const source = same ? await prisma.artifactVersion.findUnique({ where: { id: row.sourceId }, select: { workId: true } }) : null;
-      await settle(userId, row.id, same ? (source?.workId ?? row.sourceId) : row.id);
+      await prisma.artifactVersion.updateMany({ where: { id: row.id, workId: null }, data: { workId: same ? (source?.workId ?? row.sourceId) : row.id } });
     }
   }
   return [...unsettled.values()];
@@ -111,6 +116,7 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
 export async function reconcileWork(userId: string, files: Files, leaving?: string): Promise<void> {
   try {
     const unsettled = await settleRestoresAndCopies(userId, files);
+    await follow(userId);
     const blank = unsettled.map((row) => row.id);
     // A team Library revision names the page and version it was taken from
     await prisma.$executeRaw`
@@ -131,12 +137,13 @@ export async function reconcileWork(userId: string, files: Files, leaving?: stri
           OR (b.open_scope = 'link' AND b.follows_latest AND b.published_version IS NULL))
         UNION
         SELECT work_id FROM library_item_versions WHERE added_by_id = ${userId} AND work_id IS NOT NULL)`;
-    // The last look at a page that is going: a copy that could not be read, of something seen on the way back, counts as seen
+    // The last look at a page that is going: along a chain that could not be read and passes through it, what was seen at one
+    // end counts as seen at the other
     const blankById = new Map(unsettled.map((row) => [row.id, row]));
     const last: { own: string; source: string }[] = [];
     for (const row of unsettled) {
       const back: string[] = [];
-      let through = false;
+      let through = row.artifactId === leaving;
       // A restore of a restore of a copy: each step names an earlier version, so this ends
       for (let at: Candidate | undefined = row; at; at = blankById.get(at.sourceId)) {
         back.push(at.sourceId);
@@ -145,12 +152,21 @@ export async function reconcileWork(userId: string, files: Files, leaving?: stri
       if (through) last.push(...back.map((source) => ({ own: row.id, source })));
     }
     if (last.length) {
+      const own = last.map((pair) => pair.own);
+      const source = last.map((pair) => pair.source);
+      // The later version was seen: so was what it came from
+      await prisma.$executeRaw`
+        UPDATE artifact_versions s SET shown_before = true
+        FROM unnest(${own}::text[], ${source}::text[]) AS pair(own_id, source_id), artifact_versions v, artifacts a
+        WHERE s.id = pair.source_id AND v.id = pair.own_id AND a.id = v.artifact_id AND (v.shown_before OR v.published_at IS NOT NULL
+          OR (a.open_scope = 'link' AND a.follows_latest AND a.published_version IS NULL))`;
+      // What it came from was seen: so is the later version, and what has named it as its work since
       await prisma.$executeRaw`
         UPDATE artifact_versions v SET shown_before = true
-        FROM unnest(${last.map((pair) => pair.own)}::text[], ${last.map((pair) => pair.source)}::text[]) AS pair(own_id, source_id),
-             artifact_versions s, artifacts b
-        WHERE v.id = pair.own_id AND s.id = pair.source_id AND b.id = s.artifact_id AND (s.shown_before OR s.published_at IS NOT NULL
-          OR (b.open_scope = 'link' AND b.follows_latest AND b.published_version IS NULL))`;
+        FROM unnest(${own}::text[], ${source}::text[]) AS pair(own_id, source_id), artifact_versions s, artifacts b
+        WHERE (v.id = pair.own_id OR v.work_id = pair.own_id) AND s.id = pair.source_id AND b.id = s.artifact_id
+          AND (s.shown_before OR s.published_at IS NOT NULL
+            OR (b.open_scope = 'link' AND b.follows_latest AND b.published_version IS NULL))`;
     }
   } catch (error) {
     console.error('[DailyPublishing] Could not look at earlier versions:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error instanceof Error ? error.name : 'unknown');
