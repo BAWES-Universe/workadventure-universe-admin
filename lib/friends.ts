@@ -156,6 +156,18 @@ export async function findAccount(uuid: string): Promise<Account | null> {
   return { id: user.id, uuid: user.uuid, name: user.name, matrixChatId: user.matrixChatId };
 }
 
+/**
+ * The same, by chat address. For the everyday Block made in a chat: the game knows the person by it even while they are
+ * away. A person's account id never starts with "@".
+ */
+export async function findAccountByChatId(chatId: string): Promise<Account | null> {
+  const user = await prisma.user.findFirst({
+    where: { matrixChatId: chatId, isGuest: false },
+    select: { id: true, uuid: true, name: true, matrixChatId: true },
+  });
+  return user ? { id: user.id, uuid: user.uuid, name: user.name, matrixChatId: user.matrixChatId } : null;
+}
+
 /** The acting player. Friends are for signed-in players only. */
 export async function requireAccount(uuid: string | null | undefined): Promise<Account> {
   if (!uuid) throw new FriendsError('userUuid is required', 400);
