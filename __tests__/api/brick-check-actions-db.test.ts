@@ -14,7 +14,7 @@ import { createConnection, disconnect, grantToBrick, removeGrant } from '@/lib/a
 import { forgetMyEverything } from '@/lib/bot-memory-person';
 import { createBrick } from '@/lib/brick-create';
 import { MAX_HANDED_RECORDS } from '@/lib/brick-check-records';
-import { claimDueRuns, claimWork, markDelivered, finishRun, type DeliveredReport } from '@/lib/brick-items';
+import { checkRun, claimDueRuns, claimWork, markDelivered, finishRun, type DeliveredReport } from '@/lib/brick-items';
 import { prisma } from '@/lib/db';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -364,6 +364,24 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect(await prisma.brickCheckRecord.count({ where: { itemId, settlement: 'remind' } })).toBe(1);
     // A server that can send it takes the same run back, so a message that did go out is never sent twice
     expect(reminders(await claimWork(new Date(past.getTime() + 1000), 1000))).toMatchObject([{ runId: given.id }]);
+  });
+
+  it('takes a given-up reminder run back only for a reminder its message would have carried, else makes a new one', async () => {
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const { ctx, choice, itemId, runId } = await sample(owner);
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
+    const remindAt = later();
+    expect((await tap(request({ ...choice, action: 'remind', remindAt }), ctx)).status).toBe(200);
+    const after = new Date(new Date(remindAt).getTime() + 60_000);
+    expect((await claimWork(after, 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder)).toHaveLength(1);
+    await claimWork(new Date(after.getTime() + 60 * 60_000), 1000, undefined, undefined, OLD_SERVER);
+    const given = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId, itemReminder: true, state: 'dropped' } });
+    // The reminder that is due now was picked for after the given-up run's own time, though before it was claimed
+    await prisma.brickCheckRecord.updateMany({ where: { itemId, settlement: 'remind' }, data: { remindAt: new Date(given.dueAt.getTime() + 1000) } });
+    const again = (await claimWork(new Date(after.getTime() + 61 * 60_000), 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder);
+    expect(again).toHaveLength(1);
+    expect(again[0].runId).not.toBe(given.id);
+    expect(await checkRun(again[0].runId, again[0].attempt, new Date(after.getTime() + 61 * 60_000))).toEqual({ ok: true });
   });
 
   it('forgetting also drops what a kept report holds back beside what it raised', async () => {

@@ -1177,15 +1177,15 @@ run('goals and tasks, in a real database', () => {
     });
 
     it('lets a waiting item carry on before its window ends when room comes back: extra usage, or its Brick moved to its own key', async () => {
-      const gsback = await person('gsback');
-      const watch = await set(gsback, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
-      await usage(gsback, 9, 'task');
+      const gsstays = await person('gsstays');
+      const watch = await set(gsstays, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(gsstays, 9, 'task');
       const first = await claimWork(at(HOUR + 2 * MIN));
       expect(first.held.map((one) => one.itemId)).toContain(watch.id);
       // Still used up: nothing changes, it keeps waiting
       expect(mineIn(await claimWork(at(HOUR + 20 * MIN)), watch.id)).toEqual([]);
       // No limit is given: the next ask carries it on, and what it was waiting for is cleared
-      await recordGrant({ personId: gsback.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: gsback.id, grantKey: `gsback-none-${randomUUID()}`, noLimit: true });
+      await recordGrant({ personId: gsstays.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: gsstays.id, grantKey: `gsstays-none-${randomUUID()}`, noLimit: true });
       expect(mineIn(await claimWork(at(HOUR + 25 * MIN)), watch.id)).toHaveLength(1);
       expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: null, heldToldAt: null, heldNoticeAt: null });
     });
@@ -1389,6 +1389,65 @@ run('goals and tasks, in a real database', () => {
       expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
       expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped', universeAi: false });
       expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldNoUsage: true });
+    });
+
+    it('looks again at the Down key of a check the runs a day hold back, on a poll and on Run now', async () => {
+      const gsday = await person('gsday');
+      await ownKey(gsday, { downSince: NOW });
+      await saveServerLimits({ bricks: { runsPerDay: 1 } }, gsday.id);
+      try {
+        const first = await set(gsday, { kind: 'watch', words: 'A', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+        const second = await set(gsday, { kind: 'watch', words: 'B', condition: 'It drops', cadence: { type: 'every', minutes: 60 } }, at(3 * MIN));
+        expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), first.id)).toHaveLength(1);
+        const looked = () => jest.mocked(recheckIfDue).mock.calls.map(([key]) => key.providerId);
+        jest.mocked(recheckIfDue).mockClear();
+        expect(mineIn(await claimWork(at(HOUR + 5 * MIN), 1000), second.id)).toEqual([]);
+        expect(looked()).toContain(`key-${gsday.id}`);
+        jest.mocked(recheckIfDue).mockClear();
+        expect(await changeItem(gsday.brickId, second.id, { userId: gsday.uuid, action: 'run' }, at(HOUR + 6 * MIN))).toMatchObject({ ok: false, code: 'runs_a_day' });
+        expect(looked()).toContain(`key-${gsday.id}`);
+      } finally {
+        await saveServerLimits({ bricks: { runsPerDay: 24 } }, gsday.id);
+      }
+    });
+
+    it('another try of a run on Universe AI is checked again, and not handed out to a person who has none now', async () => {
+      const gsretry = await person('gsretry');
+      const watch = await set(gsretry, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id)).toHaveLength(1);
+      await ownNumber(gsretry, null);
+      expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
+      expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped' });
+    });
+
+    it('a run that used Universe AI stays counted when its own key works again before the next try', async () => {
+      const gsprior = await person('gsprior');
+      await ownKey(gsprior, { downSince: NOW });
+      const watch = await set(gsprior, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id)).toHaveLength(1);
+      await prisma.botsAiProvider.update({ where: { providerId: `key-${gsprior.id}` }, data: { downSince: null } });
+      expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toHaveLength(1);
+      expect((await runsOf(watch.id))[0]).toMatchObject({ attempts: 2, universeAi: true });
+    });
+
+    it('stops saying there is no usage once there is some, even while the runs a day still hold the check back', async () => {
+      const gsgiven = await person('gsgiven');
+      await ownNumber(gsgiven, null);
+      await saveServerLimits({ bricks: { runsPerDay: 1 } }, gsgiven.id);
+      try {
+        const watch = await set(gsgiven, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+        await claimWork(at(HOUR + 2 * MIN), 1000);
+        expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldNoUsage: true });
+        const other = await set(gsgiven, { kind: 'watch', words: 'Other', condition: 'It drops', cadence: { type: 'every', minutes: 600 } });
+        await prisma.brickItemRun.create({ data: { itemId: other.id, dueAt: at(MIN), claimedAt: at(HOUR), leaseUntil: at(2 * HOUR), revision: 1, state: 'done', attempts: 1 } });
+        await recordGrant({ personId: gsgiven.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: gsgiven.id, grantKey: `gsgiven-${randomUUID()}`, noLimit: true });
+        expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
+        const kept = await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } });
+        expect(kept.heldNoUsage).toBe(false);
+        expect(kept.heldSince).not.toBeNull();
+      } finally {
+        await saveServerLimits({ bricks: { runsPerDay: 24 } }, gsgiven.id);
+      }
     });
 
     it.each([['another person’s', true], ['a server provider', false]] as const)('checks usage for a Brick on %s key, which the server pays for', async (_name, personal) => {
