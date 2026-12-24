@@ -20,11 +20,36 @@ export function isPrivateFileTrace(context: { name?: string; attributes?: Record
 const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(?:cases|collections))(?:[/?#]|$)/;
 const isDiscoverRequest = (value: unknown) => typeof value === 'string' && DISCOVER_ROUTE.test(value);
 
-/** The sampler for Sentry.init: private files and gallery bodies stay out of traces. */
+/** Linking a device: digits, secrets, tokens and keys travel only in these requests' bodies and headers. */
+const DEVICE_ROUTE = /\/api\/(?:me\/devices|devices\/gateway)(?:[/?#]|$)/;
+const isDeviceRequest = (value: unknown) => typeof value === 'string' && DEVICE_ROUTE.test(value);
+const isUntraced = (value: unknown) => isDiscoverRequest(value) || isDeviceRequest(value);
+
+/** The sampler for Sentry.init: private files, gallery bodies and device linking stay out of traces. */
 export function tracesSamplerAt(rate: number) {
   return (context: { name?: string; attributes?: Record<string, unknown>; normalizedRequest?: { url?: string }; inheritOrSampleWith: (fallback: number) => number }): number =>
-    isPrivateFileTrace(context) || isDiscoverRequest(context.name) || isDiscoverRequest(context.normalizedRequest?.url)
-      || Object.values(context.attributes ?? {}).some(isDiscoverRequest) ? 0 : context.inheritOrSampleWith(rate);
+    isPrivateFileTrace(context) || isUntraced(context.name) || isUntraced(context.normalizedRequest?.url)
+      || Object.values(context.attributes ?? {}).some(isUntraced) ? 0 : context.inheritOrSampleWith(rate);
+}
+
+/** The secret of a link being made, wherever it shows in a text: it sits after the # of the link and of Orbit's page. */
+const DEVICE_SECRET = /([#&?]device=)[A-Za-z0-9_-]{20,}/g;
+export const withoutDeviceSecret = (value: string): string => value.replace(DEVICE_SECRET, '$1[secret]');
+
+/** For the browser's error reports: the event with every device secret taken out, wherever it is written. */
+export function scrubDeviceSecret<E extends object>(event: E): E {
+  const seen = new WeakSet<object>();
+  const walk = (holder: Record<string, unknown>, depth: number) => {
+    if (seen.has(holder) || depth > MAX_DEPTH) return;
+    seen.add(holder);
+    for (const [key, value] of Object.entries(holder)) {
+      if (typeof value === 'string') {
+        if (value.includes('device=')) holder[key] = withoutDeviceSecret(value);
+      } else if (value !== null && typeof value === 'object') walk(value as Record<string, unknown>, depth + 1);
+    }
+  };
+  walk(event as Record<string, unknown>, 0);
+  return event;
 }
 
 /** The same text with every pass taken out. */
@@ -72,15 +97,32 @@ export function scrubPrivateAddress<E extends object>(event: E): E {
  */
 const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup/;
 
+/** What a trace's spans keep of a request: its headers, cookies and body, under the SDK's own names. */
+const REQUEST_ATTRIBUTE = /^http\.request\.(?:header|body)(?:\.|$)/;
+
+function dropRequestAttributes(data: Record<string, unknown> | undefined) {
+  if (data) for (const key of Object.keys(data)) if (REQUEST_ATTRIBUTE.test(key)) delete data[key];
+}
+
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;
-  const sensitiveRoute = (value: unknown) => isDiscoverRequest(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
-  const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown } } }).contexts;
-  if (request && (sensitiveRoute(request.url) || sensitiveRoute(contexts?.nextjs?.request_path))) {
+  const sensitiveRoute = (value: unknown) => isUntraced(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
+  const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown }; trace?: { data?: Record<string, unknown> } } }).contexts;
+  // A trace (beforeSendTransaction) also names its route, and keeps a copy of the request on its spans
+  const traced = contexts?.trace?.data;
+  const sensitive = [request?.url, contexts?.nextjs?.request_path, (event as { transaction?: unknown }).transaction, traced?.['http.target'], traced?.['url.full']].some(sensitiveRoute);
+  if (sensitive) {
+    dropRequestAttributes(traced);
+    const spans = (event as { spans?: { data?: Record<string, unknown> }[] }).spans;
+    if (Array.isArray(spans)) for (const span of spans) dropRequestAttributes(span?.data);
+  }
+  if (request && sensitive) {
     delete request.data;
     delete request.cookies;
     delete request.headers;
     delete request.query_string;
+    // The sign-in service's answer to signing in again comes in the address
+    if (typeof request.url === 'string' && isDeviceRequest(request.url)) request.url = request.url.split('?')[0];
   }
   // The breadcrumbs the SDK keeps of a failed fetch carry its request body too
   const breadcrumbs = (event as { breadcrumbs?: { data?: { url?: unknown; request_body?: unknown } }[] }).breadcrumbs;

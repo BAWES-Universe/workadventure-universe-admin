@@ -17,6 +17,8 @@ export interface SessionData {
   email: string | null;
   name: string | null;
   tags: string[];
+  /** When the person last proved who they are to the sign-in service (its `auth_time`, seconds), when it says so. */
+  authTime?: number;
   createdAt: number;
   expiresAt: number;
 }
@@ -30,12 +32,15 @@ function sessionKey(sessionId: string): string {
   return `orbit:session:v2:${digest}`;
 }
 
+const onceKey = (name: string): string => `orbit:once:v1:${createHash('sha256').update(name).digest('hex')}`;
+
 class SessionStore {
   private redisClient: RedisClient | null = null;
   private redisInitPromise: Promise<RedisClient | null> | null = null;
   private lastRedisFailure: number | null = null;
   private static readonly REDIS_RETRY_BACKOFF_MS = 5_000;
   private sessions = new Map<string, SessionData>();
+  private once = new Map<string, { value: string; expiresAt: number }>();
 
   private async getRedisClient() {
     if (this.redisClient?.isReady) return this.redisClient;
@@ -109,6 +114,38 @@ class SessionStore {
       return null;
     }
     return session;
+  }
+
+  /** Records that the person behind this session has just proved who they are again. The session ends when it would have. */
+  async recordSignIn(sessionId: string, authTime: number): Promise<boolean> {
+    const session = await this.getSession(sessionId);
+    if (!session) return false;
+    const key = sessionKey(sessionId);
+    const updated: SessionData = { ...session, authTime };
+    const client = await this.getRedisClient();
+    // XX and KEEPTTL: a session signed out in between is not made again, and none lasts longer for it
+    if (client) return (await client.set(key, JSON.stringify(updated), { XX: true, KEEPTTL: true })) === 'OK';
+    this.sessions.set(key, updated);
+    return true;
+  }
+
+  /** A value kept for a short while, to be read once. */
+  async holdOnce(name: string, value: string, seconds: number): Promise<void> {
+    const client = await this.getRedisClient();
+    if (client) await client.setEx(onceKey(name), seconds, value);
+    else this.once.set(onceKey(name), { value, expiresAt: Date.now() + seconds * 1000 });
+  }
+
+  /** Takes it: of two who ask, one gets it. */
+  async takeOnce(name: string): Promise<string | null> {
+    const client = await this.getRedisClient();
+    if (client) {
+      const value = await client.getDel(onceKey(name));
+      return value === null ? null : String(value);
+    }
+    const held = this.once.get(onceKey(name));
+    this.once.delete(onceKey(name));
+    return held && held.expiresAt > Date.now() ? held.value : null;
   }
 
   async deleteSession(sessionId: string): Promise<void> {
