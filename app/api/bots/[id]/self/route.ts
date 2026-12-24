@@ -9,7 +9,7 @@ export const runtime = 'nodejs';
  * POST /api/bots/:id/self
  * A person asks their Brick, in their own chat with it, to change its name, look, personality or voice. Body:
  * { userId, name?, characterTextureId?, personality?: { mode: 'add' | 'replace', text },
- *   voice?: { voiceId?, language?, expression?, on?: true } | { back: true } }. Only when `userId` is the owner of
+ *   voice?: { voiceId?, language?, expression?, on?: boolean } | { back: true } }. Only when `userId` is the owner of
  * Brick :id; for anyone else, and for a room bot, the answer is the same as for a Brick that does not exist.
  *
  *   200 { changed: { name?, characterTextureId?, chatInstructions?, voice? } }  each as { before, after }; empty when nothing differed

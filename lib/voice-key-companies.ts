@@ -867,8 +867,9 @@ export const VOICE_KEY_COMPANIES: VoiceKeyCompanyInfo[] = [
           description: ['description', { join: ['labels.descriptive', 'labels.accent', 'labels.gender', 'labels.age'] }],
           languages: ['verified_languages[].language', 'verified_languages[].locale', 'labels.language'],
           preview: 'preview_url',
-          // Its own voices and ones designed from a description; `cloned` and `professional` are copies of real people
-          stock: { field: 'category', values: ['premade', 'generated'] },
+          // Its own voices only: `cloned` and `professional` are copies of real people, and `generated` ones are designed and named
+          // by whoever holds the account
+          stock: { field: 'category', values: ['premade'] },
         },
       },
     },

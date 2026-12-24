@@ -7,30 +7,31 @@ import { voicesToOffer } from '@/lib/brick-voice';
 
 export const runtime = 'nodejs';
 
-const query = z.object({
+const body = z.object({
   userId: z.string().trim().min(1),
   language: z.string().trim().regex(/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/).optional(),
   wish: z.string().trim().max(200).optional(),
 });
 
 /**
- * GET /api/bots/:id/self/voices?userId=&language=&wish=
+ * POST /api/bots/:id/self/voices
  * The voices a person's own Brick can offer when they ask it to sound different: at most six of the company's own voices where
- * it already speaks. Only when `userId` is the owner of Brick :id; otherwise 404, as for a Brick that does not exist.
+ * it already speaks. Body: { userId, language?, wish? } (a body, so their words are in no address a log keeps). Only when
+ * `userId` is the owner of Brick :id; otherwise 404, as for a Brick that does not exist.
  *
- *   200 { voice: { name, language, expression, on }, canPick, languageListed, voices: [{ voiceId, name, description, languages }] }
+ *   200 { voice: { name, language, expression, on }, canPick, languageListed, currentSpeaks?, voices: [{ voiceId, name, description, languages }] }
  *
  * Auth: service token only.
  */
-export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     requireServiceToken(request);
     const { id } = await params;
-    const asked = Object.fromEntries([...request.nextUrl.searchParams].filter(([, value]) => value !== ''));
-    const parsed = query.safeParse(asked);
+    const parsed = body.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return NextResponse.json({ error: 'Invalid input data', details: parsed.error.issues }, { status: 400 });
-    if (!(await ownerAskingThrough(id, parsed.data.userId))) return NextResponse.json({ error: 'Brick not found' }, { status: 404 });
-    const answer = await voicesToOffer(id, parsed.data);
+    const ownerId = await ownerAskingThrough(id, parsed.data.userId);
+    if (!ownerId) return NextResponse.json({ error: 'Brick not found' }, { status: 404 });
+    const answer = await voicesToOffer(id, ownerId, parsed.data);
     return answer.ok ? NextResponse.json(answer.offer) : NextResponse.json({ error: answer.error }, { status: answer.status });
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') {

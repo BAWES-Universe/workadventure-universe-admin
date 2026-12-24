@@ -29,7 +29,8 @@ const voice = (voice_id: string, name: string, category: string, description: st
 const COMPANY = [
   voice('v-start', 'Rachel', 'premade', 'clear female voice'),
   voice('v-soft', 'Lily', 'premade', 'soft calm female voice'),
-  voice('v-deep', 'George', 'generated', 'deep warm male voice'),
+  voice('v-deep', 'George', 'premade', 'deep warm male voice'),
+  voice('v-made', 'Sounds like someone', 'generated', 'calm female voice'),
   voice('v-copy', 'A real singer', 'cloned', 'calm female voice'),
   voice('v-arabic', 'Salma', 'premade', 'female voice', 'ar'),
 ];
@@ -75,9 +76,9 @@ run('a Brick changes its voice when its owner asks', () => {
     const sara = await person('voice-sara');
     const made = await makeBrick(sara.id, { name: 'Pixel' });
 
-    const offered = await voicesToOffer(made.id, { wish: 'a calm woman', language: 'en' });
+    const offered = await voicesToOffer(made.id, sara.id, { wish: 'a calm woman', language: 'en' });
     expect(offered).toMatchObject({ ok: true, offer: { canPick: true, languageListed: true, voice: { name: 'Rachel', on: false } } });
-    // The copy of a real person is never offered, and the voice it has is not offered again
+    // Neither a copy of a real person nor a voice someone designed is offered, and the voice it has is not offered again
     expect(offered.ok && offered.offer.voices.map((one) => one.voiceId)).toEqual(['v-soft', 'v-deep']);
 
     expect(await changeItself(made.id, { userId: sara.uuid, voice: { voiceId: 'v-copy' } })).toMatchObject({ ok: false, status: 400 });
@@ -89,19 +90,23 @@ run('a Brick changes its voice when its owner asks', () => {
     expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 1 });
 
     const on = await changeItself(made.id, { userId: sara.uuid, voice: { on: true } });
-    expect(on).toMatchObject({ ok: true, changed: { voice: { before: { on: false }, after: { revision: 1, on: true } } } });
-    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 1 });
+    expect(on).toMatchObject({ ok: true, changed: { voice: { before: { on: false }, after: { revision: 2, name: 'Lily', on: true } } } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 2 });
 
     const second = await changeItself(made.id, { userId: sara.uuid, voice: { voiceId: 'v-deep', expression: 'restrained' } });
-    expect(second).toMatchObject({ ok: true, changed: { voice: { before: { revision: 1, name: 'Lily' }, after: { revision: 2, name: 'George', expression: 'restrained' } } } });
+    expect(second).toMatchObject({ ok: true, changed: { voice: { before: { revision: 2, name: 'Lily' }, after: { revision: 3, name: 'George', expression: 'restrained' } } } });
 
     const back = await changeItself(made.id, { userId: sara.uuid, voice: { back: true } });
-    expect(back).toMatchObject({ ok: true, changed: { voice: { after: { revision: 1, name: 'Lily', on: true } } } });
-    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 1 });
+    expect(back).toMatchObject({ ok: true, changed: { voice: { after: { revision: 2, name: 'Lily', on: true } } } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 2 });
+    // And again: the switch goes back off, on the same voice
+    expect(await changeItself(made.id, { userId: sara.uuid, voice: { back: true } })).toMatchObject({ ok: true, changed: { voice: { after: { revision: 1, name: 'Lily', on: false } } } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 1 });
 
+    // Turning it on was a step of its own, then the first change: back to no voice means voice off too
     const further = await changeItself(made.id, { userId: sara.uuid, voice: { back: true } });
-    expect(further).toMatchObject({ ok: true, changed: { voice: { after: { revision: null, name: null } } } });
-    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: null });
+    expect(further).toMatchObject({ ok: true, changed: { voice: { after: { revision: null, name: null, on: false } } } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: null });
     expect(await changeItself(made.id, { userId: sara.uuid, voice: { back: true } })).toMatchObject({ ok: false, status: 400 });
   });
 
@@ -114,6 +119,35 @@ run('a Brick changes its voice when its owner asks', () => {
     expect(revision.profile).toMatchObject({ speech: { voiceId: 'v-start' }, language: { mode: 'fixed', code: 'ar' } });
     await changeItself(made.id, { userId: nora.uuid, voice: { back: true } });
     expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: null });
+  });
+
+  it('takes back turning voice off and on without changing the voice, and never goes back to another company', async () => {
+    const huda = await person('voice-huda');
+    const made = await makeBrick(huda.id, { name: 'Pixel' });
+    const pageRevision = (number: number, providerId: string, voiceId: string) =>
+      prisma.botVoiceRevision.create({
+        data: { botId: made.id, number, publishedById: huda.id, profile: { recognition: { providerId: providers[1], model: 'nova-3' }, speech: { providerId, model: 'eleven_flash_v2_5', voiceId } } },
+      });
+    await pageRevision(1, randomUUID(), 'v-elsewhere');
+    await pageRevision(2, providers[0], 'v-soft');
+    await prisma.bot.update({ where: { id: made.id }, data: { voiceRevision: 2 } });
+    await prisma.botVoiceDraft.create({ data: { botId: made.id, updatedById: huda.id, profile: (await prisma.botVoiceRevision.findFirstOrThrow({ where: { botId: made.id, number: 2 } })).profile ?? {} } });
+
+    expect(await changeItself(made.id, { userId: huda.uuid, voice: { back: true } })).toMatchObject({ ok: false, status: 409 });
+
+    await changeItself(made.id, { userId: huda.uuid, voice: { on: true } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 3 });
+    await changeItself(made.id, { userId: huda.uuid, voice: { on: false } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: 4 });
+    expect(await changeItself(made.id, { userId: huda.uuid, voice: { back: true } })).toMatchObject({ ok: true, changed: { voice: { after: { on: true } } } });
+    expect(await row(made.id)).toEqual({ voiceEnabled: true, voiceRevision: 3 });
+
+    // A draft that only mirrored the voice follows it
+    await changeItself(made.id, { userId: huda.uuid, voice: { voiceId: 'v-deep' } });
+    const draft = await prisma.botVoiceDraft.findUniqueOrThrow({ where: { botId: made.id } });
+    expect(draft.profile).toMatchObject({ speech: { voiceId: 'v-deep' } });
+    // A language the voice doesn't list is said
+    expect(await changeItself(made.id, { userId: huda.uuid, voice: { language: 'ar' } })).toMatchObject({ ok: true, changed: { voice: { after: { speaksLanguage: false } } } });
   });
 
   it('is not found for anyone but its owner', async () => {

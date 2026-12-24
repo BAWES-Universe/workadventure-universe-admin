@@ -3,7 +3,7 @@
  * only to the Brick's owner.
  */
 import { NextRequest } from 'next/server';
-import { GET } from '@/app/api/bots/[id]/self/voices/route';
+import { POST } from '@/app/api/bots/[id]/self/voices/route';
 import { VOICES_OFFERED, voiceAskSchema, voicesMatching, voicesToOffer } from '@/lib/brick-voice';
 import { ownerAskingThrough } from '@/lib/brick-make';
 
@@ -26,10 +26,15 @@ const VOICES = [
 ];
 const ids = (answer: { voices: { voiceId: string }[] }) => answer.voices.map((one) => one.voiceId);
 
-const ask = (search: string, token: string | null = 'bot-server-secret') =>
-  GET(new NextRequest(`http://localhost:3333/api/bots/b1/self/voices${search}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} }), {
-    params: Promise.resolve({ id: 'b1' }),
-  });
+const ask = (body: Record<string, unknown>, token: string | null = 'bot-server-secret') =>
+  POST(
+    new NextRequest('http://localhost:3333/api/bots/b1/self/voices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    }),
+    { params: Promise.resolve({ id: 'b1' }) },
+  );
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -65,18 +70,28 @@ it(`offers at most ${VOICES_OFFERED}`, () => {
 it('takes a change of voice or going back, never both, and never an empty ask', () => {
   expect(voiceAskSchema.safeParse({ voiceId: 'adam', on: true }).success).toBe(true);
   expect(voiceAskSchema.safeParse({ back: true }).success).toBe(true);
-  for (const wrong of [{}, { back: true, voiceId: 'adam' }, { on: false }, { language: 'english please' }, { providerId: 'p1' }]) {
+  expect(voiceAskSchema.safeParse({ on: false }).success).toBe(true);
+  for (const wrong of [{}, { back: true, voiceId: 'adam' }, { back: true, on: false }, { language: 'english please' }, { providerId: 'p1' }]) {
     expect(voiceAskSchema.safeParse(wrong).success).toBe(false);
   }
 });
 
+it('keeps to the language it already speaks when none is asked, and knows three-letter codes', () => {
+  expect(ids(voicesMatching(VOICES, { wish: 'a woman', preferred: ['ar'] }))).toEqual(['salma']);
+  expect(ids(voicesMatching(VOICES, { language: 'ara' }))).toEqual(['salma']);
+  // The only voice that speaks it is the one it has: not offered again, and still a language that is listed
+  const only = voicesMatching(VOICES, { language: 'ar', current: 'salma' });
+  expect(only.language).toBe(true);
+  expect(ids(only)).toEqual(['dan']);
+});
+
 it('lists voices only for the bot server and only for the owner', async () => {
-  expect((await ask('?userId=sara', 'wrong')).status).toBe(401);
+  expect((await ask({ userId: 'sara' }, 'wrong')).status).toBe(401);
   owner.mockResolvedValue(null);
-  expect((await ask('?userId=omar')).status).toBe(404);
+  expect((await ask({ userId: 'omar' })).status).toBe(404);
   expect(offer).not.toHaveBeenCalled();
   owner.mockResolvedValue('owner-1');
-  expect((await ask('?userId=sara&language=ar&wish=&')).status).toBe(200);
-  expect(offer).toHaveBeenCalledWith('b1', { userId: 'sara', language: 'ar' });
-  expect((await ask('?language=ar')).status).toBe(400);
+  expect((await ask({ userId: 'sara', language: 'ar' })).status).toBe(200);
+  expect(offer).toHaveBeenCalledWith('b1', 'owner-1', { userId: 'sara', language: 'ar' });
+  expect((await ask({ language: 'ar' })).status).toBe(400);
 });

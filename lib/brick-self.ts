@@ -50,8 +50,8 @@ export async function changeItself(brickId: string, input: z.infer<typeof selfCh
   return prisma.$transaction(async (tx) => {
     // The Brick's row is held while it is read and written, so what is answered as "before" is what this save replaced, and a
     // Brick deleted or handed on a moment ago is left as it is
-    const [held] = await tx.$queryRaw<{ name: string; character_texture_id: string | null; chat_instructions: string | null; voice_revision: number | null }[]>(
-      Prisma.sql`SELECT "name", "character_texture_id", "chat_instructions", "voice_revision" FROM "bots" WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`,
+    const [held] = await tx.$queryRaw<{ name: string; character_texture_id: string | null; chat_instructions: string | null; voice_revision: number | null; voice_enabled: boolean }[]>(
+      Prisma.sql`SELECT "name", "character_texture_id", "chat_instructions", "voice_revision", "voice_enabled" FROM "bots" WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`,
     );
     if (!held) return NOT_THERE;
     const changed: SelfChanged = {};
