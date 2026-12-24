@@ -1337,6 +1337,73 @@ run('what a bot remembers about a person (real database)', () => {
     }
   });
 
+  it('a second late copy of the former account, on its way when the drop was reported, does not reset the new holder again', async () => {
+    const saved = storedPlayerId(`sara-${tag}@example.test`);
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.sara.id, isGuest: false, memories: memoryOf({ preferences: ['sara-own'] }) } });
+    const body = (preferences: string[], userId?: string) => ({ memories: [{ userUuid: saved, ...(userId ? { userId } : {}), isGuest: false, memories: memoryOf({ preferences }) }] });
+    const send = (preferences: string[], userId?: string) => save(asBotServer(`/api/bots/memory/${melodyId}`, body(preferences, userId)), params(melodyId));
+    await send(['omar-secret'], people.omar.id); await settle();
+    const late = asBotServer(`/api/bots/memory/${melodyId}`, body(['omar-secret'], people.omar.id));
+    jest.spyOn(late, 'json').mockImplementation(async () => {
+      await settle();
+      await dropped();
+      await send(['sara-new']); await settle();
+      return body(['omar-secret'], people.omar.id);
+    });
+    expect((await save(late, params(melodyId))).status).toBe(200);
+    await settle();
+    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId } })).toBe(0);
+    expect(JSON.stringify((await rows(melodyId, saved))?.memories)).toContain('sara-new');
+  });
+
+  /** Runs `act` and lets a report land after its first look: the Forgets cannot be read until the report's own two writes are in. */
+  async function whileReported<T>(forget: { id: string; botId: string; userUuid: string }, act: () => Promise<T>): Promise<T> {
+    let running: Promise<T> | undefined;
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`LOCK TABLE "bot_memory_forgets" IN ACCESS EXCLUSIVE MODE`;
+      running = act();
+      await settle();
+      await tx.botMemoryForget.deleteMany({ where: { id: forget.id } });
+      await tx.botMemoryForgetDone.createMany({ data: [{ botId: forget.botId, userUuid: forget.userUuid, doneAt: new Date() }] });
+    }, { timeout: 20_000 });
+    return running!;
+  }
+
+  it('writes nothing from an old save when the report lands between its two looks at the Forgets', async () => {
+    const write = jest.fn(async () => 'written');
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
+    const arrived = new Date();
+    await settle();
+    expect(await whileReported({ id: forget.id, botId: melodyId, userUuid: people.sara.uuid }, () => saveMemoryRow(melodyId, people.sara.uuid, null, write, undefined, arrived))).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('asks for no second reset when the report lands while a late copy of the former account is being looked at', async () => {
+    const saved = storedPlayerId(`sara-${tag}@example.test`);
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: saved } });
+    const arrived = new Date();
+    await settle();
+    await whileReported({ id: forget.id, botId: melodyId, userUuid: saved }, () => forgetFormerHolders(melodyId, [{ userId: people.omar.id, userUuid: saved }], arrived));
+    expect(await prisma.botMemoryForget.count({ where: { botId: melodyId } })).toBe(0);
+  });
+
+  it('notes nothing for a Brick that has been purged', async () => {
+    const botId = `purged-${tag}`;
+    const forget = await prisma.botMemoryForget.create({ data: { botId, userUuid: people.sara.uuid } });
+    await prisma.brickPurge.create({ data: { botId } });
+    try {
+      // The Forget pressed while the purge ran still goes
+      expect(await acknowledgeForgets(botId, [forget.id])).toBe(1);
+      expect(await prisma.botMemoryForget.count({ where: { botId } })).toBe(0);
+      expect(await prisma.botMemoryForgetDone.count({ where: { botId } })).toBe(0);
+    } finally {
+      await prisma.brickPurge.deleteMany({ where: { botId } });
+      await prisma.botMemoryForget.deleteMany({ where: { botId } });
+    }
+  });
+
   it('a late copy that names the former account never costs the new holder what the Brick had saved of theirs', async () => {
     const saved = storedPlayerId(`sara-${tag}@example.test`);
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, userId: people.sara.id, isGuest: false, memories: memoryOf({ preferences: ['sara-own'] }) } });
