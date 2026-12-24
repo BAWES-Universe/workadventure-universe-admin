@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { accountOfSaved, addressesStillKept, adoptEmailRows, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
+import { accountOfSaved, addressesStillKept, adoptEmailRows, forgetReportedSince, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
@@ -62,6 +62,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return json(request, { forgotten: deleted.count, everyone: true });
     }
 
+    const asked = new Date();
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
     // A row the release before #505 left under their email is moved first, so the Forget is of the person, not of one row.
@@ -88,6 +89,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       await lockPeople(tx, id, [pickedAs, person.userUuid, who, ...addresses]);
       // It may have been, a moment ago: it is the row they are kept in now that is forgotten, never whoever took its place
       const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
+      // Gone because this same Forget, sent twice, was carried out and reported while this one waited: what the Brick holds
+      // under their id now was made since, and is not this request's to delete
+      if (!now && (await forgetReportedSince(tx, id, [pickedAs, who], asked))) return 1;
       const nowAs = now?.userUuid ?? pickedAs;
       // And whose it is now: a save may have named the account on a row that had none while this one waited
       const ownerId = now?.userId ?? pickedUserId;
