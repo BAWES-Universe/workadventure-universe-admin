@@ -542,15 +542,18 @@ async function stripForgotten(tx: MemoryTx, botId: string, userUuid: string, row
  * Where both ids have a row with memory, the newer is used and the older is kept as history; where only one has, it is kept
  * with the newer mood, so an emotions-only save never hides what was remembered. It throws when it cannot: whoever is about to write
  * or forget must not go on as if the rows had moved. `keep` is a row somebody picked: where two become one, it is the one.
+ * Where that row was one of those moved, the answer is whose it was, even where the move removed it.
  */
-export async function adoptEmailRows(botId: string, keep?: number): Promise<void> {
+export async function adoptEmailRows(botId: string, keep?: number): Promise<string | null> {
   const email = '^[^@[:space:]]+@[^@[:space:]]+$';
   const found = await prisma.$queryRaw<{ id: string }[]>`SELECT "user_uuid" AS "id" FROM "bots_memory" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}
     UNION SELECT "user_uuid" FROM "bot_memory_item_forgets" WHERE "bot_id" = ${botId} AND "user_uuid" ~ ${email}`;
   // Only what the routes take for an email: the database counts fewer kinds of space, and an id that is not moved must not fail the rest
   const late = (found ?? []).filter(({ id }) => storedPlayerId(id) !== id);
-  if (late.length === 0) return;
+  if (late.length === 0) return null;
+  let keptOwner: string | null = null;
   await prisma.$transaction(async (tx) => {
+    keptOwner = null;
     if (await purgedUnderLock(tx, botId)) return;
     await lockRowMoves(tx, botId);
     await lockPeople(tx, botId, late.flatMap(({ id }) => [id, storedPlayerId(id)]));
@@ -558,6 +561,7 @@ export async function adoptEmailRows(botId: string, keep?: number): Promise<void
       const userUuid = storedPlayerId(sentAs);
       const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid: sentAs } } });
       const owner = await ownerOf(tx, sentAs, row);
+      if (row && row.id === keep) keptOwner = owner;
       const { aside } = await moveLateRow(tx, botId, sentAs, userUuid, row, owner, keep);
       // A row of another account keeps the Forgets it had, and they reach nobody else
       if (aside) await moveItemForgets(tx, botId, aside.from, aside.to, false);
@@ -578,6 +582,7 @@ export async function adoptEmailRows(botId: string, keep?: number): Promise<void
       if (aside) await stripForgotten(tx, botId, aside.to, { id: aside.rowId });
     }
   });
+  return keptOwner;
 }
 
 /**
