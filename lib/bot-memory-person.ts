@@ -388,7 +388,7 @@ interface Moved {
  * Whose a memory written under `sentAs` is: the account its row names, or else the one with that address, now or (as its
  * own id) from before it changed. The migration works it out the same way.
  */
-export async function ownerOf(tx: MemoryTx, sentAs: string, row: { userId: string | null } | null): Promise<string | null> {
+async function ownerOf(tx: MemoryTx, sentAs: string, row: { userId: string | null } | null): Promise<string | null> {
   if (row?.userId) return row.userId;
   const account = (await tx.user.findUnique({ where: { email: sentAs }, select: { id: true } })) ?? (await tx.user.findUnique({ where: { uuid: sentAs }, select: { id: true } }));
   return account?.id ?? null;
