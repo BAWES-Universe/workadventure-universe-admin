@@ -5,6 +5,8 @@
 ALTER TABLE "artifact_versions" ADD COLUMN "work_id" TEXT, ADD COLUMN "shown_before" BOOLEAN NOT NULL DEFAULT false;
 -- Nothing has written the record before this release, so it has no rows to fill
 ALTER TABLE "daily_publications" ADD COLUMN "work_id" TEXT;
+-- The same identity on each team Library revision, so it outlives the page it came from
+ALTER TABLE "library_item_versions" ADD COLUMN "work_id" TEXT;
 CREATE INDEX "daily_publications_user_id_work_id_idx" ON "daily_publications"("user_id", "work_id");
 
 -- Restores and copies of one's own page made before this column: their summary is the only record of where they came from
@@ -31,6 +33,10 @@ UPDATE "artifact_versions" v SET "work_id" = w."from_id"
 FROM "walk" w
 WHERE w."id" = v."id" AND NOT EXISTS (SELECT 1 FROM "came_from" f WHERE f."id" = w."from_id");
 
+UPDATE "library_item_versions" l SET "work_id" = COALESCE(s."work_id", s."id")
+FROM "library_items" i, "artifact_versions" s
+WHERE i."id" = l."item_id" AND s."artifact_id" = i."source_artifact_id" AND s."number" = l."source_version";
+
 -- What people could already see at this release stays seen, for every row holding the same work: published, on a link that
 -- still shows every change, or in a team Library. Marked on the rows, so deleting one page later does not make a copy new
 UPDATE "artifact_versions" v SET "shown_before" = true
@@ -41,8 +47,5 @@ WHERE COALESCE(v."work_id", v."id") IN (
   WHERE s."published_at" IS NOT NULL
      OR (a."open_scope" = 'link' AND a."follows_latest" AND a."published_version" IS NULL)
   UNION
-  SELECT COALESCE(s."work_id", s."id")
-  FROM "library_item_versions" l
-  JOIN "library_items" i ON i."id" = l."item_id"
-  JOIN "artifact_versions" s ON s."artifact_id" = i."source_artifact_id" AND s."number" = l."source_version"
+  SELECT "work_id" FROM "library_item_versions" WHERE "work_id" IS NOT NULL
 );

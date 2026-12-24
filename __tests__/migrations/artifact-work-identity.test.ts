@@ -32,7 +32,12 @@ run('the work identity of versions made before it was kept', () => {
       const original = await page(owner, null, [null, 'Changed', 'Restored version 1', 'Restored version 3', 'Restored version 9']);
       const copy = await page(owner, original.id, ['Copy of version 4', 'Changed', 'Restored version 1']);
       const theirs = await page(other, original.id, ['Copy of version 1']);
+      // A team copy of the restored version 3: its revision takes the same identity
+      const universe = await tx.universe.create({ data: { slug: `work-${randomUUID().slice(0, 8)}`, name: 'Team', ownerId: owner } });
+      const item = await tx.libraryItem.create({ data: { universeId: universe.id, title: 'Page', kind: 'page', makerBotId: 'bot', makerName: 'Scout', addedById: owner, addedByName: 'Maker', sourceArtifactId: original.id } });
+      const revision = await tx.libraryItemVersion.create({ data: { itemId: item.id, number: 1, title: 'Page', sourceVersion: 3, addedById: owner, addedByName: 'Maker', fileKey: `l/${item.id}`, sizeBytes: 1 } });
       for (const statement of backfill) await tx.$executeRawUnsafe(statement);
+      expect((await tx.libraryItemVersion.findUniqueOrThrow({ where: { id: revision.id } })).workId).toBe(original.rows[0]);
       const works = async (ids: string[]) => {
         const rows = await tx.artifactVersion.findMany({ where: { id: { in: ids } }, select: { id: true, workId: true } });
         return ids.map((id) => rows.find((row) => row.id === id)!.workId);
@@ -46,7 +51,12 @@ run('the work identity of versions made before it was kept', () => {
         const rows = await tx.artifactVersion.findMany({ where: { id: { in: ids } }, select: { id: true, shownBefore: true } });
         return ids.map((id) => rows.find((row) => row.id === id)!.shownBefore);
       };
-      // Nothing was public, so nothing is marked
+      // In a team Library is public to that team: the work of version 3 is marked wherever it is held
+      expect(await shown(original.rows)).toEqual([true, false, true, true, false]);
+      await tx.libraryItem.delete({ where: { id: item.id } });
+      await tx.artifactVersion.updateMany({ where: { id: { in: [...original.rows, ...copy.rows] } }, data: { shownBefore: false } });
+      for (const statement of backfill) await tx.$executeRawUnsafe(statement);
+      // Nothing is public, so nothing is marked
       expect(await shown([...original.rows, ...copy.rows])).toEqual(Array(8).fill(false));
 
       // Published once: every row holding that work is marked, in the copy too. A link that shows every change marks all of

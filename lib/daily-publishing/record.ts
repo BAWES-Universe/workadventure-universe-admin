@@ -41,28 +41,17 @@ export async function workOf(db: Db, artifactId: string, version: number): Promi
   return row ? (row.workId ?? row.id) : `${artifactId}:${version}`;
 }
 
-const rowsOf = (db: Db, work: string) => db.artifactVersion.findMany({
-  where: { OR: [{ id: work }, { workId: work }] },
-  select: { artifactId: true, number: true, publishedAt: true, shownBefore: true },
-});
-
-/** The team Library revisions this person made from any of those rows. */
-const givenFrom = (userId: string, rows: { artifactId: string; number: number }[], teamId?: string): Prisma.LibraryItemVersionWhereInput => ({
-  addedById: userId,
-  OR: rows.map((row) => ({ sourceVersion: row.number, item: { sourceArtifactId: row.artifactId, ...(teamId ? { universeId: teamId } : {}) } })),
-});
-
 /**
  * Whether people could already see the work in this version: published, shown by a link that showed every change, or given to
  * a team Library. Read BEFORE the write that publishes.
  */
 export async function wasShown(db: Db, userId: string, artifactId: string, version: number): Promise<boolean> {
   const work = await workOf(db, artifactId, version);
-  const rows = await rowsOf(db, work);
+  const rows = await db.artifactVersion.findMany({ where: { OR: [{ id: work }, { workId: work }] }, select: { publishedAt: true, shownBefore: true } });
   if (rows.some((row) => Boolean(row.publishedAt) || row.shownBefore === true)) return true;
-  // The record outlives a deleted page; a Library revision from before the record still stands there
-  if (await db.dailyPublication.findFirst({ where: { userId, workId: work, action: 'publish' }, select: { userId: true } })) return true;
-  return rows.length > 0 && Boolean(await db.libraryItemVersion.findFirst({ where: givenFrom(userId, rows), select: { id: true } }));
+  // The record and the Library revisions both outlive a deleted page
+  return Boolean(await db.dailyPublication.findFirst({ where: { userId, workId: work, action: 'publish' }, select: { userId: true } })) ||
+    Boolean(await db.libraryItemVersion.findFirst({ where: { addedById: userId, workId: work }, select: { id: true } }));
 }
 
 /** The zone a Game sends with an action: one it cannot mean is dropped, never a reason to refuse the action. */
@@ -117,9 +106,8 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   let team = creditable && teamId !== null && !history.some(row => row.teamId === teamId);
   if (team && teamId !== null) {
     // Given to this team before the record existed. The revision being recorded is already written, so it is left out
-    const rows = await rowsOf(tx, workId);
-    team = !rows.length || !(await tx.libraryItemVersion.findFirst({
-      where: { ...givenFrom(userId, rows, teamId), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
+    team = !(await tx.libraryItemVersion.findFirst({
+      where: { addedById: userId, workId, item: { universeId: teamId }, NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
       select: { id: true },
     }));
   }

@@ -4,7 +4,7 @@
 
 Each of these writes it in its own transaction, so neither lands without the other: publish, unpublish, restoring a version of a page open by link, taking a page off link sharing or putting a published one back, deleting a public page (`lib/artifact-service.ts`), and adding or updating a team copy (`lib/library-service.ts`). Only a publish can earn a day. The Game may send the person's zone in the `X-Time-Zone` header on publish, add and update; one that cannot be used is ignored. A new action that publishes or withdraws a page has to record it the same way.
 
-Old work does not earn again. A restored version and a copy of one's own page are the same work as what they copied (`artifact_versions.work_id`, kept on the record too so deleting a page changes nothing), and what a link that showed every change had shown stays shown (`shown_before`). A copy of someone else's page is a project of the copier's own.
+Old work does not earn again. A restored version and a copy of one's own page are the same work as what they copied (`artifact_versions.work_id`, kept on the record and on team revisions too, so deleting a page changes nothing), and what a link that showed every change had shown stays shown (`shown_before`). A copy of someone else's page is a project of the copier's own.
 
 ## Calling recordPublish
 

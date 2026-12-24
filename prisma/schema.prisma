@@ -402,6 +402,8 @@ model LibraryItemVersion {
   summary       String?  @db.VarChar(300)
   // Which version of the personal artifact this was copied from
   sourceVersion Int?     @map("source_version")
+  // The work that version holds, kept here so it outlives the personal page (lib/daily-publishing)
+  workId        String?  @map("work_id")
   addedById     String?  @map("added_by_id")
   addedByName   String   @map("added_by_name") @db.VarChar(100)
   fileKey       String   @map("file_key") @db.VarChar(255)

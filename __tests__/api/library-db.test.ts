@@ -769,6 +769,19 @@ run('the team Library (real database)', () => {
       ]);
     });
 
+    it('gives a team no second day after the copy it was given from is deleted', async () => {
+      await makeUniverse('gone', 'owner');
+      await join('gone', 'maker');
+      const source = await makeArtifact('maker', { openScope: 'link' });
+      const copy = (await copyArtifact(source.id, viewer(), 1, ctx())).artifact.id;
+      await addTeamCopy({ universeId: universes.gone, person: personOf('maker'), artifactId: copy, version: 1 }, ctx());
+      // From before the record: only the Library revision says the team has had this work
+      await prisma.dailyPublication.deleteMany({ where: { artifactId: copy } });
+      await deleteArtifact(copy, viewer(), ctx());
+      await addTeamCopy({ universeId: universes.gone, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      expect((await credits([source.id])).map((row) => [row.personal, row.team])).toEqual([[false, false]]);
+    });
+
     it('gives a team one day for a page, its copy and its restored versions, also from before the record', async () => {
       await makeUniverse('once', 'owner');
       await join('once', 'maker');
