@@ -69,3 +69,34 @@ it('sends nothing when nothing was changed', async () => {
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull());
   expect(patches).toEqual([]);
 });
+
+it('shows what is saved when there is nothing to send, in case an earlier save landed without its answer', async () => {
+  await openEdit();
+  const reads = () => fetchMock.mock.calls.filter(([path, init]) => path === '/api/admin/worlds/w1' && !init?.method).length;
+  const before = reads();
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await waitFor(() => expect(reads()).toBe(before + 1));
+});
+
+it('keeps the page as old as the form when the refresh after a save fails', async () => {
+  await openEdit();
+  const answer = fetchMock.getMockImplementation()!;
+  let saved = false;
+  fetchMock.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
+    if (init?.method === 'PATCH') {
+      saved = true;
+      patches.push(JSON.parse(init.body ?? '{}'));
+      // Someone else made the world private since the page loaded.
+      return { ok: true, status: 200, json: async () => ({ ...WORLD, name: 'Head office', isPublic: false }) };
+    }
+    if (saved && path === '/api/admin/worlds/w1') return { ok: false, status: 500, json: async () => ({}) };
+    return answer(path, init);
+  });
+  fireEvent.change(screen.getByDisplayValue('HQ'), { target: { value: 'Head office' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await screen.findByText('Failed to fetch world');
+  fireEvent.click(screen.getByRole('button', { name: /Edit/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await waitFor(() => expect(patches).toHaveLength(2));
+  expect(patches[1]).toEqual({ name: 'Head office', loaded: { slug: 'hq', isPublic: true } });
+});

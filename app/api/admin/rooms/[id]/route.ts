@@ -374,7 +374,7 @@ export async function PATCH(
     const selectsMap = data.mapUrl !== undefined || data.templateMapId !== undefined || updateData.slug !== undefined;
     const update = {
       // Even a template with the same URL must not attach to a different map after a concurrent switch.
-      where: selectsMap ? { id, slug: existing.slug, mapUrl: existing.mapUrl } : { id },
+      where: selectsMap ? { id, slug: existing.slug, mapUrl: existing.mapUrl, templateMapId: existing.templateMapId } : { id },
       data: updateData,
       include: {
         world: {
