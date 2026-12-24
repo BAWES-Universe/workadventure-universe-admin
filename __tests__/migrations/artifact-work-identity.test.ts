@@ -1,75 +1,130 @@
-/** Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database. Every row is rolled back. */
+/** Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database. Its rows are deleted afterwards. */
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { prisma } from '@/lib/db';
+import { publishArtifact } from '@/lib/artifact-service';
+import type { ArtifactFiles } from '@/lib/artifact-storage';
+import { reconcileWork } from '@/lib/daily-publishing/reconcile';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
-const migration = readFileSync(join(process.cwd(), 'prisma/migrations/20261224160000_artifact_work_identity/migration.sql'), 'utf8');
-// The statements that fill the new columns, one at a time
-const backfill = [
-  migration.slice(migration.indexOf('WITH RECURSIVE'), migration.indexOf('-- What people could already see')),
-  migration.slice(migration.indexOf('UPDATE "artifact_versions" v SET "shown_before"')),
-];
+
+interface Made { summary?: string; content?: string; media?: { name: string; contentType: string; sizeBytes: number }[] }
 
 run('the work identity of versions made before it was kept', () => {
+  const users: string[] = [];
+  const universes: string[] = [];
+  const stored = new Map<string, string>();
+  const files = { get: jest.fn(async (key: string) => stored.get(key)!) };
+  // Each version is made after the one before, as in life
+  let made = 0;
+
+  const person = async () => {
+    const id = (await prisma.user.create({ data: { uuid: randomUUID(), name: 'Maker' } })).id;
+    users.push(id);
+    return id;
+  };
+  const page = async (ownerId: string, copiedFromId: string | null, versions: Made[]) => {
+    const id = randomUUID();
+    await prisma.artifact.create({ data: { id, ownerId, makerBotId: 'bot', makerName: 'Scout', title: 'Page', kind: 'page', latestVersion: versions.length, copiedFromId } });
+    const rows: string[] = [];
+    for (const [index, { summary, content = `<p>${index}</p>`, media = [] }] of versions.entries()) {
+      const fileKey = `t/${id}/${index}`;
+      stored.set(fileKey, content);
+      rows.push((await prisma.artifactVersion.create({ data: {
+        artifactId: id, number: index + 1, summary, fileKey, sizeBytes: content.length, media,
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, made++)),
+      } })).id);
+    }
+    return { id, rows };
+  };
+  const read = async (ids: string[]) => {
+    const rows = await prisma.artifactVersion.findMany({ where: { id: { in: ids } }, select: { id: true, workId: true, shownBefore: true } });
+    return ids.map((id) => rows.find((row) => row.id === id)!);
+  };
+  const works = async (ids: string[]) => (await read(ids)).map((row) => row.workId);
+  const shown = async (ids: string[]) => (await read(ids)).map((row) => row.shownBefore);
+
+  afterEach(async () => {
+    await prisma.universe.deleteMany({ where: { id: { in: universes.splice(0) } } });
+    await prisma.user.deleteMany({ where: { id: { in: users.splice(0) } } });
+    stored.clear();
+    files.get.mockClear();
+  });
   afterAll(() => prisma.$disconnect());
 
-  it('follows restores and copies of one’s own page back to where the work first appeared', async () => {
-    const rolledBack = new Error('rolled back');
-    await expect(prisma.$transaction(async (tx) => {
-      const owner = (await tx.user.create({ data: { uuid: randomUUID(), name: 'Maker' } })).id;
-      const other = (await tx.user.create({ data: { uuid: randomUUID(), name: 'Other' } })).id;
-      const page = async (ownerId: string, copiedFromId: string | null, summaries: (string | null)[]) => {
-        const id = randomUUID();
-        await tx.artifact.create({ data: { id, ownerId, makerBotId: 'bot', makerName: 'Scout', title: 'Page', kind: 'page', latestVersion: summaries.length, copiedFromId } });
-        const rows = [];
-        for (const [index, summary] of summaries.entries()) {
-          rows.push(await tx.artifactVersion.create({ data: { artifactId: id, number: index + 1, summary, fileKey: `t/${id}/${index}`, sizeBytes: 1 } }));
-        }
-        return { id, rows: rows.map((row) => row.id) };
-      };
-      const original = await page(owner, null, [null, 'Changed', 'Restored version 1', 'Restored version 3', 'Restored version 9']);
-      const copy = await page(owner, original.id, ['Copy of version 4', 'Changed', 'Restored version 1']);
-      const theirs = await page(other, original.id, ['Copy of version 1']);
-      // A team copy of the restored version 3: its revision takes the same identity
-      const universe = await tx.universe.create({ data: { slug: `work-${randomUUID().slice(0, 8)}`, name: 'Team', ownerId: owner } });
-      const item = await tx.libraryItem.create({ data: { universeId: universe.id, title: 'Page', kind: 'page', makerBotId: 'bot', makerName: 'Scout', addedById: owner, addedByName: 'Maker', sourceArtifactId: original.id } });
-      const revision = await tx.libraryItemVersion.create({ data: { itemId: item.id, number: 1, title: 'Page', sourceVersion: 3, addedById: owner, addedByName: 'Maker', fileKey: `l/${item.id}`, sizeBytes: 1 } });
-      for (const statement of backfill) await tx.$executeRawUnsafe(statement);
-      expect((await tx.libraryItemVersion.findUniqueOrThrow({ where: { id: revision.id } })).workId).toBe(original.rows[0]);
-      const works = async (ids: string[]) => {
-        const rows = await tx.artifactVersion.findMany({ where: { id: { in: ids } }, select: { id: true, workId: true } });
-        return ids.map((id) => rows.find((row) => row.id === id)!.workId);
-      };
-      const first = original.rows[0];
-      expect(await works(original.rows)).toEqual([null, null, first, first, null]);
-      expect(await works(copy.rows)).toEqual([first, null, first]);
-      expect(await works(theirs.rows)).toEqual([null]);
+  it('follows restores and copies of one’s own page only where the file is the same', async () => {
+    const owner = await person();
+    const original = await page(owner, null, [
+      { content: 'first' },
+      { content: 'second' },
+      { summary: 'Restored version 1', content: 'first' },
+      { summary: 'Restored version 3', content: 'first' },
+      // Somebody's own words: the file is another one, of the same size
+      { summary: 'Restored version 1', content: 'other' },
+      { summary: 'Restored version 9', content: 'first' },
+      // The same page with another picture is other work
+      { summary: 'Restored version 1', content: 'first', media: [{ name: 'a.png', contentType: 'image/png', sizeBytes: 3 }] },
+    ]);
+    const copy = await page(owner, original.id, [{ summary: 'Copy of version 4', content: 'first' }, { content: 'mine' }, { summary: 'Restored version 1', content: 'first' }]);
+    const other = await person();
+    const theirs = await page(other, original.id, [{ summary: 'Copy of version 1', content: 'first' }]);
 
-      const shown = async (ids: string[]) => {
-        const rows = await tx.artifactVersion.findMany({ where: { id: { in: ids } }, select: { id: true, shownBefore: true } });
-        return ids.map((id) => rows.find((row) => row.id === id)!.shownBefore);
-      };
-      // In a team Library is public to that team: the work of version 3 is marked wherever it is held
-      expect(await shown(original.rows)).toEqual([true, false, true, true, false]);
-      await tx.libraryItem.delete({ where: { id: item.id } });
-      await tx.artifactVersion.updateMany({ where: { id: { in: [...original.rows, ...copy.rows] } }, data: { shownBefore: false } });
-      for (const statement of backfill) await tx.$executeRawUnsafe(statement);
-      // Nothing is public, so nothing is marked
-      expect(await shown([...original.rows, ...copy.rows])).toEqual(Array(8).fill(false));
+    await reconcileWork(owner, files);
 
-      // Published once: every row holding that work is marked, in the copy too. A link that shows every change marks all of
-      // its page and the copies of it
-      await tx.artifactVersion.update({ where: { id: first }, data: { publishedAt: new Date() } });
-      const live = await page(owner, null, [null, 'Changed']);
-      await tx.artifact.update({ where: { id: live.id }, data: { openScope: 'link', followsLatest: true } });
-      const ofLive = await page(owner, live.id, ['Copy of version 2']);
-      for (const statement of backfill) await tx.$executeRawUnsafe(statement);
-      expect(await shown(original.rows)).toEqual([true, false, true, true, false]);
-      expect(await shown(copy.rows)).toEqual([true, false, true]);
-      expect(await shown([...live.rows, ...ofLive.rows, ...theirs.rows])).toEqual([true, true, true, false]);
-      throw rolledBack;
-    })).rejects.toBe(rolledBack);
+    const first = original.rows[0];
+    expect(await works(original.rows)).toEqual([null, null, first, first, original.rows[4], null, original.rows[6]]);
+    expect(await works(copy.rows)).toEqual([first, null, first]);
+    expect(await works(theirs.rows)).toEqual([null]);
+    expect(await shown([...original.rows, ...copy.rows])).toEqual(Array(10).fill(false));
+    // Settled once: nothing is read again
+    files.get.mockClear();
+    await reconcileWork(owner, files);
+    expect(files.get).not.toHaveBeenCalled();
+  });
+
+  it('gives a team Library revision the same identity, and marks what people could already see', async () => {
+    const owner = await person();
+    const original = await page(owner, null, [{ content: 'first' }, { content: 'second' }, { summary: 'Restored version 1', content: 'first' }]);
+    const universe = await prisma.universe.create({ data: { slug: `work-${randomUUID().slice(0, 8)}`, name: 'Team', ownerId: owner } });
+    universes.push(universe.id);
+    const item = await prisma.libraryItem.create({ data: { universeId: universe.id, title: 'Page', kind: 'page', makerBotId: 'bot', makerName: 'Scout', addedById: owner, addedByName: 'Maker', sourceArtifactId: original.id } });
+    const revision = await prisma.libraryItemVersion.create({ data: { itemId: item.id, number: 1, title: 'Page', sourceVersion: 3, addedById: owner, addedByName: 'Maker', fileKey: `l/${item.id}`, sizeBytes: 5 } });
+    const live = await page(owner, null, [{ content: 'a' }, { content: 'b' }]);
+    await prisma.artifact.update({ where: { id: live.id }, data: { openScope: 'link', followsLatest: true } });
+    const ofLive = await page(owner, live.id, [{ summary: 'Copy of version 2', content: 'b' }]);
+
+    await reconcileWork(owner, files);
+
+    expect((await prisma.libraryItemVersion.findUniqueOrThrow({ where: { id: revision.id } })).workId).toBe(original.rows[0]);
+    expect(await shown(original.rows)).toEqual([true, false, true]);
+    expect(await shown([...live.rows, ...ofLive.rows])).toEqual([true, true, true]);
+  });
+
+  it('counts a restore made before the upgrade as the work it restored, at the first publish after it', async () => {
+    const owner = await person();
+    const identifier = (await prisma.user.findUniqueOrThrow({ where: { id: owner } })).uuid;
+    const original = await page(owner, null, [{ content: 'first' }, { content: 'second' }, { summary: 'Restored version 1', content: 'first' }]);
+    // Version 1 was published before anything was recorded
+    await prisma.artifactVersion.update({ where: { id: original.rows[0] }, data: { publishedAt: new Date(Date.UTC(2026, 0, 2)) } });
+    await prisma.artifact.update({ where: { id: original.id }, data: { openScope: 'link', publishedVersion: 1, publishedTitle: 'Page' } });
+    const viewer = { person: { signedIn: true, identifier }, inChat: false };
+
+    await publishArtifact(original.id, viewer, { version: 3 }, { files: files as unknown as ArtifactFiles, now: new Date() });
+
+    expect(await prisma.dailyPublication.findFirstOrThrow({ where: { userId: owner } }))
+      .toMatchObject({ workId: original.rows[0], personal: false, dayEarned: false });
+  });
+
+  it('leaves what it cannot read for later, and refuses nothing', async () => {
+    const owner = await person();
+    const original = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
+    const said = jest.spyOn(console, 'error').mockImplementation(() => {});
+    files.get.mockRejectedValueOnce(new Error('bucket down'));
+
+    await expect(reconcileWork(owner, files)).resolves.toBeUndefined();
+    expect(await works(original.rows)).toEqual([null, null]);
+
+    await reconcileWork(owner, files);
+    expect(await works(original.rows)).toEqual([null, original.rows[0]]);
+    said.mockRestore();
   });
 });

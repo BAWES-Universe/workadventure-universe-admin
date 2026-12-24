@@ -7,6 +7,7 @@ import { artifactFiles } from '@/lib/artifact-storage';
 import { getServerLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
 import { recordPublish, wasShown, zoneOf } from '@/lib/daily-publishing/record';
+import { reconcileWork } from '@/lib/daily-publishing/reconcile';
 import {
   ArtifactError,
   MAX_NAME_LENGTH,
@@ -457,6 +458,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     throw new ArtifactError('no_authority', 403, 'Only something you made yourself can be given to a team for good. This one is a copy of someone else’s work.');
   }
   const sourceVersion = input.version ?? source.latestVersion;
+  // Before the version is read: its identity goes onto the team copy
+  await reconcileWork(who.id, files);
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
@@ -571,6 +574,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
     throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
   }
   if (source.kind !== item.kind) throw new ArtifactError('original_changed_kind', 422, 'The original is not the same kind of thing any more.');
+  await reconcileWork(who.id, files);
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: input.version } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
