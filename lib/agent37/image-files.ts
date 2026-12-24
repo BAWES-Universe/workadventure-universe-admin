@@ -27,7 +27,7 @@
 import { HOME_FALLBACK_URL, HOME_PAGE, HOME_PAGE_PATH, HOME_POLICY } from '@/lib/agent37/home-page';
 
 /** Goes up when anything in the image changes; the machine's own set-up (`universe-up`) is redone when it differs from the one it saw. */
-export const IMAGE_SETUP_VERSION = '6';
+export const IMAGE_SETUP_VERSION = '7';
 
 /** The base image. A dated tag is better for reproducible builds; the registered image is pinned by digest at build anyway. */
 export const BASE_IMAGE = 'ghcr.io/agent37-platform/hermes-base';
@@ -65,10 +65,21 @@ const UNIVERSE_FIT_PY = String.raw`import base64
 import http.client
 import json
 import os
+import signal
 import socket
 import struct
 import sys
 
+# The whole fit has a deadline: a browser that closes or stops answering half way must never hold the start-up (the computer is brought up with this lock held)
+FIT_SECONDS = 15
+
+
+def too_slow(signum, frame):
+    raise SystemExit("fit took longer than %d seconds" % FIT_SECONDS)
+
+
+signal.signal(signal.SIGALRM, too_slow)
+signal.alarm(FIT_SECONDS)
 WIDTH = int(sys.argv[1])
 HEIGHT = int(sys.argv[2])
 
@@ -116,7 +127,11 @@ key = base64.b64encode(os.urandom(16)).decode()
 sock.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1:9222\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (path, key)).encode())
 reply = b""
 while b"\r\n\r\n" not in reply:
-    reply += sock.recv(1)
+    byte = sock.recv(1)
+    # A browser that closes during the upgrade answers with nothing, for ever: that is the end, not a wait
+    if not byte or len(reply) > 8192:
+        raise SystemExit("devtools closed during the upgrade")
+    reply += byte
 if b" 101 " not in reply.split(b"\r\n")[0]:
     raise SystemExit("devtools refused")
 counter = [0]

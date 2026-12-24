@@ -75,7 +75,7 @@ describe('what the image holds for the Home page', () => {
   });
 
   it('goes up one in the set-up version, and the script is still well formed', () => {
-    expect(Number(IMAGE_SETUP_VERSION)).toBeGreaterThanOrEqual(6);
+    expect(Number(IMAGE_SETUP_VERSION)).toBeGreaterThanOrEqual(7);
     const run = spawnSync('sh', ['-n'], { input: up(), encoding: 'utf8' });
     expect(run.status).toBe(0);
   });
@@ -315,7 +315,7 @@ describe('the browser window covers the whole screen of the computer', () => {
   };
 
   /** A browser's DevTools that keeps its window where the test says, and records every call it is asked for. */
-  const devtools = async (window: { windowState: string; width: number; height: number }) => {
+  const devtools = async (window: { windowState: string; width: number; height: number }, mode: 'answer' | 'close' | 'silent' = 'answer') => {
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
     const server = createServer((req, res) => {
       if (req.url === '/json/version') {
@@ -327,6 +327,12 @@ describe('the browser window covers the whole screen of the computer', () => {
       }
     });
     server.on('upgrade', (req, socket) => {
+      // A browser that closes during the upgrade, and one that takes the upgrade and then never answers
+      if (mode === 'close') return void socket.destroy();
+      if (mode === 'silent') {
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')}\r\n\r\n`);
+        return;
+      }
       const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
       socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
       let buffer = Buffer.alloc(0);
@@ -363,17 +369,19 @@ describe('the browser window covers the whole screen of the computer', () => {
     return { calls, port: (server.address() as AddressInfo).port, close: () => server.close() };
   };
 
-  const runFit = async (window: { windowState: string; width: number; height: number }, screen: [number, number]) => {
+  const runFit = async (window: { windowState: string; width: number; height: number }, screen: [number, number], mode: 'answer' | 'close' | 'silent' = 'answer', seconds = 15) => {
     const dir = mkdtempSync(join(tmpdir(), 'universe-fit-'));
-    const fake = await devtools(window);
+    const fake = await devtools(window, mode);
     try {
       // The script talks to port 9222 in the image; here it is pointed at the test's own browser
-      writeFileSync(join(dir, 'fit.py'), fitScript().split('9222').join(String(fake.port)));
+      writeFileSync(join(dir, 'fit.py'), fitScript().split('9222').join(String(fake.port)).replace('FIT_SECONDS = 15', `FIT_SECONDS = ${seconds}`));
       const child = spawn('python3', ['-I', join(dir, 'fit.py'), String(screen[0]), String(screen[1])], { stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '';
+      let err = '';
       child.stdout.on('data', (data) => (out += data));
+      child.stderr.on('data', (data) => (err += data));
       const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
-      return { code, out, calls: fake.calls.map((call) => call.method + ' ' + JSON.stringify(call.params.bounds ?? {})) };
+      return { code, out, err, calls: fake.calls.map((call) => call.method + ' ' + JSON.stringify(call.params.bounds ?? {})) };
     } finally {
       fake.close();
       rmSync(dir, { recursive: true, force: true });
@@ -399,5 +407,31 @@ describe('the browser window covers the whole screen of the computer', () => {
     // Maximized but not over the screen (the screen is bigger than when it was maximized): fitted again
     const stale = await runFit({ windowState: 'maximized', width: 1440, height: 900 }, [1920, 1200]);
     expect(stale.calls.filter((call) => call.startsWith('Browser.setWindowBounds'))).toHaveLength(2);
+  });
+
+  python('a browser that closes during the upgrade ends the fit at once instead of waiting for ever', async () => {
+    const started = Date.now();
+    const result = await runFit({ windowState: 'normal', width: 1440, height: 900 }, [1920, 1200], 'close');
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('devtools closed during the upgrade');
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  python('a browser that stops answering half way ends the fit at the deadline for the whole fit', async () => {
+    const started = Date.now();
+    const result = await runFit({ windowState: 'normal', width: 1440, height: 900 }, [1920, 1200], 'silent', 1);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('fit took longer than 1 seconds');
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  it('the deadline is shorter than the wait the start-up allows for the computer to come up, and a failed fit never stops it being ready', () => {
+    expect(fitScript()).toMatch(/FIT_SECONDS = 15\b/);
+    expect(up()).toContain("<<'FITEND' || true");
+  });
+
+  it('the combined image has a set-up version of its own, apart from the one the Home page change shipped with (6)', () => {
+    expect(Number(IMAGE_SETUP_VERSION)).not.toBe(6);
+    expect(Number(IMAGE_SETUP_VERSION)).toBeGreaterThan(6);
   });
 });
