@@ -823,15 +823,31 @@ export interface HeldFacts {
   held: number;
   /** Universe AI replies the person still has for chat in this window. */
   chatLeft: number;
+  /** When it can be checked again: after the window's end when the day's runs are used up too. */
+  eligibleAt: string;
+}
+
+/** The runs a day that count for a person, the same rows a claim counts. */
+export const countedDayRuns = (ownerId: string, now: Date) => ({ ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId, kind: { not: 'reminder' } } });
+
+/** At the runs of a day, when one is free again (enough of the counted ones are a day old); null while there is room. */
+export async function dayRunFreeAt(ownerId: string, now: Date, runsPerDay: number): Promise<Date | null> {
+  const where = countedDayRuns(ownerId, now);
+  const today = await prisma.brickItemRun.count({ where });
+  if (today < runsPerDay) return null;
+  const [run] = await prisma.brickItemRun.findMany({ where, select: { claimedAt: true }, orderBy: { claimedAt: 'asc' }, skip: today - runsPerDay, take: 1 });
+  return run?.claimedAt ? new Date(run.claimedAt.getTime() + DAY) : null;
 }
 
 /** What a held notice says in figures, from the same calculation that holds the run; undefined when nothing holds now or it can't be read. */
 async function heldFacts(ownerId: string, now: Date): Promise<HeldFacts | undefined> {
   try {
-    const [standing, { signedIn }, extra] = await Promise.all([goalsStanding(ownerId, now), getUniverseAiReplyLimits(), runningExtra(ownerId, now)]);
-    if (!standing.hold) return undefined;
+    const [standing, { signedIn }, extra, { runsPerDay }] = await Promise.all([goalsStanding(ownerId, now), getUniverseAiReplyLimits(), runningExtra(ownerId, now), getBrickLimits()]);
+    if (!standing.hold || !standing.resumesAt) return undefined;
+    const freeAt = await dayRunFreeAt(ownerId, now, runsPerDay);
+    const eligibleAt = (freeAt && freeAt > standing.resumesAt ? freeAt : standing.resumesAt).toISOString();
     const perWindow = (await repliesPerWindowFor(ownerId, signedIn, now)) * (extra?.multiplier ?? 1);
-    return { reason: standing.hold, used: standing.tasks, share: standing.share, held: standing.inFlight, chatLeft: Math.max(0, perWindow - standing.chat - standing.tasks) };
+    return { reason: standing.hold, used: standing.tasks, share: standing.share, held: standing.inFlight, chatLeft: Math.max(0, perWindow - standing.chat - standing.tasks), eligibleAt };
   } catch (error) {
     console.error('[BrickItems] Could not read the figures of a held notice:', error instanceof Error ? error.message : 'unknown');
     return undefined;

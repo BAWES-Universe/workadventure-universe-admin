@@ -158,7 +158,7 @@ run('goals and tasks on the Usage page', () => {
     await replies(rami, share, { channel: 'task' });
     await replies(rami, 2);
     const { held } = await claimWork(new Date(), 500);
-    expect(held.find((one) => one.itemId === due.id)?.facts).toEqual({ reason: 'share_full', used: share, share, held: 0, chatLeft: total - share - 2 });
+    expect(held.find((one) => one.itemId === due.id)?.facts).toEqual({ reason: 'share_full', used: share, share, held: 0, chatLeft: total - share - 2, eligibleAt: (await goalUsage(rami.id)).resumesAt });
   });
 
   it('holds a place for a run that is still going, and shows it', async () => {

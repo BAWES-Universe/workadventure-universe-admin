@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { countedUsage, goalsStanding, NEVER_RAN, UNIVERSE_AI_RUN, type GoalsHold } from '@/lib/brick-items';
+import { countedDayRuns, countedUsage, dayRunFreeAt, goalsStanding, type GoalsHold } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
@@ -11,7 +11,6 @@ import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
  * why, and one line for each run of this window. Reading only: nothing here changes a limit, a count, a run or a window.
  */
 
-const DAY = 24 * 60 * 60 * 1000;
 /** More than a page shows; a person has a handful waiting, and one window holds no more runs than the runs a day. */
 const LISTED = 50;
 
@@ -62,12 +61,11 @@ export interface GoalUsage {
 
 export async function goalUsage(personId: string, now: Date = new Date()): Promise<GoalUsage> {
   const [standing, limits, brickLimits] = await Promise.all([goalsStanding(personId, now), getUniverseAiReplyLimits(), getBrickLimits()]);
-  const dayRuns = { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: personId, kind: { not: 'reminder' } } };
   const liveBrick = { ownerId: personId, roomId: null, deletedAt: null };
   // Their own keys only: a Brick pinned to one of the server's providers is paid for by nobody of theirs and is counted like any other
   const ownKeys = (await prisma.botsAiProvider.findMany({ where: { ownerId: personId }, select: { providerId: true } })).map((key) => key.providerId);
   const [today, ownKeyBricks, held, extra] = await Promise.all([
-    prisma.brickItemRun.count({ where: dayRuns }),
+    prisma.brickItemRun.count({ where: countedDayRuns(personId, now) }),
     prisma.bot.findMany({ where: { ...liveBrick, aiProviderRef: { in: ownKeys } }, select: { id: true, name: true }, orderBy: { createdAt: 'asc' } }),
     // What can wait at all: an item that is on, on a Brick that is on, on Universe AI, and not a reminder (fixed text, no AI)
     prisma.brickItem.findMany({
@@ -84,18 +82,14 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     }),
     runningExtra(personId, now),
   ]);
-  // At the runs of a day, a run is free again when enough of the counted ones are a day old
   const dailyFull = today >= brickLimits.runsPerDay;
-  const freeAt = dailyFull
-    ? (await prisma.brickItemRun.findMany({ where: dayRuns, select: { claimedAt: true }, orderBy: { claimedAt: 'asc' }, skip: today - brickLimits.runsPerDay, take: 1 }))[0]?.claimedAt
-    : undefined;
+  const freeDay = dailyFull ? await dayRunFreeAt(personId, now, brickLimits.runsPerDay) : null;
   const waiting: WaitingItem[] = [];
   for (const item of held) {
     // The window or the share comes first, as it does when a run is handed out. A held item with room again is about to run: not waiting
     const reason = standing.hold ?? (dailyFull ? 'daily_runs' : null);
     if (!reason) continue;
     // With both used up, the later of the two is when it can run
-    const freeDay = freeAt ? new Date(freeAt.getTime() + DAY) : null;
     const eligible = reason === 'daily_runs' ? freeDay : freeDay && standing.resumesAt && freeDay > standing.resumesAt ? freeDay : standing.resumesAt;
     waiting.push({ itemId: item.id, brickId: item.botId, brickName: item.bot.name, kind: item.kind, words: item.words, reason, eligibleAt: eligible?.toISOString() ?? null });
   }
