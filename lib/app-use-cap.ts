@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { extraRoom } from './extra-room';
 import { prisma } from '@/lib/db';
 import { currentAppResolutions } from '@/lib/app-use-resolution';
@@ -42,36 +43,31 @@ type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
 type AppPrice = { memberMicros: number; providerExposureMicros: number };
 type ComposioEstimate = { composioSteps: number; providerExposureMicros: number };
 
-/** This month's App use that counts against the two Limits: everyone's together, and each asked person's own. One read. */
-async function monthAppUse(tx: Tx | typeof prisma, personIds: string[], now: Date): Promise<{ total: number; member: Map<string, number> }> {
-  const month = monthOf(now);
-  const keys = personIds.map((id) => `person:${id}`);
-  // The reservation date determines the month even if the release comes later.
-  // A historic failed response might have been a timeout. Only a new explicit
-  // release gives room back. Provider exposure survives every member release.
-  const rows = await tx.$queryRaw<{ person: string | null; total: bigint; member: bigint }[]>`
-    SELECT CASE WHEN e.person_key = ANY(${keys}::text[]) THEN e.person_key END AS person,
-           COALESCE(SUM(CASE WHEN jsonb_typeof(e.detail->'providerExposureMicros') = 'number'
+type MonthUse = { total: number; member: number };
+
+/** What one use counts toward the limit everyone shares. */
+const countedForEveryone = Prisma.sql`CASE WHEN jsonb_typeof(e.detail->'providerExposureMicros') = 'number'
                     THEN (e.detail->>'providerExposureMicros')::bigint
                     -- Earlier hosted uses kept the provider estimate alongside the member override.
                     WHEN COALESCE(e.detail->>'provider', 'composio') = 'composio'
                       AND jsonb_typeof(e.detail->'listMicros') = 'number'
-                    THEN (e.detail->>'listMicros')::bigint ELSE e.cost_micros END), 0)::bigint AS total,
-           COALESCE(SUM(e.cost_micros) FILTER (WHERE r.action IS DISTINCT FROM 'release'), 0)::bigint AS member
-    FROM meter_events e
+                    THEN (e.detail->>'listMicros')::bigint ELSE e.cost_micros END`;
+
+/** This month's App uses that count against the two Limits. */
+function usesOfTheMonth(now: Date): Prisma.Sql {
+  const month = monthOf(now);
+  // The reservation date determines the month even if the release comes later.
+  // A historic failed response might have been a timeout. Only a new explicit
+  // release gives room back. Provider exposure survives every member release.
+  return Prisma.sql`FROM meter_events e
     LEFT JOIN ${currentAppResolutions} r ON r.event_id = e.event_id
     WHERE e.pool = 'chat' AND e.kind = 'app_use' AND e.route = 'app' AND e.payer_kind = 'universe'
       AND e.occurred_at >= ${month.start} AND e.occurred_at < ${month.end}
-      AND COALESCE(e.detail->>'capExempt', 'false') <> 'true'
-    GROUP BY 1`;
-  return {
-    total: rows.reduce((sum, row) => sum + Number(row.total), 0),
-    member: new Map(rows.flatMap((row) => (row.person ? [[row.person.slice('person:'.length), Number(row.member)] as const] : []))),
-  };
+      AND COALESCE(e.detail->>'capExempt', 'false') <> 'true'`;
 }
 
 /** Whether one more use at this price fits under both Limits right now: null when it does, else which one stops it. Reads only. */
-async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, amount: AppPrice | ComposioEstimate, now: Date, known?: Awaited<ReturnType<typeof monthAppUse>>): Promise<'month' | 'person' | 'not_set' | null> {
+async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, amount: AppPrice | ComposioEstimate, now: Date, known?: MonthUse): Promise<'month' | 'person' | 'not_set' | null> {
   const settings = await getMeterSettings(tx);
   // Ready-made already priced an actual reservation. For a planned Composio job,
   // read the per-step member override with the ceilings, preserving a zero override.
@@ -79,10 +75,18 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, amount
   const price = 'memberMicros' in amount ? amount.memberMicros
     : settings.appUseMicros === null ? exposure : settings.appUseMicros * amount.composioSteps;
   if ((exposure > 0 && settings.appUseCeilingMicros === null) || (price > 0 && settings.appUseMemberCeilingMicros === null)) return 'not_set';
-  const use = known ?? await monthAppUse(tx, personId ? [personId] : [], now);
+  let use = known;
+  if (!use) {
+    const [row] = await tx.$queryRaw<{ total: bigint; member: bigint }[]>`
+      SELECT COALESCE(SUM(${countedForEveryone}), 0)::bigint AS total,
+             COALESCE(SUM(e.cost_micros) FILTER (WHERE e.person_key = ${personId ? `person:${personId}` : null}
+                      AND r.action IS DISTINCT FROM 'release'), 0)::bigint AS member
+      ${usesOfTheMonth(now)}`;
+    use = { total: Number(row.total), member: Number(row.member) };
+  }
   if (exposure > 0 && use.total + exposure > (settings.appUseCeilingMicros ?? 0)) return 'month';
   if (price > 0 && personId) {
-    const short = (use.member.get(personId) ?? 0) + price - (settings.appUseMemberCeilingMicros ?? 0);
+    const short = use.member + price - (settings.appUseMemberCeilingMicros ?? 0);
     // A gift only extends the person's share. The platform ceiling above still applies.
     if (short > 0 && short > await extraRoom(tx, personId, 'apps', now)) return 'person';
   }
@@ -123,10 +127,18 @@ export async function appUseHasRoom(personId: string | null, estimate: number | 
  * person's own share, for what raising the shared limit would do for them. A read that fails counts as no room.
  */
 export async function appRoomForMany(personIds: string[], now: Date = new Date()) {
-  const use = await monthAppUse(prisma, personIds, now);
+  const keys = personIds.map((id) => `person:${id}`);
+  const rows = await prisma.$queryRaw<{ person: string | null; total: bigint; member: bigint }[]>`
+    SELECT CASE WHEN e.person_key = ANY(${keys}::text[]) THEN e.person_key END AS person,
+           COALESCE(SUM(${countedForEveryone}), 0)::bigint AS total,
+           COALESCE(SUM(e.cost_micros) FILTER (WHERE r.action IS DISTINCT FROM 'release'), 0)::bigint AS member
+    ${usesOfTheMonth(now)}
+    GROUP BY 1`;
+  const total = rows.reduce((sum, row) => sum + Number(row.total), 0);
+  const members = new Map(rows.map((row) => [row.person, Number(row.member)]));
   const ask = async (personId: string, amount: AppPrice) => {
     try {
-      return (await stoppedBy(prisma, personId, amount, now, use)) === null;
+      return (await stoppedBy(prisma, personId, amount, now, { total, member: members.get(`person:${personId}`) ?? 0 })) === null;
     } catch (error) {
       console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
       return false;
