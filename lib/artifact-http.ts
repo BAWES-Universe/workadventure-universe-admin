@@ -212,8 +212,11 @@ export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
 export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional() }).strict();
 
+/** The IANA zone of the person's browser, for the daily record. Anything unusable is dropped, never a reason to refuse. */
+export const gameZone = z.string().max(100).optional().catch(undefined);
+
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
-export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
+export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish(), timeZone: gameZone }).strict();
 
 /** `shelf`: "auto" (Universe chooses), "none" (New only) or a shelf id. */
 export const discoverSchema = z.object({ viewer: viewerSchema, ...discoverFields }).strict();

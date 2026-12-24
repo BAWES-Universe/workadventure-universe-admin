@@ -1,8 +1,10 @@
 # Daily publishing · Orbit handoff
 
-This PR supplies the record and the reads. Existing publishing and Library actions do not write the record yet. Coordinate D with the owners of Orbit #1099, #1133 and #1134 after all three merge.
+## What writes the record
 
-## Calling recordPublish in D
+Each of these writes it in its own transaction, so neither lands without the other: publish, unpublish, restoring a version of a page open by link, taking a page off link sharing (`lib/artifact-service.ts`), and adding or updating a team copy (`lib/library-service.ts`). Only a publish can earn a day. Publish, add and update take an optional `timeZone` from the Game; one that cannot be used is ignored. A new action that publishes or withdraws a page has to record it the same way.
+
+## Calling recordPublish
 
 - In the same transaction as a successful, authorized publication, call `recordPublish(tx, event)` from `./record`. No browser route can award days. The caller must validate the source version and team target under its normal ownership and access rules. Use the signed-in requester's Orbit user ID. Set `trigger` to `person`. Reserve `brick_request` for an explicit human instruction. Never call from a scheduled task, draft, check completion or failed attempt.
 - Give the logical action one stable request ID across concurrent submissions and retries. Replaying the same request returns the original receipt. Use the server's success instant and send the Game's IANA zone on the first action, including direct publishing outside Yours. Without an explicit zone the last saved Game zone applies. UTC is the fallback only when neither is known. Past dates never move.

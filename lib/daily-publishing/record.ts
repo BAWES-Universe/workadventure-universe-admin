@@ -33,6 +33,29 @@ export function localDay(at: Date, timeZone: string): string {
   return new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
 }
 
+// Written by restoreVersion (lib/artifact-service.ts) on the version it makes from an older one
+const RESTORED = /^Restored version ([1-9]\d*)$/;
+type Version = { number: number; publishedAt: Date | null; summary: string | null };
+
+/**
+ * Whether this version, or one it was restored from, has been published. A restore copies an older version under a new number,
+ * and publishing that copy is not new work. Read BEFORE the write that publishes.
+ */
+export async function publishedBefore(db: Pick<Prisma.TransactionClient, 'artifactVersion'>, artifactId: string, version: Version): Promise<boolean> {
+  let current: Version | null = version;
+  while (current) {
+    if (current.publishedAt) return true;
+    const from: number = Number(RESTORED.exec(current.summary ?? '')?.[1]);
+    // Always an older number, so the walk ends
+    if (!(from < current.number)) return false;
+    current = await db.artifactVersion.findUnique({ where: { artifactId_number: { artifactId, number: from } } });
+  }
+  return false;
+}
+
+/** The zone a Game sends with an action: one it cannot mean is dropped, never a reason to refuse the action. */
+export const zoneOf = (zone: string | undefined): string | undefined => (zone !== undefined && validZone(zone) ? zone : undefined);
+
 /**
  * Internal only. Call in the transaction of a successful authorized action, never from a browser,
  * a scheduled job or an asynchronous listing check. A Library addition or update is a publish.

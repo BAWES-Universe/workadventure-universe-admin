@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { listOffset, personSchema, versionNumber } from '@/lib/artifact-http';
+import { gameZone, listOffset, personSchema, versionNumber } from '@/lib/artifact-http';
 import { MAX_QUERY_LENGTH } from '@/lib/library';
 
 /**
@@ -20,7 +20,7 @@ export const libraryListSchema = z
   })
   .strict();
 
-export const libraryAddSchema = z.object({ universeId: id, person: personSchema, artifactId: id, version: versionNumber.nullish(), shelfId: id.nullish() }).strict();
+export const libraryAddSchema = z.object({ universeId: id, person: personSchema, artifactId: id, version: versionNumber.nullish(), shelfId: id.nullish(), timeZone: gameZone }).strict();
 
 /** The read-only look before Add or Update: the same names as Add, no shelf. */
 export const libraryCheckSchema = z.object({ universeId: id, person: personSchema, artifactId: id, version: versionNumber.nullish() }).strict();
@@ -28,7 +28,7 @@ export const libraryCheckSchema = z.object({ universeId: id, person: personSchem
 export const libraryItemSchema = z.object({ person: personSchema, version: versionNumber.nullish() }).strict();
 
 /** Update team copy names the version it brings in: the one the person was looking at, never "whatever is latest when the server reads it". */
-export const libraryUpdateSchema = z.object({ person: personSchema, version: versionNumber, teamVersion: versionNumber.nullish() }).strict();
+export const libraryUpdateSchema = z.object({ person: personSchema, version: versionNumber, teamVersion: versionNumber.nullish(), timeZone: gameZone }).strict();
 
 export const libraryPersonSchema = z.object({ person: personSchema }).strict();
 

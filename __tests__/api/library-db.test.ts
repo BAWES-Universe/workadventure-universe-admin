@@ -14,7 +14,7 @@ import { ensureBuiltInRoles } from '@/lib/roles';
 import { flag } from '@/lib/permissions';
 import { joinUniverse, leaveUniverse } from '@/lib/universe-members';
 import { ArtifactError } from '@/lib/artifacts';
-import { servePrivateFile, UNKNOWN_OUTCOME_WAIT_MS, WRITE_ROOM_MS } from '@/lib/artifact-service';
+import { publishArtifact, servePrivateFile, setSharing, UNKNOWN_OUTCOME_WAIT_MS, unpublishArtifact, WRITE_ROOM_MS } from '@/lib/artifact-service';
 import { artifactFiles } from '@/lib/artifact-storage';
 import {
   addTeamCopy,
@@ -705,6 +705,37 @@ run('the team Library (real database)', () => {
       expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
       expect(store.files.size).toBe(before + 1);
       expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: added.item.id } })).latestVersion).toBe(2);
+    });
+  });
+
+  describe('the daily record', () => {
+    const receipts = (artifactId: string) => prisma.dailyPublication.findMany({
+      where: { artifactId },
+      orderBy: [{ succeededAt: 'asc' }],
+      select: { action: true, destination: true, version: true, teamCopyVersion: true, teamId: true, personal: true, team: true, timeZone: true },
+    });
+
+    it('records a publish, a withdrawal, a team copy and its update, each with what it changed', async () => {
+      await makeUniverse('record', 'owner');
+      await join('record', 'maker');
+      const source = await makeArtifact('maker', { versions: 2, openScope: 'link' });
+      const viewer = { person: personOf('maker'), inChat: false, chat: { kind: 'nearby' as const, ref: 'bubble-1' } };
+      await publishArtifact(source.id, viewer, { version: 1, timeZone: 'Asia/Kuwait' }, ctx());
+      await publishArtifact(source.id, viewer, { version: 1, timeZone: 'Asia/Kuwait' }, ctx());
+      await unpublishArtifact(source.id, viewer, ctx());
+      const added = await addTeamCopy({ universeId: universes.record, person: personOf('maker'), artifactId: source.id, version: 1, timeZone: 'Not/AZone' }, ctx());
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 2 }, ctx());
+      await setSharing(source.id, viewer, { openScope: 'chat' }, ctx());
+      const team = universes.record;
+      expect(await receipts(source.id)).toEqual([
+        { action: 'publish', destination: 'link', version: 1, teamCopyVersion: null, teamId: null, personal: true, team: false, timeZone: 'Asia/Kuwait' },
+        { action: 'unpublish', destination: 'link', version: 1, teamCopyVersion: null, teamId: null, personal: false, team: false, timeZone: 'Asia/Kuwait' },
+        // Version 1 was already shown by its link, so it counts for the team only
+        { action: 'publish', destination: 'library', version: 1, teamCopyVersion: 1, teamId: team, personal: false, team: true, timeZone: 'Asia/Kuwait' },
+        { action: 'publish', destination: 'library', version: 2, teamCopyVersion: 2, teamId: team, personal: true, team: true, timeZone: 'Asia/Kuwait' },
+        // Nothing was published by then, so it names the latest version
+        { action: 'share', destination: 'link', version: 2, teamCopyVersion: null, teamId: null, personal: false, team: false, timeZone: 'Asia/Kuwait' },
+      ]);
     });
   });
 
