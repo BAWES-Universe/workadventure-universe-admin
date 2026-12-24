@@ -42,7 +42,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 const readAccount = async (): Promise<Account | null> => {
   const response = await authenticatedFetch('/api/me/account');
-  return response.ok ? ((await response.json()) as Account) : null;
+  if (!response.ok) return null;
+  const found = (await response.json()) as Account | null;
+  // Anything else is not the account: the two rows stay away rather than break the page they sit on
+  return found && typeof found.undoDays === 'number' && Array.isArray(found.blocked) ? found : null;
 };
 
 const post = (url: string, body: object) => authenticatedFetch(url, { method: 'POST', body: JSON.stringify(body) });
