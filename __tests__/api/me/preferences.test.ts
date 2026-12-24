@@ -1,12 +1,14 @@
 import { NextRequest } from 'next/server';
 import { GET, OPTIONS, PUT } from '@/app/api/me/preferences/route';
 import { getSessionUser } from '@/lib/auth-session';
+import { showOwnersScreens } from '@/lib/computer-screen-home';
 import { prisma } from '@/lib/db';
 
 type Row = { userId: string; key: string; value: unknown; updatedAt: Date };
 const rows: Row[] = [];
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
+jest.mock('@/lib/computer-screen-home', () => ({ showOwnersScreens: jest.fn(async () => undefined) }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     userPreference: {
@@ -105,6 +107,12 @@ describe('/api/me/preferences', () => {
     expect((await get(`?key=${encodeURIComponent(key)}`)).status).toBe(400);
     expect(prisma.userPreference.upsert).not.toHaveBeenCalled();
     expect(prisma.userPreference.findMany).not.toHaveBeenCalled();
+  });
+
+  it('writes the Home pages again only when the language changes', async () => {
+    (getSessionUser as jest.Mock).mockResolvedValue(alice);
+    for (const value of ['ar-SA', 'ar-SA', 'en-US']) expect((await put({ key: 'language', value })).status).toBe(200);
+    expect(showOwnersScreens).toHaveBeenCalledTimes(2);
   });
 
   it('rejects an oversized value', async () => {

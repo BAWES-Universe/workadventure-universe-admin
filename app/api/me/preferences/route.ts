@@ -74,14 +74,15 @@ export async function PUT(request: NextRequest) {
 
   try {
     const jsonValue = value as Prisma.InputJsonValue;
+    const before = key === LANGUAGE_KEY ? (await prisma.userPreference.findMany({ where: { userId: user.id, key }, select: { key: true, value: true } }))[0]?.value : undefined;
     const saved = await prisma.userPreference.upsert({
       where: { userId_key: { userId: user.id, key } },
       create: { userId: user.id, key, value: jsonValue },
       update: { value: jsonValue },
       select: { key: true, value: true, updatedAt: true },
     });
-    // A computer that is awake shows the new language now, not only at its next job. Not waited for: the save is done
-    if (key === LANGUAGE_KEY) void showOwnersScreens(user.id);
+    // A computer at work shows the new language now, not only at its next step. Not waited for: the save is done
+    if (key === LANGUAGE_KEY && before !== jsonValue) void showOwnersScreens(user.id);
     return respond(request, saved);
   } catch (error) {
     console.error('[Preferences] Write failed:', error);

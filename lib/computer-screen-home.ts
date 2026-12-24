@@ -302,11 +302,11 @@ export function showAfterHandsChanged(botId: string): void {
   void showOnScreen(botId, pendingFinal.delete(botId) ? { final: true } : {});
 }
 
-/** The person changed their language: the Home page of each of their computers that is awake is written again. Never throws. */
+/** The person changed their language: the Home page of each of their computers that is awake is written again, one with no job too. Never throws. */
 export async function showOwnersScreens(ownerId: string): Promise<void> {
   try {
     const awake = await prisma.brickComputer.findMany({ where: { machine: 'working', bot: { ownerId } }, select: { botId: true } });
-    for (const one of awake) await showOnScreen(one.botId);
+    for (const one of awake) await showOnScreen(one.botId, { final: true });
   } catch (error) {
     console.error('[Computer] Could not update a person’s Home pages:', error instanceof Error ? error.message : 'unknown');
   }
@@ -336,7 +336,7 @@ async function writeOnce(botId: string, final: boolean): Promise<boolean> {
     prisma.bot.findUnique({ where: { id: botId }, select: { name: true, owner: { select: { preferences: { where: { key: LANGUAGE_KEY }, select: { value: true } } } } } }),
     prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: jobSelect }),
   ]);
-  // Nobody holds the machine: only the clean-up that closes the last job out writes then (it is already on the machine)
+  // Nobody holds the machine: only a final write is made then (the clean-up that closes the last job out, which is already on the machine, and a change of language)
   if (!holding && !final) return false;
   const last = holding ? null : await prisma.computerJob.findFirst({ where: { botId, endedAt: { not: null } }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], select: jobSelect });
   const facts = { name: bot?.name ?? null, holding, last, now: new Date() };
