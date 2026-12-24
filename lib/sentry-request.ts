@@ -25,12 +25,14 @@ const SIGN_IN = /\/\/[^\s/?#"`<>]*@/g;
 const NAMED_VALUE = /[?#][^?#=]*=/;
 
 // Who a person is, written into any text, addresses included: an email address, or a chat id
-// (@sara_example.test:chat.example.test), plain or encoded. A chat id is made from the email; its server is a host name,
-// an IPv4 address or a bracketed IPv6 address. An email needs a domain that ends in letters, so pkg@1.2.3 is left alone.
-// Every part has a longest length, so a long text stays cheap
+// (@sara_example.test:chat.example.test), plain, encoded or encoded twice. A chat id is made from the email; its server is
+// a host name, an IPv4 address or a bracketed IPv6 address. An email needs a domain that ends in letters, so pkg@1.2.3 is
+// left alone. The name in front may hold any letter and signs like ' (o'neil), but nothing that ends a word in an address
+// or a log line. Every part has a longest length, so a long text stays cheap
 const CHAT_ID =
-  /(?:@|%40)(?:[\w.=+-]|%(?:2B|2F|3D)){1,128}(?::|%3A)(?:(?:\[|%5B)(?:[0-9A-F.:]|%3A){2,45}(?:\]|%5D)|[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8})(?:(?::|%3A)\d{1,5})?/gi;
-const EMAIL = /[\w.+%-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/gi;
+  /(?:@|%(?:25){0,3}40)(?:[^\s:@%"<>()[\]{}\\,;?#/]|%(?!(?:25){0,3}(?:3A|40))[0-9A-F]{2}){1,128}(?::|%(?:25){0,3}3A)(?:(?:\[|%(?:25){0,3}5B)(?:[0-9A-F.:]|%(?:25){0,3}3A){2,45}(?:\]|%(?:25){0,3}5D)|[A-Z0-9-]{1,63}(?:\.[A-Z0-9-]{1,63}){0,8})(?:(?::|%(?:25){0,3}3A)\d{1,5})?/gi;
+const EMAIL =
+  /[^\s:@"<>()[\]{}\\,;?#/=]{1,64}(?:@|%(?:25){0,3}40)(?:[\p{L}\p{N}-]|%[89A-F][0-9A-F]){1,63}(?:\.(?:[\p{L}\p{N}-]|%[89A-F][0-9A-F]){1,63}){0,8}\.\p{L}{2,24}/giu;
 
 // An escaped letter, digit, - . _ or ~ means the same written out, so sara%40%65xample.test is an email too
 const PLAIN_ESCAPE = /%(?:2[DE]|3[0-9]|4[1-9A-F]|5[0-9AF]|6[1-9A-F]|7[0-9AE])/gi;

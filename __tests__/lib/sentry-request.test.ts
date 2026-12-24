@@ -159,6 +159,15 @@ describe('who a person is', () => {
     ['/api/members/sara%40%65xample.test/chatId', '/api/members/[email]/chatId'],
     ['/api/members/%73ara%40example%2Etest', '/api/members/[email]'],
     ['/a%41/b%20c', '/a%41/b%20c'],
+    ["@o'neil_example.test:chat.test", '[chat id]'],
+    ['/user/%40o%27neil_example.test%3Achat.test/x', '/user/[chat id]/x'],
+    ["o'neil@example.test", '[email]'],
+    ['zoë@example.test', '[email]'],
+    ['sara@exämple.test', '[email]'],
+    ['sara%40ex%C3%A4mple.test', '[email]'],
+    ['@zoësara_example.test:chat.test', '[chat id]'],
+    ['/api/members/sara%2540example.test', '/api/members/[email]'],
+    ['/user/%2540sara_example.test%253Achat.test/x', '/user/[chat id]/x'],
   ])('%s', (text, expected) => {
     expect(withoutPeople(text)).toBe(expected);
   });
@@ -176,7 +185,7 @@ describe('who a person is', () => {
     expect(event.request.url).toBe('https://o.test/api/members/[email]/chatId');
   });
 
-  it.each(['a', 'a@', '@a:', '@a.', 'a.', 'a@a.', '@a:a.', '.%40', '@a:[', '%41', '@%2B'])('reads a long run of %s quickly', (part) => {
+  it.each(['a', 'a@', '@a:', '@a.', 'a.', 'a@a.', '@a:a.', '.%40', '@a:[', '%41', '@%2B', '%40%2B', '@%2540'])('reads a long run of %s quickly', (part) => {
     const text = part.repeat(Math.ceil(100_000 / part.length));
     const started = performance.now();
     withoutPeople(text);
