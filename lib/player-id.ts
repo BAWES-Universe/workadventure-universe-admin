@@ -41,8 +41,7 @@ export const earlierIdOf = (id: string): string | null => (id.startsWith('unveri
  * own account still sees and forgets it, it is never handed to a bot server, and nothing forgotten under the saved id reaches
  * it. It takes the Forgets it had with it.
  */
-export const apartPrefixOf = (id: string): string | null => (id.startsWith('unverified-') ? `apart-${id.slice('unverified-'.length)}-` : null);
-export const apartIdOf = (id: string, account: string): string | null => (id.startsWith('unverified-') ? `${apartPrefixOf(id)}${account}` : null);
+export const apartIdOf = (id: string, account: string): string | null => (id.startsWith('unverified-') ? `apart-${id.slice('unverified-'.length)}-${account}` : null);
 /** A row kept beside the one in use, for people only: never handed to a bot server. */
 export const isSetAsideId = (id: string): boolean => id.startsWith('earlier-') || id.startsWith('apart-');
 // A second history row of one person carries its row number after the hash

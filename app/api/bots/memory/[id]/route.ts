@@ -3,10 +3,10 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { adoptEmailRows, botServerAsker, forgetFormerHolders, holdsAddress, sameAccount, saveMemoryRow, setFormerRowsApart, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { accountForSave, adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
-import { isMadeFromEmail, isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
+import { isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -59,8 +59,6 @@ export async function GET(
     }
     // A restore that fails would have the bot server start everybody afresh, so this one answers from what is there
     if (isServiceToken) await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
-    // The row of an account that has another address by now is set aside; one that could not be is still left out below
-    if (isServiceToken) await setFormerRowsApart(botId).catch((error: unknown) => console.error('Error setting a former account’s memory aside:', error instanceof Error ? error.message : 'unknown'));
 
     const rows = await prisma.botsMemory.findMany({
       where,
@@ -69,16 +67,7 @@ export async function GET(
     });
 
     // A row kept as history is shown to people, never handed to a bot server: it would come back as a second person
-    // Nor the row of an account that has another address by now: whoever has its old one would be handed it
-    // One still under an email, where it could not be moved, is handed out as the saved id: never a former account's once another
-    // account has that address
-    const passedOn = new Set<number>();
-    for (const row of isServiceToken ? rows : []) {
-      const savedAs = storedPlayerId(row.userUuid);
-      if (savedAs === row.userUuid || !row.user || holdsAddress(row.user, savedAs)) continue;
-      if (await prisma.user.findFirst({ where: { OR: [{ email: row.userUuid }, { uuid: row.userUuid }] }, select: { id: true } })) passedOn.add(row.id);
-    }
-    const inUse = isServiceToken ? rows.filter((row) => !passedOn.has(row.id) && !isSetAsideId(row.userUuid) && !(row.user && isMadeFromEmail(row.userUuid) && !holdsAddress(row.user, row.userUuid))) : rows;
+    const inUse = isServiceToken ? rows.filter((row) => !isSetAsideId(row.userUuid)) : rows;
     const restored = inUse.map((row) => {
       const rawEmotions = (row.emotions as Record<string, unknown> | null) || {};
       const lastEmotionMs = row.lastEmotionUpdate
@@ -225,8 +214,6 @@ export async function POST(
 
     // Saved under an id that is never their email (#505); `sentAs` finds their account
     const sent = (Array.isArray(memories) ? memories : []).map((memory: any) => ({ ...memory, sentAs: memory.userUuid, userUuid: storedPlayerId(String(memory.userUuid)) }));
-    // Memory an address's former account left in the bot server is dropped, not written; its Forget is read just below
-    await forgetFormerHolders(botId, [...sent, ...(body.userUuid ? [{ userId: body.userId, userUuid: storedPlayerId(String(body.userUuid)) }] : [])], arrived);
 
     // People the owner asked the bot to forget (#435): their entries are not saved, and the bot server is told to drop
     // them from what it keeps in memory. A bot that nobody asked to forget anything has no rows here, so this changes
@@ -337,6 +324,7 @@ export async function POST(
           // This allows us to track ephemeral guest sessions
           // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
           const saved = await saveMemoryRow(botId, userUuid, memoryData, async (tx, clean) => {
+            const account = await accountForSave(tx, botId, userUuid, finalUserId);
             const row = await tx.botsMemory.upsert({
               where: {
                 botId_userUuid: {
@@ -345,7 +333,7 @@ export async function POST(
                 },
               },
               update: {
-                userId: finalUserId ?? undefined,
+                userId: account,
                 userName: userName || undefined,
                 isGuest: finalIsGuest,
                 memories: (clean as typeof memoryData) || undefined,
@@ -356,7 +344,7 @@ export async function POST(
               create: {
                 botId,
                 userUuid,
-                userId: finalUserId,
+                userId: account ?? null,
                 userName: userName || null,
                 isGuest: finalIsGuest,
                 memories: (clean as typeof memoryData) || null,
@@ -365,7 +353,7 @@ export async function POST(
               },
             });
             return row;
-          }, finalUserId, arrived);
+          }, arrived);
           // Purged while this save was running: nothing was written, and nothing more is
           if (saved === null) break;
           if (saved !== false) written.push(userUuid);
@@ -462,6 +450,7 @@ export async function POST(
 
           // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
           const savedNow = await saveMemoryRow(botId, storedUuid, fullMemoryData, async (tx, clean) => {
+            const account = await accountForSave(tx, botId, storedUuid, finalUserId);
             const row = await tx.botsMemory.upsert({
               where: {
                 botId_userUuid: {
@@ -474,7 +463,7 @@ export async function POST(
                 emotions: body.emotions,
                 // Always update full memory data when provided (regardless of saveType)
                 memories: clean !== null ? (clean as typeof fullMemoryData) : undefined,
-                userId: finalUserId ?? undefined,
+                userId: account,
                 userName: body.userName || undefined,
                 isGuest: finalIsGuest,
                 lastEmotionUpdate: new Date(),
@@ -483,7 +472,7 @@ export async function POST(
               create: {
                 botId,
                 userUuid: storedUuid,
-                userId: finalUserId,
+                userId: account ?? null,
                 userName: body.userName || null,
                 isGuest: finalIsGuest,
                 // Store full memory data if provided, otherwise null
@@ -493,7 +482,7 @@ export async function POST(
               },
             });
             return row;
-          }, finalUserId, arrived);
+          }, arrived);
           if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         }
       } catch (err) {

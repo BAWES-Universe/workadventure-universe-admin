@@ -442,8 +442,8 @@ describe('Forget', () => {
     // (the first raw call is the per-person lock a Forget takes; this is the seen-by one)
     const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw.mock.calls as [string[], ...unknown[]][];
     const [sql, ...values] = raw.find(([text]) => text.join('?').startsWith('UPDATE "bot_files"')) ?? [[]];
-    expect((sql as string[]).join('?')).toBe('UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ?) WHERE "bot_id" = ? AND ? = ANY("seen_by")');
-    expect(values).toEqual(['bob@example.com', 'bot-1', 'bob@example.com']);
+    expect((sql as string[]).join('?')).toBe('UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ?) WHERE "bot_id" = ? AND ? = ANY("seen_by") AND (NOT ?::boolean OR "created_at" < ?::timestamp)');
+    expect(values).toEqual(['bob@example.com', 'bot-1', 'bob@example.com', false, expect.any(String)]);
     expect((await call(forget, 'POST', { body: { userUuid: 'x' } })).status).toBe(400);
   });
 
