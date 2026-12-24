@@ -1420,6 +1420,14 @@ run('goals and tasks, in a real database', () => {
       expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped' });
     });
 
+    it('another try of a run let in under the share goes out though its own calls have since filled it', async () => {
+      const gsmid = await person('gsmid');
+      const watch = await set(gsmid, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id)).toHaveLength(1);
+      await usage(gsmid, 9, 'task');
+      expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toHaveLength(1);
+    });
+
     it('a run that used Universe AI stays counted when its own key works again before the next try', async () => {
       const gsprior = await person('gsprior');
       await ownKey(gsprior, { downSince: NOW });
@@ -1444,7 +1452,8 @@ run('goals and tasks, in a real database', () => {
         expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
         const kept = await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } });
         expect(kept.heldNoUsage).toBe(false);
-        expect(kept.heldSince).not.toBeNull();
+        // A new wait: what was said of having none is no longer on record
+        expect(kept).toMatchObject({ heldSince: at(HOUR + 30 * MIN), heldToldAt: null, heldNoticeAt: null });
       } finally {
         await saveServerLimits({ bricks: { runsPerDay: 24 } }, gsgiven.id);
       }

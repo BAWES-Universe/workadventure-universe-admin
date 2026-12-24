@@ -1105,7 +1105,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             // Another try asks the model again, so the room is checked each time. The runs a day only for one that was not counted in them yet.
             const room = await goalsRoom(item.ownerId, now, tx, roomSettings);
             const today = universeAi ? 0 : await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
-            if (!room.ok || today >= limits.runsPerDay) {
+            // One already on Universe AI was let in under the share, and its own calls may be what fills it: only having none stops it
+            if ((!room.ok && (!universeAi || room.noUsage)) || today >= limits.runsPerDay) {
               await keepCarried(tx, run, run.item);
               await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: !room.ok && room.noUsage ? NO_USAGE : 'There was no room in the usage for goals and tasks', finishedAt: now } });
               // Its item is due again, so it waits with its work saved, as for any check (Brick says so when it is the usage; at the runs a
@@ -1209,8 +1210,9 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           if (!roomOf.has(one.owner_id)) roomOf.set(one.owner_id, await goalsRoom(one.owner_id, now, prisma, roomSettings));
           const room = roomOf.get(one.owner_id)!;
           lookAgain = room.ok || !!room.noUsage !== one.held_no_usage;
-          // There is usage again: it no longer says there is none, even while the runs a day still hold it back
-          if (room.ok && one.held_no_usage) await prisma.brickItem.updateMany({ where: { id: one.id, heldSince: { not: null } }, data: { heldNoUsage: false } });
+          // There is usage again: it no longer says there is none, even while the runs a day still hold it back. What was said no longer
+          // holds, so this is a new wait, and the next time it waits for usage that is said
+          if (room.ok && one.held_no_usage) await prisma.brickItem.updateMany({ where: { id: one.id, heldSince: { not: null } }, data: { heldNoUsage: false, heldSince: now, heldToldAt: null, heldNoticeAt: null } });
         }
         if (lookAgain) await prisma.brickItem.updateMany({ where: { id: one.id, state: 'on', heldSince: { not: null }, nextDueAt: { gt: now } }, data: { nextDueAt: now } });
       } catch (error) {
