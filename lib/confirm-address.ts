@@ -1,6 +1,7 @@
 /**
- * Where a signed-in person can have the sign-in service email them a link that confirms their address. Only Authentik
- * has such a page here, told apart by the shape of its issuer; any other sign-in service: null.
+ * Where a person confirms their address: they sign in again, which is enough with Google, and otherwise the sign-in
+ * service emails them a link. Only Authentik has such a page here, told apart by the shape of its issuer; any other
+ * sign-in service: null.
  */
 export function confirmAddressUrl(): string | null {
   try {

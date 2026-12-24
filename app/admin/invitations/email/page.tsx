@@ -80,8 +80,8 @@ export default function OpenEmailInvitationPage() {
       <EmptyCard
         kind="world"
         title="Confirm your address first"
-        text={`We’ll email a link to ${load.email}. Open it, then press View invitation in the invitation email again.`}
-        button={{ href: load.confirmUrl, label: 'Email me the link' }}
+        text={`Sign in again as ${load.email}. With Google, that’s all it takes. Otherwise we’ll email you a link to open. Then press View invitation in the invitation email again.`}
+        button={{ href: load.confirmUrl, label: 'Confirm my address' }}
         testId="email-invitation-unverified"
       />
     );
