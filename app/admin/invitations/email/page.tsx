@@ -12,7 +12,12 @@ type State =
   | { state: 'gone' }
   | { state: 'expired' }
   | { state: 'other_address'; email: string; signedInAs: string | null }
-  | { state: 'unverified'; email: string };
+  | { state: 'unverified'; email: string; confirmUrl: string | null };
+
+/** The address if it is a web page, so nothing else ever becomes a link. */
+function webAddress(value: unknown): string | null {
+  return typeof value === 'string' && /^https?:\/\//i.test(value) ? value : null;
+}
 
 /**
  * Where the game lands someone who pressed View invitation in an email: ties the invitation to them, then shows it on
@@ -46,7 +51,7 @@ export default function OpenEmailInvitationPage() {
         return null;
       }
       if (body.why === 'other_address') return { state: 'other_address', email: body.email, signedInAs: body.signedInAs ?? null };
-      if (body.why === 'unverified') return { state: 'unverified', email: body.email };
+      if (body.why === 'unverified') return { state: 'unverified', email: body.email, confirmUrl: webAddress(body.confirmUrl) };
       if (body.why === 'expired' || body.why === 'gone') return { state: body.why };
       return { state: 'error' };
     }
@@ -69,6 +74,18 @@ export default function OpenEmailInvitationPage() {
 
   if (load.state === 'opening') return <LoadingRows label="the invitation" rows={3} />;
   if (load.state === 'error') return <LoadError label="this invitation" retry={retry} />;
+
+  if (load.state === 'unverified' && load.confirmUrl) {
+    return (
+      <EmptyCard
+        kind="world"
+        title="Confirm your address first"
+        text={`We’ll email a link to ${load.email}. Open it, then press View invitation in the invitation email again.`}
+        button={{ href: load.confirmUrl, label: 'Email me the link' }}
+        testId="email-invitation-unverified"
+      />
+    );
+  }
 
   const card =
     load.state === 'other_address'

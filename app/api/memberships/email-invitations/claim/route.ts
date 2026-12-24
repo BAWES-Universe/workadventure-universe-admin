@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
+import { confirmAddressUrl } from '@/lib/confirm-address';
 import { claimByToken } from '@/lib/email-invitations';
 import { failed } from '@/lib/universe-route';
 
@@ -16,7 +17,7 @@ export async function POST(request: NextRequest) {
     const claim = await claimByToken(token, user.id);
     if (claim.ok) return NextResponse.json({ id: claim.id });
     if (claim.why === 'other_address') return NextResponse.json({ why: claim.why, email: claim.email, signedInAs: user.email }, { status: 403 });
-    if (claim.why === 'unverified') return NextResponse.json({ why: claim.why, email: claim.email }, { status: 403 });
+    if (claim.why === 'unverified') return NextResponse.json({ why: claim.why, email: claim.email, confirmUrl: confirmAddressUrl() }, { status: 403 });
     return NextResponse.json({ why: claim.why }, { status: claim.why === 'expired' ? 410 : 404 });
   } catch (error) {
     return failed(error, 'open the invitation');

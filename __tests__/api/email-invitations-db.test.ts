@@ -213,12 +213,20 @@ run('invitations by email (real database)', () => {
   });
 
   it('never lets an address the sign-in service has not checked claim or accept', async () => {
+    const issuer = process.env.OIDC_ISSUER;
+    delete process.env.OIDC_ISSUER;
     const { id, token } = await invited(address('unchecked'));
     const user = await prisma.user.create({
       data: { uuid: `unchecked-${tag}`, email: address('unchecked'), name: 'unchecked', signInEmail: address('unchecked'), signInEmailVerified: false },
     });
     people.unchecked = user.id;
-    expect(await call('unchecked', claim, { body: { token } })).toMatchObject({ status: 403, body: { why: 'unverified' } });
+    expect(await call('unchecked', claim, { body: { token } })).toMatchObject({ status: 403, body: { why: 'unverified', confirmUrl: null } });
+    process.env.OIDC_ISSUER = 'https://auth.example.test/application/o/universe/';
+    expect((await call('unchecked', claim, { body: { token } })).body.confirmUrl).toBe(
+      'https://auth.example.test/flows/-/default/authentication/?next=%2Fif%2Fflow%2Fverify-email%2F',
+    );
+    if (issuer === undefined) delete process.env.OIDC_ISSUER;
+    else process.env.OIDC_ISSUER = issuer;
     // Even tied to them by an earlier, checked sign-in, accepting looks again
     await prisma.emailInvitation.update({ where: { id }, data: { claimedByUserId: user.id } });
     expect((await call('unchecked', accept, { params: { id }, body: {} })).status).toBe(403);

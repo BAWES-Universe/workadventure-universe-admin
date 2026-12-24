@@ -18,6 +18,7 @@ import { cn } from '@/lib/utils';
 import { timeAgo } from '@/lib/time-ago';
 import { universeColour } from '@/lib/universe-colour';
 import { Switch } from '@/components/ui/switch';
+import { buttonVariants } from '@/components/ui/button';
 import styles from './ds.module.css';
 import { Planet } from './planet-icon';
 
@@ -456,6 +457,7 @@ export function EmptyCard({
   text,
   href,
   action,
+  button,
   testId,
 }: {
   kind: Kind;
@@ -463,6 +465,8 @@ export function EmptyCard({
   text: string;
   href?: string;
   action?: string;
+  /** A way out of this site, in a new tab. Only on a card that is not itself a link (no `href`). */
+  button?: { href: string; label: string };
   testId?: string;
 }) {
   const body = (
@@ -472,6 +476,11 @@ export function EmptyCard({
         <strong>{title}</strong>
         <span>{text}</span>
         {href && action && <span className={styles.emptyAction}>{action}</span>}
+        {!href && button && (
+          <a className={cn(buttonVariants(), styles.emptyButton)} href={button.href} target="_blank" rel="noopener noreferrer">
+            {button.label}
+          </a>
+        )}
       </span>
       {href && <ArrowUpRight className={styles.arrow} size={18} aria-hidden="true" />}
     </>

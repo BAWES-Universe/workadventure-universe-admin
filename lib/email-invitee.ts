@@ -73,7 +73,7 @@ const REFUSALS = {
   expired: [410, 'This invitation has expired. Ask for a new one.'],
   invalid: [410, 'This invitation is no longer valid. Ask for a new one.'],
   other_address: [403, 'Sign in with the address this invitation was sent to.'],
-  unverified: [403, 'Universe hasn’t confirmed this address is yours yet.'],
+  unverified: [403, 'Universe hasn’t confirmed this address is yours yet. Press View invitation in your email again to confirm it.'],
 } as const;
 
 /** Accept, when the id is an email invitation this person opened. Null when it isn't one. */
