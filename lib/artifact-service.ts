@@ -1501,7 +1501,7 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
   requireOpen(artifact, who, ctx.now);
   requireOwner(artifact, who);
   // While this page is still there to compare with: a copy of it is not new work because it is gone
-  if (who.userId !== null) await reconcileWork(who.userId, ctx.files);
+  if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id);
   const keys = await prisma.$transaction(async (tx) => {
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');

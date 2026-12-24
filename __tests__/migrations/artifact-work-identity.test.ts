@@ -114,6 +114,55 @@ run('the work identity of versions made before it was kept', () => {
       .toMatchObject({ workId: original.rows[0], personal: false, dayEarned: false });
   });
 
+  it('keeps the mark on a copy after the older link it came from is unpublished and then deleted', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }, { content: 'second' }]);
+    const copy = await page(owner, source.id, [{ summary: 'Copy of version 2', content: 'second' }]);
+    // Unpublishing, before anything has looked at this person, marks only the page itself
+    await prisma.artifactVersion.updateMany({ where: { artifactId: source.id }, data: { shownBefore: true } });
+
+    await reconcileWork(owner, files, source.id);
+    await prisma.artifact.delete({ where: { id: source.id } });
+
+    expect(await shown(copy.rows)).toEqual([true]);
+  });
+
+  it('keeps one unreadable file from holding up the rest, and settles a chain once it can be read', async () => {
+    const owner = await person();
+    const broken = await page(owner, null, [{ content: 'gone' }, { summary: 'Restored version 1', content: 'gone' }, { summary: 'Restored version 2', content: 'gone' }]);
+    const live = await page(owner, null, [{ content: 'a' }]);
+    await prisma.artifact.update({ where: { id: live.id }, data: { openScope: 'link', followsLatest: true } });
+    const ofLive = await page(owner, live.id, [{ summary: 'Copy of version 1', content: 'a' }]);
+    const said = jest.spyOn(console, 'error').mockImplementation(() => {});
+    // Only the file of version 2 of the broken page cannot be read, once
+    const lost = `t/${broken.id}/1`;
+    let failures = 1;
+    const flaky = { get: async (key: string) => { if (key === lost && failures-- > 0) throw new Error('bucket down'); return stored.get(key)!; } };
+
+    await reconcileWork(owner, flaky);
+
+    expect(await works(broken.rows)).toEqual([null, null, null]);
+    expect(await works(ofLive.rows)).toEqual([live.rows[0]]);
+    expect(await shown(ofLive.rows)).toEqual([true]);
+
+    await reconcileWork(owner, flaky);
+    expect(await works(broken.rows)).toEqual([null, broken.rows[0], broken.rows[0]]);
+    said.mockRestore();
+  });
+
+  it('counts an unreadable copy of a public page as seen when that page is deleted', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }]);
+    const copy = await page(owner, source.id, [{ summary: 'Copy of version 1', content: 'first' }]);
+    await prisma.artifactVersion.update({ where: { id: source.rows[0] }, data: { publishedAt: new Date() } });
+    const unreadable = { get: async () => { throw new Error('bucket down'); } };
+
+    await reconcileWork(owner, unreadable);
+    expect(await shown(copy.rows)).toEqual([false]);
+    await reconcileWork(owner, unreadable, source.id);
+    expect(await shown(copy.rows)).toEqual([true]);
+  });
+
   it('leaves what it cannot read for later, and refuses nothing', async () => {
     const owner = await person();
     const original = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);

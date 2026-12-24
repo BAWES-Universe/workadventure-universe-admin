@@ -17,7 +17,7 @@ BEGIN
       -- The same identity on each team Library revision, so it outlives the page it came from
       ALTER TABLE "library_item_versions" ADD COLUMN "work_id" TEXT;
       RETURN;
-    EXCEPTION WHEN lock_not_available THEN
+    EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
       PERFORM pg_sleep(1);
     END;
   END LOOP;
