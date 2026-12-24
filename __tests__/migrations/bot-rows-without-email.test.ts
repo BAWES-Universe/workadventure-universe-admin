@@ -73,7 +73,12 @@ run('bot rows without email ids', () => {
         ('b15', 'ana@example.com', 'u-ana', NULL, '{"n":"mine"}', NULL, '2026-10-01'),
         -- Two accounts again, the row under the email the older one
         ('b16', '${ANA}', 'u-bo', NULL, '{"n":"theirs"}', NULL, '2026-10-01'),
-        ('b16', 'ana@example.com', 'u-ana', NULL, '{"n":"mine"}', NULL, '2026-09-01');
+        ('b16', 'ana@example.com', 'u-ana', NULL, '{"n":"mine"}', NULL, '2026-09-01'),
+        -- Forgotten under the saved id alone, by the account that has the address; the row under the email is another's (b19, b20)
+        ('b19', 'ana@example.com', 'u-bo', NULL, '{"n":"theirs"}', NULL, '2026-10-01'),
+        ('b20', '${ANA}', 'u-ana', NULL, '{"n":"forgotten"}', NULL, '2026-09-01'),
+        ('b20', 'ana@example.com', 'u-bo', NULL, '{"n":"theirs"}', NULL, '2026-10-01');
+      INSERT INTO bot_memory_forgets (id, bot_id, user_uuid) VALUES ('w7', 'b19', '${ANA}'), ('w8', 'b20', '${ANA}');
       -- One person, memories under each id, and the newer row has no name or mood (b17 newer by email, b18 newer by id)
       INSERT INTO bots_memory (bot_id, user_uuid, user_id, user_name, memories, emotions, last_emotion_update, updated_at) VALUES
         ('b17', '${ANA}', 'u-ana', 'Ana', '{"n":"older"}', '{"mood":6}', '2026-09-01', '2026-09-01'),
@@ -150,6 +155,12 @@ run('bot rows without email ids', () => {
 
   it('never takes another account’s row with one person’s waiting Forget', async () => {
     expect(await rows(`SELECT user_uuid, user_id FROM bots_memory WHERE bot_id = 'b14'`)).toEqual([{ user_uuid: ANA, user_id: 'u-bo' }]);
+  });
+
+  it('sets another account’s row apart when the waiting Forget was kept under the saved id alone', async () => {
+    for (const bot of ['b19', 'b20']) {
+      expect(await rows(`SELECT user_uuid, user_id, memories->>'n' AS n FROM bots_memory WHERE bot_id = '${bot}'`)).toEqual([{ user_uuid: `apart-${hex('ana@example.com')}-u-bo`, user_id: 'u-bo', n: 'theirs' }]);
+    }
   });
 
   it('keeps each account’s Forgets with its own row when one is set aside', async () => {

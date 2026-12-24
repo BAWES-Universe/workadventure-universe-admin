@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { FORGET_DONE_KEPT_MS, lockPeople } from '@/lib/bot-memory-person';
+import { FORGET_DONE_KEPT_MS, lockPeople, onDatabaseClock } from '@/lib/bot-memory-person';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
 import { isEmailId, nameForBotServer, storedPlayerId, type BotServerAsker } from './player-id';
 
@@ -145,9 +145,9 @@ export interface Forgetting {
 export const FORGET_GRACE_MS = 60_000;
 
 /** The notes of reported Forgets that have had their time go: run by a timer (lib/forget-notes-sweep.ts), never inside a report. */
-export async function sweepForgetNotes(now: Date = new Date()): Promise<number> {
+export async function sweepForgetNotes(asOf: number = performance.now()): Promise<number> {
   await moveLateEmailChats();
-  const { count } = await prisma.botMemoryForgetDone.deleteMany({ where: { doneAt: { lt: new Date(now.getTime() - FORGET_DONE_KEPT_MS) } } });
+  const { count } = await prisma.botMemoryForgetDone.deleteMany({ where: { doneAt: { lt: await onDatabaseClock(prisma, asOf - FORGET_DONE_KEPT_MS) } } });
   return count;
 }
 

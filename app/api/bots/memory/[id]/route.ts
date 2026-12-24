@@ -161,7 +161,7 @@ export async function POST(
 ) {
   // Before anything is awaited: a whole Forget reported from here on still holds for this save (saveMemoryRow), also one
   // reported while the body was still coming in
-  const arrived = new Date();
+  const arrived = performance.now();
   try {
     requireServiceToken(request);
 

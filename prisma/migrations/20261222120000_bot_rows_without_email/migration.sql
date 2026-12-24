@@ -77,7 +77,10 @@ FROM "bot_email_ids" e WHERE c."user_uuid" = e."email";
 -- new id, and is not moved in (as lib/bot-memory-person does). A Forget of one person never takes another account's row
 DELETE FROM "bots_memory" r
 USING (
-  SELECT m."bot_id", e."email", e."id", COALESCE(m."user_id", e."user_id") AS "owner",
+  SELECT m."bot_id", e."email", e."id",
+    -- One under the address is of the row there; one under the new id alone is of the account that has the address, if any
+    CASE WHEN EXISTS (SELECT 1 FROM "bot_memory_forgets" w WHERE w."bot_id" = m."bot_id" AND w."reported_at" IS NULL AND (w."user_uuid" IS NULL OR w."user_uuid" = e."email"))
+      THEN COALESCE(m."user_id", e."user_id") ELSE COALESCE(e."user_id", m."user_id") END AS "owner",
     EXISTS (SELECT 1 FROM "bot_memory_forgets" w WHERE w."bot_id" = m."bot_id" AND w."reported_at" IS NULL AND w."user_uuid" IS NULL) AS "everyone"
   FROM "bots_memory" m JOIN "bot_email_ids" e ON m."user_uuid" = e."email"
   WHERE EXISTS (
@@ -125,7 +128,15 @@ SELECT CASE WHEN m."updated_at" > k."updated_at" THEN k."id" ELSE m."id" END AS 
 FROM "bot_email_ids" e
 JOIN "bots_memory" m ON m."user_uuid" = e."email"
 JOIN "bots_memory" k ON k."bot_id" = m."bot_id" AND k."user_uuid" = e."id"
-WHERE k."user_id" <> COALESCE(m."user_id", e."user_id");
+WHERE k."user_id" <> COALESCE(m."user_id", e."user_id")
+UNION ALL
+-- And a row of another account that the Forget under the new id left standing: it is not moved onto the id that was forgotten
+SELECT m."id", m."bot_id", e."email", e."apart_id" || '-' || m."user_id", m."user_id"
+FROM "bot_email_ids" e
+JOIN "bots_memory" m ON m."user_uuid" = e."email"
+WHERE m."user_id" <> e."user_id"
+  AND EXISTS (SELECT 1 FROM "bot_memory_forgets" w WHERE w."bot_id" = m."bot_id" AND w."reported_at" IS NULL AND w."user_uuid" = e."id")
+  AND NOT EXISTS (SELECT 1 FROM "bots_memory" k WHERE k."bot_id" = m."bot_id" AND k."user_uuid" = e."id");
 
 UPDATE "bots_memory" r SET "user_uuid" = a."apart_id", "user_id" = a."user_id" FROM "bot_memory_apart" a WHERE r."id" = a."row_id";
 
