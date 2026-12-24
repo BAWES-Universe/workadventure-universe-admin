@@ -49,8 +49,13 @@ const MINUTE = 60 * 1000;
 /** Inside the scheduler only, never a setting: a run this far behind its time is told as late. */
 const LATE_GRACE = 15 * MINUTE;
 const DAY = 24 * 60 * MINUTE;
-/** How many due items one ask for work looks at. The next ask takes the rest. */
+/** How many of each (handed out again, asked for, due) one ask for work looks at, at most. The next ask takes the rest. */
 const CLAIM_BATCH = 50;
+/**
+ * The lists of one ask share a batch, so a full one does not make the ask three times as heavy. Each keeps half a batch for itself, so
+ * one never starves another.
+ */
+const roomLeft = (limit: number, taken: number) => Math.max(limit - taken, Math.ceil(limit / 2));
 /** How many waiting items one ask looks at again. The next ask carries on after them, so every one is reached in turn. */
 const WAITING_PAGE = 50;
 /** Where each kind of bot server got to among the waiting items. Only an order of work: after a restart it starts from the first. */
@@ -1033,6 +1038,18 @@ export async function claimDueRuns(now: Date = new Date(), limit = CLAIM_BATCH, 
 }
 
 /**
+ * A person was given more usage: their waiting goals and tasks are due now, so they never queue behind everyone else's. The claim checks
+ * the room again under the person's lock and holds what still has none. Never a reason for the give itself to fail.
+ */
+export async function wakeWaitingItems(ownerId: string, now: Date = new Date()): Promise<void> {
+  try {
+    await prisma.brickItem.updateMany({ where: { ownerId, state: 'on', heldSince: { not: null }, nextDueAt: { gt: now } }, data: { nextDueAt: now } });
+  } catch (error) {
+    console.error('[BrickItems] Could not wake waiting items:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+/**
  * Everything the bot server does next: the runs to run, and the goals and tasks that are now waiting because their person's usage is
  * used up, each to be told once ("held"). A held item is not run: it carries on at the moment the usage is back, with its work saved.
  * `kinds` is what the bot server can run: it is handed nothing else, and nothing else is claimed, handed out again, counted as a try or
@@ -1145,7 +1162,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   // one passes (the Brick on, the item as it was asked, the room in their usage, their runs a day, one at a time per person), then handed out
   // with the same lease. One that cannot start is dropped, with why: it never waits for later, so a tap is never run unexpectedly hours after
   // it. Before the scheduled ones, so a person's tap is never behind a full batch.
-  const queued = await prisma.brickItemRun.findMany({ where: { state: 'queued', ...(kindList ? { item: { kind: { in: kindList } } } : {}) }, orderBy: [{ claimedAt: 'asc' }, { id: 'asc' }], take: limit, select: { id: true, itemId: true } });
+  const queued = await prisma.brickItemRun.findMany({ where: { state: 'queued', ...(kindList ? { item: { kind: { in: kindList } } } : {}) }, orderBy: [{ claimedAt: 'asc' }, { id: 'asc' }], take: roomLeft(limit, out.length), select: { id: true, itemId: true } });
   for (const { id, itemId } of queued) {
     try {
       const claimed = await prisma.$transaction(async (tx) => {
@@ -1212,7 +1229,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   const waiting = await pageOf(Prisma.sql`i."id" > ${from}`, waitingPage);
   // Past the last one it starts over, so a queue that fits one page is looked at whole every time
   if (from && waiting.length < waitingPage) waiting.push(...(await pageOf(Prisma.sql`i."id" <= ${from}`, waitingPage - waiting.length)));
-  waitingCursor.set(cursorOf, waiting.length === waitingPage ? waiting[waiting.length - 1].id : '');
+  waitingCursor.set(cursorOf, waiting.length === waitingPage ? (waiting.at(-1)?.id ?? '') : '');
   for (const one of waiting) {
     try {
       const payer = `${one.owner_id}\n${one.ai_provider_ref ?? ''}`;
@@ -1249,7 +1266,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         WHERE j."owner_id" = i."owner_id" AND j."kind" <> 'reminder' AND r."universe_ai" AND r."state" <> 'queued' AND NOT (r."state" = 'dropped' AND r."attempts" = 0) AND r."claimed_at" > ${new Date(now.getTime() - DAY)}
       ) < ${limits.runsPerDay})
     ORDER BY i."next_due_at" ASC, i."id" ASC
-    LIMIT ${limit}`);
+    LIMIT ${roomLeft(limit, out.length)}`);
   for (const { id } of due) {
     let claimed: Prisma.BrickItemRunGetPayload<{ include: typeof RUN_INCLUDE }> | null = null;
     let notice: HeldNotice | null = null;
@@ -1570,6 +1587,8 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     if (run.attempts !== report.attempt) return { ok: false as const, status: 409 as const, error: 'This run was handed out again, so this try can no longer report it' };
 
     if (report.result) report = { ...report, result: hiddenCheckResult(report.result) };
+    // The delivery said more is left. A bot server from before that word drops it when it reports the run again, and the watch would end
+    if (!report.more && readDeliveredReport(run.deliveredReport)?.more) report = { ...report, more: true };
     await tx.brickItemRun.update({
       where: { id: runId },
       data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: !run.itemReminder && report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },

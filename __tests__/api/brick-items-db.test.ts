@@ -20,7 +20,7 @@ import { saveServerLimits } from '@/lib/bot-limits';
 import { saveException } from '@/lib/credit-rules';
 import { itemsForScreen } from '@/lib/brick-item-screens';
 import { recheckIfDue } from '@/lib/ai-key-health';
-import { changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, type NewItemInput } from '@/lib/brick-items';
+import { changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
 import { checkReplyAllowance, windowStart } from '@/lib/reply-limits';
 
@@ -296,6 +296,15 @@ run('goals and tasks, in a real database', () => {
     expect(await finishRun(next.runId, runReportSchema.parse({ state: 'done', attempt: next.attempt, outcome: 'spoke', result: 'Two more arrived' }), at(2 * HOUR + 2 * MIN))).toMatchObject({ ok: true, item: { state: 'done' } });
     // The same mark is kept with a delivery, for a run that is reported only after a restart
     expect(deliveredSchema.parse({ eventId: '$x', report: { outcome: 'spoke', result: 'Four arrived', more: true } }).report).toMatchObject({ more: true });
+  });
+
+  it('keeps a watch on when its delivery said more was left and the report of a bot server from before says nothing of it', async () => {
+    const juno = await person('juno');
+    const watch = await set(juno, { kind: 'watch', words: 'My shipments', condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
+    const [first] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === watch.id);
+    expect(await markDelivered(first.runId, '$more', at(HOUR + 2 * MIN), { outcome: 'spoke', result: 'Four arrived', more: true })).toMatchObject({ ok: true });
+    const bare = runReportSchema.parse({ state: 'done', attempt: first.attempt, outcome: 'spoke', result: 'Four arrived' });
+    expect(await finishRun(first.runId, bare, at(HOUR + 3 * MIN))).toMatchObject({ ok: true, item: { state: 'on' } });
   });
 
   it('hands a run that was never reported out again with the same id, then gives it up as failed', async () => {
@@ -1108,6 +1117,20 @@ run('goals and tasks, in a real database', () => {
       expect(mineIn(back, watch.id, briefing.id)).toHaveLength(2);
       expect(mineIn(back, watch.id)[0]).toMatchObject({ late: false, fresh: false });
       expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: null, heldToldAt: null, heldNoticeAt: null });
+    });
+
+    it('makes a person’s waiting items due at once when they are given room, and looks again before running them', async () => {
+      const gsdana = await person('gsdana');
+      const watch = await set(gsdana, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(gsdana, 9, 'task');
+      await claimWork(at(HOUR + 2 * MIN));
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ nextDueAt: WINDOW_ENDS });
+      await wakeWaitingItems((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).ownerId, at(HOUR + 3 * MIN));
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ nextDueAt: at(HOUR + 3 * MIN) });
+      // Still no room here (nothing was really given): it goes back to waiting and nothing runs
+      const work = await claimWork(at(HOUR + 4 * MIN), 1000, 0);
+      expect(mineIn(work, watch.id)).toEqual([]);
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ nextDueAt: WINDOW_ENDS });
     });
 
     it('holds a goal while the person’s whole window is used up, even before goals and tasks used their share', async () => {
