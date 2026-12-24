@@ -108,6 +108,29 @@ export async function sharedAppLimitUsedUp(db: Tx | typeof prisma = prisma, now:
 }
 
 /**
+ * {@link sharedAppLimitUsedUp} asked for each of several people on their own, with the settings, the refused steps and the month's use
+ * each read once: the ones it holds for.
+ */
+export async function sharedAppLimitUsedUpFor(personIds: string[], now: Date = new Date()): Promise<Set<string>> {
+  const used = new Set<string>();
+  if (personIds.length === 0) return used;
+  const { appUseMicros, appUseCeilingMicros } = await getMeterSettings();
+  if (appUseCeilingMicros === null) return used;
+  const refused = await prisma.$queryRaw<{ person_id: string; need: bigint | null }[]>`
+    SELECT person_id, MIN(need_micros) AS need FROM usage_waits
+    WHERE product = 'apps' AND shared AND ended_at IS NULL AND resumes_at > ${now} AND need_micros IS NOT NULL GROUP BY person_id`;
+  const [month] = await prisma.$queryRaw<{ total: bigint }[]>`
+    SELECT COALESCE(SUM(${countedForEveryone}), 0)::bigint AS total ${usesOfTheMonth(now)}`;
+  const theirs = new Map(refused.map((row) => [row.person_id, Number(row.need)]));
+  const anyone = theirs.size ? Math.min(...theirs.values()) : 0;
+  for (const personId of personIds) {
+    const need = (theirs.get(personId) ?? anyone) || appUseMicros || 1;
+    if (Number(month.total) + need > appUseCeilingMicros) used.add(personId);
+  }
+  return used;
+}
+
+/**
  * Whether a paid App step for this person would be let through now, so a job is not sent to an App that the spending stop would refuse
  * (the call itself still takes its room under the lock; this only reads). A free step always fits. A read that fails counts as no room.
  */

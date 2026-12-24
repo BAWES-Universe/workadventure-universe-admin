@@ -15,7 +15,7 @@ import { endUsageWait } from '@/lib/usage-waits';
 import { getMeterSettings, getMeterSettingsStrict } from '@/lib/meter';
 import { quickAllowance } from '@/lib/app-member-usage';
 import { appUseHasRoom } from '@/lib/app-use-cap';
-import { decideExtra, ExtraGiftError, markGiftTold, pendingExtraRequests, pendingGiftAlerts, requestExtra } from '@/lib/extra-gifts';
+import { answerRaisedShared, decideExtra, ExtraGiftError, markGiftTold, pendingExtraRequests, pendingGiftAlerts, requestExtra } from '@/lib/extra-gifts';
 import { extraRoom } from '@/lib/extra-room';
 
 const now = new Date('2026-12-18T09:20:00.000Z');
@@ -192,4 +192,33 @@ it('declines without issuing and rejects a missing recipient or unset month', as
   await expect(decideExtra(give)).rejects.toThrow(ExtraGiftError);
   expect(alerts()).toHaveLength(0);
   expect(await extraRoom(prisma, input.personId, 'apps', now)).toBe(0);
+});
+
+it('answers the others when one request cannot be answered after the shared limit is raised', async () => {
+  await requestExtra(input);
+  await requestExtra({ ...input, personId: 'person-b' });
+  const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+  let turn = 0;
+  Object.assign(prisma, {
+    meterRequest: {
+      ...db.meterRequest,
+      updateMany: ({ where }: { where: { id: string } }) => {
+        const row = asks.find(ask => ask.id === where.id)!;
+        row.answeredAt = now;
+        return { count: 1 };
+      },
+    },
+    $transaction: (work: (tx: unknown) => unknown) => {
+      if (turn++ === 0) throw new Error('lost the connection');
+      return work(prisma);
+    },
+  });
+  db.$queryRaw
+    .mockResolvedValueOnce(asks.map(ask => ({ id: ask.id, person_id: ask.personId, bot_id: ask.askedByBrickId, need: BigInt(1) })))
+    .mockResolvedValueOnce([]);
+  await answerRaisedShared(now);
+  expect(alerts().map(row => row.value.personId)).toEqual(['person-b']);
+  expect(asks.map(ask => ask.answeredAt)).toEqual([null, now]);
+  expect(log).toHaveBeenCalledWith('[Apps] Could not answer a request after the shared limit was raised:', 'lost the connection');
+  log.mockRestore();
 });

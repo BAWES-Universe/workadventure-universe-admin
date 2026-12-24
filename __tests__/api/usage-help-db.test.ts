@@ -94,6 +94,11 @@ run('allowance notices and gifts, disposable database', () => {
       expect((await open())[0]).toMatchObject({shared:true});
       expect((await open())[0]).not.toHaveProperty('told');
       await prisma.usageWait.updateMany({where:{personId},data:{shared:true}});
+      // Nor after the limit was lowered below the one that refused them: raising it back up to that tells nobody
+      await prisma.usageWait.updateMany({where:{personId},data:{limitMicros:500}});
+      expect((await open())[0]).toMatchObject({shared:true});
+      expect((await open())[0]).not.toHaveProperty('told');
+      await prisma.usageWait.updateMany({where:{personId},data:{limitMicros:0}});
       await saveMeterSettings({appUseMemberCeilingMicros:0},personId);
 
       // Raised, but their own share has no room: the admin still has this one to answer

@@ -10,7 +10,7 @@ import { extraLotPrefix } from './extra-room';
 import { getMeterSettings, getMeterSettingsStrict } from './meter';
 import { NOT_SYSTEM_USER_SQL } from './system-user';
 import { endUsageWait } from './usage-waits';
-import { appRoomForMany, sharedAppLimitUsedUp } from './app-use-cap';
+import { appRoomForMany, sharedAppLimitUsedUp, sharedAppLimitUsedUpFor } from './app-use-cap';
 
 export type ExtraProduct = 'apps' | 'instant' | 'goals';
 export class ExtraGiftError extends Error {}
@@ -41,12 +41,18 @@ export async function requestExtra(input: { personId: string; botId?: string | n
   });
 }
 
-/** The people whose open wait is for the shared limit and whose own share has room for the step: raising it is all they need. */
+/**
+ * The people whose open wait is for the shared limit and whose own share has room for the step: raising it is all they need. Not
+ * after the limit was lowered below the one that refused them: a raise back up to that is no raise for {@link answerRaisedShared}.
+ */
 async function toldOnRaise(personIds: string[], now: Date): Promise<Set<string>> {
   if (personIds.length === 0) return new Set();
+  const ceiling = (await getMeterSettings()).appUseCeilingMicros;
+  if (ceiling === null) return new Set();
   const waits = await prisma.$queryRaw<{ person_id: string; need: bigint | null }[]>`
     SELECT person_id, need_micros AS need FROM usage_waits
-    WHERE person_id = ANY(${personIds}::text[]) AND product = 'apps' AND shared AND ended_at IS NULL AND resumes_at > ${now} AND limit_micros IS NOT NULL`;
+    WHERE person_id = ANY(${personIds}::text[]) AND product = 'apps' AND shared AND ended_at IS NULL AND resumes_at > ${now}
+      AND limit_micros <= ${ceiling}::bigint`;
   const room = await appRoomForMany(waits.map(wait => wait.person_id), now);
   const told = new Set<string>();
   for (const wait of waits) if (await room.ownShareFits(wait.person_id, Number(wait.need ?? 0) || 1)) told.add(wait.person_id);
@@ -59,10 +65,9 @@ export async function pendingExtraRequests() {
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });
   // For each person asking: whether the step that was refused still has no room under the limit everyone shares
-  const shared = new Set<string>();
-  for (const row of requests) {
-    if (productFor(row.what) === 'apps' && await sharedAppLimitUsedUp(prisma, new Date(), [row.personId])) shared.add(row.id);
-  }
+  const apps = requests.filter(row => productFor(row.what) === 'apps');
+  const usedUpFor = await sharedAppLimitUsedUpFor(apps.map(row => row.personId), new Date());
+  const shared = new Set(apps.filter(row => usedUpFor.has(row.personId)).map(row => row.id));
   // Of those, who raising it would tell by itself: stopped by the shared limit, with room left in their own share
   const told = await toldOnRaise(requests.filter(row => shared.has(row.id)).map(row => row.personId), new Date());
   return requests.map(row => ({
