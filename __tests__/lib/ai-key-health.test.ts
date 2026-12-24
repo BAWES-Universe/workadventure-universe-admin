@@ -967,10 +967,26 @@ describe('checkKey and checkAndRecord', () => {
       expect(chat).not.toHaveBeenCalled();
     });
 
-    it.each([['a Working key whose model is off the list', null], ['a Down key', 'errors']])('%s is not failed by a probe the provider refused as a bad request (400, 413, 422)', async (_name, downReason) => {
+    const badRequest = { ok: false, reason: 'request', message: 'DeepSeek lists its models, but a chat call to deepseek-v4-flash failed (400). Check the model.' };
+
+    it('a Working key whose model is off the list is not failed by a probe the provider refused as a bad request (400, 413, 422)', async () => {
       probe.mockResolvedValue({ ok: true, models: ['something-else'] });
-      chat.mockResolvedValue({ ok: false, reason: 'request', message: 'DeepSeek lists its models, but a chat call to deepseek-v4-flash failed (400). Check the model.' });
-      expect(await checkKey(downNow(withModel(hosted), { downReason }))).toEqual({ ok: true });
+      chat.mockResolvedValue(badRequest);
+      expect(await checkKey(withModel(hosted))).toEqual({ ok: true });
+      expect(chat).toHaveBeenCalledTimes(1);
+    });
+
+    it('a Down key whose model refuses the tiny request comes back only on a reply at a normal size, and is otherwise left as it is', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['something-else'] });
+      chat.mockResolvedValueOnce(badRequest).mockResolvedValueOnce({ ok: true });
+      expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: true });
+      expect(chat).toHaveBeenLastCalledWith(expect.objectContaining({ maxTokens: 500 }));
+      chat.mockResolvedValue(badRequest);
+      expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: false, busy: true, message: badRequest.message });
+      // The second ask can also say what is really wrong with the key
+      chat.mockReset();
+      chat.mockResolvedValueOnce(badRequest).mockResolvedValueOnce({ ok: false, reason: 'credit', message: 'DeepSeek says this key is out of credit.' });
+      expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toMatchObject({ ok: false, reason: 'credit' });
     });
 
     it('a key whose provider lists its models to anyone (Vercel AI Gateway) is asked to chat on every check', async () => {

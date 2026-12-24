@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { RECHECK_MS } from '@/lib/key-recheck';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { cleanModelId, probeChat, probeModels, type ModelFacts, type ProbeFailure } from '@/lib/ai-key-models';
+import { cleanModelId, probeChat, probeModels, refusedTinyRequest, NORMAL_REPLY_TOKENS, type ModelFacts, type ProbeFailure } from '@/lib/ai-key-models';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { ANSWER_TRIES, firstAnswering } from '@/lib/ai-key-answering';
@@ -312,7 +312,13 @@ export async function checkKey(key: KeyRow, { askChat = false }: { askChat?: boo
     if (!found.ok && key.downSince) return { ok: false, busy: true, message: found.message };
   }
   if (key.model && (askChat || !models.ok || info.keyCheck.type === 'chat' || key.downSince || !models.models.includes(cleanModelId(key.model, info.kind)))) {
-    const chat = await probeChat({ kind: info.kind, address, apiKey, model: key.model, ...(models.ok ? {} : { noList: true }) });
+    const ask = { kind: info.kind, address, apiKey, model: key.model, ...(models.ok ? {} : { noList: true }) };
+    let chat = await probeChat(ask);
+    // A Down key comes back only on a reply. A model that refused the tiny request is asked once more at a normal size; refused again, the key is left as it is
+    if (!chat.ok && key.downSince && refusedTinyRequest(chat)) {
+      chat = await probeChat({ ...ask, maxTokens: NORMAL_REPLY_TOKENS });
+      if (!chat.ok && refusedTinyRequest(chat)) return { ok: false, busy: true, message: chat.message };
+    }
     // The provider took the key and the model but refused this tiny request (a reasoning model that wants a bigger cap, say):
     // that is the request's problem, not the key's, and a real reply's 400 is not counted against a key either
     // A 404 is about that one model, listed or not: the first of the others that really answers becomes the check model
