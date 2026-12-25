@@ -29,13 +29,15 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(),
     $executeRaw: jest.fn(),
+    $queryRaw: jest.fn(),
     bot: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
     universe: { findUnique: jest.fn(), update: jest.fn() },
     user: { findUnique: jest.fn() },
     botsConversation: { findMany: jest.fn(), count: jest.fn(), findFirst: jest.fn(), aggregate: jest.fn(), deleteMany: jest.fn(), create: jest.fn(), update: jest.fn() },
     botsMemory: { findMany: jest.fn(), findFirst: jest.fn(), count: jest.fn(), aggregate: jest.fn(), upsert: jest.fn(), delete: jest.fn(), deleteMany: jest.fn() },
     botsAiUsage: { count: jest.fn() },
-    botMemoryForget: { findMany: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
+    botMemoryForget: { findMany: jest.fn(), findFirst: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
+    botMemoryForgetDone: { findFirst: jest.fn(), createMany: jest.fn(), deleteMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botFile: { deleteMany: jest.fn() },
     brickPurge: { count: jest.fn() },
@@ -79,6 +81,8 @@ beforeEach(() => {
   session.mockReset().mockResolvedValue({ id: 'u-sara', email: 'sara@example.com', isSuperAdmin: false });
   manages.mockReset().mockResolvedValue(true);
   botIs(null);
+  // No rows left under an email (#505) in these tests; a save also asks the database what time it is
+  (prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mockReset().mockImplementation(async (sql: TemplateStringsArray) => (String(sql).includes('clock_timestamp') ? [{ now: new Date() }] : []));
   // No Brick in these tests was purged
   db.brickPurge.count.mockResolvedValue(0);
   db.botsConversation.findMany.mockResolvedValue([TRANSCRIPT]);
@@ -413,7 +417,7 @@ describe('Forget', () => {
     expect(db.botsMemory.findFirst).toHaveBeenCalledWith({ where: { id: 5, botId: 'bot-1' }, select: { id: true, userUuid: true, userId: true } });
     // Their files with this bot, by the id the bot server named them by and by their account (game #1508)
     expect(db.botFile.deleteMany).toHaveBeenCalledWith({
-      where: { botId: 'bot-1', OR: [{ personRef: 'bob@example.com' }, { ownerId: 'user-bob' }] },
+      where: { AND: [{ botId: 'bot-1', OR: [{ personRef: 'bob@example.com' }, { ownerId: 'user-bob' }] }, { OR: [{ ownerId: null }, { ownerId: 'user-bob' }] }] },
     });
     expect(db.botMemoryForget.create).toHaveBeenCalledWith({ data: { botId: 'bot-1', userUuid: 'bob@example.com' } });
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { id: 5 } });
@@ -532,7 +536,7 @@ describe('the bot server really forgets (it saves a person again whenever they t
   });
 
   it('refuses a report that names nothing, or too much, or anything else', async () => {
-    for (const body of [{}, { ids: [] }, { ids: [1] }, { ids: [''] }, { ids: ['a'], everyone: true }, { ids: Array.from({ length: 501 }, (_, i) => `f${i}`) }, null]) {
+    for (const body of [{}, { ids: [] }, { ids: [1] }, { ids: [''] }, { ids: ['a'], everyone: true }, { ids: Array.from({ length: 20_001 }, (_, i) => `f${i}`) }, null]) {
       expect((await call(forgotten, 'POST', { token: 'service-secret', body })).status).toBe(400);
     }
     expect(db.botMemoryForget.deleteMany).not.toHaveBeenCalled();
@@ -663,8 +667,9 @@ describe('deleting a bot, room, world or universe', () => {
     expect(db.botsConversation.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryForget.deleteMany).toHaveBeenCalledWith(where);
+    expect(db.botMemoryForgetDone.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryItemForget.deleteMany).toHaveBeenCalledWith(where);
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(5);
+    expect(db.$transaction.mock.calls[0][0]).toHaveLength(6);
   });
 
   it('does not take the data of a bot that does not hide, and takes nothing if the delete cannot happen', async () => {

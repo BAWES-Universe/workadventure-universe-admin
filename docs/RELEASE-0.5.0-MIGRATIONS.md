@@ -414,7 +414,15 @@ the statements it sends keep working against the new columns, which are all null
 249. `20261217110000_discover_browse`
 250. `20261217111000_discover_facts_actions`
 251. `20261217112000_discover_facts_actions_validate`
+252. `20261222120000_bot_rows_without_email`
+253. `20261222120500_bot_memory_forgets_done`
 <!-- migrations:end -->
+
+**Migration 253** (`20261222120500_bot_memory_forgets_done`) creates one empty table, `bot_memory_forgets_done`, and a trigger on `bot_memory_forgets` that writes a note there whenever a waiting Forget's row goes. Making the trigger holds writes to that table for an instant. An older Orbit still serving during the deploy knows nothing of the table, and a Forget reported through it is noted all the same.
+
+### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
+
+The release before looks Brick memory, Forgets and files up by email, so once this migration has run it no longer finds them and may write them again under the email. Deploy Orbit first and the game right after, and do not restart the old bot server in between: a bot server that restarts before the game deploy cannot bring back what it remembered about people who have no account and are known by email. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving. After the deploy, check that no old Orbit instance is still running. Until then, do not use a Brick's Forget.
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
 
