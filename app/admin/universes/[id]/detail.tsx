@@ -16,6 +16,8 @@ import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useErrorInView } from '@/app/admin/hooks/use-error-in-view';
 import { SaveError } from '@/app/admin/components/save-error';
+import { AddressRefusal } from '@/app/admin/components/address-refusal';
+import { ADDRESS_BUILT } from '@/lib/built-address';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -87,6 +89,7 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const errorRef = useErrorInView(error);
+  const [addressError, setAddressError] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [analytics, setAnalytics] = useState<any>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -202,6 +205,7 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
   async function handleSave() {
     setSaving(true);
     setError(null);
+    setAddressError(null);
 
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -240,6 +244,10 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
 
       if (!response.ok) {
         const data = await response.json();
+        if (data.code === ADDRESS_BUILT) {
+          setAddressError(data.error);
+          return;
+        }
         throw new Error(data.error || 'Failed to update universe');
       }
 
@@ -408,8 +416,12 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
                 id="slug"
                 required
                 value={formData.slug}
-                onChange={(e) => setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') })}
+                onChange={(e) => {
+                  setAddressError(null);
+                  setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') });
+                }}
               />
+              <AddressRefusal message={addressError} />
             </div>
 
             <div className="space-y-2">
@@ -460,6 +472,7 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
                 variant="outline"
                 onClick={() => {
                   setIsEditing(false);
+                  setAddressError(null);
                   fetchUniverse();
                 }}
               >

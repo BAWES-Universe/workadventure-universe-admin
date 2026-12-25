@@ -13,6 +13,8 @@ import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { isStaleSave, staleMessage } from '@/lib/stale-save';
+import { ADDRESS_BUILT, addressBuiltMessage } from '@/lib/built-address';
+import { hasBuiltRoom, RoomAddressError } from '@/lib/room-wam';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -273,6 +275,14 @@ export async function PATCH(
           { status: 409 }
         );
       }
+      const rooms = await prisma.room.findMany({
+        where: { world: { universeId: id } },
+        select: { slug: true, wamUrl: true, world: { select: { slug: true } } },
+      });
+      const addressed = rooms.map(({ slug, wamUrl, world }) => ({ universe: existing.slug, world: world.slug, slug, wamUrl }));
+      if (await hasBuiltRoom(addressed)) {
+        return NextResponse.json({ error: addressBuiltMessage('universe'), code: ADDRESS_BUILT }, { status: 409 });
+      }
     }
     
     // Verify owner exists if being changed
@@ -323,6 +333,9 @@ export async function PATCH(
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    if (error instanceof RoomAddressError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
     }
     if (error instanceof z.ZodError) {
       const errorMessages = error.issues.map(issue => 

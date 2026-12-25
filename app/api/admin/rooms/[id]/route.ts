@@ -5,12 +5,13 @@ import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
 import {
-  configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, reserveRoomAddress, retireRoomWams, RoomAddressError,
+  configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, hasBuiltRoom, reserveRoomAddress, retireRoomWams, RoomAddressError,
   roomBinding, roomWamAddresses,
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { isStaleSave, staleMessage } from '@/lib/stale-save';
+import { ADDRESS_BUILT, addressBuiltMessage } from '@/lib/built-address';
 
 class MapSwitchError extends Error {}
 
@@ -416,7 +417,10 @@ export async function PATCH(
           error: 'Save a map change separately. Changing the address does not move saved areas or objects.',
         }, { status: 409 });
       }
-      const { world } = existing;
+      const { world, slug, wamUrl } = existing;
+      if (await hasBuiltRoom([{ universe: world.universe.slug, world: world.slug, slug, wamUrl }])) {
+        return NextResponse.json({ error: addressBuiltMessage('room'), code: ADDRESS_BUILT }, { status: 409 });
+      }
       const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug,
         tx => tx.room.update({ ...update, data: { ...updateData, wamUrl: null } }), existing);
       return NextResponse.json(renamed);

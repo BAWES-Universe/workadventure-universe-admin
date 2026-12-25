@@ -101,6 +101,21 @@ it('keeps the page as old as the form when the refresh after a save fails', asyn
   expect(patches[1]).toEqual({ name: 'Head office', loaded: { slug: 'hq', isPublic: true } });
 });
 
+it('says under the address why it did not change, and keeps the form', async () => {
+  await openEdit();
+  const answer = fetchMock.getMockImplementation()!;
+  const why = "Rooms in this world already have areas or objects, so its address can't change. You can still change its name.";
+  fetchMock.mockImplementation(async (path: string, init?: { method?: string; body?: string }) =>
+    init?.method === 'PATCH' ? { ok: false, status: 409, json: async () => ({ error: why, code: 'ADDRESS_BUILT' }) } : answer(path, init));
+  fireEvent.change(screen.getByDisplayValue('hq'), { target: { value: 'head-office' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await screen.findByText(why);
+  expect(screen.getAllByRole('alert')).toHaveLength(1);
+  screen.getByDisplayValue('head-office');
+  fireEvent.change(screen.getByDisplayValue('head-office'), { target: { value: 'hq' } });
+  expect(screen.queryByText(why)).toBeNull();
+});
+
 it('keeps what was typed and offers a reload when someone else changed the world', async () => {
   await openEdit();
   const answer = fetchMock.getMockImplementation()!;

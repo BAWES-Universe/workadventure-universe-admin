@@ -147,6 +147,38 @@ export async function findRoomWam(storage: string, token: string, addresses: Roo
   await listStoredMaps(storage, token).then(maps => reportOtherHostCopy(maps, addresses)).catch(() => undefined);
 }
 
+type AddressedRoom = { universe: string; world: string; slug: string; wamUrl?: string | null };
+
+/**
+ * Whether one of these rooms has areas, objects or room settings saved at its current address, which a new address
+ * would leave behind. Refuses the save (503) when that cannot be told.
+ */
+export async function hasBuiltRoom(rooms: AddressedRoom[]): Promise<boolean> {
+  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
+  const play = configuredPlayUrl();
+  if (!storage || !token || !play) return false;
+  try {
+    const host = new URL(play).hostname;
+    const deadline = Date.now() + 15_000;
+    const addresses = rooms
+      .filter(room => [room.universe, room.world, room.slug].every(validWamSegment))
+      .flatMap(room => roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl));
+    for (let from = 0; from < addresses.length; from += 8) {
+      const built = await Promise.all(addresses.slice(from, from + 8).map(async ({ path, url }) => {
+        if (!await checkWamExistsDirect(storage, path, token, deadline)) return false;
+        const wam = await readStoredWam(url, token, deadline);
+        // A room someone emptied has nothing left to lose, although it keeps the id of the last change.
+        return !isBlankWam({ ...wam, lastCommandId: undefined });
+      }));
+      if (built.includes(true)) return true;
+    }
+    return false;
+  } catch (error) {
+    console.warn('Could not check what is built under this address:', error);
+    throw new RoomAddressError(503, 'Could not check this room address. Please try again.');
+  }
+}
+
 /** A deleted room's address can be used again: its file is renamed aside, never removed. */
 export async function retireRoomWams(
   db: PrismaClient, universe: string, world: string, room: Pick<Room, 'id' | 'slug' | 'wamUrl'>
