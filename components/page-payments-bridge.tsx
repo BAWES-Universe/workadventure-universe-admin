@@ -141,7 +141,7 @@ export function PagePaymentsBridge({ artifactId, version }: { artifactId: string
           )}
         </div>
       ) : null}
-      {line.paid && (!line.restored || line.restored.own) ? <BuyerContactForm saved={() => host.current?.savedWords() ?? { contact: '', note: '' }} send={(contact, note) => host.current?.leaveContact(contact, note) ?? Promise.resolve(false)} /> : null}
+      {line.paid && (!line.restored || line.restored.own) ? <BuyerContactForm saved={() => host.current?.savedWords() ?? { contact: '', note: '' }} send={(contact, note) => host.current?.leaveContact(contact, note) ?? Promise.resolve(false)} sent={() => host.current?.hasSent() ?? false} remove={() => host.current?.removeSent() ?? Promise.resolve(false)} /> : null}
     </div>
   );
 }

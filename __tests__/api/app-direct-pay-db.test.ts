@@ -519,6 +519,24 @@ run('payments for pages, in a real database', () => {
       expect((await list(jobId)).body.refundsReported).toBe(false);
     });
 
+    it('says after a reload that something was sent, never what, and only to the buyer whose words they are', async () => {
+      gateway({ record: (order) => paidRecord(order) });
+      const { artifactId } = await shop();
+      const code = 'h'.repeat(43);
+      await paidFor(artifactId, 'wish-sent-1', code);
+      const restore = async (body: Record<string, unknown>) =>
+        (await publicStart(request(`/api/pay/${artifactId}`, { method: 'POST', body: { restore: true, ...body } }), params({ artifactId }))).json();
+      expect(await restore({ recoveryCode: code })).toMatchObject({ status: 'paid', sentWords: false });
+      expect(await reach(artifactId, { reach: { note: 'Ring twice' }, recoveryCode: code })).toBe(200);
+      const back = await restore({ recoveryCode: code });
+      expect(back).toMatchObject({ status: 'paid', sentWords: true });
+      expect(JSON.stringify(back)).not.toContain('Ring twice');
+      // Somebody holding only the receipt code gets the purchase back, not the knowledge that the buyer wrote something
+      expect(await restore({ recoveryCode: 's'.repeat(43), receiptCode: code })).not.toHaveProperty('sentWords', true);
+      expect(await reach(artifactId, { reach: { contact: '', note: '' }, recoveryCode: code })).toBe(200);
+      expect(await restore({ recoveryCode: code })).toMatchObject({ status: 'paid', sentWords: false });
+    });
+
     it('keeps how to reach a buyer who paid and chose to say, found only by their own code', async () => {
       gateway({ record: (order) => paidRecord(order) });
       const { artifactId, jobId } = await shop();

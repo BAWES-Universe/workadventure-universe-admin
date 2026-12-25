@@ -4,7 +4,7 @@ import { requireMayOpen } from '@/lib/artifact-service';
 import { ArtifactError } from '@/lib/artifacts';
 import { askKeysOf, buyerKeysOf, checkPurchase, INTENT_ID, orderForArtifact, pageMenu, pageTakesPayments, restorePurchase, startCheckout } from '@/lib/app-direct/pay';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { CONTACT_CHARS, leaveContact, NOTE_CHARS } from '@/lib/app-direct/sales';
+import { CONTACT_CHARS, hasSentWords, leaveContact, NOTE_CHARS } from '@/lib/app-direct/sales';
 import { basketSchema } from '@/lib/app-direct/basket';
 
 export const runtime = 'nodejs';
@@ -81,13 +81,14 @@ export const POST = artifactRoute('POST /api/artifacts/:id/pay', 'game', schema,
   }
   if (body.restore) {
     if (!buyerKey) throw new ArtifactError('buyer_required', 400, 'Say who is asking.');
-    return { ...(await restorePurchase({ artifactId: params.id, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys })), buyer };
+    const found = await restorePurchase({ artifactId: params.id, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys });
+    return { ...found, ...(found.status === 'paid' ? { sentWords: await hasSentWords(params.id, buyerKeys) } : {}), buyer };
   }
   if (body.check) {
     if (!buyerKey || !body.intentId) throw new ArtifactError('buyer_required', 400, 'Say who is asking, and about which purchase.');
     const view = await checkPurchase({ artifactId: params.id, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys, intentId: body.intentId });
     if (!view) throw new ArtifactError('not_found', 404, 'No such order.');
-    return { ...view, buyer };
+    return { ...view, ...(view.status === 'paid' ? { sentWords: await hasSentWords(params.id, buyerKeys) } : {}), buyer };
   }
   if (!body.start) {
     const menu = await pageMenu(params.id);

@@ -191,6 +191,10 @@ export interface PagePaymentsHost {
   leaveContact: (contact: string, note: string) => Promise<boolean>;
   /** What Orbit was last given for the seller while this page was open, for the form to show, so it can be changed or removed. */
   savedWords: () => { contact: string; note: string };
+  /** Whether the seller was given a contact or a note: on this page, or before (Orbit says so with a paid purchase). */
+  hasSent: () => boolean;
+  /** "Remove what I sent": the contact and note are taken off all of this buyer's orders of this page. True when Orbit did. */
+  removeSent: () => Promise<boolean>;
   /** The buyer closed a line that can be closed (Restore purchase, or "no purchase found"). */
   dismiss: () => void;
   /** The shared page was opened with a receipt link: its code is kept for finding the purchases made under it, never for making new ones. False when it is not a code. */
@@ -242,6 +246,8 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
   let line: PayLine = NO_PAY_LINE;
   let destroyed = false;
   let given = { contact: '', note: '' };
+  // Orbit said a paid purchase of theirs holds a contact or a note, given before this page was opened
+  let sentBefore = false;
   let busy = false;
   /** The id the page gave the request that is on its way, and the document it came from. */
   let activeRequest = '';
@@ -462,6 +468,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     const link = body.restore || body.check ? receiptCode() : null;
     const response = await ask(base, { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, recoveryCode: own, ...(link && link !== own ? { receiptCode: link } : {}) }), signal });
     const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    if (json?.sentWords === true) sentBefore = true;
     if (json && (json.buyer === 'guest' || json.buyer === 'account')) buyer = json.buyer;
     return { ok: response.ok, status: response.status, body: json };
   };
@@ -904,14 +911,36 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
       closeOrder();
     },
     savedWords: () => ({ ...given }),
+    hasSent: () => sentBefore || !!(given.contact || given.note),
+    async removeSent() {
+      if (destroyed) return false;
+      try {
+        const response = await bounded((signal) => post({ reach: { contact: '', note: '' } }, signal));
+        const removed = response.ok && response.body?.saved === true;
+        if (removed) {
+          given = { contact: '', note: '' };
+          // Nothing removed is written into the next order by itself
+          written = { note: '', contact: '' };
+          sentBefore = false;
+        }
+        return removed;
+      } catch {
+        return false;
+      }
+    },
     async leaveContact(contact, note) {
       if (destroyed) return false;
       // An empty field is sent only when it had words before (it was cleared); one never filled is not sent, so it replaces nothing
       const field = (now: string, before: string) => (now.trim() ? now : before ? '' : undefined);
       try {
-        const response = await bounded((signal) => post({ reach: { contact: field(contact, given.contact), note: field(note, given.note) } }, signal));
+        const sent = { contact: field(contact, given.contact), note: field(note, given.note) };
+        const response = await bounded((signal) => post({ reach: sent }, signal));
         const kept = response.ok && response.body?.saved === true;
-        if (kept) given = { contact: contact.trim(), note: note.trim() };
+        if (kept) {
+          given = { contact: contact.trim(), note: note.trim() };
+          // Both fields emptied: nothing is left with the seller
+          if (sent.contact === '' && sent.note === '') sentBefore = false;
+        }
         return kept;
       } catch {
         return false;

@@ -254,6 +254,16 @@ export async function leaveContact(input: { artifactId: string; buyerKeys: strin
   });
 }
 
+/**
+ * Whether this buyer has a contact or a note with a paid order of this page, so "Remove what I sent" is offered also after a reload.
+ * Only yes or no: the words themselves are never sent back to a browser.
+ */
+export async function hasSentWords(artifactId: string, buyerKeys: string[]): Promise<boolean> {
+  if (buyerKeys.length === 0) return false;
+  const orders = await prisma.appPageOrder.count({ where: { artifactId, buyerKey: { in: buyerKeys }, status: 'paid', OR: [{ contact: { not: null } }, { note: { not: null } }] } });
+  return orders > 0;
+}
+
 /** The seller says an item is sold out (or back). The row is held, so a price change at the same moment never loses the mark. False when not theirs. */
 export async function setSoldOut(ownerId: string, jobId: string, itemId: string, soldOut: boolean): Promise<boolean> {
   return prisma.$transaction(async (tx) => {

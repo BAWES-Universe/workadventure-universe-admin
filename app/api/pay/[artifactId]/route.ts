@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { askKeysOf, buyerKeysOf, checkPurchase, INTENT_ID, isOpenByLink, orderForArtifact, pageMenu, pageTakesPayments, restorePurchase, startCheckout } from '@/lib/app-direct/pay';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed } from '@/lib/me-route';
-import { CONTACT_CHARS, leaveContact, NOTE_CHARS } from '@/lib/app-direct/sales';
+import { CONTACT_CHARS, hasSentWords, leaveContact, NOTE_CHARS } from '@/lib/app-direct/sales';
 import { basketSchema } from '@/lib/app-direct/basket';
 
 export const runtime = 'nodejs';
@@ -102,11 +102,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!buyerKey) return respond({ error: 'Say who is asking', code: 'buyer_required' }, 400);
     return (await leaveContact({ artifactId, buyerKeys, ...body.reach })) ? respond({ saved: true, buyer }) : respond({ error: 'Not found' }, 404);
   }
-  if (body.restore) return buyerKey ? respond({ ...(await restorePurchase({ artifactId, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys })), buyer }) : respond({ error: 'Say who is asking', code: 'buyer_required' }, 400);
+  if (body.restore) {
+    if (!buyerKey) return respond({ error: 'Say who is asking', code: 'buyer_required' }, 400);
+    const found = await restorePurchase({ artifactId, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys });
+    return respond({ ...found, ...(found.status === 'paid' ? { sentWords: await hasSentWords(artifactId, buyerKeys) } : {}), buyer });
+  }
   if (body.check) {
     if (!buyerKey || !body.intentId) return respond({ error: 'Say who is asking, and about which purchase', code: 'buyer_required' }, 400);
     const view = await checkPurchase({ artifactId, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys, intentId: body.intentId });
-    return view ? respond({ ...view, buyer }) : respond({ error: 'Not found' }, 404);
+    return view ? respond({ ...view, ...(view.status === 'paid' ? { sentWords: await hasSentWords(artifactId, buyerKeys) } : {}), buyer }) : respond({ error: 'Not found' }, 404);
   }
   if (body.intentId && !buyerKey) return respond({ error: 'Say who is asking', code: 'buyer_required' }, 400);
   const outcome = await startCheckout({ artifactId, visitor: visitorOf(request), intentId: body.intentId, buyerKey: body.intentId ? buyerKey : null, alsoBuyerKeys: buyerKeys.slice(1), shownVersion: body.shownVersion ?? null, basket: body.basket });
