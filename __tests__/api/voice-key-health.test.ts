@@ -88,6 +88,8 @@ beforeEach(() => {
   });
   (getSessionUser as jest.Mock).mockReset().mockResolvedValue({ id: 'u-ana', email: 'ana@example.com' });
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  // No test reaches a real company: one that answers nothing of its own gets a plain yes about the key
+  jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
 });
 afterEach(() => jest.restoreAllMocks());
 
