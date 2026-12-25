@@ -161,6 +161,19 @@ describe('a click that pays, sends or deletes is held until the person says yes'
 });
 
 describe('the amounts a pay card names', () => {
+  it('names the price beside the button, never the next thing’s', () => {
+    const two = '<div><h3>Laptop</h3><p>$1,499.00</p><button type="button" id="x">Buy</button></div><div><h3>TV</h3><p>$30.00</p><button type="button">Buy</button></div>';
+    expect(on(two)?.total).toEqual(['$1,499.00']);
+    const above = '<div><button type="button">Buy now</button><p>$10.00</p></div><div><button type="button" id="x">Buy now</button><p>$499.00</p></div>';
+    expect(on(above)?.total).toEqual(['$499.00']);
+  });
+
+  it('names both where two amounts of one box stand as near', () => {
+    expect(on('<div><p>$5.00</p><button type="button" id="x">Buy now</button><p>$7.00</p></div>')?.total).toEqual(['$5.00', '$7.00']);
+    // Where one is clearly nearer it is the one
+    expect(on('<div><p>$5.00</p><button type="button" id="x">Buy now</button><p>Then every month after that $7.00</p></div>')?.total).toEqual(['$5.00']);
+  });
+
   it('names the price beside the button that is pressed, not beside another with the same words', () => {
     const card = on('<div><p>Mouse $10.00</p><button>Buy now</button></div><div><p>Screen $499.00</p><button id="x">Buy now</button></div><div><p>Desk $30.00</p><button>Buy now</button></div>');
     expect(card?.total).toEqual(['$499.00']);

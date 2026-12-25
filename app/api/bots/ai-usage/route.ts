@@ -15,6 +15,13 @@ function replyKey(botId: string, messageId: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+/** The job a reply says it is part of, when it is that person's on that Brick (the bot server's word is checked, never trusted). */
+async function jobOfReply(botId: string, personId: string | null, jobId: unknown): Promise<string | null> {
+  if (!personId || typeof jobId !== 'string' || !jobId || jobId.length > 64) return null;
+  const job = await prisma.computerJob.findFirst({ where: { id: jobId, botId, personId, hands: true }, select: { id: true } }).catch(() => null);
+  return job?.id ?? null;
+}
+
 /**
  * POST /api/bots/ai-usage
  * Track AI usage (tokens, API calls, costs)
@@ -49,6 +56,8 @@ export async function POST(request: NextRequest) {
       notReply = false,
       // The message this row is the reply to. One reply a message: the same message reported twice is one row
       replyTo = null,
+      // The computer job that message is part of, for a Brick that works on its computer
+      jobId: sentJobId = null,
     } = body;
 
     // A bot on Universe AI is paid for by the provider that is the Default, so that is the row the usage belongs to
@@ -200,6 +209,7 @@ export async function POST(request: NextRequest) {
           // The run the call was made for, in the books only when it is one of this Brick's own (the bot server's word is checked, never trusted)
           runKey: row.brickRunId,
           runId: await runOfBrick(botId, row.brickRunId),
+          replyFor: typeof replyTo === 'string' && replyTo && notReply !== true ? await jobOfReply(botId, row.talkedPersonId, sentJobId) : null,
         }),
       )
       .catch((err) => {

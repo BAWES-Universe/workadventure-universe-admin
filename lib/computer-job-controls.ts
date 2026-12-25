@@ -30,7 +30,7 @@ import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
 import { revokeJobTokens } from '@/lib/computer-token';
 import { settleRoomIn } from '@/lib/meter-allowance';
 import { pinnedMicrosPerMinute } from '@/lib/spend-rules-values';
-import { costOfSeconds, countedTo, isOver, type PausedWhy } from '@/lib/computer-values';
+import { costOfSeconds, countedTo, waitedIn, isOver, type PausedWhy } from '@/lib/computer-values';
 import { dropProfile, parkProfile, settlePark, signInsKept } from '@/lib/computer-browser-profile';
 import { grantsPrintIn, tellIn } from '@/lib/computer-tellings';
 import { releaseIfUnheld } from '@/lib/computer-control';
@@ -328,6 +328,7 @@ export async function decidePauseIn(tx: Prisma.TransactionClient, jobId: string,
       secondsRun: 0,
       awakeProvedAt: null,
       secondsBilled: { increment: seconds },
+      waitedSeconds: { increment: waitedIn(job, pricedUntil ?? now) },
       stretchStarted: null,
       reservationKey: null,
       // The agent's conversation is kept (`agent_session_id`): it carries on in it. The turn it was on is over

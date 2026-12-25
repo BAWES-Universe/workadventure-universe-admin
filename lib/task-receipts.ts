@@ -8,7 +8,7 @@ import {
   activityIdOf,
   categoryOf,
   computerTakenOf,
-  givenBackCall,
+  givenBackCall, replyOfWork,
   givenBackTime,
   instantTaken,
   jobActivityIdOf,
@@ -500,6 +500,8 @@ interface Header {
    * failed on our side so none of its cost is the person's (`returned`). None when no job ran.
    */
   job: 'worked' | 'failed' | 'stopped' | 'returned' | null;
+  /** For a job the Brick did itself on its computer: the seconds it waited for the person, which were not counted. */
+  work?: { waitedSeconds: number };
   /** Why a stopped job stopped (the job's own `ended_by`: rule, person, allowance, pool). */
   stoppedBy: string | null;
   /** What became of a computer cost that was given back: what the books acknowledged giving back, and what they still owe the person. */
@@ -552,11 +554,12 @@ async function eventsFor(headers: readonly Header[]): Promise<Map<string, LineEv
   const bots = [...new Set(headers.map((header) => header.botId))];
   const runs = [...new Set(headers.map((header) => header.runId).filter((run): run is string => !!run))];
   const [rows, opened] = await Promise.all([
-    prisma.$queryRaw<Array<{ kind: string; route: string | null; payerKind: string | null; quantity: bigint; costMicros: bigint | null; detail: unknown; jobId: string | null; botId: string | null }>>(Prisma.sql`
-    SELECT "kind", "route", "payer_kind" AS "payerKind", "quantity", "cost_micros" AS "costMicros", "detail", "job_id" AS "jobId", "bot_id" AS "botId"
+    prisma.$queryRaw<Array<{ kind: string; route: string | null; payerKind: string | null; pool: string | null; quantity: bigint; costMicros: bigint | null; detail: unknown; jobId: string | null; botId: string | null }>>(Prisma.sql`
+    SELECT "kind", "route", "payer_kind" AS "payerKind", "pool", "quantity", "cost_micros" AS "costMicros", "detail", "job_id" AS "jobId", "bot_id" AS "botId"
     FROM meter_events
     WHERE "job_id" = ANY(${keys}::text[])
        OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND "detail"->>'taskKey' = ANY(${keys}::text[]))
+       OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND "detail"->>'replyFor' = ANY(${keys}::text[]))
        OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND ${runs.length > 0 ? Prisma.sql`"detail"->>'runId' = ANY(${runs}::text[])` : Prisma.sql`FALSE`})`),
     runs.length === 0 ? Promise.resolve([]) : prisma.taskReceipt.findMany({ where: { runId: { in: runs } }, select: { id: true, botId: true, runId: true }, orderBy: [{ startedAt: 'asc' }, { id: 'asc' }] }),
   ]);
@@ -576,12 +579,14 @@ async function eventsFor(headers: readonly Header[]): Promise<Map<string, LineEv
         (row.jobId === header.taskKey ||
           // A run of an Instant tool says which task it belongs to: it is that task's, whatever run the task came from
           (row.jobId === null && isRecord(row.detail) && row.detail.taskKey === header.taskKey) ||
+          // A message answered as part of the job's work
+          (row.jobId === null && isRecord(row.detail) && row.detail.replyFor === header.taskKey) ||
           // A run's events with no task of their own go to the receipt that owns the run; an event that names another task is that task's only
           (owner && row.jobId === null && isRecord(row.detail) && row.detail.runId === header.runId && (row.detail.taskKey === undefined || row.detail.taskKey === header.taskKey))),
     );
     out.set(
       header.id,
-      mine.map((row) => ({ kind: row.kind, route: row.route, payerKind: row.payerKind, quantity: Number(row.quantity), costMicros: row.costMicros === null ? null : Number(row.costMicros), detail: row.detail })),
+      mine.map((row) => ({ kind: row.kind, route: row.route, payerKind: row.payerKind, pool: row.pool, quantity: Number(row.quantity), costMicros: row.costMicros === null ? null : Number(row.costMicros), detail: row.detail })),
     );
   }
   return out;
@@ -625,7 +630,7 @@ function itemOf(header: Header, events: readonly LineEvent[], botName: string, r
   // "Refunded, nothing taken" is not said while a hold is still on: it reads as not finished (with the release wording) until the books acknowledge the release
   const outcome: ActivityOutcome = holdPending && stated === 'refunded' ? 'failed' : stated;
   // The computer's line says what became of a cost that was given back: "Refund pending" until the books acknowledge it, then "Given back"
-  const lines = withComputerRefund(receiptLines(events, botName), header.refund);
+  const lines = withComputerRefund(receiptLines(events, botName, header.work), header.refund);
   // Once the books acknowledged giving a hold back, the amount that came back is said (never before: a hold still on is "being released")
   const releasedOf = (run: string): number => header.releasedRuns.get(run) ?? 0;
   const releasedMicros = holdPending ? 0 : header.actions.reduce((sum, action) => (action.outcome === 'unknown' || (action.outcome === 'worked' && header.letGoRuns.has(action.run)) ? sum + releasedOf(action.run) : sum), 0);
@@ -808,7 +813,7 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
   // while its job is not among the newest jobs
   const listedJobIds = new Set(jobs.map((job) => job.id));
   const receiptJobKeys = rows.map((row) => row.taskKey).filter((key) => !listedJobIds.has(key));
-  const behindReceipts = receiptJobKeys.length === 0 ? [] : await prisma.computerJob.findMany({ where: { personId, id: { in: receiptJobKeys } }, select: { id: true, botId: true, status: true, endedBy: true, startedAt: true } });
+  const behindReceipts = receiptJobKeys.length === 0 ? [] : await prisma.computerJob.findMany({ where: { personId, id: { in: receiptJobKeys } }, select: { id: true, botId: true, status: true, endedBy: true, startedAt: true, hands: true, waitedSeconds: true } });
   const jobRows = new Map([...jobs, ...behindReceipts].map((job) => [`${job.botId}:${job.id}`, job]));
   const failedJobs = new Set([...jobRows.values()].filter((job) => givenBackJob(job.status, job.endedBy)).map((job) => `${job.botId}:${job.id}`));
   const computerMoney = await computerMoneyOf([...jobRows.values()].map((job) => ({ id: job.id, given: givenBackJob(job.status, job.endedBy) })));
@@ -829,7 +834,7 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
     const mayHaveTaken =
       forHeader.some(
         (event) =>
-          ((event.kind === 'computer_time' && !givenBackTime(event)) || (event.kind === 'model_call' && event.payerKind === 'universe' && !givenBackCall(event))) &&
+          ((event.kind === 'computer_time' && !givenBackTime(event)) || (event.kind === 'model_call' && event.payerKind === 'universe' && !givenBackCall(event) && !replyOfWork(event))) &&
           (event.costMicros === null || event.costMicros > 0),
       ) ||
       // An App's charge is something taken however the computer ended: a Gmail that went out and was charged is never hidden behind a refunded computer. A price not known yet is not "nothing"
@@ -848,7 +853,8 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
     // A job still going has not come out yet; one that never started did nothing
     const over = jobRow !== null && isOver(jobRow.status) && jobRow.startedAt !== null;
     const job: Header['job'] = !over ? null : givenBackJob(jobRow.status, jobRow.endedBy) ? 'returned' : jobRow.status === 'failed' ? 'failed' : jobRow.status === 'stopped' ? 'stopped' : 'worked';
-    return itemOf({ ...header, state, job, stoppedBy: jobRow?.status === 'stopped' ? jobRow.endedBy ?? null : null, refund: job === 'returned' ? { returnedMicros: money?.returnedMicros ?? 0, pendingMicros: money?.pendingMicros ?? 0 } : { returnedMicros: 0, pendingMicros: 0 }, deciding: job === 'failed' ? money?.deciding ?? null : null, unreachable: job === 'returned' && money?.unreachable === true, reached: job === 'returned' && money?.reached === true, heldRuns: new Set(header.actions.filter((action) => held.has(action.run)).map((action) => action.run)), releasedRuns: new Map(header.actions.filter((action) => released.has(action.run)).map((action) => [action.run, released.get(action.run) as number] as const)), letGoRuns: new Set(header.actions.filter((action) => letGo.has(action.run)).map((action) => action.run)) }, forHeader, names.get(header.botId) ?? 'Brick', personId);
+    const work = over && jobRow.hands ? { waitedSeconds: jobRow.waitedSeconds } : undefined;
+    return itemOf({ ...header, state, job, work, stoppedBy: jobRow?.status === 'stopped' ? jobRow.endedBy ?? null : null, refund: job === 'returned' ? { returnedMicros: money?.returnedMicros ?? 0, pendingMicros: money?.pendingMicros ?? 0 } : { returnedMicros: 0, pendingMicros: 0 }, deciding: job === 'failed' ? money?.deciding ?? null : null, unreachable: job === 'returned' && money?.unreachable === true, reached: job === 'returned' && money?.reached === true, heldRuns: new Set(header.actions.filter((action) => held.has(action.run)).map((action) => action.run)), releasedRuns: new Map(header.actions.filter((action) => released.has(action.run)).map((action) => [action.run, released.get(action.run) as number] as const)), letGoRuns: new Set(header.actions.filter((action) => letGo.has(action.run)).map((action) => action.run)) }, forHeader, names.get(header.botId) ?? 'Brick', personId);
   });
   return items.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : -1)).slice(0, limit);
 }

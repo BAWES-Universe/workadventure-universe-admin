@@ -125,6 +125,8 @@ export interface LineEvent {
   route: string | null;
   /** Who paid, when the books say ('universe' is the platform); a call on someone's own key is not the platform's. */
   payerKind?: string | null;
+  /** Whose allowance it is on ('computer' is the month's computer time), when the books say. */
+  pool?: string | null;
   quantity: number;
   costMicros: number | null;
   detail: unknown;
@@ -216,12 +218,17 @@ export function computerTakenOf(events: readonly LineEvent[]): number | null | u
   return mine.reduce((sum, event) => sum + (event.costMicros ?? 0), 0);
 }
 
+/** A typed message answered as part of a piece of work: one chat reply, on the chat allowance. */
+export const replyOfWork = (event: Pick<LineEvent, 'detail'>): boolean => isRecord(event.detail) && typeof event.detail.replyFor === 'string';
+
+export const NOT_COUNTED = 'Not counted';
+
 /**
- * The lines of a receipt, in a fixed order (Instant, computer, Apps you connected, the Brick's own thinking, speaking), one line
- * for each kind of thing, with counts and amounts added up. A use with no price known is said plainly ("Price not known yet"), never as 0.
+ * The lines of a receipt, in a fixed order (Instant, computer, Apps you connected, the Brick's own thinking, speaking, then for work a Brick did itself
+ * on its computer: chat replies and what is not counted), one line for each kind of thing, with counts and amounts added up. A use with no price known is said plainly ("Price not known yet"), never as 0.
  * Sizes of disks and other bookkeeping are not part of a task and are left out.
  */
-export function receiptLines(events: readonly LineEvent[], botName: string): ReceiptLine[] {
+export function receiptLines(events: readonly LineEvent[], botName: string, work?: { waitedSeconds: number }): ReceiptLine[] {
   const groups = new Map<string, Group & { count: number; seconds: number }>();
   const group = (key: string, order: number, label: string, charged: boolean) => {
     let found = groups.get(key);
@@ -231,8 +238,11 @@ export function receiptLines(events: readonly LineEvent[], botName: string): Rec
     }
     return found;
   };
+  let replies = 0;
   for (const event of events) {
-    if (event.kind === 'app_use' && event.route === 'instant') {
+    if (replyOfWork(event)) {
+      replies += 1;
+    } else if (event.kind === 'app_use' && event.route === 'instant') {
       const name = appName(event.detail);
       const label = name ? `Instant ${name}` : 'Instant Apps';
       const taken = instantTaken(event);
@@ -271,14 +281,24 @@ export function receiptLines(events: readonly LineEvent[], botName: string): Rec
       const found = group('app', 2, 'Apps you connected', false);
       found.count += event.quantity;
     } else if (event.kind === 'model_call') {
-      const found = group(`thinking:${thinkingOn(event.route)}`, 3, `${botName}'s own thinking`, false);
-      found.note = thinkingOn(event.route);
+      const on = event.payerKind === 'person' ? 'Your own key' : thinkingOn(event.route);
+      const found = group(`thinking:${on}`, 3, `${botName}'s own thinking`, false);
+      found.note = on;
+      // Thinking on the computer's allowance took from it, so it says what it took (a call given back took nothing)
+      if (event.pool !== 'computer' || event.payerKind === 'person') continue;
+      found.charged = true;
+      if (givenBackCall(event)) continue;
+      if (event.costMicros === null) found.unpriced = true;
+      else {
+        found.micros += event.costMicros;
+        found.priced = true;
+      }
     } else if (event.kind === 'speech') {
       const found = group(`speech:${thinkingOn(event.route)}`, 4, 'Speaking', false);
       found.note = thinkingOn(event.route);
     }
   }
-  return [...groups.values()]
+  const lines = [...groups.values()]
     .sort((a, b) => a.order - b.order)
     .map((found): ReceiptLine => {
       let label = found.label;
@@ -291,6 +311,12 @@ export function receiptLines(events: readonly LineEvent[], botName: string): Rec
       if (found.settling) return { label, note: SETTLEMENT_PENDING };
       return found.priced ? { label, amountMicros: found.micros } : { label, note: 'Nothing' };
     });
+  if (replies > 0) lines.push({ label: 'Chat replies', note: replies.toLocaleString('en') });
+  if (work) {
+    if (work.waitedSeconds > 0) lines.push({ label: `Waiting for you, ${plural(Math.max(1, Math.round(work.waitedSeconds / 60)), 'minute', 'minutes')}`, note: NOT_COUNTED });
+    if (groups.has('computer')) lines.push({ label: 'Waking and backup', note: NOT_COUNTED });
+  }
+  return lines;
 }
 
 /**

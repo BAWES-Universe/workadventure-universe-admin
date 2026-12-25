@@ -316,7 +316,8 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     await answerWait(at.jobId, at.epoch, true, after(began, 200));
     await answerWait(at.jobId, at.epoch, false, after(began, 360));
     await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
-    expect((await jobRow(at.jobId)).secondsBilled).toBe(120);
+    // What was waited is kept, for Usage to say it was not counted
+    expect(await jobRow(at.jobId)).toMatchObject({ secondsBilled: 120, waitedSeconds: 300 });
   });
 
   it('counts only up to the question when the job stops while it still waits', async () => {
@@ -325,6 +326,7 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     await answerWait(at.jobId, at.epoch, true, after(began, 90));
     await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
     expect((await jobRow(at.jobId)).secondsBilled).toBe(90);
+    expect((await jobRow(at.jobId)).waitedSeconds).toBeGreaterThan(0);
     // Only the job's owner says it waits
     expect(await answerWait(at.jobId, at.epoch + 5, true, after(began, 700))).toMatchObject({ ok: false, reason: 'stale' });
   });
@@ -336,7 +338,7 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     expect(await jobRow(at.jobId)).toMatchObject({ status: 'waiting', control: 'brick', waitingFor: 'signin', secondsRun: 100 });
     // A step is not let through while it waits
     expect(await answerWait(at.jobId, at.epoch, false, after(began, 400))).toEqual({ ok: true });
-    expect(await jobRow(at.jobId)).toMatchObject({ status: 'running', control: 'brick', waitingFor: null, answerWaitSince: null, stretchStarted: after(began, 400) });
+    expect(await jobRow(at.jobId)).toMatchObject({ status: 'running', control: 'brick', waitingFor: null, answerWaitSince: null, stretchStarted: after(began, 400), waitedSeconds: 300 });
     await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
     const billed = (await jobRow(at.jobId)).secondsBilled;
     expect(billed).toBeGreaterThanOrEqual(120);
@@ -348,7 +350,7 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     const began = await ranFor(at.jobId, 420);
     await requestHandoverAs(at.jobId, 'signin', after(began, 100), null, { epoch: at.epoch });
     await takeOver(at.sara.brickId, at.sara.id, after(began, 400));
-    expect(await jobRow(at.jobId)).toMatchObject({ status: 'waiting', control: 'person', secondsRun: 100, answerWaitSince: null, stretchStarted: after(began, 400) });
+    expect(await jobRow(at.jobId)).toMatchObject({ status: 'waiting', control: 'person', secondsRun: 100, answerWaitSince: null, stretchStarted: after(began, 400), waitedSeconds: 300 });
   });
 
   const facts = (personId: string | null, costMicros = 700) => ({ costMicros, basis: 'measured' as const, payer: personId ? { kind: 'person' as const, personId } : { kind: 'universe' as const }, route: personId ? ('own-key' as const) : ('universe-ai' as const) });

@@ -35,6 +35,36 @@ describe('what a task’s receipt says it used', () => {
     expect(receiptLines([event({ kind: 'computer_time', route: 'computer', quantity: 7200, costMicros: 1 })], 'B')[0].label).toBe('Computer, 2 hours');
   });
 
+  it('for work a Brick did itself: its thinking says what it took, then chat replies and what was not counted', () => {
+    const thinking = event({ kind: 'model_call', route: 'universe-ai', pool: 'computer', payerKind: 'universe', costMicros: 30_000 });
+    const reply = event({ kind: 'model_call', route: 'universe-ai', pool: 'chat', payerKind: 'universe', quantity: 0, costMicros: 0, detail: { replyFor: 'job-1' } });
+    const lines = receiptLines([event({ kind: 'computer_time', route: 'computer', quantity: 360, costMicros: 50_000 }), thinking, reply, reply], 'Teal Brick', { waitedSeconds: 660 });
+    expect(lines).toEqual([
+      { label: 'Computer, 6 minutes', amountMicros: 50_000 },
+      { label: "Teal Brick's own thinking", amountMicros: 30_000 },
+      { label: 'Chat replies', note: '2' },
+      { label: 'Waiting for you, 11 minutes', note: 'Not counted' },
+      { label: 'Waking and backup', note: 'Not counted' },
+    ]);
+    expect(spentOf('done', null, lines)).toBe(80_000);
+  });
+
+  it('on their own key the thinking is named as theirs with no amount, and nothing waited says nothing of waiting', () => {
+    const lines = receiptLines([event({ kind: 'computer_time', route: 'computer', quantity: 360, costMicros: 50_000 }), event({ kind: 'model_call', route: 'own-key', pool: 'computer', payerKind: 'person', costMicros: 30_000 })], 'Teal Brick', { waitedSeconds: 0 });
+    expect(lines).toEqual([
+      { label: 'Computer, 6 minutes', amountMicros: 50_000 },
+      { label: "Teal Brick's own thinking", note: 'Your own key' },
+      { label: 'Waking and backup', note: 'Not counted' },
+    ]);
+    expect(spentOf('done', null, lines)).toBe(50_000);
+  });
+
+  it('thinking that was given back takes nothing, and one with no price known says so', () => {
+    const back = event({ kind: 'model_call', route: 'universe-ai', pool: 'computer', payerKind: 'universe', costMicros: 30_000, detail: { givenBack: true } });
+    expect(receiptLines([back], 'B')).toEqual([{ label: "B's own thinking", note: 'Nothing' }]);
+    expect(receiptLines([back, event({ kind: 'model_call', route: 'universe-ai', pool: 'computer', payerKind: 'universe', costMicros: null })], 'B')).toEqual([{ label: "B's own thinking", note: 'Price not known yet' }]);
+  });
+
   it('a use with no price yet says so and never counts as 0', () => {
     const lines = receiptLines([event({ costMicros: 20_000 }), event({ costMicros: null })], 'Brick');
     expect(lines).toEqual([{ label: 'Instant Apps, 2 uses', note: 'Price not known yet' }]);

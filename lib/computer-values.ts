@@ -126,6 +126,9 @@ export function countedTo(job: { stretchStarted: Date | null; answerWaitSince?: 
   return since && job.stretchStarted && since >= job.stretchStarted && since < now ? since : now;
 }
 
+/** The seconds of a wait still open as the current stretch is banked: added to the job's `waitedSeconds`, which Usage says. */
+export const waitedIn = (job: { stretchStarted: Date | null; answerWaitSince?: Date | null }, now: Date): number => Math.round((now.getTime() - countedTo(job, now).getTime()) / 1000);
+
 /** The longest one cold-storage run (a pack-away, a proof, a drill) may last: a run still open after this long was stopped with its server, and is closed at this length. */
 export const COLD_RUN_MAX_MS = 6 * 60 * 60 * 1000;
 

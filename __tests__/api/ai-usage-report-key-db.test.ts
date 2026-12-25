@@ -10,6 +10,7 @@ jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
+import { createBrick } from '@/lib/brick-create';
 import { botUsageReport } from '@/lib/bot-usage-report';
 import { POST } from '@/app/api/bots/ai-usage/route';
 
@@ -75,6 +76,34 @@ run('the report key of a usage row', () => {
     // Universe AI is free to the person, so no amount is shown for it; the rows still hold what each call cost
     expect(seen.ranOn).toEqual([expect.objectContaining({ kind: 'universe-ai', replies: 1, tokens: 100 })]);
     await prisma.botsAiUsage.deleteMany({ where: { botId: of } });
+  });
+
+  it('puts a reply on the job it is part of, said at once or once the job is there, and only on that person’s own job', async () => {
+    const person = await prisma.user.create({ data: { uuid: `rk-person-${tag}`, name: 'Sara' } });
+    const brick = await createBrick({ ownerId: person.id, name: `Teal ${tag}` });
+    const job = await prisma.computerJob.create({ data: { botId: brick.id, personId: person.id, title: 'Stall fees', hands: true } });
+    const stored = async (message: string, replyFor: string | undefined) => {
+      for (let i = 0; i < 100; i++) {
+        const events = await prisma.meterEvent.findMany({ where: { botId: brick.id, kind: 'model_call' }, orderBy: { occurredAt: 'asc' } });
+        const details = events.map((row) => row.detail as { replyFor?: string });
+        if (details.some((detail) => detail.replyFor === replyFor) && events.length >= Number(message)) return details.map((detail) => detail.replyFor ?? null);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error('the reply was not written as expected');
+    };
+    const reply = { botId: brick.id, userId: person.uuid, isGuest: false, tokensUsed: 0, apiCalls: 0 };
+    // The job did not exist when the first message was answered
+    await report({ ...reply, replyTo: '$ask' });
+    await stored('1', undefined);
+    await report({ ...reply, replyTo: '$ask', jobId: job.id });
+    expect(await stored('1', job.id)).toEqual([job.id]);
+    await report({ ...reply, replyTo: '$side', jobId: 'somebody-elses' });
+    expect(await stored('2', job.id)).toEqual([job.id, null]);
+    await prisma.meterEvent.deleteMany({ where: { botId: brick.id } });
+    await prisma.botsAiUsage.deleteMany({ where: { botId: brick.id } });
+    await prisma.computerJob.delete({ where: { id: job.id } });
+    await prisma.bot.delete({ where: { id: brick.id } });
+    await prisma.user.delete({ where: { id: person.id } });
   });
 
   it('keeps one row for a call of the loop reported again under the same id', async () => {

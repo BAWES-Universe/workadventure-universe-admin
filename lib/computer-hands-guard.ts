@@ -33,6 +33,8 @@ const TOTAL_WORDS = String.raw`(?<![a-z])(total|amount due|balance due|to pay|yo
 const LEAD = String.raw`^(?:(?:yes|ok|okay|please|now|and|i agree|i accept|i want to|click (?:here )?to|tap to|proceed (?:to|and)|continue (?:to|and)|go to|نعم)|[^\p{L}\p{N}])*`;
 /** How much of a name the patterns about where a word stands are given. A longer one with such a word anywhere is asked about. */
 const NAME_MOST = 300;
+/** Amounts whose distances from a button differ by no more than this many signs are as near as each other. */
+const ABOUT_AS_NEAR = 6;
 /** A second thing a button does: "Agree and pay", "Save & send", "Review then delete", "موافق وادفع". */
 const JOINED = String.raw`(?:(?<!\p{L})(?:and|then|und|dann|et|puis|ثم)\s+|&\s*|(?<!\p{L})و\s?)`;
 /** A link only opens a page, unless its words begin like this. */
@@ -119,15 +121,16 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     if (i < prices.length && prices[i][1] - m.index <= 80) after.add(prices[i][1]);
   }
   // What the card names is what a yes holds to, no more and no less. First what the button names and what a word for total
-  // stands before, wherever that is. Where there is neither, the form's own prices. Where there are none, the one amount
-  // nearest the button. Other prices (other things on offer, a ticker) are neither shown nor held
-  // Where the button itself stands: by how much of the page's writing comes before it, never by its words, which other
+  // stands before, wherever that is. Where there is neither, the form's own prices. Where there is no form or it has none,
+  // the smallest box around the button that holds an amount: a price beside this button, never the next thing's. Other prices
+  // (other things on offer, a ticker) are neither shown nor held
+  // Where the button stands in a box: by how much of the box's writing comes before it, never by its words, which other
   // buttons may share. Counted without spaces, so it is the same however the page breaks its lines
-  const spot = () => {
+  const spot = (box) => {
     let anchor = el;
-    while (anchor.getRootNode() !== doc && anchor.getRootNode().host) anchor = anchor.getRootNode().host;
+    while (anchor.getRootNode() !== box.getRootNode() && anchor.getRootNode().host) anchor = anchor.getRootNode().host;
     let before = 0;
-    const walker = doc.createTreeWalker(doc.body || doc.documentElement, 4);
+    const walker = doc.createTreeWalker(box, 4);
     for (let text; (text = walker.nextNode()); ) {
       if (anchor.contains(text) || anchor.compareDocumentPosition(text) & 4) break;
       const holder = text.parentElement;
@@ -136,19 +139,38 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     }
     return before;
   };
-  const button = prices.length ? spot() : 0;
-  let written = 0;
-  let from = 0;
-  const far = new Map();
-  for (const one of prices) {
-    written += read.slice(from, one[1]).replace(/\s/g, "").length;
-    from = one[1];
-    far.set(one[1], Math.abs(written - button));
+  // How far each amount of a text stands from the button: from where an amount before it ends, to where one after it begins
+  const farOf = (text, list, button) => {
+    let written = 0;
+    let from = 0;
+    const far = new Map();
+    for (const one of list) {
+      written += text.slice(from, one[1]).replace(/\s/g, "").length;
+      from = one[1];
+      const end = written + one[0].replace(/\s/g, "").length;
+      far.set(one[1], written >= button ? written - button : Math.max(0, button - end));
+    }
+    return far;
+  };
+  const nearest = (list, far) => list.slice().sort((a, b) => far.get(a[1]) - far.get(b[1]));
+  const onPage = prices.length ? farOf(read, prices, spot(doc.body || doc.documentElement)) : new Map();
+  let stated = (latin(words).match(money()) || []).concat(nearest(prices.filter((one) => after.has(one[1])), onPage).map((one) => one[0]));
+  if (!stated.length && form) stated = amounts(shown).found.map((one) => one[0]);
+  if (!stated.length && prices.length) {
+    for (let box = up(el); box; box = up(box)) {
+      const inside = amounts(tidy(box.innerText || box.textContent));
+      if (!inside.found.length) continue;
+      // What a question in a window of its own names is all of it
+      if (inside.found.length === 1 || box.matches("dialog, [role=dialog]")) stated = inside.found.map((one) => one[0]);
+      else {
+        const far = farOf(inside.read, inside.found, spot(box));
+        const close = nearest(inside.found, far);
+        // Two that stand about as near are both named: which is meant is not ours to guess
+        stated = close.filter((one) => far.get(one[1]) - far.get(close[0][1]) <= ${ABOUT_AS_NEAR}).map((one) => one[0]);
+      }
+      break;
+    }
   }
-  const nearest = (list) => list.slice().sort((a, b) => far.get(a[1]) - far.get(b[1]));
-  let stated = (latin(words).match(money()) || []).concat(nearest(prices.filter((one) => after.has(one[1]))).map((one) => one[0]));
-  if (!stated.length && scope !== doc.body) stated = amounts(shown).found.map((one) => one[0]);
-  if (!stated.length && prices.length) stated = [nearest(prices)[0][0]];
   const held = Array.from(new Set(stated));
   const total = held.slice(0, 10);
   const entry = fields.length ? fields : Array.from(scope.querySelectorAll("input, select, textarea"));

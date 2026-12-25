@@ -66,7 +66,7 @@ import {
   screenHeldByPerson,
   outwardWait,
   costOfSeconds,
-  countedTo,
+  countedTo, waitedIn,
   givenBackJob,
   type FinishCause,
   isOver,
@@ -3362,6 +3362,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       control: 'brick',
       stretchStarted: null,
       secondsRun: seconds,
+      waitedSeconds: { increment: waitedIn(job, now) },
       pricedUntil,
       agentResponseId: null,
       brief: null,
@@ -4261,7 +4262,7 @@ export async function requestHandoverAs(
         where: { id: jobId, status: 'running', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts },
         // A new wait is one more thing to tell the person, once (the report back); asked again while it waits it is the same wait
         // A job the Brick does itself counts nothing from here until the person takes the screen or answers (lib/computer-hands-wait)
-        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, ...(job.hands ? { answerWaitSince: now } : {}), handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
+        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, waitedSeconds: { increment: waitedIn(job, now) }, stretchStarted: job.stretchStarted ? now : null, ...(job.hands ? { answerWaitSince: now } : {}), handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
       });
       landed = done.count;
     } else if (job.status === 'waiting') {
@@ -4554,7 +4555,7 @@ async function moveJobsToPerson(botId: string, now: Date): Promise<{ changed: nu
       const stretch = running.stretchStarted ? Math.max(0, Math.round((countedTo(running, now).getTime() - running.stretchStarted.getTime()) / SECOND)) : 0;
       await prisma.computerJob.updateMany({
         where: { id: running.id, status: 'running' },
-        data: { status: 'waiting', waitingFor: null, control: 'person', secondsRun: running.secondsRun + stretch, stretchStarted: running.stretchStarted ? now : null, readyWhat: null, readyWhere: null, leaseVersion: { increment: 1 } },
+        data: { status: 'waiting', waitingFor: null, control: 'person', secondsRun: running.secondsRun + stretch, waitedSeconds: { increment: waitedIn(running, now) }, stretchStarted: running.stretchStarted ? now : null, readyWhat: null, readyWhere: null, leaseVersion: { increment: 1 } },
       });
     }
   }
@@ -4834,7 +4835,7 @@ async function bankStretches(botId: string, now: Date, held: 'brick' | 'person',
     const stop = held === 'person' ? await prisma.computerPowerOp.findFirst({ where: { botId, providerRef: ref, sentAt: { gt: job.stretchStarted } }, orderBy: { sentAt: 'asc' }, select: { sentAt: true } }) : null;
     const cap = Math.min(now.getTime(), Math.max(proof, stop?.sentAt.getTime() ?? 0));
     const stretch = Math.max(0, Math.round((Math.min(cap, countedTo(job, now).getTime()) - job.stretchStarted.getTime()) / SECOND));
-    await prisma.computerJob.updateMany({ where: { id: job.id, status: 'running', stretchStarted: job.stretchStarted }, data: { secondsRun: job.secondsRun + stretch, stretchStarted: null, awakeProvedAt: new Date(cap), leaseVersion: { increment: 1 } } });
+    await prisma.computerJob.updateMany({ where: { id: job.id, status: 'running', stretchStarted: job.stretchStarted }, data: { secondsRun: job.secondsRun + stretch, waitedSeconds: { increment: waitedIn(job, new Date(cap)) }, stretchStarted: null, awakeProvedAt: new Date(cap), leaseVersion: { increment: 1 } } });
   }
 }
 
