@@ -249,6 +249,30 @@ function getPreferredAuthMethod(supported: string[] | null): string {
   return supported[0];
 }
 
+/** Whether the issuer's own page (RFC 8414, or OpenID's) says it is that issuer and takes codes at this token address. */
+async function namesTokenAddress(issuer: string, tokenUrl: string, fetcher: DiscoveryFetch): Promise<boolean> {
+  const bare = (address: string) => address.replace(/\/+$/, '');
+  let pages: string[];
+  try {
+    const { origin, pathname } = new URL(issuer);
+    pages = [`${origin}/.well-known/oauth-authorization-server${bare(pathname)}`, `${bare(issuer)}/.well-known/openid-configuration`];
+  } catch {
+    return false;
+  }
+  for (const page of pages) {
+    if (!isExternalUrl(page)) continue;
+    try {
+      const response = await fetcher(page, { signal: AbortSignal.timeout(5000) });
+      if (!response.ok) continue;
+      const said = (await response.json()) as { issuer?: unknown; token_endpoint?: unknown };
+      if (typeof said.issuer === 'string' && bare(said.issuer) === bare(issuer)) return said.token_endpoint === tokenUrl;
+    } catch {
+      // Try the other page
+    }
+  }
+  return false;
+}
+
 /** Longer than any page for developers has; past it an address is more message than address. */
 const LONGEST_PAGE = 300;
 
@@ -355,10 +379,13 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Pr
     return null;
   }
 
-  // The issuer is kept only when it is of the site the metadata is published on, or of the token address: the return is checked against
-  // it. Without one, a return that names an issuer must be of the token address's site.
+  // The issuer is kept only when it is of the site the metadata is published on or of the token address, or when its own page names the
+  // same token address: the return is checked against it. Without one, a return that names an issuer must be of the token address's site.
   const claimed = typeof metadata.issuer === 'string' && metadata.issuer.startsWith('https://') ? metadata.issuer : null;
-  const issuer = claimed && (sameSite(claimed, metadata.publishedAt ?? serverUrl) || sameSite(claimed, tokenUrl)) ? claimed : null;
+  const issuer =
+    claimed && (sameSite(claimed, metadata.publishedAt ?? serverUrl) || sameSite(claimed, tokenUrl) || (await namesTokenAddress(claimed, tokenUrl, fetcher)))
+      ? claimed
+      : null;
 
   // Where the app takes a sign-in back (RFC 7009), kept with the sign-in so Disconnect can use it. Only a public address.
   const revocation = (metadata as unknown as { revocation_endpoint?: unknown }).revocation_endpoint;
