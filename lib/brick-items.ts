@@ -1357,7 +1357,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // same run, so it carries the same chat transaction and is never said twice. A new try, so the old one can no longer report.
         const lost = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: false, itemReminder: false }, orderBy: { claimedAt: 'desc' } });
         const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM) && lost.finishedAt && (lost.attempts > 1 || lost.leaseUntil <= lost.finishedAt) ? lost : null;
-        if (takeBack) await tx.brickItemRun.update({ where: { id: takeBack.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 }, universeAi: takeBack.universeAi || onUniverse, late: overdue && reminderLike, fresh: overdue && !reminderLike } });
+        if (takeBack) await tx.brickItemRun.update({ where: { id: takeBack.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 }, universeAi: takeBack.universeAi || onUniverse, late: takeBack.late || (reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE), fresh: takeBack.fresh || (!reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE) } });
         // The run, once per item and due time: the unique pair is the backstop under the row lock
         const made = takeBack ? [{ id: takeBack.id }] : await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
           INSERT INTO "brick_item_runs" ("id", "item_id", "due_at", "revision", "claimed_at", "lease_until", "late", "fresh", "universe_ai")

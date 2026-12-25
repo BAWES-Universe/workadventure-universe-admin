@@ -1613,8 +1613,9 @@ run('goals and tasks, in a real database', () => {
       await usage(gssame, 30, 'dm');
       expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
       await recordGrant({ personId: gssame.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: gssame.id, grantKey: `gssame-${randomUUID()}`, noLimit: true });
-      await wakeWaitingItems(gssame.id, at(HOUR + 31 * MIN));
-      expect(mineIn(await claimWork(at(HOUR + 32 * MIN), 1000), watch.id)).toMatchObject([{ runId: first.runId, attempt: 2, fresh: false }]);
+      // Hours later: it says it is late, by the time it was first due
+      await wakeWaitingItems(gssame.id, at(3 * HOUR));
+      expect(mineIn(await claimWork(at(3 * HOUR + MIN), 1000), watch.id)).toMatchObject([{ runId: first.runId, attempt: 2, fresh: true }]);
     });
 
     it('stops saying there is no usage when more was given past the runs a day, with the check already due', async () => {
