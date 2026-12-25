@@ -170,7 +170,9 @@ export class MemoryDecisionStore implements DecisionStore {
     return { passed: verdict < 0 ? null : (evidence[verdict]?.passed as boolean), finished: typeof evidence[0]?.passed === 'boolean', doubt: doubt >= 0 && (verdict < 0 || doubt < verdict), at: rows[0].createdAt };
   }
   async countStandInCalls(slot: DecisionSlotId, subjectRef: string, since: Date) {
-    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && log.reasonCode === 'stand_in_call' && this.logTimes.get(log)! >= since).length;
+    const own = this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && this.logTimes.get(log)! >= since);
+    const settled = own.map((log) => log.provider === 'Universe AI' && log.verdict !== 'wait').lastIndexOf(true);
+    return own.slice(settled + 1).filter((log) => log.reasonCode === 'stand_in_call').length;
   }
   async getSpend(slot: DecisionSlotId): Promise<SpendRecord> {
     if (this.spendBroken) throw new Error('ledger down');

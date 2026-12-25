@@ -14,7 +14,9 @@ const SLOT = 'discover-check' as const;
 
 function stronger(policy: 'pass' | 'flag' | 'unknown' | null) {
   const asked: string[] = [];
-  const ask: AskStronger = async (input) => {
+  const ask: AskStronger = async (input, _calibration, book) => {
+    // As the real one: with no Universe AI nothing is booked; otherwise it is booked, then sent
+    if (policy && book && !(await book())) return failureResult(new AdapterError('stand_in_capped', true), { provider: 'Universe AI', model: 'unknown' }, 0);
     asked.push(input.subjectRef);
     if (!policy) return null;
     const body = { policy, reason: policy === 'pass' ? 'clean' : `policy_${policy}`, uncertainty: policy === 'unknown' ? 0.9 : 0.05, shelf: null };
@@ -111,7 +113,8 @@ describe('what the other AI may cost', () => {
   /** Universe AI in every way it can let a page down. */
   const failing = (code: string | null) => {
     const asked: string[] = [];
-    const ask: AskStronger = async (input) => {
+    const ask: AskStronger = async (input, _calibration, book) => {
+      if (book && !(await book())) return failureResult(new AdapterError('stand_in_capped', true), { provider: 'Universe AI', model: 'unknown' }, 0);
       asked.push(input.subjectRef);
       if (!code) return stronger('unknown').ask(input, null);
       return failureResult(new AdapterError(code, true), { provider: 'Universe AI', model: 'big' }, 5);
@@ -142,6 +145,18 @@ describe('what the other AI may cost', () => {
       expect(await world.store.countPaidRejects(SLOT, 'v1')).toBe(0);
     });
   }
+
+  it('does not count the calls that settled a page against its next versions', async () => {
+    const other = stronger('pass');
+    const world = await started(other.ask, '[[stand-in:unsure]] a game');
+    await world.engine.runNext(SLOT);
+    for (const version of [2, 3, 4, 5]) {
+      world.gate.put(subjectOf('v1', `[[stand-in:unsure]] a game ${version}`, { fingerprint: `fp-v1-${version}` }));
+      await world.engine.enqueue(SLOT, 'v1', `fp-v1-${version}`);
+      expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
+    }
+    expect(other.asked).toHaveLength(5);
+  });
 
   it('is never asked for a model that is only being watched', async () => {
     const other = stronger('pass');

@@ -275,8 +275,8 @@ export function createEngine(deps: EngineDeps) {
 
   /**
    * The other AI is paid for too, on either path (an unsure answer, or in the model's place). Each call is written down BEFORE it is made,
-   * and one page gets only so many in a day (the first and the retries), whatever came of them: an answer, an error, or no answer at all.
-   * A call that cannot be counted or written down is not made. The day passing is what lets it be asked again after an outage.
+   * and one page gets only so many in a day (the first and the retries) that do not settle it: an error, no clear answer, or no answer at
+   * all. A call that cannot be counted or written down is not made. The day passing is what lets it be asked again after an outage.
    */
   async function bookStandIn(job: JobRecord, revisionId: string): Promise<boolean> {
     try {
@@ -456,10 +456,8 @@ export function createEngine(deps: EngineDeps) {
       // when the model cannot answer, or got its made-up test pages wrong. A model only being watched never has it: its answers change
       // nothing, and the page was not sent to Universe AI for that
       const stronger = job.slot === 'discover-check' && job.mode === 'live' && !second ? deps.stronger : undefined;
-      const askStronger = async (): Promise<NormalizedResult | null> => {
-        if (!(await bookStandIn(job, revision.id))) return failureResult(new AdapterError('stand_in_capped', true), { provider: STAND_IN_PROVIDER, model: 'unknown' }, 0);
-        return stronger!(input, (revision.calibration && 'passAt' in revision.calibration ? revision.calibration : null) as CheckCalibration | null);
-      };
+      const askStronger = () => stronger!(input, (revision.calibration && 'passAt' in revision.calibration ? revision.calibration : null) as CheckCalibration | null,
+        () => bookStandIn(job, revision.id));
       const wrong = !!stronger && (await store.lastSelfTest(job.slot, revision.id))?.passed === false;
       let stoodIn = false;
       const standIn = async (why: StandInWhy): Promise<boolean> => {

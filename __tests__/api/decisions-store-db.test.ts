@@ -302,6 +302,10 @@ run('Universe AI Decisions on the Prisma store', () => {
     await store.addLog({ ...entry, reasonCode: 'fallback_failed', errorCode: 'provider_http_503' });
     expect(await store.countStandInCalls('discover-check', `l:${tag}`, hourAgo)).toBe(1);
     expect(await store.countStandInCalls('discover-check', `l:${tag}`, new Date(Date.now() + 60_000))).toBe(0);
+    // Once it settles the page, the count starts again
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await store.addLog({ ...entry, verdict: 'eligible', reasonCode: 'clean', errorCode: null });
+    expect(await store.countStandInCalls('discover-check', `l:${tag}`, hourAgo)).toBe(0);
     // Its errors never count against the page
     expect(await store.countPaidRejects('discover-check', `l:${tag}`)).toBe(0);
     await store.addLog({ ...entry, provider: null, reasonCode: 'bad_schema', errorCode: 'bad_schema' });

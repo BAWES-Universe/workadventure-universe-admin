@@ -28,10 +28,10 @@ Nothing on the page needs doing once a model is in use.
   Brick asks the speaker. It is measured against the higher of the bar it runs at and the bar its own test needed. A run that could not finish
   says nothing and is made again in an hour.
 - **What the stand-in may cost.** Universe AI is asked for live pages only, never for a model that is only being watched. On either path (an
-  unsure answer, or in the model's place) one page is asked about at most three times in 24 hours (the first and the retries below), whatever
-  came of the calls; then the page waits, and is asked about again once the day has passed. Its errors never count against the page's own
-  model. No more than 600 calls in a clock minute, as for voice. A reply is bounded at 8,000 tokens (600 for Anthropic). There is no daily or
-  monthly ceiling.
+  unsure answer, or in the model's place) one page gets at most three calls in 24 hours that do not settle it (the first and the retries
+  below); then the page waits, and is asked about again once the day has passed. An answer that settles the page starts the count again. Its
+  errors never count against the page's own model. No more than 600 calls in a clock minute, as for voice. A reply is bounded at 8,000
+  tokens (4,000 for a model that turns that down; 600 for Anthropic). There is no daily or monthly ceiling.
 - **Told afterwards.** The page says what was fixed in the last 48 hours. No one is asked anything.
 
 Voice never goes to Universe AI: what people say in a room goes only to the decision model, and when that is unsure or down the speaker is asked.

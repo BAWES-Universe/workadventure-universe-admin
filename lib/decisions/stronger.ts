@@ -14,13 +14,19 @@ import { STAND_IN_PROVIDER as NAME, type CheckCalibration, type DecisionAdapter,
  * what people say in a room never goes to it. It is asked the same question as any chat model and must say how sure it is. Its charge is
  * not told to Orbit, so it is booked as a call with no price.
  *
+ * `book` is asked just before anything is sent: false means this page has had its calls, and nothing is sent. A call that is never
+ * sent (no Universe AI, or the minute is full) never asks it.
+ *
  * Null: there is no Universe AI to ask, and the page is treated as it is without a second model.
  */
-export type AskStronger = (input: DecisionInput, calibration: CheckCalibration | null) => Promise<NormalizedResult | null>;
+export type AskStronger = (input: DecisionInput, calibration: CheckCalibration | null, book?: () => Promise<boolean>) => Promise<NormalizedResult | null>;
 
 const MAX_REPLY_BYTES = 256 * 1024;
 /** Room for a model that thinks before it answers (DeepSeek does unless told not to: https://api-docs.deepseek.com/guides/thinking_mode/), and an end to a reply that runs away. */
 const MAX_OUTPUT_TOKENS = 8_000;
+/** For a model that turns that down as longer than its longest reply. */
+const SMALLER_OUTPUT_TOKENS = 4_000;
+const ABOUT_REPLY_LENGTH = /max_(completion_|output_)?tokens|completion tokens|maximum context length/i;
 /** A guard against a bug, like voice's (lib/voice-spend.ts): no more calls than this in one clock minute. */
 const CALLS_PER_MINUTE = VOICE_CALLS_PER_MINUTE;
 const EVENT_PREFIX = 'decision-stronger:';
@@ -48,7 +54,7 @@ function textOf(payload: unknown, anthropic: boolean): string | null {
   return typeof text === 'string' ? text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '') : null;
 }
 
-export async function askUniverseAi(input: DecisionInput, calibration: CheckCalibration | null, request: typeof fetch = fetch): Promise<NormalizedResult | null> {
+export async function askUniverseAi(input: DecisionInput, calibration: CheckCalibration | null, book: () => Promise<boolean> = async () => true, request: typeof fetch = fetch): Promise<NormalizedResult | null> {
   const started = Date.now();
   let route = { provider: NAME, model: 'unknown' };
   try {
@@ -64,8 +70,9 @@ export async function askUniverseAi(input: DecisionInput, calibration: CheckCali
     const body: Record<string, unknown> = call.anthropic
       ? { model: provider.model, max_tokens: ask.maxOutputTokens, system: ask.chatInstructions, messages }
       : { model: provider.model, stream: false, [call.limitField]: MAX_OUTPUT_TOKENS, messages: [{ role: 'system', content: ask.chatInstructions }, ...messages] };
-    // Booked before it is sent, with no price (an unknown price is never written as 0)
-    await recordMeterEvent({
+    if (!(await book())) throw new AdapterError('stand_in_capped', true);
+    // Each request is booked before it is sent, with no price (an unknown price is never written as 0)
+    const meter = () => recordMeterEvent({
       eventId: EVENT_PREFIX + randomUUID(),
       kind: 'model_call', pool: 'chat', occurredAt: new Date(),
       personKey: 'unknown', personId: null, botId: null, brick: null,
@@ -76,16 +83,18 @@ export async function askUniverseAi(input: DecisionInput, calibration: CheckCali
       detail: { slot: input.slot, source: 'stronger' },
     });
     const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS);
-    const send = () => request(call.url, {
-      method: 'POST', redirect: 'error', cache: 'no-store', signal,
-      headers: { ...call.headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const send = async () => {
+      await meter();
+      return request(call.url, {
+        method: 'POST', redirect: 'error', cache: 'no-store', signal,
+        headers: { ...call.headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    };
     let response = await send();
-    // A model whose longest reply is shorter than the limit turns the whole request down (no charge): asked once more without it
-    if (response.status === 400 && !call.anthropic) {
-      void response.body?.cancel().catch(() => {});
-      delete body[call.limitField];
+    // A model whose longest reply is shorter than the limit turns the whole request down (no charge): asked once more with a shorter one
+    if (response.status === 400 && !call.anthropic && ABOUT_REPLY_LENGTH.test(await boundedText(response, MAX_REPLY_BYTES).catch(() => ''))) {
+      body[call.limitField] = SMALLER_OUTPUT_TOKENS;
       response = await send();
     }
     if (!response.ok) {

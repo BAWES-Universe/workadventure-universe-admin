@@ -271,7 +271,12 @@ function build(db: Db): DecisionStore {
       return readMonth(db);
     },
     async countStandInCalls(slot, subjectRef, since) {
-      return db.decisionLog.count({ where: { slot, subjectRef, reasonCode: 'stand_in_call', createdAt: { gte: since } } });
+      // A page it settled starts again: its next version is not held up by the calls that answered this one
+      const settled = await db.decisionLog.findFirst({
+        where: { slot, subjectRef, provider: STAND_IN_PROVIDER, verdict: { not: 'wait' }, createdAt: { gte: since } },
+        orderBy: { createdAt: 'desc' }, select: { createdAt: true },
+      });
+      return db.decisionLog.count({ where: { slot, subjectRef, reasonCode: 'stand_in_call', createdAt: settled ? { gt: settled.createdAt } : { gte: since } } });
     },
     async countPaidRejects(slot, subjectRef) {
       const [row] = await db.$queryRaw<Array<{ count: bigint }>>`
