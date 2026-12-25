@@ -14,7 +14,7 @@ const TOKEN_COUNT = /tokens|token[-_.]?count/i;
 
 /** `token=…` in an address or a query string, encoded or not; `code` is the one-time code of a sign-in. */
 const SECRET_PARAM =
-  /((?:^|[?&;#]|%3F|%26)(?:[\w.-]{0,64}(?:token|secret|password|api[-_]?key)[\w.-]{0,64}|code|key)(?:=|%3D))(?:(?!%26)[^&#;\s"'])+/gi;
+  /((?:^|[?&;#]|%3F|%26|%23)(?:[\w.-]{0,64}(?:token|secret|password|api[-_]?key)[\w.-]{0,64}|code|key)(?:=|%3D))(?:(?!%26)[^&#;\s"'])+/gi;
 
 /** `"token":"…"` in a body that is kept as text. */
 const SECRET_JSON_FIELD = /("[\w.-]{0,64}(?:token|secret|password|api[-_]?key|authorization)[\w.-]{0,64}"\s*:\s*")(?:[^"\\]|\\.)*/gi;
@@ -33,7 +33,7 @@ const MAX_DEPTH = 12;
 
 /** A parameter's name may be written in `%` codes (`access%5Ftoken=`): found up to its value, then read as the plain one. */
 const ENCODED_NAME =
-  /(?:^|[?&;#]|%3F|%26)([\w.-]{0,64}%(?!3[DF]|2[36])[0-9a-f]{2}(?:[\w.-]|%(?!3[DF]|2[36])[0-9a-f]{2}){0,64})(?:=|%3D)/gi;
+  /(?:^|[?&;#]|%3F|%26|%23)([\w.-]{0,64}%(?!3[DF]|2[36])[0-9a-f]{2}(?:[\w.-]|%(?!3[DF]|2[36])[0-9a-f]{2}){0,64})(?:=|%3D)/gi;
 const NAMES_A_SECRET = /token|secret|password|api[-_]?key|^code$|^key$/i;
 const PARAM_VALUE = /(?:(?!%26)[^&#;\s"'])+/y;
 
