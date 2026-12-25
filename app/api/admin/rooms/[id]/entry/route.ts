@@ -54,7 +54,8 @@ export async function POST(request: NextRequest, { params }: Params) {
   const nobody = { leaving: [], unnamed: 0, restricted };
   if (isPublic) return NextResponse.json(nobody);
 
-  const inside = await peopleInside(room);
+  const talking = new Set<string>();
+  const inside = await peopleInside(room, talking);
   // Silence from the game is not an empty room: the screen says it could not check
   if (inside === null) return NextResponse.json({ ...nobody, unknown: true });
   const leaving = await whoCannotStay({ ...room, isPublic, enterRoleIds: next }, inside);
@@ -84,6 +85,7 @@ export async function POST(request: NextRequest, { params }: Params) {
         name: person.name || 'Guest',
         woka: (person.userId && faces.get(person.userId)) || [],
         role: role ? { name: role.name, color: role.color } : null,
+        inTalk: talking.has(person.userUuid),
       };
     }),
   });

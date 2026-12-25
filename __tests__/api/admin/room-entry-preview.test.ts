@@ -72,8 +72,18 @@ afterAll(() => {
 
 it('names who would leave, and only counts someone who hides where they are', async () => {
   const body = await (await ask({ isPublic: false, enterRoleIds: ['r-c'] })).json();
-  expect(body.leaving).toEqual([{ name: 'Omar', woka: [], role: { name: 'Member', color: '#a0f' } }]);
+  expect(body.leaving).toEqual([{ name: 'Omar', woka: [], role: { name: 'Member', color: '#a0f' }, inTalk: false }]);
   expect(body.unnamed).toBe(1);
+});
+
+it('marks who is in a talk right now', async () => {
+  global.fetch = jest.fn(async (_url: unknown, init: RequestInit) => {
+    const { roomUrls } = JSON.parse(init.body as string) as { roomUrls: string[] };
+    const people = Object.fromEntries(roomUrls.map((url) => [url, ['u-ali', 'u-omar']]));
+    return new Response(JSON.stringify({ people, talking: ['u-omar'] }));
+  }) as unknown as typeof fetch;
+  const body = await (await ask({ isPublic: false, enterRoleIds: ['r-c'] })).json();
+  expect(body.leaving).toEqual([expect.objectContaining({ name: 'Omar', inTalk: true })]);
 });
 
 it('is only for the people who can save the room', async () => {

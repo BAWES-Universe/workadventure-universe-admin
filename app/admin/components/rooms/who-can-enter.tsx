@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { AudioLines } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { PickChip, RolePill } from '@/components/ui/choice';
 import { authenticatedFetch } from '@/lib/client-auth';
@@ -17,24 +18,24 @@ export interface EntryRole {
 /** The roles "Who can enter" offers this viewer, and how many saved roles are kept from their view. */
 export function useEntryRoles(roomId: string, wanted: boolean) {
   const [entry, setEntry] = useState<{ roles: EntryRole[]; hidden: number } | null>(null);
-  const [failed, setFailed] = useState(false);
+  // The room the roles could not be loaded for: a later try that works clears it
+  const [failedFor, setFailedFor] = useState<string | null>(null);
   useEffect(() => {
     if (!wanted) return;
     let cancelled = false;
-    setFailed(false);
     authenticatedFetch(`/api/admin/rooms/${roomId}/entry`)
       .then(async (response) => {
         const body = response.ok ? await response.json() : null;
         if (cancelled) return;
         if (Array.isArray(body?.roles)) setEntry(body);
-        else setFailed(true);
+        setFailedFor(Array.isArray(body?.roles) ? null : roomId);
       })
-      .catch(() => !cancelled && setFailed(true));
+      .catch(() => !cancelled && setFailedFor(roomId));
     return () => {
       cancelled = true;
     };
   }, [roomId, wanted]);
-  return { entry, failed };
+  return { entry, failed: failedFor === roomId };
 }
 
 /**
@@ -105,7 +106,7 @@ export function WhoCanEnter({
 }
 
 export interface LeavingPreview {
-  leaving: { name: string; woka: string[]; role: { name: string; color: string } | null }[];
+  leaving: { name: string; woka: string[]; role: { name: string; color: string } | null; inTalk?: boolean }[];
   /** People who must leave too but don't share where they are with this viewer. */
   unnamed: number;
   /** The room would be open to chosen roles only, not to every member. */
@@ -158,7 +159,15 @@ export function LeavingSheet({
         {preview?.leaving.map((person, index) => (
           <li key={`${person.name}-${index}`} className="flex min-h-14 items-center gap-3 rounded-2xl border border-foreground/[.08] px-3 py-2">
             <WokaAvatar layers={person.woka} name={person.name} size={40} tinted round />
-            <span className="min-w-0 flex-1 truncate text-base font-semibold">{person.name}</span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-base font-semibold">{person.name}</span>
+              {person.inTalk && (
+                <span className="flex items-center gap-1.5 text-sm text-amber-700 dark:text-amber-400">
+                  <AudioLines className="size-3.5" aria-hidden />
+                  In a talk now
+                </span>
+              )}
+            </span>
             {person.role && <RolePill name={person.role.name} color={person.role.color} />}
           </li>
         ))}

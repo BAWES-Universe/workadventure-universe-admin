@@ -131,8 +131,11 @@ async function addressesOf(playUrl: string, rooms: ClosedRoom[]): Promise<Map<st
   return addresses;
 }
 
-/** The ids of the people the game has at each of these addresses. Throws when the game can't tell. */
-async function peopleAt(game: Game, roomUrls: string[]): Promise<Map<string, string[]>> {
+/**
+ * The ids of the people the game has at each of these addresses. Throws when the game can't tell. Those of them in a
+ * talk right now are added to `talking`, when one is given.
+ */
+async function peopleAt(game: Game, roomUrls: string[], talking?: Set<string>): Promise<Map<string, string[]>> {
   const inside = new Map<string, string[]>();
   for (let from = 0; from < roomUrls.length; from += ROOMS_PER_ASK) {
     const asked = roomUrls.slice(from, from + ROOMS_PER_ASK);
@@ -143,7 +146,10 @@ async function peopleAt(game: Game, roomUrls: string[]): Promise<Map<string, str
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!response.ok) throw new Error(`The game answered ${response.status} to who is in a room`);
-    const body = (await response.json()) as { people?: Record<string, unknown> };
+    const body = (await response.json()) as { people?: Record<string, unknown>; talking?: unknown };
+    if (talking && Array.isArray(body.talking)) {
+      for (const id of body.talking) if (typeof id === 'string') talking.add(id);
+    }
     for (const url of asked) {
       const ids = body.people?.[url];
       if (!Array.isArray(ids)) throw new Error('The game did not say who is in a room');
@@ -157,12 +163,12 @@ async function peopleAt(game: Game, roomUrls: string[]): Promise<Map<string, str
  * The ids of the people (not Bricks) in each of these rooms right now, asked in one go. Empty where there is no game to
  * ask. Null when the game could not be asked, which is not the same as nobody.
  */
-export async function peopleInsideRooms(rooms: ClosedRoom[]): Promise<Map<string, string[]> | null> {
+export async function peopleInsideRooms(rooms: ClosedRoom[], talking?: Set<string>): Promise<Map<string, string[]> | null> {
   const game = gameAddress();
   if (!game || rooms.length === 0) return new Map(rooms.map((room) => [room.id, []]));
   try {
     const addresses = await addressesOf(game.playUrl, rooms);
-    const inside = await peopleAt(game, [...addresses.values()].flat());
+    const inside = await peopleAt(game, [...addresses.values()].flat(), talking);
     return new Map([...addresses].map(([id, urls]) => [id, [...new Set(urls.flatMap((url) => inside.get(url) ?? []))]]));
   } catch (error) {
     console.error('Could not ask the game who is in a room:', error);
@@ -170,8 +176,8 @@ export async function peopleInsideRooms(rooms: ClosedRoom[]): Promise<Map<string
   }
 }
 
-export async function peopleInside(room: ClosedRoom): Promise<string[] | null> {
-  const inside = await peopleInsideRooms([room]);
+export async function peopleInside(room: ClosedRoom, talking?: Set<string>): Promise<string[] | null> {
+  const inside = await peopleInsideRooms([room], talking);
   return inside && (inside.get(room.id) ?? []);
 }
 
