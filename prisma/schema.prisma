@@ -99,6 +99,7 @@ model User {
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
+  limitExtras LimitExtra[]
 
   @@map("users")
 }
@@ -2646,6 +2647,22 @@ model MeterAllowanceChange {
 // A member's "Ask for more" (game #1999): what a person tapped when their computer time ran out. Only a request: it is not a
 // debt and not a grant, and it makes nothing for anyone to pay. One is open for a person at a time (a second tap finds it);
 // giving extra usage answers it. Nothing a person says is kept here, only that they asked and when.
+/// Extra on a counted limit for one person until a day (lib/limit-extras.ts, the only writer). `amount` is replies per window,
+/// millionths of a dollar of App uses a month, or voice seconds a month.
+model LimitExtra {
+  grantKey  String   @id @map("grant_key") @db.VarChar(255)
+  personId  String   @map("person_id")
+  what      String   @db.VarChar(10)
+  amount    BigInt
+  startsAt  DateTime @map("starts_at")
+  endsAt    DateTime @map("ends_at")
+  givenById String   @map("given_by_id")
+  person    User     @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@index([personId, endsAt])
+  @@map("limit_extras")
+}
+
 model MeterRequest {
   id         String    @id @default(uuid())
   personId   String    @map("person_id")
@@ -5448,7 +5465,7 @@ model LimitStop {
   day      DateTime @db.Date
   personId String   @map("person_id")
   botId    String   @map("bot_id")
-  // apps (connected ready-made Apps) | speech (audio heard and voice spoken on Universe AI)
+  // apps (connected ready-made Apps) | speech (audio heard and voice spoken on Universe AI) | replies (a person’s Universe AI replies) | computer (computer time)
   product  String   @db.VarChar(10)
   // The App for apps; empty for speech
   item     String   @db.VarChar(60)

@@ -7,6 +7,7 @@ import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
 import { activityFor, type ActivityItem } from '@/lib/task-receipts';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { extraFor } from '@/lib/limit-extras';
 import { creditUsage, type CreditEntry, type MoneyLine, type Unavailable } from '@/lib/credit-usage';
 
 /**
@@ -84,7 +85,7 @@ export async function chatBar(personId: string, now: Date, extra: RunningExtra |
   const endsAt = row ? new Date(row.startedAt.getTime() + limits.windowHours * 3_600_000) : null;
   // What the replies check enforces: Limits' number, or a super admin's exception for this person, times any extra running
   const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
-  const total = perWindow * (extra?.multiplier ?? 1);
+  const total = perWindow * (extra?.multiplier ?? 1) + (await extraFor(personId, 'replies', now));
   const extraWords = extra ? { multiplier: extra.noLimit ? null : extra.multiplier, noLimit: extra.noLimit, until: extra.endsAt.toISOString() } : undefined;
   if (extra?.noLimit) return { left: 1, words: 'plenty', fullAgainAt: null, extra: extraWords };
   if (!row || !endsAt || endsAt <= now) return { left: perWindow > 0 ? 1 : 0, words: perWindow > 0 ? 'plenty' : 'out', fullAgainAt: null, replies: { available: total, total, running: false, windowHours: limits.windowHours }, ...(extraWords ? { extra: extraWords } : {}) };

@@ -123,6 +123,8 @@ The operator runs the inventory query again at every shift until the code is rol
 
 `20261222150000_limit_stops` creates one new table that nothing references (`limit_stops`: which monthly limit turned a use away, counted by day, person, Brick, product and App). It also removes a saved App price of 0 (`app_settings`, key `meter`, name `appUseMicros`), if there is one: a price of 0 counted every App step as free, so no App limit stopped it. Empty, which uses the provider's price list, reads the same to both Orbits. A trigger on `app_settings` (`meter_drop_zero_app_price`) drops such a 0 from anything written afterwards, so an Orbit from before this one cannot put it back; its save still succeeds. Keep the trigger on rollback. No other row changes. **Check before release:** `SELECT value->>'appUseMicros' FROM app_settings WHERE key = 'meter';`. If it is `0`, App steps are free and unlimited today and stop being so with this release: save both monthly App limits (`appUseCeilingMicros`, `appUseMemberCeilingMicros`) before it serves, or paid App steps on Universe's account stop until they are saved. An Orbit from before it never reads or writes the new table, so old and new can run together; roll back the code and keep the table.
 
+`20261222151000_limit_extras` creates one new table that nothing points at (`limit_extras`: extra on AI replies, App uses or voice given to one person until a day). No existing row changes. An Orbit from before it never reads or writes it and gives the person their usual limit, so old and new can run together; roll back the code and keep the table (what was given is then not applied until this code is back).
+
 ## One owner for each obligation (old and new versions side by side)
 
 While 0.5.0 rolls out, the old version and the new one run together on one database. An obligation (money that must be given back, a receipt that must
@@ -151,6 +153,7 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | A voice note's files at the provider | `voice_note_cleanups` | `lib/voice-note-cleanups.ts` | unique (provider, kind, object), a lease per row |
 | A usage report | `bots_ai_usage` | `app/api/bots/ai-usage/route.ts` | one `report_key` per report, written once |
 | Extra usage granted; an App use counted | `meter_grants`, `app_uses` | `lib/meter-grants.ts`; `lib/app-uses.ts` | unique grant key; advisory lock per connection and universe |
+| Extra on a counted limit given from People | `limit_extras` | `lib/limit-extras.ts` | unique grant key |
 
 What an older version can still do to these tables is tested in `__tests__/migrations/upgrade-from-populated-db.test.ts` ("lets an OLDER worker go on writing"):
 the statements it sends keep working against the new columns, which are all nullable or defaulted. Known limits, not changed here:
@@ -417,7 +420,8 @@ the statements it sends keep working against the new columns, which are all null
 250. `20261217111000_discover_facts_actions`
 251. `20261217112000_discover_facts_actions_validate`
 252. `20261222150000_limit_stops`
-253. `20261225140000_stops_and_brick_tellings`
+253. `20261222151000_limit_extras`
+254. `20261225140000_stops_and_brick_tellings`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

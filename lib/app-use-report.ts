@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { extrasByPerson } from '@/lib/limit-extras';
 import { getMeterSettingsStrict } from '@/lib/meter';
 import { monthOf } from '@/lib/meter-values';
 import { RATE_MICROS } from '@/lib/composio-rates';
@@ -62,7 +63,10 @@ export async function getAppUseReport(now: Date = new Date()): Promise<AppUseRep
   // Everyone who has used theirs up is listed and counted, however many: the page says how many ran out
   const step = cheapestStep(settings.appUseMicros);
   const out = (limit: number | null, total: number) => limit !== null && total + step > limit;
-  for (const [id, row] of byPerson) if (out(settings.appUseMemberCeilingMicros, Number(row.total))) ids.add(id);
+  // Each person's own limit: the usual, plus any extra they were given
+  const extras = await extrasByPerson('apps', now);
+  const theirs = (id: string) => (settings.appUseMemberCeilingMicros === null ? null : settings.appUseMemberCeilingMicros + (extras.get(id) ?? 0));
+  for (const [id, row] of byPerson) if (out(theirs(id), Number(row.total))) ids.add(id);
   const users = ids.size ? await prisma.user.findMany({ where: { id: { in: [...ids] } }, select: { id: true, name: true, email: true } }) : [];
   const names = new Map(users.map((user) => [user.id, user.name || user.email || 'Someone without a name']));
 
@@ -75,7 +79,7 @@ export async function getAppUseReport(now: Date = new Date()): Promise<AppUseRep
         name: names.get(id) ?? 'A removed account',
         usedMicros: total,
         steps: Number(row?.steps ?? 0),
-        atLimit: out(settings.appUseMemberCeilingMicros, total),
+        atLimit: out(theirs(id), total),
         stopped: stops.filter((stop) => stop.person_id === id).map((stop) => ({ reason: stop.reason, times: Number(stop.times), lastAt: stop.last_at.toISOString() })),
       };
     })
