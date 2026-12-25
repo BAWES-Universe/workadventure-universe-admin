@@ -3,6 +3,7 @@ import { getMeterSettings, saveMeterSettings, scheduleMemberAllowance } from '@/
 import { getServerLimits } from '@/lib/bot-limits';
 import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
+import { answerFromSharedCredit } from '@/lib/credit-issue';
 import { answerRequestsOfMany, reopenRequests } from '@/lib/meter-requests';
 import {
   ClashRefused,
@@ -540,9 +541,10 @@ export async function endGift(programId: string, issuer: Issuer, now: Date = new
   // What the gift answered and never paid for is asked for again, in the same commit as the end
   return prisma.$transaction(async (tx) => {
     const [result] = await endProgramsIn(tx, [programId], issuer, now);
-    if (result === 'ended' && program.requestKey) await reopenRequests(`gift:${program.requestKey}`, programId, tx);
+    // Also when it was ended already: an earlier Orbit ends a gift without opening its requests again, and ending it once more puts that right
+    if (result !== 'not_found' && program.requestKey) await answerFromSharedCredit(tx, await reopenRequests(`gift:${program.requestKey}`, programId, tx), now);
     return result;
-  });
+  }, { timeout: 30_000, maxWait: 10_000 });
 }
 
 /** "Mark as billed": says a gift that was to be billed was, and when. Said once; a gift is never owed, so it cannot be marked. */

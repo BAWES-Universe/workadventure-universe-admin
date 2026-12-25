@@ -363,7 +363,8 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect(given.state).toBe('dropped');
     expect(await prisma.brickCheckRecord.count({ where: { itemId, settlement: 'remind' } })).toBe(1);
     // A server that can send it takes the same run back, so a message that did go out is never sent twice
-    expect(reminders(await claimWork(new Date(past.getTime() + 1000), 1000))).toMatchObject([{ runId: given.id }]);
+    // A new try of it, so the server it was taken from can no longer report
+    expect(reminders(await claimWork(new Date(past.getTime() + 1000), 1000))).toMatchObject([{ runId: given.id, attempt: 2 }]);
   });
 
   it('takes a given-up reminder run back only for a reminder its message would have carried, else makes a new one', async () => {
