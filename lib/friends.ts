@@ -1,4 +1,6 @@
 import { Prisma } from '@prisma/client';
+import { lockedRoomsOfAccount } from '@/lib/room-entry';
+import { isRestricted } from '@/lib/room-visibility';
 import { prisma } from './db';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
 import { parsePlayUri } from './utils';
@@ -318,10 +320,15 @@ export interface PlaceNames {
   universe: string;
   world: string;
   room: string;
+  /** Open to chosen roles only, and not to the person asked for: the game then gives neither its name nor its address. */
+  restricted?: true;
 }
 
-/** Display names for room links, for showing where friends are. Unknown or malformed links map to null. */
-export async function placeNames(playUris: string[]): Promise<Record<string, PlaceNames | null>> {
+/**
+ * Display names for room links, for showing where friends are. Unknown or malformed links map to null.
+ * `viewerUuid` is who will be shown them; with nobody named, a room open to chosen roles only is kept from all.
+ */
+export async function placeNames(playUris: string[], viewerUuid?: string): Promise<Record<string, PlaceNames | null>> {
   const result: Record<string, PlaceNames | null> = {};
   const slugs = new Map<string, { universe: string; world: string; room: string }>();
   for (const playUri of new Set(playUris)) {
@@ -342,12 +349,20 @@ export async function placeNames(playUris: string[]): Promise<Record<string, Pla
         world: { slug: world, universe: { slug: universe } },
       })),
     },
-    select: { slug: true, name: true, world: { select: { slug: true, name: true, universe: { select: { slug: true, name: true } } } } },
+    select: { id: true, slug: true, name: true, isPublic: true, enterRoleIds: true, world: { select: { slug: true, name: true, universe: { select: { slug: true, name: true } } } } },
   });
+  const kept = new Set(rooms.filter(isRestricted).map((room) => room.id));
+  const viewer = viewerUuid && kept.size > 0 ? await findAccount(viewerUuid) : null;
+  if (viewer) {
+    const locked = await lockedRoomsOfAccount(viewer.id, { id: { in: [...kept] } }, { editorsPass: false });
+    for (const id of [...kept]) if (!locked.has(id)) kept.delete(id);
+  }
   for (const [playUri, wanted] of slugs) {
     const found = rooms.find((room) =>
       room.slug === wanted.room && room.world.slug === wanted.world && room.world.universe.slug === wanted.universe);
-    if (found) result[playUri] = { universe: found.world.universe.name, world: found.world.name, room: found.name };
+    if (!found) continue;
+    const names = { universe: found.world.universe.name, world: found.world.name };
+    result[playUri] = kept.has(found.id) ? { ...names, room: 'Private room', restricted: true } : { ...names, room: found.name };
   }
   return result;
 }

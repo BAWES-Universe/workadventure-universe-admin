@@ -10,6 +10,9 @@ import { discoveryBinding, reserveRoomAddress, retireRoomWams } from '@/lib/room
 const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
 jest.mock('@/lib/db', () => ({ get prisma() { return prisma; } }));
 jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn() }));
+// Saving a room closed looks again at who is inside ten seconds later (lib/room-turn-away, tested on its own). Here that
+// look would run after this file's environment is gone, which crashes Jest on Node 20.
+jest.mock('@/lib/room-turn-away', () => ({ turnAwayThoseInside: jest.fn(), tellGameRoomRule: jest.fn() }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 

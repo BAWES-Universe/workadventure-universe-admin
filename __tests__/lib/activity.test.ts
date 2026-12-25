@@ -6,6 +6,7 @@ jest.mock('@/lib/db', () => ({
     membershipInvitation: { findMany: jest.fn() },
     worldMember: { findMany: jest.fn() },
     favorite: { findMany: jest.fn() },
+    room: { findMany: jest.fn() },
     universe: { findMany: jest.fn() },
     world: { findMany: jest.fn() },
   },
@@ -19,7 +20,7 @@ const at = (iso: string) => new Date(iso);
 
 beforeEach(() => {
   jest.resetAllMocks();
-  for (const model of ['membershipInvitation', 'worldMember', 'favorite', 'universe', 'world']) db[model].findMany.mockResolvedValue([]);
+  for (const model of ['membershipInvitation', 'worldMember', 'favorite', 'universe', 'world', 'room']) db[model].findMany.mockResolvedValue([]);
 });
 
 describe('loadActivity', () => {

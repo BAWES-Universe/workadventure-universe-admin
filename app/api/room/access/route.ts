@@ -12,7 +12,9 @@ import { isLinkableGuestId, linkGuestVisits } from '@/lib/guest-sign-in-link';
 import { adoptGuestChatKeepingIt, finishKeptGuestChats, GuestChatNotKeptError } from '@/lib/guest-brick';
 import { currentOutfit, recordOutfitPick } from '@/lib/user-outfits';
 import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
-import { canSeeRoom } from '@/lib/room-visibility';
+import { openToKeys, roomsOpenByRole } from '@/lib/room-entry';
+import { closedRoomScreen } from '@/lib/room-turn-away';
+import { canSeeRoom, isRestricted } from '@/lib/room-visibility';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
@@ -341,12 +343,15 @@ export async function GET(request: NextRequest) {
             select: { id: true },
           })) || (await brickIsHereFor(botId, playUri))
         : false;
+      const entering = { ...roomData, world: worldData };
       const canEnter =
+        verifiedBot ||
         canSeeRoom(
-          { isPublic: roomData.isPublic, world: worldData },
+          entering,
           isAuthenticated && user ? { id: user.id, isSuperAdmin: isSuperAdmin(user.email) } : null,
           new Set(isAuthenticated && membership ? [worldData.id] : []),
-        ) || verifiedBot;
+          await roomsOpenByRole(isAuthenticated && account ? account.id : null, [entering]),
+        );
       if (!canEnter) {
         // Answered with 200 so the game shows this screen (it only reads error bodies on success)
         const error: ErrorApiData = {
@@ -357,6 +362,8 @@ export async function GET(request: NextRequest) {
           code: "MEMBERS_ONLY",
           details: "Ask one of its admins to invite you, then come back.",
         };
+        // A room open to chosen roles says which room and which role
+        if (isRestricted(entering)) Object.assign(error, await closedRoomScreen(entering, false, isAuthenticated && !!membership));
         return NextResponse.json(error);
       }
 
@@ -653,6 +660,9 @@ export async function GET(request: NextRequest) {
         world: world,
         chatID: chatID || account?.matrixChatId || undefined,
       };
+      // For a room open to chosen roles: the game keeps its name and address from people who hold none of them
+      const roomOpenTo = await openToKeys({ isPublic: entering.isPublic, enterRoleIds: entering.enterRoleIds, world: worldData });
+      if (roomOpenTo) response.roomOpenTo = roomOpenTo;
       
       return NextResponse.json(response);
     } catch (parseError) {

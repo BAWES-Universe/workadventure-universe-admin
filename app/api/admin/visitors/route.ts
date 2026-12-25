@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, memberWorldIdsOf, unauthorizedResponse, type AccessScope, type Viewer } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { canSeeRoom, canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
+import { roomsOpenByRole } from '@/lib/room-entry';
 import { loadPersonVisits, loadVisitorPeople, MAX_VISITS_PER_LOAD, PEOPLE_PER_PAGE, VISITS_SHOWN } from '@/lib/visitor-people';
 import { viewerWorldId } from '@/lib/viewer-world';
 
@@ -27,9 +28,10 @@ async function canSeePlace(viewer: Viewer, scope: keyof typeof SCOPES, id: strin
   if (scope === 'room') {
     const room = await prisma.room.findUnique({
       where: { id },
-      select: { isPublic: true, world: { select: { id: true, isPublic: true, universe: { select: PLACE_SELECT } } } },
+      select: { id: true, isPublic: true, enterRoleIds: true, world: { select: { id: true, isPublic: true, universe: { select: PLACE_SELECT } } } },
     });
-    return !!room && canSeeRoom(room, user, await memberWorldIdsOf(user.id, [room.world.id]));
+    if (!room) return false;
+    return canSeeRoom(room, user, await memberWorldIdsOf(user.id, [room.world.id]), await roomsOpenByRole(user.id, [room]));
   }
   if (scope === 'world') {
     const world = await prisma.world.findUnique({ where: { id }, select: { id: true, isPublic: true, universe: { select: PLACE_SELECT } } });

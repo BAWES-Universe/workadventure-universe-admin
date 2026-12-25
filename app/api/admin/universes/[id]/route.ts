@@ -11,7 +11,9 @@ import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
+import { turnAwayThoseInside } from '@/lib/room-turn-away';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
+import { lockedRoomCounts } from '@/lib/room-entry';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -121,10 +123,12 @@ export async function GET(
     const worldStarCounts = new Map(worldStarRows.map((row) => [row.worldId!, row._count.id]));
 
     // Add favorites count to each world
+    const kept = sessionUser ? await lockedRoomCounts(sessionUser, { worlds: worldIds }) : new Map<string, number>();
     const worldsWithFavorites = visibleWorlds.map((world) => ({
       ...world,
       _count: {
         ...world._count,
+        rooms: world._count.rooms - (kept.get(world.id) ?? 0),
         favorites: favoritesCountMap.get(world.id) || 0,
       },
       starCount: worldStarCounts.get(world.id) || 0,
@@ -299,6 +303,11 @@ export async function PATCH(
         },
       },
     });
+    
+    // Closing the universe, or passing it on, can close rooms to somebody inside them
+    if ((existing.isPublic && data.isPublic === false) || (data.ownerId && data.ownerId !== existing.ownerId)) {
+      await turnAwayThoseInside({ world: { universeId: id } });
+    }
     
     return NextResponse.json(universe);
   } catch (error) {

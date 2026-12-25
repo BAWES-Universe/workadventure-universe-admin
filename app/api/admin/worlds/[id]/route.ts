@@ -7,7 +7,9 @@ import { z } from 'zod';
 import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
-import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
+import { canSeeRoom, canSeeWorld, isRestricted } from '@/lib/room-visibility';
+import { editsRoomsIn, roomsOpenByRole } from '@/lib/room-entry';
+import { turnAwayThoseInside } from '@/lib/room-turn-away';
 
 const updateWorldSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -49,6 +51,7 @@ export async function GET(
           select: {
             id: true,
             isPublic: true,
+            enterRoleIds: true,
             slug: true,
             name: true,
             description: true,
@@ -77,9 +80,15 @@ export async function GET(
         { status: 404 }
       );
     }
-    const rooms = isAdminToken
-      ? world.rooms
-      : world.rooms.filter((room) => canSeeRoom({ ...room, world }, sessionUser, memberWorldIds));
+    let rooms = world.rooms;
+    if (!isAdminToken) {
+      const openByRole = await roomsOpenByRole(sessionUser?.id, world.rooms.map((room) => ({ ...room, world })));
+      // A room open to chosen roles only still shows here to the people who edit the world's rooms: they manage it
+      const editor = !!sessionUser && world.rooms.some(isRestricted) && (await editsRoomsIn(sessionUser.id, world.id));
+      rooms = world.rooms.filter(
+        (room) => canSeeRoom({ ...room, world }, sessionUser, memberWorldIds, openByRole) || (editor && isRestricted(room)),
+      );
+    }
     
     // Allow viewing for anyone, but include ownership info
     // `manages` is true only if user is universe owner OR has editor/admin tags; super admins can also edit and
@@ -113,7 +122,8 @@ export async function GET(
 
     const responseData = {
       ...world,
-      rooms,
+      // Which roles open a room is for the people who set it (they read it from the room), hidden roles included
+      rooms: rooms.map(({ enterRoleIds: _enterRoleIds, ...room }) => room),
       canEdit,
       manages,
       starCount,
@@ -251,6 +261,8 @@ export async function PATCH(
         },
       },
     });
+    // Closing the world closes its rooms to whoever is not a member of it
+    if (existing.isPublic && data.isPublic === false) await turnAwayThoseInside({ worldId: id });
     
     return NextResponse.json(world);
   } catch (error) {

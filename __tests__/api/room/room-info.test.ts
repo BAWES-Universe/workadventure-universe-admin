@@ -51,6 +51,19 @@ describe('GET /api/room/info', () => {
     expect(second.universeColour).toBe(first.universeColour);
   });
 
+  it('does not name a room open to chosen roles only, and tells the caller it is one', async () => {
+    findFirst.mockResolvedValue({
+      name: 'Finance',
+      isPublic: false,
+      enterRoleIds: ['r-accountant'],
+      world: { name: 'Office', universe: { id: 'u-bawes', name: 'BAWES' } },
+    });
+
+    const body = await (await ask('bawes/office/finance')).json();
+
+    expect(body).toMatchObject({ restricted: true, roomName: 'Private room', worldName: 'Office' });
+  });
+
   it('answers 404 for a room that does not exist', async () => {
     findFirst.mockResolvedValue(null);
 

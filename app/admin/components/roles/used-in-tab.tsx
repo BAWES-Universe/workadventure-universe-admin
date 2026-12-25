@@ -78,12 +78,16 @@ export function UsedInTab({ role, universeId, universeName }: { role: RoleRow; u
         <h2 className="orbit-display text-lg font-bold">Where it opens doors</h2>
         {doors.rooms.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            No room is set to {role.name} yet. Rooms open to a role come in a later release. Map areas locked to it are listed below.
+            No room is set to {role.name} yet. Choose it under Who can enter on a private room. Map areas locked to it are listed below.
           </p>
         ) : (
           <>
             <p className="text-sm text-muted-foreground">
-              {doors.basis === 'members' ? 'Rooms that only the people of their world can enter.' : 'Rooms open to everyone.'}
+              {doors.basis === 'members'
+                ? 'Rooms that only the people of their world can enter.'
+                : doors.basis === 'chosen'
+                  ? `Private rooms only chosen roles can enter, ${role.name} among them.`
+                  : 'Rooms open to everyone.'}
             </p>
             <ul className="grid gap-1" aria-label="Rooms">
               {doors.rooms.map((room) => (

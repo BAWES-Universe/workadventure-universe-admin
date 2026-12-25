@@ -3,6 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { canManageBots, preloadBotRules, type ManageMemo } from '@/lib/bot-permissions';
+import { isLockedOut } from '@/lib/room-entry';
 import { parsePlayUri } from '@/lib/utils';
 import { validateAccessToken } from '@/lib/oidc';
 import { z } from 'zod';
@@ -470,7 +471,7 @@ export async function POST(request: NextRequest) {
 
     // Check permissions (skip if admin token)
     if (!isAdminToken && userId) {
-      const hasPermission = await canManageBots(userId, roomId);
+      const hasPermission = (await canManageBots(userId, roomId)) && !(await isLockedOut(userId, roomId));
       if (!hasPermission) {
         const response = NextResponse.json(
           { error: 'You do not have permission to manage Bricks in this room' },

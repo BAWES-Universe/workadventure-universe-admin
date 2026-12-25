@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { lockedRooms, RESTRICTED_ROOMS } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 import { EVERYONE_KEY, MEMBER_KEY, syncWorldMembers } from '@/lib/roles';
+import { CLOSED_ROOM_SELECT, hiddenFrom, peopleInsideRooms, turnAwayAfterRoleChange, whoCannotStay } from '@/lib/room-turn-away';
 import { allows, isAdministratorRole, ranksAbove, reachOf, scopeChange, type Access } from '@/lib/role-access';
 import { badRequest, checkScope, failed, needs, scopeSchema, universeContext } from '@/lib/universe-route';
 import { notifyRoleGiven } from '@/lib/push-messages';
@@ -67,9 +69,58 @@ export async function PUT(request: NextRequest, { params }: Params) {
     });
     // A new role for someone else; changing where a role works, or your own roles, says nothing
     if (!given && userId !== user.id) notifyRoleGiven({ id: userId }, universe, role.name);
+    // A role now given in fewer worlds can close a room to somebody inside it
+    await turnAwayAfterRoleChange({ universeId: id });
     return NextResponse.json({ given: { roleId, ...scope } });
   } catch (error) {
     return failed(error, 'give role');
+  }
+}
+
+/**
+ * GET .../roles/[roleId] - the rooms this person is in right now and would have to leave if the role were taken from
+ * them. Asked before removing it, by whoever may remove it; nothing is changed.
+ */
+export async function GET(request: NextRequest, { params }: Params) {
+  try {
+    const { id, userId, roleId } = await params;
+    const context = await universeContext(request, id);
+    if (!context.ok) return context.response;
+    const { access, universe, user } = context;
+
+    const { role, member, given, theirHighest } = await load(id, userId, roleId, universe.ownerId);
+    if (!role || !member || !given) return NextResponse.json({ error: 'They do not have this role' }, { status: 404 });
+    if (!ranksAbove(access, role)) return needs('a role above this one');
+    if (!outranks(access, userId, user.id, theirHighest)) return needs('a role above theirs');
+
+    // Someone who doesn't share where they are with the asker is not placed for them
+    if ((await hiddenFrom(user.id, [userId])).has(userId)) return NextResponse.json({ rooms: [], others: 0 });
+    // `keepWorlds`: the role only stops working elsewhere, so rooms in these worlds are not affected
+    const keep = new URL(request.url).searchParams.get('keepWorlds')?.split(',').filter(Boolean) ?? [];
+    const person = await prisma.user.findUnique({ where: { id: userId }, select: { uuid: true, email: true } });
+    const rooms = person
+      ? await prisma.room.findMany({
+          where: { ...RESTRICTED_ROOMS, world: { universeId: id, ...(keep.length > 0 ? { id: { notIn: keep } } : {}) } },
+          select: CLOSED_ROOM_SELECT,
+          orderBy: { name: 'asc' },
+        })
+      : [];
+    const inside = await peopleInsideRooms(rooms);
+    const closing = await Promise.all(
+      rooms.map(async (room) => {
+        const here = inside?.get(room.id)?.filter((id) => id === person?.uuid || id === person?.email) ?? [];
+        return (await whoCannotStay(room, here, roleId)).length > 0 ? room : null;
+      }),
+    );
+    const leaving = closing.filter((room): room is NonNullable<typeof room> => room !== null);
+    // A room the asker may not see is counted, not named
+    const unseen = leaving.length > 0 ? await lockedRooms(user, { id: { in: leaving.map((room) => room.id) } }) : new Set<string>();
+    return NextResponse.json({
+      rooms: leaving.filter((room) => !unseen.has(room.id)).map((room) => room.name),
+      others: unseen.size,
+    });
+  } catch (error) {
+    return failed(error, 'check the role');
   }
 }
 
@@ -99,6 +150,7 @@ export async function DELETE(request: NextRequest, { params }: Params) {
       return endOfferIfLeft(tx, id, userId);
     });
     await announce?.();
+    await turnAwayAfterRoleChange({ universeId: id });
     return NextResponse.json({ success: true });
   } catch (error) {
     return failed(error, 'take role away');

@@ -3,6 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { parsePlayUri } from '@/lib/utils';
 import { getSystemUserId, hiddenSystemOwnerId } from '@/lib/system-user';
+import { lockedRooms } from '@/lib/room-entry';
 
 // GET /api/admin/rooms/from-play-uri?playUri=<full_play_url>
 export async function GET(request: NextRequest) {
@@ -12,10 +13,12 @@ export async function GET(request: NextRequest) {
     const isAdminToken = authHeader?.startsWith('Bearer ') &&
       authHeader.replace('Bearer ', '').trim() === process.env.ADMIN_API_TOKEN;
 
+    let viewer: { id: string; isSuperAdmin?: boolean } | null = null;
     if (!isAdminToken) {
       // Try to get user from session
       const { getSessionUser } = await import('@/lib/auth-session');
       const sessionUser = await getSessionUser(request);
+      viewer = sessionUser;
       if (!sessionUser) {
         return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
       }
@@ -106,7 +109,8 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    if (!room) {
+    // A room open to chosen roles only does not exist for anyone else
+    if (!room || (viewer && (await lockedRooms(viewer, { id: room.id })).size > 0)) {
       return NextResponse.json(
         { error: 'Room not found for provided playUri' },
         { status: 404 },
@@ -125,6 +129,8 @@ export async function GET(request: NextRequest) {
     }
     return NextResponse.json({
       ...room,
+      // Who can enter is shown on the room's own page, to the people who can change it
+      enterRoleIds: undefined,
       ...(hidden && world.universe.ownerId === hidden ? { unlisted: true } : {}),
       ...(system ? { system: true } : {}),
     });

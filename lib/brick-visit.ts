@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { mayReadRoomBots, whoMayReadRoomBots } from '@/lib/bot-room-access';
 import { canManageBots } from '@/lib/bot-permissions';
+import { isLockedOut } from '@/lib/room-entry';
 import { ownsBrick } from '@/lib/brick';
 import { parsePlayUri } from '@/lib/utils';
 
@@ -37,12 +38,13 @@ export interface Place {
   name: string;
   takesVisits: boolean;
   /** What `mayReadRoomBots` needs to say whether a person may see the room. */
-  room: { isPublic: boolean; world: { id: string; universeId: string; isPublic: boolean; universe: { isPublic: boolean; ownerId: string } } };
+  room: { id: string; isPublic: boolean; enterRoleIds: string[]; world: { id: string; universeId: string; isPublic: boolean; universe: { isPublic: boolean; ownerId: string } } };
 }
 
 const PLACE_SELECT = {
   id: true,
   isPublic: true,
+  enterRoleIds: true,
   world: { select: { id: true, isPublic: true, universe: { select: { id: true, name: true, isPublic: true, ownerId: true, allowVisitingBricks: true } } } },
 } satisfies Prisma.RoomSelect;
 
@@ -56,7 +58,7 @@ function toPlace(row: PlaceRow, roomUrl: string): Place {
     universeId: universe.id,
     name: universe.name,
     takesVisits: universe.allowVisitingBricks,
-    room: { isPublic: row.isPublic, world: { id: row.world.id, universeId: universe.id, isPublic: row.world.isPublic, universe: { isPublic: universe.isPublic, ownerId: universe.ownerId } } },
+    room: { id: row.id, isPublic: row.isPublic, enterRoleIds: row.enterRoleIds ?? [], world: { id: row.world.id, universeId: universe.id, isPublic: row.world.isPublic, universe: { isPublic: universe.isPublic, ownerId: universe.ownerId } } },
   };
 }
 
@@ -156,6 +158,7 @@ export async function startVisit(brickId: string, ownerId: string, roomUrl: stri
   if (standing && !(await canManageBots(standing.placedById, standing.roomId))) {
     await prisma.brickHome.deleteMany({ where: { botId: brickId, placedById: standing.placedById, roomId: standing.roomId } });
   }
+  const closed = !!standing && (await isLockedOut(standing.placedById, standing.roomId));
   // Two taps together can both clear the old row before either adds the new one; the one that loses the race to add it
   // tries once more, so it ends as the one visit the person has instead of failing
   for (let attempt = 0; ; attempt++) {
@@ -166,7 +169,7 @@ export async function startVisit(brickId: string, ownerId: string, roomUrl: stri
         const held = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${brickId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
         if (held.length === 0) return { gone: true as const };
         const home = await tx.brickHome.findUnique({ where: { botId: brickId }, select: { room: { select: { name: true } } } });
-        if (home) return { room: home.room.name };
+        if (home) return { room: closed ? 'a private room' : home.room.name };
         await tx.brickVisit.deleteMany({ where: { OR: [{ userId: ownerId }, { botId: brickId }] } });
         await tx.brickVisit.create({ data: { userId: ownerId, botId: brickId, roomId: place.roomId, startedAt: now, seenAt: now } });
         return null;
@@ -249,7 +252,8 @@ export async function whereIsBrick(botId: string, roomUrl: string | null, now: D
     prisma.brickVisit.findUnique({ where: { botId }, include: { bot: { select: { enabled: true, deletedAt: true, roomId: true } } } }),
   ]);
   const candidates: { kind: BrickHere['kind']; roomId: string; ownerId: string }[] = [];
-  if (home && home.bot.enabled && home.bot.deletedAt === null && home.bot.roomId === null && home.bot.ownerId === home.placedById && (await canManageBots(home.placedById, home.roomId))) {
+  // A home in a room since closed to its owner is kept, and empty until they may enter again
+  if (home && home.bot.enabled && home.bot.deletedAt === null && home.bot.roomId === null && home.bot.ownerId === home.placedById && (await canManageBots(home.placedById, home.roomId)) && !(await isLockedOut(home.placedById, home.roomId))) {
     candidates.push({ kind: 'home', roomId: home.roomId, ownerId: home.placedById });
   }
   if (visit && visit.roomId && visit.bot.enabled && visit.bot.deletedAt === null && visit.bot.roomId === null && now.getTime() - visit.seenAt.getTime() <= (await visitEndsAfterMs())) {

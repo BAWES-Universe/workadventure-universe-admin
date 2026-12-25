@@ -15,6 +15,7 @@ jest.mock('@/lib/db', () => ({
     },
     room: {
       findUnique: jest.fn(), // Hide bot conversations (#435): looked up when an update moves the bot to another room
+      findMany: jest.fn(async () => []), // no room here is open to chosen roles only
     },
     user: {
       findFirst: jest.fn(),

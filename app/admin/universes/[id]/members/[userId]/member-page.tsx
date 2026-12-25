@@ -87,6 +87,10 @@ export function MemberPage() {
   const queues = useRef<Map<string, Promise<void>>>(new Map());
   const [confirming, setConfirming] = useState(false);
   const [removing, setRemoving] = useState(false);
+  // Taking a role that keeps them in the room they are in now is asked about first
+  // A change that would put them out of a room they are in now: `where` is the narrower reach, null to remove the role
+  const checking = useRef(new Set<string>());
+  const [closing, setClosing] = useState<{ role: UniverseRole; where: Parameters<typeof save>[1]; rooms: string[] } | null>(null);
   const [viewerId, setViewerId] = useState<string | null>(null);
   // Passing the universe on: the sheet, the name typed to confirm, and a request on its way
   const [offering, setOffering] = useState(false);
@@ -197,22 +201,49 @@ export function MemberPage() {
     queues.current.set(role.id, after.then(run));
   }
 
+  /** Takes the role away, or narrows where it works (`where`), saying first which room that would put them out of. */
+  async function takeAway(role: UniverseRole, where: Parameters<typeof save>[1] = null) {
+    // A second tap while the first is still being checked would be worked out from the old list, and could give it back
+    if (checking.current.has(role.id)) return;
+    checking.current.add(role.id);
+    setError(null);
+    setPending((current) => new Set(current).add(role.id));
+    const keep = where && !where.allWorlds ? `?keepWorlds=${where.worldIds.map(encodeURIComponent).join(',')}` : '';
+    const found = await authenticatedFetch(`/api/admin/universes/${id}/members/${userId}/roles/${role.id}${keep}`)
+      .then(async (response) => (response.ok ? ((await response.json()) as { rooms?: string[]; others?: number }) : null))
+      .catch(() => null);
+    checking.current.delete(role.id);
+    setPending((current) => {
+      const copy = new Set(current);
+      copy.delete(role.id);
+      return copy;
+    });
+    // Rooms the person looking may not see are not named
+    const rooms = [...(found?.rooms ?? []), ...(found?.others ? [found.others === 1 ? 'a room you can’t see' : `${found.others} rooms you can’t see`] : [])];
+    if (rooms.length) setClosing({ role, where, rooms });
+    else save(role, where);
+  }
+
   function toggle(role: UniverseRole, on: boolean) {
-    if (!on) return void save(role, null);
+    if (checking.current.has(role.id)) return;
+    // Only a role the server holds can be keeping them somewhere
+    if (!on) return confirmed.current.has(role.id) ? void takeAway(role) : void save(role, null);
     // Administrator always works in every world, so it is only sent that way (the row is off when you can't give it there).
     // Any other role starts in every world when they are in every world, else in the worlds they are in that you may give it in.
     void save(role, isAdministrator(role.permissions) || startsAll ? { allWorlds: true, worldIds: [] } : { allWorlds: false, worldIds: allowed.ids });
   }
 
   function setWhere(role: UniverseRole, where: 'all' | 'some') {
+    if (checking.current.has(role.id)) return;
     // Already there: nothing to save, and the worlds picked so far stay
     const current = held.get(role.id);
     if (current && current.allWorlds === (where === 'all')) return;
     if (where === 'all') return void save(role, { allWorlds: true, worldIds: [] });
-    void save(role, { allWorlds: false, worldIds: allowed.ids.slice(0, 1) });
+    void takeAway(role, { allWorlds: false, worldIds: allowed.ids.slice(0, 1) });
   }
 
   function toggleWorld(role: UniverseRole, worldId: string) {
+    if (checking.current.has(role.id)) return;
     const current = held.get(role.id);
     if (!current || current.allWorlds) return;
     const has = current.worldIds.includes(worldId);
@@ -220,7 +251,8 @@ export function MemberPage() {
       setError('Pick at least one world, or untick the role.');
       return;
     }
-    void save(role, { allWorlds: false, worldIds: has ? current.worldIds.filter((value) => value !== worldId) : [...current.worldIds, worldId] });
+    if (has) return void takeAway(role, { allWorlds: false, worldIds: current.worldIds.filter((value) => value !== worldId) });
+    void save(role, { allWorlds: false, worldIds: [...current.worldIds, worldId] });
   }
 
   async function remove() {
@@ -552,12 +584,38 @@ export function MemberPage() {
         </div>
       </FormSheet>
 
+      <FormSheet
+        open={!!closing}
+        onOpenChange={(open) => !open && setClosing(null)}
+        title={closing ? (closing.where ? `Narrow where ${closing.role.name} works for ${name}?` : `Remove ${closing.role.name} from ${name}?`) : ''}
+      >
+        <p className="text-sm text-muted-foreground">
+          {isYou ? 'You are' : `${name} is`} in {listOf(closing?.rooms ?? [])} now and will leave it.
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" className="h-11 px-5" onClick={() => setClosing(null)}>
+            Cancel
+          </Button>
+          <Button
+            variant="destructive"
+            className="h-11 px-5"
+            onClick={() => {
+              if (closing) save(closing.role, closing.where);
+              setClosing(null);
+            }}
+          >
+            {closing?.where ? 'Save' : 'Remove role'}
+          </Button>
+        </div>
+      </FormSheet>
+
       <FormSheet open={confirming} onOpenChange={setConfirming} title={isYou ? `Leave ${universe.name}?` : `Remove ${name} from ${universe.name}?`}>
         <p className="text-sm text-muted-foreground">
           {losing.length > 0
             ? `${isYou ? 'You lose' : 'They lose'} ${listOf(losing)} and every room ${losing.length > 1 ? 'they open' : 'it opens'}.`
             : `${isYou ? 'You lose' : 'They lose'} the member-only rooms of ${universe.name}.`}{' '}
-          {isYou ? 'Someone has to invite you again to come back.' : 'You can invite them again later.'}
+          {isYou ? 'Someone has to invite you again to come back.' : 'You can invite them again later.'}{' '}
+          {isYou ? 'You leave any of those rooms you’re in now.' : 'They leave any of those rooms they’re in now.'}
         </p>
         <div className="flex justify-end gap-2">
           <Button variant="outline" className="h-11 px-5" onClick={() => setConfirming(false)}>

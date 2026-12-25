@@ -89,7 +89,8 @@ export function keyForName(name: string, taken: ReadonlySet<string>): string {
       .replace(NOT_KEY_CHARACTER, '')
       .slice(0, 40) || 'role';
   let key = base;
-  for (let n = 2; taken.has(key) || isBuiltInKey(key); n += 1) key = `${base}-${n}`;
+  // "bot" and "voice-bot" are how the game knows a Brick: a role by that name must not make people look like one
+  for (let n = 2; taken.has(key) || isBuiltInKey(key) || key === 'bot' || key === 'voice-bot'; n += 1) key = `${base}-${n}`;
   return key;
 }
 

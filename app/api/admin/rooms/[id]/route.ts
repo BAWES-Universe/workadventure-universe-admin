@@ -9,7 +9,9 @@ import {
   roomBinding, roomWamAddresses,
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
-import { canSeeRoom } from '@/lib/room-visibility';
+import { canSeeRoom, isRestricted } from '@/lib/room-visibility';
+import { editsRoomsIn, entryRoles, nextEnterRoleIds, roomsOpenByRole } from '@/lib/room-entry';
+import { tellGameRoomRule, turnAwayThoseInside } from '@/lib/room-turn-away';
 
 class MapSwitchError extends Error {}
 
@@ -20,6 +22,8 @@ const updateRoomSchema = z.object({
   mapUrl: z.string().url().optional().nullable().or(z.literal('')),
   templateMapId: z.string().uuid().optional().nullable(),
   isPublic: z.boolean().optional(),
+  // "Who can enter" a private room: role ids from the room's universe. Empty (or Member) is every member.
+  enterRoleIds: z.array(z.string().min(1)).max(250).optional(),
 });
 
 // GET /api/admin/rooms/[id]
@@ -82,7 +86,11 @@ export async function GET(
     // A private room, or one in a private world or universe, is only for the universe's owner, the world's members
     // and super admins; to anyone else it doesn't exist.
     const memberWorldIds = sessionUser && room ? await memberWorldIdsOf(sessionUser.id, [room.world.id]) : new Set<string>();
-    if (!room || (!isAdminToken && !canSeeRoom(room, sessionUser, memberWorldIds))) {
+    const openByRole = room ? await roomsOpenByRole(sessionUser?.id, [room]) : new Set<string>();
+    let visible = !!room && (isAdminToken || canSeeRoom(room, sessionUser, memberWorldIds, openByRole));
+    // A room open to chosen roles only is still managed by the people who edit the world's rooms
+    if (!visible && room && sessionUser && isRestricted(room)) visible = await editsRoomsIn(sessionUser.id, room.world.id);
+    if (!room || !visible) {
       return NextResponse.json(
         { error: 'Room not found' },
         { status: 404 }
@@ -151,9 +159,20 @@ export async function GET(
       isStarred = !!userFavorite;
     }
 
+    // The saved list is for the people who can change it, without the roles whose badge they may not see
+    let enterRoleIds: string[] | undefined;
+    if (canEdit) {
+      enterRoleIds = room.enterRoleIds ?? [];
+      if (enterRoleIds.length > 0 && !isAdminToken) {
+        const { hidden } = await entryRoles(room.world.universe.id, sessionUser);
+        enterRoleIds = enterRoleIds.filter((roleId) => !hidden.has(roleId));
+      }
+    }
+
     // Return room with canEdit flag and star information
     const responseData = {
       ...room,
+      enterRoleIds,
       canEdit,
       manages,
       isStarred,
@@ -179,6 +198,11 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   let madePrivate = false;
+  let listSaved = false;
+  // Set once a change that can close the room is about to be saved
+  let closingRoomId: string | null = null;
+  // Set when a room kept to chosen roles is about to be opened to everyone
+  let openedRoomId: string | null = null;
   try {
     // Check if using admin token or session
     const authHeader = request.headers.get('authorization');
@@ -334,7 +358,22 @@ export async function PATCH(
       updateData.templateMapId = templateMapId;
     }
     if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
+    if (data.isPublic ?? existing.isPublic) {
+      // A public room is open to everyone; if it is made private again it starts with every member
+      if (existing.enterRoleIds?.length) updateData.enterRoleIds = [];
+    } else if (data.enterRoleIds !== undefined) {
+      const offered = await entryRoles(
+        existing.world.universe.id,
+        { id: userId ?? '', isSuperAdmin: isAdminToken || isSuperAdminSession },
+      );
+      const next = nextEnterRoleIds(data.enterRoleIds, existing.enterRoleIds, offered);
+      if (!next) return NextResponse.json({ error: 'Choose roles from this universe.' }, { status: 400 });
+      updateData.enterRoleIds = next;
+    }
     
+    if (updateData.isPublic === false || updateData.enterRoleIds !== undefined) closingRoomId = id;
+    if ((data.isPublic ?? existing.isPublic) && existing.enterRoleIds?.length) openedRoomId = id;
+
     const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
     const play = configuredPlayUrl();
     // Choosing the current map again checks the file, and switches it if an earlier switch never reached it.
@@ -415,10 +454,15 @@ export async function PATCH(
           ...roomBinding(existing), isPublic: true,
           world: { slug: existing.world.slug, universe: { slug: existing.world.universe.slug } },
         },
-        data: { isPublic: false },
+        data: { isPublic: false, ...(updateData.enterRoleIds ? { enterRoleIds: updateData.enterRoleIds } : {}) },
         select: { id: true },
       });
       madePrivate = true;
+    } else if (!existing.isPublic && updateData.enterRoleIds !== undefined &&
+        [...updateData.enterRoleIds].sort().join() !== [...(existing.enterRoleIds ?? [])].sort().join()) {
+      // A new list of who can enter is a restriction too: saved first, so a failed switch never loses it
+      await prisma.room.update({ where: { ...roomBinding(existing), isPublic: false }, data: { enterRoleIds: updateData.enterRoleIds }, select: { id: true } });
+      listSaved = true;
     }
     const expectedPublic = madePrivate ? false : existing.isPublic;
 
@@ -491,6 +535,12 @@ export async function PATCH(
     });
     return NextResponse.json(room);
   } catch (error) {
+    if (listSaved) {
+      console.error('Who can enter was saved, the rest of the change was not:', error);
+      return NextResponse.json({
+        error: 'Who can enter was saved. Reload to check the map before retrying.',
+      }, { status: error instanceof RoomAddressError ? error.status : 503 });
+    }
     if (madePrivate) {
       const conflict = error instanceof Error && 'code' in error && error.code === 'P2025';
       const status = error instanceof RoomAddressError ? error.status : conflict ? 409 : 503;
@@ -529,6 +579,10 @@ export async function PATCH(
       { error: 'Internal server error' },
       { status: 500 }
     );
+  } finally {
+    // Anyone inside who may no longer enter leaves now. A save that failed leaves the old rule, which turns nobody away.
+    if (closingRoomId) await turnAwayThoseInside({ id: closingRoomId });
+    if (openedRoomId) await tellGameRoomRule(openedRoomId);
   }
 }
 

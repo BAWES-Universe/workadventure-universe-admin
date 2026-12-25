@@ -30,6 +30,8 @@ export interface FetchMemberDataByUuidSuccessResponse {
   roles?: { key: string; name: string; color: string; visibleOnOthers: boolean }[];
   world: string;
   chatID?: string;
+  /** Role keys that open this room, joined by commas; only for a room open to chosen roles. */
+  roomOpenTo?: string;
 }
 
 export type FetchMemberDataByUuidResponse = 
