@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 670" role="img" aria-labelledby="title desc">
+  <title id="title">Who pays for an App use</title>
+  <desc id="desc">Illustration with made-up data. Today one task has one payer. Proposed shows the remaining quick connect allowance and names the payer of each fee. Outside prices remain unknown.</desc>
+  <style>
+    text { font-family: system-ui,sans-serif; fill: #19293e; font-size:16px }
+    .small { font-size:14px; fill:#52677b }
+    .head { font-size:23px; font-weight:700 }
+    .label { font-weight:600 }
+    .accent { fill:#065f55; font-weight:600 }
+    .amount { text-anchor:end; font-variant-numeric:tabular-nums }
+    .rule { stroke:#e3e9f0 }
+  </style>
+  <rect width="1140" height="670" fill="#f0f4f8"/>
+  <text x="44" y="53" style="font-size:29px;font-weight:700">Apps · From the offer to Usage</text>
+  <text x="1094" y="52" class="small amount">Illustration · Example data</text>
+  <rect x="40" y="87" width="510" height="543" rx="20" fill="white"/>
+  <rect x="570" y="87" width="530" height="543" rx="20" fill="white"/>
+  <text class="head" x="68" y="134">Today</text>
+  <text class="head" x="598" y="134">Proposed</text>
+  <rect x="64" y="157" width="462" height="133" rx="12" fill="#f4f7fa"/>
+  <rect x="594" y="157" width="482" height="133" rx="12" fill="#e9f7f3"/>
+  <text class="label" x="84" y="189">Connect Fieldnotes</text>
+  <text class="small" x="84" y="218">Choose the App to connect.</text>
+  <text class="label" x="614" y="189">Fieldnotes · Own connection</text>
+  <text class="accent" x="614" y="218">No Universe fee · uses your own Fieldnotes account</text>
+  <text class="small" x="614" y="242">Your Fieldnotes plan and your Brick’s normal use still apply.</text>
+  <text x="614" y="271">Or use quick connect from your monthly allowance</text>
+  <text class="label" x="68" y="335">Usage · Activity</text>
+  <text x="68" y="378">Organize my notes</text>
+  <text class="small amount" x="520" y="378">Paid by you</text>
+  <line class="rule" x1="68" y1="400" x2="520" y2="400"/>
+  <text x="68" y="433">Apps you connected, 1 use</text>
+  <text x="520" y="433" class="amount">Nothing</text>
+  <text class="label" x="598" y="335">Usage · Quick connect allowance</text>
+  <text x="1070" y="335" class="amount accent">$0.40 of $2 left</text>
+  <rect x="598" y="353" width="472" height="8" rx="4" fill="#e6edf1"/>
+  <rect x="598" y="353" width="94" height="8" rx="4" fill="#148778"/>
+  <text class="small" x="598" y="391">Renews 1 January. At zero, calls using this allowance pause.</text>
+  <text class="label" x="598" y="435">Organize my notes</text>
+  <line class="rule" x1="598" y1="453" x2="1070" y2="453"/>
+  <text x="598" y="483">Universe connector</text><text x="1070" y="483" class="amount">No Universe connector fee · $0</text>
+  <text x="598" y="520">App account</text><text x="1070" y="520" class="amount">Your account · Unknown</text>
+  <text x="598" y="557">App service</text><text x="1070" y="557" class="amount">Payer unknown · Unknown</text>
+  <text x="598" y="594">Model use</text><text x="1070" y="594" class="amount">Part of normal Brick use</text>
+</svg>
