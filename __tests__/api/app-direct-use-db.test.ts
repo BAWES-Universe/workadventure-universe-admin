@@ -528,7 +528,7 @@ run('using a key app, in a real database', () => {
     }
   });
 
-  it('counts an own key App whose service does not answer as not working, so the ready-made copy of it is the way until a good call, and never for Orbit being busy', async () => {
+  it('holds an unreachable key App without falling through to quick connect', async () => {
     const id = await connectGateway();
     const [app] = await keyAppsOf(saraBrick);
     // Sara's ready-made copy of the same App on the same Brick (the rows only: no provider is asked)
@@ -551,16 +551,17 @@ run('using a key app, in a real database', () => {
     expect(await ownCopy()).toBe(app.serverId);
     mockThrow.current = null;
 
-    // The service cannot be reached: the own copy no longer counts as working, and the ready-made copy is allowed meanwhile
+    // The service cannot be reached: quick connect stays unavailable
     mockSend.current = () => ({ status: 200 });
     mockDown.current = true;
     expect((await (await call(saraBrick, app.serverId, app.definitionHash)).json()).code).toBe('unavailable');
     mockDown.current = false;
     expect(await noAnswerAt()).not.toBeNull();
-    expect(await ownCopy()).toBeNull();
-    expect(await readyUse()).toMatchObject({ allowed: true });
+    expect(await ownCopy()).toBe(app.serverId);
+    expect(await readyUse()).toMatchObject({ allowed: false, reason: 'off' });
 
-    // A good call clears it: the own copy is the way again
+    // Once the wait has elapsed, a fresh call can prove this route recovered.
+    await prisma.appConnection.update({ where: { id }, data: { noAnswerAt: new Date(Date.now() - KEY_NO_ANSWER_HOLDS_MS - 60_000) } });
     expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(200);
     expect(await noAnswerAt()).toBeNull();
     expect(await ownCopy()).toBe(app.serverId);
@@ -572,20 +573,20 @@ run('using a key app, in a real database', () => {
     expect((await (await call(saraBrick, app.serverId, app.definitionHash)).json()).code).toBe('unavailable');
     const first = await noAnswerAt();
     expect(first).not.toBeNull();
-    expect(await ownCopy()).toBeNull();
-    // Another failure inside the while keeps when it started
-    expect((await (await call(saraBrick, app.serverId, app.definitionHash)).json()).code).toBe('unavailable');
+    expect(await ownCopy()).toBe(app.serverId);
+    // New executions stay on hold in the meantime.
+    expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(403);
     expect(await noAnswerAt()).toEqual(first);
 
     // The while is over: nothing but a call can tell it answers again, so the own copy is the way again and is tried
     await prisma.appConnection.update({ where: { id }, data: { noAnswerAt: new Date(Date.now() - KEY_NO_ANSWER_HOLDS_MS - 60_000), lastWorkedAt: new Date(Date.now() - KEY_NO_ANSWER_HOLDS_MS - 120_000) } });
     expect(await ownCopy()).toBe(app.serverId);
     expect(await readyUse()).toMatchObject({ allowed: false, reason: 'off' });
-    // Still down: written again, and the ready-made copy is the way for another while
+    // Still down, still on hold
     expect((await (await call(saraBrick, app.serverId, app.definitionHash)).json()).code).toBe('unavailable');
     expect(Date.now() - (await noAnswerAt())!.getTime()).toBeLessThan(60_000);
-    expect(await ownCopy()).toBeNull();
-    expect(await readyUse()).toMatchObject({ allowed: true });
+    expect(await ownCopy()).toBe(app.serverId);
+    expect(await readyUse()).toMatchObject({ allowed: false, reason: 'off' });
   });
 
   it.each([
@@ -632,7 +633,7 @@ run('using a key app, in a real database', () => {
     expect(await prisma.appUseResolution.findUnique({ where: { eventId } })).toMatchObject({ action: 'settle' });
   });
 
-  it('marks the key stopped working when the service refuses it, for every Brick at once, tells the owner once, and a good call or a new key ends it', async () => {
+  it('marks the key stopped working when the service refuses it, for every Brick at once, tells the owner once, and waits for a new key', async () => {
     const id = await connectGateway();
     const [app] = await keyAppsOf(saraBrick);
     mockSend.current = () => ({ status: 401 });
@@ -648,16 +649,8 @@ run('using a key app, in a real database', () => {
     expect(notices[0].badge).toBe('Key stopped working');
     expect(notices[0].body).toContain('Replace key');
     expect(`${notices[0].title} ${notices[0].body}`).not.toMatch(/API|(bot|Brick)['’]s|MCP/);
-    // A call that works again clears it
-    mockSend.current = () => ({ status: 200 });
-    expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(200);
-    expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
-    // Or a new key does, whatever else happened
-    mockSend.current = () => ({ status: 403 });
-    // (The good call was a minute ago or more: a refusal right behind a recorded good call is not read as a loss)
-    await prisma.appConnection.update({ where: { id }, data: { lastWorkedAt: new Date(Date.now() - 2 * 60_000) } });
-    await call(saraBrick, app.serverId, app.definitionHash);
-    expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).not.toBeNull();
+    // A new execution cannot test a key the App refused.
+    expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(403);
     mockSend.current = () => ({ status: 404 });
     const replace = await openKeyForm({ ownerId: sara, connectionId: id });
     await submitKey({ requestId: replace.id, ownerId: sara, key: `sk_test_${randomUUID().replace(/-/g, '')}` });

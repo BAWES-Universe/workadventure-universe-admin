@@ -1,3 +1,4 @@
+import { providerPause } from '@/lib/app-route-events';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
@@ -165,7 +166,7 @@ export async function startCodeJob(input: StartInput, deps: Deps = {}): Promise<
   if (!bot || bot.roomId !== null || bot.deletedAt !== null || bot.ownerId !== input.personId) return refuse('not_owner');
   const limits = filledLimits(await getCodeJobLimits());
   if (!limits) return refuse('not_set');
-  if ((await getCodeJobPause()).paused) return refuse('paused');
+  if ((await getCodeJobPause()).paused || await providerPause()) return refuse('paused');
 
   const request = readJobRequest(input.args, limits, input.toolkit);
   if (!request.ok) return refuse(request.reason, request.error);
@@ -191,7 +192,7 @@ export async function startCodeJob(input: StartInput, deps: Deps = {}): Promise<
         // The pause is looked at again here, under the lock a pause is written under (always admission first, then state): one that landed while
         // this request was being read is seen, and nothing is admitted after it
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${STATE_LOCK}))`;
-        if ((await getCodeJobPause(tx)).paused) return { kind: 'refused', outcome: refuse('paused') };
+        if ((await getCodeJobPause(tx)).paused || await providerPause(tx)) return { kind: 'refused', outcome: refuse('paused') };
         const again = await tx.codeJob.findUnique({ where: { jobKey: key } });
         if (again) return { kind: 'known', row: again };
         const [mine, everyone, today] = await Promise.all([

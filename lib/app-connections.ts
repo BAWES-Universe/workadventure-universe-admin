@@ -6,7 +6,7 @@ import { readOverrides } from '@/lib/app-adapter/settings';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
-import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
+import { encryptApiKey } from '@/lib/encryption';
 import { endApprovalsForServers } from '@/lib/bot-actions';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
@@ -16,7 +16,7 @@ import { isAppLendable } from '@/lib/app-lendable';
 import { getManagedConnection, managesConnection } from '@/lib/app-team-access';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
-import { isReconnectRequired, parseOAuthConfig, refreshBlockedReason } from '@/lib/mcp/oauth-token';
+import { connectedState } from '@/lib/app-same';
 import { syncToolSignInNotices, finishConnectionNotices } from '@/lib/tool-signin';
 import { revokeAtApp } from '@/lib/mcp/revoke';
 import { holdRefreshLease } from '@/lib/mcp/oauth-refresh';
@@ -25,7 +25,7 @@ import { GITHUB_ROW_KEY, GITHUB_SOURCE, revokeGitHub } from '@/lib/github/connec
 import { logoPath } from '@/lib/provider-apps/directory';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
-import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
+import { askWhich, selectionForBrick, choicesPath, type AppRouteAsk } from '@/lib/app-selection';
 
 /**
  * Apps a person connects once (game #2001, "Apps").
@@ -78,7 +78,7 @@ export function effectiveServer<T extends ServerRow>(row: T): T {
 }
 
 /** Why an app cannot be used for a request. The bot server only ever learns `allowed`, never what the app holds. */
-export type AppUseRefusal = 'gone' | 'off' | 'not_owner' | 'not_lent' | 'limit_reached' | 'incomplete' | 'not_shared' | 'busy' | 'already_asked' | 'paused';
+export type AppUseRefusal = 'gone' | 'off' | 'not_owner' | 'not_lent' | 'limit_reached' | 'incomplete' | 'not_shared' | 'busy' | 'already_asked' | 'paused' | 'choose';
 
 /** The four headings a bot's settings are kept under, and what a lend may narrow bots to. */
 export const HEADINGS = ['lookUp', 'make', 'change', 'deleteSend'] as const;
@@ -88,6 +88,9 @@ export interface AppUseVerdict {
   allowed: boolean;
   /** Present only when not allowed. */
   reason?: AppUseRefusal;
+  hold?: { message: string; choices: string };
+  /** For `choose`: the owner has two ways into this App and has not picked one. */
+  choose?: AppRouteAsk;
   /** True when this is a person's connection (a grant); false for an app set up on a bot as before, which this does not decide. */
   viaConnection: boolean;
   /** True when the app was made through the ready-made adapter: its use is paid by the universe, not the person (the meter's payer). */
@@ -121,6 +124,8 @@ export const useCheckSchema = z
     /** Executions name their tool. Shared jobs also send the input names, never their values. */
     tool: z.string().trim().min(1).max(255).optional(),
     argumentNames: z.array(z.string().max(200)).max(100).optional(),
+    /** The bot server can put a card to the owner in this chat (their own Brick's direct messages). */
+    canAsk: z.boolean().optional(),
   })
   .strict();
 
@@ -188,6 +193,26 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     }
   };
 
+  if (row.bot.ownerId && row.bot.roomId === null && row.bot.deletedAt === null && row.enabled) {
+    const state = await selectionForBrick(botId, row.bot.ownerId);
+    const grant = state?.routes.find((one) => one.serverId === serverId);
+    const hold = (reason: 'paused' | 'off', message: string): AppUseVerdict => ({
+      ...refuse(reason), ...(input.forOwner ? { hold: { message, choices: choicesPath(botId) } } : {}),
+    });
+    // Two ways into one App and no pick yet: the owner is asked in the chat before anything runs. Nothing is counted or sent
+    const ask = input.canAsk && input.tool && !input.forOwner && input.requesterKey && state ? askWhich(state, serverId) : null;
+    if (ask && (await findUserByIdentifier(input.requesterKey!))?.id === row.bot.ownerId) return { ...refuse('choose'), choose: ask };
+    if (!grant?.selected) return hold('off', 'This connection is not selected. Check the route before continuing.');
+    if (grant.failure === 'paused') {
+      if (input.callId && await prisma.meterEvent.findUnique({ where: { eventId: `app:${botId}:${input.callId}` }, select: { id: true } })) return refuse('already_asked');
+      return hold('paused', 'Quick connect is paused. Check your other connections.');
+    }
+    // Discovery can verify recovery on the same link. Never reserve an execution while it is down.
+    // An unfinished quick connect sign-in goes on to the call itself, which asks the provider and refuses in its own words if it is not done
+    const unconfirmed = grant.quick && grant.failure === 'disconnected';
+    if (grant.failure && !unconfirmed && (input.callId || input.tool)) return hold('off', grant.message ?? 'This step is on hold.');
+  }
+
   if (!viaConnection) {
     if (!row.enabled) return refuse('off');
     if (row.bot.deletedAt !== null) return refuse('gone');
@@ -229,9 +254,6 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
 
   if (!connection.ownerId || !ownsBrick(row.bot, connection.ownerId)) return refuse('gone');
   if (!row.enabled) return refuse('off');
-  // The person's own copy of this App works and is on for this Brick (lib/app-same.ts): it comes first, so the ready-made copy is as good as
-  // off here and nothing is sent to it or paid for, whatever a bot server that does not read `ownCopyServerId` asks
-  if (connection.source === 'ready_made' && ownCopyOf(await ownGrantsOf(botId, (own) => connectedState(own).connected), { key: connection.providerToolkit, name: connection.name })) return refuse('off');
   const allowed: AppUseVerdict = { allowed: true, viaConnection: true, ...(connection.source === 'ready_made' || connection.source === 'github' ? { readyMade: true } : {}) };
   if (input.forOwner === true) return allow(allowed);
   const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
@@ -400,22 +422,7 @@ export interface Headings {
   deleteSend: string;
 }
 
-export function connectedState(connection: AppConnection): { connected: boolean; reconnectRequired: boolean } {
-  // A ready-made app is connected only once the provider confirmed the sign-in (lib/app-adapter/confirm.ts), never from the tap
-  if (connection.source === 'ready_made') return { connected: !!connection.providerConfirmedAt && !connection.signInLostAt, reconnectRequired: false };
-  // A key app is connected while its key works: the call route marks it lost when the service stops accepting it, and a new key clears that
-  if (connection.kind === 'direct') return { connected: !connection.signInLostAt, reconnectRequired: !!connection.signInLostAt };
-  if (connection.authType !== 'oauth') return { connected: true, reconnectRequired: false };
-  if (!connection.authConfig) return { connected: false, reconnectRequired: false };
-  try {
-    const config = parseOAuthConfig(decryptApiKey(connection.authConfig));
-    if (!config?.accessToken) return { connected: false, reconnectRequired: false };
-    const needsHuman = isReconnectRequired(config) || !!config.reconnectRequired || !!refreshBlockedReason(config);
-    return { connected: !needsHuman && !connection.signInLostAt, reconnectRequired: needsHuman };
-  } catch {
-    return { connected: false, reconnectRequired: false };
-  }
-}
+export { connectedState } from '@/lib/app-same';
 
 type ConnectionWithGrants = AppConnection & { grants: (BotMcpServer & { bot: { id: string; name: string; deletedAt: Date | null; roomId: string | null }; share: { id: string } | null })[] };
 

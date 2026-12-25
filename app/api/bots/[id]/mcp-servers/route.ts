@@ -10,9 +10,9 @@ import { encryptApiKey, decryptApiKey } from '@/lib/encryption';
 import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
 import { createMcpServerSchema, unsendableIssueMessage } from '@/lib/mcp/server-input';
-import { WITH_CONNECTION, connectedState, effectiveServer } from '@/lib/app-connections';
+import { WITH_CONNECTION, effectiveServer } from '@/lib/app-connections';
 import { sharedJobsOf } from '@/lib/app-share';
-import { isReadyMade, ownCopyOf, ownGrantsOf } from '@/lib/app-same';
+import { choicesPath, selectionForBrick } from '@/lib/app-selection';
 
 export const runtime = 'nodejs';
 
@@ -106,10 +106,11 @@ export async function GET(
     // A ready-made app's address is the provider's and is never shown to a person. Only the bot server (admin token) is handed them.
     const seesWay = (s: (typeof servers)[number]) => isAdminToken || !s.connection || (s.connection.ownerId === userId && s.connection.source !== 'ready_made');
     const lendOf = new Map(lends.map((lend) => [lend.connectionId, lend]));
-    // A ready-made App this bot also has its own copy of (switched on) gives way to it (lib/app-same.ts): only read when there is one to ask about
-    const ownGrants = servers.some((row) => isReadyMade(row.connection)) ? await ownGrantsOf(botId, (own) => connectedState(own).connected) : [];
+    const selection = bot.ownerId && !bot.roomId ? await selectionForBrick(botId, bot.ownerId) : null;
     const transformed = await Promise.all(
       servers.map(async (s) => {
+        const grant = selection?.routes.find((one) => one.serverId === s.id);
+        const selected = !selection || !!grant?.selected;
         let oauthConnected = false;
         let oauthReconnectReason: string | null = null;
         // The access token's expiry, exposed to the UI so a stored green result can
@@ -123,7 +124,7 @@ export async function GET(
             // Internal callers (the bots) are handed the credentials, so this is where
             // a token must be renewed before it is served. Admin reads only report
             // state — they must not trigger a refresh on every page view (#187).
-            if (isAdminToken) {
+            if (isAdminToken && selected) {
               const outcome = await ensureFreshOAuthConfig({
                 serverId: s.id,
                 connectionId: s.connectionId,
@@ -169,16 +170,15 @@ export async function GET(
             // Set when refreshing is impossible and only a human can fix it (#187).
             oauthReconnectRequired: !!oauthReconnectReason,
             oauthReconnectReason,
-            enabled: s.enabled,
+            enabled: s.enabled && (!isAdminToken || selected && grant?.failure !== 'paused' && grant?.failure !== 'changed'),
+            ...(isAdminToken && grant?.failure ? { onHold: grant.failure, choices: choicesPath(botId) } : {}),
             // Set for a Brick's grant on a person's connection: its link and sign-in are changed on the app's own page
             connectionId: s.connectionId,
             // A ready-made app: the bot server never calls its link itself (it needs the provider key, which stays in Orbit), it goes through
             // POST /api/ready-made/link. False for every other server.
             readyMade: s.connection?.source === 'ready_made' || s.connection?.source === 'github',
-            // On a ready-made App: the id of this bot's own copy of the same App, switched on (a link App's server id, or a key App's id as
-            // GET .../key-apps gives it). When set, the bot server offers nothing of this ready-made App: the person's own account comes first and
-            // is never paid for, counted or limited by Universe. Null when there is none, and on every other row.
-            ownCopyServerId: isReadyMade(s.connection) ? (ownCopyOf(ownGrants, { key: s.connection?.providerToolkit, name: s.connection?.name })?.serverId ?? null) : null,
+            // Older clients also honor this hint. A failed selection never hands its work to quick connect.
+            ownCopyServerId: grant?.ownCopyServerId ?? null,
             // For the bot server only: the jobs this Brick's owner lets other people ask it for from this app, with the inputs people may fill in
             // and the fields that may come back. A job whose tool changed since it was picked is not listed, as it is not shared
             ...(isAdminToken ? sharedJobsOf(s as Parameters<typeof sharedJobsOf>[0]) : {}),

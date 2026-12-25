@@ -13,7 +13,7 @@ jest.mock('@/lib/app-use-accounting', () => ({ reserveOwnAppUse: jest.fn(), fini
 jest.mock('@/lib/app-share', () => ({ SETTLE_OUTCOMES: ['done', 'failed', 'unknown'], isAppShareable: jest.fn(), checkSharedUse: jest.fn(), settleSharedUse: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ lendAccess: jest.fn(async () => 'owner') }));
 jest.mock('@/lib/capability-pause', () => ({ appCallIsPaused: jest.fn(async () => false) }));
-jest.mock('@/lib/app-same', () => ({ ownGrantsOf: jest.fn(async () => []), ownCopyOf: jest.fn() }));
+jest.mock('@/lib/app-selection', () => ({ selectionForBrick: jest.fn(async () => ({ routes: [{ serverId: 'server', selected: true }] })) }));
 jest.mock('@/lib/cors', () => ({ corsHeaders: () => ({}) }));
 jest.mock('@/lib/bot-actions', () => ({ BotActionError: class extends Error {} }));
 jest.mock('@/lib/app-actions/catalog', () => ({}));

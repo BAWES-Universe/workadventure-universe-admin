@@ -46,9 +46,11 @@ export async function POST(request: NextRequest) {
     const body = await readBody(request, bodySchema);
     if (body.response) return body.response;
     const { botId, serverId, requesterKey, forOwner, message, sessionId, callId, check } = body.data;
-    const verdict = await checkAppUse(botId, serverId, { requesterKey, forOwner });
+    const verdict = await checkAppUse(botId, serverId, { requesterKey, forOwner, callId: message.method === 'tools/call' ? callId : undefined });
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
-    if (!verdict.allowed) return json(request, { allowed: false, reason: verdict.reason }, 403);
+    if (!verdict.allowed && verdict.reason === 'already_asked') return json(request, { error: 'This call was already made', code: 'already_asked' }, 409);
+    if (!verdict.allowed && verdict.reason === 'paused') return json(request, { error: 'This App route is paused.', code: 'paused', hold: verdict.hold }, 503);
+    if (!verdict.allowed) return json(request, { allowed: false, reason: verdict.reason, hold: verdict.hold }, 403);
     // A check is only for Universe's own GitHub: any other server (a person's own server that happens to name a tool like one of GitHub's,
     // another ready-made App, adapter on or off) is told plainly that Orbit takes no check there, so the bot server judges it as before
     const refusedCheck = () => json(request, { error: 'That message is not one an app link takes here', code: 'refused' }, 400);
@@ -73,7 +75,7 @@ export async function POST(request: NextRequest) {
         return json(request, { allowed: false, reason: 'not_owner' }, 403);
       case 'paused':
         // The team paused Apps: nothing was counted or sent, and the bot server says so kindly (it can ask again once they are back)
-        return json(request, { error: 'Apps are paused for a while', code: 'paused' }, 503);
+        return json(request, { error: 'This App route is paused.', code: 'paused' }, 503);
       case 'already_asked':
         return json(request, { error: 'This call was already made', code: 'already_asked' }, 409);
       default:
