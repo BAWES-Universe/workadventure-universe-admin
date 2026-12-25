@@ -59,12 +59,6 @@ async function follow(db: Prisma.TransactionClient, userId: string): Promise<voi
   await db.$executeRaw`
     UPDATE daily_publications p SET work_id = s.work_id
     FROM artifact_versions s WHERE p.user_id = ${userId} AND s.id = p.work_id AND s.work_id <> s.id`;
-  // What a credit waits on is named by the work too: the row that ties an old name to it may be deleted later
-  await db.$executeRaw`
-    UPDATE daily_publications p SET
-      personal_waits = ARRAY(SELECT COALESCE(s.work_id, w.id) FROM unnest(p.personal_waits) AS w(id) LEFT JOIN artifact_versions s ON s.id = w.id),
-      team_waits = ARRAY(SELECT COALESCE(s.work_id, w.id) FROM unnest(p.team_waits) AS w(id) LEFT JOIN artifact_versions s ON s.id = w.id)
-    WHERE p.user_id = ${userId} AND (cardinality(p.personal_waits) > 0 OR cardinality(p.team_waits) > 0)`;
 }
 
 /**
@@ -91,14 +85,35 @@ function candidatesOf(db: Prisma.TransactionClient, userId: string): Promise<Can
     WHERE a.owner_id = ${userId}`;
 }
 
-/** Adds every identity that what is written ties to these: a version row's own id and the work it says it is. */
-async function written(db: Prisma.TransactionClient, works: Set<string>): Promise<void> {
+/**
+ * Adds every identity that what is written ties to these: a version row's own id and the work it says it is, also for rows
+ * that have since been deleted (`keepTies`).
+ */
+async function written(db: Prisma.TransactionClient, userId: string, works: Set<string>): Promise<void> {
   for (let size = 0; size < works.size; ) {
     size = works.size;
     const ids = [...works];
     const rows = await db.artifactVersion.findMany({ where: { OR: [{ id: { in: ids } }, { workId: { in: ids } }] }, select: { id: true, workId: true } });
     for (const row of rows) if (row.workId) works.add(row.id).add(row.workId);
+    const kept = await db.dailyWorkTie.findMany({ where: { userId, OR: [{ name: { in: ids } }, { workId: { in: ids } }] }, select: { name: true, workId: true } });
+    for (const tie of kept) works.add(tie.name).add(tie.workId);
   }
+}
+
+/**
+ * Inside the delete: which work each version that is going was. What was asked or recorded under its id, by anything that
+ * started before the delete, still finds that work.
+ */
+export async function keepTies(tx: Prisma.TransactionClient, userId: string, versions: { id: string; workId: string | null }[]): Promise<void> {
+  const tied = versions.filter((row) => row.workId !== null && row.workId !== row.id);
+  if (!tied.length) return;
+  const names = tied.map((row) => row.id);
+  const works = tied.map((row) => row.workId!);
+  await tx.$executeRaw`INSERT INTO daily_publishers(user_id,time_zone) VALUES (${userId},'UTC') ON CONFLICT (user_id) DO NOTHING`;
+  await tx.$executeRaw`
+    INSERT INTO daily_work_ties(user_id,name,work_id)
+    SELECT ${userId}, t.name, t.work_id FROM unnest(${names}::text[], ${works}::text[]) AS t(name, work_id)
+    ON CONFLICT (user_id,name) DO NOTHING`;
 }
 
 /**
@@ -108,13 +123,13 @@ async function written(db: Prisma.TransactionClient, works: Set<string>): Promis
  */
 export async function lineage(db: Prisma.TransactionClient, userId: string, ...starts: string[]): Promise<{ sure: string[]; all: string[] }> {
   const sure = new Set(starts);
-  await written(db, sure);
+  await written(db, userId, sure);
   const links = (await candidatesOf(db, userId)).filter(alike).map((row) => [row.id, row.sourceWorkId ?? row.sourceId]);
   const all = new Set(sure);
   for (let size = 0; size < all.size; ) {
     size = all.size;
     for (const [later, earlier] of links) if (all.has(later) || all.has(earlier)) all.add(later).add(earlier);
-    await written(db, all);
+    await written(db, userId, all);
   }
   return { sure: [...sure], all: [...all] };
 }
@@ -240,18 +255,8 @@ async function settleCredit(userId: string): Promise<void> {
         if (among(own.sure)) return false;
         return among(own.all) ? null : true;
       };
-      let personal = await answer(row.personalWaits);
-      let team = await answer(row.teamWaits);
-      // A page deleted while this was being read leaves names that no row has: the next look reads them as moved. Asked last,
-      // so that it covers everything read above
-      const named = async (waits: string[]) => {
-        const names = [row.workId!, ...waits];
-        const rows = await tx.artifactVersion.findMany({ where: { OR: [{ id: { in: names } }, { workId: { in: names } }] }, select: { id: true, workId: true } });
-        const has = new Set(rows.flatMap((one) => [one.id, one.workId]));
-        return names.every((name) => has.has(name));
-      };
-      if (personal && !(await named(row.personalWaits))) personal = null;
-      if (team && !(await named(row.teamWaits))) team = null;
+      const personal = await answer(row.personalWaits);
+      const team = await answer(row.teamWaits);
       if (personal === null && team === null) return;
       // A day is given once, also when it is given late
       const free = async (where: Prisma.DailyPublicationWhereInput) =>
@@ -272,8 +277,8 @@ async function settleCredit(userId: string): Promise<void> {
 /**
  * The last look at a page that is going. A restore or a copy that could not be compared, where one of the two is on this page,
  * never can be once it has gone: it is recorded as the work it reads as a repeat of, so whatever was seen of either counts for
- * both, a team's Library included. A transaction of its own, just before the delete: it takes only the rows it writes, and not
- * the publisher's lock, so it cannot lock against publishing, sharing or another delete.
+ * both, a team's Library included. A transaction of its own, just before the delete, that takes only the rows it writes and not
+ * the publisher's lock, which publishing and sharing hold in different orders.
  */
 async function closeComparisons(tx: Prisma.TransactionClient, userId: string, leaving: string): Promise<void> {
   const rows = (await candidatesOf(tx, userId)).filter(alike);
@@ -296,23 +301,6 @@ async function closeComparisons(tx: Prisma.TransactionClient, userId: string, le
   await follow(tx, userId);
   await nameRevisions(tx, userId, rows.filter((row) => !closing.includes(row)).map((row) => row.id));
   await keepSeen(tx, userId);
-}
-
-/**
- * Inside the delete, after its rows are gone: a publication or a team revision written while the last look ran may still name
- * one of them, and is moved to the work that row was.
- */
-export async function moveFromDeleted(tx: Prisma.TransactionClient, userId: string, versions: { id: string; workId: string | null }[]): Promise<void> {
-  const moved = versions.filter((row) => row.workId !== null && row.workId !== row.id);
-  if (!moved.length) return;
-  const from = moved.map((row) => row.id);
-  const to = moved.map((row) => row.workId!);
-  await tx.$executeRaw`
-    UPDATE daily_publications p SET work_id = m.to_id
-    FROM unnest(${from}::text[], ${to}::text[]) AS m(from_id, to_id) WHERE p.user_id = ${userId} AND p.work_id = m.from_id`;
-  await tx.$executeRaw`
-    UPDATE library_item_versions l SET work_id = m.to_id
-    FROM unnest(${from}::text[], ${to}::text[]) AS m(from_id, to_id) WHERE l.added_by_id = ${userId} AND l.work_id = m.from_id`;
 }
 
 /**

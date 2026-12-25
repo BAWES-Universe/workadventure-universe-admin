@@ -6,7 +6,7 @@ Each of these writes it in its own transaction, so neither lands without the oth
 
 Old work does not earn again. A restored version and a copy of one's own page are the same work as what they copied (`artifact_versions.work_id`, kept on the record and on team revisions too, so deleting a page changes nothing), and what a link that showed every change had shown stays shown (`shown_before`). A copy of someone else's page is a project of the copier's own.
 
-When a restore or a copy cannot be compared (a file or the database did not answer), publishing still goes ahead. If the credit depends on the answer, the record keeps it waiting (`personal_waits`, `team_waits`); the next action, or the owner opening their calendar, compares again and gives it or not, once. When a page that such a comparison needs is deleted, it can never be made: the two are recorded as the same work just before the delete (also if the delete then fails).
+When a restore or a copy cannot be compared (a file or the database did not answer), publishing still goes ahead. If the credit depends on the answer, the record keeps it waiting (`personal_waits`, `team_waits`); the next action, or the owner opening their calendar, compares again and gives it or not, once. When a page that such a comparison needs is deleted, it can never be made: the two are recorded as the same work just before the delete (also if the delete then fails). `daily_work_ties` keeps which work each deleted version was, so whatever still names it finds that work.
 
 ## Calling recordPublish
 

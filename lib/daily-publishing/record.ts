@@ -20,8 +20,6 @@ export type PublishEvent = Target & {
   previouslyPublished: boolean;
   /** From `wasShown`, read at the same moment: earlier work that had been seen and that this version may or may not be. */
   unsureOf?: string[];
-  /** The version row, when the caller read it before work that takes a while (storing a team copy). */
-  versionId?: string;
   succeededAt: Date;
   timeZone?: string;
 };
@@ -66,20 +64,6 @@ async function identitiesOf(db: Db, revisions: { workId: string | null; sourceVe
   const identities = await Promise.all(revisions.map(async (one) =>
     one.workId ?? (one.item.sourceArtifactId !== null && one.sourceVersion !== null ? workOf(db, one.item.sourceArtifactId, one.sourceVersion) : null)));
   return identities.filter((work): work is string => work !== null);
-}
-
-/**
- * What may have changed between `wasShown` and this write. `gone`: the page was deleted while its files were being stored, so
- * nothing about it can be checked any more and nothing is new. `seen`: the last look at another page that was deleted meanwhile
- * marked this version as shown (reconcile.ts). `unsureOf`: what is still there to compare with; a name that no row has any more
- * was either closed as this work, which marks it as above, or found to be other work before its page went.
- */
-async function sinceAsked(db: Db, event: PublishEvent): Promise<{ gone: boolean; seen: boolean; unsureOf: string[] }> {
-  // Held until this commits, so a delete of the page waits, and then moves this record onto the work (see `moveFromDeleted`)
-  await db.$queryRaw`SELECT 1 FROM artifact_versions WHERE artifact_id = ${event.artifactId} AND number = ${event.version} FOR KEY SHARE`;
-  const row = await db.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: event.artifactId, number: event.version } }, select: { id: true, shownBefore: true } });
-  const named = new Set(event.unsureOf?.length ? (await versionsOf(db, event.unsureOf)).flatMap((one) => [one.id, one.workId]) : []);
-  return { gone: event.versionId !== undefined && row?.id !== event.versionId, seen: row?.shownBefore === true, unsureOf: (event.unsureOf ?? []).filter((work) => named.has(work)) };
 }
 
 const identified = { workId: true, sourceVersion: true, item: { select: { sourceArtifactId: true } } } as const;
@@ -156,18 +140,17 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   // Also what the version holds now: it may have been given its identity while the action was copying its files
   const { sure, all } = creditable ? await lineage(tx, userId, workId, await workOf(tx, artifactId, version)) : { sure: [], all: [] };
   const surely = new Set<string | null>(sure);
-  const since = creditable ? await sinceAsked(tx, event) : { gone: false, seen: false, unsureOf: [] };
   const history = creditable ? await tx.dailyPublication.findMany({
     where: { userId, workId: { in: all }, action: 'publish' },
     select: { teamId: true, workId: true },
   }) : [];
   // Seen before for certain: no credit. Seen only if this turns out to repeat something: the credit waits (reconcile.ts)
-  const personalNew = creditable && !since.gone && !since.seen && !event.previouslyPublished && !history.some(row => surely.has(row.workId));
-  const personalWaits = personalNew ? [...new Set([...since.unsureOf, ...history.map(row => row.workId!)])] : [];
+  const personalNew = creditable && !event.previouslyPublished && !history.some(row => surely.has(row.workId));
+  const personalWaits = personalNew ? [...new Set([...(event.unsureOf ?? []), ...history.map(row => row.workId!)])] : [];
   const personal = personalNew && !personalWaits.length;
   let team = false;
   let teamWaits: string[] = [];
-  if (creditable && !since.gone && teamId !== null && !history.some(row => row.teamId === teamId && surely.has(row.workId))) {
+  if (creditable && teamId !== null && !history.some(row => row.teamId === teamId && surely.has(row.workId))) {
     // Given to this team before the record existed. The revision being recorded is already written, so it is left out
     const given = async (works: string[], also: { artifactId: string; number: number }[]) => !works.length ? [] : tx.libraryItemVersion.findMany({
       where: { addedById: userId, item: { universeId: teamId }, OR: holding(works, [...also, ...(await versionsOf(tx, works))]), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },

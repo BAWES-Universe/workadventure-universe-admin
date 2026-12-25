@@ -8,7 +8,7 @@ import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-publishing/record';
-import { moveFromDeleted, reconcileWork } from '@/lib/daily-publishing/reconcile';
+import { keepTies, reconcileWork } from '@/lib/daily-publishing/reconcile';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -1527,7 +1527,8 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
     }
     await tx.dailyProfilePin.deleteMany({ where: { artifactId: artifact.id } });
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
-    if (who.userId !== null) await moveFromDeleted(tx, who.userId, versions);
+    // Last, after every other lock this takes: the publisher's row is only read by the key
+    if (who.userId !== null) await keepTies(tx, who.userId, versions);
     return keysOf(versions);
   });
   await removeFiles(ctx, keys);

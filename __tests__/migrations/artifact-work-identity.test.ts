@@ -48,6 +48,10 @@ run('the work identity of versions made before it was kept', () => {
   };
   // What a delete does first: it looks, and closes what cannot be compared once the page is gone
   const lastLook = (userId: string, with_: unknown, leaving: string) => reconcileWork(userId, with_ as ArtifactFiles, leaving);
+  const remove = async (userId: string, artifactId: string, with_: unknown = files) => {
+    const identifier = (await prisma.user.findUniqueOrThrow({ where: { id: userId } })).uuid;
+    await deleteArtifact(artifactId, { person: { identifier, signedIn: true }, inChat: false }, { files: { ...(with_ as typeof files), remove: async () => {} } as unknown as ArtifactFiles, now: new Date() });
+  };
   const read = async (ids: string[]) => {
     const rows = await prisma.artifactVersion.findMany({ where: { id: { in: ids } }, select: { id: true, workId: true, shownBefore: true } });
     return ids.map((id) => rows.find((row) => row.id === id)!);
@@ -399,8 +403,7 @@ run('the work identity of versions made before it was kept', () => {
     }));
     if (when === 'before') await record();
 
-    await lastLook(owner, down(), source.id);
-    await prisma.artifact.delete({ where: { id: source.id } });
+    await remove(owner, source.id, down());
     if (when === 'after') await record();
     await reconcileWork(owner, files);
 
@@ -410,7 +413,7 @@ run('the work identity of versions made before it was kept', () => {
     expect(row).toMatchObject({ team: true });
   });
 
-  it.each([['its own page', false], ['the page its source was copied from', true]])('gives nothing to a team copy recorded after %s was deleted', async (_, copied) => {
+  it.each([['its own page', false], ['the page its source was copied from', true]])('gives no personal credit to a team copy recorded after %s was deleted', async (_, copied) => {
     const owner = await person();
     const first = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
     await prisma.artifactVersion.update({ where: { id: first.rows[1] }, data: { publishedAt: new Date(Date.UTC(2026, 0, 1)) } });
@@ -421,16 +424,16 @@ run('the work identity of versions made before it was kept', () => {
     universes.push(universe.id);
     // Read before the files are stored; the delete lands while they are
     const seen = await wasShown(prisma, owner, given.id, number);
-    await lastLook(owner, down(), first.id);
-    await prisma.artifact.delete({ where: { id: first.id } });
+    await remove(owner, first.id, down());
     await prisma.$transaction((tx) => recordPublish(tx, {
-      userId: owner, requestId: 'late', artifactId: given.id, version: number, workId: id, versionId: id, trigger: 'person', action: 'publish',
+      userId: owner, requestId: 'late', artifactId: given.id, version: number, workId: id, trigger: 'person', action: 'publish',
       destination: 'library', teamId: universe.id, teamCopyId: 'item', teamCopyVersion: 1, previouslyPublished: seen.shown, unsureOf: seen.unsureOf, succeededAt: new Date(),
     }));
     await reconcileWork(owner, files);
 
     const [row] = await credit(owner);
-    expect(row).toMatchObject({ personal: false, dayEarned: false, team: copied, waits: [] });
+    // The team never had it
+    expect(row).toMatchObject({ personal: false, dayEarned: false, team: true, waits: [] });
   });
 
   // Publishing takes the version's row and then the publisher's lock; unpublishing takes them the other way round
@@ -455,9 +458,8 @@ run('the work identity of versions made before it was kept', () => {
     expect(await works(copy.rows)).toEqual([source.rows[0]]);
   }, 20000);
 
-  it('moves a record written during the last look onto the work, when its page is deleted', async () => {
+  it('still finds the work of a record written under a deleted page’s own version', async () => {
     const owner = await person();
-    const identifier = (await prisma.user.findUniqueOrThrow({ where: { id: owner } })).uuid;
     const source = await page(owner, null, [{ content: 'first' }]);
     const copy = await page(owner, source.id, [{ summary: 'Copy of version 1', content: 'first' }]);
     await lastLook(owner, down(), copy.id);
@@ -466,29 +468,48 @@ run('the work identity of versions made before it was kept', () => {
       userId: owner, requestId: 'copy', artifactId: copy.id, version: 1, workId: copy.rows[0], trigger: 'person', action: 'publish', destination: 'link', previouslyPublished: false, succeededAt: new Date(),
     }));
 
-    await deleteArtifact(copy.id, { person: { identifier, signedIn: true }, inChat: false }, { files: { ...down(), delete: async () => {} } as unknown as ArtifactFiles, now: new Date() });
+    await remove(owner, copy.id, down());
 
-    expect((await prisma.dailyPublication.findMany({ where: { userId: owner } })).map((row) => row.workId)).toEqual([source.rows[0]]);
     expect((await wasShown(prisma, owner, source.id, 1)).shown).toBe(true);
   });
 
-  it('gives the credit when what it might have repeated was found different and then deleted', async () => {
+  it.each(['the other page', 'the page published'])('gives the credit when what it might have repeated was found different and %s then deleted', async (gone) => {
     const owner = await person();
     const original = await page(owner, null, [{ content: 'first' }]);
     const other = await page(owner, original.id, [{ summary: 'Copy of version 1', content: 'other' }]);
-    await prisma.artifactVersion.update({ where: { id: other.rows[0] }, data: { publishedAt: new Date() } });
-    const seen = await wasShown(prisma, owner, original.id, 1);
-    expect(seen.unsureOf).toEqual([other.rows[0]]);
-    await lastLook(owner, files, other.id);
-    await prisma.artifact.delete({ where: { id: other.id } });
+    // The one that was seen, and the one that is being published
+    const [seenPage, published] = gone === 'the other page' ? [other, original] : [original, other];
+    await prisma.artifactVersion.update({ where: { id: seenPage.rows[0] }, data: { publishedAt: new Date() } });
+    const seen = await wasShown(prisma, owner, published.id, 1);
+    expect(seen.unsureOf).toEqual([seenPage.rows[0]]);
+    // Read again, and different: one of the two is deleted before the record is written
+    await remove(owner, gone === 'the other page' ? other.id : original.id);
 
     await prisma.$transaction((tx) => recordPublish(tx, {
-      userId: owner, requestId: 'late', artifactId: original.id, version: 1, trigger: 'person', action: 'publish', destination: 'link', previouslyPublished: seen.shown, unsureOf: seen.unsureOf, succeededAt: new Date(),
+      userId: owner, requestId: 'late', artifactId: published.id, version: 1, workId: published.rows[0], trigger: 'person', action: 'publish', destination: 'link', previouslyPublished: seen.shown, unsureOf: seen.unsureOf, succeededAt: new Date(),
     }));
     await reconcileWork(owner, files);
 
-    const [row] = await credit(owner);
-    expect(row).toMatchObject({ personal: true, dayEarned: true, waits: [] });
+    expect((await credit(owner))[0]).toMatchObject({ personal: true, dayEarned: true, waits: [] });
+  });
+
+  it('keeps waiting on work that a delete closed into a parent this version may still repeat', async () => {
+    const owner = await person();
+    const master = await page(owner, null, [{ content: 'first' }]);
+    const older = await page(owner, master.id, [{ summary: 'Copy of version 1', content: 'first' }]);
+    const newer = await page(owner, master.id, [{ summary: 'Copy of version 1', content: 'first' }]);
+    // Seen before the record existed: no receipt, only the date on the row
+    await prisma.artifactVersion.update({ where: { id: older.rows[0] }, data: { publishedAt: new Date() } });
+    const seen = await wasShown(prisma, owner, newer.id, 1);
+    await remove(owner, older.id, down());
+
+    await prisma.$transaction((tx) => recordPublish(tx, {
+      userId: owner, requestId: 'newer', artifactId: newer.id, version: 1, trigger: 'person', action: 'publish', destination: 'link', previouslyPublished: seen.shown, unsureOf: seen.unsureOf, succeededAt: new Date(),
+    }));
+    expect(await credit(owner)).toEqual([{ ...none, waits: [older.rows[0]] }]);
+    await reconcileWork(owner, files);
+
+    expect(await credit(owner)).toEqual([{ ...none, waits: [] }]);
   });
 
   it('closes only the comparisons that need the page being deleted', async () => {

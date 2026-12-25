@@ -5288,8 +5288,21 @@ model DailyPublisher {
   history  DailyPublication[]
   notes    DailyLearningNote[]
   pins     DailyProfilePin[]
+  ties     DailyWorkTie[]
 
   @@map("daily_publishers")
+}
+
+// Which work a deleted version was, so what was recorded or left waiting under its id still finds it (lib/daily-publishing)
+model DailyWorkTie {
+  userId    String         @map("user_id")
+  name      String
+  workId    String         @map("work_id")
+  publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, name])
+  @@index([userId, workId])
+  @@map("daily_work_ties")
 }
 
 // Receipt of a successful action. Deliberately no cascading FK to an artifact:
