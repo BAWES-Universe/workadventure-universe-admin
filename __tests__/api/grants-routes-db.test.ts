@@ -339,16 +339,22 @@ run('the grants routes, on the real books', () => {
     expect((await overview()).gifts[0]).toMatchObject({ ended: true });
   });
 
-  it('answers what a picked person asked for as soon as Instant Apps credit is given, and only that', async () => {
+  it('answers what a picked person asked for with the gift of Instant Apps credit, and only that, without writing the credit early', async () => {
     const [omar, noor] = [await person('Omar'), await person('Noor')];
     await askForMore(omar, new Date(), 'apps');
-    const give = (scope: string) => call(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar, noor] }, scope, amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } });
+    const give = (scope: string, grantKey: string = randomUUID()) => call(postGift, '/x', { method: 'POST', body: { grantKey, audience: { kind: 'people', userIds: [omar, noor] }, scope, amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } });
     expect((await give('computers')).status).toBe(201);
     expect(await openRequestFor(omar, 'apps')).not.toBeNull();
-    expect((await give('apps')).status).toBe(201);
+    const key = randomUUID();
+    expect((await give('apps', key)).status).toBe(201);
     expect(await openRequestFor(omar, 'apps')).toBeNull();
-    // Nobody else's credit is written early: it reaches them when they first use an App, as before
-    expect(await prisma.creditLot.count({ where: { subjectKey: { contains: noor } } })).toBe(0);
+    // It can still be taken back with "End it now", since nothing is written until it is needed
+    expect(await prisma.creditLot.count({ where: { subjectKey: { contains: omar } } })).toBe(0);
+    // The same save heard again never answers an ask made after it
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await askForMore(omar, new Date(), 'apps');
+    expect((await give('apps', key)).status).toBeLessThan(300);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
   });
 
   it('saves an exception for people you pick, one rule for each category, and ends it', async () => {

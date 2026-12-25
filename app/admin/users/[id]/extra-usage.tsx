@@ -237,7 +237,11 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
       <GiftSheet
         open={giving}
         person={person}
-        onClose={() => setGiving(false)}
+        // Read again on closing too: a save that got no answer may have been kept, and then the request is answered
+        onClose={() => {
+          setGiving(false);
+          load();
+        }}
         onSaved={() => {
           setGiving(false);
           load();

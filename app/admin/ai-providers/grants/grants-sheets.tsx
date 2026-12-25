@@ -361,7 +361,7 @@ export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; o
     setUntil(dateInput(inDays(30)));
     setSettlement('gift');
     setNote('');
-    pending.current = null;
+    // The key of a save that got no answer is kept: the same gift given again after reopening is still given once
   }, [open, person]);
 
   const zoneName = (() => {
@@ -407,7 +407,7 @@ export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; o
   const audienceTitle = audience.kind === 'all' ? 'All signed-in members' : audience.kind === 'new_from' ? 'New people from a date' : audience.kind === 'universe' ? `${audience.universe?.name ?? 'A universe'}’s members` : `${audience.people.length} ${audience.people.length === 1 ? 'person' : 'people'} you picked`;
 
   return (
-    <FormSheet open={open} onOpenChange={(next) => !next && onClose()} title={picking ? 'Give credit to…' : 'Give credit'} description={picking ? 'Who this gift is for. Being picked gives no rooms, apps or admin rights.' : 'A one-time extra with an end date. Paid by Universe.'}>
+    <FormSheet open={open} onOpenChange={(next) => !next && !saving && onClose()} title={picking ? 'Give credit to…' : 'Give credit'} description={picking ? 'Who this gift is for. Being picked gives no rooms, apps or admin rights.' : 'A one-time extra with an end date. Paid by Universe.'}>
       {picking ? (
         <div className="grid max-h-[70dvh] gap-5 overflow-y-auto">
           <RecipientPicker allow={['people', 'universe', 'all', 'new_from']} draft={audience} onChange={setAudience} />

@@ -3,7 +3,7 @@ import { getMeterSettings, saveMeterSettings, scheduleMemberAllowance } from '@/
 import { getServerLimits } from '@/lib/bot-limits';
 import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
-import { ensureIssuedFor } from '@/lib/credit-issue';
+import { answerRequests } from '@/lib/meter-requests';
 import {
   ClashRefused,
   endProgram,
@@ -526,20 +526,12 @@ export async function endException(id: string, issuer: Issuer, now: Date = new D
 }
 
 export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string }, issuer: Issuer, now: Date = new Date()): Promise<ProgramView> {
-  return createGift(await giftInput(request, now), issuer, now);
-}
-
-/**
- * Credit is otherwise written when the person next uses an App, and what they asked for would show as open until then: for the people picked
- * who asked, it is written now, which answers the ask. Never a reason for the gift itself to fail: it is issued on first use all the same.
- */
-export async function answerAppAsks(personIds: readonly string[]): Promise<void> {
-  try {
-    const asked = await prisma.meterRequest.findMany({ where: { personId: { in: [...personIds] }, what: 'apps', answeredAt: null }, select: { personId: true }, distinct: ['personId'] });
-    if (asked.length > 0) await ensureIssuedFor(asked.map((row) => row.personId));
-  } catch (error) {
-    console.error('[Grants] Could not answer what was asked for:', error instanceof Error ? error.message : 'unknown');
-  }
+  // A gift of Instant Apps credit to people picked answers what they asked for, as extra usage answers an ask for computer time: in the
+  // gift's own save, so both are kept or neither. The credit itself is written when first needed, so "End it now" can still take it back
+  const asked = request.audience.kind === 'people' && scopeCovers(request.scope).includes('instant_apps') ? [...request.audience.userIds].sort() : [];
+  return createGift(await giftInput(request, now), issuer, now, async (tx) => {
+    for (const personId of asked) await answerRequests(personId, `gift:${request.grantKey ?? 'unkeyed'}`, now, now, 'apps', tx);
+  });
 }
 
 /** "End it now" for a gift: stops it reaching anyone new. Only a gift can be ended here, never a default or an exception. */
