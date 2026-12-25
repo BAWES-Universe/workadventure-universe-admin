@@ -343,10 +343,22 @@ run('a Brick on its owner’s website, in a real database', () => {
         request('POST', '/api/bots/ai-usage', { botId: brickId, userId: sara.uuid, isGuest: false, channel: 'website', providerId: serverProviderId, tokensUsed, error, eventId: `web:${tag}-noted` }, { Authorization: `Bearer ${SERVICE_TOKEN}` }),
       );
     const before = await prisma.botsAiUsage.count({ where: { botId: brickId } });
+    // The books are written after the answer: wait for them to say this
+    const booked = async (tokensUsed: number) => {
+      for (let tries = 0; tries < 100; tries++) {
+        const event = await prisma.meterEvent.findUnique({ where: { eventId: `model:${brickId}:web:${tag}-noted` } });
+        if ((event?.detail as { tokensUsed?: number } | null | undefined)?.tokensUsed === tokensUsed) return event;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return null;
+    };
     expect((await send(0, true)).status).toBe(200);
+    expect(await booked(0)).not.toBeNull();
     expect((await send(9, false)).status).toBe(200);
+    expect((await booked(9))?.detail).toMatchObject({ error: false });
     // And never the other way round
     expect((await send(0, true)).status).toBe(200);
+    expect(await booked(9)).not.toBeNull();
     expect(await prisma.botsAiUsage.count({ where: { botId: brickId } })).toBe(before + 1);
     expect(await prisma.botsAiUsage.findFirst({ where: { botId: brickId }, orderBy: { id: 'desc' } })).toMatchObject({ tokensUsed: 9, error: false });
   });
