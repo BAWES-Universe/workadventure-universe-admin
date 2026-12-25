@@ -1,6 +1,6 @@
 import { brickApps } from '@/lib/instant/asker';
 import { prisma } from '@/lib/db';
-import { choicesForOwner, pickConnection, selectionForBrick } from '@/lib/app-selection';
+import { askWhich, choicesForOwner, pickConnection, selectionForBrick } from '@/lib/app-selection';
 import { PROVIDER_RETRY_MS, providerAlert, providerPause, reportProviderLimit, resumeProvider } from '@/lib/app-route-events';
 import { createComposioAdapter } from '@/lib/app-adapter/composio';
 
@@ -37,6 +37,7 @@ beforeEach(() => {
   own.connection.signInLostAt = new Date();
   quick.connection.signInLostAt = null;
   quick.policyRevision = 1;
+  quick.connection.providerAccountId = 'private-account';
   (prisma.$transaction as jest.Mock).mockImplementation((work) => work(prisma));
   (prisma.appSetting.findFirst as jest.Mock).mockImplementation(({ where }) => events.find((event) => event.key.startsWith(where.key.startsWith)) ?? null);
   (prisma.appSetting.create as jest.Mock).mockImplementation(({ data }) => events.unshift({ ...data, updatedAt: new Date() }));
@@ -65,7 +66,10 @@ it('holds a refusal, shows only safe recovery facts and waits for an explicit ow
   own.connection.signInLostAt = null;
   expect((await card()).choices.map((one) => one.selected)).toEqual([true, false]);
   expect((await choicesForOwner('other-brick', 'owner'))!.choices.map((one) => one.selected)).toEqual([false, true]);
+  // Changing what the Brick may do, or signing in again, keeps the pick. Another account behind it does not
   quick.policyRevision++;
+  expect((await card()).choices[0].issue).toBeNull();
+  quick.connection.providerAccountId = 'another-account';
   expect((await card()).choices[0].issue).toMatch(/changed/);
 });
 
@@ -158,4 +162,47 @@ it('keeps both accounts of the person’s own in use until they pick one', async
   expect((await card()).choices.map((one) => [one.selected, one.canChoose])).toEqual([[true, true], [true, true]]);
   expect(await pickConnection('owner', await choice('second'))).toBe(true);
   expect((await card()).choices.map((one) => one.selected)).toEqual([false, true]);
+});
+
+const tool = (heading: string) => ({ heading, suggestedHeading: null, setting: null });
+const ask = async (serverId = 'own') => askWhich((await selectionForBrick('brick', 'owner'))!, serverId);
+
+it('suggests the sign-in that can do more, says why, and stops asking once the owner picked', async () => {
+  own.connection.signInLostAt = null;
+  const writes = { ...own, makeSetting: 'rightAway', tools: [tool('looksUp'), tool('makesNew')] };
+  const reads = { ...quick, tools: [tool('looksUp')] };
+  (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([reads, writes]);
+  expect(await ask()).toMatchObject({ serverId: 'own', can: ['reads', 'adds'], why: 'othersOnlyRead', signIn: 'link' });
+  expect((await card()).choices.map((one) => [one.best, one.why, one.picked])).toEqual([[false, null, false], [true, 'othersOnlyRead', false]]);
+  expect(await pickConnection('owner', await choice('quick'))).toBe(true);
+  expect(await ask('quick')).toBeNull();
+  // Another account behind the picked one is asked about again
+  reads.connection.providerAccountId = 'another-account';
+  expect(await ask('quick')).toMatchObject({ serverId: 'own' });
+});
+
+it('suggests quick connect only when it can do more, and the own sign-in between equals or when nothing is known', async () => {
+  own.connection.signInLostAt = null;
+  quick.connection.providerAccountId = 'private-account';
+  const can = async (mine: string[], theirs: string[]) => {
+    (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([
+      { ...quick, makeSetting: 'rightAway', tools: theirs.map(tool) },
+      { ...own, makeSetting: 'rightAway', tools: mine.map(tool) },
+    ]);
+    return ask();
+  };
+  expect(await can(['looksUp'], ['looksUp', 'makesNew'])).toMatchObject({ serverId: 'quick', why: 'othersOnlyRead' });
+  expect(await can(['looksUp'], ['looksUp'])).toMatchObject({ serverId: 'own', why: 'own' });
+  expect(await can([], ['looksUp', 'makesNew'])).toMatchObject({ serverId: 'own', can: [], why: 'own' });
+  // What is switched off is not claimed
+  (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([{ ...quick, tools: [tool('looksUp')] }, { ...own, tools: [tool('looksUp'), tool('makesNew')] }]);
+  expect(await ask()).toMatchObject({ can: ['reads'], why: 'own' });
+});
+
+it('asks nothing when there is only one way, or two sign-ins of the person’s own', async () => {
+  own.connection.signInLostAt = null;
+  (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([own]);
+  expect(await ask()).toBeNull();
+  (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([own, grant('second')]);
+  expect(await ask()).toBeNull();
 });

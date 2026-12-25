@@ -25,7 +25,7 @@ import { GITHUB_ROW_KEY, GITHUB_SOURCE, revokeGitHub } from '@/lib/github/connec
 import { logoPath } from '@/lib/provider-apps/directory';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
-import { selectionForBrick, choicesPath } from '@/lib/app-selection';
+import { askWhich, selectionForBrick, choicesPath, type AppRouteAsk } from '@/lib/app-selection';
 
 /**
  * Apps a person connects once (game #2001, "Apps").
@@ -78,7 +78,7 @@ export function effectiveServer<T extends ServerRow>(row: T): T {
 }
 
 /** Why an app cannot be used for a request. The bot server only ever learns `allowed`, never what the app holds. */
-export type AppUseRefusal = 'gone' | 'off' | 'not_owner' | 'not_lent' | 'limit_reached' | 'incomplete' | 'not_shared' | 'busy' | 'already_asked' | 'paused';
+export type AppUseRefusal = 'gone' | 'off' | 'not_owner' | 'not_lent' | 'limit_reached' | 'incomplete' | 'not_shared' | 'busy' | 'already_asked' | 'paused' | 'choose';
 
 /** The four headings a bot's settings are kept under, and what a lend may narrow bots to. */
 export const HEADINGS = ['lookUp', 'make', 'change', 'deleteSend'] as const;
@@ -89,6 +89,8 @@ export interface AppUseVerdict {
   /** Present only when not allowed. */
   reason?: AppUseRefusal;
   hold?: { message: string; choices: string };
+  /** For `choose`: the owner has two ways into this App and has not picked one. */
+  choose?: AppRouteAsk;
   /** True when this is a person's connection (a grant); false for an app set up on a bot as before, which this does not decide. */
   viaConnection: boolean;
   /** True when the app was made through the ready-made adapter: its use is paid by the universe, not the person (the meter's payer). */
@@ -123,6 +125,8 @@ export const useCheckSchema = z
     /** Executions name their tool. Shared jobs also send the input names, never their values. */
     tool: z.string().trim().min(1).max(255).optional(),
     argumentNames: z.array(z.string().max(200)).max(100).optional(),
+    /** The bot server can put a card to the owner in this chat (their own Brick's direct messages). */
+    canAsk: z.boolean().optional(),
   })
   .strict();
 
@@ -196,6 +200,9 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     const hold = (reason: 'paused' | 'off', message: string): AppUseVerdict => ({
       ...refuse(reason), ...(input.forOwner ? { hold: { message, choices: choicesPath(botId) } } : {}),
     });
+    // Two ways into one App and no pick yet: the owner is asked in the chat before anything runs. Nothing is counted or sent
+    const ask = input.canAsk && input.tool && !input.forOwner && input.requesterKey && state ? askWhich(state, serverId) : null;
+    if (ask && (await findUserByIdentifier(input.requesterKey!))?.id === row.bot.ownerId) return { ...refuse('choose'), choose: ask };
     if (!grant?.selected) return hold('off', 'This connection is not selected. Check the route before continuing.');
     if (grant.failure === 'paused') {
       if (input.callId && await prisma.meterEvent.findUnique({ where: { eventId: `app:${botId}:${input.callId}` }, select: { id: true } })) return refuse('already_asked');

@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { connectedState, ownCopyWorks, rowSignedIn, sameApp } from '@/lib/app-same';
 import { appendEvent, lastEvent, providerPause, PROVIDER_PAUSE, routeStream } from '@/lib/app-route-events';
 
-type Grant = BotMcpServer & { connection: AppConnection | null };
+type Grant = BotMcpServer & { connection: AppConnection | null; tools?: { heading: string | null; suggestedHeading: string | null; setting: string | null }[] };
 type Db = Pick<Prisma.TransactionClient, 'appSetting' | 'bot' | 'botMcpServer' | 'appRoute'>;
 
 const preferences = z.object({
@@ -24,6 +24,20 @@ const words = {
 };
 const policy = (value: string) => value === 'rightAway' ? 'allowed' : value === 'asksFirst' ? 'ask first' : 'off';
 
+export type Ability = 'reads' | 'adds' | 'changes';
+const ABILITIES = [
+  ['looksUp', 'reads', 'lookUpSetting'],
+  ['makesNew', 'adds', 'makeSetting'],
+  ['changesThings', 'changes', 'changeSetting'],
+] as const;
+
+/** What this grant's own tools let the Brick do today. Empty while its tools have not been read: nothing is claimed about it. */
+function abilities(row: Grant): Ability[] {
+  return ABILITIES.filter(([heading, , setting]) =>
+    row.tools?.some((tool) => (tool.heading ?? tool.suggestedHeading) === heading && (tool.setting ?? row[setting]) !== 'off'),
+  ).map(([, ability]) => ability);
+}
+
 function candidate(row: Grant, paused: boolean) {
   const app = row.connection;
   const quick = app?.source === 'ready_made';
@@ -41,14 +55,19 @@ function candidate(row: Grant, paused: boolean) {
   const failure = quick && paused ? 'paused' : app?.signInLostAt || row.signInLostAt ? 'refused'
     : !ownCopyWorks(true, app, row) ? 'offline'
     : !(app ? connectedState(app).connected : rowSignedIn(row)) ? 'disconnected' : null;
+  const authType = app?.authType ?? row.authType;
   return {
     serverId: row.id, connectionId: row.connectionId, name, key: app?.providerToolkit ?? app?.catalogKey,
     serverUrl: app?.serverUrl ?? row.serverUrl, quick, access, account, payer, failure, verified,
     kind: !app ? 'Added on this Brick' : app.kind === 'direct' || app.connectKind === 'key' ? 'Personal key'
       : app.source === 'listed' ? 'Listed connection' : quick ? 'Quick connect' : 'Own connection',
     since: row.createdAt.toISOString(),
-    // A changed account, payer or grant cannot inherit a previous pick. No credentials are stored in the event.
-    binding: digest([row.id, row.connectionId, app?.providerAccountId, app?.source, app?.connectKind, app?.signInGeneration ?? row.signInGeneration, app?.keyVersion, app?.serverUrl ?? row.serverUrl, row.policyRevision, access, payer]),
+    can: abilities(row),
+    signIn: quick ? 'quick' as const : authType === 'oauth' ? 'signIn' as const : authType === 'none' ? 'link' as const : 'key' as const,
+    signedInAt: app?.reconnectedAt ?? app?.providerConfirmedAt ?? app?.createdAt ?? row.reconnectedAt ?? row.createdAt ?? null,
+    // Another account, address or payer cannot inherit a previous pick. Changing what the Brick may do, or signing in again to
+    // the same connection, leaves the pick as it is. No credentials are stored in the event.
+    binding: digest([row.id, row.connectionId, app?.providerAccountId, app?.source, app?.connectKind, app?.serverUrl ?? row.serverUrl, payer]),
   } as const;
 }
 
@@ -58,6 +77,17 @@ const matches = (a: AppHint, b: AppHint) => {
   if (a.quick && b.quick && a.key && b.key) return a.key === b.key;
   return sameApp(a, b) || sameApp(b, a) || (!!a.key && a.key === b.key);
 };
+
+/** The one to suggest: the one that can do more, and between equals the person's own sign-in. */
+function bestOf(group: Candidate[]) {
+  const known = group.every((one) => one.can.length > 0);
+  const best = [...group].sort((a, b) => (known ? b.can.length - a.can.length : 0) || Number(a.quick) - Number(b.quick))[0];
+  const others = group.filter((one) => one !== best);
+  const why = known && others.length > 0 && best.can.length > 1 && others.every((one) => one.can.join() === 'reads') ? 'othersOnlyRead' as const
+    : known && others.every((one) => best.can.length > one.can.length) ? 'canMore' as const
+    : !best.quick ? 'own' as const : 'quick' as const;
+  return { serverId: best.serverId, why };
+}
 
 /** Group possible alternatives first, then select without looking at health. Failure holds the step. */
 function resolve(candidates: Candidate[], saved: Preferences) {
@@ -92,8 +122,10 @@ function resolve(candidates: Candidate[], saved: Preferences) {
     // Until the owner picks, every connection of their own stays in use, as before: two accounts of one App are not one choice made for them
     const inUse = (one: Candidate) => one === selected || (!pick && !one.quick);
     const several = group.filter(inUse).length > 1;
+    const best = bestOf(group);
     return group.map((one) => ({
       ...one, members, selected: inUse(one), several, explicit: !!pick && one === selected,
+      picked: !!pick && !changed, best: one.serverId === best.serverId, why: best.why,
       account: saved.separate.some((marked) => marked.binding === one.binding && members.length === 1)
         ? 'Separate account, confirmed by you'
         : group.length > 1 && one.verified && group.every((other) => other.verified === one.verified)
@@ -113,7 +145,8 @@ async function snapshot(botId: string, ownerId: string | undefined, db: Db) {
   const [rows, event] = await Promise.all([
     db.botMcpServer.findMany({
       where: { botId, enabled: true, OR: [{ connectionId: null }, { connection: { ownerId: bot.ownerId } }] },
-      include: { connection: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      include: { connection: true, tools: { select: { heading: true, suggestedHeading: true, setting: true } } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     }),
     lastEvent(routeStream(botId, bot.ownerId), db),
   ]);
@@ -134,16 +167,39 @@ export function selectionForBrick(botId: string, ownerId?: string) {
 
 export const choicesPath = (botId: string) => '/apps/connections?botId=' + encodeURIComponent(botId);
 
+type Selection = NonNullable<Awaited<ReturnType<typeof selectionForBrick>>>;
+
+/**
+ * The question a Brick puts to its owner in their chat before it first uses an App they have two ways into (quick connect and
+ * their own): which one it suggests and why. Null once they picked, and whenever there is nothing to pick between.
+ */
+export function askWhich(state: Selection, serverId: string) {
+  const asked = state.routes.find((one) => one.serverId === serverId);
+  if (!asked || asked.picked) return null;
+  const group = state.routes.filter((one) => asked.members.includes(one.serverId));
+  if (!group.some((one) => one.quick) || !group.some((one) => !one.quick)) return null;
+  const best = group.find((one) => one.best);
+  if (!best || (best.failure && best.failure !== 'changed')) return null;
+  return {
+    appName: best.name, serverId: best.serverId, connectionId: best.connectionId, signIn: best.signIn,
+    signedInAt: best.signedInAt?.toISOString() ?? null, can: best.can, why: best.why,
+  };
+}
+
+export type AppRouteAsk = NonNullable<ReturnType<typeof askWhich>>;
+
 /** The only projection sent to the authenticated owner. Never return a provider id, address or header. */
 export async function choicesForOwner(botId: string, ownerId: string) {
   const state = await selectionForBrick(botId, ownerId);
   if (!state) return null;
   return {
     botId, name: state.name, revision: state.revision,
-    choices: state.routes.map(({ serverId, name, quick, selected, several, explicit, access, account, payer, failure, kind, since, canSeparate, offer, removeFromBrick }) => ({
+    choices: state.routes.map(({ serverId, connectionId, name, quick, selected, several, explicit, access, account, payer, failure, kind, since, canSeparate, offer, removeFromBrick, members, picked, best, why, can, signIn, signedInAt }) => ({
       kind, since, canSeparate, offer, removeFromBrick,
-      serverId, name, route: quick ? 'Quick connect' : 'Own connection', selected, access, account, payer,
+      serverId, connectionId, name, route: quick ? 'Quick connect' : 'Own connection', selected, access, account, payer,
       issue: failure ? words[failure] : null, canChoose: failure === 'changed' || ((!selected || !explicit && (quick || several)) && !failure),
+      // Choices of one App share a group: the game asks "which sign-in" only where a group has two
+      group: members[0], quick, picked, best, why: best ? why : null, can, signIn, signedInAt: signedInAt?.toISOString() ?? null,
     })),
   };
 }
