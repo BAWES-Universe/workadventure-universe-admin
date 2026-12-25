@@ -813,7 +813,7 @@ export async function earlierUnconfirmedStart(botId: string, personId: string, s
  */
 function unconfirmedStarts(botId: string, personId: string): Prisma.ComputerJobWhereInput {
   // Said as what DOES hold back: still on or finished, or anything that shows it ran
-  return { botId, personId, startAckedAt: null, OR: [{ status: { notIn: ['failed', 'stopped'] } }, { secondsRun: { gt: 0 } }, { stepDone: { gt: 0 } }, { firstTurnSentAt: { not: null } }, { turnSeenAt: { not: null } }] };
+  return { botId, personId, startAckedAt: null, OR: [{ status: { notIn: ['failed', 'stopped'] } }, { secondsRun: { gt: 0 } }, { secondsBilled: { gt: 0 } }, { stepDone: { gt: 0 } }, { firstTurnSentAt: { not: null } }, { turnSeenAt: { not: null } }] };
 }
 
 /**

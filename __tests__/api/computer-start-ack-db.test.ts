@@ -184,7 +184,8 @@ run('a start whose answer the game never confirmed, in a real database', () => {
   });
 
   it('a job that is over but did run still holds the next start back until it is told', async () => {
-    for (const ran of [{ secondsRun: 40 }, { stepDone: 1 }, { firstTurnSentAt: NOW }, { turnSeenAt: NOW }]) {
+    // (a pause moves the seconds run into the seconds billed)
+    for (const ran of [{ secondsRun: 40 }, { secondsBilled: 40 }, { stepDone: 1 }, { firstTurnSentAt: NOW }, { turnSeenAt: NOW }]) {
       const sara = await owner();
       const a = await start(sara, 'Visa form', keyOf());
       if (!a.ok) throw new Error('no');
