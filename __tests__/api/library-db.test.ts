@@ -46,7 +46,8 @@ import {
 import { clearTeamCopyReports, listLibraryTeams, reportTeamCopy } from '@/lib/library-game';
 import { POST as teamsRoute } from '@/app/api/library/teams/route';
 import { closePlatformReport, openPlatformReports } from '@/lib/library-platform-reports';
-import { GET as reportsRoute, PATCH as closeRoute } from '@/app/api/admin/library-reports/route';
+import { DELETE as putBackRoute, GET as reportsRoute, PATCH as closeRoute, POST as removeRoute } from '@/app/api/admin/library-reports/route';
+import { putBackForUniverse, removedByUniverse, removeForUniverse } from '@/lib/library-platform-removals';
 import { POST as reportRoute } from '@/app/api/library/items/[id]/report/route';
 import { servePassFile } from '@/lib/pass-files';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
@@ -2647,6 +2648,75 @@ run('the team Library (real database)', () => {
         expect((await listed.json()).reports.length).toBeGreaterThan(0);
         expect((await patch({ number: 2_000_000_000 })).status).toBe(404);
         expect((await patch({ number: 1, extra: true })).status).toBe(400);
+      } finally {
+        mockedSession.current = null;
+        process.env.SUPER_ADMINS = before;
+      }
+    });
+
+    test('a copy Universe removes stays removed until Universe puts it back', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      await reportTeamCopy(copy.id, personOf('member'));
+      const notices = () => prisma.userNotice.findMany({ where: { kind: 'library-removed', dedupeKey: { startsWith: `library-removed:${copy.id}:` } } });
+      const seen = async (who: string) => (await listTeamLibrary({ universeId: id, person: personOf(who), includeWithdrawn: true }, ctx())).items.find((row) => row.id === copy.id);
+
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here')).toBe(true);
+      expect(await removeForUniverse(copy.id, people.root.id, 'Again')).toBe(false);
+      // The owner and the person who added it, not the reporter and not an Editor
+      const told = await notices();
+      expect(told.map((row) => row.userId).sort()).toEqual([people.owner.id, people.maker.id].sort());
+      expect(told[0]).toMatchObject({ title: `Universe removed “${copy.title}”`, body: 'It was in the Team screens Library. Reason: Not allowed here', dismissedAt: null });
+      expect((await openPlatformReports()).reports.filter((row) => row.itemId === copy.id)).toEqual([]);
+      expect((await removedByUniverse()).removed).toContainEqual(expect.objectContaining({ itemId: copy.id, universe: 'Team screens', addedBy: 'maker', reason: 'Not allowed here' }));
+
+      expect(await seen('owner')).toMatchObject({ withdrawn: true, removedByUniverse: { reason: 'Not allowed here' } });
+      expect(await seen('maker')).toBeUndefined();
+      expect(await refused(openTeamCopy(copy.id, personOf('owner'), null, ctx()))).toBe('not_found');
+      expect(await refused(restoreTeamCopy(copy.id, personOf('owner'), ctx()))).toBe('removed_by_universe');
+      expect(await refused(deleteTeamCopy(copy.id, personOf('owner'), ctx()))).toBe('removed_by_universe');
+      expect(await refused(addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx()))).toBe('already_in_library');
+
+      expect(await putBackForUniverse(copy.id)).toBe(true);
+      expect(await putBackForUniverse(copy.id)).toBe(false);
+      expect(await seen('maker')).toMatchObject({ withdrawn: false });
+      expect((await seen('owner'))?.removedByUniverse).toBeUndefined();
+      expect((await notices()).every((row) => row.dismissedAt)).toBe(true);
+    });
+
+    test('a removal the universe made before Universe’s stays after Universe puts the copy back', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      await join('screens', 'admin', 'admin');
+      await withdrawTeamCopy(copy.id, personOf('owner'), ctx());
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here')).toBe(true);
+      // Admins are told too
+      expect((await prisma.userNotice.findMany({ where: { dedupeKey: { startsWith: `library-removed:${copy.id}:` } } })).map((row) => row.userId)).toContain(people.admin.id);
+      expect(await putBackForUniverse(copy.id)).toBe(true);
+      expect(await prisma.libraryItem.findUniqueOrThrow({ where: { id: copy.id } })).toMatchObject({ withdrawnById: people.owner.id, platformRemovedAt: null });
+      await restoreTeamCopy(copy.id, personOf('owner'), ctx());
+    });
+
+    test('only a super admin removes a copy or puts it back, and a reason is asked for', async () => {
+      const before = process.env.SUPER_ADMINS;
+      process.env.SUPER_ADMINS = `root-${tag}@example.test`;
+      const call = (route: typeof removeRoute, method: string, body: unknown, headers: Record<string, string> = {}) =>
+        route(new NextRequest('http://orbit.test/api/admin/library-reports', { method, body: JSON.stringify(body), headers }));
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      try {
+        mockedSession.current = { id: people.owner.id, email: `owner-${tag}@example.test` } as unknown as typeof mockedSession.current;
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: 'x' })).status).toBe(403);
+        expect((await call(putBackRoute, 'DELETE', { itemId: copy.id })).status).toBe(403);
+        mockedSession.current = { id: people.root.id, email: `root-${tag}@example.test` } as unknown as typeof mockedSession.current;
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: 'x' }, { 'sec-fetch-site': 'cross-site' })).status).toBe(403);
+        for (const reason of ['', '   ', 'x'.repeat(501)]) expect((await call(removeRoute, 'POST', { itemId: copy.id, reason })).status).toBe(400);
+        expect((await call(putBackRoute, 'DELETE', { itemId: copy.id })).status).toBe(404);
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: ' Not allowed here ' })).status).toBe(200);
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: 'x' })).status).toBe(404);
+        const listed = await (await reportsRoute(new NextRequest('http://orbit.test/api/admin/library-reports?removed=0'))).json();
+        expect(listed.removed.find((row: { itemId: string }) => row.itemId === copy.id)).toMatchObject({ reason: 'Not allowed here' });
+        expect((await call(putBackRoute, 'DELETE', { itemId: copy.id })).status).toBe(200);
       } finally {
         mockedSession.current = null;
         process.env.SUPER_ADMINS = before;

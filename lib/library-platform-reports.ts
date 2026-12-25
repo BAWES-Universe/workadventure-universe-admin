@@ -15,19 +15,20 @@ export async function openPlatformReports(before?: number) {
   const shown = rows.slice(0, PAGE);
   const [universes, items] = await Promise.all([
     prisma.universe.findMany({ where: { id: { in: shown.map((row) => row.universeId) } }, select: { id: true, name: true } }),
-    prisma.libraryItem.findMany({ where: { id: { in: shown.map((row) => row.itemId) } }, select: { id: true, title: true, addedByName: true, withdrawnAt: true } }),
+    prisma.libraryItem.findMany({ where: { id: { in: shown.map((row) => row.itemId) } }, select: { id: true, title: true, addedByName: true, withdrawnAt: true, platformRemovedAt: true } }),
   ]);
   return {
     reports: shown.map((row) => {
       const item = items.find((one) => one.id === row.itemId);
       return {
         number: row.number,
+        itemId: row.itemId,
         // As it was reported; the newer title beside it when it changed since
         title: row.title,
         nowTitle: item && item.title !== row.title ? item.title : null,
         universe: universes.find((one) => one.id === row.universeId)?.name ?? null,
         addedBy: item?.addedByName ?? null,
-        copy: !item ? ('deleted' as const) : item.withdrawnAt ? ('removed' as const) : ('there' as const),
+        copy: !item ? ('deleted' as const) : item.platformRemovedAt ? ('universe' as const) : item.withdrawnAt ? ('removed' as const) : ('there' as const),
         reporterId: row.reporterId,
         createdAt: row.createdAt,
       };

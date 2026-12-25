@@ -33,12 +33,41 @@ describe('Library reports', () => {
   });
 
   it('shows a report with its universe and reporter, and closes it by number', async () => {
-    mockFetch.mockResolvedValueOnce(ok({ reports: [row], next: null })).mockResolvedValueOnce(ok({ closed: true })).mockResolvedValueOnce(ok({ reports: [], next: null }));
+    mockFetch.mockResolvedValueOnce(ok({ reports: [row], next: null, removed: [], removedNext: null })).mockResolvedValueOnce(ok({ closed: true })).mockResolvedValueOnce(ok({ reports: [], next: null, removed: [], removedNext: null }));
     const { container } = render(<LibraryReportsPage />);
     await screen.findByText('Launch plan');
     for (const words of ['Falcon Studio', 'Sara', 'made-up-id', 'Deleted']) expect(container.textContent).toContain(words);
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     await screen.findByText('No reports waiting');
     await waitFor(() => expect(mockFetch).toHaveBeenNthCalledWith(2, url, { method: 'PATCH', body: JSON.stringify({ number: 8 }) }));
+  });
+
+  it('removes a copy only with a reason, keeps what was typed when it fails, and puts it back', async () => {
+    const there = { ...row, itemId: 'item-1', copy: 'there' };
+    const removed = { itemId: 'item-1', title: 'Launch plan', universe: 'Falcon Studio', addedBy: 'Sara', reason: 'Not allowed here', removedAt: '2026-12-25T09:00:00Z' };
+    mockFetch
+      .mockResolvedValueOnce(ok({ reports: [there], next: null, removed: [], removedNext: null }))
+      .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({}) })
+      .mockResolvedValueOnce(ok({ removed: true }))
+      .mockResolvedValueOnce(ok({ reports: [], next: null, removed: [removed], removedNext: null }))
+      .mockResolvedValueOnce(ok({ putBack: true }))
+      .mockResolvedValueOnce(ok({ reports: [], next: null, removed: [], removedNext: null }));
+    render(<LibraryReportsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove the copy' }));
+    const confirm = () => screen.getByRole('button', { name: 'Remove the copy' }) as HTMLButtonElement;
+    expect(confirm().disabled).toBe(true);
+    const reason = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.change(reason, { target: { value: ' Not allowed here ' } });
+    fireEvent.click(confirm());
+    expect((await screen.findByRole('alert')).textContent).toBe('That didn’t work. Try again.');
+    expect(reason.value).toBe(' Not allowed here ');
+    await waitFor(() => expect(confirm().disabled).toBe(false));
+    fireEvent.click(confirm());
+    await screen.findByText('Removed by Universe');
+    expect(mockFetch).toHaveBeenNthCalledWith(3, url, { method: 'POST', body: JSON.stringify({ itemId: 'item-1', reason: 'Not allowed here' }) });
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Put back' }));
+    await waitFor(() => expect(screen.queryByText('Removed by Universe')).toBeNull());
+    expect(mockFetch).toHaveBeenNthCalledWith(5, url, { method: 'DELETE', body: JSON.stringify({ itemId: 'item-1' }) });
   });
 });

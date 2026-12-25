@@ -374,6 +374,10 @@ model LibraryItem {
   // Access withdrawn (its own action, apart from taking it off a shelf): nobody opens it until it is restored
   withdrawnAt      DateTime? @map("withdrawn_at")
   withdrawnById    String?   @map("withdrawn_by_id")
+  // Removed by the Universe team (lib/library-platform-removals.ts): while set, the universe cannot put the copy back or delete it
+  platformRemovedAt     DateTime? @map("platform_removed_at")
+  platformRemovedById   String?   @map("platform_removed_by")
+  platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 

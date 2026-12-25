@@ -272,6 +272,10 @@ function requireManage(access: LibraryAccess): void {
   if (!access.manage) throw new ArtifactError('manage_required', 403, 'Only the owner and Administrators can withdraw, restore or delete a team copy.');
 }
 
+function removedByUniverse(): ArtifactError {
+  return new ArtifactError('removed_by_universe', 403, 'The Universe team removed this copy. Only they can put it back.');
+}
+
 type ItemRow = Prisma.LibraryItemGetPayload<{ include: { shelfItems: { select: { shelfId: true } } } }>;
 
 const ITEM_INCLUDE = { shelfItems: { select: { shelfId: true } } } as const;
@@ -299,6 +303,8 @@ export interface LibraryItemView {
   updatedAt: string;
   /** Only the owner and Administrators are ever shown a withdrawn item. */
   withdrawn: boolean;
+  /** The Universe team removed it: only they can put it back. */
+  removedByUniverse?: { reason: string };
   shelfIds: string[];
   /** The person looking added it themselves (they may update it). */
   mine?: boolean;
@@ -318,6 +324,7 @@ function viewOf(item: ItemRow): LibraryItemView {
     createdAt: item.createdAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
     withdrawn: item.withdrawnAt !== null,
+    ...(item.platformRemovedAt ? { removedByUniverse: { reason: item.platformRemovedReason ?? '' } } : {}),
     shelfIds: item.shelfItems.map((row) => row.shelfId),
   };
 }
@@ -916,10 +923,11 @@ export async function restoreTeamCopy(itemId: string, person: Person, ctx: Conte
   const { item, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
   const left = await prisma.$transaction(async (tx) => {
-    await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: { not: null } }, data: { withdrawnAt: null, withdrawnById: null } });
+    await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: { not: null }, platformRemovedAt: null }, data: { withdrawnAt: null, withdrawnById: null } });
     return tx.libraryItem.findUnique({ where: { id: item.id }, include: ITEM_INCLUDE });
   });
   if (!left) throw notFound();
+  if (left.platformRemovedAt) throw removedByUniverse();
   return { item: viewOf(left) };
 }
 
@@ -929,7 +937,9 @@ export async function deleteTeamCopy(itemId: string, person: Person, ctx: Contex
   requireManage(access);
   // The files are listed for removal by the database in the same statement that removes the versions (whichever versions exist at
   // that moment, however a race went), then the bucket is asked; a bucket that is down leaves them listed for the next pass
-  await prisma.libraryItem.deleteMany({ where: { id: item.id } });
+  // A copy Universe removed stays: deleting it and adding it again would undo the removal
+  const { count } = await prisma.libraryItem.deleteMany({ where: { id: item.id, platformRemovedAt: null } });
+  if (!count && (await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { id: true } }))) throw removedByUniverse();
   await retireLibraryFiles(ctx);
   return { deleted: true };
 }
