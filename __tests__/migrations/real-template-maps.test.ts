@@ -70,7 +70,11 @@ run('the template maps after the upgrade', () => {
       tagline: 'More space to build',
       preview_image_url: `${MAPS}templates/previews/empty-island-wide.jpg`,
     });
-    expect(await map('a')).toMatchObject({ name: 'Auditorium', tagline: 'Rows of seats and a stage' });
+    expect(await map('a')).toMatchObject({
+      name: 'Auditorium',
+      tagline: 'Rows of seats and a stage',
+      preview_image_url: `${MAPS}templates/previews/auditorium.jpg`,
+    });
     expect((await rows(`SELECT tagline FROM room_template_maps WHERE slug = 'tea-garden'`))[0].tagline).toBe('Tables by the water');
     // The four old entries on the outside map are one map under one name; a map an admin pointed elsewhere keeps its own.
     for (const id of ['w1', 's']) {
@@ -107,6 +111,6 @@ run('the template maps after the upgrade', () => {
 
   it('leaves a real map in another template as it was', async () => {
     expect(await listed('event')).toEqual(['auditorium']);
-    expect(await map('a')).toMatchObject({ is_active: true, map_url: `${MAPS}adventure.tmj`, preview_image_url: `${MAPS}adventure.png` });
+    expect(await map('a')).toMatchObject({ is_active: true, map_url: `${MAPS}adventure.tmj`, preview_image_url: `${MAPS}templates/previews/auditorium.jpg` });
   });
 });

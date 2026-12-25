@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useCallback, useContext } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import type { OrbitView } from '@/lib/orbit-bridge';
 import type { ResolvedRoute } from './config/routes';
@@ -27,6 +27,8 @@ export interface OrbitFrameState {
   closeOrbit: () => void;
   menuOpen: boolean;
   setMenuOpen: (open: boolean) => void;
+  /** A view inside a page (such as "Pick a map") takes Back for itself while it shows. */
+  setOwnBack?: (back: { label: string; go: () => void } | null) => void;
 }
 
 const OrbitFrameContext = createContext<OrbitFrameState | null>(null);
@@ -39,6 +41,24 @@ export function useOrbitFrame(): OrbitFrameState {
   const value = useContext(OrbitFrameContext);
   if (!value) throw new Error('useOrbitFrame must be used inside OrbitFrameProvider');
   return value;
+}
+
+/**
+ * While this component shows, the frame's Back says `label` and runs `go` instead of leaving the page. False outside
+ * the shell (a test), where the view draws its own button.
+ */
+export function useOwnBack(label: string, go: () => void): boolean {
+  const setOwnBack = useContext(OrbitFrameContext)?.setOwnBack;
+  const latest = useRef(go);
+  useEffect(() => {
+    latest.current = go;
+  });
+  useEffect(() => {
+    if (!setOwnBack) return;
+    setOwnBack({ label, go: () => latest.current() });
+    return () => setOwnBack(null);
+  }, [setOwnBack, label]);
+  return !!setOwnBack;
 }
 
 /**

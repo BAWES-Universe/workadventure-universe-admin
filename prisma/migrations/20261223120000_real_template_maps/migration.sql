@@ -6,7 +6,12 @@
 -- A short line under a map's picture on "Pick a map".
 ALTER TABLE "room_template_maps" ADD COLUMN IF NOT EXISTS "tagline" TEXT;
 
--- 1. The empty islands were shown with pictures of different places.
+-- 1. The empty islands and the auditorium were shown with pictures of different places.
+UPDATE "room_template_maps"
+SET "preview_image_url" = 'https://bawes-universe.github.io/universe-maps/templates/previews/auditorium.jpg', "updated_at" = now()
+WHERE "map_url" = 'https://bawes-universe.github.io/universe-maps/adventure.tmj'
+  AND "preview_image_url" = 'https://bawes-universe.github.io/universe-maps/adventure.png';
+
 UPDATE "room_template_maps"
 SET "preview_image_url" = 'https://bawes-universe.github.io/universe-maps/templates/previews/empty-island-wide.jpg', "updated_at" = now()
 WHERE "map_url" = 'https://bawes-universe.github.io/universe-maps/universe-empty-wide.tmj'

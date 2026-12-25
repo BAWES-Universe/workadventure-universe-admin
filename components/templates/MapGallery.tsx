@@ -10,6 +10,7 @@ import { ChevronLeft, Lock, Map as MapIcon, MonitorSmartphone, PersonStanding, R
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
+import { useOwnBack } from '@/app/admin/orbit-frame-context';
 import { LoadError, LoadingRows } from '@/app/admin/components/ds';
 import { cn } from '@/lib/utils';
 
@@ -141,6 +142,7 @@ export function MapGallery({
   const [category, setCategory] = useState('all');
   const [picked, setPicked] = useState<string | null>(null);
   const wide = useWide();
+  const inShell = useOwnBack('New room', onBack);
 
   const load = useCallback(async () => {
     setFailed(false);
@@ -182,10 +184,12 @@ export function MapGallery({
 
   return (
     <div className="space-y-5">
-      <Button type="button" variant="outline" className="h-11 gap-1 rounded-full pr-5" onClick={onBack}>
-        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-        New room
-      </Button>
+      {!inShell && (
+        <Button type="button" variant="outline" className="h-11 gap-1 rounded-full pr-5" onClick={onBack}>
+          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+          New room
+        </Button>
+      )}
 
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="grid gap-1">

@@ -1,0 +1,71 @@
+/**
+ * @jest-environment jsdom
+ */
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import PickableMapsPage from '@/app/admin/templates/maps/page';
+
+jest.mock('next/navigation', () => ({ useRouter: () => ({ push: jest.fn(), replace: jest.fn() }) }));
+const fetchMock = jest.fn();
+jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
+jest.mock('@/lib/map-picture', () => ({
+  ...jest.requireActual('@/lib/map-picture'),
+  readMap: jest.fn(async (url: string) => ({ images: [url.replace('.tmj', '.png')] })),
+  findMissing: jest.fn(async (urls: string[]) => urls.filter((url) => url.includes('broken'))),
+}));
+
+const row = (id: string, name: string, extra: object = {}) => ({
+  id,
+  name,
+  description: `${name} in full.`,
+  mapUrl: `https://x/${id}.tmj`,
+  previewImageUrl: null,
+  isActive: true,
+  createdAt: '2026-01-01T00:00:00Z',
+  template: { id: 't', name: 'T', category: { name: 'Learn' } },
+  _count: { rooms: 0 },
+  rooms: [],
+  ...extra,
+});
+const ring = { mapUrl: 'https://x/space.tmj', isActive: false };
+const room = { id: 'r1', name: 'Lobby', world: { name: 'HQ', universe: { name: 'BAWES' } } };
+const ROWS = [
+  row('olive', 'Olive Academy'),
+  row('broken', 'Old Draft'),
+  row('standard', 'Green ring in space', { ...ring, _count: { rooms: 1 }, rooms: [room] }),
+  row('lounge', 'Green ring in space', ring),
+];
+const ok = (body: unknown) => Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  fetchMock.mockImplementation((url: string) => {
+    if (url === '/api/auth/me') return ok({ user: { isSuperAdmin: true } });
+    if (url.startsWith('/api/admin/templates/maps?')) return ok({ maps: ROWS });
+    if (url === '/api/admin/templates') return ok({ templates: [] });
+    return ok({});
+  });
+});
+
+describe('Maps people can pick', () => {
+  it('lists each map once, says which do not load, and names the rooms on one', async () => {
+    render(<PickableMapsPage />);
+    expect(await screen.findByText('2 shown, 1 hidden. 1 does not load fully.')).toBeTruthy();
+    expect(screen.getByText('Does not load fully')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Green ring in space Used in 1 room/ }));
+    const look = screen.getAllByText('1 room uses it and keeps it')[0];
+    expect(look).toBeTruthy();
+    fireEvent.click(screen.getAllByRole('button', { name: 'See the rooms' })[0]);
+    expect(within(await screen.findByRole('dialog', { name: 'Rooms on Green ring in space' })).getByText('Lobby')).toBeTruthy();
+  });
+
+  it('hides a map with one tap, and shows a retired one again as a single entry', async () => {
+    render(<PickableMapsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Hide Olive Academy' }));
+    const puts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([url, init]) => [url, JSON.parse(init.body)]);
+    await waitFor(() => expect(puts()).toEqual([['/api/admin/templates/maps/olive', { isActive: false }]]));
+    fetchMock.mockClear();
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Show Green ring in space' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Show Green ring in space' }));
+    await waitFor(() => expect(puts()).toEqual([['/api/admin/templates/maps/standard', { isActive: true }]]));
+  });
+});

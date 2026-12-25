@@ -328,9 +328,10 @@ function ShellChrome({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [menuOpen, closeOrbit]);
 
+  const [ownBack, setOwnBack] = useState<{ label: string; go: () => void } | null>(null);
   const frame: OrbitFrameState = useMemo(
-    () => ({ inFrame, view, route, section, goBack, backLabel, replacePage, closeOrbit, menuOpen, setMenuOpen }),
-    [inFrame, view, route, section, goBack, backLabel, replacePage, closeOrbit, menuOpen],
+    () => ({ inFrame, view, route, section, goBack: ownBack?.go ?? goBack, backLabel: ownBack?.label ?? backLabel, replacePage, closeOrbit, menuOpen, setMenuOpen, setOwnBack }),
+    [inFrame, view, route, section, goBack, backLabel, ownBack, replacePage, closeOrbit, menuOpen],
   );
 
   return (
