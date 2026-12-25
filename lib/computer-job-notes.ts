@@ -4,6 +4,7 @@ import { computerView, providerFor, type ComputerView } from '@/lib/computer';
 import { ownersJob } from '@/lib/computer-job-access';
 import { checkFileByNumber, type FileRefusal } from '@/lib/computer-job-files';
 import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
+import { freeName } from '@/lib/computer-job-files';
 import { epochMatches, lockJob, SUPERSEDED, type EpochSaid } from '@/lib/computer-owner';
 import { isOver } from '@/lib/computer-values';
 import type { Prisma } from '@prisma/client';
@@ -156,8 +157,11 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
  */
 async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { id: string; name: string; bytes: number }): Promise<void> {
   const given = await tx.computerJobInput.findUnique({ where: { jobId_botFileId: { jobId, botFileId: file.id } }, select: { id: true, state: true, copiedAt: true } });
-  if (!given) await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes, added: true } });
-  else if ((given.state === 'failed' && given.copiedAt === null) || given.state === 'removed') await tx.computerJobInput.update({ where: { id: given.id }, data: { state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true } });
+  if (!given) {
+    // Its name on the job is its name on the computer, chosen now, with the job held: two files of one name never write over each other, and a path is always rebuilt from the name alone (an older server does the same)
+    const others = await tx.computerJobInput.findMany({ where: { jobId }, select: { name: true } });
+    await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name: freeName(file.name.slice(0, 255), others.map((one) => one.name)), bytes: file.bytes, added: true } });
+  } else if ((given.state === 'failed' && given.copiedAt === null) || given.state === 'removed') await tx.computerJobInput.update({ where: { id: given.id }, data: { state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true } });
 }
 
 /** Cancels exactly one turn of the agent on a Brick's machine. Best effort: a turn already over, or a machine that does not answer, is not an error. Never throws. */

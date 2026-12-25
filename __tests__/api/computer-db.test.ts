@@ -1597,6 +1597,22 @@ run('a Brick’s computer, in a real database', () => {
       await finishJob(second.job.id, 'done', minutes(4));
       expect(provider.commands.filter((entry) => entry.command === 'universe-clean')).toHaveLength(1);
     });
+
+    it('a cleanup that was taken over writes no file list over what the newer one saved', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!first.ok) throw new Error('no');
+      const newer = { at: minutes(2).toISOString(), files: [] };
+      provider.execAnswer = async (command: string) => {
+        if (command !== FILES_LIST_COMMAND) return {};
+        // this list is slow to come back: meanwhile another cleanup took the claim and saved its own
+        await prisma.brickComputer.updateMany({ where: { botId: sara.brickId }, data: { cleanClaimedAt: minutes(2), filesList: newer } });
+        return { stdout: '3\t1794679000\told.txt\n' };
+      };
+      await finishJob(first.job.id, 'done', minutes(1));
+      expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).filesList).toEqual(newer);
+    });
   });
 
   describe('handing over', () => {

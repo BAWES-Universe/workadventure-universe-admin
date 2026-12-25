@@ -4681,8 +4681,6 @@ model ComputerJobInput {
   copiedAt   DateTime? @map("copied_at")
   // Given to the job after it was made (with what the person told it): a copy of it that fails is told to the job, which goes on, where a failed copy of a file it was started with ends it
   added      Boolean   @default(false)
-  // The name it is copied under on the computer, chosen when its copy is first claimed and never changed
-  copyName   String?   @map("copy_name") @db.VarChar(300)
 
   job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
 

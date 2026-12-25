@@ -42,7 +42,7 @@ import { reconcileComputers } from '@/lib/computer-reconcile';
 import { bringBackFromCold, coldStep, consumePendingProof, dropColdCopiesIfNewer } from '@/lib/computer-cold';
 import { holdCopiesSkippedBy } from '@/lib/computer-archives';
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
-import { removeCommand } from '@/lib/computer-job-files';
+import { freeName, removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
@@ -1470,6 +1470,10 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   // was removed or is no longer theirs is left out and Brick is told, never a reason to refuse the retry. A file named for this start is not doubled
   const earlierFiles = link ? (await prisma.computerJobInput.findMany({ where: { jobId: link.continuesJobId }, select: { botFileId: true, name: true, bytes: true }, orderBy: { createdAt: 'asc' } })).filter((one) => !files?.some((file) => file.id === one.botFileId)) : [];
   const inputs = [...(files ?? []).map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })), ...earlierFiles.map((one) => ({ botFileId: one.botFileId, name: one.name, bytes: one.bytes, added: true }))];
+  // A file's name on the job is its name on the computer: two of one name are told apart here (see `freeName`)
+  inputs.forEach((one, at) => {
+    one.name = freeName(one.name, inputs.slice(0, at).map((before) => before.name));
+  });
   let created;
   try {
     const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(inputs.length ? { inputs: { create: inputs } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
@@ -3146,7 +3150,8 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
       const listed = await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
       if (listed.exitCode === 0 && !listed.truncated) {
         taken = parseFilesList(listed.stdout, new Date());
-        await prisma.brickComputer.updateMany({ where: { botId, providerRef: row.providerRef }, data: { filesList: taken as unknown as Prisma.InputJsonValue } });
+        // Only the cleanup that still holds its claim writes the list: one slow enough to be taken over never puts an older list over a newer one
+        await prisma.brickComputer.updateMany({ where: { botId, providerRef: row.providerRef, cleanClaimedAt: claimedAt }, data: { filesList: taken as unknown as Prisma.InputJsonValue } });
       }
     } catch (error) {
       console.error('[Computer] Could not list the files after a job:', error instanceof Error ? error.message : 'unknown');

@@ -144,8 +144,8 @@ export function inputNameOf(name: string): string {
 
 /**
  * The name one more of a job's files is copied under, given the names its other files were copied under. Two files that would take one name on disk (two uploads called `song.mp3`, or `a:b.txt` and `a?b.txt`)
- * never write over each other: the later one is numbered. It is chosen when the file's copy is first claimed and kept on its row (`copyName`), so no file given later can move it. What it answers goes to
- * `copyCommand` and `copiedPath`, which both make it safe (`inputNameOf`).
+ * never write over each other: the later one is numbered. It is chosen when the file is put on the job and is the row's own `name`, so no file given later can move it and the path is rebuilt from the name alone.
+ * `copyCommand` and `copiedPath` both make it safe (`inputNameOf`).
  */
 export function freeName(name: string, taken: readonly string[]): string {
   const held = new Set(taken.map(inputNameOf));

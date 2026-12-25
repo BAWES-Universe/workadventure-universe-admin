@@ -106,6 +106,11 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
     // A job that had run before and is between two stretches is not one that never ran
     await prisma.computerJob.update({ where: { id: row.id }, data: { stretchStarted: null, secondsRun: 30 } });
     expect((await look(khalid)).jobs.live[0]).not.toHaveProperty('starting');
+    // A pause or a resume sets the seconds back: what was billed, or a turn seen, still says it ran
+    await prisma.computerJob.update({ where: { id: row.id }, data: { secondsRun: 0, secondsBilled: 30 } });
+    expect((await look(khalid)).jobs.live[0]).not.toHaveProperty('starting');
+    await prisma.computerJob.update({ where: { id: row.id }, data: { secondsBilled: 0, turnSeenAt: minutes(-1) } });
+    expect((await look(khalid)).jobs.live[0]).not.toHaveProperty('starting');
   });
 
   it('a job waiting for the person says what for, and who has the screen', async () => {
@@ -226,13 +231,16 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
     await input('f-b', 'art.png', 'pending');
     await input('f-c', 'clip.mp4', 'copying');
     await input('f-d', 'big.zip', 'failed');
+    // taken off with the job's folder: the computer does not have it, and it is still named
+    await input('f-e', 'old.txt', 'removed');
     const { jobs } = await look(khalid);
-    expect(jobs.live[0].brought).toHaveLength(4);
+    expect(jobs.live[0].brought).toHaveLength(5);
     expect(jobs.live[0].brought).toEqual(expect.arrayContaining([
       { name: 'song.mp3', state: 'there' },
       { name: 'art.png', state: 'copying' },
       { name: 'clip.mp4', state: 'copying' },
       { name: 'big.zip', state: 'failed' },
+      { name: 'old.txt', state: 'failed' },
     ]));
   });
 

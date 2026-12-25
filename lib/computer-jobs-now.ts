@@ -82,7 +82,7 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       prisma.computerJob.findMany({
         where: { botId, personId, status: { in: LIVE } },
         orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
-        select: { id: true, continues: PREVIOUS_ATTEMPT, title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true, stretchStarted: true, secondsRun: true, inputs: { where: { state: { in: ['pending', 'copying', 'copied', 'failed'] } }, select: { name: true, state: true }, orderBy: { createdAt: 'asc' } } },
+        select: { id: true, continues: PREVIOUS_ATTEMPT, title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true, stretchStarted: true, secondsRun: true, secondsBilled: true, turnSeenAt: true, inputs: { select: { name: true, state: true }, orderBy: { createdAt: 'asc' } } },
       }),
       prisma.computerJob.findMany({
         where: { botId, personId, status: { in: ['done', 'failed', 'stopped'] }, endedAt: { gte: new Date(now.getTime() - JOBS_NOW_ENDED_WITHIN_MS) } },
@@ -130,8 +130,8 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       stepLabel: cleanStepLabel(row.stepLabel),
       askedAt: row.createdAt,
       startedAt: row.startedAt,
-      // A job is put on the computer as `running` before the computer is up, and its stretch starts only once it is (`markReady`)
-      ...(row.status === 'running' && row.control !== 'person' && !row.stretchStarted && row.secondsRun === 0 && row.stepDone === 0 ? { starting: true as const } : {}),
+      // A job is put on the computer as `running` before the computer is up, and its stretch starts only once it is (`markReady`). A pause or a resume sets the stretch and its seconds back, never what was billed or a turn seen
+      ...(row.status === 'running' && row.control !== 'person' && !row.stretchStarted && row.secondsRun === 0 && row.stepDone === 0 && row.secondsBilled === 0 && !row.turnSeenAt ? { starting: true as const } : {}),
       brought: row.inputs.flatMap((one) => {
         const name = fileNameOf(one.name);
         // `removed` on a job still going: taken off with the job's folder, so its computer does not have it
