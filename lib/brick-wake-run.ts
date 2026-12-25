@@ -113,30 +113,30 @@ export async function claimAppUsePauses(now: Date, retryMs: number, limit: numbe
     SELECT DISTINCT i."owner_id" FROM "brick_wakes" w
     JOIN "brick_items" i ON i."id" = w."item_id"
     JOIN "bots" b ON b."id" = i."bot_id"
-    WHERE w."no_room_since" IS NOT NULL AND w."no_room_told_at" IS NULL AND i."state" = 'on'
-      AND (w."no_room_notice_at" IS NULL OR w."no_room_notice_at" <= ${retryBefore})
+    WHERE w."no_room_since" IS NOT NULL AND i."state" = 'on'
       AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
-      AND NOT EXISTS (SELECT 1 FROM "brick_wakes" t JOIN "brick_items" ti ON ti."id" = t."item_id"
-        WHERE ti."owner_id" = i."owner_id" AND ti."state" = 'on' AND t."no_room_since" IS NOT NULL
-          AND (t."no_room_told_at" >= ${month.start} OR t."no_room_notice_at" > ${retryBefore}))
+      AND NOT EXISTS (SELECT 1 FROM "brick_wake_pauses" p WHERE p."owner_id" = i."owner_id"
+        AND p."month_start" >= ${month.start} AND (p."told_at" IS NOT NULL OR p."notice_at" > ${retryBefore}))
     LIMIT ${limit}`);
   const notices: AppUsePause[] = [];
   for (const { owner_id: ownerId } of owed) {
     try {
       const notice = await prisma.$transaction(async (tx) => {
         const rows = await tx.brickWake.findMany({
-          where: { noRoomSince: { not: null }, noRoomToldAt: null, item: { ownerId, state: 'on', bot: { enabled: true, deletedAt: null, roomId: null, ownerId } } },
-          orderBy: { noRoomSince: 'asc' },
+          where: { noRoomSince: { not: null }, item: { ownerId, state: 'on', bot: { enabled: true, deletedAt: null, roomId: null, ownerId } } },
+          // The same first watch whoever asks, so a line handed out twice is the same line to the chat server
+          orderBy: { itemId: 'asc' },
           include: { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } },
         });
         const first = rows[0];
         if (!first) return null;
         // Claimed by the write itself: another server asking at the same moment changes nothing and says nothing
-        const { count } = await tx.brickWake.updateMany({
-          where: { itemId: first.itemId, noRoomToldAt: null, OR: [{ noRoomNoticeAt: null }, { noRoomNoticeAt: { lte: retryBefore } }] },
-          data: { noRoomNoticeAt: now },
-        });
-        if (count !== 1) return null;
+        const claimed = await tx.$queryRaw<{ owner_id: string }[]>(Prisma.sql`
+          INSERT INTO "brick_wake_pauses" AS p ("owner_id", "month_start", "notice_at") VALUES (${ownerId}, ${month.start}, ${now})
+          ON CONFLICT ("owner_id") DO UPDATE SET "month_start" = EXCLUDED."month_start", "notice_at" = EXCLUDED."notice_at", "told_at" = NULL
+            WHERE p."month_start" < EXCLUDED."month_start" OR (p."told_at" IS NULL AND p."notice_at" <= ${retryBefore})
+          RETURNING "owner_id"`);
+        if (!claimed.length) return null;
         return {
           itemId: first.itemId,
           brickId: first.item.botId,
@@ -156,10 +156,10 @@ export async function claimAppUsePauses(now: Date, retryMs: number, limit: numbe
   return notices;
 }
 
-/** The line was said: every watch of that owner that waits for App use counts as told. False when this was no such line. */
+/** The line was said, so that owner is told for this month. False when this was no such line. */
 export async function markAppUsePauseTold(itemId: string, since: Date): Promise<boolean> {
   const wake = await prisma.brickWake.findFirst({ where: { itemId, noRoomSince: since }, select: { item: { select: { ownerId: true } } } });
   if (!wake) return false;
-  await prisma.brickWake.updateMany({ where: { noRoomSince: { not: null }, noRoomToldAt: null, item: { ownerId: wake.item.ownerId } }, data: { noRoomToldAt: new Date() } });
+  await prisma.brickWakePause.updateMany({ where: { ownerId: wake.item.ownerId, toldAt: null }, data: { toldAt: new Date() } });
   return true;
 }

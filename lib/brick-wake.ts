@@ -11,8 +11,8 @@ import { appEventsUrl, ensureEventAddress } from '@/lib/app-events/secret';
 import { capExemptConnection, resolveOnApp } from '@/lib/provider-apps/resolve';
 import { appUseHasRoom, appUseStoppedBy } from '@/lib/app-use-cap';
 import { TRIGGER_EVENT_MICROS } from '@/lib/composio-rates';
-import { firstDue, isTimeZone, ownZone, readCadence, repeatMinutes } from '@/lib/brick-item-time';
-import { viewOf, type ItemView } from '@/lib/brick-items';
+import { firstDue, isTimeZone, ownZone, readCadence, repeatMinutes, type Cadence } from '@/lib/brick-item-time';
+import { viewOf, type ItemView, changeItem } from '@/lib/brick-items';
 
 /**
  * An App can wake your Brick (approved item 44).
@@ -168,7 +168,10 @@ export const wakeChangeSchema = z.object({ maxPerDay }).strict();
 
 const tryAgain: WakeRefused = { ok: false, status: 502, code: 'try_again', error: 'That App could not be set up just now. Nothing was changed.' };
 
-/** "Keep watch": makes the watch and, for an App that tells at once, its subscription. Asked twice, it is the same watch. */
+/**
+ * "Keep watch": makes the watch and, for an App that tells at once, its subscription. Asked twice, it is the same watch, and
+ * what is said the second time holds: the most a day or the time, and a watch switched off is switched on.
+ */
 export async function createWake(ownerId: string, botId: string, input: NewWakeInput, now: Date = new Date()): Promise<{ ok: true; item: ItemView } | WakeRefused> {
   const bot = await ownBrick(ownerId, botId);
   if (!bot) return { ok: false, status: 404, error: 'Brick not found' };
@@ -234,6 +237,11 @@ export async function createWake(ownerId: string, botId: string, input: NewWakeI
   });
   if (!made.ok) return made;
 
+  if (!made.fresh) {
+    const refused = await askedAgain(ownerId, botId, made.id, input, atOnce ? null : cadence!, timeZone, now);
+    if (refused) return refused;
+  }
+
   if (atOnce) {
     const state = await reconcileWake(made.id, now);
     // Nothing is left behind that would look as if it were watching
@@ -246,6 +254,26 @@ export async function createWake(ownerId: string, botId: string, input: NewWakeI
   }
   const row = await prisma.brickItem.findUniqueOrThrow({ where: { id: made.id }, include: { wake: true } });
   return { ok: true, item: viewOf(row) };
+}
+
+/** The same watch asked for again: what the person says now replaces what they said before. */
+async function askedAgain(ownerId: string, botId: string, itemId: string, input: NewWakeInput, cadence: Cadence | null, timeZone: string, now: Date): Promise<WakeRefused | null> {
+  const owner = await prisma.user.findUniqueOrThrow({ where: { id: ownerId }, select: { uuid: true } });
+  if (input.title || input.does) await prisma.brickWake.update({ where: { itemId }, data: { ...(input.title ? { title: input.title } : {}), ...(input.does ? { does: input.does } : {}) } });
+  if (cadence) {
+    const changed = await changeItem(botId, itemId, { userId: owner.uuid, action: 'change', change: { cadence, timeZone } }, now);
+    if (!changed.ok) return tryAgain;
+  }
+  const item = await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId }, select: { state: true, pausedBy: true } });
+  if (item.state === 'paused' && item.pausedBy === 'owner') {
+    const resumed = await changeItem(botId, itemId, { userId: owner.uuid, action: 'resume' }, now);
+    if (!resumed.ok) return tryAgain;
+  }
+  if (input.maxPerDay) {
+    const set = await setWakeMax(ownerId, botId, itemId, input.maxPerDay, now);
+    if (!set.ok && set.status !== 404) return set;
+  }
+  return null;
 }
 
 /** The owner changes the most times a day. Raising it past what was used ends the rest at once. */
@@ -438,7 +466,11 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
       const stopped = await appUseStoppedBy(item.ownerId, TRIGGER_EVENT_MICROS, now).catch(() => null);
       if (stopped === 'month' || stopped === 'person') await prisma.brickWake.update({ where: { itemId }, data: { noRoomSince: now } });
     }
-  } else if (wake.noRoomSince) await prisma.brickWake.update({ where: { itemId }, data: { noRoomSince: null, noRoomNoticeAt: null, noRoomToldAt: null } });
+  } else if (able) {
+    // Room again, so the next time it is used up is said anew. A watch that was only switched off forgets nothing
+    if (wake.noRoomSince) await prisma.brickWake.update({ where: { itemId }, data: { noRoomSince: null } });
+    if (!capExemptConnection(grant.connection!.connectKind)) await prisma.brickWakePause.deleteMany({ where: { ownerId: item.ownerId } });
+  }
 
   let arrivedAt = wake.arrivedAt;
   if (able) {

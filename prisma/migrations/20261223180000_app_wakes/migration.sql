@@ -1,4 +1,4 @@
--- An App can wake a Brick (approved item 44). Additive only: four new tables and one new nullable column; nothing existing changes.
+-- An App can wake a Brick (approved item 44). Additive only: five new tables and one new nullable column; nothing existing changes.
 -- A lock it cannot get in time fails the migration rather than holding every write behind it. The new table and its foreign
 -- key on brick_items come before the column on brick_item_runs: items before their runs, the order the app takes them.
 SET lock_timeout = '5s';
@@ -14,8 +14,6 @@ CREATE TABLE "brick_wakes" (
     "does" VARCHAR(160),
     "logo" VARCHAR(255),
     "no_room_since" TIMESTAMP(3),
-    "no_room_notice_at" TIMESTAMP(3),
-    "no_room_told_at" TIMESTAMP(3),
     "trigger_id" VARCHAR(255),
     "account_id" VARCHAR(255),
     "ending" BOOLEAN NOT NULL DEFAULT false,
@@ -65,6 +63,19 @@ CREATE TABLE "app_trigger_removals" (
 
     CONSTRAINT "app_trigger_removals_pkey" PRIMARY KEY ("trigger_id")
 );
+
+-- The one line a month that says App use is used up and watches stopped hearing: one for each owner, whatever becomes of the
+-- watches meanwhile
+CREATE TABLE "brick_wake_pauses" (
+    "owner_id" TEXT NOT NULL,
+    "month_start" TIMESTAMP(3) NOT NULL,
+    "notice_at" TIMESTAMP(3) NOT NULL,
+    "told_at" TIMESTAMP(3),
+
+    CONSTRAINT "brick_wake_pauses_pkey" PRIMARY KEY ("owner_id")
+);
+
+ALTER TABLE "brick_wake_pauses" ADD CONSTRAINT "brick_wake_pauses_owner_id_fkey" FOREIGN KEY ("owner_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 ALTER TABLE "brick_item_runs" ADD COLUMN "wake" JSONB;
 

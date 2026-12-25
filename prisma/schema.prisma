@@ -9,6 +9,7 @@ datasource db {
 // Users
 model User {
   id           String   @id @default(uuid())
+  brickWakePause BrickWakePause?
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
   email        String?  @unique
@@ -1457,10 +1458,8 @@ model BrickWake {
   title     String? @db.VarChar(80)
   does      String? @db.VarChar(160)
   logo      String? @db.VarChar(255)
-  /// Since when App use has been used up for this watch, and whether its owner was told (one line a period).
-  noRoomSince    DateTime? @map("no_room_since")
-  noRoomNoticeAt DateTime? @map("no_room_notice_at")
-  noRoomToldAt   DateTime? @map("no_room_told_at")
+  // Since when App use has been used up for this watch; cleared when there is room again
+  noRoomSince DateTime? @map("no_room_since")
   // The provider's id for the subscription (shared by every watch of one account on one event) and the account it was made
   // on; empty while nothing can wake it
   triggerId    String?   @map("trigger_id") @db.VarChar(255)
@@ -1486,6 +1485,19 @@ model BrickWake {
   @@index([serverId])
   @@index([triggerId])
   @@map("brick_wakes")
+}
+
+// The one line a month that says App use is used up and watches stopped hearing (one for each owner). Room again removes
+// it, so the next time it is used up is said anew
+model BrickWakePause {
+  ownerId    String    @id @map("owner_id")
+  monthStart DateTime  @map("month_start")
+  noticeAt   DateTime  @map("notice_at")
+  toldAt     DateTime? @map("told_at")
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@map("brick_wake_pauses")
 }
 
 // Every App event taken, by the sender's own message id, so one sent twice does nothing. Kept a day: an older copy is

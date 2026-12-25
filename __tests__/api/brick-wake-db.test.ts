@@ -224,7 +224,7 @@ run('an App wakes a Brick, in a real database', () => {
     ]);
 
     // Someone else's Brick is not there to them
-    const omar = await person('omar');
+    const omar = await person('omar-again');
     mockUser.current = { id: omar.id };
     expect((await listWake(json(`/api/bricks/${sara.brickId}/wake`, 'GET'), params({ id: sara.brickId }))).status).toBe(404);
     expect((await watch({ ...sara, id: omar.id })).status).toBe(404);
@@ -942,9 +942,20 @@ run('an App wakes a Brick, in a real database', () => {
     }
   });
 
+  it('takes what is said the second time a watch is asked for: the most a day, and on again', async () => {
+    const omar = await person('ask-twice');
+    const itemId = (await watch(omar, { maxPerDay: 20 })).body.item.id;
+    const item = await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } });
+    expect((await changeItem(item.botId, itemId, { userId: omar.uuid, action: 'pause' })).ok).toBe(true);
+    const again = await watch(omar, { maxPerDay: 3 });
+    expect(again.body.item).toMatchObject({ id: itemId, state: 'on', wake: { maxPerDay: 3 } });
+    expect(await prisma.brickItem.count({ where: { ownerId: omar.id } })).toBe(1);
+    await prisma.brickItem.deleteMany({ where: { ownerId: omar.id } });
+  });
+
   it('tells the owner once when App use is used up, naming what waits and when it returns', async () => {
     const nora = await person('nora');
-    const first = (await watch(nora)).body.item.id;
+    await watch(nora);
     await watch(nora, { words: 'Another job.' });
     const boss = await prisma.user.findUniqueOrThrow({ where: { uuid: `boss-${tag}` } });
     const limit = (micros: number) => saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: micros }, boss.id);
@@ -963,11 +974,23 @@ run('an App wakes a Brick, in a real database', () => {
     expect(await lines(later1)).toHaveLength(1);
     expect(await markHeldTold(line.itemId, line.waitId)).toEqual({ ok: true, told: true });
     expect(await lines(new Date(later1.getTime() + 24 * 60 * MIN))).toEqual([]);
+    // Switched off and on again, or one disconnected: nothing is said a second time
+    const [a, b] = await prisma.brickItem.findMany({ where: { ownerId: nora.id }, orderBy: { id: 'asc' } });
+    for (const action of ['pause', 'resume'] as const) {
+      for (const item of [a, b]) {
+        expect((await changeItem(item.botId, item.id, { userId: nora.uuid, action })).ok).toBe(true);
+        await reconcileWake(item.id);
+      }
+    }
+    expect(await lines(new Date(later1.getTime() + 48 * 60 * MIN))).toEqual([]);
+    expect((await changeItem(a.botId, a.id, { userId: nora.uuid, action: 'delete' })).ok).toBe(true);
+    expect(await lines(new Date(later1.getTime() + 72 * 60 * MIN))).toEqual([]);
 
     // Room again forgets it, so the next time it is used up is told of anew
     await limit(1_000_000_000);
-    await reconcileWake(first);
-    expect((await itemOf(first)).wake!.noRoomSince).toBeNull();
+    await reconcileWake(b.id);
+    expect((await itemOf(b.id)).wake!.noRoomSince).toBeNull();
+    expect(await prisma.brickWakePause.count({ where: { ownerId: nora.id } })).toBe(0);
     await prisma.brickItem.deleteMany({ where: { ownerId: nora.id } });
   });
 
