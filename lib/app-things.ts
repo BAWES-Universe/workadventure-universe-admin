@@ -47,7 +47,7 @@ export async function thingsForOwnApp(connectionId: string, ownerId: string): Pr
         if (outcome.status === 'reconnect_required') return none;
         if (outcome.authConfig) authConfig = outcome.authConfig;
       }
-      const listed = await testMcpConnection({ serverUrl: connection.serverUrl, authType: connection.authType, authConfig, headers: connection.headers as Record<string, string> | null });
+      const listed = await testMcpConnection({ addressTarget: { connectionId: connection.id }, serverUrl: connection.serverUrl, authType: connection.authType, authConfig, headers: connection.headers as Record<string, string> | null });
       toolNames = listed.toolNames;
       incomplete = !!listed.incomplete;
     }

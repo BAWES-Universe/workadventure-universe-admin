@@ -3,7 +3,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { normalizeExpiresIn } from '@/lib/mcp/oauth-token';
-import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
+import { addressFetch } from '@/lib/mcp/address-metadata';
+import { assertApprovedAddress, verifyIssuerReply, HOLD } from '@/lib/mcp/address-consent';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
@@ -12,11 +13,13 @@ export const runtime = 'nodejs';
 
 /** OAuth provider config stored in the MCP server's authConfig. */
 interface OAuthConfig {
+  addressId?: string;
   clientId: string;
   clientSecret?: string;
   authorizeUrl?: string;
   tokenUrl: string;
   scopes?: string;
+  grantedScopes?: string;
   accessToken?: string;
   refreshToken?: string;
   expiresAt?: number;
@@ -76,7 +79,7 @@ export async function GET(request: NextRequest) {
     // Handle provider-level error (user denied, etc.)
     // State token may not be parsed yet at this point, fall back to adminBase.
     if (errorParam) {
-      console.error('[OAuthCallback] Provider error:', errorParam);
+      console.error('[OAuthCallback] Sign-in declined');
       let errorBase = adminBase;
       try {
         const partialState = parseStateToken(state);
@@ -88,7 +91,7 @@ export async function GET(request: NextRequest) {
       }
       return popupRedirect(errorBase, {
         oauth: 'error',
-        message: errorParam,
+        message: 'sign_in_declined',
       });
     }
 
@@ -150,15 +153,13 @@ export async function GET(request: NextRequest) {
     // The resource for the token request comes from the state token, not from the row.
     // RFC 8707 requires the authorization request and the token request to name the same
     // resource, and the row's serverUrl is editable while the state lives (ten minutes):
-    // re-reading it here is what let the two requests disagree (#188 review). An absent
-    // resource means a state token minted before it was stored, where the row is still
-    // the only value available.
+    // re-reading it here is what let the two requests disagree (#188 review).
     //
     // When they disagree the authorization is no longer coherent: exchanging it would
     // store a token bound to the URL the flow was started for against a row that now
     // names a different server, i.e. a connection that reports success and then 401s.
     // Refuse it and ask for a fresh authorization instead.
-    const tokenResource = resource ?? server.serverUrl ?? undefined;
+    const tokenResource = resource;
     if (resource && resource !== server.serverUrl) {
       console.error('[OAuthCallback] serverUrl changed while the authorization was in flight');
       if (redirectUrl) {
@@ -191,50 +192,19 @@ export async function GET(request: NextRequest) {
       return new NextResponse('OAuth configuration missing required fields (clientId, tokenUrl)', { status: 400 });
     }
 
-    // Validate tokenUrl is a proper, absolute URL
-    let parsedTokenUrl: URL;
     try {
-      parsedTokenUrl = new URL(oauthConfig.tokenUrl);
+      const approval = await assertApprovedAddress(connectionId ? { connectionId } : { serverId }, server, { signingIn: true });
+      verifyIssuerReply(new URL(request.url), approval, stateData);
     } catch {
-      console.error('[OAuthCallback] Invalid tokenUrl in authConfig:', oauthConfig.tokenUrl);
-      if (redirectUrl) {
-        return popupRedirect(openerBase, { oauth: 'error', message: 'invalid_token_url' });
-      }
-      return new NextResponse('Invalid tokenUrl in authConfig — must be a valid, absolute URL', { status: 400 });
+      return redirectUrl ? popupRedirect(openerBase, { oauth: 'error', message: 'check_connection' }) : new NextResponse(HOLD, { status: 409 });
     }
 
-    // SSRF protection: reject tokenUrl pointing to internal/private hosts
-    if (!isExternalUrl(parsedTokenUrl)) {
-      console.error('[OAuthCallback] SSRF blocked — tokenUrl resolves to an internal/private address:', oauthConfig.tokenUrl);
-      if (redirectUrl) {
-        return popupRedirect(openerBase, { oauth: 'error', message: 'ssrf_blocked' });
-      }
-      return new NextResponse('Token exchange target is an internal/private address — SSRF blocked', { status: 400 });
-    }
-
-    // Same destination check as the connection test, including DNS resolution: the
-    // hostname check above cannot see a public name that resolves to a private address,
-    // and this request carries the authorization code and the client secret.
-    const tokenDestination = await checkOutboundUrl(oauthConfig.tokenUrl);
-    if (!tokenDestination.allowed) {
-      console.error('[OAuthCallback] SSRF blocked — tokenUrl failed the destination check:', tokenDestination.error);
-      if (redirectUrl) {
-        return popupRedirect(openerBase, { oauth: 'error', message: 'ssrf_blocked' });
-      }
-      return new NextResponse('Token exchange target is an internal/private address — SSRF blocked', { status: 400 });
-    }
-
-    // Exchange authorization code for tokens at the provider's token endpoint.
-    // Use the redirectUri from the state token — it matches the one used in the
-    // authorization request, which is required by RFC 6749 §4.1.3.
-    // with state tokens created before redirectUri was stored.
-    const tokenExchangeRedirectUri = redirectUri || `${adminBase}/api/oauth/mcp-callback`;
     const tokenResponse = await exchangeCodeForTokens(
       oauthConfig.tokenUrl,
       code,
       oauthConfig.clientId,
       oauthConfig.clientSecret ?? null,
-      tokenExchangeRedirectUri,
+      redirectUri!,
       codeVerifier,
       tokenResource
     );
@@ -249,12 +219,14 @@ export async function GET(request: NextRequest) {
 
     // Build updated OAuth config with tokens (preserve provider endpoints)
     const updatedOAuthConfig: OAuthConfig = {
+      ...oauthConfig,
       clientId: oauthConfig.clientId,
       clientSecret: oauthConfig.clientSecret,
       scopes: oauthConfig.scopes || '',
       authorizeUrl: oauthConfig.authorizeUrl,
       tokenUrl: oauthConfig.tokenUrl,
       accessToken: tokenResponse.access_token,
+      grantedScopes: tokenResponse.scope,
       refreshToken: tokenResponse.refresh_token || undefined,
       expiresAt: tokenResponse.expires_in ? Math.floor(Date.now() / 1000) + tokenResponse.expires_in : undefined,
       scopesSupported: oauthConfig.scopesSupported ?? undefined,
@@ -357,6 +329,7 @@ async function storeAuthorizedTokens(
       return 'changed';
     }
     const sameIssuer =
+      current.addressId === authorized.addressId &&
       (current.tokenUrl ?? null) === (authorized.tokenUrl ?? null) &&
       (current.authorizeUrl ?? null) === (authorized.authorizeUrl ?? null) &&
       (current.clientId ?? null) === (authorized.clientId ?? null);
@@ -366,6 +339,7 @@ async function storeAuthorizedTokens(
     toStore = {
       ...current,
       accessToken: authorized.accessToken,
+      grantedScopes: authorized.grantedScopes,
       refreshToken: authorized.refreshToken,
       expiresAt: authorized.expiresAt,
       reconnectRequired: undefined,
@@ -378,13 +352,13 @@ async function storeAuthorizedTokens(
  * Parse the encrypted state token.
  * Checks the `exp` claim (epoch seconds) and returns null if expired.
  */
-function parseStateToken(state: string | null): { botId: string; serverId: string; redirectUrl: string; codeVerifier?: string; redirectUri?: string; resource?: string; personId?: string; connectionId?: string; nonce?: string; generation?: number } | null {
+function parseStateToken(state: string | null): { addressId?: string; botId: string; serverId: string; redirectUrl: string; codeVerifier?: string; redirectUri?: string; resource?: string; personId?: string; connectionId?: string; nonce?: string; generation?: number } | null {
   if (!state) return null;
   try {
     const decrypted = decryptApiKey(state);
     const parsed = JSON.parse(decrypted);
     // Enforce state token freshness — reject if expired
-    if (parsed.exp && Date.now() > parsed.exp * 1000) {
+    if (!Number.isFinite(parsed.exp) || Date.now() > parsed.exp * 1000) {
       console.error('[OAuthCallback] State token expired');
       return null;
     }
@@ -411,7 +385,7 @@ async function exchangeCodeForTokens(
   redirectUri: string,
   codeVerifier?: string,
   resource?: string
-): Promise<{ access_token: string; refresh_token?: string; expires_in?: number } | null> {
+): Promise<{ access_token: string; scope?: string; refresh_token?: string; expires_in?: number } | null> {
   try {
     const body = new URLSearchParams();
     body.set('grant_type', 'authorization_code');
@@ -430,110 +404,35 @@ async function exchangeCodeForTokens(
       body.set('resource', resource);
     }
 
-    const response = await fetch(tokenEndpoint, {
+    const response = await addressFetch(tokenEndpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Accept': 'application/json',
       },
       body: body.toString(),
-      // A redirect would carry the code and client secret to a destination the
-      // destination check never saw (a 307/308 re-sends the body), so it fails the
-      // exchange instead (#193 review).
-      redirect: 'error',
       signal: AbortSignal.timeout(15000),
     });
 
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => '');
-      console.error(`[OAuthCallback] Token exchange HTTP ${response.status}: ${errorText}`);
-      return null;
-    }
-
+    if (response.status !== 200) return null;
     const data = await response.json();
 
-    if (data.error) {
-      console.error(`[OAuthCallback] Token exchange error: ${data.error} — ${data.error_description || ''}`);
-      return null;
-    }
-
-    if (!data.access_token) {
+    if (data.error || typeof data.access_token !== 'string' || !data.access_token.trim()
+      || (data.refresh_token !== undefined && typeof data.refresh_token !== 'string')) {
       console.error('[OAuthCallback] Token exchange response missing access_token');
       return null;
     }
 
     return {
       access_token: data.access_token,
+      scope: typeof data.scope === 'string' ? data.scope : undefined,
       refresh_token: data.refresh_token,
       // Normalized here, at the boundary: a numeric string would otherwise be concatenated
       // onto the epoch second below and store a nonsense expiry (#190 review).
       expires_in: normalizeExpiresIn(data.expires_in),
     };
-  } catch (error) {
-    console.error('[OAuthCallback] Token exchange fetch failed:', error);
+  } catch {
+    console.error('[OAuthCallback] Token exchange did not complete');
     return null;
   }
-}
-
-/**
- * SSRF protection: check that a URL host is an external (public) hostname,
- * not an internal/private/reserved address.
- *
- * This performs a string/hostname-based check only — no DNS resolution is
- * required. It blocks:
- *   - Private IPv4 ranges (10.x.x.x, 172.16-31.x.x, 192.168.x.x)
- *   - Localhost / loopback (127.x.x.x, ::1, 'localhost', '127.0.0.1')
- *   - Link-local / APIPA (169.254.x.x)
- *   - Cloud metadata IP (169.254.169.254)
- *   - Hostnames without a dot (e.g. 'http://internal/')
- *   - IPv6 link-local and unique-local addresses
- *
- * Returns true if the host is safe to call (external), false if it looks internal.
- */
-function isExternalUrl(url: URL): boolean {
-  const hostname = url.hostname.toLowerCase();
-
-  // Block bare hostnames (no dots) — likely internal service names
-  // e.g. http://internal-service/, http://metadata/, http://localhost/
-  // Exception: allow 'localhost' explicitly handled below by IP checks
-  if (!hostname.includes('.')) {
-    // Allow single-label hostnames that are IP addresses (they'll be caught below)
-    const isIpLike = /^[0-9a-f:.]+$/.test(hostname);
-    if (!isIpLike) {
-      return false;
-    }
-  }
-
-  // Block localhost and loopback
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') {
-    return false;
-  }
-
-  // Block IPv4 private and reserved ranges
-  const ipv4Match = hostname.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (ipv4Match) {
-    const parts = ipv4Match.slice(1).map(Number);
-    // 10.x.x.x
-    if (parts[0] === 10) return false;
-    // 172.16.0.0 – 172.31.255.255
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return false;
-    // 192.168.x.x
-    if (parts[0] === 192 && parts[1] === 168) return false;
-    // 127.x.x.x (loopback)
-    if (parts[0] === 127) return false;
-    // 169.254.x.x (link-local / APIPA, includes metadata IP 169.254.169.254)
-    if (parts[0] === 169 && parts[1] === 254) return false;
-    // 0.x.x.x
-    if (parts[0] === 0) return false;
-  }
-
-  // Block IPv6 loopback and unique-local (fc00::/7, fd00::/7)
-  if (hostname.startsWith('fc') || hostname.startsWith('fd')) {
-    return false;
-  }
-  if (hostname === '::1' || hostname === '0:0:0:0:0:0:0:1') {
-    return false;
-  }
-
-  return true;
 }

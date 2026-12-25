@@ -142,6 +142,7 @@ export async function POST(
           error: `Reconnect required: ${reconnectReason}`,
         }
       : await testMcpConnection({
+          addressTarget: row.connectionId ? { connectionId: row.connectionId } : { serverId },
           serverUrl: server.serverUrl,
           authType: server.authType,
           authConfig: authConfigForTest,

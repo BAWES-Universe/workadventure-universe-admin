@@ -1,3 +1,5 @@
+import { MAX_STREAM_BYTES } from './request-timeout';
+import type { AddressTarget } from './address-consent';
 import { decryptApiKey } from '@/lib/encryption';
 import { extractErrorCode, readBodyWithLimit, truncateDetail, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
@@ -63,9 +65,6 @@ export function shapeOfTool(tool: McpToolDescriptor, name: string): McpToolShape
     outputs: propertyNames(tool.outputSchema),
   };
 }
-
-/** The most of an event stream read while waiting for the answer: a server that never stops sending is cut off here. */
-const MAX_STREAM_BYTES = 2 * 1024 * 1024;
 
 /** The data of one event of an event stream: its `data:` lines joined with newlines (per the SSE spec), or null when it has none. */
 function eventData(frame: string): string | null {
@@ -285,9 +284,8 @@ async function describeFailure(
 }> {
   // Read through a byte cap: this is a server the operator configured but does not
   // control, and a failing endpoint that streams megabytes would otherwise be buffered
-  // in full before truncateDetail ever sees it. Covers both failure call sites, the
-  // direct response and the followed redirect, which both land here without a body.
-  const rawBody = withoutSecrets(responseBody ?? (await readBodyWithLimit(response)), secrets);
+  // in full before truncateDetail ever sees it. The body is optional here.
+  const rawBody = cleanedBody(responseBody ?? (await readBodyWithLimit(response)), secrets);
   // What is read out of the body is cleaned again: a secret written in JSON's own spelling is plain text once it is read out
   const readCode = extractErrorCode(rawBody);
   const errorCode = readCode === null ? null : withoutSecrets(readCode, secrets);
@@ -345,7 +343,7 @@ async function closeSession(session: { id: string; origin: string; url: string }
 }
 
 /** Calls initialize and tools/list on an app's link with its stored sign-in (decrypted here only), through the same address guards at every hop. */
-export async function testMcpConnection(server: { serverUrl: string; authType: string; authConfig: string | null; headers?: Record<string, string> | null }): Promise<{
+export async function testMcpConnection(server: { addressTarget?: AddressTarget; serverUrl: string; authType: string; authConfig: string | null; headers?: Record<string, string> | null }): Promise<{
   success: boolean;
   toolCount: number;
   toolNames: string[];
@@ -362,6 +360,15 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
   wwwAuthenticate?: string | null;
   errorBody?: string | null;
 }> {
+  if (server.authType === 'oauth') {
+    try {
+      const { assertApprovedAddress } = await import('./address-consent');
+      if (!server.addressTarget) throw new Error();
+      await assertApprovedAddress(server.addressTarget, server);
+    } catch {
+      return { success: false, toolCount: 0, toolNames: [], error: 'Check the App address and sign-in details in Apps before testing.' };
+    }
+  }
   // Decrypt authConfig if present
   let authValue: string | null = null;
   if (server.authConfig) {
@@ -392,7 +399,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
       } else {
         authValue = decrypted;
       }
-    } catch (error) {
+    } catch {
       return {
         success: false,
         toolCount: 0,
@@ -432,7 +439,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
   let unknownVersion: string | null = null;
   try {
     // SSRF guard: reject internal/private addresses before making network request
-    if (!isAllowedServerUrl(server.serverUrl)) {
+    if (!isAllowedServerUrl(server.serverUrl) || new URL(server.serverUrl).protocol !== 'https:') {
       return {
         success: false,
         toolCount: 0,
@@ -443,15 +450,6 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
 
     // The DNS-level guard is part of every request (pinnedFetch): the name is resolved once, the addresses are checked, and the connection
     // is made to the checked address, so a name that changes its answer between a check and the request reaches nothing internal
-
-    // The headers a redirect gets: all of them on the same origin (an authenticated /mcp that redirects to /mcp/ still needs its
-    // sign-in), only the two that carry no secret and no session on any other origin (prevents leaking bearer tokens, API keys,
-    // session ids and custom credential headers such as a Cloudflare service token to a redirect target)
-    // The two that go everywhere are the fixed protocol values, not whatever a custom header replaced them with
-    function headersForRedirect(from: string, to: string, h: Record<string, string>): Record<string, string> {
-      if (new URL(from).origin === new URL(to).origin) return { ...h };
-      return { ...FIXED_HEADERS };
-    }
 
     // The session id goes only to the origin that issued it (the origin the answer to the first request came from), the negotiated
     // protocol version to every request: it carries nothing secret
@@ -465,37 +463,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
       return out;
     }
 
-    // Helper to follow a redirect manually with SSRF validation before each hop
-    async function followRedirect(url: string, headers: Record<string, string>, body: string, redirectCount = 0): Promise<{ response: Response; url: string }> {
-      if (redirectCount > 5) {
-        throw new Error('Too many redirects');
-      }
-      // Validate redirect target before following (prevents redirect-based SSRF)
-      if (!isAllowedServerUrl(url)) {
-        throw new Error('Server redirected to an internal or private address');
-      }
-      const res = await pinnedFetch(url, {
-        method: 'POST',
-        headers: withSession(url, headers),
-        body,
-        signal: AbortSignal.timeout(10000),
-      });
-      if (res.status >= 300 && res.status < 400) {
-        const location = res.headers.get('location');
-        if (!location) {
-          throw new Error('Redirect response missing Location header');
-        }
-        // Resolve relative redirects against the current URL
-        const redirectUrl = new URL(location, url).toString();
-        return followRedirect(redirectUrl, headersForRedirect(url, redirectUrl, headers), body, redirectCount + 1);
-      }
-      return { response: res, url };
-    }
-
-    // Helper to send a single MCP JSON-RPC POST request to the server URL,
-    // handling redirects with SSRF-safe redirect validation.
     // A failed answer in words; a web page that has nothing at this address (not found, or no POST here) is a website, not a server that refused.
-    // The same for the address asked and the one a redirect led to.
     async function describeStatusFailure(res: Response) {
       const failure = await describeFailure(res, secrets);
       return [404, 405, 410].includes(res.status) && isWebPage(res.headers.get('content-type'), failure.errorBody ?? '') ? { ...failure, error: NOT_AN_MCP_SERVER.website, plain: true } : failure;
@@ -505,7 +473,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
       success: boolean;
       data?: Record<string, unknown>;
       headers?: Record<string, string>;
-      /** The address the answer came from: after a redirect, not the address that was asked. */
+      /** The exact approved address at which a session was opened. */
       from?: string;
       error?: string;
       status?: number;
@@ -523,31 +491,9 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         signal: AbortSignal.timeout(10000),
       });
 
-      // Handle redirect via the same SSRF-safe followRedirect
       if (res.status >= 300 && res.status < 400) {
-        const location = res.headers.get('location');
-        if (!location) {
-          return {
-            success: false,
-            error: 'Redirect response missing Location header',
-            status: res.status,
-            // Second write site for this field, and the one that does not pass through
-            // describeFailure: sanitise it here too rather than storing the raw phrase.
-            statusText: truncateDetail(withoutSecrets(res.statusText, secrets)) ?? undefined,
-            errorCode: null,
-            wwwAuthenticate: null,
-            errorBody: null,
-          };
-        }
-        const redirectUrl = new URL(location, server.serverUrl).toString();
-        // A redirect that cannot be followed (refused address, no answer) throws to the catch below, which words it and tells "not reached" apart
-        const reached = await followRedirect(redirectUrl, headersForRedirect(server.serverUrl, redirectUrl, headers), body);
-        const followed = reached.response;
-        if (!followed.ok) return await describeStatusFailure(followed);
-        const resHeaders: Record<string, string> = {};
-        followed.headers.forEach((v: string, k: string) => { resHeaders[k] = v; });
-        if (expectedId === null) await followed.body?.cancel().catch(() => undefined);
-        return { success: true, data: expectedId === null ? {} : await parseMcpResponseBody(followed, expectedId), headers: resHeaders, from: reached.url };
+        await res.body?.cancel();
+        return { success: false, error: 'The App requested a redirect. Check and approve its new address in Apps.', status: res.status };
       }
 
       if (!res.ok) {
@@ -709,9 +655,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
       error: typeof err.message === 'string' ? truncateDetail(withoutSecrets(err.message, secrets)) ?? 'Connection failed' : 'Connection failed',
     };
   } finally {
-    // The session that was opened is closed, so an app that keeps sessions until they expire does not keep one for every test. It is closed at the
-    // address that opened it (after a redirect that is not the one configured). The sign-in goes only when that address is on the origin the app was
-    // configured with; any other origin gets its own session id and the version, nothing else.
+    // Close the session only at the approved address that opened it.
     if (session) await closeSession(session, server.serverUrl, headers, protocolVersion);
   }
 }

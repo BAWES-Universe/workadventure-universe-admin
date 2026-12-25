@@ -1,9 +1,9 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { unsendableIssueMessage } from '@/lib/mcp/server-input';
-import { addLinkSchema, connectByLink, listConnections, madeByRequestKey, ownBricks, NOT_FOUND } from '@/lib/app-connections';
+import { addLinkSchema, listConnections, madeByRequestKey, ownBricks, NOT_FOUND } from '@/lib/app-connections';
 import { connectFromCatalog } from '@/lib/app-catalog';
-import { checkLink } from '@/lib/app-link-check';
+import { GITHUB_ROW_KEY } from '@/lib/github/connection';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
 
 export const runtime = 'nodejs';
@@ -25,19 +25,7 @@ export async function GET(request: NextRequest) {
   });
 }
 
-/**
- * POST /api/me/apps { name, serverUrl, authType, authConfig?, headers?, requestKey? } - connect an app by its link, or { catalogKey } for
- * one of the list a super admin keeps. Takes exactly what a bot's own app takes, with the same checks. No Brick uses it until the
- * person lets one (POST /api/me/apps/:id/bricks).
- *
- * `requestKey` (optional, up to 200 characters) makes a repeat safe: the game sends one key per attempt, and the same key from the
- * same person answers the app it first made with 200 instead of making another (201 is the first time). A key that comes back with a
- * different link, name or sign-in kind is refused with 409. Without a key every request makes an app, as before.
- *
- * `check: true` (the game's "Add a custom App", Advanced) tries the address first and saves nothing when it is not an MCP server: 422
- * { error: <code>, message: <plain words> }. Codes (stable): website, not_reached, not_mcp, needs_key, key_refused, private_address,
- * not_working (lib/app-link-check.ts). A sign-in through the browser (authType oauth) cannot be tried before signing in, so it is saved.
- */
+/** Existing clients can find a previous result. New custom and listed connections use the owner's review card. */
 export async function POST(request: NextRequest) {
   return appsRoute(request, METHODS, 'adding an app', async (user, respond) => {
     const body = await request.json().catch(() => null);
@@ -45,6 +33,7 @@ export async function POST(request: NextRequest) {
     if (body && typeof body === 'object' && 'catalogKey' in body) {
       const key = (body as { catalogKey: unknown }).catalogKey;
       if (typeof key !== 'string' || !key) return respond({ error: 'Invalid input data' }, 400);
+      if (key !== GITHUB_ROW_KEY) return respond({ error: 'Check this connection first.', check: '/apps/check#catalogKey=' + encodeURIComponent(key) }, 409);
       const made = await connectFromCatalog(user.id, key);
       if (!made) return respond({ error: NOT_FOUND }, 404);
       return respond({ id: made.id }, made.created ? 201 : 200);
@@ -55,17 +44,6 @@ export async function POST(request: NextRequest) {
     // A repeat of a request that already made the App answers with it at once: the link is not tried again (it may not answer the second time)
     const earlier = requestKey ? await madeByRequestKey(user.id, input, requestKey) : null;
     if (earlier) return respond({ id: earlier.id, name: earlier.name }, 200);
-    if (body && typeof body === 'object' && (body as { check?: unknown }).check === true) {
-      const failed = await checkLink({ serverUrl: input.serverUrl, authType: input.authType, authConfig: input.authConfig, headers: input.headers });
-      if (failed) {
-        // Another request with the same key may have made the App while this one was trying the address: that one is the answer (a key
-        // used for a different App is still refused, 409)
-        const made = requestKey ? await madeByRequestKey(user.id, input, requestKey) : null;
-        if (made) return respond({ id: made.id, name: made.name }, 200);
-        return respond({ error: failed.code, message: failed.message }, 422);
-      }
-    }
-    const made = await connectByLink(user.id, input, requestKey);
-    return respond({ id: made.id, name: made.name }, made.created ? 201 : 200);
+    return respond({ error: 'Check this connection first.', check: '/apps/check' }, 409);
   });
 }

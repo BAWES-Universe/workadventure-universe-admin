@@ -1,3 +1,4 @@
+import { assertApprovedAddress, AddressProblem, HOLD } from '@/lib/mcp/address-consent';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { startOAuth } from '@/lib/mcp/oauth-start';
@@ -128,7 +129,14 @@ export async function GET(
       );
     }
 
+    const approval = await assertApprovedAddress(server.connectionId ? { connectionId: server.connectionId } : { serverId }, effective, { signingIn: true })
+      .catch((error) => error instanceof AddressProblem ? error : new AddressProblem(HOLD));
+    if (approval instanceof AddressProblem) {
+      const ref = new URLSearchParams(server.connectionId ? { connectionId: server.connectionId } : { botId, serverId });
+      return NextResponse.json({ error: approval.message, check: '/apps/check#' + ref.toString() }, { status: 409, headers: corsHeaders(request) });
+    }
     const started = startOAuth({
+      approval,
       request,
       oauthConfig,
       serverUrl: effective.serverUrl,

@@ -1,9 +1,11 @@
+import { OAUTH_STATE_SECONDS } from './request-timeout';
+import type { AddressApproval } from './address-consent';
 import crypto from 'crypto';
 import { NextRequest } from 'next/server';
 import { resolveRequestedScopes } from '@/lib/mcp/oauth-token';
 import { encryptApiKey } from '@/lib/encryption';
 import { ownOrigin } from '@/lib/origin-policy';
-import { getOAuthCallbackUrl, getOAuthCallbackBase, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
+import { getOAuthCallbackUrl, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
 
 /**
  * Starts a sign-in on an app's own page: the address to send the person to, with a one-time state that carries what the
@@ -12,6 +14,7 @@ import { getOAuthCallbackUrl, getOAuthCallbackBase, validateOAuthCallbackUrl } f
  */
 export interface OAuthStartInput {
   request: NextRequest;
+  approval?: AddressApproval;
   oauthConfig: { clientId?: string; scopes?: string; authorizeUrl?: string; scopesSupported?: string[] | null };
   /** The resource the authorization is addressed to (the app's link). */
   serverUrl: string | null;
@@ -59,11 +62,10 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   }
 
   // Callback URL is always the admin API's OAuth callback endpoint (ADMIN_API_URL must be browser-accessible)
-  const callbackUrl = getOAuthCallbackUrl();
+  const callbackUrl = input.approval?.callback ?? getOAuthCallbackUrl();
   if (!callbackUrl) return { ok: false, status: 500, error: 'ADMIN_API_URL environment variable is not configured' };
   const callbackValidation = validateOAuthCallbackUrl(callbackUrl);
   if (callbackValidation) return { ok: false, status: 500, error: callbackValidation };
-  const callbackBase = getOAuthCallbackBase()!;
 
   // PKCE code verifier and challenge (S256)
   const codeVerifier = crypto.randomBytes(32).toString('base64url');
@@ -74,6 +76,7 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   const stateToken = encryptApiKey(
     JSON.stringify({
       ...state,
+      addressId: input.approval?.id,
       redirectUrl,
       // The resource this authorization request is addressed to, carried through to the token request. RFC 8707 requires both
       // to name the same resource, and the link can be edited while the state is in flight (#188 review).
@@ -81,14 +84,14 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
       codeVerifier,
       redirectUri: callbackUrl,
       ts: Date.now(),
-      exp: Math.floor(Date.now() / 1000) + 600,
+      exp: Math.floor(Date.now() / 1000) + OAUTH_STATE_SECONDS,
     }),
   );
 
   try {
     const parsedAuthUrl = new URL(oauthConfig.authorizeUrl);
-    if (parsedAuthUrl.protocol !== 'http:' && parsedAuthUrl.protocol !== 'https:') {
-      return { ok: false, status: 400, error: 'Invalid authorizeUrl in authConfig — must use http or https protocol' };
+    if (parsedAuthUrl.protocol !== 'https:') {
+      return { ok: false, status: 400, error: 'Invalid authorizeUrl in authConfig — must use https' };
     }
   } catch {
     return { ok: false, status: 400, error: 'Invalid authorizeUrl in authConfig — must be a valid, absolute URL' };
@@ -97,7 +100,7 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   const authorizeUrl = new URL(oauthConfig.authorizeUrl);
   authorizeUrl.searchParams.set('response_type', 'code');
   authorizeUrl.searchParams.set('client_id', oauthConfig.clientId);
-  authorizeUrl.searchParams.set('redirect_uri', `${callbackBase}/api/oauth/mcp-callback`);
+  authorizeUrl.searchParams.set('redirect_uri', callbackUrl);
   // `offline_access` asks for a refresh token and is only ever requested from a server that advertises it (#187)
   authorizeUrl.searchParams.set('scope', resolveRequestedScopes(oauthConfig.scopes, oauthConfig.scopesSupported) || '');
   authorizeUrl.searchParams.set('state', stateToken);

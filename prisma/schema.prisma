@@ -8,6 +8,7 @@ datasource db {
 
 // Users
 model User {
+  addressApprovals AppAddressApproval[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
@@ -1612,6 +1613,7 @@ model BotAccessRule {
 
 // Bot MCP Servers
 model BotMcpServer {
+  addressApprovals AppAddressApproval[]
   id          String   @id @default(uuid())
   botId       String   @map("bot_id")
   name        String   @db.VarChar(255)
@@ -1679,6 +1681,7 @@ model BotMcpServer {
 // own requests. A Brick of theirs uses it through a grant, which is a BotMcpServer row with this id; no bot has one by default.
 // Removing the connection deletes every grant with it (onDelete cascade), so every Brick stops at once.
 model AppConnection {
+  addressApprovals AppAddressApproval[]
   id          String   @id @default(uuid())
   // A person's own app has an owner and no universe. A universe's own app (a team app, #2001 step 7) has a universe and NO owner,
   // so it stays when anyone leaves; who may manage it is the list of managers. The database holds it to exactly one of the two.
@@ -5451,6 +5454,23 @@ model ArtifactRender {
   lastVerifiedNonOwnerRenderAt DateTime? @map("last_verified_non_owner_render_at")
 
   @@map("artifact_renders")
+}
+
+// One durable receipt per Connect tap. No access tokens, keys or raw headers here.
+model AppAddressApproval {
+  id           String        @id
+  approvedBy   String?       @map("approved_by")
+  actor        User?         @relation(fields: [approvedBy], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  connectionId String?       @map("connection_id")
+  connection   AppConnection? @relation(fields: [connectionId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  serverId     String?       @map("server_id")
+  server       BotMcpServer? @relation(fields: [serverId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  approval     Json?
+  approvedAt   DateTime?     @map("approved_at") @db.Timestamptz(6)
+
+  @@index([connectionId, approvedAt(sort: Desc)], map: "app_address_approvals_connection")
+  @@index([serverId, approvedAt(sort: Desc)], map: "app_address_approvals_server")
+  @@map("app_address_approvals")
 }
 
 // One private save. Delete triggers in the migration clean up both ends without

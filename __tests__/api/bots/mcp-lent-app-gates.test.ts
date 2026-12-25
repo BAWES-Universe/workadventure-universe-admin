@@ -25,6 +25,10 @@ jest.mock('@/lib/db', () => ({
 jest.mock('@/lib/bot-permissions', () => ({ canManageBotMcpServers: jest.fn().mockResolvedValue(true) }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/app-team-access', () => ({ managesConnection: jest.fn() }));
+jest.mock('@/lib/mcp/address-consent', () => ({
+  ...jest.requireActual('@/lib/mcp/address-consent'),
+  assertApprovedAddress: jest.fn(async () => ({ id: 'check', callback: 'https://admin.example.com/api/oauth/mcp-callback/client' })),
+}));
 jest.mock('@/lib/mcp/oauth-refresh', () => ({ ensureFreshOAuthConfig: jest.fn() }));
 jest.mock('@/lib/mcp/test-connection', () => ({ testMcpConnection: jest.fn() }));
 jest.mock('@/lib/app-connections', () => ({

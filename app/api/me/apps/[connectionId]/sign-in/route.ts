@@ -1,3 +1,4 @@
+import { assertApprovedAddress, AddressProblem, HOLD } from '@/lib/mcp/address-consent';
 import { NextRequest } from 'next/server';
 import { decryptApiKey } from '@/lib/encryption';
 import { beginConnectionSignIn, newSignInNonce, NOT_FOUND } from '@/lib/app-connections';
@@ -37,7 +38,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     } catch {
       return respond({ error: 'Failed to decrypt OAuth configuration' }, 500);
     }
+    const approval = await assertApprovedAddress({ connectionId }, connection, { signingIn: true }).catch((error) => error instanceof AddressProblem ? error : new AddressProblem(HOLD));
+    if (approval instanceof AddressProblem) return respond({ error: approval.message, check: '/apps/check#connectionId=' + encodeURIComponent(connectionId) }, 409);
     const started = startOAuth({
+      approval,
       request,
       oauthConfig,
       serverUrl: connection.serverUrl,
