@@ -1284,10 +1284,15 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         SELECT count(*) FROM "brick_item_runs" r JOIN "brick_items" j ON j."id" = r."item_id"
         WHERE j."owner_id" = i."owner_id" AND j."kind" <> 'reminder' AND r."universe_ai" AND r."state" <> 'queued' AND NOT (r."state" = 'dropped' AND r."attempts" = 0) AND r."claimed_at" > ${new Date(now.getTime() - DAY)}
       ) < ${limits.runsPerDay}
-      -- One whose run of today was refused for usage goes on as that run, which is in the count already
+      -- One whose run of today was refused for usage goes on as that run, which is in the count already. Only as the claim takes a run
+      -- back (below): its latest scheduled one, or the item would take a place in the batch and be refused there
       OR EXISTS (
-        SELECT 1 FROM "brick_item_runs" back WHERE back."item_id" = i."id" AND back."revision" = i."revision" AND back."state" = 'dropped' AND back."universe_ai"
+        SELECT 1 FROM (
+          SELECT * FROM "brick_item_runs" l WHERE l."item_id" = i."id" AND l."manual" = false AND l."item_reminder" = false
+          ORDER BY l."claimed_at" DESC LIMIT 1
+        ) back WHERE back."revision" = i."revision" AND back."state" = 'dropped' AND back."universe_ai"
           AND back."error" IN (${NO_USAGE}, ${NO_ROOM}) AND back."delivered_event_id" IS NULL AND back."claimed_at" > ${new Date(now.getTime() - DAY)}
+          AND back."finished_at" IS NOT NULL AND (back."attempts" > 1 OR back."lease_until" <= back."finished_at")
           AND (i."records_cleared_at" IS NULL OR back."claimed_at" > i."records_cleared_at")
       ))
     ORDER BY i."next_due_at" ASC, i."id" ASC

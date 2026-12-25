@@ -1727,6 +1727,28 @@ run('goals and tasks, in a real database', () => {
       }
     });
 
+    it('gives no place in a batch to a check whose refused run is not its latest one, at the runs a day', async () => {
+      const { owner, watch, first, giveBack } = await refused('gsstale');
+      // A later run of the same check ran and finished: the refused one is not the run the claim would take back
+      await prisma.brickItemRun.create({ data: { itemId: watch.id, dueAt: at(2 * HOUR), claimedAt: at(2 * HOUR), leaseUntil: at(2 * HOUR + 10 * MIN), revision: 1, state: 'done', attempts: 1 } });
+      await giveBack();
+      await saveServerLimits({ bricks: { runsPerDay: 1 } }, owner.id);
+      try {
+        // Everything else that is waiting is taken first, so a batch of one below looks at what is due and nothing before it
+        await claimWork(at(3 * HOUR + MIN), 1000);
+        const other = await person('gsnext');
+        const next = await set(other, { kind: 'watch', words: 'Other', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+        await prisma.brickItem.update({ where: { id: watch.id }, data: { nextDueAt: at(-10 * DAY) } });
+        await prisma.brickItem.update({ where: { id: next.id }, data: { nextDueAt: at(-9 * DAY) } });
+        const work = await claimWork(at(3 * HOUR + MIN + 1000), 1);
+        expect(mineIn(work, watch.id)).toEqual([]);
+        expect(mineIn(work, next.id)).toHaveLength(1);
+        expect((await runsOf(watch.id)).find((one) => one.id === first.runId)).toMatchObject({ state: 'dropped' });
+      } finally {
+        await saveServerLimits({ bricks: { runsPerDay: 24 } }, owner.id);
+      }
+    });
+
     it('does not take back a run claimed before a Forget: a new one is made', async () => {
       const { watch, first, giveBack } = await refused('gsforgot');
       await prisma.brickItem.update({ where: { id: watch.id }, data: { recordsClearedAt: at(2 * HOUR) } });
