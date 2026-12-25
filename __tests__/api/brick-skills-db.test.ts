@@ -25,6 +25,7 @@ import {
   teachSkill,
 } from '@/lib/brick-skills';
 import { skillMd } from '@/lib/brick-skills/format';
+import { FakeComputerProvider } from '@/lib/computer-provider';
 import { skillsOnMachine } from '@/lib/brick-skills/computer';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -103,7 +104,7 @@ run('a Brick’s skills', () => {
     await teachSkill(brick, 'pdf', 'Fill it my way.');
     expect(await readSkillFile(brick, 'pdf')).toMatchObject({ third: false });
     expect(await readSkillFile(brick, 'pdf-2')).toMatchObject({ third: true });
-    const note = await skillsOnMachine(brick, { exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }) }, 'm1');
+    const note = await skillsOnMachine(brick, new FakeComputerProvider(), 'm1');
     expect(note).toContain('pdf-2/SKILL.md: added from a link or a file; its name says what it is for');
 
     const next = await look();
