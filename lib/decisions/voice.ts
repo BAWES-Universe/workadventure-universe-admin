@@ -32,7 +32,7 @@ export const VOICE_CAUSES = [
   // The saved model is gone, or no longer reads as the one that was tried
   'model_changed',
   // Held back before anything was sent: the model charged more than its price, or one of the two ceilings, or the books did not answer
-  'model_stopped', 'minute_limit', 'month_limit', 'amount_not_set', 'books_busy',
+  'model_stopped', 'minute_limit', 'books_busy',
 ] as const;
 export type VoiceCause = (typeof VOICE_CAUSES)[number];
 

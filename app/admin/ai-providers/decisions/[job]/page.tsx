@@ -16,7 +16,7 @@ import type { DecisionScreen } from '@/lib/decisions/screen';
 import type { SlotTest } from '@/lib/decisions/setup';
 import { PAID_RETRIES, type DecisionSlotId } from '@/lib/decisions/types';
 import { LoadError, LoadingRows, PageHeader, SectionHeader } from '../../../components/ds';
-import { Confirm, Dot, Field, MonthAmount, Spinner, callDecisions, companyName, day, modelOf, money, problemLine, scoreLine, testProblem, useDecisionScreen, useDraft, type Failure } from '../shared';
+import { Confirm, Dot, Field, Spinner, callDecisions, companyName, day, modelOf, money, problemLine, scoreLine, testProblem, useDecisionScreen, useDraft, type Failure } from '../shared';
 import { useDecisionWords } from '../words';
 
 const card = 'grid min-w-0 gap-2.5 rounded-[14px] border border-border bg-card px-3.5 py-3';
@@ -67,11 +67,9 @@ function TryCard({ job, screen, onTried }: { job: JobId; screen: DecisionScreen;
   const [picked, setPicked] = useState('');
   const connection = screen.connections.find((item) => item.id === picked) ?? screen.connections[0];
   const [second, setSecond] = useState('none');
-  const [amount, setAmount] = useState('');
   const [running, setRunning] = useState(false);
   const [tests, setTests] = useState<SlotTest[]>([]);
   const [failure, setFailure] = useState<string | null>(null);
-  const typed = /^\d+(\.\d{1,6})?$/.test(amount.trim()) && Number(amount) > 0;
   if (!connection) return <p className="text-sm text-muted-foreground">{w.tryNone}</p>;
   const costs = JOBS[job].map((slot) => screen.testMicros[connection.id]?.[slot] ?? 0);
   const ceiling = costs.reduce((sum, cost) => sum + cost, 0);
@@ -82,12 +80,12 @@ function TryCard({ job, screen, onTried }: { job: JobId; screen: DecisionScreen;
     setFailure(null);
     setTests([]);
     const answer = await callDecisions<{ tests: SlotTest[] }>('/api/admin/decisions', {
-      action: 'try', connectionId: connection.id, jobs: [job], spendingLimit: amount.trim(), ...(job === 'community' && second !== 'none' && { secondId: second }),
+      action: 'try', connectionId: connection.id, jobs: [job], ...(job === 'community' && second !== 'none' && { secondId: second }),
     });
     setRunning(false);
     onTried();
     if (answer.ok) setTests(answer.data.tests);
-    else setFailure(problemLine(w, answer, locale));
+    else setFailure(problemLine(w, answer));
   }
 
   return (
@@ -112,19 +110,15 @@ function TryCard({ job, screen, onTried }: { job: JobId; screen: DecisionScreen;
           </Select>
         </div>
       )}
-      <label className="grid gap-1.5 text-sm font-medium">
-        {w.testMayUp}
-        <Input className="h-11 w-40" dir="ltr" inputMode="decimal" placeholder={w.youType} value={amount} onChange={(event) => setAmount(event.target.value)} />
-      </label>
       <p className="text-xs text-muted-foreground">
-        {w.emptyNoTest}. {connection.company === 'own' ? w.freeOwn : w.spends(companyName(w, connection.company))}
+        {w.testNote} {connection.company === 'own' ? w.freeOwn : w.spends(companyName(w, connection.company))}
         {ceiling > 0 && second === 'none' && <> {w.atMost(money(ceiling, locale))}</>}
       </p>
       {tests.filter((test) => !test.passed).map((test) => (
         <p key={test.slot} role="alert" className="text-sm text-destructive">{w.failedTest(connection.name)} {testProblem(w, test.problem)}</p>
       ))}
       {failure && <p role="alert" className="text-sm text-destructive">{failure}</p>}
-      <Button className="h-11 justify-self-start px-5" disabled={!typed || running} onClick={() => void run()}>
+      <Button className="h-11 justify-self-start px-5" disabled={running} onClick={() => void run()}>
         <Spinner busy={running} />
         {running ? w.trying_ : w.tryIt(connection.name)}
       </Button>
@@ -199,7 +193,7 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
     setBusy(false);
     reload();
     if (refused) {
-      setFailure(problemLine(w, refused, locale));
+      setFailure(problemLine(w, refused));
       return false;
     }
     addToast({ description: w.saved, variant: 'success', duration: 2500 });
@@ -277,10 +271,6 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
           </div>
         </section>
       )}
-
-      <div className={card}>
-        <MonthAmount month={screen.month} onSaved={reload} />
-      </div>
 
       <section className="grid gap-3" aria-labelledby="decision-sees">
         <SectionHeader id="decision-sees" title={w.sees} />

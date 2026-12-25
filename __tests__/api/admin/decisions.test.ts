@@ -5,7 +5,7 @@ import { POST as CONNECT } from '@/app/api/admin/decisions/connections/route';
 import { DecisionConfigError } from '@/lib/decisions/config';
 import { ConnectionError, listModels, removeConnection } from '@/lib/decisions/connections';
 import { decisionScreen } from '@/lib/decisions/screen';
-import { TestTooDear, addAndTry, tryConnection, promoteTried } from '@/lib/decisions/setup';
+import { addAndTry, tryConnection, promoteTried } from '@/lib/decisions/setup';
 import { decisionConfig } from '@/lib/decisions';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
@@ -22,10 +22,10 @@ jest.mock('@/lib/decisions/setup', () => ({
   addAndTry: jest.fn(), tryConnection: jest.fn(), promoteTried: jest.fn(),
 }));
 jest.mock('@/lib/decisions', () => ({
-  decisionConfig: { view: jest.fn(), promote: jest.fn(), rollback: jest.fn(), setLimits: jest.fn(), setMonth: jest.fn(), stop: jest.fn(), watch: jest.fn(), setSure: jest.fn() },
+  decisionConfig: { view: jest.fn(), promote: jest.fn(), rollback: jest.fn(), setLimits: jest.fn(), stop: jest.fn(), watch: jest.fn(), setSure: jest.fn() },
 }));
 
-const config = decisionConfig as unknown as Record<'view' | 'promote' | 'rollback' | 'setLimits' | 'setMonth' | 'stop' | 'watch' | 'setSure', jest.Mock>;
+const config = decisionConfig as unknown as Record<'view' | 'promote' | 'rollback' | 'setLimits' | 'stop' | 'watch' | 'setSure', jest.Mock>;
 const request = (path: string, body: unknown, headers: Record<string, string> = { 'Content-Type': 'application/json' }) =>
   new NextRequest(`http://localhost:3333/api/admin/decisions/${path}`, { method: 'POST', headers, body: typeof body === 'string' ? body : JSON.stringify(body) });
 const post = (slot: string, body: unknown, headers?: Record<string, string>) => POST(request(slot, body, headers), { params: Promise.resolve({ slot }) });
@@ -53,7 +53,7 @@ describe('/api/admin/decisions', () => {
     expect((await connect({ action: 'remove', id: 'conn-1' })).status).toBe(403);
     (getSessionUser as jest.Mock).mockResolvedValue(null);
     expect((await post('discover-check', { action: 'rollback', revisionId: 'r' })).status).toBe(403);
-    expect((await change({ action: 'add', ...connection, spendingLimit: '1', termsSeen: '2026-12-23' })).status).toBe(403);
+    expect((await change({ action: 'add', ...connection, termsSeen: '2026-12-23' })).status).toBe(403);
     expect(config.rollback).not.toHaveBeenCalled();
     expect(removeConnection).not.toHaveBeenCalled();
     expect(addAndTry).not.toHaveBeenCalled();
@@ -77,7 +77,7 @@ describe('/api/admin/decisions', () => {
     expect((await post('discover-check', 'not json')).status).toBe(400);
     for (const body of [
       { action: 'pause' }, { action: 'save', providerId: 'p', protocol: 'decision', model: 'm', policyVersion: 'p1' },
-      { action: 'validate', revisionId: 'r', spendingLimit: '1' }, { action: 'promote' }, { action: 'promote', revisionId: '' },
+      { action: 'validate', revisionId: 'r' }, { action: 'promote' }, { action: 'promote', revisionId: '' },
       { action: 'stop' }, { action: 'watch' }, { action: 'rollback' },
     ]) {
       expect((await post('discover-check', body)).status).toBe(400);
@@ -85,52 +85,43 @@ describe('/api/admin/decisions', () => {
     expect(config.promote).not.toHaveBeenCalled();
     expect((await change('not json')).status).toBe(400);
     for (const body of [
-      { action: 'pause' }, { action: 'add', ...connection }, { action: 'add', ...connection, company: 'openai', spendingLimit: '1' },
-      { action: 'add', ...connection, key: 'short', spendingLimit: '1' }, { action: 'add', ...connection, spendingLimit: '1', line: 'a real line' },
-      { action: 'try', connectionId: 'conn-1', jobs: [], spendingLimit: '1' }, { action: 'try', connectionId: 'conn-1', jobs: ['chat'], spendingLimit: '1' },
-      { action: 'use', revisions: [] }, { action: 'use', revisions: [{ slot: 'chat-default', revisionId: 'r' }] }, { action: 'month' }, { action: 'month', amount: 5 },
+      { action: 'pause' }, { action: 'add', ...connection }, { action: 'add', ...connection, company: 'openai', termsSeen: '2026-12-23' },
+      { action: 'add', ...connection, key: 'short', termsSeen: '2026-12-23' }, { action: 'add', ...connection, termsSeen: '2026-12-23', line: 'a real line' },
+      { action: 'try', connectionId: 'conn-1', jobs: [] }, { action: 'try', connectionId: 'conn-1', jobs: ['chat'] },
+      // No amount is typed anywhere: there is no money limit to set
+      { action: 'add', ...connection, termsSeen: '2026-12-23', spendingLimit: '1' }, { action: 'try', connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '1' },
+      { action: 'use', revisions: [] }, { action: 'use', revisions: [{ slot: 'chat-default', revisionId: 'r' }] }, { action: 'month', amount: '5' },
     ]) {
       expect((await change(body)).status).toBe(400);
     }
-    for (const call of [addAndTry, tryConnection, promoteTried, config.setMonth]) expect(call).not.toHaveBeenCalled();
+    for (const call of [addAndTry, tryConnection, promoteTried]) expect(call).not.toHaveBeenCalled();
   });
 
-  it('adds and tests, tries, uses and saves the monthly amount as the signed-in super admin', async () => {
-    const added = await change({ action: 'add', ...connection, spendingLimit: '0.02', termsSeen: '2026-12-23' });
+  it('adds and tests, tries and uses as the signed-in super admin', async () => {
+    const added = await change({ action: 'add', ...connection, termsSeen: '2026-12-23' });
     expect(await added.json()).toEqual({ added: true, connectionId: 'conn-1', tests: [] });
-    expect(addAndTry).toHaveBeenCalledWith(connection, '0.02', 'admin-1');
+    expect(addAndTry).toHaveBeenCalledWith(connection, 'admin-1');
     expect(added.headers.get('Cache-Control')).toContain('no-store');
-    expect((await change({ action: 'try', connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '0.02' })).status).toBe(200);
-    expect(tryConnection).toHaveBeenCalledWith({ connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '0.02' }, 'admin-1');
+    expect((await change({ action: 'try', connectionId: 'conn-1', jobs: ['voice'] })).status).toBe(200);
+    expect(tryConnection).toHaveBeenCalledWith({ connectionId: 'conn-1', jobs: ['voice'] }, 'admin-1');
     await change({ action: 'use', revisions: [{ slot: 'voice-check', revisionId: 'rev-7' }] });
     expect(promoteTried).toHaveBeenCalledWith({ revisions: [{ slot: 'voice-check', revisionId: 'rev-7' }] }, 'admin-1');
-    for (const amount of ['5', null]) {
-      expect((await change({ action: 'month', amount })).status).toBe(200);
-      expect(config.setMonth).toHaveBeenLastCalledWith(amount, 'admin-1');
-    }
   });
 
   it('adds nothing when the terms were read again after the sheet showed them', async () => {
-    const stale = await change({ action: 'add', ...connection, spendingLimit: '1', termsSeen: '2026-10-01' });
+    const stale = await change({ action: 'add', ...connection, termsSeen: '2026-10-01' });
     expect(stale.status).toBe(409);
     expect(addAndTry).not.toHaveBeenCalled();
-  });
-
-  it('says what a test can cost when the typed amount is too little', async () => {
-    (tryConnection as jest.Mock).mockRejectedValueOnce(new TestTooDear(4200));
-    const refused = await change({ action: 'try', connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '0.000001' });
-    expect(refused.status).toBe(400);
-    expect(await refused.json()).toMatchObject({ code: 'limit', atMostMicros: 4200 });
   });
 
   it('never lets a key into a reply or a log when something unexpected happens', async () => {
     const spy = jest.spyOn(console, 'error').mockImplementation();
     (addAndTry as jest.Mock).mockRejectedValueOnce(new ConnectionError('key_refused', 400));
-    const refused = await change({ action: 'add', ...connection, spendingLimit: '1', termsSeen: '2026-12-23' });
+    const refused = await change({ action: 'add', ...connection, termsSeen: '2026-12-23' });
     expect(refused.status).toBe(400);
     expect((await refused.json()).code).toBe('key_refused');
     (addAndTry as jest.Mock).mockRejectedValueOnce(new Error(`401 for Bearer ${connection.key}`));
-    const broken = await change({ action: 'add', ...connection, spendingLimit: '1', termsSeen: '2026-12-23' });
+    const broken = await change({ action: 'add', ...connection, termsSeen: '2026-12-23' });
     expect(broken.status).toBe(500);
     expect(await broken.text()).not.toContain(connection.key);
     expect(JSON.stringify(spy.mock.calls)).not.toContain(connection.key);
@@ -153,7 +144,7 @@ describe('/api/admin/decisions', () => {
   });
 
   it('rejects cross-origin and non-JSON requests before anything is paid for or saved', async () => {
-    const paid = { action: 'try', connectionId: 'conn-1', jobs: ['voice'], spendingLimit: '1' };
+    const paid = { action: 'try', connectionId: 'conn-1', jobs: ['voice'] };
     for (const [headers, status] of [[{ origin: 'https://alien.example.test', 'content-type': 'application/json' }, 403], [{ 'content-type': 'text/plain' }, 415]] as const) {
       expect((await change(paid, headers)).status).toBe(status);
       expect((await connect({ action: 'remove', id: 'conn-1' }, headers)).status).toBe(status);

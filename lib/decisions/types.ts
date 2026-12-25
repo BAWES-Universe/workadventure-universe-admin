@@ -163,8 +163,6 @@ export interface ValidationReport {
   score?: TestScore;
   /** The second model's own score on the same items. */
   secondScore?: TestScore;
-  /** The one-run authorization and actual charges, never reused as the next run’s limit. */
-  limitMicros?: number;
   measuredUsage?: Usage;
   passed: boolean;
   at: string;
@@ -198,7 +196,7 @@ export interface SpendRecord {
 export const PAID_RETRIES = 2;
 
 /** Why a paid call was refused before it was made. The job waits; it is never a pass. */
-export type SpendRefusal = 'spending_limit_required' | 'spending_limit_reached' | 'unknown_ceiling' | 'spending_unavailable' | 'overcharged';
+export type SpendRefusal = 'unknown_ceiling' | 'spending_unavailable' | 'overcharged';
 
 export type JobMode = 'live' | 'shadow';
 export type JobStatus = 'queued' | 'running' | 'waiting' | 'done' | 'stale' | 'failed';

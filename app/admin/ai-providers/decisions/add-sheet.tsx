@@ -60,9 +60,9 @@ function ModelPick({ models, model, onPick }: { models: ModelInfo[]; model: stri
   );
 }
 
-/** Add a decision model: the company and what it does with the words, the key, the most the test may cost, then Add and test. */
+/** Add a decision model: the company and what it does with the words, the key, then Add and test. */
 export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; onClose: () => void; onChanged: () => void; screen: DecisionScreen }) {
-  const { w, dir, lang, locale } = useDecisionWords();
+  const { w, dir, lang } = useDecisionWords();
   const [company, setCompany] = useState<CompanyId | ''>('');
   const [key, setKey] = useState('');
   const [address, setAddress] = useState('');
@@ -70,7 +70,6 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
   const [price, setPrice] = useState('');
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [model, setModel] = useState('');
-  const [amount, setAmount] = useState('');
   const [added, setAdded] = useState<Extract<Added, { added: true }> | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -84,7 +83,7 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
       void callDecisions<{ models: ModelInfo[] }>('/api/admin/decisions/connections', { action: 'models', company, ...(listKey && { key: listKey }) }).then((answer) => {
         if (!current) return;
         if (!answer.ok) {
-          setFailure(problemLine(w, answer, locale));
+          setFailure(problemLine(w, answer));
           return;
         }
         setModels(answer.data.models);
@@ -95,11 +94,10 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
       current = false;
       clearTimeout(timer);
     };
-  }, [open, company, listKey, w, locale]);
+  }, [open, company, listKey, w]);
 
-  const typed = /^\d+(\.\d{1,6})?$/.test(amount.trim()) && Number(amount) > 0;
   const priced = /^\d+(\.\d{1,6})?$/.test(price.trim());
-  const ready = !!company && key.trim().length >= 8 && !!model.trim() && typed && (company !== 'own' || (address.trim().startsWith('https://') && priced));
+  const ready = !!company && key.trim().length >= 8 && !!model.trim() && (company !== 'own' || (address.trim().startsWith('https://') && priced));
   // OpenRouter passes the words on: the maker of the chosen model sees them too
   const vendor = company === 'openrouter' && model ? OPENROUTER_VENDORS[vendorOfModel(model)] : undefined;
 
@@ -107,7 +105,7 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
     setBusy(true);
     setFailure(null);
     const answer = await callDecisions<Added>('/api/admin/decisions', {
-      action: 'add', company, key: key.trim(), model: model.trim(), spendingLimit: amount.trim(), termsSeen: screen.termsChecked,
+      action: 'add', company, key: key.trim(), model: model.trim(), termsSeen: screen.termsChecked,
       ...(company === 'own' && { address: address.trim(), price: price.trim() }),
       ...(info?.usUrl && { us }),
     });
@@ -117,7 +115,7 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
       // A connection cut on the way says nothing about the test, which may still be spending: say so before it is run twice
       if (answer.status === 0 || answer.status >= 500) setFailure(w.cutOff);
       else if (answer.code === 'terms_changed') setFailure(w.termsChanged);
-      else setFailure(answer.code === 'bad_address' || answer.code === 'unknown_model' ? w.noAnswer : problemLine(w, answer, locale));
+      else setFailure(answer.code === 'bad_address' || answer.code === 'unknown_model' ? w.noAnswer : problemLine(w, answer));
       return;
     }
     if (!answer.data.added) {
@@ -135,7 +133,7 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
     <FormSheet open={open} onOpenChange={(next) => !next && !busy && onClose()} title={<span dir={dir} lang={lang}>{title}</span>} className="overflow-y-auto">
       <div dir={dir} lang={lang} className="grid min-w-0 gap-4">
         {added ? (
-          <Ready tests={added.tests} month={screen.month} onChanged={onChanged} onDone={onClose} />
+          <Ready tests={added.tests} onChanged={onChanged} onDone={onClose} />
         ) : (
           <>
             <div className="grid gap-1.5">
@@ -191,11 +189,6 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
                   {w.key}
                   <Input className="h-11" dir="ltr" type="password" autoComplete="off" value={key} onChange={(event) => setKey(event.target.value)} />
                 </label>
-                <label className="grid gap-1.5 text-sm font-medium">
-                  {w.testMayUp}
-                  <Input className="h-11" dir="ltr" inputMode="decimal" placeholder={w.youType} value={amount} onChange={(event) => setAmount(event.target.value)} />
-                  <span className="text-xs font-normal text-muted-foreground">{w.emptyNoTest}. {company === 'own' ? w.freeOwn : w.spends(companyName(w, company))}</span>
-                </label>
                 {company !== 'own' && company !== 'openrouter' && (
                   <details className="rounded-[14px] border border-border bg-card px-3.5 py-2.5">
                     <summary className="min-h-7 cursor-pointer text-sm font-semibold">{w.more}</summary>
@@ -210,7 +203,7 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
                     </div>
                   </details>
                 )}
-                <p className="text-xs text-muted-foreground">{w.testNote}</p>
+                <p className="text-xs text-muted-foreground">{w.testNote} {company === 'own' ? w.freeOwn : w.spends(companyName(w, company))}</p>
               </>
             )}
 

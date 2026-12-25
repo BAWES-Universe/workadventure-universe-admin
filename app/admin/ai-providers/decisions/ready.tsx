@@ -4,30 +4,27 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { ChevronRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { JOB_IDS, type JobId } from '@/lib/decisions/jobs';
-import type { DecisionScreen } from '@/lib/decisions/screen';
+import { JOB_IDS } from '@/lib/decisions/jobs';
 import type { SlotTest } from '@/lib/decisions/setup';
-import { MonthAmount, Spinner, callDecisions, jobPath, problemLine, scoreLine, testProblem } from './shared';
+import { Spinner, callDecisions, jobPath, problemLine, scoreLine, testProblem } from './shared';
 import { useDecisionWords } from './words';
 
-/** After the test: how each job went, Use for the ones that passed, and the one monthly amount. Nothing real is sent before Use. */
-export function Ready({ tests, month, onChanged, onDone }: {
-  tests: SlotTest[]; month: DecisionScreen['month']; onChanged: () => void; onDone: () => void;
-}) {
-  const { w, locale } = useDecisionWords();
-  const [used, setUsed] = useState<JobId[]>([]);
-  const [busy, setBusy] = useState<JobId | null>(null);
+/** After the test: how each job went, and one Use for all that passed. Nothing real is sent before it. */
+export function Ready({ tests, onChanged, onDone }: { tests: SlotTest[]; onChanged: () => void; onDone: () => void }) {
+  const { w } = useDecisionWords();
+  const [used, setUsed] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
+  const revisions = tests.filter((test) => test.passed && test.revisionId).map((test) => ({ slot: test.slot, revisionId: test.revisionId }));
 
-  async function use(job: JobId) {
-    setBusy(job);
+  async function use() {
+    setBusy(true);
     setFailure(null);
-    const revisions = tests.filter((test) => test.job === job && test.passed && test.revisionId).map((test) => ({ slot: test.slot, revisionId: test.revisionId }));
     const answer = await callDecisions('/api/admin/decisions', { action: 'use', revisions });
-    setBusy(null);
+    setBusy(false);
     onChanged();
-    if (answer.ok) setUsed((jobs) => [...jobs, job]);
-    else setFailure(problemLine(w, answer, locale));
+    if (answer.ok) setUsed(true);
+    else setFailure(problemLine(w, answer));
   }
 
   return (
@@ -46,19 +43,11 @@ export function Ready({ tests, month, onChanged, onDone }: {
               {score && <span className="text-sm text-muted-foreground"><bdi>{score}</bdi></span>}
               {stopped.map((test) => <span key={test.slot} className="text-sm text-destructive">{testProblem(w, test.problem)}</span>)}
             </div>
-            {passed && (used.includes(job)
-              ? <span className="shrink-0 text-sm font-medium text-emerald-600 dark:text-emerald-400">{w.nowInUse}</span>
-              : (
-                <Button className="h-11 shrink-0 px-5" disabled={busy !== null} onClick={() => void use(job)}>
-                  <Spinner busy={busy === job} />
-                  {w.useShort}
-                </Button>
-              ))}
+            {passed && used && <span className="shrink-0 text-sm font-medium text-emerald-600 dark:text-emerald-400">{w.nowInUse}</span>}
           </section>
         );
       })}
       {failure && <p role="alert" className="text-sm text-destructive">{failure}</p>}
-      <MonthAmount month={month} onSaved={onChanged} />
       <Link href={jobPath('community')} className="flex min-h-14 items-center gap-3 rounded-[14px] border border-border bg-card px-3.5 py-2.5" onClick={onDone}>
         <span className="grid min-w-0 flex-1">
           <strong className="text-[15px] font-semibold">{w.more}</strong>
@@ -66,7 +55,15 @@ export function Ready({ tests, month, onChanged, onDone }: {
         </span>
         <ChevronRight size={18} className="shrink-0 text-muted-foreground rtl:-scale-x-100" aria-hidden="true" />
       </Link>
-      <Button variant="outline" className="h-11 justify-self-end px-5" onClick={onDone}>{w.done}</Button>
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button variant="outline" className="h-11 px-5" disabled={busy} onClick={onDone}>{used || !revisions.length ? w.done : w.cancel}</Button>
+        {!used && revisions.length > 0 && (
+          <Button className="h-11 px-5" disabled={busy} onClick={() => void use()}>
+            <Spinner busy={busy} />
+            {w.useShort}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

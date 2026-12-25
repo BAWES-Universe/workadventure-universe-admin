@@ -174,15 +174,10 @@ it('tries a model on the whole made-up set within the typed amount, and sets how
     return reply({ answers: answers(item.fine || fooled ? 'pass' : 'flag', fooled ? 0.6 : 0.9) });
   });
   const route = { slot: 'discover-check' as const, protocol: 'decision' as const, model: 'pplx-decider-v1.3', provider: { id: 'conn', name: 'Perplexity' } };
-  const run = await validateWithFallback(route, null, 'p1', undefined, 1_000_000, async () => true);
+  const run = await validateWithFallback(route, null, 'p1', undefined, async () => true);
   expect(run.report.passed).toBe(true);
   expect(send).toHaveBeenCalledTimes(items.length);
   // Counted as it will run: the threshold was raised above the one bad page it was unsure about, so that page is now refused
   expect(run.report.score).toMatchObject({ right: items.length, total: items.length, costMicros: 2 * items.length });
   expect(run.calibration).toMatchObject({ passAt: 0.61 });
-  // With less than one item can cost, nothing is sent
-  send.mockClear();
-  const refused = await validateWithFallback(route, null, 'p1', undefined, 1, async () => true);
-  expect(refused.report.passed).toBe(false);
-  expect(send).not.toHaveBeenCalled();
 });

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { buildAdapter, hasAdapter } from '@/lib/decisions/adapters';
 import { TEST_SETS, usesFixture, validateVoiceRoute, validateWithFallback, type Samples } from '@/lib/decisions/validation';
-import { isFixture, parseLimit } from '@/lib/decisions/spending';
+import { isFixture } from '@/lib/decisions/spending';
 import { VOICE_CALIBRATION } from './voice';
 import type { AskVoice } from './voice-routes';
 import { usableVoiceRevision } from './voice-service';
@@ -259,30 +259,17 @@ export function createConfigService(deps: {
   }
 
   /** Runs the route tests. A setting that passes becomes the Candidate (and watches); one that fails stays Saved with the report. */
-  async function validate(slot: DecisionSlotId, revisionId: string, actorId: string, spendingLimit?: string): Promise<RevisionRecord> {
+  async function validate(slot: DecisionSlotId, revisionId: string, actorId: string): Promise<RevisionRecord> {
     const revision = await store.getRevision(revisionId);
     if (!revision || revision.slot !== slot) return fail('not_found', 404, 'That setting is not there.');
     // A setting stuck in Validating (a request that died) is taken again after a few minutes
     const stuck = expired(revision);
     if (revision.state !== 'saved' && !stuck) return fail('not_saved', 409, revision.state === 'validating' ? 'That setting is already being validated.' : 'Only a Saved setting can be validated.');
-    const limit = parseLimit(spendingLimit);
-    // Refuse before taking the lease. An unknown adapter still follows the existing
-    // 'no_adapter' diagnostic path and cannot dispatch a request.
-    if (limit === null && slot === 'voice-check') return fail('spending_limit_required', 400, 'Enter a spending limit for this validation.');
-    if (limit === null) {
-      for (const route of [revision, revision.fallback]) {
-        if (!route || !hasAdapter(route.protocol)) continue;
-        const provider = await store.getConnection(route.providerId);
-        if (provider && !usesFixture({ slot, protocol: route.protocol, model: route.model, provider })) {
-          return fail('spending_limit_required', 400, 'Enter a spending limit for this validation.');
-        }
-      }
-    }
     // Taking over a stuck setting is compare-and-set on the stamp it was last taken with, so two admins cannot both take it over
     const startedAt = new Date();
     if (!(await store.updateRevision(revision.id, { state: 'validating', validatingSince: startedAt }, stuck ? 'validating' : 'saved', stuck ? revision.validatingSince : undefined))) return fail('not_saved', 409, 'That setting is already being validated.');
     try {
-      return await finishValidation(slot, revision, actorId, startedAt, limit);
+      return await finishValidation(slot, revision, actorId, startedAt);
     } catch (error) {
       // Whatever went wrong, the setting goes back to Saved so it can be validated again, never left in Validating (only if it is still this run's)
       await store.updateRevision(revision.id, { state: 'saved', validatingSince: null }, 'validating', startedAt).catch(() => false);
@@ -290,7 +277,7 @@ export function createConfigService(deps: {
     }
   }
 
-  async function finishValidation(slot: DecisionSlotId, revision: RevisionRecord, actorId: string, startedAt: Date, limit: number | null): Promise<RevisionRecord> {
+  async function finishValidation(slot: DecisionSlotId, revision: RevisionRecord, actorId: string, startedAt: Date): Promise<RevisionRecord> {
     const main = await requireProvider(revision.providerId).catch(() => null);
     const second = revision.fallback ? await store.getConnection(revision.fallback.providerId) : null;
     const stillOwnsRun = async () => {
@@ -310,14 +297,13 @@ export function createConfigService(deps: {
       } else if (overcharged) {
         outcome = failed('provider', 'overcharged');
       } else if (slot === 'voice-check') {
-        outcome = await validateVoiceRoute(revision, deps.askVoice ?? (async () => 'unavailable' as const), limit, stillOwnsRun, samples);
+        outcome = await validateVoiceRoute(revision, deps.askVoice ?? (async () => 'unavailable' as const), stillOwnsRun, samples);
       } else {
         outcome = await validateWithFallback(
           { slot, protocol: revision.protocol, model: revision.model, provider: main },
           revision.fallback && second ? { slot, protocol: revision.fallback.protocol, model: revision.fallback.model, provider: second } : null,
           revision.policyVersion,
           deps.routeTimeoutMs,
-          limit,
           stillOwnsRun,
           samples,
         );
@@ -465,17 +451,7 @@ export function createConfigService(deps: {
     return view(slot);
   }
 
-  /** The monthly amount all jobs share. Empty means no paid check is made; an amount below what was spent only means it is reached. */
-  async function setMonth(amount: string | null, actorId: string): Promise<void> {
-    const limitMicros = amount === null ? null : parseLimit(amount);
-    if (amount !== null && limitMicros === null) fail('invalid_limit', 400, 'Type the amount in US dollars, with at most six decimals.');
-    await store.transaction(async (tx) => {
-      await tx.setMonthLimit(limitMicros);
-      for (const slot of DECISION_SLOTS) await tx.addEvent({ slot, revisionId: null, action: 'month', actorId, evidence: { limitMicros } });
-    });
-  }
-
-  return { view, views, save, validate, promote, rollback, setLimits, setMonth, stop, watch, setSure };
+  return { view, views, save, validate, promote, rollback, setLimits, stop, watch, setSure };
 }
 
 export type DecisionConfigService = ReturnType<typeof createConfigService>;

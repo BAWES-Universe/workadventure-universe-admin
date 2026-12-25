@@ -287,31 +287,24 @@ run('Universe AI Decisions on the Prisma store', () => {
     beforeEach(clear);
     afterAll(async () => { await clear(); await prisma.decisionLog.deleteMany({}); });
     const spent = async () => (await store.getMonth()).spentMicros;
-    const reserve = async (on: 'picture-check' | 'voice-check', micros: number) => {
-      const taken = await store.reserveSpend(on, micros);
-      return 'refusal' in taken ? taken.refusal : taken.period;
-    };
+    const reserve = async (on: 'picture-check' | 'voice-check', micros: number) => (await store.reserveSpend(on, micros)).period;
 
-    it('starts empty: nothing is reserved until a monthly amount was typed', async () => {
+    it('starts at nothing and needs no amount: the first call is counted', async () => {
       expect(await store.getSpend(slot)).toEqual({ committedMicros: 0, paidRejectRetries: null });
-      expect(await store.getMonth()).toEqual({ limitMicros: null, spentMicros: 0 });
-      expect(await reserve(slot, 1)).toBe('spending_limit_required');
-      await store.setSpend(slot, { paidRejectRetries: 3 }); // a number of retries is not an amount
-      expect(await reserve(slot, 1)).toBe('spending_limit_required');
-      expect(await store.getSpend(slot)).toEqual({ committedMicros: 0, paidRejectRetries: 3 });
+      expect(await store.getMonth()).toEqual({ spentMicros: 0 });
+      await store.setSpend(slot, { paidRejectRetries: 3 });
+      expect(await reserve(slot, 1)).toMatch(/^\d{4}-\d{2}$/);
+      expect(await store.getSpend(slot)).toEqual({ committedMicros: 1, paidRejectRetries: 3 });
     });
 
-    it('many reservations at once, over two jobs, never go past the one monthly amount', async () => {
-      await store.setMonthLimit(50);
-      const answers = await Promise.all(Array.from({ length: 20 }, (_, index) => reserve(index % 2 ? slot : 'voice-check', 10)));
-      expect(answers.filter((answer) => /^\d{4}-\d{2}$/.test(answer))).toHaveLength(5);
-      expect(answers.filter((answer) => answer === 'spending_limit_reached')).toHaveLength(15);
-      expect(await spent()).toBe(50);
-      expect((await store.getSpend(slot)).committedMicros + (await store.getSpend('voice-check')).committedMicros).toBe(50);
+    it('many counts at once, over two jobs, lose none', async () => {
+      const periods = await Promise.all(Array.from({ length: 20 }, (_, index) => reserve(index % 2 ? slot : 'voice-check', 10)));
+      expect(periods).toHaveLength(20);
+      expect(await spent()).toBe(200);
+      expect((await store.getSpend(slot)).committedMicros + (await store.getSpend('voice-check')).committedMicros).toBe(200);
     });
 
-    it('a settled call counts what it cost, an unreported one its reservation, and an over-charge what was charged', async () => {
-      await store.setMonthLimit(100);
+    it('a settled call counts what it cost, an unreported one its maximum, and an over-charge what was charged', async () => {
       const period = await reserve(slot, 10);
       await store.settleSpend(slot, period, 10, 7);
       expect(await spent()).toBe(7);
@@ -325,7 +318,7 @@ run('Universe AI Decisions on the Prisma store', () => {
     });
 
     it('a new month starts from nothing, and a late charge of the old month does not touch it', async () => {
-      await store.setMonthLimit(100);
+      await reserve(slot, 1);
       await prisma.decisionMonth.update({ where: { id: 'all' }, data: { period: '2000-01', committedMicros: BigInt(100) } });
       expect(await spent()).toBe(0);
       const period = await reserve(slot, 60);
@@ -334,18 +327,8 @@ run('Universe AI Decisions on the Prisma store', () => {
       expect(await spent()).toBe(60);
     });
 
-    it('lowering the amount below what was counted only means it is reached, and clearing it stops all spending', async () => {
-      await store.setMonthLimit(100);
-      await reserve(slot, 60);
-      await store.setMonthLimit(20);
-      expect(await reserve(slot, 1)).toBe('spending_limit_reached');
-      expect(await spent()).toBe(60);
-      await store.setMonthLimit(null);
-      expect(await reserve(slot, 1)).toBe('spending_limit_required');
-    });
-
-    it('the tables themselves refuse a zero or negative amount and a negative count', async () => {
-      await expect(prisma.$executeRaw`INSERT INTO decision_month (id, limit_micros) VALUES ('all', 0)`).rejects.toThrow();
+    it('the tables themselves refuse a negative count', async () => {
+      await expect(prisma.$executeRaw`INSERT INTO decision_month (id, committed_micros) VALUES ('all', -1)`).rejects.toThrow();
       await expect(prisma.$executeRaw`INSERT INTO decision_spend (slot, paid_reject_retries) VALUES ('discover-check', -1)`).rejects.toThrow();
       await expect(prisma.$executeRaw`INSERT INTO decision_spend (slot, committed_micros) VALUES ('discover-check', -1)`).rejects.toThrow();
     });

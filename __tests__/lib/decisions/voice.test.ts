@@ -33,7 +33,7 @@ function setup(askVoice: AskVoice = probes, allow = true) {
     createVoiceService({ store, ask, log, spend })(input, caller, start);
   const candidate = async (model = body.model) => {
     const saved = await config.save(slot, { ...body, model }, 'admin');
-    await config.validate(slot, saved.id, 'admin', '1');
+    await config.validate(slot, saved.id, 'admin');
     // The test sets its own thresholds; these tests are about what is done with given ones
     await store.updateRevision(saved.id, { calibration });
     return (await store.getRevision(saved.id))!;
@@ -47,7 +47,7 @@ function setup(askVoice: AskVoice = probes, allow = true) {
 }
 
 describe('a separate synchronous decision in the existing settings lifecycle', () => {
-  describe('the spending stop (Opus read M1)', () => {
+  describe('the books and the stop (Opus read M1)', () => {
     it('counts each paid call before it is sent, a retry included, and never calls the provider when the stop says no', async () => {
       const { promote, decide, spend, log } = setup();
       const id = await promote();
@@ -91,16 +91,6 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
       expect(sent).not.toHaveBeenCalled();
     });
 
-    it('tries no model without a typed amount, and sends nothing past it', async () => {
-      const sent = jest.fn();
-      const { config } = setup(async (_r, _i, _s, beforeSend) => ((await beforeSend(5)) ?? (sent(), .5)));
-      const saved = await config.save(slot, body, 'admin');
-      await expect(config.validate(slot, saved.id, 'admin')).rejects.toMatchObject({ code: 'spending_limit_required' });
-      const validated = await config.validate(slot, saved.id, 'admin', '0.000004');
-      expect(validated.state).toBe('saved');
-      expect(validated.validation?.tests[0]).toMatchObject({ ok: false, code: 'spending_limit_reached' });
-      expect(sent).not.toHaveBeenCalled();
-    });
   });
 
   describe('trying a model', () => {
@@ -113,7 +103,7 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
     async function tried(ask: AskVoice) {
       const { config } = setup(ask);
       const saved = await config.save(slot, { ...body, calibration: undefined }, 'admin');
-      return config.validate(slot, saved.id, 'admin', '1');
+      return config.validate(slot, saved.id, 'admin');
     }
 
     it('sets how sure it must be so that no test line would have been decided wrongly, and records the score', async () => {
@@ -240,7 +230,7 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
     expect(await logged(createVoiceAdapter(async () => null, request))).toEqual(['unavailable', 'model_changed']);
     expect(await logged(createVoiceAdapter(async () => target(), async () => Response.json({ model: 'another-model', answers: { addressed: { noul: 1 } } }))))
       .toEqual(['invalid_result', 'other_model']);
-    for (const stop of ['model_stopped', 'minute_limit', 'month_limit', 'amount_not_set', 'books_busy'] as const) {
+    for (const stop of ['model_stopped', 'minute_limit', 'books_busy'] as const) {
       spend.mockResolvedValue(stop);
       expect(await logged(createVoiceAdapter(async () => target(), request))).toEqual(['unavailable', stop]);
     }

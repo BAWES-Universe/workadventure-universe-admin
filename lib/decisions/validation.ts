@@ -7,7 +7,7 @@ import type { CheckCalibration, DecisionAdapter, DecisionInput, DecisionSlotId, 
 import type { VoiceCalibration } from '@/lib/decisions/voice';
 
 /**
- * Trying a model: it is asked a made-up test set, never a person's work, within the amount a super admin typed for this run.
+ * Trying a model: it is asked a made-up test set, never a person's work, each item once.
  * The answers give its score, and how sure it has to be so that no test item would have been decided wrongly.
  */
 export interface RouteUnderTest {
@@ -193,17 +193,15 @@ export async function validateWithFallback(
   fallback: RouteUnderTest | null,
   policyVersion: string,
   timeoutMs = CHECK_TIMEOUT_MS,
-  limitMicros: number | null = null,
   stillOwnsRun: () => Promise<boolean> = async () => false,
   samples: Samples = TEST_SETS,
 ): Promise<Trial> {
   const report: ValidationReport = { passed: false, at: new Date().toISOString(), tests: [] };
-  const spending = new ValidationSpend(limitMicros);
+  const spending = new ValidationSpend();
   const items = samples.check(main.slot);
   const first = await prepare(main, '', report.tests, items, policyVersion);
   const second = fallback ? await prepare(fallback, 'fallback_', report.tests, items, policyVersion) : null;
   if (!first || (fallback && !second)) return { report, capabilities: null, calibration: null };
-  if (limitMicros !== null) report.limitMicros = limitMicros;
   const primary = tally();
   const other = tally();
   const check = (route: PreparedRoute, result: Tally) => probe(route, items, policyVersion, report.tests, spending, timeoutMs, stillOwnsRun, result);
@@ -229,17 +227,15 @@ export async function validateWithFallback(
   return { report, capabilities: report.passed ? { [needed(main.slot)[0]]: true } : null, calibration };
 }
 
-/** The voice test: every line is asked within the typed amount; nothing is counted against the limits of real checks. */
+/** The voice test: every line is asked once; nothing is counted with the real checks. */
 export async function validateVoiceRoute(
   revision: RevisionRecord,
   ask: AskVoice,
-  limitMicros: number | null,
   stillOwnsRun: () => Promise<boolean>,
   samples: Samples = TEST_SETS,
 ): Promise<Trial> {
   const report: ValidationReport = { passed: false, at: new Date().toISOString(), tests: [] };
-  const spending = new ValidationSpend(limitMicros);
-  if (limitMicros !== null) report.limitMicros = limitMicros;
+  const spending = new ValidationSpend();
   const result = tally();
   const answered: Array<{ addressed: boolean; score: number }> = [];
   const started = Date.now();

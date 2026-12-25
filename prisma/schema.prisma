@@ -4967,10 +4967,9 @@ model DecisionSlot {
 }
 
 // A decision model a super admin added: one company, one model, one key. Only the Decisions jobs use it (a Brick can never pick it)
-// The one amount all decision checks together may spend in a calendar month (UTC): a single row
+// What all decision checks together have cost in a calendar month (UTC): a single row, a count and never a stop
 model DecisionMonth {
   id              String   @id @db.VarChar(10)
-  limitMicros     BigInt?  @map("limit_micros")
   // The month ("2026-12") the committed amount belongs to; another month starts from nothing
   period          String?  @db.VarChar(7)
   committedMicros BigInt   @default(0) @map("committed_micros")

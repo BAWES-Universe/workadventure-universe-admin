@@ -13,7 +13,7 @@ import type { RevisionView } from '@/lib/decisions/config';
 import { FormSheet } from '../../components/form-sheet';
 import { useDecisionWords, type Words } from './words';
 
-export type Failure = { ok: false; status: number; code: string | null; atMostMicros?: number };
+export type Failure = { ok: false; status: number; code: string | null };
 export type Answer<T> = { ok: true; data: T } | Failure;
 
 export async function callDecisions<T>(url: string, body?: unknown, method: 'GET' | 'POST' | 'PATCH' = body === undefined ? 'GET' : 'POST'): Promise<Answer<T>> {
@@ -22,8 +22,8 @@ export async function callDecisions<T>(url: string, body?: unknown, method: 'GET
     const response = await authenticatedFetch(url, { method, cache: 'no-store', ...(body !== undefined && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
     const data = await response.json().catch(() => null);
     if (!response.ok) {
-      const refusal = data as { code?: string; atMostMicros?: number } | null;
-      return { ok: false, status: response.status, code: refusal?.code ?? null, atMostMicros: refusal?.atMostMicros };
+      const refusal = data as { code?: string } | null;
+      return { ok: false, status: response.status, code: refusal?.code ?? null };
     }
     return { ok: true, data: data as T };
   } catch {
@@ -34,9 +34,8 @@ export async function callDecisions<T>(url: string, body?: unknown, method: 'GET
 export const money = (micros: number, locale: string): string =>
   (micros / 1_000_000).toLocaleString(locale, { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 6 });
 
-export function problemLine(w: Words, answer: Failure, locale: string): string {
+export function problemLine(w: Words, answer: Failure): string {
   if (answer.status === 0) return w.unreachable;
-  if (answer.atMostMicros !== undefined) return w.tooDear(money(answer.atMostMicros, locale));
   if (answer.status === 409) return w.changed;
   return w.problems[answer.code ?? ''] ?? w.failed;
 }
@@ -108,38 +107,6 @@ export function Field({ label, hint, value, onChange, onSave, busy, changed, mod
       </label>
       {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
     </form>
-  );
-}
-
-/** The one amount every job shares. It starts empty, and empty means nothing is checked. */
-export function MonthAmount({ month, onSaved }: { month: DecisionScreen['month']; onSaved: () => void }) {
-  const { w, locale } = useDecisionWords();
-  const saved = month.limitMicros === null ? '' : String(month.limitMicros / 1_000_000);
-  const [value, setValue, changed] = useDraft(saved);
-  const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
-  async function save() {
-    setBusy(true);
-    setFailure(null);
-    const answer = await callDecisions('/api/admin/decisions', { action: 'month', amount: value.trim() === '' ? null : value.trim() });
-    setBusy(false);
-    if (answer.ok) onSaved();
-    else setFailure(answer.code === 'invalid_limit' ? w.failed : problemLine(w, answer, locale));
-  }
-  return (
-    <div className="grid gap-1" data-testid="month-amount">
-      <Field
-        label={w.monthMay}
-        placeholder={w.youType}
-        hint={month.limitMicros === null ? w.monthHint : `${w.monthHint} ${w.monthSpent(money(month.spentMicros, locale))}`}
-        value={value}
-        onChange={setValue}
-        changed={changed}
-        busy={busy}
-        onSave={() => void save()}
-      />
-      {failure && <p role="alert" className="text-sm text-destructive">{failure}</p>}
-    </div>
   );
 }
 

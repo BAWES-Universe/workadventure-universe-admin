@@ -279,9 +279,7 @@ run('bounded Decisions runner on migrated Postgres', () => {
       const pass = createDecisionPass();
       const saved = await decisionConfig.save(slot, { providerId: tag, protocol, model: 'Reef', policyVersion: 'v1' }, owner);
       await pass();
-      await expect(decisionConfig.validate(slot, saved.id, owner)).rejects.toMatchObject({ code: 'spending_limit_required' });
-      expect(send).not.toHaveBeenCalled();
-      const candidate = await decisionConfig.validate(slot, saved.id, owner, '0.01');
+      const candidate = await decisionConfig.validate(slot, saved.id, owner);
       expect(candidate.state).toBe('candidate');
       const tested = send.mock.calls.length;
       // Being tried is not enough: without the second yes no real page is sent
@@ -289,14 +287,6 @@ run('bounded Decisions runner on migrated Postgres', () => {
       expect(send).toHaveBeenCalledTimes(tested);
       expect(await prisma.decisionJob.count({ where: { subjectRef, mode: 'shadow' } })).toBe(0);
       await decisionConfig.watch(slot, candidate.id, owner);
-      await pass();
-      // No budget was typed: a real route is not called by the watching pass, and nothing is logged
-      expect(send).toHaveBeenCalledTimes(tested);
-      expect(await prisma.decisionLog.count({ where: { subjectRef, mode: 'shadow' } })).toBe(0);
-      // The job only waits (no attempt used, no verdict), and is looked at again once its wait is over
-      expect(await prisma.decisionJob.findFirst({ where: { subjectRef, mode: 'shadow' } })).toMatchObject({ status: 'queued', attempts: 0, verdict: null });
-      await decisionConfig.setMonth('0.01', owner);
-      await prisma.decisionJob.updateMany({ where: { subjectRef }, data: { runAfter: new Date() } });
       await pass();
       expect((await read()).state).toBe('checking');
       const provider = chat ? 'DeepSeek' : 'Perplexity';

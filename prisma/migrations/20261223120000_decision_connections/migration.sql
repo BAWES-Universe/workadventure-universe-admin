@@ -32,7 +32,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS "decision_connections_company_model_url_key" O
 -- conditional update, before it is sent.
 CREATE TABLE IF NOT EXISTS "decision_month" (
   "id" VARCHAR(10) NOT NULL,
-  "limit_micros" BIGINT CHECK ("limit_micros" IS NULL OR "limit_micros" > 0),
   "period" VARCHAR(7),
   "committed_micros" BIGINT NOT NULL DEFAULT 0 CHECK ("committed_micros" >= 0),
   "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

@@ -33,7 +33,7 @@ export const MAX_MEDIA_ITEMS = 10;
 export const MAX_REF_CHARS = 120;
 
 /** Why a paid call was not made. Such a job only waits: it is never failed, never counted as an attempt and never a pass. */
-const SPEND_REFUSALS: ReadonlySet<string> = new Set<SpendRefusal>(['spending_limit_required', 'spending_limit_reached', 'unknown_ceiling', 'spending_unavailable', 'overcharged']);
+const SPEND_REFUSALS: ReadonlySet<string> = new Set<SpendRefusal>(['unknown_ceiling', 'spending_unavailable', 'overcharged']);
 /** Failures that happen before anything leaves: nothing can be charged, so nothing stays reserved. */
 const NEVER_SENT: ReadonlySet<string> = new Set(['route_changed', 'route_unavailable', 'provider_unavailable', 'no_image_support', 'missing_image', 'invalid_image', 'probe_not_reserved']);
 const refusedForSpend = (result: NormalizedResult | null): boolean => !!result && result.status === 'failed' && SPEND_REFUSALS.has(result.error?.code ?? '');
@@ -199,9 +199,9 @@ export function createEngine(deps: EngineDeps) {
   }
 
   /**
-   * One call to a route. A real route is paid for, so its provider's guaranteed maximum for one call is reserved from the typed monthly amount first and
-   * replaced by the measured charge afterwards. No amount, an amount that would be passed, a route that states no maximum or an amount that cannot be read
-   * all refuse the call before it is made (and the job waits). Only a synthetic adapter, which no server registers, makes calls with no reservation.
+   * One call to a route. A real route is paid for, so its provider's guaranteed maximum for one call is counted first and
+   * replaced by the measured charge afterwards. A route that states no maximum or a count that cannot be written refuses the call before it is made (and the
+   * job waits). Only a synthetic adapter, which no server registers, makes calls with no reservation.
    */
   async function callRoute(slot: DecisionSlotId, revision: RouteOf, input: DecisionInput, fallback = false, revisionId: string | null = null): Promise<NormalizedResult> {
     const provider: ProviderRef | null = await store.getConnection(revision.providerId);
@@ -224,13 +224,12 @@ export function createEngine(deps: EngineDeps) {
       return failureResult(error, route, 0);
     }
     if (!isBound(maximum)) return refuse('unknown_ceiling');
-    let reserved: Awaited<ReturnType<DecisionStore['reserveSpend']>>;
+    let reserved: { period: string };
     try {
       reserved = await store.reserveSpend(slot, maximum);
     } catch {
-      reserved = { refusal: 'spending_unavailable' };
+      return refuse('spending_unavailable');
     }
-    if ('refusal' in reserved) return refuse(reserved.refusal);
     const result = await runAdapter(adapter, input, route, timeoutMs, maximum);
     try {
       await store.settleSpend(slot, reserved.period, maximum, result.error && NEVER_SENT.has(result.error.code) ? 0 : result.usage.costMicros);
@@ -238,7 +237,7 @@ export function createEngine(deps: EngineDeps) {
       // The reservation stays counted at its maximum, which is the safe side
       logger.warn('spend_settle_failed', { slot });
     }
-    // A company that charged more than its own price allows is not asked again under this setting: the amount typed could not hold it
+    // A company that charged more than its own price allows is not asked again under this setting: its count could no longer be trusted
     if (result.error?.code === 'charge_outside_ceiling' || (result.usage.costMicros !== null && result.usage.costMicros > maximum)) {
       try {
         await store.markOvercharged(revision.providerId);
@@ -250,34 +249,6 @@ export function createEngine(deps: EngineDeps) {
     return result;
   }
 
-  /** The most one call with this item can cost. Null where nothing is charged or nothing can be told (the call itself then says why). */
-  async function maximumOf(revision: RouteOf, input: DecisionInput, fallback: boolean): Promise<number | null> {
-    const provider = await store.getConnection(revision.providerId);
-    const adapter = provider && buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, fallback });
-    if (!adapter || isFixture(adapter)) return null;
-    try {
-      const { isProviderAdapter } = await import('@/lib/decisions/provider');
-      return isProviderAdapter(adapter) ? (await adapter.prepare()).maxCostMicros(input) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * With a second model, both calls have to fit before the first is made: otherwise an unsure page would pay the first model, wait for
-   * room, and pay it again, over and over.
-   */
-  async function roomForBoth(revision: RevisionRecord, second: RouteOf, input: DecisionInput): Promise<boolean> {
-    const [first, then] = [await maximumOf(revision, input, false), await maximumOf(second, input, true)];
-    if (first === null || then === null) return true;
-    try {
-      const { limitMicros, spentMicros } = await store.getMonth();
-      return limitMicros === null || spentMicros + first + then <= limitMicros;
-    } catch {
-      return false;
-    }
-  }
-
   /** The reason a real route cannot be called at all right now, before anything is read; null when it can (or when the route is a synthetic one). */
   async function spendBlock(slot: DecisionSlotId, revision: RouteOf): Promise<SpendRefusal | null> {
     const provider = await store.getConnection(revision.providerId);
@@ -286,9 +257,7 @@ export function createEngine(deps: EngineDeps) {
     if (!adapter || isFixture(adapter)) return null;
     try {
       if (await store.isOvercharged(revision.providerId)) return 'overcharged';
-      const { limitMicros, spentMicros } = await store.getMonth();
-      if (limitMicros === null) return 'spending_limit_required';
-      return spentMicros >= limitMicros ? 'spending_limit_reached' : null;
+      return null;
     } catch {
       return 'spending_unavailable';
     }
@@ -451,7 +420,6 @@ export function createEngine(deps: EngineDeps) {
       // An unsure answer already paid for, under this same setting: only the second model is left to ask
       // (kept even when the second model was taken out since: what the first said still stands)
       const saved = job.firstAnswer?.revisionId === revision.id ? job.firstAnswer.result : null;
-      if (second && !saved && !subject.held && !(await roomForBoth(revision, second, input))) return waitForBudget('spending_limit_reached');
       const before = await stillAllowed(null);
       if ('kind' in before) return before;
       primary = saved ?? (await callRoute(job.slot, revision, input, false, revision.id));

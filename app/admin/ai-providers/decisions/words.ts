@@ -4,7 +4,7 @@ import { useSyncExternalStore } from 'react';
 import type { CompanyId } from '@/lib/decisions/companies';
 import type { JobId } from '@/lib/decisions/jobs';
 
-/** The words of the Decision models screens, in English and Arabic. Model names, keys and amounts stay as they are, isolated with <bdi>. */
+/** The words of the Decision models screens, in English and Arabic. Model names and keys stay as they are, isolated with <bdi>. */
 
 interface Job {
   name: string;
@@ -28,8 +28,6 @@ const en = {
     community: { name: 'Community pages', question: 'Is this page fine to show everyone?', asks: 'Is this page fine to show everyone, and on which shelf?', none: 'No model yet. New pages wait.' },
     voice: { name: 'Voice', question: 'Is this meant for the Brick?', asks: 'Was that meant for the Brick, or for someone in the room?', none: 'No model yet. Voice works as it does today.' },
   } satisfies Record<JobId, Job>,
-  needMonth: 'Nothing is checked until you type the month’s amount.',
-  monthOut: 'The month’s amount is used up, so people in a group are asked about every line. Type a higher amount, or it starts again next month.',
   pageLimits: 'Pictures are not checked. Very long pages, and pages with sound or outside code, wait.',
   change: 'Change',
   choose: 'Choose',
@@ -65,9 +63,7 @@ const en = {
   price: 'Price per million tokens (US dollars)',
   priceHint: 'Type 0 if its calls cost you nothing.',
   testNote: 'The test uses made-up pages and lines only.',
-  testMayUp: 'The test may cost up to (US dollars)',
   youType: 'You type it',
-  emptyNoTest: 'Empty means no test runs',
   addAndTest: 'Add and test',
   testing: 'Testing…',
   wrong: (right: number) => `It answered, but got ${right} of 2 made-up lines right. Nothing was added.`,
@@ -80,9 +76,6 @@ const en = {
   rightOnTest: 'Right on the made-up test:',
   useShort: 'Use',
   nowInUse: 'In use',
-  monthMay: 'In a month it may cost up to (US dollars)',
-  monthHint: 'Voice and community pages share it. Empty means nothing is checked.',
-  monthSpent: (amount: string) => `${amount} used this month`,
   more: 'More',
   moreHint: 'Model, how sure it must be, go back to the last one',
   removeTitle: (name: string) => `Remove ${name}?`,
@@ -105,7 +98,7 @@ const en = {
   stopTrying: 'Stop trying',
   useReal: 'Also try it on real pages',
   useRealTitle: (name: string) => `Try ${name} on real pages?`,
-  useRealText: 'Real pages are sent to this company beside the model in use: new ones, ones still being checked, and ones already on Discover. Its answers change nothing. It costs money from the monthly amount.',
+  useRealText: 'Real pages are sent to this company beside the model in use: new ones, ones still being checked, and ones already on Discover. Its answers change nothing. It costs money on your account with them.',
   goBack: 'Go back to the last one',
   goBackTitle: 'Go back to the last one?',
   goBackText: (name: string) => `${name} is used again, with the value it had.`,
@@ -114,16 +107,12 @@ const en = {
   second: 'Ask a second model when unsure',
   noSecond: 'None',
   atMost: (amount: string) => `This test costs at most ${amount}.`,
-  tooDear: (amount: string) => `This test can cost up to ${amount}, more than you typed. Nothing was sent.`,
   spends: (company: string) => `Trying spends money on your ${company} account.`,
   freeOwn: 'Trying asks your own server.',
   tryIt: (name: string) => `Try ${name}`,
   trying_: 'Trying…',
   failedTest: (name: string) => `${name} did not pass the test.`,
   problems: {
-    spending_limit_reached: 'It could cost more than the amount you typed.',
-    spending_limit_required: 'Type how much a test may cost.',
-    limit: 'It could cost more than the amount you typed.',
     key_refused: 'The company refused the key.',
     provider_http_401: 'The company refused the key.',
     provider_http_403: 'The company refused the key.',
@@ -149,7 +138,7 @@ const en = {
     price_required: 'Type the price. 0 means its calls cost nothing.',
     other: 'The test stopped.',
   } as Record<string, string>,
-  sees: 'What it may see and spend',
+  sees: 'What it may see',
   sent: (company: string) => `Sent to ${company}`,
   sentGeneric: 'Sent to the company',
   voiceSent: [
@@ -185,8 +174,6 @@ const ar: Words = {
     community: { name: 'صفحات المجتمع', question: 'هل هذه الصفحة مناسبة لعرضها على الجميع؟', asks: 'هل هذه الصفحة مناسبة لعرضها على الجميع، وفي أي رف؟', none: 'لا نموذج بعد. الصفحات الجديدة تنتظر.' },
     voice: { name: 'الصوت', question: 'هل هذا موجّه إلى Brick؟', asks: 'هل كان الكلام موجّهًا إلى Brick أم إلى شخص في الغرفة؟', none: 'لا نموذج بعد. يعمل الصوت كما هو اليوم.' },
   },
-  needMonth: 'لا يجري أي تحقق حتى تكتب مبلغ الشهر.',
-  monthOut: 'نفد مبلغ الشهر، لذا يُسأل من في المجموعة عن كل جملة. اكتب مبلغًا أعلى، أو يبدأ من جديد الشهر القادم.',
   pageLimits: 'لا تُفحص الصور. تنتظر الصفحات الطويلة جدًا، والتي فيها صوت أو كود من الخارج.',
   change: 'تغيير',
   choose: 'اختيار',
@@ -222,9 +209,7 @@ const ar: Words = {
   price: 'السعر لكل مليون رمز (بالدولار الأمريكي)',
   priceHint: 'اكتب 0 إذا كانت مكالماته لا تكلفك شيئًا.',
   testNote: 'يستخدم الاختبار صفحات وجملًا مؤلّفة فقط.',
-  testMayUp: 'أقصى تكلفة للاختبار (بالدولار الأمريكي)',
   youType: 'تكتبه أنت',
-  emptyNoTest: 'إذا كان فارغًا فلا يجري أي اختبار',
   addAndTest: 'إضافة واختبار',
   testing: 'جارٍ الاختبار…',
   wrong: (right) => `أجاب، لكنه أصاب في ${right} من 2 من الجمل المؤلّفة. لم يُضف شيء.`,
@@ -237,9 +222,6 @@ const ar: Words = {
   rightOnTest: 'الإجابات الصحيحة في الاختبار المؤلّف:',
   useShort: 'استخدام',
   nowInUse: 'قيد الاستخدام',
-  monthMay: 'أقصى تكلفة في الشهر (بالدولار الأمريكي)',
-  monthHint: 'يشترك فيه الصوت وصفحات المجتمع. إذا كان فارغًا فلا يجري أي تحقق.',
-  monthSpent: (amount) => `استُخدم ${amount} هذا الشهر`,
   more: 'المزيد',
   moreHint: 'النموذج، ودرجة التأكد، والعودة إلى السابق',
   removeTitle: (name) => `إزالة ${name}؟`,
@@ -262,7 +244,7 @@ const ar: Words = {
   stopTrying: 'إيقاف التجربة',
   useReal: 'جرّبه على صفحات حقيقية أيضًا',
   useRealTitle: (name) => `تجربة ${name} على صفحات حقيقية؟`,
-  useRealText: 'تُرسَل صفحات حقيقية إلى هذه الشركة إلى جانب النموذج المستخدم: الجديدة، والتي ما زالت قيد الفحص، والموجودة على Discover. إجاباته لا تغيّر شيئًا. تُدفع التكلفة من المبلغ الشهري.',
+  useRealText: 'تُرسَل صفحات حقيقية إلى هذه الشركة إلى جانب النموذج المستخدم: الجديدة، والتي ما زالت قيد الفحص، والموجودة على Discover. إجاباته لا تغيّر شيئًا. تُدفع التكلفة من حسابك لديهم.',
   goBack: 'العودة إلى السابق',
   goBackTitle: 'العودة إلى السابق؟',
   goBackText: (name) => `يعود استخدام ${name} بالقيمة التي كانت له.`,
@@ -271,16 +253,12 @@ const ar: Words = {
   second: 'اسأل نموذجًا ثانيًا عند الشك',
   noSecond: 'لا شيء',
   atMost: (amount) => `تكلفة هذا الاختبار ${amount} على الأكثر.`,
-  tooDear: (amount) => `قد تصل تكلفة هذا الاختبار إلى ${amount}، أكثر مما كتبت. لم يُرسل شيء.`,
   spends: (company) => `التجربة تنفق من حسابك لدى ${company}.`,
   freeOwn: 'التجربة تسأل خادمك الخاص.',
   tryIt: (name) => `تجربة ${name}`,
   trying_: 'جارٍ التجربة…',
   failedTest: (name) => `لم يجتز ${name} الاختبار.`,
   problems: {
-    spending_limit_reached: 'قد تتجاوز التكلفة المبلغ الذي كتبته.',
-    spending_limit_required: 'اكتب أقصى تكلفة للاختبار.',
-    limit: 'قد تتجاوز التكلفة المبلغ الذي كتبته.',
     key_refused: 'رفضت الشركة المفتاح.',
     provider_http_401: 'رفضت الشركة المفتاح.',
     provider_http_403: 'رفضت الشركة المفتاح.',
@@ -306,7 +284,7 @@ const ar: Words = {
     price_required: 'اكتب السعر. 0 يعني أن مكالماته لا تكلف شيئًا.',
     other: 'توقف الاختبار.',
   },
-  sees: 'ما يمكنه رؤيته وإنفاقه',
+  sees: 'ما يمكنه رؤيته',
   sent: (company) => `ما يُرسَل إلى ${company}`,
   sentGeneric: 'ما يُرسَل إلى الشركة',
   voiceSent: [
@@ -339,6 +317,6 @@ const subscribe = (listener: () => void) => {
 
 export function useDecisionWords(): { w: Words; lang: 'en' | 'ar'; dir: 'ltr' | 'rtl'; locale: string } {
   const arabic = useSyncExternalStore(subscribe, () => navigator.language.startsWith('ar'), () => false);
-  // Arabic words with the figures people type and read in these fields
+  // Arabic words with the figures people read
   return arabic ? { w: ar, lang: 'ar', dir: 'rtl', locale: 'ar-u-nu-latn' } : { w: en, lang: 'en', dir: 'ltr', locale: 'en' };
 }

@@ -155,20 +155,7 @@ describe('promote and roll back', () => {
   });
 });
 
-describe('typing the spending for real checks', () => {
-  it('the monthly amount starts empty, is one for every job, and typing it is logged with who and what', async () => {
-    const world = makeWorld();
-    expect(await world.store.getMonth()).toEqual({ limitMicros: null, spentMicros: 0 });
-    expect((await world.config.view('discover-check')).spend).toEqual({ spentMicros: 0, paidRejectRetries: null });
-    await world.config.setMonth('0.25', 'admin-1');
-    expect(await world.store.getMonth()).toMatchObject({ limitMicros: 250_000 });
-    expect(world.store.events.filter((event) => event.action === 'month').map((event) => event.slot)).toEqual(['discover-check', 'picture-check', 'voice-check']);
-    expect(world.store.events.at(-1)).toMatchObject({ actorId: 'admin-1', evidence: { limitMicros: 250_000 } });
-    await world.config.setMonth(null, 'admin-1');
-    expect(await world.store.getMonth()).toMatchObject({ limitMicros: null });
-    await expect(world.config.setMonth('0.0000001', 'admin-1')).rejects.toMatchObject({ code: 'invalid_limit', status: 400 });
-  });
-
+describe('paid retries', () => {
   it('retries are a number that can be typed and put back to the standard one', async () => {
     const world = makeWorld();
     const view = await world.config.setLimits('discover-check', { paidRejectRetries: 3 }, 'admin-1');

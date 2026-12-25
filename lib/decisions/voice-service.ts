@@ -9,8 +9,8 @@ export function usableVoiceRevision(revision: RevisionRecord) {
 
 /** Told what a sent call cost. */
 export type Settle = (actualMicros: number | null) => Promise<void>;
-/** Why no money was reserved for a call, so that it is not sent. */
-export type SpendStop = Extract<VoiceCause, 'model_stopped' | 'minute_limit' | 'month_limit' | 'amount_not_set' | 'books_busy'>;
+/** Why a call was not booked, so that it is not sent. */
+export type SpendStop = Extract<VoiceCause, 'model_stopped' | 'minute_limit' | 'books_busy'>;
 /** The call's settle, or why it is held back (null: held back, with no cause to name). */
 export type Reserved = Settle | SpendStop | null;
 

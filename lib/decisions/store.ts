@@ -11,7 +11,6 @@ import type {
   RevisionState,
   SlotRecord,
   SpendRecord,
-  SpendRefusal,
   ValidationReport,
   Verdict, FirstAnswer } from '@/lib/decisions/types';
 
@@ -131,17 +130,13 @@ export interface DecisionStore {
 
   /** What a slot has spent, and how often a rejected paid answer is asked for again (null: nothing typed, the standard number). */
   getSpend(slot: DecisionSlotId): Promise<SpendRecord>;
-  /**
-   * Reserves `micros` from the monthly amount all slots share, in one conditional update, and counts it on the slot. Refused (never thrown)
-   * when no amount is typed or this would go past it. The reservation names its month, for settling.
-   */
-  reserveSpend(slot: DecisionSlotId, micros: number): Promise<{ period: string } | { refusal: SpendRefusal }>;
-  /** Replaces a reservation by the real charge; a charge that is not known leaves the reserved maximum counted. */
+  /** Counts `micros` for this month and for the slot BEFORE a paid call is sent. It is a count, never a stop. The answer names its month, for settling. */
+  reserveSpend(slot: DecisionSlotId, micros: number): Promise<{ period: string }>;
+  /** Corrects a count to what the call cost (null: not known, so the maximum stays). */
   settleSpend(slot: DecisionSlotId, period: string, reserved: number, actual: number | null): Promise<void>;
   setSpend(slot: DecisionSlotId, patch: { paidRejectRetries: number | null }): Promise<void>;
-  /** The monthly amount and what this month has committed of it. */
-  getMonth(): Promise<{ limitMicros: number | null; spentMicros: number }>;
-  setMonthLimit(limitMicros: number | null): Promise<void>;
+  /** What this month's checks have cost. */
+  getMonth(): Promise<{ spentMicros: number }>;
   /** Answers of this slot for this thing (any version, any route) that were paid for and then rejected: a bad answer, a route that was not the one asked for, an HTTP error. */
   countPaidRejects(slot: DecisionSlotId, subjectRef: string): Promise<number>;
 }

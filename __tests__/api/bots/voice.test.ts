@@ -162,8 +162,7 @@ describe('who may', () => {
 });
 
 describe('who the speaker is talking to', () => {
-  const live = (limit: bigint | null = BigInt(1_000_000)) => Object.assign(prisma, {
-    $queryRaw: async () => [{ limit, spent: BigInt(0) }],
+  const live = () => Object.assign(prisma, {
     decisionSlot: { findUnique: async () => ({ liveRevisionId: 'rev' }) },
     decisionRevision: { findUnique: async () => ({ providerId: 'conn' }) },
     decisionConnection: { findUnique: async () => ({ company: 'typesafe', url: 'https://api.typesafe.ai/v1/systems/run' }) },
@@ -173,12 +172,6 @@ describe('who the speaker is talking to', () => {
     expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ company: null });
     expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBe(false);
     expect((await call(putVoice, 'PUT', { sideTalkCheck: true })).status).toBe(400);
-  });
-
-  it('checks nothing while no monthly amount is typed', async () => {
-    live(null);
-    expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ company: null });
-    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBe(false);
   });
 
   it('checks every Brick once a check is in use, names the company the words go to, and tells the bot server', async () => {

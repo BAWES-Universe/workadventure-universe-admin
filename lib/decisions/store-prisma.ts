@@ -4,7 +4,7 @@ import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
 import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict, FirstAnswer } from '@/lib/decisions/types';
 import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
 import { isCompanyId } from './companies';
-import { readMonth, reserveMonth, setMonthLimit, settleMonth } from './month-spend';
+import { countMonth, readMonth, settleMonth } from './month-spend';
 import { companyLabel } from './wire';
 
 type Db = Prisma.TransactionClient | typeof prisma;
@@ -228,13 +228,11 @@ function build(db: Db): DecisionStore {
       return { committedMicros: row ? Number(row.committed) : 0, paidRejectRetries: row?.retries ?? null };
     },
     async reserveSpend(slot, micros) {
-      const reserved = await reserveMonth(db, micros);
-      if ('refusal' in reserved) return reserved;
-      // The slot's own total is a record; the monthly amount above is what stops spending
+      const counted = await countMonth(db, micros);
       await db.$executeRaw`
         INSERT INTO "decision_spend" ("slot", "committed_micros") VALUES (${slot}, ${micros}::bigint)
         ON CONFLICT ("slot") DO UPDATE SET "committed_micros" = "decision_spend"."committed_micros" + ${micros}::bigint, "updated_at" = CURRENT_TIMESTAMP`;
-      return reserved;
+      return counted;
     },
     async settleSpend(slot, period, reserved, actual) {
       if (actual === null) return; // unknown: the reserved maximum stays counted
@@ -250,9 +248,6 @@ function build(db: Db): DecisionStore {
     },
     async getMonth() {
       return readMonth(db);
-    },
-    async setMonthLimit(limitMicros) {
-      await setMonthLimit(db, limitMicros);
     },
     async countPaidRejects(slot, subjectRef) {
       const [row] = await db.$queryRaw<Array<{ count: bigint }>>`

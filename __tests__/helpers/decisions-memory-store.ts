@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ChangeEvent, DecisionStore, JobPatch, NewJob, NewRevision, RevisionPatch, SlotPatch } from '@/lib/decisions/store';
-import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord, SpendRecord, SpendRefusal } from '@/lib/decisions/types';
+import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord, SpendRecord } from '@/lib/decisions/types';
 
 /** The same contract as the Prisma store, in memory, for the engine and settings tests (no database needed). */
 export class MemoryDecisionStore implements DecisionStore {
@@ -163,18 +163,13 @@ export class MemoryDecisionStore implements DecisionStore {
     if (this.spendBroken) throw new Error('ledger down');
     return { ...(this.spend.get(slot) ?? { committedMicros: 0, paidRejectRetries: null }) };
   }
-  month: { limitMicros: number | null; spentMicros: number } = { limitMicros: null, spentMicros: 0 };
+  month = { spentMicros: 0 };
   async getMonth() {
     if (this.spendBroken) throw new Error('ledger down');
     return { ...this.month };
   }
-  async setMonthLimit(limitMicros: number | null) {
-    this.month.limitMicros = limitMicros;
-  }
-  async reserveSpend(slot: DecisionSlotId, micros: number): Promise<{ period: string } | { refusal: SpendRefusal }> {
+  async reserveSpend(slot: DecisionSlotId, micros: number): Promise<{ period: string }> {
     const row = await this.getSpend(slot);
-    if (this.month.limitMicros === null) return { refusal: 'spending_limit_required' };
-    if (this.month.spentMicros + micros > this.month.limitMicros) return { refusal: 'spending_limit_reached' };
     this.month.spentMicros += micros;
     this.spend.set(slot, { ...row, committedMicros: row.committedMicros + micros });
     return { period: '2026-12' };

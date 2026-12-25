@@ -6,11 +6,9 @@ const sql = read('20261217131000_decision_spend');
 const month = read('20261223120000_decision_connections');
 
 describe('the spending ledger migration', () => {
-  it('has no amount and no retry count in it: both start empty', () => {
-    expect(sql).not.toMatch(/limit_micros/i);
+  it('has no money limit anywhere, and no retry count typed for anyone', () => {
+    for (const text of [sql, month]) expect(text).not.toMatch(/limit_micros|INSERT INTO/i);
     expect(sql).toMatch(/"paid_reject_retries" INTEGER,/i);
-    expect(month).toMatch(/"limit_micros" BIGINT CHECK/i);
-    for (const text of [sql, month]) expect(text).not.toMatch(/"limit_micros" BIGINT NOT NULL|"limit_micros"[^,]*DEFAULT|INSERT INTO/i);
   });
 
   it('creates the table and the log index inside one lock-bounded transaction that makes no change to an existing table', () => {
@@ -21,8 +19,7 @@ describe('the spending ledger migration', () => {
     expect(sql).toMatch(/CREATE INDEX "decision_logs_slot_subject_ref_idx" ON "decision_logs"\("slot", "subject_ref"\)/i);
   });
 
-  it('refuses a zero amount, a negative count and a negative total in the table itself', () => {
-    expect(month).toMatch(/"limit_micros" IS NULL OR "limit_micros" > 0/i);
+  it('refuses a negative count and a negative total in the table itself', () => {
     expect(month).toMatch(/"committed_micros" BIGINT NOT NULL DEFAULT 0 CHECK \("committed_micros" >= 0\)/i);
     expect(sql).toMatch(/"committed_micros" >= 0/i);
     expect(sql).toMatch(/"paid_reject_retries" IS NULL OR "paid_reject_retries" >= 0/i);

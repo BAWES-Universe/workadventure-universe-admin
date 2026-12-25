@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS "voice_decision_logs" (
         'no_live_route', 'route_changed', 'timeout', 'invalid_result', 'unavailable', 'uncalibrated', 'limit',
         -- Why a check could not be made or used (lib/decisions/voice.ts VOICE_CAUSES)
         'key_refused', 'no_credit', 'provider_busy', 'provider_error', 'request_refused', 'no_answer', 'other_model', 'model_changed',
-        'model_stopped', 'minute_limit', 'month_limit', 'amount_not_set', 'books_busy')),
+        'model_stopped', 'minute_limit', 'books_busy')),
     "score" DOUBLE PRECISION CHECK ("score" BETWEEN 0 AND 1),
     "latency_ms" INTEGER NOT NULL CHECK ("latency_ms" >= 0),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP

@@ -12,7 +12,6 @@ import { claimVoiceKeyTry, healthOf, tryIsDue } from '@/lib/voice-key-health';
 import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits, servedVoiceLimits } from '@/lib/voice-limits';
 import { isBrick } from '@/lib/brick';
-import { readMonth } from '@/lib/decisions/month-spend';
 import { companyOf } from '@/lib/decisions/companies';
 import { LISTENING_KEY_LIMITS, SPEAKING_KEY_LIMITS, readVoiceKeyLimits, savedVoiceKeyLimits } from '@/lib/voice-limit-values';
 
@@ -277,17 +276,23 @@ const revisionView = (row: { number: number; profile: Prisma.JsonValue; note: st
   publishedAt: row.publishedAt,
 });
 
-/** The name of the company whose model checks who a spoken line is for, or null when no voice check is in use. */
+/**
+ * The name of the company whose model checks who a spoken line is for, or null when no voice check is in use. A lookup that fails is read
+ * as no check: the Brick's voice keeps working.
+ */
 async function voiceCheckCompany(): Promise<string | null> {
-  const slot = await prisma.decisionSlot.findUnique({ where: { slot: 'voice-check' }, select: { liveRevisionId: true } });
-  if (!slot?.liveRevisionId) return null;
-  // With no monthly amount typed nothing is checked, so there is no check in use
-  if ((await readMonth(prisma)).limitMicros === null) return null;
-  const revision = await prisma.decisionRevision.findUnique({ where: { id: slot.liveRevisionId }, select: { providerId: true } });
-  const connection = revision && (await prisma.decisionConnection.findUnique({ where: { id: revision.providerId }, select: { company: true, url: true } }));
-  if (!connection) return null;
-  // Your own server has no brand name: its host is what the words go to
-  return companyOf(connection.company)?.name || new URL(connection.url).host;
+  try {
+    const slot = await prisma.decisionSlot.findUnique({ where: { slot: 'voice-check' }, select: { liveRevisionId: true } });
+    if (!slot?.liveRevisionId) return null;
+    const revision = await prisma.decisionRevision.findUnique({ where: { id: slot.liveRevisionId }, select: { providerId: true } });
+    const connection = revision && (await prisma.decisionConnection.findUnique({ where: { id: revision.providerId }, select: { company: true, url: true } }));
+    if (!connection) return null;
+    // Your own server has no brand name: its host is what the words go to
+    return companyOf(connection.company)?.name || new URL(connection.url).host;
+  } catch {
+    console.warn('[BotVoice] voice_check_lookup_failed');
+    return null;
+  }
 }
 
 /** Everything a person managing the bot sees of its voice. */
