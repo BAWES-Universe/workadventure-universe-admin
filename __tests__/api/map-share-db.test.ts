@@ -5,7 +5,7 @@ const mockUser: { current: { id: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 import { prisma } from '@/lib/db';
 import { checkAppUse } from '@/lib/app-connections';
-import { createRequest, decide, OWNER_CARDS_PER_PERSON } from '@/lib/bot-actions';
+import { claim, createRequest, decide, OWNER_CARDS_PER_PERSON } from '@/lib/bot-actions';
 import { takeBack } from '@/lib/app-sharing';
 import { narrowSharesAfterMove } from '@/lib/map-share';
 import { flag } from '@/lib/permissions';
@@ -213,9 +213,9 @@ run('Apps a map Brick owner lets it use', () => {
   it('keeps a Brick moved by someone else from opening a share in a place its owner did not choose', async () => {
     as(people.owner.id);
     expect((await put(gmail, { audience: 'everyone' })).status).toBe(200);
-    await narrowSharesAfterMove(botId, people.owner.id);
+    await narrowSharesAfterMove(prisma, botId, people.owner.id);
     expect((await grant()).audience).toBe('everyone');
-    await narrowSharesAfterMove(botId, people.manager.id);
+    await narrowSharesAfterMove(prisma, botId, people.manager.id);
     expect((await grant()).audience).toBe('onlyMe');
   });
 
@@ -320,5 +320,40 @@ run('Apps a map Brick owner lets it use', () => {
     // Only the owner's tap counts
     await expect(decide(botId, first.action.id, { actorKey: people.sara.uuid, revision: 1, decision: 'approve' })).rejects.toMatchObject({ status: 403 });
     expect((await decide(botId, first.action.id, { actorKey: people.owner.uuid, revision: 1, decision: 'approve' })).outcome).toBe('decided');
+  });
+
+  it('asks again who may use it when the job starts', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'roles', roleIds: [staff], settings: { lookUp: 'asksFirst', make: 'asksFirst', change: 'asksFirst', deleteSend: 'asksFirst' } })).ok).toBe(true);
+    const row = await grant();
+    const approved = async () => {
+      const { action } = await createRequest(botId, {
+        proposalKey: randomUUID(),
+        requesterKey: people.owner.uuid,
+        conversationKey: `owner:${people.sara.uuid}`,
+        connectionRef: row.id,
+        toolName: 'send_email',
+        heading: 'deletesOrSends',
+        toolFingerprint: 'print',
+        policyRevision: row.policyRevision,
+        arguments: { n: randomUUID() },
+        askedByKey: people.sara.uuid,
+        askedIn: 'dm:!room',
+      });
+      await decide(botId, action.id, { actorKey: people.owner.uuid, revision: 1, decision: 'approve', startWithinSeconds: 600 });
+      return action.id;
+    };
+    // Still Staff: it starts
+    expect((await claim(botId, await approved())).claimed).toBe(true);
+    // The role is taken away between the yes and the start
+    const waits = await approved();
+    const mine = { member: { userId: people.sara.id, universeId: universe } };
+    await prisma.universeMemberRole.deleteMany({ where: mine });
+    const refused = await claim(botId, waits);
+    expect(refused).toMatchObject({ claimed: false, reason: 'stale', action: { status: 'closed', closedReason: 'cancelled' } });
+    expect(await prisma.botActionAttempt.count({ where: { requestId: waits } })).toBe(0);
+    const membership = await prisma.universeMember.findFirstOrThrow({ where: { userId: people.sara.id, universeId: universe } });
+    await prisma.universeMemberRole.create({ data: { memberId: membership.id, roleId: staff, allWorlds: true } });
+    await prisma.botActionRequest.deleteMany({ where: { botId } });
   });
 });

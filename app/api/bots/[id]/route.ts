@@ -11,7 +11,8 @@ import { parsePlayUri } from '@/lib/utils';
 import { z } from 'zod';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { toolTimeoutSecondsSchema } from '@/lib/bot-tool-timeout';
-import { maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
+import { lockBotForApps, maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
+import type { Prisma } from '@prisma/client';
 import { keepToolCallSetting, keepVisionPick } from '@/lib/bot-config-helpers';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { tellKeyOwnerMovedOff } from '@/lib/ai-key-moved-off';
@@ -570,16 +571,13 @@ export async function PUT(
       if (withoutVision) updateData.behaviorConfig = withoutVision;
     }
 
-    // Before the move is saved, so a share is never open in a place its owner did not choose (lib/map-share.ts)
-    if (resolvedRoomId && resolvedRoomId !== currentRoomId) await narrowSharesAfterMove(id, userId ?? null);
-
     // Update bot (updatedAt is automatically updated by Prisma)
     // Always update updatedById when any field changes
     if (userId) {
       updateData.updatedById = userId;
     }
 
-    const bot = await prisma.bot.update({
+    const save = (db: Prisma.TransactionClient) => db.bot.update({
       where: { id },
       data: updateData,
       include: {
@@ -611,6 +609,16 @@ export async function PUT(
         },
       },
     });
+    // A share is never open in a place its owner did not choose (lib/map-share.ts). Narrowed in the move's own transaction with
+    // the Brick held, so a move that fails narrows nothing and nothing is shared in between
+    const bot =
+      resolvedRoomId && resolvedRoomId !== currentRoomId
+        ? await prisma.$transaction(async (tx) => {
+            await lockBotForApps(tx, id);
+            await narrowSharesAfterMove(tx, id, userId ?? null);
+            return save(tx);
+          })
+        : await save(prisma);
 
     // What the bot runs on changed: the notices that said where it was are out of date
     if (nextRef !== existingBot.aiProviderRef || (validatedData.aiModel !== undefined && validatedData.aiModel !== existingBot.aiModel)) {

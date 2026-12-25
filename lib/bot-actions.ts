@@ -266,19 +266,29 @@ async function isOthersShare(db: Db, botId: string, connectionRef: string, reque
   return !requester || requester.isGuest || requester.id !== row.connection?.ownerId;
 }
 
+/**
+ * A request of someone else's for a shared App stands only while that person may still ask, on an App that is still shared, on,
+ * and the same owner's. Answers what the owner is told about them, or null. Read afresh each time: a role taken away, or a Brick
+ * that moved, after the card was made counts.
+ */
+async function askStands(botId: string, connectionRef: string, askedByKey: string, ownerKey: string) {
+  const row = await prisma.botMcpServer.findFirst({
+    where: { id: connectionRef, botId, audience: { not: null }, enabled: true },
+    select: { botId: true, audience: true, audienceRoles: true, connection: { select: { ownerId: true } } },
+  });
+  if (!row?.connection?.ownerId) return null;
+  const verdict = await checkShare(row, row.connection.ownerId, { requesterKey: askedByKey });
+  return verdict.allowed && verdict.askOwner?.ownerUuid === ownerKey ? verdict.askOwner : null;
+}
+
 /** Who asked, for a card that goes to the owner of a shared App. Refused unless that person may ask for it right now. */
 async function ownerAsk(botId: string, input: CreateRequestInput): Promise<{ askedByKey: string; askedIn: string; askedByLabel: string; askedPlace: string }> {
   const refused = () => new BotActionError(403, 'not_shared_owner', 'This App’s owner is not asked for that');
   if (!input.askedByKey || !input.askedIn || !input.conversationKey.startsWith(OWNER_KEY) || !input.connectionRef) throw refused();
   if (input.rememberScope) throw new BotActionError(400, 'remember_not_allowed', 'Remembering is not offered when the owner is asked');
-  const row = await prisma.botMcpServer.findFirst({
-    where: { id: input.connectionRef, botId, audience: { not: null }, enabled: true },
-    select: { botId: true, audience: true, audienceRoles: true, connection: { select: { ownerId: true } } },
-  });
-  if (!row?.connection?.ownerId) throw refused();
-  const verdict = await checkShare(row, row.connection.ownerId, { requesterKey: input.askedByKey });
-  if (!verdict.allowed || !verdict.askOwner || verdict.askOwner.ownerUuid !== input.requesterKey) throw refused();
-  return { askedByKey: input.askedByKey, askedIn: input.askedIn, askedByLabel: verdict.askOwner.askerLabel, askedPlace: verdict.askOwner.place };
+  const asker = await askStands(botId, input.connectionRef, input.askedByKey, input.requesterKey);
+  if (!asker) throw refused();
+  return { askedByKey: input.askedByKey, askedIn: input.askedIn, askedByLabel: asker.askerLabel, askedPlace: asker.place };
 }
 
 /**
@@ -665,6 +675,10 @@ export async function claim(
   input: { leaseSeconds?: number } = {},
   now: Date = new Date(),
 ): Promise<ClaimResult> {
+  // The person who asked is checked again now, however long the card waited and whatever restarted since. Before the transaction:
+  // a second connection taken inside it can leave the pool with none
+  const held = await load(prisma, botId, id);
+  const askEnded = !!held.askedByKey && !(held.connectionRef && (await askStands(botId, held.connectionRef, held.askedByKey, held.requesterKey)));
   return prisma.$transaction(async (tx) => {
     const row = await load(tx, botId, id);
     if (await closeIfLapsed(tx, row, now)) return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
@@ -676,7 +690,7 @@ export async function claim(
       return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     }
 
-    if (row.connectionRef && (await isOthersShare(tx, botId, row.connectionRef, row.requesterKey))) {
+    if (askEnded || (row.connectionRef && (await isOthersShare(tx, botId, row.connectionRef, row.requesterKey)))) {
       await move(tx, row, ['approved'], { status: 'closed', closedReason: 'cancelled', finishedAt: now }, 'cancel', null);
       return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     }

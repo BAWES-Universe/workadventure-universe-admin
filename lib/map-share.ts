@@ -135,6 +135,9 @@ export async function setShare(botId: string, userId: string, connectionId: stri
   const roleIds = input.audience === 'roles' ? await checkRoleIds(bot.room.world.universeId, input.roleIds) : [];
   return prisma.$transaction(async (tx) => {
     await lockBotForApps(tx, botId);
+    // The place the owner chose for is the place it still stands in: a move holds the Brick too
+    const stands = await tx.bot.findUnique({ where: { id: botId }, select: { roomId: true } });
+    if (stands?.roomId !== bot.roomId) throw new ShareError(409, 'This Brick was moved. Open it again.');
     const existing = await tx.botMcpServer.findFirst({ where: { botId, connectionId } });
     // Asked only when something is added here: a share that is there can always be narrowed, whatever else came to the Brick since
     const same = !existing || existing.audience === null ? await sameAppOnBrick(tx, botId, connection, { exceptConnectionId: connectionId }) : null;
@@ -187,18 +190,17 @@ export async function removeShare(botId: string, userId: string, connectionId: s
 /**
  * A Brick moved to another room by someone who is not the App's owner: "everyone" or a role there is not what the owner chose, so
  * the share goes back to only them (their headings stay) and what waited on it ends. They can open it again for the new place.
+ * Runs inside the move's own transaction, with the Brick held: a move that fails narrows nothing.
  */
-export async function narrowSharesAfterMove(botId: string, moverId: string | null): Promise<void> {
-  const rows = await prisma.botMcpServer.findMany({
+export async function narrowSharesAfterMove(tx: Prisma.TransactionClient, botId: string, moverId: string | null): Promise<void> {
+  const rows = await tx.botMcpServer.findMany({
     where: { botId, audience: { in: ['everyone', 'roles'] } },
     select: { id: true, connection: { select: { ownerId: true } } },
   });
   const ids = rows.filter((row) => !moverId || row.connection?.ownerId !== moverId).map((row) => row.id);
   if (ids.length === 0) return;
-  await prisma.$transaction(async (tx) => {
-    await tx.botMcpServer.updateMany({ where: { id: { in: ids } }, data: { audience: 'onlyMe', audienceRoles: Prisma.DbNull, policyRevision: { increment: 1 } } });
-    await endApprovalsForServers(tx, ids);
-  });
+  await tx.botMcpServer.updateMany({ where: { id: { in: ids } }, data: { audience: 'onlyMe', audienceRoles: Prisma.DbNull, policyRevision: { increment: 1 } } });
+  await endApprovalsForServers(tx, ids);
 }
 
 /**
