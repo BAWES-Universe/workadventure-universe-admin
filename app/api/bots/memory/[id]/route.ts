@@ -6,6 +6,7 @@ import { corsHeaders } from '@/lib/cors';
 import { accountForSave, adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
 import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
+import { storable } from '@/lib/storable-text';
 import { isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
@@ -166,7 +167,8 @@ export async function POST(
     requireServiceToken(request);
 
     const { id: botId } = await params;
-    const body = await request.json();
+    // One character the database refuses would otherwise fail every save of this person for as long as the line is kept
+    const body = storable(await request.json());
 
     const {
       memories,

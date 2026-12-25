@@ -162,11 +162,28 @@ run('what a bot remembers about a person (real database)', () => {
 
     it('answers an error, not "saved", when the write fails', async () => {
       const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
-      // Postgres takes no NUL in a text column
-      const answer = await send(9000, 'lost', { userName: 'a\u0000b' });
-      expect(answer.status).toBe(500);
-      expect((await answer.json()).status).toBeUndefined();
-      logged.mockRestore();
+      const failing = jest.spyOn(prisma, '$transaction').mockRejectedValue(new Error('the database is away'));
+      try {
+        const answer = await send(9000, 'lost');
+        expect(answer.status).toBe(500);
+        expect((await answer.json()).status).toBeUndefined();
+      } finally {
+        failing.mockRestore();
+        logged.mockRestore();
+      }
+    });
+
+    it.each([
+      ['half an emoji', 'hi \ud83d', 'hi \ufffd'],
+      ['a NUL', 'hi\u0000 there', 'hi there'],
+      ['a whole emoji', 'hi \u{1F600}', 'hi \u{1F600}'],
+    ])('saves a line with %s in it, and what comes after', async (_name, line, kept) => {
+      const answer = await send(9000, line, { userName: 'Sa\u0000ra', emotions: { wounds: [{ trigger: line }] } });
+      expect(answer.status).toBe(200);
+      expect(await lines()).toEqual([kept]);
+      const row = await rows(melodyId, people.sara.uuid);
+      expect(row?.userName).toBe('Sara');
+      expect(row?.emotions).toEqual({ wounds: [{ trigger: kept }] });
     });
   });
 
