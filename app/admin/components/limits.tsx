@@ -654,7 +654,7 @@ export function brickLimits(values: BrickLimits): Limit[] {
     {
       id: 'guideWaitSeconds',
       label: 'Seconds a Brick waits for someone it is guiding',
-      hint: 'When a Brick takes someone somewhere and they fall behind, it stops and waits this long. Then it says it is heading back and offers them the way.',
+      hint: 'How long a Brick waits for the person it is taking somewhere: when they fall behind, or while it cannot get closer on its way to them. Then it goes back and offers them the way.',
       unit: 'seconds',
       value: values.guideWaitSeconds,
       recommended: recommended.guideWaitSeconds,
