@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { authenticatedFetch, getClientSessionId } from '@/lib/client-auth';
+import { answerSignInReturns } from '@/lib/sign-in-return-client';
 import { isInsideFrame } from '@/lib/orbit-frame';
 import type { OrbitView } from '@/lib/orbit-bridge';
 import { rememberResumePath } from '@/lib/resume-path';
@@ -44,6 +45,8 @@ interface HistoryEntry {
 
 export default function AdminShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  // An App's sign-in window hands its return to an open Orbit page, which finishes it as the person signed in here
+  useEffect(() => answerSignInReturns(authenticatedFetch, () => !!getClientSessionId()), []);
   const [bootstrap, setBootstrap] = useState<AdminBootstrap | null>(null);
   // An error belongs to the request that failed: another page or another try hides it at once.
   const [failure, setFailure] = useState<{ message: string; request: string } | null>(null);
