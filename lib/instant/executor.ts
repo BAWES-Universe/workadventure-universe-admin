@@ -220,6 +220,7 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
           toolkit: admitted.toolkit,
           argsHash: fingerprint,
           priceVersion: admitted.priceVersion,
+          units: admitted.units,
           topMicros: BigInt(admitted.topMicros),
           holdMicros: BigInt(holdMicros),
           markupBps: limits.markupBps ?? 0,

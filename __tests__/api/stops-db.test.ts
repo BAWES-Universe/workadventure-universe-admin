@@ -232,7 +232,7 @@ run('what stopped, and what an admin’s Brick tells them', () => {
   });
 
   it('a tool that cost more than its price stays held after Instant is back, is said, and is tried again after a week', async () => {
-    const hold = (charged: number) => prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'TAVILY_SEARCH', topMicros: 8_600, priceVersion: INSTANT_PRICE_VERSION }, charged));
+    const hold = (charged: number) => prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'TAVILY_SEARCH', topMicros: 8_600, priceVersion: INSTANT_PRICE_VERSION, units: 1 }, charged));
     await hold(900_000_000);
     expect(Object.keys(await heldInstantTools())).toEqual(['TAVILY_SEARCH']);
     const [stop] = await readStops();
@@ -246,8 +246,8 @@ run('what stopped, and what an admin’s Brick tells them', () => {
   });
 
   it('a held page reader is compared page for page, and a forgotten or old-table charge is not brought back', async () => {
-    const hold = (pages: number, charged: number, at = new Date(), priceVersion = INSTANT_PRICE_VERSION) =>
-      prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'EXA_GET_CONTENTS_ACTION', topMicros: pages * 1_000 + instantCallFeeMicros(), priceVersion }, charged, at));
+    const hold = (pages: number, charged: number, at = new Date(), priceVersion = INSTANT_PRICE_VERSION, units: number | null = pages) =>
+      prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'EXA_GET_CONTENTS_ACTION', topMicros: pages * 1_000 + instantCallFeeMicros(), priceVersion, units }, charged, at));
     const tenPages = 10_000 + instantCallFeeMicros();
     // Ten pages within today's price for ten pages: not held, though far above the price of one
     await hold(10, tenPages);
@@ -259,7 +259,12 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     await hold(1, 8_601);
     expect((await heldInstantTools()).EXA_GET_CONTENTS_ACTION).toMatchObject({ chargedMicros: 8_601, units: 1 });
     await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
+    // A run sent before the table was changed still holds when today's price for its pages does not cover it
     await hold(1, 43_000, new Date(), 'an-older-table');
+    expect(Object.keys(await heldInstantTools())).toEqual(['EXA_GET_CONTENTS_ACTION']);
+    await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
+    // One saved before units were kept, under another table: its pages are not guessed
+    await hold(1, 43_000, new Date(), 'an-older-table', null);
     expect(await heldInstantTools()).toEqual({});
   });
 

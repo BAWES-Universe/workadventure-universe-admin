@@ -39,14 +39,17 @@ const remembered = (held: HeldTool, now: Date, forgetAfterMs: number): boolean =
 
 /**
  * Keeps what a run of this tool cost, and for how many units. Inside the transaction that stops Instant for it, which holds the
- * state lock. A run priced by an older table says nothing about today's price, so it holds nothing.
+ * state lock. Whether it holds is decided against today's price for as many units. A run saved before units were kept has them
+ * worked out from its top price, which only today's table can do.
  */
-export async function holdInstantTool(tx: Prisma.TransactionClient, run: { toolSlug: string; topMicros: bigint | number; priceVersion: string }, chargedMicros: number, at: Date = new Date()): Promise<void> {
+export async function holdInstantTool(tx: Prisma.TransactionClient, run: { toolSlug: string; topMicros: bigint | number; priceVersion: string; units: number | null }, chargedMicros: number, at: Date = new Date()): Promise<void> {
   const price = priceOf(run.toolSlug);
-  if (!price || run.priceVersion !== INSTANT_PRICE_VERSION) return;
+  if (!price) return;
+  const units = run.units ?? (run.priceVersion === INSTANT_PRICE_VERSION ? Math.max(1, Math.round((Number(run.topMicros) - price.fee) / price.unit)) : null);
+  if (units === null) return;
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('instant:state'))`;
   const saved = parse((await tx.appSetting.findUnique({ where: { key: KEY } }))?.value);
-  const next: HeldTool = { chargedMicros, units: Math.max(1, Math.round((Number(run.topMicros) - price.fee) / price.unit)), at: at.toISOString() };
+  const next: HeldTool = { chargedMicros, units, at: at.toISOString() };
   // Of two charges still remembered, the dearer one per unit is the one our price has to cover
   const before = saved[run.toolSlug];
   const perUnit = (held: HeldTool): number => (held.chargedMicros - price.fee) / held.units;

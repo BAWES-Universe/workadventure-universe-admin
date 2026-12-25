@@ -4576,6 +4576,8 @@ model InstantRun {
   priceVersion      String    @map("price_version") @db.VarChar(40)
   // The trusted top price of the run, all fees included, and what was held from the person's credit for it
   topMicros         BigInt    @map("top_micros")
+  /// The most priced units the run could cost (pages of a read; one for a search); null for a run saved before this was kept
+  units             Int?
   holdMicros        BigInt    @map("hold_micros")
   // The markup (in basis points) the hold was made with: the charge is always worked out with this one, so a settlement said again
   // after the markup was changed asks the books for the same amount as the first time
