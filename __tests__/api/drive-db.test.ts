@@ -162,6 +162,34 @@ run('the Drive', () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
 
+  it('leaves a second copy alone when clearing it would lose something or let more people read more', async () => {
+    const older = await sent('sara', brickId, 'poster.pdf', 500, hash('d'));
+    const newer = await sent('sara', brickId, 'poster.pdf', 500, hash('d'));
+    const set = (id: string, data: object) => prisma.botFile.update({ where: { id }, data });
+    const extra = async () => (await copiesSize(people.sara.id)).count;
+    const both = [people.sara.uuid, people.omar.uuid];
+    expect(await extra()).toBe(1);
+    // Joined, omar would read a caption or a request that was never put in front of them
+    await set(older, { seenBy: both });
+    await set(newer, { seenBy: [people.sara.uuid], line: 'for my eyes' });
+    expect(await extra()).toBe(0);
+    await set(newer, { line: null, madePrompt: 'my private request' });
+    expect(await extra()).toBe(0);
+    // Others saw it in a chat the kept one did not come in
+    await set(newer, { madePrompt: null, chatRef: 'dm-elsewhere' });
+    expect(await extra()).toBe(0);
+    await set(newer, { chatRef: 'dm-sara' });
+    expect(await extra()).toBe(1);
+    // Only the older one had its text read, or is stored here
+    await set(older, { textState: 'kept', textChars: 4 });
+    expect(await extra()).toBe(0);
+    await set(older, { textState: 'none', textChars: 0 });
+    await set(newer, { bucket: null, fileId: null, url: 'https://example.test/poster.pdf' });
+    expect(await extra()).toBe(0);
+    await prisma.botFile.deleteMany({ where: { id: { in: [older, newer] } } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
   it('counts leftovers from the saved copy and asks the computer to clear them when it is next on', async () => {
     await prisma.brickComputer.upsert({
       where: { botId: brickId },
@@ -190,6 +218,9 @@ run('the Drive', () => {
     expect((await overview('sara')).limit).toBe(1024 ** 3);
     await expect(sent('sara', brickId, 'huge.bin', 1024 ** 3)).rejects.toMatchObject({ code: 'drive_full' });
     await sent('sara', brickId, 'small.txt', 5);
+    // A file sent without its size is taken only with room for the most it can be measured as
+    const unsized = await driveRoomCheck(brickId, people.sara.id, null, new Date());
+    expect(await prisma.$transaction((tx) => unsized!(tx))).toBe(true);
     signIn('sara');
     expect((await more(posted('/more', {}))).status).toBe(200);
     expect((await overview('sara')).asked).toBe(true);

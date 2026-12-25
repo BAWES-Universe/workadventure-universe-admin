@@ -4,6 +4,9 @@ import { getServerLimits } from '@/lib/bot-limits';
 import { driveLimitBytes } from '@/lib/drive-limits';
 import { driveUsage } from '@/lib/drive-usage';
 
+// A file sent without its size is measured afterwards, up to this much (the bot server's fingerprint read)
+const MEASURED_UP_TO = 25 * 1024 * 1024;
+
 /**
  * Whether a file a person sends may be kept. Null when nothing limits it: no amount was typed, or the Brick is not theirs (what
  * is sent to someone else's Brick is not in their Drive). Otherwise a check to run inside the transaction that saves the file: it
@@ -23,7 +26,7 @@ export async function driveRoomCheck(
   return async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`drive-room:${userId}`}, 0))`;
     const { used } = await driveUsage(userId, now, { db: tx, findable: files.findable });
-    // A file of unknown size is taken only while some room is left
-    return bytes === null || bytes <= 0 ? used < limit : used + bytes <= limit;
+    // A file of unknown size is taken only while there is room for the most it can be measured as
+    return used + (bytes === null || bytes <= 0 ? MEASURED_UP_TO : bytes) <= limit;
   };
 }

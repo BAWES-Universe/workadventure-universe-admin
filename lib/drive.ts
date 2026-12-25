@@ -140,8 +140,12 @@ export async function driveSearch(userId: string, query: string | null, now: Dat
 }
 
 // Same file twice: rows of one Brick with the same content fingerprint and the same maker, among those the Brick can still find.
-// The newest stays, so the one kept is the one that lasts longest. A copy under another name that someone else saw, and the kept
-// one they did not, is left alone: joining them would show them a name they never saw.
+// The newest stays, so the one kept is the one that lasts longest. A copy is only counted as extra when nothing goes with it and
+// nobody reads more than before:
+// - joined with the kept one, its viewers read the kept one's name, caption and request, so those must match unless every one
+//   of them saw the kept one already;
+// - a copy others saw in another chat stays, as the kept one would not work for them there;
+// - a copy whose text was read, or whose file is stored here, stays when the kept one has no text or is only a link.
 const copiesOf = (userId: string, since: Date | null) => Prisma.sql`
   SELECT f.id, f.keep_id, f.bucket, f.file_id,
          -- A copy that opens the very same stored file as the one kept takes no room of its own
@@ -152,13 +156,21 @@ const copiesOf = (userId: string, since: Date | null) => Prisma.sql`
            FIRST_VALUE(id) OVER same AS keep_id,
            FIRST_VALUE(bucket) OVER same AS first_bucket,
            FIRST_VALUE(file_id) OVER same AS first_file,
-           name, seen_by, FIRST_VALUE(name) OVER same AS keep_name, FIRST_VALUE(seen_by) OVER same AS keep_seen
+           name, seen_by, FIRST_VALUE(name) OVER same AS keep_name, FIRST_VALUE(seen_by) OVER same AS keep_seen,
+           line, FIRST_VALUE(line) OVER same AS keep_line, made_prompt, FIRST_VALUE(made_prompt) OVER same AS keep_prompt,
+           chat_kind, FIRST_VALUE(chat_kind) OVER same AS keep_chat_kind, chat_ref, FIRST_VALUE(chat_ref) OVER same AS keep_chat_ref,
+           text_state, FIRST_VALUE(text_state) OVER same AS keep_text
     FROM bot_files
     WHERE owner_id = ${userId} AND sha256 IS NOT NULL AND source IN ('bot', 'person') AND expires_at IS NULL
       AND (${since}::timestamp IS NULL OR created_at >= ${since}::timestamp)
     WINDOW same AS (PARTITION BY bot_id, sha256, source ORDER BY created_at DESC, id DESC)
   ) f
-  WHERE f.place > 1 AND (f.name = f.keep_name OR f.seen_by <@ f.keep_seen)`;
+  WHERE f.place > 1
+    AND (f.seen_by <@ f.keep_seen
+         OR (f.name = f.keep_name AND f.line IS NOT DISTINCT FROM f.keep_line AND f.made_prompt IS NOT DISTINCT FROM f.keep_prompt))
+    AND (cardinality(f.seen_by) <= 1 OR (f.chat_kind = f.keep_chat_kind AND f.chat_ref = f.keep_chat_ref))
+    AND NOT (f.text_state = 'kept' AND f.keep_text <> 'kept')
+    AND NOT (COALESCE(f.bucket, '') <> '' AND COALESCE(f.first_bucket, '') = '')`;
 
 type Copy = { id: string; keep_id: string; bucket: string | null; file_id: string | null; size_bytes: number | null };
 

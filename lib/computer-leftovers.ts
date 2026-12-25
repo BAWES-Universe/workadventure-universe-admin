@@ -45,10 +45,13 @@ export class Leftovers {
   }
 }
 
-/** The command that removes them, run in the home folder by the computer's own user. */
+/**
+ * The command that removes them, run in the home folder by the computer's own user. Each step ends itself, so nothing is still
+ * removing once the two minutes Orbit waits are over and a job may start.
+ */
 export const CLEAR_LEFTOVERS_COMMAND = [
   'cd "$HOME" || exit 1',
-  `find . -mindepth 1 -name '.*' -prune -o -type d -name node_modules -prune -exec sh -c 'for dir; do [ -f "\${dir%/node_modules}/package.json" ] && rm -rf -- "$dir"; done' sh {} +`,
-  "find . -mindepth 1 -name '.*' -prune -o -type d -name __pycache__ -prune -exec rm -rf -- {} +",
-  `rm -rf -- ${CACHE_DIRS.join(' ')}`,
+  `timeout 50 find . -mindepth 1 -name '.*' -prune -o -type d -name node_modules -prune -exec sh -c 'for dir; do [ -f "\${dir%/node_modules}/package.json" ] && rm -rf -- "$dir"; done' sh {} +`,
+  "timeout 30 find . -mindepth 1 -name '.*' -prune -o -type d -name __pycache__ -prune -exec rm -rf -- {} +",
+  `timeout 30 rm -rf -- ${CACHE_DIRS.join(' ')}`,
 ].join('\n');
