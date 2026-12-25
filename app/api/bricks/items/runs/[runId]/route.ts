@@ -36,8 +36,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
  *     complete?, more?, raised?: [{ source, ref, state? }], held?: [{ source, ref, state? }] }
  * How the run went. It is recorded as reported, failed ones too; what it means for the item is applied only while the item
  * is still as it was when the run was claimed. Answers { item, applied, failuresInRow, tellPerson, askPerson }: `tellPerson` is true once, when a failure is the one Brick must tell
- * the person about (the first for a reminder or briefing; for a watch or goal the one that reaches the Limits setting). `reached` closes a goal and
- * needs the evidence in `result`. `ask` is a goal that is not sure it reached its outcome, or whose date has passed: `askPerson` names that question once
+ * the person about (the first for a reminder or briefing; for a watch or goal the one that reaches the Limits setting). `reached` is a goal that found its
+ * outcome, with the evidence in `result`: it never closes the goal, it raises the goal's question (only its owner closes it). `ask` is a goal that is not sure it reached its outcome, or whose date has passed: `askPerson` names that question once
  * (close it, keep going, change it) until the bot server confirms it asked (POST .../asked), and later checks add none while it is open.
  * `complete` says the run saw everything it meant to (it moves the check's "look from here" time only when the item was unchanged and, if it spoke, its message was delivered).
  * `raised` and `held` are the source's own ids for what the run saw and what it left out because it was already told (never a subject, words or a link): they are

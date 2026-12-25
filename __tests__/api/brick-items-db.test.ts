@@ -987,7 +987,7 @@ run('goals and tasks, in a real database', () => {
     }
   });
 
-  it('a goal ends on its outcome and stops only the checks it set; a reminder the person set stays', async () => {
+  it('a found outcome asks its person, and only their "done" closes the goal and the checks it set; a reminder of theirs stays', async () => {
     const noor = await person('noor');
     const goal = await set(noor, { kind: 'goal', words: 'Get my visa', outcome: 'The visa is issued', cadence: { type: 'every', minutes: 60 } });
     const check = await createItem(noor.brickId, { userId: noor.uuid, kind: 'watch', words: 'Look at the embassy page', condition: 'It says approved', cadence: { type: 'every', minutes: 120 }, parentId: goal.id }, NOW);
@@ -997,7 +997,9 @@ run('goals and tasks, in a real database', () => {
     expect(await createItem(noor.brickId, { userId: noor.uuid, kind: 'watch', words: 'x', condition: 'y', cadence: { type: 'every', minutes: 120 }, parentId: 'nope' }, NOW)).toMatchObject({ ok: false, code: 'needs_goal' });
     const [started] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === goal.id);
     const ended = await finishRun(started.runId, { attempt: started.attempt, state: 'done', outcome: 'spoke', result: 'The visa is issued', reached: true, progress: { statusLine: 'Visa issued' } }, at(HOUR + 2 * MIN));
-    expect(ended).toMatchObject({ ok: true, applied: true, item: { state: 'done', result: 'The visa is issued' } });
+    expect(ended).toMatchObject({ ok: true, applied: true, askPerson: 'unsure', item: { state: 'on', asking: 'unsure' } });
+    expect(await prisma.brickItem.findUnique({ where: { id: (check as { item: { id: string } }).item.id } })).toMatchObject({ state: 'on' });
+    expect(await changeItem(noor.brickId, goal.id, { userId: noor.uuid, action: 'done' }, at(HOUR + 3 * MIN))).toMatchObject({ ok: true, item: { state: 'done', result: 'The visa is issued', asking: null } });
     expect(await prisma.brickItem.findUnique({ where: { id: (check as { item: { id: string } }).item.id } })).toMatchObject({ state: 'done', nextDueAt: null });
     expect(await prisma.brickItem.findUnique({ where: { id: reminder.id } })).toMatchObject({ state: 'on' });
     // Pausing a goal pauses its checks; resuming brings them back
@@ -1152,7 +1154,7 @@ run('goals and tasks, in a real database', () => {
       expect(await itemRow(changing.goal.id)).toMatchObject({ askKind: null, askKept: null });
     });
 
-    it('reaching the outcome closes the goal, needs the evidence, and ends its question', async () => {
+    it('a "reached" report needs the evidence, asks over an open question, and never closes the goal', async () => {
       const { goal } = await newGoal('askreach');
       await check(goal, 1, unsure);
       // A goal says so with the result, and is never done and asking at once
@@ -1161,8 +1163,8 @@ run('goals and tasks, in a real database', () => {
       expect(runReportSchema.safeParse({ state: 'done', attempt: 1, reached: true, result: 'Issued', ask: 'unsure' }).success).toBe(false);
       expect(runReportSchema.safeParse({ state: 'done', attempt: 1, reached: true, result: 'Visa issued on 12 Nov' }).success).toBe(true);
       const ended = await check(goal, 2, { state: 'done', outcome: 'spoke', result: 'The visa was issued on 12 Nov', reached: true });
-      expect(ended).toMatchObject({ askPerson: null, item: { state: 'done', asking: null } });
-      expect(await itemRow(goal.id)).toMatchObject({ askKind: null, askRunId: null });
+      expect(ended).toMatchObject({ askPerson: 'unsure', item: { state: 'on', asking: 'unsure' } });
+      expect(await itemRow(goal.id)).toMatchObject({ state: 'on', askKind: 'unsure', askRunId: ended.runId, askKept: 'found' });
     });
 
     it('asks only for a goal, only while its run is still the item, and never for a failed run', async () => {
@@ -1349,19 +1351,19 @@ run('goals and tasks, in a real database', () => {
     });
 
     it('a run that has written a call holds no place more, so nothing is counted twice', async () => {
-      const gsonce = await person('gsonce');
-      const first = await set(gsonce, { kind: 'watch', words: 'One', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const gspast = await person('gspast');
+      const first = await set(gspast, { kind: 'watch', words: 'One', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       // Set a little later, so it falls due after the first one's run has been handed out
-      const second = await set(gsonce, { kind: 'watch', words: 'Two', condition: 'It drops', cadence: { type: 'every', minutes: 60 } }, at(3 * MIN));
+      const second = await set(gspast, { kind: 'watch', words: 'Two', condition: 'It drops', cadence: { type: 'every', minutes: 60 } }, at(3 * MIN));
       // 7 of the 9 calls goals and tasks may use are used
-      await usage(gsonce, 7, 'task');
+      await usage(gspast, 7, 'task');
       expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), first.id)).toHaveLength(1);
       // The run writes one call, naming itself, while it is still open: 8 are counted, and it holds no place more
       const started = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId: first.id } });
-      await prisma.botsAiUsage.create({ data: { botId: gsonce.brickId, providerId: 'universe-ai', talkedPersonId: gsonce.id, channel: 'task', brickRunId: started.id, timestamp: at(HOUR + 3 * MIN) } });
+      await prisma.botsAiUsage.create({ data: { botId: gspast.brickId, providerId: 'universe-ai', talkedPersonId: gspast.id, channel: 'task', brickRunId: started.id, timestamp: at(HOUR + 3 * MIN) } });
       const work = await claimWork(at(HOUR + 5 * MIN));
       expect(mineIn(work, second.id)).toHaveLength(1);
-      expect(work.held.filter((one) => one.userId === gsonce.uuid)).toEqual([]);
+      expect(work.held.filter((one) => one.userId === gspast.uuid)).toEqual([]);
     });
 
     it('lets a waiting item carry on before its window ends when room comes back: extra usage, or its Brick moved to its own key', async () => {
@@ -1657,6 +1659,35 @@ run('goals and tasks, in a real database', () => {
       await prisma.botsAiProvider.update({ where: { providerId: `key-${gsprior.id}` }, data: { downSince: null } });
       expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toHaveLength(1);
       expect((await runsOf(watch.id))[0]).toMatchObject({ attempts: 2, universeAi: true });
+    });
+
+    it('checks each try for itself: one let in on Universe AI earlier does not cover a later try whose own key stops serving', async () => {
+      const gseach = await person('gseach');
+      await ownKey(gseach, { downSince: NOW });
+      const watch = await set(gseach, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id)).toHaveLength(1);
+      await prisma.botsAiProvider.update({ where: { providerId: `key-${gseach.id}` }, data: { downSince: null } });
+      const [second] = mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id) as { itemId: string; runId: string; attempt: number }[];
+      await usage(gseach, 30, 'dm');
+      expect(await checkRun(second.runId, second.attempt, at(HOUR + 31 * MIN), 'universe')).toEqual({ ok: false, reason: 'no_room' });
+      expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped', universeAi: true });
+    });
+
+    it('a try admitted late finishes past the limit, and a run counted already is not counted again', async () => {
+      const gsfinish = await person('gsfinish');
+      await ownKey(gsfinish, { downSince: NOW });
+      const watch = await set(gsfinish, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id)).toHaveLength(1);
+      await prisma.botsAiProvider.update({ where: { providerId: `key-${gsfinish.id}` }, data: { downSince: null } });
+      const [second] = mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id) as { itemId: string; runId: string; attempt: number }[];
+      await saveServerLimits({ bricks: { runsPerDay: 1 } }, gsfinish.id);
+      try {
+        expect(await checkRun(second.runId, second.attempt, at(HOUR + 31 * MIN), 'universe')).toEqual({ ok: true });
+        await usage(gsfinish, 30, 'dm');
+        expect(await checkRun(second.runId, second.attempt, at(HOUR + 32 * MIN), 'universe')).toEqual({ ok: true });
+      } finally {
+        await saveServerLimits({ bricks: { runsPerDay: 24 } }, gsfinish.id);
+      }
     });
 
     it('takes a try refused for usage back as the same run, so a message it may have sent is not sent twice', async () => {

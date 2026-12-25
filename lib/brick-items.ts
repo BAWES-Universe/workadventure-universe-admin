@@ -822,7 +822,7 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
         JOIN "brick_items" i ON i."id" = r."item_id"
         JOIN "bots" b ON b."id" = i."bot_id"
         WHERE r."state" = 'claimed' AND r."lease_until" > ${now} AND r."item_reminder" = false AND r."id" <> ${ownRunId}
-          AND i."owner_id" = ${ownerId} AND i."kind" <> 'reminder' AND (r."universe_ai" OR b."ai_provider_ref" = ${UNIVERSE_AI_REF})
+          AND i."owner_id" = ${ownerId} AND i."kind" <> 'reminder' AND (r."universe_attempt" = r."attempts" OR (r."universe_attempt" IS NULL AND r."universe_ai") OR b."ai_provider_ref" = ${UNIVERSE_AI_REF})
           AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
   const inFlight = Number(rows[0]?.in_flight ?? 0);
   const used = Number(rows[0]?.counted ?? 0) + inFlight;
@@ -1136,7 +1136,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         }
         // Who pays may have changed since it was first handed out (the own key went Down). One not yet said asks the model again, so
         // it is checked like a new one; one already said is only reported, and is handed out as it is.
-        let universeAi = run.universeAi;
+        let { universeAi, universeAttempt } = run;
         if (!run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
           const onUniverse = await paidByUniverse(tx, bot.aiProviderRef, bot.ownerId);
@@ -1157,11 +1157,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
               return null;
             }
             await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+            universeAttempt = run.attempts + 1;
           }
           // Once a run has used Universe AI it stays counted, whoever pays for a later try
           universeAi = universeAi || onUniverse;
         }
-        return tx.brickItemRun.update({ where: { id }, data: { attempts: { increment: 1 }, leaseUntil: lease, universeAi }, include: RUN_INCLUDE });
+        return tx.brickItemRun.update({ where: { id }, data: { attempts: { increment: 1 }, leaseUntil: lease, universeAi, universeAttempt }, include: RUN_INCLUDE });
       });
       if (again && 'notice' in again) failed.push(again.notice);
       else if (again) out.push(claimedOf(again));
@@ -1212,7 +1213,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           }
         }
         // It is the person's run now. The item's own time, held wait and state are not touched: it was extra.
-        const handed = await tx.brickItemRun.update({ where: { id }, data: { state: 'claimed', claimedAt: now, leaseUntil: lease, attempts: 1, late: false, fresh: false, universeAi: onUniverse }, include: RUN_INCLUDE });
+        const handed = await tx.brickItemRun.update({ where: { id }, data: { state: 'claimed', claimedAt: now, leaseUntil: lease, attempts: 1, late: false, fresh: false, universeAi: onUniverse, universeAttempt: onUniverse ? 1 : null }, include: RUN_INCLUDE });
         if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
         return handed;
       });
@@ -1364,11 +1365,11 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           if (today >= limits.runsPerDay) return null;
         }
 
-        if (takeBack) await tx.brickItemRun.update({ where: { id: takeBack.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 }, universeAi: takeBack.universeAi || onUniverse, late: takeBack.late || (reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE), fresh: takeBack.fresh || (!reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE) } });
+        if (takeBack) await tx.brickItemRun.update({ where: { id: takeBack.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 }, universeAi: takeBack.universeAi || onUniverse, ...(onUniverse ? { universeAttempt: takeBack.attempts + 1 } : {}), late: takeBack.late || (reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE), fresh: takeBack.fresh || (!reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE) } });
         // The run, once per item and due time: the unique pair is the backstop under the row lock
         const made = takeBack ? [{ id: takeBack.id }] : await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
-          INSERT INTO "brick_item_runs" ("id", "item_id", "due_at", "revision", "claimed_at", "lease_until", "late", "fresh", "universe_ai")
-          VALUES (${randomUUID()}, ${id}, ${dueAt}, ${item.revision}, ${now}, ${lease}, ${overdue && reminderLike}, ${overdue && !reminderLike}, ${onUniverse})
+          INSERT INTO "brick_item_runs" ("id", "item_id", "due_at", "revision", "claimed_at", "lease_until", "late", "fresh", "universe_ai", "universe_attempt")
+          VALUES (${randomUUID()}, ${id}, ${dueAt}, ${item.revision}, ${now}, ${lease}, ${overdue && reminderLike}, ${overdue && !reminderLike}, ${onUniverse}, ${onUniverse ? 1 : null})
           ON CONFLICT ("item_id", "due_at") DO NOTHING
           RETURNING "id"`);
         // The next one is the first still to come: after an outage everything missed but this one is skipped, never replayed. A snoozed
@@ -1507,7 +1508,7 @@ export const runReportSchema = z
     error: line(300).nullish(),
     /** A goal's progress after this run. Applied only while the item is still the revision the run was claimed for. */
     progress: z.object({ statusLine: line(300).nullish(), steps: stepsSchema.optional(), waitingFor: line(300).nullish() }).strict().optional(),
-    /** A goal that reached the outcome the person named: it closes itself, stops its own checks and moves to Done. It says so with the evidence, in `result`. */
+    /** A goal that found the outcome the person named, with the evidence in `result`. It never closes the goal: its person is asked. */
     reached: z.boolean().optional(),
     /** A goal that is not sure it reached its outcome, or whose date has passed, needs to ask its person once: close it, keep going, or change it. */
     ask: z.enum(GOAL_ASKS).optional(),
@@ -1558,15 +1559,15 @@ export async function checkRun(runId: string, attempt: number, now: Date = new D
   }
   if (item.revision !== run.revision) return { ok: false, reason: 'changed' };
   // Who pays is settled when the model is reached, not when the run was handed out: an own key that stopped serving in between means
-  // Universe AI would pay for a run that was never checked against the person's usage
-  if (paidBy === 'universe' && !run.universeAi && !run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) return admitOnUniverse(run.id, attempt, item, now);
+  // Universe AI would pay for a try that was never checked against the person's usage. An earlier try's check does not count for this one
+  if (paidBy === 'universe' && run.universeAttempt !== run.attempts && !run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) return admitOnUniverse(run.id, attempt, item, now);
   return { ok: true };
 }
 
 /** How soon an item whose run could not be admitted late is looked at again. */
 const LATE_ADMISSION_RETRY = 5 * MINUTE;
 
-/** The checks a claim makes for a run on Universe AI, for one handed out as running on its owner's own key: taken on, or dropped. */
+/** The checks a claim makes for a run on Universe AI, for a try handed out as running on its owner's own key: taken on, or dropped. */
 async function admitOnUniverse(runId: string, attempt: number, item: { id: string; ownerId: string }, now: Date): Promise<RunCheck> {
   const [limits, universe] = await Promise.all([getBrickLimits(), getUniverseAiReplyLimits()]);
   const settings: RoomSettings = { signedIn: universe.signedIn, windowHours: universe.windowHours, goalsShare: limits.goalsShare };
@@ -1583,11 +1584,12 @@ async function admitOnUniverse(runId: string, attempt: number, item: { id: strin
     if (run.leaseUntil.getTime() <= now.getTime() + (Date.now() - asked)) return { ok: false as const, reason: 'expired' as const };
     if (locked.revision !== run.revision) return { ok: false as const, reason: 'changed' as const };
     if (locked.recordsClearedAt && run.claimedAt <= locked.recordsClearedAt) return { ok: false as const, reason: 'changed' as const };
-    if (run.universeAi) return { ok: true as const };
+    if (run.universeAttempt === run.attempts) return { ok: true as const };
     const room = await goalsRoom(item.ownerId, now, tx, settings, runId);
-    const today = await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
+    // A run that used Universe AI on an earlier try is counted in the runs a day already
+    const today = run.universeAi ? 0 : await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
     if (room.ok && today < limits.runsPerDay) {
-      await tx.brickItemRun.update({ where: { id: runId }, data: { universeAi: true } });
+      await tx.brickItemRun.update({ where: { id: runId }, data: { universeAi: true, universeAttempt: attempt } });
       await windowStart(`ua:person:${item.ownerId}`, settings.windowHours, now, tx);
       return { ok: true as const };
     }
@@ -1674,15 +1676,16 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     }
     // A one-off ends with its one run: once it was sent, or when that run failed (it has no next time to come back on, so left on
     // it would sit there forever and count against the person's limit). The failed run stays in "Everything Brick did".
-    // A goal is never a one-off: it lasts until the outcome is reached (goalReached below), whatever its first check was.
+    // A goal is never a one-off: it lasts until its owner says it is done, whatever its first check was.
     // A run that was asked for (Run now) is extra: it never ends a one-off, whose own time still comes
     const oneOffSent = !run.manual && kind !== 'goal' && cadence?.type === 'once' && (report.state === 'done' || report.state === 'failed');
     // A watch speaks only when its condition is met, says so once, then moves to Done (Reopen starts it again). One with news still to
     // tell stays on: what it did say is recorded as told, so its next run says only the rest
     const watchSpoke = kind === 'watch' && report.state === 'done' && report.outcome === 'spoke' && !report.more;
-    // A read that began before the owner's Forget or an App's disconnect did not see everything the next one will: its "reached" never closes the goal (checkRun
-    // already told it the check had changed). The run itself stays on record.
-    const goalReached = kind === 'goal' && report.state === 'done' && report.reached === true && !(item.recordsClearedAt && run.claimedAt <= item.recordsClearedAt);
+    // Only the owner closes a goal. A bot server's "reached" (from an earlier version, or a report kept from one) is what it found, so it raises
+    // the goal's question. A read that began before the owner's Forget or an App's disconnect did not see everything the next one will: it
+    // raises nothing
+    if (report.reached && !(item.recordsClearedAt && run.claimedAt <= item.recordsClearedAt)) report = { ...report, ask: 'unsure', askAgain: true };
     // A goal that is not sure, or whose date has passed, asks its person once. One question is open at a time, owed until the bot server
     // confirms it (markAsked) and asked again by a later run only while it is unconfirmed; the same question is never asked again once the
     // person answered "keep going", and later checks add none while one is open (one need is one message).
@@ -1692,7 +1695,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     const again = report.askAgain && (!item.askToldAt || now.getTime() - item.askToldAt.getTime() >= ASK_AGAIN_MS);
     const kept = keptKinds(item);
     // A found outcome waits out the day since the last question, whatever it is asked as; a plain question only needs a kind not answered yet
-    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && (report.askAgain ? again : !kept.includes(report.ask))) {
+    if (kind === 'goal' && report.state === 'done' && report.ask && (report.askAgain ? again : !kept.includes(report.ask))) {
       // A found question that is still unsaid after a day (its send failed) no longer keeps a plain one back
       const holds = !report.askAgain && kept.includes(FOUND) && !!item.askRunId && now.getTime() - ((await tx.brickItemRun.findUnique({ where: { id: item.askRunId }, select: { finishedAt: true } }))?.finishedAt?.getTime() ?? 0) < FOUND_HOLDS;
       if (!item.askKind || (item.askKind === report.ask && !item.askToldAt && !holds) || (again && !kept.includes(FOUND))) {
@@ -1718,10 +1721,9 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       }
       lookedAgain = over ? (readDeliveredReport(said!.deliveredReport)?.result ?? null) : null;
     }
-    if (oneOffSent || watchSpoke || lookedAgain !== null || goalReached) {
+    if (oneOffSent || watchSpoke || lookedAgain !== null) {
       // A look that found nothing says nothing of its own: what the watch last said stays
-      Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: lookedAgain ?? report.result ?? item.result, ...NOT_HELD, ...(goalReached ? NOT_ASKING : {}), revision: { increment: 1 } });
-      if (goalReached) await moveChecks(tx, item.id, ['on', 'paused'], { state: 'done', pausedBy: null, doneAt: now }, now, false);
+      Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: lookedAgain ?? report.result ?? item.result, ...NOT_HELD, revision: { increment: 1 } });
       await endTaskCards(tx, item.botId, item.id, now);
     }
     const updated = await tx.brickItem.update({ where: { id: item.id }, data });
