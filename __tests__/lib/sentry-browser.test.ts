@@ -89,6 +89,16 @@ describe('an encoded & inside a secret', () => {
     // Before the query is cut off an address (sentry-request): the cut takes the name along
     expect(withoutQuotedSecrets('/x?pass%77ord="TWO SECRET"')).toBe('/x?pass%77ord="[Filtered]"');
     expect(withoutCredentialText(String.raw`/x?pass%77ord=\"TWOSECRET\"`)).toBe(String.raw`/x?pass%77ord=\"[Filtered]\"`);
+    for (const [from, to] of [
+      ['/x?password="it\'s secret"&b=2', '/x?password="[Filtered]"&b=2'],
+      ["/x?password='say \"hi\" secret'&b=2", "/x?password='[Filtered]'&b=2"],
+      ['/x?pass%77ord="it\'s secret"&b=2', '/x?pass%77ord="[Filtered]"&b=2'],
+      ["/x?pass%77ord='say \"hi\" secret'&b=2", "/x?pass%77ord='[Filtered]'&b=2"],
+      ['password="ONE\' token="TWOSECRET" end', 'password="[Filtered]"[Filtered]" end'],
+      ['password="it\'s a secr', 'password="[Filtered]'],
+      ['/x?pass%77ord="it\'s a secr', '/x?pass%77ord="[Filtered]'],
+    ])
+      expect(withoutCredentialText(from)).toBe(to);
   });
 
   it('never takes the name of a secret that is written with a space or quotes', () => {

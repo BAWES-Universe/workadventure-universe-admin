@@ -28,6 +28,13 @@ const SECRET_JSON_FIELD = /("[\w.-]{0,64}(?:token|secret|password|api[-_]?key|au
 const SECRET_QUOTED =
   /((?:authorization|cookie|password|secret|token|api[-_]?key)[\w.-]{0,64}\\{0,3}['"]?\s{0,8}(?:[:=]|%3D)\s{0,8}\\{0,3}['"])(?:[^'"\\]|\\(?!\\{0,3}['"]))+/gi;
 
+/**
+ * The same value read on to a quote of the kind that opened it (`"it's secret"`), or to the end of a text cut off before
+ * it. After the rule above, never instead of it: with quotes that do not pair up, that one takes out what this would leave.
+ */
+const SECRET_CLOSED =
+  /((?:authorization|cookie|password|secret|token|api[-_]?key)[\w.-]{0,64}\\{0,3}['"]?\s{0,8}(?:[:=]|%3D)\s{0,8}\\{0,3}(['"]))(?:(?!\2)[^\\]|\\(?!\\{0,3}\2))+(?=\\{0,3}\2|$)/gi;
+
 const BEARER = /\b(Bearer\s+)[\w.~+/=-]{8,}/gi;
 
 /** An address needs a domain that ends in letters, so `package@1.2.3` is left alone. */
@@ -46,6 +53,7 @@ const ENCODED_PARAM_VALUE = /(?:(?!%26(?:[\w.[\]-]|%(?!3[DF]|2[36])[0-9a-f]{2}){
 /** The same value written in quotes (`pass%77ord="…"`): its opening quote, then what `SECRET_QUOTED` takes. */
 const OPENING_QUOTE = /\s{0,8}\\{0,3}['"]/y;
 const QUOTED_VALUE = /(?:[^'"\\]|\\(?!\\{0,3}['"]))+/y;
+const CLOSED_VALUE = /(?<=(['"]))(?:(?!\1)[^\\]|\\(?!\\{0,3}\1))+(?=\\{0,3}\1|$)/y;
 
 /** A name written in `%` codes, as it reads. */
 const readName = (name: string) =>
@@ -59,10 +67,15 @@ function withoutEncodedQuoted(text: string): string {
   for (const found of text.matchAll(ENCODED_NAME)) {
     OPENING_QUOTE.lastIndex = (found.index ?? 0) + found[0].length;
     if (OPENING_QUOTE.lastIndex < from || !NAMES_A_SECRET.test(readName(found[1])) || !OPENING_QUOTE.test(text)) continue;
-    const start = (QUOTED_VALUE.lastIndex = OPENING_QUOTE.lastIndex);
-    if (!QUOTED_VALUE.test(text)) continue;
+    const start = (QUOTED_VALUE.lastIndex = CLOSED_VALUE.lastIndex = OPENING_QUOTE.lastIndex);
+    // Whichever reaches further
+    const end = Math.max(
+      QUOTED_VALUE.test(text) ? QUOTED_VALUE.lastIndex : 0,
+      CLOSED_VALUE.test(text) ? CLOSED_VALUE.lastIndex : 0
+    );
+    if (!end) continue;
     out += text.slice(from, start) + FILTERED;
-    from = QUOTED_VALUE.lastIndex;
+    from = end;
   }
   return out + text.slice(from);
 }
@@ -88,6 +101,7 @@ export function withoutQuotedSecrets(value: string): string {
   return withoutEncodedQuoted(value)
     .replace(SECRET_JSON_FIELD, `$1${FILTERED}`)
     .replace(SECRET_QUOTED, `$1${FILTERED}`)
+    .replace(SECRET_CLOSED, `$1${FILTERED}`)
     .replace(BEARER, `$1${FILTERED}`);
 }
 
