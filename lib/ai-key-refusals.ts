@@ -62,6 +62,9 @@ export function keyConfigOf(key: { endpoint: string | null; apiKeyEncrypted: str
   return createHash('sha256').update(JSON.stringify([key.endpoint ?? null, key.apiKeyEncrypted ?? null, kindOf(key.settings)])).digest('hex');
 }
 
+/** Served with a key's credentials and named back by the report of a reply, so one sent before an edit counts for nothing. */
+export const keyVersionOf = (key: { endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown }): string => keyConfigOf(key).slice(0, 16);
+
 /**
  * The rows that are still this key as it was read: its address, secret and kind (the ones a probe, a check or a decision about it was asked with).
  * Put in the `where` of a write that records what such a probe found, the write takes no row once the key was edited, in the same statement.

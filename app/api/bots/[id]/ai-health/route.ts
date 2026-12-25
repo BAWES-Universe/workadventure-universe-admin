@@ -28,11 +28,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (typeof body !== 'object' || body === null || typeof (body as { ok?: unknown }).ok !== 'boolean') {
       return NextResponse.json({ error: 'Expected { ok: boolean }' }, { status: 400 });
     }
-    const { ok, rejected, status, providerId, model, assignment } = body as { ok: boolean; rejected?: unknown; status?: unknown; providerId?: unknown; model?: unknown; assignment?: unknown };
+    const { ok, rejected, status, providerId, model, assignment, sentModel, keyVersion } = body as { ok: boolean; rejected?: unknown; status?: unknown; providerId?: unknown; model?: unknown; assignment?: unknown; sentModel?: unknown; keyVersion?: unknown };
     const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
     // Where the reply went out is text of a key id's and a model's size, or it is not there: a malformed one is refused, never counted unchecked
     if ((providerId !== undefined && (typeof providerId !== 'string' || providerId.length === 0 || providerId.length > 100)) || (model !== undefined && (typeof model !== 'string' || model.length === 0 || model.length > 255))) {
       return NextResponse.json({ error: 'Expected providerId and model as short text' }, { status: 400 });
+    }
+    if (sentModel !== undefined && (typeof sentModel !== 'string' || sentModel.length === 0 || sentModel.length > 255)) {
+      return NextResponse.json({ error: 'Expected sentModel as short text' }, { status: 400 });
+    }
+    if (keyVersion !== undefined && (typeof keyVersion !== 'string' || keyVersion.length === 0 || keyVersion.length > 64)) {
+      return NextResponse.json({ error: 'Expected keyVersion as short text' }, { status: 400 });
     }
     if (assignment !== undefined && (typeof assignment !== 'number' || !Number.isInteger(assignment) || assignment < 0 || assignment > 2_000_000_000)) {
       return NextResponse.json({ error: 'Expected assignment as a whole number' }, { status: 400 });
@@ -45,7 +51,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // nothing, so the report counts for the key's health only (a report that names the key was matched to the Brick's key above)
     const sentOn = typeof model === 'string' && typeof providerId === 'string' ? model : undefined;
     const choice = sentOn !== undefined && typeof assignment === 'number' ? assignment : undefined;
-    void Promise.resolve(recordReply(bot.aiProviderRef, ok ? { ok: true } : { ok: false, rejected: rejected === true, status: httpStatus }, id, sentOn, choice)).catch(
+    // Like `model`, it means nothing without the key it was sent on
+    const asked = typeof sentModel === 'string' && typeof providerId === 'string' ? sentModel : undefined;
+    void Promise.resolve(recordReply(bot.aiProviderRef, ok ? { ok: true } : { ok: false, rejected: rejected === true, status: httpStatus }, id, sentOn, choice, { sentModel: asked, keyVersion: typeof keyVersion === 'string' && typeof providerId === 'string' ? keyVersion : undefined })).catch(
       (error: unknown) => {
         console.error('[BotAi] Health report failed:', error instanceof Error ? error.message : 'unknown');
       },

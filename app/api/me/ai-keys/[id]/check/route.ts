@@ -4,6 +4,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { allowKeyAttempt } from '@/lib/ai-key-models';
 import { checkAndRecord } from '@/lib/ai-key-health';
+import { askRefusedModelsNow } from '@/lib/ai-key-model-marks';
 
 export const runtime = 'nodejs';
 
@@ -31,6 +32,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!key) return respond(request, { error: 'Key not found' }, 404);
     if (!allowKeyAttempt(user.id)) return respond(request, { error: 'Too many tries. Wait a minute and try again.' }, 429);
     const result = await checkAndRecord(key);
+    // Every model refused before is asked again too
+    if (result.ok) await askRefusedModelsNow(key);
     if (!result.ok && 'busy' in result) return respond(request, { status: 'busy', message: `${result.message} ${key.name} stays as it is.` });
     if (!result.ok) return respond(request, { status: 'down', message: result.message });
     // A check never revives a key that went Down while it ran, so the answer is the key's state now, not only what the check saw

@@ -5,6 +5,7 @@ import { moveBotsOffKey } from '@/lib/ai-key-lend';
 import { probeChat } from '@/lib/ai-key-models';
 import { decryptApiKey } from '@/lib/encryption';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
+import { markModels } from '@/lib/ai-key-model-marks';
 
 /** A provider drops the model one bot uses (#575): that bot moves, the key stays Working. */
 
@@ -19,6 +20,7 @@ jest.mock('@/lib/db', () => ({
   },
 }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn() }));
+jest.mock('@/lib/ai-key-model-marks', () => ({ markModels: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
 jest.mock('@/lib/ai-key-model-list', () => ({ ...jest.requireActual('@/lib/ai-key-model-list'), keyModels: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeChat: jest.fn() }));
@@ -67,6 +69,14 @@ describe('moveBotOffGoneModel', () => {
     expect(notice.mock.calls[0][0].body).toBe('OpenRouter no longer has meta-llama/llama-4-maverick, so Guide in Sandbox Universe moved to anthropic/claude-haiku-5-5 on My OpenRouter. Pick another model for it on its Brick page if you like.');
     // The key's check model is still there: the key is not touched
     expect(db.botsAiProvider.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('marks the model that is gone as not working, so no other Brick or borrower is offered it, and never moves a Brick onto a marked one', async () => {
+    list.mockResolvedValue({ ok: true, models: ['anthropic/claude-haiku-5-5', 'deepseek/deepseek-v4-flash', 'openai/gpt-5-mini'], facts: {}, listed: true });
+    const marked = { ...key, settings: { kind: 'openrouter', refusedModels: { 'anthropic/claude-haiku-5-5': '2026-12-25T00:00:00.000Z' } } };
+    await moveBotOffGoneModel(marked, guide.id);
+    expect(markModels).toHaveBeenCalledWith(marked, { refused: ['meta-llama/llama-4-maverick'] }, { quiet: true });
+    expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'deepseek/deepseek-v4-flash', aiAssignmentRev: { increment: 1 } } }));
   });
 
   it('keeps to the lend: the first model it allows that the provider still lists', async () => {

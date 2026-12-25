@@ -175,7 +175,7 @@ describe('the owner picked', () => {
     bot.findUnique.mockResolvedValue(botOn('key-2', pick));
     expect((await ask()).vision).toEqual({ choice: 'this', problem: 'key' });
     // the recheck is asked as a Universe-AI-meanwhile key, so it is never awaited
-    expect(recheckIfDue).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'key-1', ifDown: 'universe-ai' }), expect.any(Date), undefined);
+    expect(recheckIfDue).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'key-1', ifDown: 'universe-ai' }));
   });
 
   it('a recheck that fails never escapes as an unhandled rejection, and the reply still comes', async () => {

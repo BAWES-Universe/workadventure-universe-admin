@@ -23,7 +23,7 @@ import { kindInfo } from '@/lib/ai-key-kinds';
 import { PickCard, Radio, Segmented } from '@/components/ui/choice';
 import { AiKeyFailure, aiKeyError, aiKeyFailureText, useAiKeys } from '../../hooks/use-ai-keys';
 import { RenameButton, RenameKey } from './rename-key';
-import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText } from './key-text';
+import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText, withNotWorking } from './key-text';
 import { RefusingActions, refusingText } from './refusing';
 import { VoiceKeyCard } from './voice-key-card';
 import { ChangeSpeechAddress } from './change-speech-address';
@@ -364,6 +364,11 @@ export default function AiKeysPage() {
               {downText(key)}
             </p>
           )}
+          {key.status !== 'down' && (key.notWorking?.length ?? 0) > 0 && (
+            <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
+              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} refuses {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Bricks set to {key.notWorking.length === 1 ? 'it' : 'them'} use another model until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}.
+            </p>
+          )}
           {isRefusing(key) && (
             <div className="grid gap-3" data-testid="ai-key-refusing">
               <p className="text-[15px] leading-snug text-muted-foreground" data-testid="ai-key-refusing-text">
@@ -411,7 +416,12 @@ export default function AiKeysPage() {
                 <div className="flex items-center gap-2 rounded-xl bg-foreground/[.04] py-1 pl-3 pr-1">
                   <span className="min-w-0 flex-1 text-[13px]" data-testid="lent-models">
                     <span className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Models</span>
-                    <span className="block [overflow-wrap:anywhere]">{lent.models ? `Only ${lent.models.join(', ')}` : 'All models'}</span>
+                    <span className="block [overflow-wrap:anywhere]">{lent.models ? `Only ${withNotWorking(lent.models, key.notWorking)}` : 'All models'}</span>
+                    {key.status !== 'down' && lent.models && lent.models.length > 0 && lent.models.every((model) => key.notWorking?.includes(model)) && (
+                      <span className="block text-[#F5C451]" data-testid="lent-none-working">
+                        None of these works, so Bricks there {key.ifDown === 'stop' ? 'are resting' : 'reply on Universe AI'}.
+                      </span>
+                    )}
                   </span>
                   <Button variant="outline" className="h-11 shrink-0 px-4" onClick={() => setLending({ key, universeId: lent.universeId })} data-testid="lent-edit-models" aria-label={`Change the models Bricks in ${lent.universeName} may use`}>
                     Change
@@ -709,11 +719,11 @@ function LendSheet({
     }
     authenticatedFetch(`/api/me/ai-keys/${encodeURIComponent(keyToLend.id)}/models`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
       .then(async (response) => {
-        const data = (await response.json().catch(() => ({}))) as { ok?: boolean; models?: string[]; facts?: Record<string, { tools?: boolean; vision?: boolean }>; message?: string; noList?: boolean };
+        const data = (await response.json().catch(() => ({}))) as { ok?: boolean; models?: string[]; facts?: Record<string, { tools?: boolean; vision?: boolean }>; notWorking?: string[]; message?: string; noList?: boolean };
         if (cancelled) return;
         if (data.ok && Array.isArray(data.models)) {
           const listed = data.models;
-          setModels({ status: 'ready', models: listed, facts: data.facts ?? {} });
+          setModels({ status: 'ready', models: listed, facts: data.facts ?? {}, notWorking: data.notWorking });
           // A model the provider no longer has can't be ticked off, so it is dropped from the ones kept
           setOnly((kept) => kept.filter((id) => listed.includes(id)));
         }
@@ -840,7 +850,7 @@ function LendSheet({
           </p>
           {limit === 'only' && voice && <VoiceModelPicker models={voice.models} mode="many" picked={only} onChange={setOnly} label="Models Bricks there may use" />}
           {limit === 'only' && !voice && models.status === 'ready' && (
-            <ModelPicker models={models.models} facts={models.facts} mode="many" picked={only} onChange={setOnly} label="Models Bricks there may use" />
+            <ModelPicker models={models.models} facts={models.facts} mode="many" picked={only} onChange={setOnly} label="Models Bricks there may use" notWorking={models.notWorking} />
           )}
           {limit === 'only' && !voice && models.status === 'loading' && <p className="text-sm text-muted-foreground">Loading the models…</p>}
           {limit === 'only' && !voice && models.status === 'failed' && (
@@ -882,7 +892,7 @@ function LendSheet({
 const SEARCH_FROM = 8;
 const SHOWN = 30;
 
-type ModelList = { status: 'loading' } | { status: 'ready'; models: string[]; facts: Record<string, { tools?: boolean; vision?: boolean }> } | { status: 'failed'; message: string } | { status: 'typed' };
+type ModelList = { status: 'loading' } | { status: 'ready'; models: string[]; facts: Record<string, { tools?: boolean; vision?: boolean }>; notWorking?: string[] } | { status: 'failed'; message: string } | { status: 'typed' };
 
 /** A key saved before models with no tools were refused (#706): bots on its one model never reply. */
 const NO_TOOLS = 'This model can’t use tools, so Bricks on it don’t reply.';

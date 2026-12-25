@@ -4,7 +4,7 @@ import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, type ModelFactsById } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
-import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
+import { canCallTools, forgetKeyModels, isRefusedModel, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
 
 /**
  * Changing where a saved key points, or which model it uses (#374). The row stays the same row, so its lends and the
@@ -69,7 +69,7 @@ export async function listModelsForSavedKey(
   ownerId: string,
   id: string,
   input: { address?: unknown },
-): Promise<{ ok: true; models: string[]; facts: ModelFactsById } | { ok: false; status: 400 | 404 | 500; message: string; noList?: true }> {
+): Promise<{ ok: true; models: string[]; facts: ModelFactsById; notWorking?: string[] } | { ok: false; status: 400 | 404 | 500; message: string; noList?: true }> {
   const key = await loadOwnKey(ownerId, id);
   if (!key) return { ok: false, status: 404, message: 'Key not found' };
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
@@ -82,7 +82,10 @@ export async function listModelsForSavedKey(
     const kept = await keyModels(key, { fresh: true });
     if (!kept.ok) return { ok: false, status: 400, message: kept.message };
     if (!kept.listed) return { ok: false, status: 400, message: `${info.label} doesn’t share a list of its models. Type the model name.`, noList: true };
-    return withTools(kept, info.label);
+    const listed = withTools(kept, info.label);
+    // Which of them the provider refuses on this key: marked, so a lend is not made on one that doesn't work without saying so
+    const notWorking = listed.ok ? listed.models.filter((model) => isRefusedModel(key.settings, model)) : [];
+    return listed.ok && notWorking.length > 0 ? { ...listed, notWorking } : listed;
   }
   const result = await probeModels({ kind: info.kind, address: addressToTry(input.address, key.endpoint), apiKey: savedApiKey(key) });
   return result.ok ? withTools(result, info.label) : { ok: false, status: 400, message: result.message, ...(result.noList ? { noList: true as const } : {}) };
@@ -149,6 +152,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   const onList = models.models.includes(model);
   const caps = modelCaps(models.facts, model);
   const settings = { ...(isRecord(key.settings) ? key.settings : {}) };
+  // An edited key starts over: what was refused was refused to the old address or secret
+  delete settings.refusedModels;
   if (onList) {
     if (Object.keys(caps).length > 0) settings.caps = caps;
     else delete settings.caps;

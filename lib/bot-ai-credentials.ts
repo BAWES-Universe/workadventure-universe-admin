@@ -10,7 +10,9 @@ import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { RESTING_LINE, recheckIfDue } from '@/lib/ai-key-health';
 import { autoVision, keyVisionModels, readVisionPick, usableVisionKey, type VisionPick } from '@/lib/bot-vision';
 import { resolveVisionSupport } from '@/lib/vision-models';
-import { lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
+import { lendModels, modelFactsOf, modelSupportsVision, noModelWorks, servedModel } from '@/lib/ai-key-model-list';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
+import { keyVersionOf } from '@/lib/ai-key-refusals';
 import { getServerLimits, keyReplyLimits, servedLimits, type ServedLimits } from '@/lib/bot-limits';
 
 /**
@@ -53,6 +55,8 @@ type ServedProvider = ReturnType<typeof providerPayload> & {
   limits?: ServedLimits;
   /** Own key only: the number of the bot's choice of key and model this answer is for (`bots.ai_assignment_rev`); a report of the reply names it back. */
   assignment?: number;
+  /** Own key only: which address and secret of the key this answer is for; a report of the reply names it back. */
+  keyVersion?: string;
 } & Partial<OwnKeyFacts>;
 
 export type BotAiCredentials =
@@ -256,7 +260,7 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
   }
   const verdict = await checkKeyForBot({ keyId: ref, keyOwnerId: provider.ownerId, bot: { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt } });
   if (verdict.ok) {
-    const health = await recheckIfDue(provider, new Date(), lent?.ok ? lent.lendModels : verdict.lendModels);
+    const health = await recheckIfDue(provider);
     if (health.downSince) {
       if (health.ifDown === 'stop') return { status: 200, body: { source: 'resting', keyOwnerId: provider.ownerId, restingLine: RESTING_LINE } };
       const answer = await universeAi();
@@ -279,7 +283,16 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
     const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
     // The bot's own model on this key; the bot server reads `model` and `supportsVision`, so it needs nothing new
     // For other people the lend to this universe decides which of the key's models may run (#575), as for any bot
-    const model = servedModel(chosen, key, lent?.ok ? lent.lendModels : verdict.lendModels) ?? key.model;
+    const mayUse = lent?.ok ? lent.lendModels : verdict.lendModels;
+    // Models their provider refused are asked again now and then; the Brick is served another meanwhile and does not wait
+    void askRefusedModelsIfDue(key);
+    // Every model this Brick may use here is refused: the key can't answer it, so the owner's choice for a Down key applies
+    if (noModelWorks(chosen, key, mayUse)) {
+      if (key.ifDown === 'stop') return { status: 200, body: { source: 'resting', keyOwnerId: provider.ownerId, restingLine: RESTING_LINE } };
+      const answer = await universeAi();
+      return answer.status === 200 && answer.body.source === 'universe-ai' ? { status: 200, body: { ...answer.body, standingInFor: ref } } : answer;
+    }
+    const model = servedModel(chosen, key, mayUse) ?? key.model;
     return {
       status: 200,
       body: {
@@ -292,6 +305,7 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
         source: 'own-key',
         // The number of the bot's choice of key and model this answer is for: a report of how the reply went names it back (POST /api/bots/:id/ai-health)
         assignment: chosen.aiAssignmentRev,
+        keyVersion: keyVersionOf(key),
         keyOwnerId: provider.ownerId,
         keyKind: info?.kind ?? null,
         keyGroup: info?.group ?? null,

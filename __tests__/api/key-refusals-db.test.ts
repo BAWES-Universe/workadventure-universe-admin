@@ -22,6 +22,7 @@ import { purgeBrick } from '@/lib/brick-purge';
 import { checkAndRecord, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
+import { markModels } from '@/lib/ai-key-model-marks';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -549,4 +550,20 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await purgeBrick(gone.id, new Date(NOW.getTime() + 8 * DAY))).toBe('purged');
     expect(await runOf(providerId)).toEqual({ [stays.id]: 1 });
   });
+
+  it('keeps health for each model: a refused one is marked beside the other settings, however many checks land at once, and clears when it answers', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio', label: 'mine' }, endpoint: 'https://lm.example.test' } });
+    const key = await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    await Promise.all(['a', 'b', 'c', 'd'].map((model) => markModels(key, { refused: [model] })));
+    const settings = async () => (await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).settings as { label: string; refusedModels?: Record<string, string> };
+    expect(Object.keys((await settings()).refusedModels ?? {}).sort()).toEqual(['a', 'b', 'c', 'd']);
+    expect((await settings()).label).toBe('mine');
+    expect(await prisma.userNotice.count({ where: { userId: sara.id, dedupeKey: { startsWith: `model:${providerId}:` }, dismissedAt: null } })).toBe(4);
+    await markModels(key, { answered: ['a', 'b', 'c', 'd'] });
+    expect(await settings()).toEqual({ kind: 'lmstudio', label: 'mine' });
+    expect(await prisma.userNotice.count({ where: { userId: sara.id, dedupeKey: { startsWith: `model:${providerId}:` }, dismissedAt: null } })).toBe(0);
+  });
+
 });

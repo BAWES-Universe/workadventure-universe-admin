@@ -21,6 +21,7 @@ jest.mock('@/lib/db', () => ({
   },
 }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn() }));
+jest.mock('@/lib/ai-key-model-marks', () => ({ markModels: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
 jest.mock('@/lib/ai-key-model-list', () => ({ ...jest.requireActual('@/lib/ai-key-model-list'), keyModels: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn() }));

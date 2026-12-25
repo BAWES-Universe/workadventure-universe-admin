@@ -6,7 +6,8 @@ import { ANSWER_TRIES, firstAnswering } from '@/lib/ai-key-answering';
 import { probeChat, type ModelFactsById, type ProbeFailure } from '@/lib/ai-key-models';
 import { addNotice } from '@/lib/notices';
 import { moveBotsOffKey } from '@/lib/ai-key-lend';
-import { allowedModels, forgetKeyModels, keyModels, lendModels, modelFactsOf, servedModel, type KeyForModels } from '@/lib/ai-key-model-list';
+import { allowedModels, forgetKeyModels, isRefusedModel, keyModels, lendModels, modelFactsOf, servedModel, type KeyForModels } from '@/lib/ai-key-model-list';
+import { markModels } from '@/lib/ai-key-model-marks';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, replaceCheckModelFollowing, type FollowingBrick } from '@/lib/ai-key-refusals';
 
@@ -129,6 +130,8 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     if (again === 'rejected' || again === 'credit') return again;
     if (again === 'answers') return 'count';
     if (again !== 'gone') return true;
+    // It stays refused until it answers: nobody else is offered it, or served it, meanwhile
+    await markModels(key, { refused: [gone] }, { quiet: true });
   }
   const list = await keyModels(key, { fresh: true });
   if (!list.ok || !list.listed) return false;
@@ -140,7 +143,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
   const label = info?.label ?? 'The provider';
   const pick = answeringPicker(key, info, list.facts, asked);
   // Bots with no model of their own reply with the check model, so it too is one that calls tools when the provider says
-  const others = list.models.filter((model) => model !== gone && list.facts[model]?.tools !== false);
+  const others = list.models.filter((model) => model !== gone && list.facts[model]?.tools !== false && !isRefusedModel(key.settings, model));
   if (gone === key.model && others.length > 0) {
     // Only a model that answered becomes the check model: else the next health check finds one, as it does for a gone one
     const check = await pick(others);
@@ -157,7 +160,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
   }
 
   // A bot is never moved to a model the provider says calls no tools: its replies there would fail the same way
-  const allowed = allowedModels(list.models, lend).filter((model) => model !== gone && list.facts[model]?.tools !== false);
+  const allowed = allowedModels(list.models, lend).filter((model) => model !== gone && list.facts[model]?.tools !== false && !isRefusedModel(key.settings, model));
   const found = allowed.length > 0 ? await pick(allowed) : null;
   // Every other model allowed here was asked and the provider says it has none of them to answer with: as good as none left
   const noneAnswer = found !== null && !found.answered && found.why === 'gone' && allowed.length <= ANSWER_TRIES;

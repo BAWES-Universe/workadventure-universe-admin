@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
-import { cleanFacts, lendModels, modelFactsOf, servedModel } from '@/lib/ai-key-model-list';
+import { cleanFacts, lendModels, modelFactsOf, refusedModels, servedModel } from '@/lib/ai-key-model-list';
 import { readReplyLimits, type ReplyLimits } from '@/lib/bot-limit-values';
 
 export type { AiKeyKind };
@@ -53,6 +53,8 @@ export interface AiKeySummary {
   refusedReplies: number;
   /** The owner's own Bricks on this key whose replies the model refused (none unless the key is refusing), with the model each replies with: the only ones its buttons act on. */
   bricks: { id: string; name: string; model: string | null }[];
+  /** Models its provider refuses on this key: offered to nobody and served to no Brick until each answers again. */
+  notWorking: string[];
   /** What its bots do while it is down. */
   ifDown: 'universe-ai' | 'stop';
   /** The reply limits of bots on this key (#666), the recommended value for any its owner never changed. */
@@ -174,6 +176,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       // Refusing only while a Brick of the owner's that was refused is still on this key: one moved off it (or deleted) leaves nothing to fix here
       refusedReplies: refused.length > 0 ? Math.max(...refused.map((brick) => brick.count)) : 0,
       bricks: refusedBricks,
+      notWorking: Object.keys(refusedModels(row.settings)).sort(),
       ifDown: isIfDown(row.ifDown) ? row.ifDown : 'universe-ai',
       limits: readReplyLimits(row.replyLimits),
       createdAt: row.createdAt.toISOString(),

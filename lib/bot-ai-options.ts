@@ -3,7 +3,7 @@ import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks } from '@/lib/ai-key-health';
 import { resolveUniverseAiProvider, UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { allowedModels, canCallTools, keyModels, lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
+import { allowedModels, canCallTools, isRefusedModel, keyModels, lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
 import { getServerLimits, keyReplyLimits } from '@/lib/bot-limits';
 import { brickHasNoRoomText, isBrick, ownsBrick } from '@/lib/brick';
 import type { ReplyLimits } from '@/lib/bot-limit-values';
@@ -39,6 +39,8 @@ export interface KeyModelOption {
   context?: number;
   /** The longest reply it can write, in tokens (#673). */
   output?: number;
+  /** Its provider refused it: listed only when it is the Brick's own pick, and served as another until it answers. */
+  notWorking?: boolean;
 }
 
 export interface BotAiOptions {
@@ -135,7 +137,8 @@ export async function botAiOptions(input: {
       const lend = lendModels(key.lends[0]?.models);
       const list = await keyModels(key).catch(() => ({ ok: false as const, message: 'Its models could not be loaded. Try again.' }));
       if (!list.ok) return { lend, models: null, problem: list.message };
-      return { lend, models: allowedModels(list.models, lend).map((id) => ({ id, ...modelFactsOf(key, id) })).filter(canCallTools), problem: null };
+      // A model its provider refused is not offered: only the Brick's own pick stays in the list, so it can be seen and changed
+      return { lend, models: allowedModels(list.models, lend).filter((id) => !isRefusedModel(key.settings, id) || id === bot?.aiModel).map((id) => ({ id, ...modelFactsOf(key, id), ...(isRefusedModel(key.settings, id) ? { notWorking: true } : {}) })).filter(canCallTools), problem: null };
     }),
   );
   const currentLend = current ? lendModels(current.lends[0]?.models) : null;
