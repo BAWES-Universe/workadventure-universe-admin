@@ -219,6 +219,15 @@ describe('the real adapter speaks the provider as its docs say, against a preten
     expect(sent()).toEqual({ user_id: 'p', connected_account_id: 'ca_1', arguments: { n: 1 } });
   });
 
+  it('asks who is signed in for the one connected account it names, and never without one', async () => {
+    const adapter = make([answer({ successful: true, data: { emailAddress: 'a@b.example' }, error: null, log_id: 'log_10' })]);
+    const ask = { person: 'p', toolkit: 'gmail', tool: 'GMAIL_GET_PROFILE', arguments: { user_id: 'me' } };
+    expect((await adapter.whoIs!({ ...ask, providerAccountId: 'ca_1' })).data).toEqual({ emailAddress: 'a@b.example' });
+    expect(sent()).toEqual({ user_id: 'p', connected_account_id: 'ca_1', arguments: { user_id: 'me' } });
+    await expect(adapter.whoIs!({ ...ask, providerAccountId: '' })).rejects.toThrow('connected account');
+    expect(calls).toHaveLength(1);
+  });
+
   it('a provider that says no, or is down, is an error and never a success', async () => {
     const failed = make([answer({ successful: false, data: {}, error: 'nope', log_id: 'l' })]);
     expect((await failed.use({ person: 'p', toolkit: 'gmail', tool: 'T', arguments: {}, providerAccountId: 'ca_1', callId: 'c' })).ok).toBe(false);

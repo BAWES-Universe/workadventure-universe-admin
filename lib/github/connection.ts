@@ -6,6 +6,7 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { ownOrigin } from '@/lib/origin-policy';
 import { takeRefreshLease } from '@/lib/mcp/oauth-refresh';
 import { gitHubRequest, type FetchLike } from '@/lib/github/api';
+import { cleanAccount } from '@/lib/app-account-address';
 import {
   appJwt,
   getGitHubApp,
@@ -275,7 +276,7 @@ export async function finishGitHubSignIn(state: SignInState, code: string, fetch
     let auth = withTokens({ provider: 'github' }, answer, Date.now());
     const me = await gitHubRequest<{ login?: string; id?: number }>(token, '/user', {}, fetchImpl).catch(() => null);
     if (me?.ok) auth = { ...auth, login: me.data.login, githubId: me.data.id };
-    await prisma.appConnection.update({ where: { id: connection.id }, data: { authConfig: sealAuth(auth) } });
+    await prisma.appConnection.update({ where: { id: connection.id }, data: { authConfig: sealAuth(auth), accountAddress: cleanAccount(auth.login), accountCheckedAt: null } });
   } finally {
     await letGo();
   }
@@ -420,7 +421,7 @@ export async function saveOwnKey(connectionId: string, key: string, fetchImpl: F
   const letGo = await takeRefreshLease(connectionId);
   if (!letGo) return (await prisma.appConnection.findUnique({ where: { id: connectionId }, select: { id: true } })) ? { status: 'unavailable' } : { status: 'gone' };
   try {
-    await prisma.appConnection.update({ where: { id: connectionId }, data: { authConfig: sealAuth(auth), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), signInNonce: null } });
+    await prisma.appConnection.update({ where: { id: connectionId }, data: { authConfig: sealAuth(auth), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), signInNonce: null, accountAddress: cleanAccount(me.data.login), accountCheckedAt: null } });
   } finally {
     await letGo();
   }
@@ -433,7 +434,7 @@ export async function dropOwnKey(connectionId: string): Promise<boolean> {
   if (!connection || !isGitHubConnection(connection)) return false;
   const auth = readGitHubAuth(connection);
   if (!auth?.ownKey) return true;
-  await prisma.appConnection.update({ where: { id: connectionId }, data: { authConfig: sealAuth({ provider: 'github', login: auth.login, githubId: auth.githubId }) } });
+  await prisma.appConnection.update({ where: { id: connectionId }, data: { authConfig: sealAuth({ provider: 'github', login: auth.login, githubId: auth.githubId }), accountAddress: null, accountCheckedAt: null } });
   return true;
 }
 

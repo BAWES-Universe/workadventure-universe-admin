@@ -7,6 +7,7 @@ import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
+import { readAccountAfterSignIn } from '@/lib/app-account';
 
 export const runtime = 'nodejs';
 
@@ -301,8 +302,10 @@ export async function GET(request: NextRequest) {
     console.log(`[OAuthCallback] Tokens stored for ${connectionId ? `connection ${connectionId}` : `server ${serverId} (bot ${botId})`}`);
 
     // A fresh sign-in: remember who made it and clear a lost one at once (game #1819). A connection's clears for every Brick.
-    if (connectionId) await markConnectionReconnected(connectionId, personId ?? null);
-    else await markToolReconnected(serverId, personId ?? null);
+    if (connectionId) {
+      await markConnectionReconnected(connectionId, personId ?? null);
+      readAccountAfterSignIn(connectionId);
+    } else await markToolReconnected(serverId, personId ?? null);
 
     // Redirect to the popup callback page on the opener's origin.
     // This ensures the popup navigates to the same origin as the page that
@@ -340,7 +343,10 @@ async function storeAuthorizedTokens(
     // Only while this is still the newest sign-in: the generation is part of the guard
     const where = { id: serverId, serverUrl, authConfig: expected, signInGeneration: generation };
     const data = { authConfig: encryptApiKey(JSON.stringify(toStore)) };
-    const result = onConnection ? await prisma.appConnection.updateMany({ where, data }) : await prisma.botMcpServer.updateMany({ where, data });
+    // A new sign-in may be another account: what was read about the old one goes in the same write (lib/app-account.ts)
+    const result = onConnection
+      ? await prisma.appConnection.updateMany({ where, data: { ...data, accountAddress: null, accountCheckedAt: null } })
+      : await prisma.botMcpServer.updateMany({ where, data });
     if (result.count === 1) return 'stored';
 
     const select = { authType: true, authConfig: true, serverUrl: true, signInGeneration: true } as const;

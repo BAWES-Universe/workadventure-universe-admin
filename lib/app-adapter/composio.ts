@@ -729,6 +729,13 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       };
     },
 
+    async whoIs({ person, tool, arguments: args, providerAccountId }): Promise<UseResult> {
+      // Never without the account it is about: the provider would pick an account of its own, and name the wrong one
+      if (!providerAccountId) throw new AdapterError('provider', 'Asking who is signed in needs the connected account');
+      const json = await call(`/tools/execute/${encodeURIComponent(tool)}`, { user_id: person, connected_account_id: providerAccountId, arguments: args });
+      return { ok: json.successful === true, data: json.data ?? null, error: str(json.error), providerCallId: str(json.log_id) };
+    },
+
     async use({ person, toolkit, tool, arguments: args, providerAccountId, noAccount }): Promise<UseResult> {
       void toolkit;
       // An App that needs no sign-in has no account to name; any other run without one is refused (the provider would pick an account of its own)

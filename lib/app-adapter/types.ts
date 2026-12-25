@@ -218,6 +218,11 @@ export interface ReadyMadeAdapter {
     /** An App that needs no sign-in has no account: the run is sent with no account named. Never set for any other App. */
     noAccount?: boolean }): Promise<UseResult>;
   /**
+   * One App's own "who is signed in" action for one connected account (lib/app-account.ts). Not a use: the person asked for nothing, so
+   * it is not written to the meter. Optional: an adapter without it names no account.
+   */
+  whoIs?(input: { person: string; toolkit: string; tool: string; arguments: Record<string, unknown>; providerAccountId: string }): Promise<UseResult>;
+  /**
    * Every action one App offers, as the provider lists them (every page), so Universe can sort them under the four headings
    * (lib/app-actions). Listing is not a use and costs nothing. Deprecated actions are kept and marked. Optional: an adapter without it
    * leaves a grant with no action rows, and every action is then judged by its name and else asks first.

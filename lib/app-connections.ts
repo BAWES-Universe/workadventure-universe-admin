@@ -25,6 +25,7 @@ import { logoPath } from '@/lib/provider-apps/directory';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
+import { ownAccount, readAccountLater } from '@/lib/app-account';
 
 /**
  * Apps a person connects once (game #2001, "Apps").
@@ -60,8 +61,9 @@ export function effectiveServer<T extends ServerRow>(row: T): T {
   if (!connection) throw new Error('A grant has to be read together with its connection');
   return {
     ...row,
-    // The whole connection rides along on the row for callers that read other fields of it: for a key app it carries no key
-    connection: connection.kind === 'direct' ? { ...connection, keyCipher: null } : connection,
+    // The whole connection rides along on the row for callers that read other fields of it: for a key app it carries no key, and the
+    // account's address (personal data, lib/app-account.ts) never rides along to a Brick
+    connection: { ...connection, accountAddress: null, ...(connection.kind === 'direct' ? { keyCipher: null } : {}) },
     name: connection.name,
     serverUrl: connection.serverUrl,
     // A key app (game #2044) is never an app link and its key is never handed on: a grant of one carries no way in at all
@@ -142,6 +144,8 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });
   const connection = row.connection;
   if (!connection) return refuse('gone');
+  // An App connected before accounts were named is asked at its next use (in the background; nothing waits for it)
+  readAccountLater(connection);
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
   if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
 
@@ -343,6 +347,8 @@ export interface ConnectionView {
    * part of the list the game has read. An App added by its link has none: a name typed by a person never earns a company's logo.
    */
   logo: string | null;
+  /** The email or handle the App reports for the signed-in account; absent when it gives none. Only ever sent to its owner. */
+  account?: string;
   /** The Bricks of this person that use it, each with what it may do (the four headings) and whether other people can ask it for a job of this app. */
   bricks: { botId: string; botName: string; serverId: string; enabled: boolean; headings: Headings; shared: boolean }[];
 }
@@ -387,9 +393,19 @@ async function keysWithLogo(connections: readonly AppConnection[]): Promise<Set<
   return new Set(rows.map((row) => row.key));
 }
 
-function toView(connection: ConnectionWithGrants, off: ReadonlySet<string>, logos: ReadonlySet<string>): ConnectionView {
+/** For each GitHub connection, the accounts its own repository keys belong to (null where GitHub did not say). */
+async function repoKeyLogins(connections: readonly AppConnection[]): Promise<Map<string, (string | null)[]>> {
+  const ids = connections.filter((connection) => connection.source === GITHUB_SOURCE).map((connection) => connection.id);
+  const rows = ids.length === 0 ? [] : await prisma.gitHubRepoKey.findMany({ where: { connectionId: { in: ids } }, select: { connectionId: true, login: true } });
+  const found = new Map<string, (string | null)[]>();
+  for (const row of rows) found.set(row.connectionId, [...(found.get(row.connectionId) ?? []), row.login]);
+  return found;
+}
+
+function toView(connection: ConnectionWithGrants, off: ReadonlySet<string>, logos: ReadonlySet<string>, keyLogins: ReadonlyMap<string, (string | null)[]>): ConnectionView {
   const listKey = listKeyOf(connection);
   const state = connectedState(connection);
+  const account = ownAccount(connection, keyLogins.get(connection.id));
   return {
     id: connection.id,
     name: connection.name,
@@ -407,6 +423,7 @@ function toView(connection: ConnectionWithGrants, off: ReadonlySet<string>, logo
     shareable: isAppShareable(connection),
     switchedOff: !!connection.providerToolkit && off.has(connection.providerToolkit),
     logo: listKey && logos.has(listKey) ? logoPath(listKey) : null,
+    ...(account ? { account } : {}),
     bricks: connection.grants
       // A Brick that waits deleted for Undo uses nothing and is not listed; a room bot that uses it through a lend is listed under "Lent to"
       .filter((grant) => grant.bot.deletedAt === null && grant.bot.roomId === null)
@@ -436,7 +453,9 @@ export async function listConnections(ownerId: string): Promise<ConnectionView[]
   const off = await appsSwitchedOff();
   const confirmed = await Promise.all(rows.map(confirmIfPending));
   const logos = await keysWithLogo(confirmed);
-  return confirmed.map((row) => toView(row, off, logos));
+  const keyLogins = await repoKeyLogins(confirmed);
+  confirmed.forEach(readAccountLater);
+  return confirmed.map((row) => toView(row, off, logos, keyLogins));
 }
 
 /** The keys of the Apps a super admin turned off (one small setting, kept in memory for a few seconds). */
@@ -448,7 +467,9 @@ export async function readConnection(connectionId: string, ownerId: string): Pro
   const row = await prisma.appConnection.findFirst({ where: { id: connectionId, ownerId }, include: GRANTS });
   if (!row) return null;
   const confirmed = await confirmIfPending(row);
-  return toView(confirmed, await appsSwitchedOff(), await keysWithLogo([confirmed]));
+  const view = toView(confirmed, await appsSwitchedOff(), await keysWithLogo([confirmed]), await repoKeyLogins([confirmed]));
+  readAccountLater(confirmed);
+  return view;
 }
 
 /** The Bricks the person has, so the app's page can offer "Let it use Gmail" for each one that does not use it yet. */

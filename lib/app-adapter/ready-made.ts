@@ -25,6 +25,7 @@ import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
 import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
+import { readAccountAfterSignIn } from '@/lib/app-account';
 import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
 /**
@@ -228,7 +229,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           if (existing.providerAccountId && existing.providerAccountId !== made.providerAccountId) replacedAccount = existing.providerAccountId;
           await tx.appConnection.update({
             where: { id: existing.id },
-            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
+            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key', accountAddress: null, accountCheckedAt: null },
           });
           return { status: 'done' as const, id: existing.id, created: false };
         }
@@ -244,6 +245,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
       { maxWait: 15_000, timeout: 90_000 },
     );
     if (replacedAccount) await adapter.dropConnectedAccount?.(replacedAccount);
+    if (outcome.status === 'done') readAccountAfterSignIn(outcome.id);
     return outcome;
   } catch (error) {
     // Nothing was saved, so the account just made is removed, unless the row names it after all (a commit can fail after it went
@@ -271,7 +273,7 @@ async function restartIfNotSignedIn(
     const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
     await db.appConnection.update({
       where: { id: existing.id },
-      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind, accountAddress: null, accountCheckedAt: null },
     });
     return { id: existing.id, redirectUrl: null, created: false };
   }
@@ -287,7 +289,7 @@ async function restartIfNotSignedIn(
   const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
   await db.appConnection.update({
     where: { id: existing.id },
-    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind, accountAddress: null, accountCheckedAt: null },
   });
   return { id: existing.id, redirectUrl: start.redirectUrl, created: false };
 }
