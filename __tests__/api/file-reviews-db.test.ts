@@ -13,7 +13,7 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
-import { NOTE_CHARS, REVIEW_MAX_ITEMS, beginReview, endReview, findReview, itemNameOf, noteOf, recordItem, signatureOf } from '@/lib/file-reviews';
+import { NOTE_CHARS, PROBLEM_CHARS, REVIEW_MAX_ITEMS, beginReview, endReview, findReview, itemNameOf, noteOf, recordItem, signatureOf } from '@/lib/file-reviews';
 import { forgetMyEverything, rememberingOf } from '@/lib/bot-memory-person';
 import { HANDOFF_MAX_BYTES } from '@/lib/computer-job-files';
 import { POST as BEGIN, GET as LOOK } from '@/app/api/bots/[id]/file-reviews/route';
@@ -149,6 +149,30 @@ run('long reviews of one chat file, in a real database', () => {
       expect(await recordItem(sara.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'finished' })).toEqual({ ok: false, reason: 'bad_input' });
       expect(await recordItem(sara.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed', findings: 100 })).toEqual({ ok: false, reason: 'bad_input' });
       expect(await recordItem(sara.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed', note: 42 })).toEqual({ ok: false, reason: 'bad_input' });
+    });
+
+    it('keeps each problem with its page or tab, counts no fewer than it lists, and carries them on', async () => {
+      const sara = await owner('problems');
+      const file = await fileOf(sara);
+      const begun = await begin(sara, file);
+      if (!begun.ok) throw new Error('no review');
+      const id = begun.review.id;
+      const done = await recordItem(sara.brickId, sara.id, id, { name: 'Supplier-B contract.docx', state: 'reviewed', problems: [{ text: 'No sign-off\ndate', page: 4 }, { text: 'Two totals differ', tab: 3, onComputer: true }, { text: 'x'.repeat(PROBLEM_CHARS + 20), page: 0 }] });
+      expect(done).toMatchObject({ ok: true, review: { findings: 3 } });
+      const item = done.ok ? done.review.items.find((i) => i.name === 'Supplier-B contract.docx') : undefined;
+      expect(item?.problems).toEqual([
+        { text: 'No sign-off date', page: 4, tab: null, onComputer: false },
+        { text: 'Two totals differ', page: null, tab: 3, onComputer: true },
+        { text: 'x'.repeat(PROBLEM_CHARS), page: null, tab: null, onComputer: false },
+      ]);
+      // carried on: the problems of a reviewed file are still there
+      const again = await begin(sara, file);
+      expect(again.ok && again.review.items[1].problems).toHaveLength(3);
+      // a list that is not one is refused; a file that turns out unreadable keeps none
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed', problems: [{ page: 2 }] })).toEqual({ ok: false, reason: 'bad_input' });
+      expect(await recordItem(sara.brickId, sara.id, id, { name: 'Prices 2026.xlsx', state: 'reviewed', problems: 'page 2' })).toEqual({ ok: false, reason: 'bad_input' });
+      const gone = await recordItem(sara.brickId, sara.id, id, { name: 'Supplier-B contract.docx', state: 'unreadable', reason: 'damaged', problems: [{ text: 'x' }] });
+      expect(gone.ok && gone.review.items[1]).toMatchObject({ problems: [], findings: 0 });
     });
 
     it('cuts a note at the small cap, at a whole character', () => {
@@ -533,6 +557,9 @@ run('long reviews of one chat file, in a real database', () => {
       const id = began.review.id;
       const kept = await (await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, origin: ORIGIN, action: 'item', name: 'Prices 2026.xlsx', state: 'reviewed', note: 'Tab Q3 is empty', findings: 1 }), paramsFor(sara, id))).json();
       expect(kept).toMatchObject({ ok: true, review: { reviewed: 1, findings: 1 } });
+      const placed = await (await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, origin: ORIGIN, action: 'item', name: 'Prices 2026.xlsx', state: 'reviewed', problems: [{ text: 'Tab Q3 is empty', tab: 3 }] }), paramsFor(sara, id))).json();
+      expect(placed.review.items[2]).toMatchObject({ findings: 1, problems: [{ text: 'Tab Q3 is empty', tab: 3, page: null }] });
+      expect((await KEEP(call(sara, `/${id}`, 'POST', { userId: sara.uuid, origin: ORIGIN, action: 'item', name: 'Prices 2026.xlsx', state: 'reviewed', problems: [{ text: 'x', page: -1 }] }), paramsFor(sara, id))).status).toBe(400);
       const read = await (await READ(call(sara, `/${id}?userId=${sara.uuid}&origin=dm`, 'GET'), paramsFor(sara, id))).json();
       expect(read).toMatchObject({ ok: true, file: 'same', review: { id } });
       const looked = await (await LOOK(call(sara, `?userId=${sara.uuid}&origin=dm&file=f${file.number}`, 'GET'), paramsOf(sara))).json();
@@ -592,5 +619,13 @@ run('long reviews of one chat file, in a real database', () => {
       expect(await (await READ(call(sara, `/${id}?userId=${sara.uuid}`, 'GET'), paramsFor(sara, id))).json()).toEqual({ ok: false, reason: 'file_not_dm' });
       expect(await (await LOOK(call(sara, `?userId=${sara.uuid}&file=f${file.number}`, 'GET'), paramsOf(sara))).json()).toEqual({ ok: false, reason: 'file_not_dm' });
     });
+  });
+});
+
+describe('text cut in the middle of an emoji', () => {
+  it('loses the half, not the whole note: a lone surrogate is never written', () => {
+    expect(noteOf('price list 😀'.slice(0, 12))).toBe('price list');
+    expect(noteOf('ok 😀 fine')).toBe('ok 😀 fine');
+    expect(itemNameOf('a😀.pdf'.slice(0, 2))).toBe('a');
   });
 });

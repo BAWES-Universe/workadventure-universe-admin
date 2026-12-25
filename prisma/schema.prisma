@@ -5263,6 +5263,8 @@ model FileReviewItem {
   // What the Brick found in it, in a few lines (capped in code), and how many problems
   note       String?  @db.VarChar(600)
   findings   Int      @default(0)
+  // Each problem found in this file, with where it is: [{ text, page?, tab?, onComputer? }] (bounds in `lib/file-reviews.ts`). The finished card links each one to its page
+  problems   Json     @default("[]")
   reviewedAt DateTime? @map("reviewed_at")
 
   review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
