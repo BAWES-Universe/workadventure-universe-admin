@@ -133,6 +133,43 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: people.omar.uuid, userId: people.omar.id, isGuest: false, memories: { personalInfo: { name: 'Omar', preferences: ['jazz'], facts: [], lastInfoUpdate: 1 } } } });
   });
 
+  describe('saves in the order they were made', () => {
+    const at = (lastUpdated: number, line: string) => ({ ...memoryOf(), lastUpdated, conversationHistory: [{ sender: 'person', message: line, timestamp: lastUpdated }] });
+    const send = (lastUpdated: number, line: string, extra: Record<string, unknown> = {}) =>
+      save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: people.sara.uuid, isGuest: false, memories: at(lastUpdated, line), ...extra }] }), params(melodyId));
+    const lines = async () => ((await rows(melodyId, people.sara.uuid))?.memories as { conversationHistory: { message: string }[] }).conversationHistory.map((one) => one.message);
+
+    it('is written when "saved" is answered', async () => {
+      const answer = await send(9000, 'second');
+      expect(await answer.json()).toEqual(expect.objectContaining({ status: 'saved' }));
+      expect(await lines()).toEqual(['second']);
+    });
+
+    it('does not write an older copy over a newer one', async () => {
+      await send(9000, 'second');
+      const answer = await send(8000, 'first');
+      expect(answer.status).toBe(200);
+      expect(await lines()).toEqual(['second']);
+      await send(9000, 'same moment again');
+      expect(await lines()).toEqual(['same moment again']);
+    });
+
+    it('writes over a time that no clock here has reached', async () => {
+      await send(Date.now() + 24 * 60 * 60 * 1000, 'clock gone wrong');
+      await send(9000, 'after it was set right');
+      expect(await lines()).toEqual(['after it was set right']);
+    });
+
+    it('answers an error, not "saved", when the write fails', async () => {
+      const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
+      // Postgres takes no NUL in a text column
+      const answer = await send(9000, 'lost', { userName: 'a\u0000b' });
+      expect(answer.status).toBe(500);
+      expect((await answer.json()).status).toBeUndefined();
+      logged.mockRestore();
+    });
+  });
+
   it('lists a person’s own things on their own Brick, and on someone else’s bot', async () => {
     expect(await valuesOf('sara', saraBrick)).toEqual(expect.arrayContaining(['Sara', COFFEE, 'lo-fi', 'tired']));
     expect(await valuesOf('sara', melodyId)).toEqual(expect.arrayContaining(['Sara', COFFEE]));
