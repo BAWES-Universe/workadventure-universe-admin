@@ -13,6 +13,7 @@ import { checkAppUse, createConnection, grantToBrick } from '@/lib/app-connectio
 import { createBrick } from '@/lib/brick-create';
 import { moveTool, readServerTools, saveServerSettings, syncCatalog } from '@/lib/mcp-tool-policy';
 import { brickApps } from '@/lib/instant/asker';
+import { choicesForOwner, pickConnection } from '@/lib/app-selection';
 import { GET as listServers } from '@/app/api/bots/[id]/mcp-servers/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -319,6 +320,25 @@ run('a person’s own copy of an App comes first, in a real database', () => {
       expect(await checkAppUse(saraBrick, ready, { forOwner: true, callId: `c-${tag}-3` })).toMatchObject({ allowed: false, reason: 'off' });
       await prisma.botMcpServer.update({ where: { id: own }, data: { enabled: false } });
       expect(await checkAppUse(saraBrick, ready, { forOwner: true, callId: `c-${tag}-4` })).toMatchObject({ allowed: true });
+    });
+  });
+
+  describe('two ways into one App', () => {
+    it('asks the owner in the chat before the first use, only where a card can be shown, and not again after the pick', async () => {
+      await readyMade('exa', 'Exa');
+      const own = await ownApp('Exa', 'https://mcp.exa.ai/mcp');
+      await syncCatalog(saraBrick, own, { tools: [tool('web_search_exa', 'f1', 'looksUp')] });
+      const use = (callId: string, more: object = {}) => checkAppUse(saraBrick, own, { requesterKey: `sara-${tag}`, callId, tool: 'web_search_exa', heading: 'lookUp', ...more });
+      const asked = await use(`c-${tag}-ask`, { canAsk: true });
+      expect(asked).toMatchObject({ allowed: false, reason: 'choose', choose: { serverId: own, appName: 'Exa', can: ['reads'], why: 'own' } });
+      // Nothing was counted or reserved by the question
+      expect(await prisma.meterEvent.count({ where: { eventId: { contains: `c-${tag}-ask` } } })).toBe(0);
+      // A goal, and a bot server that cannot show a card, carry on with their own sign-in as before
+      expect(await use(`c-${tag}-goal`, { canAsk: true, forOwner: true })).toMatchObject({ allowed: true });
+      expect(await use(`c-${tag}-old`)).toMatchObject({ allowed: true });
+      const choices = (await choicesForOwner(saraBrick, sara))!;
+      expect(await pickConnection(sara, { botId: saraBrick, serverId: own, revision: choices.revision })).toBe(true);
+      expect(await use(`c-${tag}-after`, { canAsk: true })).toMatchObject({ allowed: true });
     });
   });
 
