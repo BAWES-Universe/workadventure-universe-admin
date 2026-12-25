@@ -1,3 +1,4 @@
+import { voiceKeyVersion } from '@/lib/voice-key-version';
 import type { VoiceProvider } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { borrowUniverseAi, followUniverseAi, homeOf, providersFor, voiceProfileSchema, type VoiceProfile } from '@/lib/bot-voice';
@@ -40,7 +41,7 @@ export interface NoteHearing {
   reason: HearingReason | null;
   /** Who pays for hearing: the key's owner, Universe AI, or nobody when nothing hears. */
   payer: 'owner' | 'universe-ai' | null;
-  provider: { id: string; adapter: string; name: string; endpoint: string | null; region: string | null; apiKeyEncrypted: string } | null;
+  provider: { id: string; adapter: string; name: string; endpoint: string | null; region: string | null; apiKeyEncrypted: string; keyVersion?: string } | null;
   /** The listening model to hear with, as the provider lists it (the bot server picks the file variant). */
   model: string | null;
   /** A language the maker fixed for the bot, or null to follow the person. */
@@ -60,7 +61,7 @@ export function readAdapters(value: string | null): Set<string> | null {
 
 const NOTHING = (reason: HearingReason): NoteHearing => ({ v: 1, route: 'none', reason, payer: null, provider: null, model: null, language: null });
 
-const served = (row: VoiceProvider) => ({ id: row.id, adapter: row.adapter, name: row.name, endpoint: row.endpoint, region: row.region, apiKeyEncrypted: row.apiKeyEncrypted! });
+const served = (row: VoiceProvider) => ({ id: row.id, adapter: row.adapter, name: row.name, endpoint: row.endpoint, region: row.region, apiKeyEncrypted: row.apiKeyEncrypted!, ...(row.ownerId !== null ? { keyVersion: voiceKeyVersion(row) } : {}) });
 
 /** The first listening model a provider lists, or one it lists by this id. A talking model listens too. */
 const listeningModel = (row: VoiceProvider, id?: string) => {

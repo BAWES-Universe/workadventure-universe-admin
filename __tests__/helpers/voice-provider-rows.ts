@@ -8,12 +8,16 @@ export type ProviderRow = Record<string, any>;
 type Where = Record<string, any>;
 
 const is = (value: unknown, test: unknown): boolean => {
+  // As in Prisma, a filter left undefined filters nothing
+  if (test === undefined) return true;
   if (test !== null && typeof test === 'object' && !(test instanceof Date)) {
     const t = test as Record<string, unknown>;
     if ('not' in t) return !is(value, t.not);
     if ('gt' in t) return (value as number) > (t.gt as number);
+    if ('gte' in t) return (value as number) >= (t.gte as number);
     if ('lt' in t) return value !== null && value !== undefined && (value as Date).getTime() < (t.lt as Date).getTime();
   }
+  if (test instanceof Date) return value instanceof Date && value.getTime() === test.getTime();
   return (value ?? null) === test;
 };
 
