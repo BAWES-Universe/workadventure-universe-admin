@@ -1788,7 +1788,8 @@ model AppAccountSearch {
   toolkit    String    @db.VarChar(255)
   attempts   Int       @default(0)
   nextTryAt  DateTime  @default(now()) @map("next_try_at")
-  lastError  String?   @map("last_error") @db.VarChar(200)
+  // Not cut short: it names every account a person still has to check
+  lastError  String?   @map("last_error")
   stopped    String?   @db.VarChar(20)
   reportedAt DateTime? @map("reported_at")
   createdAt  DateTime  @default(now()) @map("created_at")

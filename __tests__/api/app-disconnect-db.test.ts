@@ -437,6 +437,39 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     expect(await prisma.appChatSignIn.count({ where: { ownerId: sara, madeBy: HERE } })).toBe(1);
   });
 
+  it('names every account to check, however many, and leaves nothing half written when a look stops part way', async () => {
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    await prisma.appChatSignIn.updateMany({ where: { ownerId: sara }, data: { at: later(-30 * MINUTE) } });
+    const connection = await connected(sara, account('button4'));
+    const late = Array.from({ length: 12 }, (_, i) => account(`later${i}`));
+    adapter.listAccounts.mockResolvedValue([
+      // One the step did make, so there is something to queue
+      { id: account('chat4'), createdAt: Date.now() - 30 * MINUTE },
+      ...late.map((id) => ({ id, createdAt: Date.now() - 10 * MINUTE })),
+    ]);
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    await prisma.appChatSignIn.updateMany({ where: { ownerId: sara, at: { gt: later(-MINUTE) } }, data: { at: later(-20 * MINUTE) } });
+    // The company does not answer at the disconnect, so the look waits for the timer
+    adapter.listAccounts.mockRejectedValueOnce(new Error('fetch failed'));
+    expect(await disconnect(sara, connection.id)).toBe(204);
+    // Its next look reads everything and then cannot write
+    const write = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('the books stopped answering'));
+    try {
+      await searchAccounts(sara, APP, later(48 * HOUR));
+    } finally {
+      write.mockRestore();
+    }
+    // Nothing of that look was kept, so nothing is mistaken for an account already dealt with
+    expect((await queued()).map((row) => row.providerAccountId)).not.toContain(account('chat4'));
+    await runAccountRemovals(later(96 * HOUR));
+    const [search] = await prisma.appAccountSearch.findMany({ where: { ownerId: sara } });
+    expect(search.stopped).toBe('needs_person');
+    for (const id of late) expect(search.lastError).toContain(id);
+    expect(adapter.endConnectedAccount.mock.calls).toContainEqual([account('chat4')]);
+  });
+
   it('keeps what was made under another address on the books, and says so once', async () => {
     const adapter = fake();
     setAdapterForTests(adapter);

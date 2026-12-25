@@ -29,7 +29,7 @@ CREATE TABLE "app_account_searches" (
     "toolkit" VARCHAR(255) NOT NULL,
     "attempts" INTEGER NOT NULL DEFAULT 0,
     "next_try_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "last_error" VARCHAR(200),
+    "last_error" TEXT,
     "stopped" VARCHAR(20),
     "reported_at" TIMESTAMP(3),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

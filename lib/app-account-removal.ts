@@ -201,23 +201,23 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
     const uncertain = loose.filter(
       ({ id, createdAt }) => !found.includes(id) && unmatched.some((chat) => createdAt === null || createdAt >= chat.at.getTime() - CLOCK_SKEW),
     );
-    // Written down before the search is forgotten, so a stop here loses nothing
-    await prisma.appAccountRemoval.createMany({ data: found.map((providerAccountId) => ({ providerAccountId, madeBy: self, ownerId, toolkit })), skipDuplicates: true });
     // What could not be matched stays written down for whoever looks
     const kept = new Set(uncertain.length > 0 ? unmatched.map((chat) => chat.id) : []);
-    await prisma.appChatSignIn.deleteMany({ where: { id: { in: mine.filter((chat) => !kept.has(chat.id)).map((chat) => chat.id) } } });
     const unsure = uncertain.length > 0 ? `${UNMATCHED}: ${uncertain.map((account) => account.id).join(' ')}` : null;
-    if (chats.some((chat) => chat.madeBy !== self)) {
-      // Both can hold at once: the accounts to check are written down with it
-      await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'other_server', ...(unsure ? { lastError: `${ANOTHER_ADDRESS}. ${unsure}`.slice(0, 200) } : {}) } });
-      await reportSearch(ownerId, toolkit, now, row.attempts + 1, ANOTHER_ADDRESS, true);
-    } else if (unsure) {
-      const lastError = unsure.slice(0, 200);
-      await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'needs_person', lastError } });
-      await reportSearch(ownerId, toolkit, now, row.attempts + 1, UNMATCHED, true);
-    } else {
-      await prisma.appAccountSearch.deleteMany({ where: asClaimed });
-    }
+    const elsewhere = chats.some((chat) => chat.madeBy !== self);
+    // All or nothing: a stop part way leaves the search as it was, so the next look does not take its own queued accounts for named ones
+    await prisma.$transaction([
+      prisma.appAccountRemoval.createMany({ data: found.map((providerAccountId) => ({ providerAccountId, madeBy: self, ownerId, toolkit })), skipDuplicates: true }),
+      prisma.appChatSignIn.deleteMany({ where: { id: { in: mine.filter((chat) => !kept.has(chat.id)).map((chat) => chat.id) } } }),
+      elsewhere
+        ? // Both can hold at once: the accounts to check are written down with it
+          prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'other_server', ...(unsure ? { lastError: `${ANOTHER_ADDRESS}. ${unsure}` } : {}) } })
+        : unsure
+          ? prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'needs_person', lastError: unsure } })
+          : prisma.appAccountSearch.deleteMany({ where: asClaimed }),
+    ]);
+    if (elsewhere) await reportSearch(ownerId, toolkit, now, row.attempts + 1, unsure ? `${ANOTHER_ADDRESS}. ${UNMATCHED}` : ANOTHER_ADDRESS, true);
+    else if (unsure) await reportSearch(ownerId, toolkit, now, row.attempts + 1, UNMATCHED, true);
   } catch (error) {
     const failed = failure(error, row.attempts + 1);
     await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { lastError: failed.message, ...(failed.needsPerson ? { stopped: 'needs_person' } : {}) } });
