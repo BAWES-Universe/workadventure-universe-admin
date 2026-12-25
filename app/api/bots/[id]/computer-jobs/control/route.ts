@@ -1,4 +1,4 @@
-import { checkFileByNumber, numberOfRef } from '@/lib/computer-job-files';
+import { numberOfRef } from '@/lib/computer-job-files';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
@@ -102,14 +102,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       }
       case 'note': {
         const ref = body.files?.[0]?.ref;
-        let file: { id: string; name: string; bytes: number } | undefined;
-        if (ref !== undefined) {
-          const number = numberOfRef(ref);
-          const checked = number === null ? ({ ok: false, reason: 'file_gone' } as const) : await checkFileByNumber(id, ownerId, number);
-          if (!checked.ok) return answer({ ok: false, reason: checked.reason });
-          file = { id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes };
-        }
-        const noted = await addJobNote(id, ownerId, body.jobId, body.text, new Date(), control, file);
+        const number = ref === undefined ? undefined : numberOfRef(ref);
+        if (number === null) return answer({ ok: false, reason: 'file_gone' });
+        const noted = await addJobNote(id, ownerId, body.jobId, body.text, new Date(), control, number);
         return noted.ok ? NextResponse.json({ ok: true, view: noted.view, note: noted.note }) : answer({ ok: false, reason: noted.reason });
       }
       case 'pause':

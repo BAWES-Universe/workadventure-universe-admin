@@ -19,7 +19,8 @@ const bodySchema = z
 /**
  * POST /api/computer/jobs/:jobId/bring { epoch, links? } - the runner brings the chat files this job was started with onto the job's computer (file reading, step 5).
  * Without `links`: `{ ok: true, ready: [{ name, path }], pending: [{ id, name, bytes, store }] }`, the files still to copy with where each is kept, so the bot server can make a fresh link for each.
- * With `links` (row id -> https link): Orbit checks every file again against its own records, has the computer download it into the job's own folder and checks its size; answers the same list, or
+ * With `links` (row id -> https link): Orbit checks every file again against its own records, has the computer download it into the job's own folder and checks its size; a file with no link in the ask stays
+ * `pending` (at most four links an ask: more files are brought a few at a time). A file added to the job later carries `added`; `skipped` names the added ones that could not be copied. Answers the same list, or
  * `{ ok: false, reason: 'file_failed', file, why }` (HTTP 200: a copy that did not work is an answer, the runner ends the job and names the file), or the usual refusals (409/404) for a job that is not Brick's to act on.
  * The link never comes back, is never kept and is never logged. Auth: service token only.
  */

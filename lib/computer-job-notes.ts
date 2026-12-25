@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { computerView, providerFor, type ComputerView } from '@/lib/computer';
 import { ownersJob } from '@/lib/computer-job-access';
+import { checkFileByNumber, type FileRefusal } from '@/lib/computer-job-files';
 import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
 import { epochMatches, lockJob, SUPERSEDED, type EpochSaid } from '@/lib/computer-owner';
 import { isOver } from '@/lib/computer-values';
@@ -41,7 +42,7 @@ export type NoteDelivery = 'now' | 'answer' | 'after_hand_back' | 'when_it_start
 
 export type Noted =
   | { ok: true; view: ComputerView; note: { seq: number; delivery: NoteDelivery } }
-  | { ok: false; reason: 'not_found' | 'empty' | 'over' | 'ending' | 'command_reused' };
+  | { ok: false; reason: 'not_found' | 'empty' | 'over' | 'ending' | 'command_reused' | FileRefusal };
 
 /** The longest note kept, in characters: the column's width (the same as a job's brief). A longer one is refused at the route, never cut silently there. */
 export const NOTE_MAX = 4000;
@@ -56,16 +57,22 @@ type Decided =
  * The person (the Brick's owner) tells one job of that Brick something new. See the file's comment for what it does in each state. Answers the
  * computer view as it stands after, and the note's number and where it goes next.
  */
-export async function addJobNote(botId: string, ownerId: string, jobId: string, text: string, now: Date = new Date(), command?: Command, /** A chat file of theirs that goes with these words, as Orbit's own record of it (the caller checked it: lib/computer-job-files). */ file?: { id: string; name: string; bytes: number }): Promise<Noted> {
+export async function addJobNote(botId: string, ownerId: string, jobId: string, text: string, now: Date = new Date(), command?: Command, /** A chat file of theirs that goes with these words, by its number. Checked here, after a repeat of this command has been answered: a file removed since the note was kept does not fail its repeat. */ fileNumber?: number): Promise<Noted> {
   const job = await ownersJob(botId, ownerId, jobId);
   if (!job) return { ok: false, reason: 'not_found' };
   const words = text.trim();
   if (!words) return { ok: false, reason: 'empty' };
   const kept = Array.from(words).slice(0, NOTE_MAX).join('');
-  const under = command ? { command, row: commandRow(botId, ownerId, jobId, 'note', { text: kept, ...(file ? { file: file.id } : {}) }) } : null;
+  const under = command ? { command, row: commandRow(botId, ownerId, jobId, 'note', { text: kept, ...(fileNumber === undefined ? {} : { file: fileNumber }) }) } : null;
   if (under) {
     const seen = await seenCommand(under.command, under.row);
     if (seen) return notedOf(botId, ownerId, seen, now);
+  }
+  let file: { id: string; name: string; bytes: number } | undefined;
+  if (fileNumber !== undefined) {
+    const checked = await checkFileByNumber(botId, ownerId, fileNumber);
+    if (!checked.ok) return { ok: false, reason: checked.reason };
+    file = { id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes };
   }
   const decided: Decided = await prisma.$transaction(
     async (tx) => {
