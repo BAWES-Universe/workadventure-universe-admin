@@ -12,6 +12,7 @@ import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
 import { checkKeyForBot } from '@/lib/ai-key-pay';
 import { recheckIfDue } from '@/lib/ai-key-health';
 import { addNotice } from '@/lib/notices';
+import { guestBrickCredentials } from '@/lib/guest-brick';
 import { requireServiceToken } from '@/lib/service-tokens';
 
 // The meter's books copy each report (game #1998); these tests are about the report, not the books
@@ -123,7 +124,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     expect(body.limits).toEqual({
       replyTokens: 32000, steps: 30, continuations: 2, messages: 20, readChars: 50000, waitSeconds: 60,
       artifactBytes: 2 * 1024 * 1024, artifactVersions: 0, artifactSaveSeconds: 30, artifactMediaBytes: 50 * 1024 * 1024, artifactMediaFiles: 50, guard: true,
-      recentFiles: 5, findResults: 10, partChars: 8000, roomChars: 80000, fileTextChars: 2_000_000,
+      recentFiles: 5, findResults: 10, partChars: 8000, roomChars: 80000, fileTextChars: 2_000_000, guideWaitSeconds: 30,
     });
   });
 
@@ -134,6 +135,16 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     const body = await (await ask()).json();
     expect(body.maxTokens).toBe(8000);
     expect(body.limits).toMatchObject({ replyTokens: 8000, steps: 20, messages: 8, artifactBytes: 1024 * 1024, artifactVersions: 200, guard: false });
+  });
+
+  it('serves the saved wait for someone a Brick is guiding with the limits', async () => {
+    settings.findUnique.mockResolvedValue({ key: 'bot-limits', value: { bricks: { guideWaitSeconds: 90 } } });
+    bot.findUnique.mockResolvedValue(botOn('universe-ai'));
+    provider.findFirst.mockResolvedValue(deepseek);
+    expect((await (await ask()).json()).limits.guideWaitSeconds).toBe(90);
+    // The Brick for guests (game #1997) is told the same
+    provider.findFirst.mockResolvedValue(deepseek);
+    expect((await guestBrickCredentials()).limits.guideWaitSeconds).toBe(90);
   });
 
   it('serves a personal key’s own limits, not Universe AI’s', async () => {

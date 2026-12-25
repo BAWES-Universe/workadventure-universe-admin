@@ -26,6 +26,7 @@ import { mayReadRoomBots, whoMayReadRoomBots } from '@/lib/bot-room-access';
 import { GET as getVisit, POST as postVisit, DELETE as deleteVisit } from '@/app/api/bricks/[id]/visit/route';
 import { POST as roomFeed } from '@/app/api/brick-visits/room/route';
 import { POST as seenFeed } from '@/app/api/brick-visits/seen/route';
+import { POST as leaveFeed } from '@/app/api/brick-visits/leave/route';
 import { POST as sweep } from '@/app/api/bricks/sweep/route';
 import { GET as getConfiguration } from '@/app/api/bots/configuration/route';
 import { GET as aiCredentials } from '@/app/api/bots/[id]/ai-credentials/route';
@@ -396,6 +397,41 @@ run('bringing a Brick along, in a real database', () => {
       expect(response.status).toBe(200);
       const listed = (body as { botId: string }[]).map((bot) => bot.botId);
       expect(listed).toEqual([roomBotId]);
+    });
+  });
+
+  describe('ending a visit by talking', () => {
+    const leave = async (askerUuid: string, botId = brickId) => {
+      const response = await leaveFeed(call('POST', '/api/brick-visits/leave', { botId, askerUuid }, service));
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const visiting = async () => {
+      await startVisit(brickId, sara.id, universes.open.roomUrl);
+      await feed(universes.open.roomUrl, [sara.uuid]);
+    };
+
+    it('ends the visit for its owner, once', async () => {
+      await visiting();
+      expect(await leave(sara.uuid)).toEqual({ left: true, place: 'Lobby' });
+      expect(await visit(sara.id)).toBeNull();
+      expect(await leave(sara.uuid)).toEqual({ left: false, reason: 'not_visiting' });
+      // It does not come back by itself when its owner's game says where they are
+      expect(await feed(universes.open.roomUrl, [sara.uuid])).toEqual([]);
+    });
+
+    it('lets nobody else end it, a host of the room included, and says nothing about whether there is such a Brick', async () => {
+      await visiting();
+      const no = { left: false, reason: 'not_allowed' };
+      expect(await leave(host.uuid)).toEqual(no);
+      expect(await leave(omar.uuid)).toEqual(no);
+      expect(await leave(omar.uuid, 'no-such-brick')).toEqual(no);
+      expect(await leave('nobody-at-all')).toEqual(no);
+      expect(await visit(sara.id)).not.toBeNull();
+    });
+
+    it('needs the bot server’s token', async () => {
+      expect((await leaveFeed(call('POST', '/api/brick-visits/leave', { botId: brickId, askerUuid: sara.uuid }))).status).toBe(401);
     });
   });
 

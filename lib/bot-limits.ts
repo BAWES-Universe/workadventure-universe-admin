@@ -169,6 +169,8 @@ export interface ServedLimits {
   roomChars: number;
   /** Characters of a document's text kept to find and read again (Orbit clips to it; the bot server reads this much). */
   fileTextChars: number;
+  /** Seconds a Brick waits for someone it is guiding when they fall behind, before it goes back. */
+  guideWaitSeconds: number;
 }
 
 export function servedLimits(reply: ReplyLimits, server: ServerLimits, bot: { maxReplyTokens?: number | null; maxSteps?: number | null }): ServedLimits {
@@ -191,6 +193,7 @@ export function servedLimits(reply: ReplyLimits, server: ServerLimits, bot: { ma
     partChars: Math.min(own.part, own.read),
     roomChars: own.room,
     fileTextChars: server.files.text,
+    guideWaitSeconds: server.bricks.guideWaitSeconds,
   };
 }
 
