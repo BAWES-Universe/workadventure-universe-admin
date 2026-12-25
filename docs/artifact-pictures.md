@@ -11,8 +11,8 @@ pages that people and bots wrote, with the browser's own sandbox off.** The wall
 
 A separate network alone does **not** stop the container reaching the host, the private network around it or the cloud's
 metadata address: a page can send there over a call connection (WebRTC), which the service's own checks never see. The
-firewall rules do. They must be in place **before** the container runs, after every restart too, so one script does both
-and the container is never started by Docker on its own after a reboot.
+firewall rules do. They must be in place **before** the container runs, after every restart and power cut too, so one
+script does both, systemd is the only thing that starts it, and Docker never does (no restart policy).
 
 Save as `/usr/local/sbin/artifact-pictures-up`, make it executable, and put the server's public IPv4 address in `PUBLIC`
 (add one `DROP` line for every further public address):
@@ -48,8 +48,8 @@ ip6tables -C INPUT -i br-pictures -j DROP 2>/dev/null || ip6tables -I INPUT -i b
 ip6tables -C FORWARD -i br-pictures -j DROP 2>/dev/null || ip6tables -I FORWARD -i br-pictures -j DROP
 
 docker rm -f artifact-pictures >/dev/null 2>&1 || true
-# on-failure brings it back after a crash, and never when the server or Docker starts
-docker run -d --restart on-failure --name artifact-pictures \
+# In the foreground and with no restart policy: systemd brings it back, through this script and its rules
+exec docker run --rm --restart no --name artifact-pictures \
   --network pictures --ip $PICTURES --dns $RESOLVER \
   --memory 1g --cpus 1.5 --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges \
   gotenberg/gotenberg:8.40.0 \
@@ -60,8 +60,8 @@ docker run -d --restart on-failure --name artifact-pictures \
   '--chromium-allow-list=^https://(cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com)(:443)?(/|$)'
 ```
 
-Run it from a systemd unit, `/etc/systemd/system/artifact-pictures.service`, so it happens again after every restart of the
-server or of Docker (`systemctl enable --now artifact-pictures`):
+Run it from a systemd unit, `/etc/systemd/system/artifact-pictures.service`, so it happens again after a crash and after
+every restart of the server or of Docker (`systemctl enable --now artifact-pictures`):
 
 ```ini
 [Unit]
@@ -71,10 +71,10 @@ After=docker.service
 PartOf=docker.service
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
 ExecStart=/usr/local/sbin/artifact-pictures-up
 ExecStop=-/usr/bin/docker stop artifact-pictures
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target docker.service
