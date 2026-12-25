@@ -32,8 +32,8 @@ const refused = (result: RecordRefusal) =>
   NextResponse.json(refusalBody(result.reason), { status: result.reason === 'not_found' ? 404 : 409 });
 
 /**
- * GET /api/computer/jobs/:jobId/record?epoch=N - the record and the steps of a job the Brick does itself, for its owner (a bot server
- * that took the job up after a restart). POST { epoch, entries: [{ n, at, kind, data }] } adds to it. Auth: service token only.
+ * GET /api/computer/jobs/:jobId/record?epoch=N[&after=n] - the record of a job the Brick does itself, for its owner (a bot server that
+ * took the job up), a page at a time (`next`); the first page also has the steps still running and the file facts of earlier jobs. POST { epoch, entries: [{ n, at, kind, data }] } adds to it. Auth: service token only.
  */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ jobId: string }> }) {
   try {
@@ -45,7 +45,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const { jobId } = await params;
     const parsed = epoch.safeParse(Number(request.nextUrl.searchParams.get('epoch')));
     if (!parsed.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
-    const result = await readRecord(jobId, parsed.data);
+    const after = z.number().int().min(0).safeParse(Number(request.nextUrl.searchParams.get('after') ?? 0));
+    if (!after.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
+    const result = await readRecord(jobId, parsed.data, after.data);
     return result.ok ? NextResponse.json(result, { headers: { 'Cache-Control': 'no-store' } }) : refused(result);
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'computer' } });

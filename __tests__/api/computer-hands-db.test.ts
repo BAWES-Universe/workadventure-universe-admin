@@ -503,6 +503,36 @@ run('the record of a job the Brick does itself', () => {
     expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).endToldAt).not.toBeNull();
   });
 
+  it('keeps what is on the computer and where it came from after the job, for the same Brick and person', async () => {
+    const at = await working();
+    const file = { path: 'inbox/m1/song.mp3', sha256: 'a'.repeat(64), from: 'message m1' };
+    await writeRecord(at.jobId, at.epoch, [entry(1, 'message', { id: 'm1', text: 'private words' }), entry(2, 'file', file), entry(3, 'measured', { path: file.path, seconds: 12 })]);
+    await finishJob(at.jobId, 'done');
+    expect((await prisma.computerHandRecord.findMany({ where: { jobId: at.jobId }, orderBy: { n: 'asc' } })).map((r) => r.kind)).toEqual(['file', 'measured']);
+    // Its files went to the chat as it worked: none is handed over again
+    expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: at.jobId } })).handOverAliveAt).toBeNull();
+    const started = await startJob({ botId: at.sara.brickId, personId: at.sara.id, title: 'What is on your computer?', hands: true }, minutes(1));
+    if (!started.ok) throw new Error(`no job: ${started.reason}`);
+    const claimed = await claimJob(started.job.id, { run: 'r2', seen: 0 }, minutes(1));
+    if (!claimed.ok) throw new Error(`not claimed: ${claimed.reason}`);
+    expect(await readRecord(started.job.id, claimed.epoch)).toMatchObject({ ok: true, entries: [], earlier: [{ kind: 'file', data: file }, { kind: 'measured' }] });
+  });
+
+  it('keeps words Postgres would refuse without the characters it refuses, and reads a long record a page at a time', async () => {
+    const at = await working();
+    expect(await writeRecord(at.jobId, at.epoch, [entry(1, 'message', { id: 'm1', text: 'a\u0000b\ud800c \ud83d\ude00', ['k\u0000']: ['\u0000'] })])).toEqual({ ok: true });
+    expect(await readRecord(at.jobId, at.epoch)).toMatchObject({ ok: true, next: null, entries: [{ data: { text: 'ab\uFFFDc \ud83d\ude00', k: [''] } }] });
+    for (let from = 2; from <= 602; from += 100) await writeRecord(at.jobId, at.epoch, Array.from({ length: 100 }, (_, i) => entry(from + i, 'step', { id: `s${from + i}` })));
+    const first = await readRecord(at.jobId, at.epoch);
+    if (!first.ok) throw new Error(first.reason);
+    expect(first.entries).toHaveLength(500);
+    expect(first.next).toBe(500);
+    const rest = await readRecord(at.jobId, at.epoch, first.next!);
+    if (!rest.ok) throw new Error(rest.reason);
+    expect(rest.entries).toHaveLength(201);
+    expect(rest).toMatchObject({ next: null, steps: [], earlier: [] });
+  });
+
   it('stays through a pause, for whoever carries the job on', async () => {
     const at = await working();
     await writeRecord(at.jobId, at.epoch, [entry(1, 'message', { id: 'm1', text: 'keep' })]);

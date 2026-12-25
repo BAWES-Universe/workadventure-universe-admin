@@ -58,10 +58,11 @@ CREATE TABLE "computer_hand_records" (
 
 ALTER TABLE "computer_hand_records" ADD CONSTRAINT "computer_hand_records_job_id_fkey" FOREIGN KEY ("job_id") REFERENCES "computer_jobs"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
--- The record holds the person's words: it goes in the statement that ends the job, whichever path ends it
+-- The record holds the person's words: they go in the statement that ends the job, whichever path ends it. What stays is what is
+-- not words, so a later job knows the next day what is on the computer: each file, where it came from, and its measurement
 CREATE OR REPLACE FUNCTION "computer_jobs_hand_record_gone"() RETURNS trigger AS $$
 BEGIN
-  DELETE FROM "computer_hand_records" WHERE "job_id" = NEW."id";
+  DELETE FROM "computer_hand_records" WHERE "job_id" = NEW."id" AND "kind" NOT IN ('file', 'measured');
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;

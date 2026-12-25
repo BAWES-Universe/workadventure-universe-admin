@@ -3369,7 +3369,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       // A job that finished well and writes files hands them over next: it says so in the SAME write that ends it, so there is no moment when it is over and nothing says its time is
       // still to be added (a sweep that settled its room in that gap would settle too little, and a room's first settlement is the one kept). The hand-over clears it when it is
       // done; one that never runs (the server stopped) leaves a mark that ages out after HAND_OVER_ALIVE_MS, and the sweep settles the job then, once
-      ...(outside && held && status === 'done' && job.writes ? { handOverAliveAt: now } : {}),
+      ...(outside && held && status === 'done' && job.writes && !job.hands ? { handOverAliveAt: now } : {}),
     } as const;
     // An ending the runner reported as ours is decided from the relay's durable rows and the bound on goodwill (lib/computer-giveback), in the same transaction that
     // writes the ending and under the person's give-back lock, so two of their jobs ending together cannot both take the last give-back. A job that is not given back
@@ -3526,7 +3526,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   // A job that finished well hands over the files it made while its machine is still awake for it (the file card). The time that takes is the machine held for the
   // job, so it is counted with the job's; one that cannot be handed over is only named in the message. It never holds up the end of the job for long: it is limited by time.
   // The message about it waits for the ending to be closed below, so it never goes without its cards.
-  if (outside && held && status === 'done') seconds += await handOverJobFiles(job, now);
+  // A job the Brick does itself sent its files in the chat as it went: none is handed over again as a card
+  if (outside && held && status === 'done' && !job.hands) seconds += await handOverJobFiles(job, now);
   // The chat files copied onto the computer for this job go with its ending, whatever the ending (file reading, step 5). Before the list of files after a job is taken, so a copy is never listed as the person's file
   // A job that was paused and is still in line (not held) keeps its copy while it waits for its turn; ended there (the person stopped it), the copy goes too. `removeJobInputs` leaves a computer that is not working alone, so no sleeping machine is woken for it
   if (outside && (held || job.pauses > 0)) await removeJobInputs(job.id, job.botId);
