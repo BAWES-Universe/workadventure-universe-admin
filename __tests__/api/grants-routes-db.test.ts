@@ -395,6 +395,32 @@ run('the grants routes, on the real books', () => {
     expect(await openRequestFor(noor, 'apps')).toBeNull();
   });
 
+  it('moves a request to a later gift that is still unused when the one that answered it is ended', async () => {
+    const omar = await person('Omar');
+    const give = async () => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    const end = (id: string) => call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }));
+    await askForMore(omar, new Date(), 'apps');
+    const first = await give();
+    const second = await give();
+    expect((await end(first)).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+    // Ending that one too leaves nothing that answers it
+    expect((await end(second)).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+  });
+
+  it('answers what was asked before a gift when a retry finds it saved without the answer, as an earlier Orbit leaves it', async () => {
+    const omar = await person('Omar');
+    const body = { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' };
+    const give = () => call(postGift, '/x', { method: 'POST', body });
+    await askForMore(omar, new Date(), 'apps');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect((await give()).status).toBe(201);
+    await prisma.meterRequest.updateMany({ where: { personId: omar }, data: { answeredAt: null, grantKey: null } });
+    expect((await give()).status).toBeLessThan(300);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+  });
+
   it('ends a gift without breaking on an ask saved late, and opens the request of one an earlier Orbit ended', async () => {
     const [omar, noor] = [await person('Omar'), await person('Noor')];
     const give = async (userId: string) => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [userId] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;

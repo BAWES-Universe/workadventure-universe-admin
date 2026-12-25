@@ -96,8 +96,23 @@ export async function answerRequestsOfMany(personIds: readonly string[], grantKe
  * for. Not one they have asked again since, one other credit for Apps has met since, nor one the gift's shared amount already holds credit for.
  * One lock query and one update, however many there are. Answers with the people whose ask was opened again.
  */
-export async function reopenRequests(grantKey: string, programId: string, within: Prisma.TransactionClient): Promise<string[]> {
+export async function reopenRequests(grantKey: string, programId: string, within: Prisma.TransactionClient, now: Date = new Date()): Promise<string[]> {
   await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('meter_request:' || one.person_id || ':apps')) FROM (SELECT person_id FROM meter_requests WHERE grant_key = ${grantKey} AND what = 'apps' ORDER BY person_id) AS one`);
+  // A later gift to the same person, still active, also answers what this one did without having paid for it: the request moves to that gift,
+  // and ending that one asks again in turn
+  await within.$executeRaw(Prisma.sql`
+    WITH later AS (
+      SELECT r.id, (array_agg('gift:' || p.request_key ORDER BY p.created_at DESC))[1] AS grant_key
+      FROM meter_requests r
+      JOIN grant_programs p ON p.kind = 'gift' AND p.status = 'active' AND p.id <> ${programId} AND p.request_key IS NOT NULL AND p.created_at >= r.created_at
+      JOIN grant_rules g ON g.program_id = p.id AND g.state = 'current' AND g.recipient_type = 'people' AND 'instant_apps' = ANY(g.covers)
+        AND (g.claim_ends_at IS NULL OR g.claim_ends_at > (${now.toISOString()}::timestamptz AT TIME ZONE 'UTC'))
+      JOIN grant_recipients gr ON gr.rule_id = g.id AND gr.user_id = r.person_id
+      WHERE r.grant_key = ${grantKey} AND r.what = 'apps'
+        AND NOT EXISTS (SELECT 1 FROM credit_lots l WHERE l.program_id = ${programId} AND (l.person_id = r.person_id OR l.person_id IS NULL))
+      GROUP BY r.id
+    )
+    UPDATE meter_requests AS r SET grant_key = later.grant_key FROM later WHERE r.id = later.id`);
   const opened = await within.$queryRaw<{ person_id: string }[]>(Prisma.sql`
     UPDATE meter_requests AS r SET answered_at = NULL, grant_key = NULL
     WHERE r.grant_key = ${grantKey} AND r.what = 'apps'

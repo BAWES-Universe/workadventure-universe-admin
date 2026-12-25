@@ -1696,11 +1696,19 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // A watch kept on for one more look (its last message left something) ends with a complete look that finds nothing new, unless it
     // waits for their OK. An App that always answers in pages never gives a complete one, so enough quiet looks end it too. Only a message from the watch as it is now counts: reopened or changed, it starts again
     let lookedAgain: string | null = null;
-    if (kind === 'watch' && report.state === 'done' && report.outcome === 'quiet' && !report.progress?.waitingFor) {
-      const said = await tx.brickItemRun.findFirst({ where: { itemId: item.id, id: { not: runId }, revision: item.revision, deliveredAt: { not: null } }, orderBy: { deliveredAt: 'desc' }, select: { deliveredReport: true, deliveredMore: true, deliveredAt: true } });
-      // This run is counted: it is already recorded as quiet
-      const over = said?.deliveredMore && (report.complete === true || (await tx.brickItemRun.count({ where: { itemId: item.id, revision: item.revision, state: 'done', outcome: 'quiet', finishedAt: { gt: said.deliveredAt! } } })) >= QUIET_LOOKS);
-      lookedAgain = over ? (readDeliveredReport(said.deliveredReport)?.result ?? null) : null;
+    // What was read before the owner's Forget or an App's disconnect is not carried over one: neither that look nor its message ends the watch
+    const clearedAt = item.recordsClearedAt;
+    if (kind === 'watch' && report.state === 'done' && report.outcome === 'quiet' && !report.progress?.waitingFor && (!clearedAt || run.claimedAt > clearedAt)) {
+      // The watch's own looks only: a reminder picked on it says nothing about its news
+      const looks = { itemId: item.id, revision: item.revision, itemReminder: false, ...(clearedAt ? { claimedAt: { gt: clearedAt } } : {}) };
+      const said = await tx.brickItemRun.findFirst({ where: { ...looks, id: { not: runId }, deliveredAt: { not: null } }, orderBy: { deliveredAt: 'desc' }, select: { deliveredReport: true, deliveredMore: true, deliveredAt: true } });
+      let over = false;
+      if (said?.deliveredMore) {
+        // Quiet looks count only in a row, this one (already recorded) among them: a check that failed or said something starts them over
+        const last = report.complete === true ? [] : await tx.brickItemRun.findMany({ where: { ...looks, state: { in: ['done', 'failed'] }, finishedAt: { gt: said.deliveredAt! } }, orderBy: [{ finishedAt: 'desc' }, { claimedAt: 'desc' }], take: QUIET_LOOKS, select: { state: true, outcome: true } });
+        over = report.complete === true || (last.length === QUIET_LOOKS && last.every((one) => one.state === 'done' && one.outcome === 'quiet'));
+      }
+      lookedAgain = over ? (readDeliveredReport(said!.deliveredReport)?.result ?? null) : null;
     }
     if (oneOffSent || watchSpoke || lookedAgain !== null || goalReached) {
       // A look that found nothing says nothing of its own: what the watch last said stays
@@ -1739,11 +1747,14 @@ export async function markDelivered(runId: string, eventId: string, now: Date = 
           ...(carried.held ? { held: await grantedEntries(tx, item.botId, carried.held) } : {}),
         }
       : carried;
-    // `more` has a column of its own (see handedReport)
+    // `more` has a column of its own (see handedReport). With news left, the saved report says `waiting`, not `spoke`: an Orbit from before
+    // the column, handed this run after a rollback, then keeps the watch on instead of marking it Done
     const { more, ...saved } = copy ?? ({} as Partial<DeliveredReport>);
+    const moreAs = more === true ? saved.outcome! : null;
+    if (moreAs) saved.outcome = 'waiting';
     const { count } = await tx.brickItemRun.updateMany({
       where: { id: runId, deliveredEventId: null },
-      data: { deliveredEventId: eventId, deliveredAt: now, ...(copy ? { deliveredReport: saved, deliveredMore: more === true } : {}) },
+      data: { deliveredEventId: eventId, deliveredAt: now, ...(copy ? { deliveredReport: saved, deliveredMore: moreAs } : {}) },
     });
     return count > 0;
   });
@@ -1830,9 +1841,10 @@ function readDeliveredReport(value: Prisma.JsonValue | null | undefined): Delive
 }
 
 /** The saved report as the bot server is handed it, with what is kept beside it. */
-function handedReport(run: { deliveredReport: Prisma.JsonValue | null; deliveredMore: boolean }): DeliveredReport | null {
+function handedReport(run: { deliveredReport: Prisma.JsonValue | null; deliveredMore: string | null }): DeliveredReport | null {
   const read = readDeliveredReport(run.deliveredReport);
-  return read && run.deliveredMore ? { ...read, more: true } : read;
+  // The column holds the report's own outcome
+  return read && run.deliveredMore ? { ...read, outcome: run.deliveredMore === 'spoke' ? 'spoke' : 'waiting', more: true } : read;
 }
 
 /**

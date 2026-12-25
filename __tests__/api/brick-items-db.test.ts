@@ -340,6 +340,44 @@ run('goals and tasks, in a real database', () => {
     expect(states).toEqual(['on', 'on', 'done']);
   });
 
+  /** A watch whose first message left news, and what each later hour's look reports. */
+  const pagedWatch = async (name: string) => {
+    const owner = await person(name);
+    const watch = await set(owner, { kind: 'watch', words: 'My shipments', condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
+    const [first] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === watch.id);
+    await markDelivered(first.runId, 'event-' + name, at(HOUR + 2 * MIN), { outcome: 'spoke', result: 'One arrived', more: true });
+    await finishRun(first.runId, runReportSchema.parse({ state: 'done', attempt: first.attempt, outcome: 'spoke', result: 'One arrived', more: true }), at(HOUR + 2 * MIN));
+    const claim = async (hour: number) => (await claimDueRuns(at(hour * HOUR + 3 * MIN))).filter((one) => one.itemId === watch.id)[0];
+    const report = async (run: { runId: string; attempt: number }, hour: number, extra: Record<string, unknown> = {}) => {
+      const done = await finishRun(run.runId, runReportSchema.parse({ state: 'done', attempt: run.attempt, outcome: 'quiet', result: 'Nothing new', ...extra }), at(hour * HOUR + 4 * MIN));
+      return done.ok ? done.item.state : 'refused';
+    };
+    return { watch, claim, report };
+  };
+
+  it('counts only quiet looks in a row: a failed look starts them over', async () => {
+    const { claim, report } = await pagedWatch('rowan');
+    const states: string[] = [];
+    for (const [hour, extra] of [[2, {}], [3, { state: 'failed', outcome: undefined }], [4, {}], [5, {}], [6, {}]] as const) states.push(await report(await claim(hour), hour, extra));
+    expect(states).toEqual(['on', 'on', 'on', 'on', 'done']);
+  });
+
+  it('does not end a watch with a look or a message from before the owner’s Forget', async () => {
+    const { watch, claim, report } = await pagedWatch('ines');
+    const early = await claim(2);
+    await prisma.brickItem.update({ where: { id: watch.id }, data: { recordsClearedAt: at(2 * HOUR + 3 * MIN) } });
+    expect(await report(early, 2, { complete: true })).toBe('on');
+    // The message from before it is not carried over either
+    expect(await report(await claim(3), 3, { complete: true })).toBe('on');
+  });
+
+  it('does not take a reminder picked on a watch for its message', async () => {
+    const { watch, claim, report } = await pagedWatch('tova');
+    const { revision } = await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } });
+    await prisma.brickItemRun.create({ data: { itemId: watch.id, revision, dueAt: at(HOUR + 30 * MIN), claimedAt: at(HOUR + 30 * MIN), leaseUntil: at(HOUR + 40 * MIN), itemReminder: true, universeAi: false, state: 'done', finishedAt: at(HOUR + 31 * MIN), deliveredEventId: 'event-reminder', deliveredAt: at(HOUR + 31 * MIN) } });
+    expect(await report(await claim(2), 2, { complete: true })).toBe('done');
+  });
+
   it('keeps a watch on when its delivery said more was left and the report of a bot server from before says nothing of it', async () => {
     const juno = await person('juno');
     const watch = await set(juno, { kind: 'watch', words: 'My shipments', condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
@@ -347,10 +385,14 @@ run('goals and tasks, in a real database', () => {
     expect(await markDelivered(first.runId, '$more', at(HOUR + 2 * MIN), { outcome: 'spoke', result: 'Four arrived', more: true })).toMatchObject({ ok: true });
     // Kept beside the report, not in it: an earlier Orbit reads the report strictly and would lose all of it
     const kept = await prisma.brickItemRun.findUniqueOrThrow({ where: { id: first.runId } });
-    expect(kept).toMatchObject({ deliveredMore: true });
-    expect(kept.deliveredReport).toEqual({ outcome: 'spoke', result: 'Four arrived' });
-    const bare = runReportSchema.parse({ state: 'done', attempt: first.attempt, outcome: 'spoke', result: 'Four arrived' });
-    expect(await finishRun(first.runId, bare, at(HOUR + 3 * MIN))).toMatchObject({ ok: true, item: { state: 'on' } });
+    expect(kept).toMatchObject({ deliveredMore: 'spoke' });
+    // Saved as `waiting`: an Orbit from before the column marks a watch Done on `spoke`
+    expect(kept.deliveredReport).toEqual({ outcome: 'waiting', result: 'Four arrived' });
+    // This one hands the run out again with the report as it was made
+    const [back] = (await claimDueRuns(at(HOUR + 20 * MIN))).filter((one) => one.runId === first.runId);
+    expect(back.deliveredReport).toEqual({ outcome: 'spoke', result: 'Four arrived', more: true });
+    const bare = runReportSchema.parse({ state: 'done', attempt: back.attempt, outcome: 'spoke', result: 'Four arrived' });
+    expect(await finishRun(first.runId, bare, at(HOUR + 21 * MIN))).toMatchObject({ ok: true, item: { state: 'on' } });
   });
 
   it('hands a run that was never reported out again with the same id, then gives it up as failed', async () => {

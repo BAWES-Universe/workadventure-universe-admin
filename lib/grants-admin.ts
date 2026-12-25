@@ -529,9 +529,18 @@ export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gi
   // A gift of Instant Apps credit to people picked answers what they asked for, as extra usage answers an ask for computer time: in the
   // gift's own save, so both are kept or neither. The credit itself is written when first needed, so "End it now" can still take it back
   const asked = request.audience.kind === 'people' && scopeCovers(request.scope).includes('instant_apps') ? [...request.audience.userIds].sort() : [];
-  return createGift(await giftInput(request, now), issuer, now, async (tx) => {
-    await answerRequestsOfMany(asked, `gift:${request.grantKey ?? 'unkeyed'}`, now, 'apps', tx);
+  const grantKey = `gift:${request.grantKey ?? 'unkeyed'}`;
+  const gift = await createGift(await giftInput(request, now), issuer, now, async (tx) => {
+    await answerRequestsOfMany(asked, grantKey, now, 'apps', tx);
   });
+  // Made by an earlier try (perhaps by an Orbit from before gifts answered requests): what was asked before it was made is answered by it
+  if (gift.replayed && asked.length > 0) {
+    await prisma.$transaction(async (tx) => {
+      const made = await tx.grantProgram.findUnique({ where: { id: gift.programId }, select: { status: true, createdAt: true } });
+      if (made?.status === 'active') await answerRequestsOfMany(asked, grantKey, made.createdAt, 'apps', tx);
+    });
+  }
+  return gift;
 }
 
 /** "End it now" for a gift: stops it reaching anyone new. Only a gift can be ended here, never a default or an exception. */
@@ -542,7 +551,7 @@ export async function endGift(programId: string, issuer: Issuer, now: Date = new
   return prisma.$transaction(async (tx) => {
     const [result] = await endProgramsIn(tx, [programId], issuer, now);
     // Also when it was ended already: an earlier Orbit ends a gift without opening its requests again, and ending it once more puts that right
-    if (result !== 'not_found' && program.requestKey) await answerFromSharedCredit(tx, await reopenRequests(`gift:${program.requestKey}`, programId, tx), now);
+    if (result !== 'not_found' && program.requestKey) await answerFromSharedCredit(tx, await reopenRequests(`gift:${program.requestKey}`, programId, tx, now), now);
     return result;
   }, { timeout: 30_000, maxWait: 10_000 });
 }
