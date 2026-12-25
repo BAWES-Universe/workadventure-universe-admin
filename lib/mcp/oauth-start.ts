@@ -15,6 +15,8 @@ export interface OAuthStartInput {
   oauthConfig: { clientId?: string; scopes?: string; authorizeUrl?: string; scopesSupported?: string[] | null };
   /** The resource the authorization is addressed to (the app's link). */
   serverUrl: string | null;
+  /** Where to send the person back to, when it did not come in the request's query (a POST that carries it in its body). Checked the same way. */
+  redirectUrl?: string;
   /** Where to send the person back to when no allowed `redirectUrl` came with the request. */
   fallbackPath: string;
   /** What the return needs to find the connection again: carried inside the encrypted state, never in a query. */
@@ -41,7 +43,7 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   const { searchParams } = new URL(request.url);
   // Orbit's public origin, not the internal address the server listens on (https://localhost:3333 in production)
   const requestOrigin = ownOrigin(request);
-  let redirectUrl = searchParams.get('redirectUrl');
+  let redirectUrl = input.redirectUrl ?? searchParams.get('redirectUrl');
   if (redirectUrl) {
     // Validate redirectUrl against allowed origins to prevent open redirect
     const allowedOrigins = [requestOrigin, ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').filter(Boolean)];

@@ -7,6 +7,8 @@ import { namesOf } from '@/lib/provider-apps/resolve';
 import { readRoute, type AppRouteName } from '@/lib/app-routes';
 import { ownVersionFor, whyNotReady } from '@/lib/app-routes/own-versions';
 import { instantReportingGaps, instantRunsUnsettled } from '@/lib/instant/report';
+import { canSignInItsOwnWay, ownSignInKeys, ownSignIns } from '@/lib/app-own-sign-in-read';
+import { resolveApp } from '@/lib/provider-apps/resolve';
 
 /**
  * "Apps: use and demand" (spec "Paying for Apps", section 22): which Apps people use, how many people, what each costs us, how
@@ -45,6 +47,10 @@ export interface AppRow {
   byRoute: Record<AppRouteName, { uses: number; costMicros: number | null; unpriced: number }>;
   route: AppRouteName;
   routeVersion: number;
+  /** The App signs people in, so how their accounts connect can be chosen (its own page). */
+  signsIn: boolean;
+  /** Its own sign-in: `true` while new sign-ins use it, `false` when it was picked once and then taken back, `null` when it never was. */
+  ownSignIn: boolean | null;
   routeChangedAt: string | null;
   /** Our own version: whether the App can move to it, why not when it cannot, when it passed its checks, and its top price per tool run. */
   own: { ready: boolean; why: string[]; passedChecksOn: string | null; topPriceMicros: number | null };
@@ -109,6 +115,43 @@ type Group = {
 function completenessOf(input: { unpriced: number; estimated: number; notCounted: number; mismatched: number }): CostCompleteness {
   const state = input.unpriced > 0 || input.notCounted > 0 ? 'incomplete' : input.mismatched > 0 ? 'correcting' : input.estimated > 0 ? 'estimated' : 'measured';
   return { state, ...input };
+}
+
+/** One App's row of the report: its figures for these days (none when it was not used), and what it runs on. */
+async function appRow(key: string, name: string, group: Group | undefined): Promise<AppRow> {
+  const [state, listed, mine] = await Promise.all([readRoute(key), resolveApp(key), ownSignIns([key])]);
+  const own = ownVersionFor(key);
+  const why = whyNotReady(key);
+  const composioUses = toNumber(group?.composio_uses);
+  return {
+    key,
+    name,
+    kind: group?.instant ? 'instant' : 'own',
+    uses: toNumber(group?.uses),
+    people: group?.people ?? 0,
+    costMicros: group && group.priced > 0 ? toNumber(group.cost) : null,
+    unpriced: group?.unpriced ?? 0,
+    ended: group?.ended ?? 0,
+    failed: group?.failed ?? 0,
+    refundedMicros: group && group.failed > 0 && group.failed_refunded === group.failed ? toNumber(group.refunded) : null,
+    allFailedRefunded: !!group && group.failed > 0 && group.failed_refunded === group.failed,
+    byRoute: {
+      composio: { uses: composioUses, costMicros: group?.composio_cost == null ? null : toNumber(group.composio_cost), unpriced: group?.composio_unpriced ?? 0 },
+      universe: { uses: toNumber(group?.universe_uses), costMicros: group?.universe_cost == null ? null : toNumber(group.universe_cost), unpriced: group?.universe_unpriced ?? 0 },
+    },
+    route: state.route,
+    routeVersion: state.version,
+    signsIn: !!listed && canSignInItsOwnWay(listed),
+    ownSignIn: mine.get(key)?.on ?? null,
+    routeChangedAt: state.changedAt ? state.changedAt.toISOString() : null,
+    own: { ready: why.length === 0, why, passedChecksOn: own?.passedChecksOn ?? null, topPriceMicros: own?.topPriceMicros ?? null },
+    onOwnVersionAtMostMicros: own && own.topPriceMicros !== null ? composioUses * own.topPriceMicros : null,
+  };
+}
+
+/** Rows for Apps looked up by name, used or not (the page shows the figures it already has for one that was used). */
+export async function appRowsOf(apps: readonly { key: string; name: string }[]): Promise<AppRow[]> {
+  return Promise.all(apps.map((app) => appRow(app.key, app.name, undefined)));
 }
 
 /** The report for the last `days` whole UTC days up to now (today counts). */
@@ -179,41 +222,15 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
 
   // Every App the provider lists is an App people can pick (about two thousand): the page shows the ones used in these days and the ones a
   // super admin changed, never the whole list (an App nobody used has nothing to say here). Names come from the cached list by key.
-  const names = await namesOf([...groups.map((group) => group.key), ...listed.map((app) => app.key)]);
+  // An App a super admin gave its own sign-in stays on the page too, used or not
+  const signsInOwn = await ownSignInKeys();
+  const names = await namesOf([...groups.map((group) => group.key), ...listed.map((app) => app.key), ...signsInOwn]);
   for (const app of listed) names.set(app.key, app.name);
   const byKey = new Map(groups.map((group) => [group.key, group]));
-  const keys = new Set<string>([...byKey.keys(), ...pickable.filter((app) => app.enabled).map((app) => app.key)]);
+  const keys = new Set<string>([...byKey.keys(), ...pickable.filter((app) => app.enabled).map((app) => app.key), ...signsInOwn]);
 
   const apps: AppRow[] = [];
-  for (const key of keys) {
-    const group = byKey.get(key);
-    const state = await readRoute(key);
-    const own = ownVersionFor(key);
-    const why = whyNotReady(key);
-    const composioUses = toNumber(group?.composio_uses);
-    apps.push({
-      key,
-      name: names.get(key) ?? key,
-      kind: group?.instant ? 'instant' : 'own',
-      uses: toNumber(group?.uses),
-      people: group?.people ?? 0,
-      costMicros: group && group.priced > 0 ? toNumber(group.cost) : null,
-      unpriced: group?.unpriced ?? 0,
-      ended: group?.ended ?? 0,
-      failed: group?.failed ?? 0,
-      refundedMicros: group && group.failed > 0 && group.failed_refunded === group.failed ? toNumber(group.refunded) : null,
-      allFailedRefunded: !!group && group.failed > 0 && group.failed_refunded === group.failed,
-      byRoute: {
-        composio: { uses: composioUses, costMicros: group?.composio_cost == null ? null : toNumber(group.composio_cost), unpriced: group?.composio_unpriced ?? 0 },
-        universe: { uses: toNumber(group?.universe_uses), costMicros: group?.universe_cost == null ? null : toNumber(group.universe_cost), unpriced: group?.universe_unpriced ?? 0 },
-      },
-      route: state.route,
-      routeVersion: state.version,
-      routeChangedAt: state.changedAt ? state.changedAt.toISOString() : null,
-      own: { ready: why.length === 0, why, passedChecksOn: own?.passedChecksOn ?? null, topPriceMicros: own?.topPriceMicros ?? null },
-      onOwnVersionAtMostMicros: own && own.topPriceMicros !== null ? composioUses * own.topPriceMicros : null,
-    });
-  }
+  for (const key of keys) apps.push(await appRow(key, names.get(key) ?? key, byKey.get(key)));
   // Most costly to us first; an App with no priced runs after those that have, then the most used, then by name
   apps.sort((a, b) => (b.costMicros ?? -1) - (a.costMicros ?? -1) || b.uses - a.uses || a.name.localeCompare(b.name));
 

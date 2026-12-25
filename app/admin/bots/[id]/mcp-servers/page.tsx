@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
+import { connectWords } from '@/lib/app-demand-words';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -110,6 +111,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
   const [formData, setFormData] = useState<McpServerFormData>(emptyForm);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  // An address that is sent without encryption is allowed: the person is told, and chooses
+  const notSecure = /^http:\/\//i.test(formData.serverUrl.trim());
 
   // Reset add-dialog state when closed so stale discovery/form data
   // doesn't persist to the next open (e.g., "Auto-configured" showing
@@ -138,6 +141,9 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
   const [discoveredScopes, setDiscoveredScopes] = useState<string[] | null>(null);
   const [discoveryRegistration, setDiscoveryRegistration] = useState<'auto' | 'manual' | null>(null);
   const [discoveryAuthMethod, setDiscoveryAuthMethod] = useState<string | null>(null);
+  // Who the sign-in said it is, and the host that gets the code when it is of another site than the sign-in page
+  const [discoveredIssuer, setDiscoveredIssuer] = useState<string | null>(null);
+  const [discoveredElsewhere, setDiscoveredElsewhere] = useState<string | null>(null);
 
   // Trigger OAuth discovery when serverUrl + authType = oauth
   // Debounce: only fire when user stops typing for 500ms
@@ -150,6 +156,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
     setDiscoveredScopes(null);
     setDiscoveryRegistration(null);
     setDiscoveryAuthMethod(null);
+    setDiscoveredIssuer(null);
+    setDiscoveredElsewhere(null);
 
     if (formData.authType !== 'oauth' || !formData.serverUrl.trim()) {
       return;
@@ -181,6 +189,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
           setDiscoveredScopes(data.scopesSupported || null);
           setDiscoveryRegistration(data.registrationStatus || null);
           setDiscoveryAuthMethod(data.registeredAuthMethod || null);
+          setDiscoveredIssuer(data.issuer || null);
+          setDiscoveredElsewhere(data.tokenElsewhere ? data.tokenHost : null);
           setOauthDiscovery('discovered');
           // Auto-fill form with discovered endpoints + any registered credentials
           setFormData((prev) => ({
@@ -280,6 +290,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                 // authorize request can ask for `offline_access` only when the server
                 // actually offers it (#187).
                 scopesSupported: discoveredScopes && discoveredScopes.length > 0 ? discoveredScopes : undefined,
+                // Checked against what the sign-in says when it comes back, for the addresses it was said with
+                issuer: discoveredIssuer && formData.oauthTokenUrl?.trim() === discoveredTokenUrl ? discoveredIssuer : undefined,
               })
             : formData.authConfig || null,
           headers: formData.headers.length > 0
@@ -554,6 +566,11 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                   value={formData.serverUrl}
                   onChange={(e) => setFormData({ ...formData, serverUrl: e.target.value })}
                 />
+                {notSecure && (
+                  <p className="text-sm text-amber-600 dark:text-amber-400" data-testid="mcp-not-secure">
+                    This address isn’t secure. Others could read what is sent to it, including sign-ins.
+                  </p>
+                )}
               </div>
 
               <div className="grid gap-2">
@@ -601,6 +618,11 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                     </div>
                   )}
 
+                  {oauthDiscovery === 'discovered' && discoveredElsewhere && (
+                    <p role="status" className="text-sm text-amber-400 [overflow-wrap:anywhere]" data-testid="oauth-elsewhere">
+                      {connectWords.elsewhere(discoveredElsewhere)}
+                    </p>
+                  )}
                   {oauthDiscovery === 'discovered' && discoveryRegistration === 'auto' && (
                     <>
                       <div className="flex items-center gap-2 text-sm text-emerald-600 dark:text-emerald-400 py-1">
@@ -805,7 +827,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                   disabled={submitting || oauthDiscovery === 'discovering' || (formData.authType === 'oauth' && oauthDiscovery === 'idle') || !formData.name || !formData.serverUrl}
                 >
                   {submitting ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
-                  Add app
+                  {notSecure ? 'Add anyway' : 'Add app'}
                 </Button>
               </DialogFooter>
             </DialogContent>

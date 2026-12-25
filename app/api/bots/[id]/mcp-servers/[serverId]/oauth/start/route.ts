@@ -5,6 +5,7 @@ import { beginConnectionSignIn, effectiveServer, newSignInGeneration } from '@/l
 import { getSessionUser } from '@/lib/auth-session';
 import { managesConnection } from '@/lib/app-team-access';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
+import { withSetupAsItIsNow } from '@/lib/app-own-sign-in';
 import { decryptApiKey } from '@/lib/encryption';
 import { corsHeaders } from '@/lib/cors';
 
@@ -66,9 +67,6 @@ export async function GET(
     if (server.connection?.kind === 'direct') {
       return NextResponse.json({ error: 'Server not found' }, { status: 404, headers: corsHeaders(request) });
     }
-    // A Brick's grant on a person's connection signs in through the connection: its link and way in are the connection's
-    const effective = effectiveServer(server);
-
     // Gate: admin token, or someone who can manage this bot's MCP servers
     if (!isAdminToken) {
       const actorUser = await prisma.user.findUnique({
@@ -88,6 +86,10 @@ export async function GET(
       // callback checks), so this one could never finish, and starting it would replace the sign-in its owner may be in the middle of
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
+
+    // A Brick's grant on a person's connection signs in through the connection: its link and way in are the connection's, and an App's own
+    // sign-in may have moved since that connection was made (lib/app-own-sign-in.ts)
+    const effective = effectiveServer(server.connection ? { ...server, connection: await withSetupAsItIsNow(server.connection) } : server);
 
     if (effective.authType !== 'oauth') {
       return NextResponse.json(
