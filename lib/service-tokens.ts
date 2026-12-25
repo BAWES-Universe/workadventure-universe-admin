@@ -31,6 +31,14 @@ export function validateServiceToken(request: NextRequest): boolean {
   return sameSecret(token, expectedToken);
 }
 
+/** The backup job's own token: it can report a run and read the backup settings, nothing else. */
+export function validateBackupToken(request: NextRequest): boolean {
+  const authHeader = request.headers.get('authorization');
+  const expectedToken = process.env.BACKUP_REPORT_TOKEN;
+  if (!expectedToken || !authHeader?.startsWith('Bearer ')) return false;
+  return sameSecret(authHeader.slice('Bearer '.length).trim(), expectedToken);
+}
+
 /**
  * Require service token - throws error if not valid
  * 
