@@ -122,7 +122,9 @@ function shareRow(item: ShareItem, measure: ShareRow['measure'], used: number, c
 async function largestLeftOut(now: Date): Promise<number> {
   const skips = await prisma.creditIssueSkip.findMany({ where: { monthKey: monthKeyOf(now), reason: 'over_budget' }, distinct: ['programId'], select: { programId: true } });
   if (!skips.length) return 0;
-  const rules = await prisma.grantRule.findMany({ where: { programId: { in: skips.map((skip) => skip.programId) }, state: 'current', program: { status: 'active' } }, select: { amount: true } });
+  // Only a grant still being given: nobody is due one whose claim period has ended (the same test `rolloutThisMonth` makes)
+  const giving = { claimStartsAt: { lte: now }, OR: [{ claimEndsAt: null }, { claimEndsAt: { gt: now } }] };
+  const rules = await prisma.grantRule.findMany({ where: { programId: { in: skips.map((skip) => skip.programId) }, state: 'current', program: { status: 'active' }, ...giving }, select: { amount: true } });
   return Math.max(0, ...rules.map((rule) => Number(rule.amount ?? 0)));
 }
 

@@ -710,6 +710,13 @@ run('the Budget page and its warnings', () => {
     await look(now);
     expect(await homeTitles()).toEqual(['Gifts and extra: monthly limit reached']);
     expect((await openNotices(people.boss.id))[0].body).toContain('$9.00 of $10.00 given this month. Someone due credit cannot be given it until you raise it, or until 1 April.');
+    // A grant whose claim period has ended is due to nobody, so what is left is not short for anyone
+    await prisma.grantRule.updateMany({ where: { programId: program.id }, data: { claimEndsAt: at(-0.5) } });
+    expect(await gifts()).toMatchObject({ percent: 90, reached: 75 });
+    await look(at(0.01));
+    expect(await homeTitles()).toEqual([]);
+    await prisma.grantRule.updateMany({ where: { programId: program.id }, data: { claimEndsAt: at(5) } });
+    expect(await gifts()).toMatchObject({ reached: 100 });
     // A raised budget leaves enough for it
     await meter({ rolloutBudgetMicros: 20_000_000 });
     expect(await gifts()).toMatchObject({ percent: 45, reached: 0 });
