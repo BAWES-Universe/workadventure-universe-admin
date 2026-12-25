@@ -25,6 +25,8 @@ const SEND_WORDS = String.raw`(?<![a-z])(send|post|publish|submit|confirm|delete
 const MONEY = String.raw`(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)\s?\d[\d.,]*|\d[\d.,]*\s?(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)`;
 /** What may stand before the word that says what a button does: "Yes, delete", "Proceed to checkout". */
 const LEAD = String.raw`^(?:(?:yes|ok|okay|please|now|and|i agree|i accept|i want to|click (?:here )?to|tap to|proceed (?:to|and)|continue (?:to|and)|go to|نعم)[\s,،.!:&-]*|[^\p{L}\p{N}]+)*`;
+/** A second thing a button does: "Agree and pay", "Save & send", "Review then delete", "موافق وادفع". */
+const JOINED = String.raw`(?:(?<!\p{L})(?:and|then|und|dann|et|puis|ثم)\s+|&\s*|(?<!\p{L})و\s?)`;
 /** A link only opens a page, unless its words begin like this. */
 const LINK_WORDS = String.raw`(?:(?:pay|buy now|place (?:the |your |my )?order|delete|confirm)(?![a-z])|ادفع|احذف|حذف|تأكيد|أكد)`;
 /** What counts down on a page and says nothing of what is agreed to. */
@@ -34,7 +36,7 @@ const TICKING = String.raw`\b\d{1,2}(:\d{2}){1,3}(?!\d)|\b\d+\s*(seconds?|secs?|
  * `(element, declared) => null | { kind: 'pay' | 'send' | 'submit', what, where, total, filled, holds }`: what pressing this element
  * would do, when it needs a yes. `declared` is what the model says the click does: it can add a question, never remove one.
  */
-export const JUDGE_CLICK = `(found, declared) => {
+export const JUDGE_CLICK = String.raw`(found, declared) => {
   if (!found) return null;
   const secret = ${SECRET_FIELD};
   const up = (node) => node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
@@ -43,10 +45,10 @@ export const JUDGE_CLICK = `(found, declared) => {
   el = el || found;
   if (el.tagName === "LABEL" && el.control) el = el.control;
   const doc = el.ownerDocument;
-  const tidy = (text) => String(text || "").replace(/\\s+/g, " ").trim();
+  const tidy = (text) => String(text || "").replace(/\s+/g, " ").trim();
   const names = (node) => [node.innerText, node.textContent, /^(button|submit|reset|image)$/i.test(node.type || "") ? node.value : "", node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("alt")]
     .concat(Array.from(node.querySelectorAll("img[alt], [aria-label]")).map((n) => n.getAttribute("alt") || n.getAttribute("aria-label")))
-    .concat(String(node.getAttribute("aria-labelledby") || "").split(/\\s+/).map((id) => (id && doc.getElementById(id) ? doc.getElementById(id).textContent : "")))
+    .concat(String(node.getAttribute("aria-labelledby") || "").split(/\s+/).map((id) => (id && doc.getElementById(id) ? doc.getElementById(id).textContent : "")))
     .concat(Array.from(node.labels || []).map((l) => l.textContent));
   const said = Array.from(new Set(names(el).concat(found === el ? [] : names(found)).map(tidy).filter(Boolean)));
   const words = said.join(" · ");
@@ -62,22 +64,25 @@ export const JUDGE_CLICK = `(found, declared) => {
   // A link that a script turns into a change, or that says it pays or deletes, is not a plain one
   const acts = link && (["data-method", "hx-post", "hx-put", "hx-delete", "data-hx-post", "data-hx-put", "data-hx-delete"].some((a) => el.hasAttribute(a) && !/^get$/i.test(el.getAttribute(a))) || el.hasAttribute("data-confirm") || el.hasAttribute("hx-confirm"));
   const begins = link && said.some((name) => new RegExp(${JSON.stringify(LEAD)} + ${JSON.stringify(LINK_WORDS)}, "iu").test(name));
-  // In a longer name the word counts only where it says what the button does: first, last (as German has it) or beside an amount
+  // In a longer name the word counts only where it says what the button does: first, last (as German has it), after "and" or beside an amount
   const says = (verbs) => said.some((name) => {
     if (!new RegExp(verbs, "i").test(name)) return false;
     if (name.split(/\s+/).length <= 2 || new RegExp(${JSON.stringify(MONEY)}).test(name)) return true;
-    return new RegExp(${JSON.stringify(LEAD)} + "(?:" + verbs + ")", "iu").test(name) || new RegExp("(?:" + verbs + ")[^\\p{L}\\p{N}]*$", "iu").test(name);
+    const asked = "(?:" + verbs + ")";
+    return new RegExp(${JSON.stringify(LEAD)} + asked, "iu").test(name)
+      || new RegExp("(?<!how to )" + asked + ${JSON.stringify(String.raw`[^\p{L}\p{N}]*$`)}, "iu").test(name)
+      || new RegExp(${JSON.stringify(JOINED)} + asked, "iu").test(name);
   });
   const pressable = el.matches("button, [role=button], input[type=submit], input[type=button], input[type=image]");
-  const cards = Array.from(doc.querySelectorAll("input")).some((i) => /(^|\\s)cc-/.test(i.getAttribute("autocomplete") || "") || /card.?num|cc.?num|cvc|cvv/i.test((i.name || "") + " " + (i.id || "")))
-    || Array.from(doc.querySelectorAll("iframe")).some((f) => /stripe|paypal|braintree|adyen|checkout|payment|moyasar|myfatoorah|tap\\.company/i.test(f.getAttribute("src") || "") || /payment/.test(f.getAttribute("allow") || ""));
+  const cards = Array.from(doc.querySelectorAll("input")).some((i) => /(^|\s)cc-/.test(i.getAttribute("autocomplete") || "") || /card.?num|cc.?num|cvc|cvv/i.test((i.name || "") + " " + (i.id || "")))
+    || Array.from(doc.querySelectorAll("iframe")).some((f) => /stripe|paypal|braintree|adyen|checkout|payment|moyasar|myfatoorah|tap\.company/i.test(f.getAttribute("src") || "") || /payment/.test(f.getAttribute("allow") || ""));
   const paying = new RegExp(${JSON.stringify(PAY_WORDS)}, "i").test(words);
   const pays = declared === "pays" || (link ? begins && paying : says(${JSON.stringify(PAY_WORDS)}) || (cards && pressable));
   const sends = declared === "sends" || declared === "deletes" || (link ? acts || begins : says(${JSON.stringify(SEND_WORDS)}));
   const kind = pays ? "pay" : sends ? "send" : submits || declared === "submits" ? "submit" : null;
   if (!kind) return null;
   const view = doc.defaultView;
-  const own = (address) => { try { const u = new URL(address, doc.baseURI); return u.protocol === "file:" || /^(localhost|127\\.0\\.0\\.1|\\[::1\\])$/.test(u.hostname); } catch (e) { return false; } };
+  const own = (address) => { try { const u = new URL(address, doc.baseURI); return u.protocol === "file:" || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname); } catch (e) { return false; } };
   // A page the Brick made, sending to itself: it has to be able to try its own buttons. Never a payment
   if (kind !== "pay" && form && own(view.location.href) && own(form.getAttribute("action") || view.location.href)) return null;
   const scope = form || el.closest("dialog, [role=dialog], section, article, main") || doc.body || el;

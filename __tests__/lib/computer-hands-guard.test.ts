@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  * @jest-environment-options {"url": "https://shop.example/basket"}
  */
-import { JUDGE_CLICK, SECRET_FIELD } from '@/lib/computer-hands-guard';
+import { JUDGE_CLICK, PROBE_CLICK, SECRET_FIELD } from '@/lib/computer-hands-guard';
 
 type Held = { kind: string; what: string; where: string; total: string[]; filled: string[][]; holds: unknown } | null;
 const held = new Function(`return (${JUDGE_CLICK})`)() as (el: Element | null, declared?: string) => Held;
@@ -47,6 +47,11 @@ describe('a click that pays, sends or deletes is held until the person says yes'
     ['<button type="button" id="x">Jetzt kostenpflichtig bestellen</button>', 'pay'],
     ['<button type="button" id="x">Yearly plan, buy for $40</button>', 'pay'],
     ['<button type="button" id="x">نعم، احذف هذا المشروع نهائيا</button>', 'send'],
+    ['<button type="button" id="x">Agree and pay with KNET</button>', 'pay'],
+    ['<button type="button" id="x">Save and send to all customers</button>', 'send'],
+    ['<button type="button" id="x">Accept & subscribe for a year</button>', 'pay'],
+    ['<button type="button" id="x">Review then delete the whole project</button>', 'send'],
+    ['<button type="button" id="x">موافق وادفع الآن بالبطاقة</button>', 'pay'],
   ])('%s', (html, kind) => expect(on(html)?.kind).toBe(kind));
 
   it.each([
@@ -61,6 +66,9 @@ describe('a click that pays, sends or deletes is held until the person says yes'
     '<button type="button" id="x">Apply filters</button>',
     '<button type="button" id="x">Show bank transfer details</button>',
     '<button type="button" id="x">Blog post settings</button>',
+    '<button type="button" id="x">Learn how to pay online</button>',
+    '<button type="button" id="x">Read how to donate</button>',
+    '<button type="button" id="x">Where to register a car</button>',
     '<a id="x" href="/m">Payment methods</a>',
     '<a id="x" href="/p/1" data-method="get">Project</a>',
     '<form action="/find"><input name="q" value="cats"><button id="x">Search</button></form>',
@@ -105,5 +113,12 @@ describe('a click that pays, sends or deletes is held until the person says yes'
   ])('typing into %s: a secret %s', (html, is) => {
     document.body.innerHTML = html;
     expect(secret(document.querySelector('#x'))).toBe(is);
+  });
+
+  it('no pattern in what is sent to the page has lost a backslash', () => {
+    for (const code of [JUDGE_CLICK, PROBE_CLICK]) {
+      expect(code).not.toMatch(/(^|[^\\])p\{[LN]\}/);
+      expect(code).not.toMatch(/\/[sdwb][+*]?\/|\(\^\|s\)|\[\^?s[,\]]/);
+    }
   });
 });
