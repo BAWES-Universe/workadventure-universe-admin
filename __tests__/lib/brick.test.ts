@@ -131,7 +131,7 @@ describe('making a Brick', () => {
     expect(state.created[0]).toMatchObject({
       aiProviderRef: UNIVERSE_AI_REF,
       behaviorType: 'idle',
-      behaviorConfig: { showToolCalls: true, answerLength: 'short' },
+      behaviorConfig: { showToolCalls: true, answerLength: 'match' },
       description: 'Helps Sara',
       characterTextureId: 'woka-1',
       chatInstructions: 'Be brief.',

@@ -514,7 +514,7 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       });
     });
 
-    it.each(['short', 'any'])('saves the answer length "%s", keeping the rest of the config as it stands', async (answerLength) => {
+    it.each(['match', 'short', 'full'])('saves the answer length "%s", keeping the rest of the config as it stands', async (answerLength) => {
       const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { behaviorConfig: { answerLength } } }), params());
       expect(response.status).toBe(200);
       expect(db.bot.update).toHaveBeenLastCalledWith({
@@ -735,6 +735,7 @@ describe('PATCH /api/bricks/:id: what a Brick’s owner can change', () => {
     ['a behavior key that is not Behavior’s', { behaviorConfig: { apps: { chosen: 'x' } } }],
     ['Show app use that is not a true or false', { behaviorConfig: { showToolCalls: 'yes' } }],
     ['an answer length there is no choice for', { behaviorConfig: { answerLength: 'long' } }],
+    ['subjects for answers, which are only asked for in chat', { behaviorConfig: { answerTopics: [] } }],
     ['a tool timeout', { toolTimeoutSeconds: 5 }],
   ])('refuses a save that names %s, and writes nothing', async (_what, extra) => {
     const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { name: 'Helper', ...extra } }), params());
