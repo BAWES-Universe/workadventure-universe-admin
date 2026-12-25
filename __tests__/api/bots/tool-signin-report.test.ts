@@ -7,9 +7,10 @@ import { PUT } from '@/app/api/bots/[id]/mcp-servers/[serverId]/sign-in/route';
 import * as signIn from '@/lib/tool-signin';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
-jest.mock('@/lib/tool-signin', () => ({ reportToolSignIn: jest.fn() }));
+jest.mock('@/lib/tool-signin', () => ({ reportToolSignIn: jest.fn(), noteToolWorked: jest.fn() }));
 
 const report = signIn.reportToolSignIn as jest.Mock;
+const worked = signIn.noteToolWorked as jest.Mock;
 const params = { params: Promise.resolve({ id: 'bot-1', serverId: 'srv-1' }) };
 const call = (body: unknown, token?: string) =>
   PUT(
@@ -69,3 +70,39 @@ describe('reporting a tool sign-in', () => {
     expect((await call({ state: 'ok' }, 'bot-server-token')).status).toBe(500);
   });
 });
+
+describe('a real call', () => {
+  it('that was refused is passed on as one', async () => {
+    report.mockResolvedValue({ changed: true });
+    await call({ state: 'expired', status: 401, onCall: true }, 'bot-server-token');
+    expect(report).toHaveBeenCalledWith('bot-1', 'srv-1', expect.objectContaining({ state: 'expired', onCall: true }));
+  });
+
+  it('that worked is kept, not reported as a reconnect', async () => {
+    worked.mockResolvedValue({ changed: false });
+    expect((await call({ state: 'ok', used: true }, 'bot-server-token')).status).toBe(200);
+    expect(worked).toHaveBeenCalledWith('bot-1', 'srv-1', undefined);
+    expect(report).not.toHaveBeenCalled();
+  });
+});
+
+describe('when it was seen', () => {
+  it('is worked out on this server’s clock when the bot server says how long ago', async () => {
+    worked.mockResolvedValue({ changed: false });
+    const before = Date.now();
+    expect((await call({ state: 'ok', used: true, at: '2000-01-01T00:00:00Z', ageMs: 5000 }, 'bot-server-token')).status).toBe(200);
+    const at = worked.mock.calls[worked.mock.calls.length - 1][2] as Date;
+    expect(at.getTime()).toBeGreaterThanOrEqual(before - 5000);
+    expect(at.getTime()).toBeLessThanOrEqual(Date.now() - 5000);
+  });
+
+  it('dates a failure a moment earlier, for the time the report took to arrive', async () => {
+    report.mockResolvedValue({ changed: true });
+    const before = Date.now();
+    await call({ state: 'expired', ageMs: 0, status: 401 }, 'bot-server-token');
+    const sent = report.mock.calls[report.mock.calls.length - 1][2] as { at: Date };
+    expect(sent.at.getTime()).toBeLessThanOrEqual(Date.now() - 1000);
+    expect(sent.at.getTime()).toBeGreaterThanOrEqual(before - 1000);
+  });
+});
+

@@ -122,14 +122,16 @@ export function NoticesAlert() {
         const Glyph = glyphOf(notice.kind);
         // A lost tool sign-in is written here so its times are in the viewer's clock
         const signIn = notice.kind === 'tool-signin' && notice.data?.servers?.length ? notice.data : null;
-        const words = signIn ? describeToolSignIn(signIn, clock) : notice;
+        const words = signIn ? describeToolSignIn(signIn, clock, typeof navigator !== 'undefined' && navigator.language.startsWith('ar')) : notice;
+        // A refused key is said in red, as its app's card says it
+        const red = words.badge === 'Key refused' || words.badge === 'المفتاح مرفوض';
         const text = (
           <>
             <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <strong className="orbit-display text-[17px] font-bold leading-tight">{words.title}</strong>
               {words.badge && (
-                <span className="inline-flex h-[22px] items-center gap-1.5 whitespace-nowrap rounded-full border border-[rgb(245_196_81/0.55)] px-2.5 text-[11px] font-semibold text-[#F5C451]">
-                  <i aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#F5C451]" />
+                <span className={`inline-flex h-[22px] items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11px] font-semibold ${red ? 'border-[rgb(248_113_113/0.55)] text-[#f87171]' : 'border-[rgb(245_196_81/0.55)] text-[#F5C451]'}`}>
+                  <i aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${red ? 'bg-[#f87171]' : 'bg-[#F5C451]'}`} />
                   {words.badge}
                 </span>
               )}

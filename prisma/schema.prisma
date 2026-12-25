@@ -1644,8 +1644,14 @@ model BotMcpServer {
   // a reconnect or a saved new key or token clears them at once; `reconnectedAt` is when that last happened.
   signInLostAt       DateTime? @map("sign_in_lost_at")
   signInLostStatus   Int?      @map("sign_in_lost_status")
+  // The refusal was met on a real call, not only when the app was opened: an app that lists its tools to anyone cannot clear it by listing them
+  signInLostOnCall   Boolean   @default(false) @map("sign_in_lost_on_call")
   noAnswerAt         DateTime? @map("no_answer_at")
   reconnectedAt      DateTime? @map("reconnected_at")
+  // When a real call with the current key or sign-in last worked. Null until one has: a list of tools is not proof (some apps show it to anyone)
+  lastWorkedAt       DateTime? @map("last_worked_at")
+  // The header an API key is sent under, when the person chose one that is not the address's own (lib/mcp/key-header.ts)
+  keyHeader          String?   @map("key_header") @db.VarChar(100)
   // Set with a change of the sign-in state, cleared once the person's card follows: a card that could not be made is tried again
   noticesPendingAt   DateTime? @map("notices_pending_at")
   // Who connected it last (a sign-in, a key or a token), the person told when its sign-in expires. Null for connections
@@ -1714,6 +1720,8 @@ model AppConnection {
   // What the bot server last saw (the same fields a bot's server has, game #1819); a reconnect clears them
   signInLostAt       DateTime? @map("sign_in_lost_at")
   signInLostStatus   Int?      @map("sign_in_lost_status")
+  // As on a bot's server: the refusal was met on a real call
+  signInLostOnCall   Boolean   @default(false) @map("sign_in_lost_on_call")
   noAnswerAt         DateTime? @map("no_answer_at")
   reconnectedAt      DateTime? @map("reconnected_at")
   // When a call with the current key last worked (written at most once a minute): a refusal seen before it is old news

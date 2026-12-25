@@ -1,0 +1,50 @@
+/**
+ * Which header a custom App's key is sent under. Pure, so the pages, the routes and the Test read the same rule.
+ *
+ * Services do not agree on a name. X-API-Key is what Universe has always sent; Google's APIs (Stitch among them) never read it and
+ * take X-Goog-Api-Key, so a key for one of their addresses goes there unless the person chose a name.
+ */
+
+export const DEFAULT_KEY_HEADER = 'X-API-Key';
+export const GOOGLE_KEY_HEADER = 'X-Goog-Api-Key';
+export const MAX_KEY_HEADER_LENGTH = 100;
+
+export function isGoogleApi(serverUrl: string): boolean {
+  try {
+    const host = new URL(serverUrl).hostname.toLowerCase().replace(/\.$/, '');
+    return host === 'googleapis.com' || host.endsWith('.googleapis.com');
+  } catch {
+    return false;
+  }
+}
+
+/** The name a key goes under by itself at this address. */
+export const suggestedKeyHeader = (serverUrl: string): string => (isGoogleApi(serverUrl) ? GOOGLE_KEY_HEADER : DEFAULT_KEY_HEADER);
+
+/** The name this App's key is sent under: the one saved with it, else the address's own. */
+export const keyHeaderFor = (serverUrl: string, saved?: string | null): string => saved?.trim() || suggestedKeyHeader(serverUrl);
+
+/** A header name is letters, digits and the punctuation of RFC 9110 tokens. */
+const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/** Names that carry the request itself, a browser's session, or a proxy's sign-in: a key is never put there. */
+const NOT_FOR_A_KEY = new Set([
+  'accept', 'connection', 'content-encoding', 'content-length', 'content-type', 'cookie', 'set-cookie', 'expect', 'host', 'keep-alive',
+  'mcp-protocol-version', 'mcp-session-id', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+]);
+
+/** What is wrong with a header name a person typed, in plain words, or null when a key can go there. */
+export function keyHeaderProblem(name: string): string | null {
+  const typed = name.trim();
+  if (!typed) return 'Type a header name.';
+  if (typed.length > MAX_KEY_HEADER_LENGTH) return 'That header name is too long.';
+  if (!TOKEN.test(typed)) return 'A header name can only have letters, numbers and - _ . symbols.';
+  if (NOT_FOR_A_KEY.has(typed.toLowerCase())) return `${typed} is used for the request itself. Pick the name the app asks for.`;
+  return null;
+}
+
+/** The extra headers without one that has this name (any capitals): the key that now goes there replaces it. */
+export function withoutHeader(headers: Record<string, string> | null | undefined, name: string): Record<string, string> | null {
+  if (!headers) return null;
+  return Object.fromEntries(Object.entries(headers).filter(([key]) => key.toLowerCase() !== name.toLowerCase()));
+}

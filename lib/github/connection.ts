@@ -420,7 +420,7 @@ export async function saveOwnKey(connectionId: string, key: string, fetchImpl: F
   const letGo = await takeRefreshLease(connectionId);
   if (!letGo) return (await prisma.appConnection.findUnique({ where: { id: connectionId }, select: { id: true } })) ? { status: 'unavailable' } : { status: 'gone' };
   try {
-    await prisma.appConnection.update({ where: { id: connectionId }, data: { authConfig: sealAuth(auth), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), signInNonce: null } });
+    await prisma.appConnection.update({ where: { id: connectionId }, data: { authConfig: sealAuth(auth), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: new Date(), signInNonce: null } });
   } finally {
     await letGo();
   }
