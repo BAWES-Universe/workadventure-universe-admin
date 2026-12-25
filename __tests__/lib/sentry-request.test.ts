@@ -238,6 +238,12 @@ describe('addresses and long texts', () => {
     expect(event.extra).toEqual({ password: '[Filtered]', token: '[Filtered]', input_tokens: 5, tokenCount: 7 });
   });
 
+  it('reads a parameter name written in % codes as the plain one, in error text', () => {
+    const value = 'call /x?access%5Ftoken=ENCSECRET&page=2 failed';
+    const event = cleanSentryRequest({ exception: { values: [{ type: 'Error', value }] } });
+    expect(event.exception.values[0].value).not.toContain('ENCSECRET');
+  });
+
   it('sends only the start of a long header', () => {
     const event = cleanSentryRequest({ request: { headers: { 'user-agent': '/'.repeat(100_000), accept: 'a'.repeat(501) } } });
     expect(event.request.headers).toEqual({ 'user-agent': '/'.repeat(500), accept: 'a'.repeat(500) });
