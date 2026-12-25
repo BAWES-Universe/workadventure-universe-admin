@@ -210,7 +210,7 @@ export const openSchema = z.object({ viewer: viewerSchema, version: versionNumbe
 
 export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
-export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional() }).strict();
+export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional(), nameOnLink: z.boolean().optional() }).strict();
 
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
 export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();

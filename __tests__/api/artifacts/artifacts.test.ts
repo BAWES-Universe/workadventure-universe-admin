@@ -1127,7 +1127,7 @@ describe('artifacts', () => {
     };
     const page = (id: string) => openByLink(id, { files: fakeFiles, now: new Date() });
 
-    it('shows the latest version of what the owner shared by link, and nothing about the people', async () => {
+    it('shows the latest version of what the owner shared by link, and of the people only the owner’s name', async () => {
       const made = await makeApp();
       const id = made.artifact.id;
       await call(change, { botId: 'bot1', person: person('owner'), chat: NEARBY, content: '<p>2</p>' }, { id });
@@ -1135,7 +1135,100 @@ describe('artifacts', () => {
       const view = await page(id);
       expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'Scout', version: 2, content: null });
       expect(view.url).toContain(db.versions.find((v) => v.artifactId === id && v.number === 2)!.fileKey);
-      expect(Object.keys(view).sort()).toEqual(['content', 'kind', 'makerName', 'title', 'url', 'version']);
+      expect(Object.keys(view).sort()).toEqual(['byName', 'content', 'kind', 'makerName', 'title', 'url', 'version']);
+    });
+
+    it('names nobody on the link until its owner has been offered the choice, as every page that existed has not', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const shared = await sharing(id, { openScope: 'link' });
+      expect(shared.body.artifact.nameOnLink).toBeNull();
+      expect((await page(id)).byName).toBeNull();
+    });
+
+    it('names the owner beside the Brick once they share it with the choice on, until they turn it off', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const artifact = db.artifacts.find((a) => a.id === id)!;
+      db.users.find((user) => user.id === artifact.ownerId)!.name = 'AH(Melon)';
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect((await page(id)).byName).toBe('AH(Melon)');
+      const editedAt = db.artifacts.find((a) => a.id === id)!.updatedAt;
+      const off = await sharing(id, { nameOnLink: false });
+      expect(off.status).toBe(200);
+      expect(off.body.artifact).toMatchObject({ openScope: 'link', nameOnLink: false, owner: { name: 'AH(Melon)' } });
+      // Not an edit of the page
+      expect(db.artifacts.find((a) => a.id === id)!.updatedAt).toEqual(editedAt);
+      expect((await page(id)).byName).toBeNull();
+      await sharing(id, { nameOnLink: true });
+      expect((await page(id)).byName).toBe('AH(Melon)');
+    });
+
+    it('takes a name sent with a share only as the first offer: a window left behind cannot undo what was chosen since', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const kept = () => db.artifacts.find((a) => a.id === id)!.nameOnLink;
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      await sharing(id, { nameOnLink: false });
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect(kept()).toBe(false);
+      await sharing(id, { openScope: 'chat' });
+      expect((await sharing(id, { openScope: 'link', nameOnLink: true })).status).toBe(200);
+      expect(kept()).toBe(false);
+    });
+
+    it('keeps a link that was already open without a name nameless when it is closed and opened again', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const kept = () => db.artifacts.find((a) => a.id === id)!.nameOnLink;
+      // Open by link with no choice: a page from before, or one shared from a window without the switch
+      await sharing(id, { openScope: 'link' });
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect(kept()).toBeNull();
+      await sharing(id, { openScope: 'chat' });
+      expect(kept()).toBe(false);
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect(kept()).toBe(false);
+      expect((await page(id)).byName).toBeNull();
+    });
+
+    it('never puts an email address on the page as a name, and takes only true or false', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const owner = db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
+      owner.name = 'melon@example.com';
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect((await page(id)).byName).toBeNull();
+      expect((await sharing(id, { nameOnLink: 'no' })).status).toBe(400);
+    });
+
+    it('lets only the owner say whether the link names them', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      const refused = await sharing(id, { nameOnLink: false, viewer: viewer(person('someone-else'), false, null) });
+      expect(refused.status).toBe(403);
+      expect(db.artifacts.find((a) => a.id === id)!.nameOnLink).toBe(true);
+    });
+
+    it('keeps the choice when the page becomes Just you, and takes one sent along with it', async () => {
+      // A private page needs Orbit's own address to be served from
+      const before = process.env.NEXT_PUBLIC_API_URL;
+      process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example';
+      try {
+        const made = await makeApp();
+        const id = made.artifact.id;
+        const kept = () => db.artifacts.find((a) => a.id === id)!;
+        await sharing(id, { nameOnLink: false });
+        expect((await sharing(id, { openScope: 'me' })).status).toBe(200);
+        expect(kept()).toMatchObject({ openScope: 'me', nameOnLink: false });
+        await sharing(id, { openScope: 'link' });
+        expect((await sharing(id, { openScope: 'me', nameOnLink: true })).status).toBe(200);
+        expect(kept()).toMatchObject({ openScope: 'me', nameOnLink: true });
+      } finally {
+        if (before === undefined) delete process.env.NEXT_PUBLIC_API_URL;
+        else process.env.NEXT_PUBLIC_API_URL = before;
+      }
     });
 
     it('says the same for what is not shared by link, what is switched off again, what is deleted and what is not there', async () => {
