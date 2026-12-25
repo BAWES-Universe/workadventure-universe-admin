@@ -8,7 +8,7 @@
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -248,7 +248,7 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     const { jobId } = await working();
     await onRealShell(gateCommand(jobId, 9, 'one'));
     const late = await onRealShell(runCommand({ jobId, stepId: 'one', seq: 3, command: 'echo x >> late', timeoutSeconds: 10, waitSeconds: 1 }));
-    expect(late.stdout).toContain('hand=lost');
+    expect(late.stdout).toContain('hand=never');
     expect(existsSync(join(home, 'late'))).toBe(false);
   });
 
@@ -327,5 +327,136 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     const stale = await post({ epoch: epoch + 1, generation, stepId: 'r4', action: { kind: 'run', command: 'true' } });
     expect(stale.status).toBe(409);
     expect(await stale.json()).toEqual({ ok: false, reason: 'stale', run: 'superseded' });
+  });
+
+  /** Resumed and claimed again, as the bot server does it. */
+  const again = async (at: Awaited<ReturnType<typeof working>>, m: number) => {
+    expect(await resumeJob(at.sara.brickId, at.sara.id, at.jobId, minutes(m))).toMatchObject({ ok: true });
+    const claimed = await claimJob(at.jobId, { run: 'run-2', seen: (await prisma.computerJob.findUniqueOrThrow({ where: { id: at.jobId } })).ownerEpoch }, minutes(m + 1));
+    if (!claimed.ok) throw new Error('not claimed');
+    return claimed.epoch;
+  };
+
+  it('a late sweep cut does not touch what the resumed job started', async () => {
+    const at = await working();
+    await at.done({ kind: 'run', command: 'echo one' });
+    unanswered = (command) => command.startsWith('# universe-hand kill');
+    await pauseJob(at.sara.brickId, at.sara.id, at.jobId, minutes(1));
+    unanswered = () => false;
+    await prisma.brickComputer.updateMany({ where: { botId: at.sara.brickId }, data: { machine: 'working' } });
+    // The sweep has picked the paused job; it resumes and starts new work before the sweep reaches it
+    let pids: number[] = [];
+    const { sweepHandSteps } = await import('@/lib/computer-hands-cut');
+    const { handsReach } = await import('@/lib/computer');
+    const real = prisma.$queryRaw.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    const spy = jest.spyOn(prisma, '$queryRaw').mockImplementationOnce((async (...args: unknown[]) => {
+      const rows = await real(...args);
+      const epoch = await again(at, 2);
+      await at.step({ kind: 'run', command: tree('new'), background: true }, 'new', { epoch });
+      pids = await pidsIn('new', 3);
+      return rows;
+    }) as never);
+    await sweepHandSteps(handsReach, 50);
+    spy.mockRestore();
+    expect(pids.length).toBe(3);
+    expect(pids.filter(alive).length).toBe(3);
+  });
+
+  it('a command a pause could not end is ended although the job carried on', async () => {
+    const at = await working();
+    await at.done({ kind: 'run', command: tree('old'), background: true }, 'old');
+    const pids = await pidsIn('old', 3);
+    unanswered = (command) => command.startsWith('# universe-hand kill');
+    await pauseJob(at.sara.brickId, at.sara.id, at.jobId, minutes(1));
+    unanswered = () => false;
+    await prisma.brickComputer.updateMany({ where: { botId: at.sara.brickId }, data: { machine: 'working' } });
+    await again(at, 2);
+    await sweepComputers(minutes(4));
+    expect(pids.filter(alive)).toEqual([]);
+  });
+
+  it('an answer that said nothing does not hide a command that is running', async () => {
+    const at = await working();
+    let blank = true;
+    const usual = fake.execAnswer;
+    fake.execAnswer = async (command) => {
+      const answer = await usual(command);
+      if (blank && command.startsWith('# universe-hand run')) {
+        blank = false;
+        return { stdout: '', exitCode: 0 };
+      }
+      return answer;
+    };
+    const first = await at.done({ kind: 'run', command: 'sleep 3; echo finished', background: true }, 'x');
+    const mid = await at.done({ kind: 'check', of: 'x', waitSeconds: 0 });
+    const end = await at.done({ kind: 'check', of: 'x', waitSeconds: 8 });
+    expect([first.state, mid.state, end.state]).toEqual(['unknown', 'running', 'done']);
+  });
+
+  it('a command that never reached the computer is said never to have run, and never runs', async () => {
+    const at = await working();
+    let lost = '';
+    unanswered = (command) => {
+      if (!command.startsWith('# universe-hand run')) return false;
+      lost = command;
+      return true;
+    };
+    expect(await at.done({ kind: 'run', command: 'touch late', background: true }, 'x')).toMatchObject({ state: 'unknown' });
+    unanswered = () => false;
+    await prisma.computerHandStep.updateMany({ where: { jobId: at.jobId, stepId: 'x' }, data: { startedAt: new Date(Date.now() - 180_000) } });
+    expect(await at.done({ kind: 'check', of: 'x' })).toMatchObject({ state: 'failed', never: true });
+    // The command arrives after all
+    await onRealShell(lost);
+    expect(existsSync(join(home, 'late'))).toBe(false);
+  });
+
+  it('ends a program that cleared its environment and made a session of its own', async () => {
+    const at = await working();
+    await at.done({ kind: 'run', command: 'env -i setsid /bin/sleep 60 > /dev/null 2>&1 & echo $! >> gone' });
+    const pids = await pidsIn('gone', 1);
+    expect(pids.filter(alive).length).toBe(1);
+    await stopJobFor(at.sara.brickId, at.sara.id, minutes(1));
+    expect(pids.filter(alive)).toEqual([]);
+  });
+
+  it('a command past its time is ended with what it put in a session of its own', async () => {
+    const at = await working();
+    expect(await at.done({ kind: 'run', command: tree('slow'), timeoutSeconds: 2 })).toMatchObject({ state: 'done', timedOut: true });
+    expect((await pidsIn('slow', 3)).filter(alive)).toEqual([]);
+  });
+
+  it('never takes another program for a step’s runner because it has the same number', async () => {
+    const at = await working();
+    await at.done({ kind: 'run', command: 'echo one' }, 'one');
+    const other = execFile('setsid', ['sleep', '60']);
+    await new Promise((r) => setTimeout(r, 300));
+    // The number written down for the step now belongs to a program that has nothing to do with it
+    const sid = join(home, '.universe/hands', at.jobId, 'one/sid');
+    const [, boot, start] = readFileSync(sid, 'utf8').trim().split(' ');
+    writeFileSync(sid, `${other.pid} ${boot} ${start}\n`);
+    await stopJobFor(at.sara.brickId, at.sara.id, minutes(1));
+    expect(alive(other.pid!)).toBe(true);
+    other.kill('SIGKILL');
+  });
+
+  it('writes a file sent in several steps, and leaves the old file whole when the new one does not check out', async () => {
+    const { step, done } = await working();
+    writeFileSync(join(home, 'song.bin'), 'what was there', { mode: 0o755 });
+    symlinkSync('song.bin', join(home, 'link'));
+    const whole = randomBytes(150_000);
+    const sum = createHash('sha256').update(whole).digest('hex');
+    const half = (from: number, to: number) => whole.subarray(from, to).toString('base64');
+    expect(await done({ kind: 'put', path: '~/link', data: half(0, 70_000), upload: 'u1', offset: 0 }, 'a')).toMatchObject({ state: 'done', size: 70_000 });
+    expect(readFileSync(join(home, 'song.bin'), 'utf8')).toBe('what was there');
+    // A last part that does not make the file promised changes nothing
+    expect(await step({ kind: 'put', path: '~/link', data: half(70_000, 149_999), upload: 'u1', offset: 70_000, sha256: sum }, 'b')).toMatchObject({ step: { state: 'failed' } });
+    expect(readFileSync(join(home, 'song.bin'), 'utf8')).toBe('what was there');
+    await done({ kind: 'put', path: '~/link', data: half(0, 70_000), upload: 'u2', offset: 0 }, 'c');
+    expect(await done({ kind: 'put', path: '~/link', data: half(70_000, 150_000), upload: 'u2', offset: 70_000, sha256: sum }, 'd')).toMatchObject({ state: 'done', sha256: sum, size: 150_000 });
+    expect(readFileSync(join(home, 'song.bin')).equals(whole)).toBe(true);
+    // The link is followed and the file keeps its mode; nothing is left beside it
+    expect(lstatSync(join(home, 'link')).isSymbolicLink()).toBe(true);
+    expect(statSync(join(home, 'song.bin')).mode & 0o777).toBe(0o755);
+    expect(readdirSync(home).filter((name) => name.includes('universe-part'))).toEqual([]);
   });
 });

@@ -2,16 +2,23 @@
  * The shell Orbit sends to a Brick's computer for the Brick's own steps (lib/computer-hands). Sent with every call, like the take-over
  * fence (lib/computer-fence-script): no new image, and Orbit and the computer can never be of two versions.
  *
- * HOW A STEP RUNS. Each command is started in its own session, carrying its job, its step and its number in its environment, which
- * everything it starts inherits. Its output goes to files in `$HOME/.universe/hands/<job>/<step>/`, so a long command does not hold the
- * request open: the answer says it is still running and a later look reads it.
+ * HOW A STEP RUNS. Each command runs under a small runner in its own session, carrying its job, its step and its number in its
+ * environment. The runner adopts whatever the command leaves behind (it is their "subreaper"), so a program that makes a session of
+ * its own or clears its environment still stands below it. Output goes to files in `$HOME/.universe/hands/<job>/<step>/`, so a long
+ * command does not hold the request open: the answer says it is still running and a later look reads it. Nothing runs before the
+ * runner has claimed the step (`go`), and a step that was never claimed can be claimed as "never ran" for good.
  *
- * HOW A STEP ENDS EARLY (Stop, Pause, take over). First the job's gate is moved up to the last step Orbit admitted: a command that was
- * still on its way reads the gate under its lock and does not start. Then everything carrying a number at or under the gate is killed,
- * with what it started, as root.
+ * HOW A STEP ENDS EARLY (Stop, Pause, take over). First the job's gate is moved up to the number Orbit decided on: a command still on
+ * its way reads the gate and does not start. Then everything of the steps at or under it is killed: as root, then as the normal user
+ * (root cannot read what the agent's processes are on a real computer), and both must find nothing left.
+ *
+ * WHAT IS NOT COVERED: a program handed to a service that was already running (cron, a service manager) is not below the runner and
+ * need not carry its marks. Words for the person must not promise more than that. A take over also runs the fence, which stops it.
  *
  * The scripts avoid backticks and dollar-braces so they sit in a plain template string without escaping.
  */
+
+import { createHash } from 'node:crypto';
 
 /** A step id: the caller's own, safe as a folder name and in a command. */
 export const STEP_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -36,22 +43,119 @@ const whole = (n: number): number => {
 
 const folders = (jobId: string) => `d="$HOME/.universe/hands/${jobId}"`;
 
-/** Ends the line without starting anything when the step's number is at or under the gate. */
-const gated = (seq: number) => `gate=0; [ -f "$d/gate" ] && read -r gate < "$d/gate"; [ ${whole(seq)} -gt "$gate" ] || { echo hand=cut; exit 0; }; `;
+/** Reads the gate: the number up to which the job's steps are closed. */
+const READ_GATE = `gate=0; [ -s "$d/gate" ] && read -r gate < "$d/gate"; `;
 
-/** What runs inside the step's own session. Arguments: the step's folder and the seconds it may take. */
-const RUNNER = `echo $$ > "$1/sid"; cd "$HOME" || exit 1; began=$(date +%s); timeout -s KILL "$2" bash "$1/cmd" > "$1/out" 2> "$1/err" < /dev/null; rc=$?; [ "$rc" -eq 137 ] && [ $(( $(date +%s) - began )) -ge "$2" ] && echo 1 > "$1/timedout"; echo "$rc" > "$1/rc.new" && mv "$1/rc.new" "$1/rc"`;
+/** Ends the line without starting anything when the step's number is at or under the gate. */
+const gated = (seq: number) => `${READ_GATE}[ ${whole(seq)} -gt "$gate" ] || { echo hand=cut; exit 0; }; `;
+
+/**
+ * What runs inside the step's own session. Arguments: the step's folder, the seconds it may take, the gate file, the step's number.
+ * It writes down who it is (process, this boot, the tick it started at), so its number is never taken for another program's, and only
+ * then claims the step. It stays while anything the command started is still running.
+ */
+export const RUNNER = `import ctypes, os, signal, subprocess, sys, time
+
+folder, limit, gate, seq = sys.argv[1], float(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+try:
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
+except Exception:
+    pass
+
+
+def fields(pid):
+    with open("/proc/%s/stat" % pid) as handle:
+        text = handle.read()
+    return text[text.rfind(")") + 2:].split()
+
+
+def write(name, text):
+    with open(folder + "/" + name + ".new", "w") as handle:
+        handle.write(text)
+    os.rename(folder + "/" + name + ".new", folder + "/" + name)
+
+
+def below():
+    up = {}
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                row = fields(name)
+                if row[0] not in ("Z", "X"):
+                    up[int(name)] = int(row[1])
+            except Exception:
+                pass
+    found = set([os.getpid()])
+    grew = True
+    while grew:
+        more = set(p for p, q in up.items() if q in found) - found
+        grew = bool(more)
+        found |= more
+    return found - set([os.getpid()])
+
+
+with open("/proc/sys/kernel/random/boot_id") as handle:
+    boot = handle.read().strip()
+write("sid", "%d %s %s" % (os.getpid(), boot, fields(os.getpid())[19]) + chr(10))
+try:
+    os.mkdir(folder + "/go")
+except OSError:
+    sys.exit(0)
+try:
+    with open(gate) as handle:
+        closed = int(handle.read().strip() or 0)
+except Exception:
+    closed = 0
+if seq <= closed:
+    os.mkdir(folder + "/go/never")
+    sys.exit(0)
+
+with open(folder + "/out", "wb") as out, open(folder + "/err", "wb") as err:
+    child = subprocess.Popen(["bash", folder + "/cmd"], stdin=subprocess.DEVNULL, stdout=out, stderr=err, preexec_fn=os.setpgrp, cwd=os.environ.get("HOME") or None)
+deadline = time.monotonic() + limit
+code = None
+late = False
+while True:
+    try:
+        pid, status = os.waitpid(-1, os.WNOHANG if code is None else 0)
+    except ChildProcessError:
+        break
+    if pid == 0:
+        if not late and time.monotonic() >= deadline:
+            late = True
+            write("timedout", "1" + chr(10))
+            for attempt in range(40):
+                left = below()
+                if not left:
+                    break
+                for victim in left:
+                    try:
+                        os.kill(victim, signal.SIGKILL)
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+        time.sleep(0.05)
+        continue
+    if pid == child.pid:
+        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+        write("rc", str(code) + chr(10))
+`;
+
+/** Whether the runner written down in `$s/sid` is still that runner: same boot, same process number, started at the same tick. */
+const ALIVE = `alive() { p=; b=; t=; [ -s "$s/sid" ] && read -r p b t < "$s/sid"; [ -n "$t" ] && [ "$b" = "$(cat /proc/sys/kernel/random/boot_id)" ] && [ "$(awk '{ if ($3 != "Z") print $22 }' "/proc/$p/stat" 2>/dev/null)" = "$t" ]; }`;
 
 /** Waits up to `wait` seconds for the step in `$s`, then says how it stands and what it wrote. */
 function report(wait: number, kept: number): string {
   const half = Math.floor(kept / 2);
-  return `n=0; while [ ! -s "$s/sid" ] && [ ! -e "$s/rc" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done
-i=0; while [ ! -e "$s/rc" ] && [ $i -lt ${whole(wait) * 10} ]; do
-  if [ -s "$s/sid" ] && ! kill -0 "$(cat "$s/sid")" 2>/dev/null; then sleep 0.2; break; fi
+  return `${ALIVE}
+i=0; while [ ! -e "$s/rc" ] && [ ! -d "$s/go/never" ] && [ $i -lt ${whole(wait) * 10} ]; do
+  if [ $((i % 10)) -eq 9 ] && ! alive; then sleep 0.2; break; fi
   sleep 0.1; i=$((i+1))
 done
 if [ -e "$s/rc" ]; then echo hand=done; echo "rc=$(cat "$s/rc")"
-elif [ -s "$s/sid" ] && kill -0 "$(cat "$s/sid")" 2>/dev/null; then echo hand=running
+elif [ -d "$s/go/never" ]; then echo hand=never
+elif alive; then echo hand=running
+elif [ ! -d "$s/go" ]; then echo hand=unstarted
 else echo hand=lost; fi
 [ -e "$s/timedout" ] && echo timedout=1
 clip() { f="$1"; [ -f "$f" ] || return 0; n=$(stat -c%s "$f" 2>/dev/null || echo 0); if [ "$n" -le ${kept} ]; then base64 -w0 < "$f"; else { head -c ${half} "$f"; printf '\\n[... %s bytes left out ...]\\n' $((n - ${kept})); tail -c ${half} "$f"; } | base64 -w0; fi; }
@@ -75,16 +179,23 @@ export interface RunSpec {
 export function runCommand(spec: RunSpec): string {
   checked(spec.jobId, spec.stepId);
   const { jobId, stepId } = spec;
+  const sum = createHash('sha256').update(spec.command, 'utf8').digest('hex');
   return `# universe-hand run
 ${folders(jobId)}; s="$d/${stepId}"
 mkdir -p "$d" || { echo hand=failed; exit 0; }
-exec 9>"$d/gate.lock"; flock -s 9
+exec 9>"$d/gate.lock" || { echo hand=failed; exit 0; }
+flock -s 9
 ${gated(spec.seq)}
 if mkdir "$s" 2>/dev/null; then
-  echo ${whole(spec.seq)} > "$s/seq"
-  printf '%s' '${b64(spec.command)}' | base64 -d > "$s/cmd"
-  UNIVERSE_HAND_JOB=${jobId} UNIVERSE_HAND_STEP=${stepId} UNIVERSE_HAND_SEQ=${whole(spec.seq)} setsid bash -c ${quote(RUNNER)} universe-hand "$s" ${whole(spec.timeoutSeconds)} < /dev/null > /dev/null 2>&1 9>&- &
-  n=0; while [ ! -s "$s/sid" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done
+  if echo ${whole(spec.seq)} > "$s/seq" && printf '%s' '${b64(spec.command)}' | base64 -d > "$s/cmd.new" && [ "$(sha256sum < "$s/cmd.new" | cut -d' ' -f1)" = ${sum} ] && mv "$s/cmd.new" "$s/cmd"; then
+    UNIVERSE_HAND_JOB=${jobId} UNIVERSE_HAND_STEP=${stepId} UNIVERSE_HAND_SEQ=${whole(spec.seq)} setsid python3 -c ${quote(RUNNER)} "$s" ${whole(spec.timeoutSeconds)} "$d/gate" ${whole(spec.seq)} < /dev/null > /dev/null 2>&1 9>&- &
+    runner=$!
+    n=0; while [ ! -d "$s/go" ] && kill -0 "$runner" 2>/dev/null && [ $n -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+    [ -d "$s/go" ] || kill -0 "$runner" 2>/dev/null || { mkdir "$s/go" 2>/dev/null && mkdir "$s/go/never"; }
+  else
+    rm -f "$s/cmd.new"; mkdir "$s/go" 2>/dev/null && mkdir "$s/go/never"
+    echo hand=never; exit 0
+  fi
 fi
 flock -u 9
 ${report(spec.waitSeconds, spec.kept ?? OUTPUT_KEPT)}
@@ -101,28 +212,64 @@ ${report(waitSeconds, kept)}
 `;
 }
 
-/** Moves the job's gate up to `seq` and prints the sessions of the steps at or under it, for the kill that follows. */
-export function gateCommand(jobId: string, seq: number, stepId?: string): string {
+/** Claims a step that nothing of was found on the computer, so it can never start: then it is true that it never ran. */
+export function neverCommand(jobId: string, stepId: string): string {
   checked(jobId, stepId);
-  // One step being ended leaves the gate where it is: only that step is touched
-  // For one step its folder is made instead: a command of it still on its way finds the folder and never starts
-  const move = stepId === undefined ? `[ ${whole(seq)} -gt "$gate" ] && echo ${whole(seq)} > "$d/gate"` : `mkdir "$d/${stepId}" 2>/dev/null`;
-  const which = stepId === undefined ? '"$d"/*/' : `"$d/${stepId}/"`;
-  return `# universe-hand gate
-${folders(jobId)}; mkdir -p "$d" || exit 1
-exec 9>"$d/gate.lock"; flock -x 9
-gate=0; [ -f "$d/gate" ] && read -r gate < "$d/gate"
-${move}
-for s in ${which}; do n=0; [ -f "$s/seq" ] && read -r n < "$s/seq"; [ "$n" -le ${whole(seq)} ] && [ -s "$s/sid" ] && echo "sid=$(cat "$s/sid")"; done
-echo gate=ok
+  return `# universe-hand never
+${folders(jobId)}; s="$d/${stepId}"
+mkdir -p "$d" || exit 1
+exec 9>"$d/gate.lock" || exit 1
+flock -x 9
+mkdir -p "$s" || exit 1
+mkdir "$s/go" 2>/dev/null && mkdir "$s/go/never"
+${report(0, OUTPUT_KEPT)}
 `;
 }
 
-export const sessionsOf = (stdout: string): number[] => [...stdout.matchAll(/(?:^|\n)sid=([1-9]\d{0,9})(?=\n|$)/g)].map((m) => Number(m[1]));
-
-/** Kills, as root, every process of the job's steps at or under `seq` (or of one step), with everything they started. Prints `left=N`. */
-export function killCommand(jobId: string, seq: number, sessions: number[], stepId?: string): string {
+/**
+ * Moves the job's gate up to `seq` and prints the runners of the steps at or under it, for the kill that follows. With a step named,
+ * the gate stays where it is: that step is claimed as never run if nothing has started it, and only its runner is printed.
+ */
+export function gateCommand(jobId: string, seq: number, stepId?: string): string {
   checked(jobId, stepId);
+  const move =
+    stepId === undefined
+      ? // Written aside and moved over, so a full disk never leaves an empty gate
+        `[ ${whole(seq)} -gt "$gate" ] && { echo ${whole(seq)} > "$d/gate.new" && mv -f "$d/gate.new" "$d/gate"; }`
+      : `mkdir -p "$d/${stepId}" && mkdir "$d/${stepId}/go" 2>/dev/null && mkdir "$d/${stepId}/go/never"`;
+  const which = stepId === undefined ? '"$d"/*/' : `"$d/${stepId}/"`;
+  const proof = stepId === undefined ? `${READ_GATE}[ "$gate" -ge ${whole(seq)} ] && echo gate=ok` : 'echo gate=ok';
+  return `# universe-hand gate
+${folders(jobId)}; mkdir -p "$d" || exit 1
+exec 9>"$d/gate.lock" || exit 1
+flock -x 9
+${READ_GATE}
+${move}
+for s in ${which}; do n=0; [ -f "$s/seq" ] && read -r n < "$s/seq"; [ "\${n:-0}" -le ${whole(seq)} ] && [ -s "$s/sid" ] && echo "sid=$(cat "$s/sid")"; done
+${proof}
+`;
+}
+
+export interface Runner {
+  pid: number;
+  boot: string;
+  start: number;
+}
+
+export const sessionsOf = (stdout: string): Runner[] =>
+  [...stdout.matchAll(/(?:^|\n)sid=([1-9]\d{0,9}) ([0-9a-f-]{36}) (\d{1,18})(?=\n|$)/g)].map((m) => ({ pid: Number(m[1]), boot: m[2], start: Number(m[3]) }));
+
+/**
+ * Kills every process of the job's steps at or under `seq` (or of one step), with everything they started: what stands below their
+ * runners, what is in their sessions and what carries their marks. Run as root and then as the normal user. Prints `left=N`: what is
+ * still running, plus what appeared since the steps began and cannot be read (not proved to be anything else).
+ */
+export function killCommand(jobId: string, seq: number, runners: Runner[], stepId?: string): string {
+  checked(jobId, stepId);
+  const listed = runners.map((r) => {
+    if (!/^[0-9a-f-]{36}$/.test(r.boot)) throw new Error('Not a boot');
+    return `(${whole(r.pid)},"${r.boot}",${whole(r.start)})`;
+  });
   return `# universe-hand kill
 python3 - <<'UNIVERSE_HAND_END'
 import os, signal, time
@@ -130,26 +277,29 @@ import os, signal, time
 JOB = b"UNIVERSE_HAND_JOB=${jobId}"
 STEP = ${stepId === undefined ? 'None' : `b"UNIVERSE_HAND_STEP=${stepId}"`}
 MOST = ${whole(seq)}
-SESSIONS = set([${sessions.map(whole).join(',')}])
+LISTED = [${listed.join(',')}]
 
 
 def stat(pid):
     try:
         with open("/proc/%d/stat" % pid, "rb") as handle:
             text = handle.read().decode("utf-8", "replace")
-        fields = text[text.rfind(")") + 2:].split()
-        return fields[0], int(fields[1]), int(fields[3])
+        f = text[text.rfind(")") + 2:].split()
+        return (f[0], int(f[1]), int(f[3]), int(f[19]), int(f[6]))
     except Exception:
         return None
 
 
-def marked(pid):
+def environ(pid):
     try:
         with open("/proc/%d/environ" % pid, "rb") as handle:
-            env = handle.read().split(b"\\0")
+            return handle.read().split(b"\\0")
     except Exception:
-        return False
-    if JOB not in env or (STEP is not None and STEP not in env):
+        return None
+
+
+def marked(env):
+    if env is None or JOB not in env or (STEP is not None and STEP not in env):
         return False
     for part in env:
         if part.startswith(b"UNIVERSE_HAND_SEQ="):
@@ -170,39 +320,98 @@ def table():
     return out
 
 
+with open("/proc/sys/kernel/random/boot_id") as handle:
+    BOOT = handle.read().strip()
+# A runner of this boot, unless its number has gone to another program since. One that has ended still names its session, whose
+# members keep the number from being given out again
+RUNNERS, SESSIONS = set(), set()
+SINCE = None
+for pid, boot, start in LISTED:
+    if boot != BOOT:
+        continue
+    SINCE = start if SINCE is None else min(SINCE, start)
+    row = stat(pid)
+    if row is None:
+        SESSIONS.add(pid)
+    elif row[3] == start:
+        SESSIONS.add(pid)
+        RUNNERS.add(pid)
+
+
+def mine(rows):
+    found = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in found:
+        found.add(pid)
+        pid = rows.get(pid, ("", 0, 0, 0, 0))[1]
+    return found
+
+
 def victims():
     rows = table()
-    mine = set()
-    pid = os.getpid()
-    while pid > 1 and pid not in mine:
-        mine.add(pid)
-        pid = rows.get(pid, ("", 0, 0))[1]
-    found = set(p for p, row in rows.items() if row[2] in SESSIONS or marked(p))
+    found = set(p for p, row in rows.items() if (row[2] in SESSIONS and row[3] >= (SINCE or 0)) or p in RUNNERS or marked(environ(p)))
     grew = True
     while grew:
         more = set(p for p, row in rows.items() if row[1] in found) - found
         grew = bool(more)
         found |= more
-    return found - mine - set([1])
+    return found - mine(rows) - set([1])
+
+
+def blind():
+    # Programs of this user that appeared since the steps began, stand below nothing older, and will not say what they are
+    if SINCE is None:
+        return 0
+    rows = table()
+    skip = mine(rows) | victims()
+    count = 0
+    for pid, row in rows.items():
+        if pid == 1 or pid in skip or row[3] < SINCE or row[4] & 0x00200000:
+            continue
+        try:
+            if os.stat("/proc/%d" % pid).st_uid != os.geteuid():
+                continue
+        except Exception:
+            continue
+        if environ(pid) is not None:
+            continue
+        up, seen = row[1], set([pid])
+        while up > 1 and up in rows and up not in seen:
+            if rows[up][3] < SINCE:
+                break
+            seen.add(up)
+            up = rows[up][1]
+        else:
+            count += 1
+    return count
+
+
+def send(pids, how):
+    for pid in pids:
+        try:
+            os.kill(pid, how)
+        except Exception:
+            pass
 
 
 left = victims()
 for attempt in range(8):
     if not left:
         break
-    for pid in left:
-        try:
-            os.kill(pid, signal.SIGSTOP)
-        except Exception:
-            pass
-    for pid in left | victims():
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except Exception:
-            pass
+    # Held still first, so nothing starts another or slips out from under its runner while they are being found
+    held = set()
+    for turn in range(5):
+        new = left - held
+        if not new:
+            break
+        send(new, signal.SIGSTOP)
+        held |= new
+        left |= victims()
+    send(left - RUNNERS, signal.SIGKILL)
+    send(left & RUNNERS, signal.SIGKILL)
     time.sleep(0.15)
     left = victims()
-print("left=%d" % len(left))
+print("left=%d" % (len(left) + blind()))
 UNIVERSE_HAND_END
 `;
 }
@@ -211,7 +420,7 @@ UNIVERSE_HAND_END
 export function tidyCommand(jobId: string): string {
   checked(jobId);
   return `# universe-hand tidy
-${folders(jobId)}; find "$d" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} + 2>/dev/null
+${folders(jobId)}; find "$d" -mindepth 1 -maxdepth 1 ! -name gate ! -name gate.lock -exec rm -rf {} + 2>/dev/null
 find "$HOME/.universe/hands" -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} + 2>/dev/null
 :
 `;
@@ -220,22 +429,59 @@ find "$HOME/.universe/hands" -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm 
 /** How much of a file one command carries (a command's body is capped at 1 MB, one shell argument at 128 KB). */
 export const PUT_PIECE = 90_000;
 
-/** The commands that write a file, in order. The last one prints `sha=` of what the computer now holds at that path. */
-export function putCommands(jobId: string, stepId: string, seq: number, path: string, bytes: Buffer): string[] {
+/** A path as the computer's home sees it: `~/x` is `x` in the home folder, never a folder named `~`. */
+const inHome = (path: string): string => quote(path.replace(/^~(?=\/|$)/, '.'));
+
+/** One step's part of a file that is sent in several: which file it belongs to, where it goes in it and, with the last, what the whole must be. */
+export interface PutPart {
+  upload: string;
+  offset: number;
+  sha256?: string;
+}
+
+/**
+ * The commands that write a file, in order. Every one takes the job's lock and looks at the gate, so a take over waits for a write or
+ * the write sees the take over. The file is put together aside and moved into place only when its checksum is right, so what was there
+ * before is never left half written. A link is followed; the file keeps its mode. The last command prints `sha=` and `size=`.
+ */
+export function putCommands(jobId: string, stepId: string, seq: number, path: string, bytes: Buffer, part?: PutPart): string[] {
   checked(jobId, stepId);
-  const head = `# universe-hand put\ncd "$HOME" || exit 1; ${folders(jobId)}; mkdir -p "$d" || exit 1\n${gated(seq)}\n`;
-  const part = `"$d/${stepId}.part"`;
+  if (part) checked(jobId, part.upload);
+  const head = `# universe-hand put
+cd "$HOME" || exit 1; ${folders(jobId)}; mkdir -p "$d" || exit 1
+exec 9>"$d/gate.lock" || exit 1
+flock -s 9
+${gated(seq)}
+`;
+  const piece = `"$d/${stepId}.b64"`;
+  const whole_ = `"$d/${part?.upload ?? stepId}.part"`;
   const data = bytes.toString('base64');
-  const out = [`${head}: > ${part} && echo hand=done`];
-  for (let at = 0; at < data.length; at += PUT_PIECE) out.push(`${head}printf '%s' '${data.slice(at, at + PUT_PIECE)}' >> ${part} && echo hand=done`);
-  const to = quote(path);
-  out.push(`${head}mkdir -p -- "$(dirname -- ${to})" && base64 -d ${part} > ${to} && rm -f ${part} && echo hand=done && echo "sha=$(sha256sum < ${to} | cut -d' ' -f1)"`);
+  const out = [`${head}: > ${piece} && echo hand=done`];
+  for (let at = 0; at < data.length; at += PUT_PIECE) out.push(`${head}printf '%s' '${data.slice(at, at + PUT_PIECE)}' >> ${piece} && echo hand=done`);
+
+  const offset = whole(part?.offset ?? 0);
+  const start = offset === 0 ? `: > ${whole_}` : `[ "$(stat -c%s ${whole_} 2>/dev/null)" = ${offset} ]`;
+  const add = `${start} && base64 -d ${piece} >> ${whole_} && [ "$(stat -c%s ${whole_})" = ${offset + bytes.length} ] && rm -f ${piece}`;
+  const want = part ? part.sha256 : createHash('sha256').update(bytes).digest('hex');
+  if (want === undefined) {
+    out.push(`${head}${add} && echo hand=done && echo "size=${offset + bytes.length}"`);
+    return out;
+  }
+  if (!/^[0-9a-f]{64}$/.test(want)) throw new Error('Not a checksum');
+  out.push(`${head}to=${inHome(path)}; [ -L "$to" ] && to=$(readlink -f -- "$to")
+tmp="$to.universe-part-${stepId}"
+if ${add} && [ "$(sha256sum < ${whole_} | cut -d' ' -f1)" = ${want} ] && [ ! -d "$to" ] && mkdir -p -- "$(dirname -- "$to")" \\
+  && cat ${whole_} > "$tmp" && [ "$(sha256sum < "$tmp" | cut -d' ' -f1)" = ${want} ] && { [ ! -e "$to" ] || chmod --reference="$to" -- "$tmp"; } && mv -f -- "$tmp" "$to"; then
+  rm -f ${whole_}; echo hand=done; echo "sha=$(sha256sum < "$to" | cut -d' ' -f1)"; echo "size=$(stat -c%s -- "$to")"
+else
+  rm -f -- "$tmp"; echo hand=failed
+fi`);
   return out;
 }
 
 /** Reads a piece of a file: `size=`, `sha=` (of the whole file, with the first piece) and `data=` in base64. */
 export function getCommand(path: string, offset: number, length: number): string {
-  const file = quote(path);
+  const file = inHome(path);
   return `# universe-hand get
 cd "$HOME" || exit 1
 [ -f ${file} ] && [ -r ${file} ] || { echo hand=gone; exit 0; }
@@ -246,7 +492,8 @@ ${whole(offset) === 0 ? `echo "sha=$(sha256sum < ${file} | cut -d' ' -f1)"\n` : 
 }
 
 export interface Report {
-  hand: 'done' | 'running' | 'lost' | 'gone' | 'cut' | 'failed';
+  /** never: claimed as never run. unstarted: nothing has claimed it yet. lost: it ran and nothing says how it ended. gone: no folder of it. */
+  hand: 'done' | 'running' | 'lost' | 'gone' | 'cut' | 'failed' | 'never' | 'unstarted';
   exitCode?: number;
   timedOut?: boolean;
   stdout?: string;
@@ -260,7 +507,7 @@ export interface Report {
 export function parseReport(stdout: string): Report | null {
   const line = (key: string): string | undefined => new RegExp(`(?:^|\\n)${key}=([^\\n]*)`).exec(stdout)?.[1];
   const hand = line('hand');
-  if (hand !== 'done' && hand !== 'running' && hand !== 'lost' && hand !== 'gone' && hand !== 'cut' && hand !== 'failed') return null;
+  if (hand !== 'done' && hand !== 'running' && hand !== 'lost' && hand !== 'gone' && hand !== 'cut' && hand !== 'failed' && hand !== 'never' && hand !== 'unstarted') return null;
   const report: Report = { hand };
   const rc = line('rc');
   if (rc !== undefined && /^\d{1,3}$/.test(rc)) report.exitCode = Number(rc);
@@ -284,6 +531,7 @@ export function parseReport(stdout: string): Report | null {
  */
 export const BROWSER_SCRIPT = `const args = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"));
 const PORT = Number(process.env.UNIVERSE_DEVTOOLS_PORT || 9222);
+const PICTURE_MOST = ${PICTURE_KEPT};
 const base = "http://127.0.0.1:" + PORT;
 const pages = await (await fetch(base + "/json/list")).json();
 let page = pages.find((p) => p.type === "page");
@@ -308,16 +556,36 @@ const element = "document.querySelector(" + JSON.stringify(args.selector ?? "") 
 try {
   if (args.action === "open") { await send("Page.navigate", { url: args.url }); await settle(); console.log(await read()); }
   else if (args.action === "text") console.log(await read());
-  else if (args.action === "click") { await evaluate(element + ".click()"); await settle(); console.log(await read()); }
-  else if (args.action === "type") {
-    await evaluate("(() => { const el = " + element + "; el.focus(); el.value = " + JSON.stringify(args.text ?? "") + "; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); })()");
-    console.log("typed");
+  else if (args.action === "click") {
+    const at = await evaluate("(() => { const el = " + element + "; if (!el) return null; el.scrollIntoView({ block: 'center', inline: 'center' }); const r = el.getBoundingClientRect(); return r.width && r.height ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()");
+    if (!at) throw new Error("nothing on the page to click matches " + args.selector);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount: 1 });
+    await settle(); console.log(await read());
+  } else if (args.action === "type") {
+    // Typed as a keyboard does it, so a page that keeps its own copy of the field (React and the like) sees it
+    const found = await evaluate("(() => { const el = " + element + "; if (!el) return false; el.scrollIntoView({ block: 'center' }); el.focus(); if (el.select) el.select(); else if (el.isContentEditable) getSelection().selectAllChildren(el); else return false; return true; })()");
+    if (!found) throw new Error("no field on the page matches " + args.selector);
+    if (args.text) await send("Input.insertText", { text: args.text });
+    else for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+    await new Promise((r) => setTimeout(r, 300));
+    const holds = await evaluate("(() => { const el = " + element + "; if (!el) return null; const v = el.value ?? el.innerText ?? ''; return el.type === 'password' ? v.length + ' characters' : JSON.stringify(v.slice(0, 2000)); })()");
+    console.log(holds === null ? "typed; the field is no longer on the page" : "the field now holds " + holds);
   } else if (args.action === "look") {
     if (args.phone) await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await settle();
-    const shot = await send("Page.captureScreenshot", { format: "jpeg", quality: 60 });
+    const size = (await send("Page.getLayoutMetrics")).cssVisualViewport;
+    let data = "";
+    // Taken again smaller until it fits whole in one answer
+    for (const [quality, scale] of [[60, 1], [40, 1], [40, 0.6], [30, 0.4], [20, 0.25]]) {
+      const clip = { x: size.pageX, y: size.pageY, width: size.clientWidth, height: size.clientHeight, scale };
+      data = (await send("Page.captureScreenshot", { format: "jpeg", quality, ...(scale === 1 ? {} : { clip }) })).data;
+      if (data.length <= PICTURE_MOST) break;
+    }
     if (args.phone) await send("Emulation.clearDeviceMetricsOverride");
-    process.stdout.write(shot.data);
+    if (data.length > PICTURE_MOST) throw new Error("the picture of the screen is too large to send");
+    process.stdout.write(data);
   } else throw new Error("unknown action " + args.action);
   process.exit(0);
 } catch (error) {

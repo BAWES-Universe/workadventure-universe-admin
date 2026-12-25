@@ -6,7 +6,7 @@ import { ownsBrick } from '@/lib/brick';
 import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
-import { cutHandSteps, sweepHandSteps, tidyHandSteps } from '@/lib/computer-hands-cut';
+import { closeHandSteps, cutHandSteps, sweepHandSteps, tidyHandSteps } from '@/lib/computer-hands-cut';
 import { drawComputerCredit } from '@/lib/computer-credit';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
@@ -4331,6 +4331,7 @@ async function fenceMachineHeld(botId: string, stillLeader: StillLeader | undefi
       await prisma.computerJob.updateMany({ where: { id: turn.id, agentResponseId: turn.agentResponseId }, data: { agentResponseId: null } });
     }
     // The steps of a job the Brick does itself are closed too: one still on its way never starts, and what runs is ended (the fence below would stop it as well)
+    await closeHandSteps(botId);
     await cutHandSteps(botId, handsReach);
     // The mark is Orbit's own (never read back from the computer, where the agent could have rewritten it). A computer row with none (a machine made ready before marks
     // were kept here, or one whose mark was damaged) cannot be proved clear: it goes the way an unproved fence goes, and the next wake takes a mark

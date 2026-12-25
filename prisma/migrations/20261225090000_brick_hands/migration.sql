@@ -4,7 +4,25 @@ SET lock_timeout = '5s';
 
 ALTER TABLE "computer_jobs" ADD COLUMN "hands" BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE "computer_jobs" ADD COLUMN "hand_seq" INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE "computer_jobs" ADD COLUMN "hand_cut_to" INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE "computer_jobs" ADD COLUMN "hand_cut_seq" INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE "computer_jobs" ADD COLUMN "hand_cut_tried" TIMESTAMP(3);
+
+-- What a Stop, Pause, take over or ending has to end on the computer is decided by the very statement that makes it, so no path can
+-- forget it and a cut that comes late never reaches what was started afterwards.
+CREATE OR REPLACE FUNCTION "computer_jobs_hand_cut"() RETURNS trigger AS $$
+BEGIN
+  NEW."hand_cut_to" := NEW."hand_seq";
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER "computer_jobs_hand_cut" BEFORE UPDATE ON "computer_jobs" FOR EACH ROW
+  WHEN (NEW."hands" AND (
+    (NEW."status" IS DISTINCT FROM OLD."status" AND NEW."status" IN ('queued', 'done', 'stopped', 'failed'))
+    OR (NEW."control" = 'person' AND OLD."control" IS DISTINCT FROM 'person')
+  ))
+  EXECUTE FUNCTION "computer_jobs_hand_cut"();
 
 CREATE TABLE "computer_hand_steps" (
     "job_id" TEXT NOT NULL,

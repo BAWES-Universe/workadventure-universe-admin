@@ -8,7 +8,7 @@
  * computer changed hands, is refused. A step id is run once: asked again, it answers how that step stands and starts nothing.
  *
  * What is kept: who the step was for, what kind it was, why (`purpose`), how it ended and, for a file, its checksum. Commands, their
- * output and file contents are not kept here or logged; a command's output stays on the computer until the job ends.
+ * output and file contents are never kept here or logged; a command's output is only on the computer, and goes when the job ends.
  */
 import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
@@ -28,20 +28,23 @@ import {
   gateCommand,
   getCommand,
   killCommand,
+  neverCommand,
   OUTPUT_KEPT,
   parseReport,
   PICTURE_KEPT,
   putCommands,
+  type PutPart,
   runCommand,
   sessionsOf,
   STEP_ID,
   type Report,
 } from '@/lib/computer-hands-script';
+import { killed } from '@/lib/computer-hands-cut';
 
 /** The most one command may be: it travels inside one shell argument, encoded. */
 export const COMMAND_MOST = 60_000;
-/** The most one written file may be, and one piece of a file that is read. */
-export const PUT_MOST_BYTES = 5 * 1024 * 1024;
+/** The most one step may write (a larger file is sent in several steps, so one request stays short), and one piece of a file that is read. */
+export const PUT_MOST_BYTES = 1024 * 1024;
 export const GET_MOST_BYTES = 360_000;
 
 /** How long one request waits for a command before it answers "running": well inside what the proxies between allow. */
@@ -61,7 +64,8 @@ export type HandAction =
   | { kind: 'run'; command: string; background?: boolean; timeoutSeconds?: number }
   | { kind: 'check'; of: string; waitSeconds?: number }
   | { kind: 'end'; of: string }
-  | { kind: 'put'; path: string; data: string }
+  /** `upload`, `offset` and `sha256`: one step's part of a larger file; only the last carries the whole file's checksum. */
+  | { kind: 'put'; path: string; data: string; upload?: string; offset?: number; sha256?: string }
   | { kind: 'get'; path: string; offset?: number; length?: number }
   | ({ kind: 'browser' } & BrowserAction);
 
@@ -91,6 +95,8 @@ export interface HandStep {
   git?: boolean;
   /** get: there is no such file. */
   missing?: true;
+  /** run and browser: it is proven that nothing of it ran, and nothing ever will. */
+  never?: true;
 }
 
 export type HandStepResult =
@@ -157,10 +163,13 @@ async function stands(jobId: string, input: HandStepInput): Promise<boolean> {
   return !!job && job.status === 'running' && job.control === 'brick' && job.controlGeneration === input.generation && job.ownerEpoch === input.epoch;
 }
 
-/** Writes how a step ended, once: one that was cut meanwhile stays cut. */
+/** Writes how a step ended. One that was unknown may be settled by a later look; one that was cut, done or failed stays so. */
 async function settle(jobId: string, stepId: string, state: StepState, outcome: Outcome = {}): Promise<StepState> {
-  if (state === 'running') return state;
-  const wrote = await prisma.computerHandStep.updateMany({ where: { jobId, stepId, state: 'running' }, data: { state, outcome: outcome as Prisma.InputJsonObject, endedAt: new Date() } });
+  if (state === 'running') {
+    await prisma.computerHandStep.updateMany({ where: { jobId, stepId, state: 'unknown' }, data: { state, endedAt: null } });
+    return state;
+  }
+  const wrote = await prisma.computerHandStep.updateMany({ where: { jobId, stepId, state: { in: ['running', 'unknown'] } }, data: { state, outcome: outcome as Prisma.InputJsonObject, endedAt: new Date() } });
   if (wrote.count === 1) return state;
   const row = await prisma.computerHandStep.findUnique({ where: { jobId_stepId: { jobId, stepId } }, select: { state: true } });
   return (row?.state as StepState | undefined) ?? state;
@@ -170,6 +179,7 @@ async function settle(jobId: string, stepId: string, state: StepState, outcome: 
 async function stateOf(report: Report | null, jobId: string, input: HandStepInput): Promise<StepState> {
   if (!report) return 'unknown';
   if (report.hand === 'running' || report.hand === 'done' || report.hand === 'cut' || report.hand === 'failed') return report.hand;
+  if (report.hand === 'never') return (await stands(jobId, input)) ? 'failed' : 'cut';
   return (await stands(jobId, input)) ? 'unknown' : 'cut';
 }
 
@@ -178,6 +188,7 @@ const said = (report: Report | null): Pick<HandStep, 'exitCode' | 'timedOut' | '
   ...(report?.timedOut ? { timedOut: true } : {}),
   ...(report?.stdout === undefined ? {} : { stdout: report.stdout }),
   ...(report?.stderr === undefined ? {} : { stderr: report.stderr }),
+  ...(report?.hand === 'never' ? { never: true as const } : {}),
 });
 
 const kept = (report: Report | null): Outcome => ({ ...(report?.exitCode === undefined ? {} : { exitCode: report.exitCode }), ...(report?.timedOut ? { timedOut: true } : {}) });
@@ -193,27 +204,39 @@ async function call(machine: Machine, command: string, timeoutMs: number): Promi
   }
 }
 
-/** Looks at the command of a step (its own, or an earlier one's for `check`) and writes down how it ended. Starts nothing. */
-async function lookAt(machine: Machine, jobId: string, input: HandStepInput, stepId: string, row: Row, waitSeconds: number): Promise<HandStep> {
-  const report = await call(machine, checkCommand(jobId, stepId, waitSeconds, row.kind === 'browser' ? PICTURE_KEPT : OUTPUT_KEPT), waitSeconds * 1000 + SHORT_MS);
-  if (report === 'no_answer') return { state: 'unknown' };
-  // Nothing of it on the computer: it is still on its way there, or it never got there. Never started again either way
-  if (report?.hand === 'gone' && row.state === 'running' && Date.now() - row.startedAt.getTime() < LOST_AFTER_MS) return { state: 'running' };
-  if (row.state !== 'running') return { state: row.state as StepState, ...((row.outcome as Outcome | null) ?? {}), ...(report?.hand === 'done' || report?.hand === 'lost' ? said(report) : {}) };
+/** How a step's command stands by a report that was read: written down only when the report says something. */
+async function concluded(report: Report | null, jobId: string, input: HandStepInput, stepId: string): Promise<HandStep> {
+  // An answer that says nothing settles nothing: the next look finds out
+  if (!report) return { state: 'unknown' };
   const state = await settle(jobId, stepId, await stateOf(report, jobId, input), kept(report));
   return { state, ...said(report) };
+}
+
+/** Looks at the command of a step (its own, or an earlier one's for `check`) and writes down how it ended. Starts nothing. */
+async function lookAt(machine: Machine, jobId: string, input: HandStepInput, stepId: string, row: Row, waitSeconds: number): Promise<HandStep> {
+  let report = await call(machine, checkCommand(jobId, stepId, waitSeconds, row.kind === 'browser' ? PICTURE_KEPT : OUTPUT_KEPT), waitSeconds * 1000 + SHORT_MS);
+  if (report === 'no_answer') return { state: 'unknown' };
+  const open = row.state === 'running' || row.state === 'unknown';
+  // Nothing has started it on the computer: it may still be on its way there. After a while it is claimed there, so it never starts, and then it is true that it never ran
+  if (open && (report?.hand === 'gone' || report?.hand === 'unstarted')) {
+    if (Date.now() - row.startedAt.getTime() < LOST_AFTER_MS) return { state: 'running' };
+    report = await call(machine, neverCommand(jobId, stepId), SHORT_MS);
+    if (report === 'no_answer') return { state: 'unknown' };
+  }
+  if (!open) return { state: row.state as StepState, ...((row.outcome as Outcome | null) ?? {}), ...(report?.hand === 'done' || report?.hand === 'lost' || report?.hand === 'never' ? said(report) : {}) };
+  return concluded(report, jobId, input, stepId);
 }
 
 async function startCommand(machine: Machine, jobId: string, input: HandStepInput, row: Row, spec: { command: string; timeoutSeconds: number; waitSeconds: number; kept: number }): Promise<HandStep> {
   const report = await call(machine, runCommand({ jobId, stepId: input.stepId, seq: row.seq, ...spec }), spec.waitSeconds * 1000 + SHORT_MS);
   // Its row stays "running": asking again looks at the computer and finds out
   if (report === 'no_answer') return { state: 'unknown' };
-  const state = await settle(jobId, input.stepId, await stateOf(report, jobId, input), kept(report));
-  return { state, ...said(report) };
+  if (report?.hand === 'unstarted') return { state: 'running' };
+  return concluded(report, jobId, input, input.stepId);
 }
 
-async function putFile(machine: Machine, jobId: string, input: HandStepInput, row: Row, path: string, bytes: Buffer): Promise<HandStep> {
-  const commands = putCommands(jobId, input.stepId, row.seq, path, bytes);
+async function putFile(machine: Machine, jobId: string, input: HandStepInput, row: Row, path: string, bytes: Buffer, part?: PutPart): Promise<HandStep> {
+  const commands = putCommands(jobId, input.stepId, row.seq, path, bytes, part);
   let report: Report | null = null;
   for (const command of commands) {
     const answer = await call(machine, command, SHORT_MS);
@@ -221,10 +244,12 @@ async function putFile(machine: Machine, jobId: string, input: HandStepInput, ro
     report = answer;
     if (report?.hand !== 'done') return { state: await settle(jobId, input.stepId, report?.hand === 'cut' ? 'cut' : 'failed') };
   }
-  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const want = part ? part.sha256 : createHash('sha256').update(bytes).digest('hex');
+  // A part of a larger file: the file is not there yet
+  if (want === undefined) return { state: await settle(jobId, input.stepId, 'done', { size: report?.size }), size: report?.size };
   // "Saved" only for the very bytes that were sent
-  if (report?.sha256 !== sha256) return { state: await settle(jobId, input.stepId, 'failed') };
-  const outcome = { sha256, size: bytes.length };
+  if (report?.sha256 !== want) return { state: await settle(jobId, input.stepId, 'failed') };
+  const outcome = { sha256: want, size: report.size };
   return { state: await settle(jobId, input.stepId, 'done', outcome), ...outcome };
 }
 
@@ -241,8 +266,7 @@ async function endStep(machine: Machine, jobId: string, stepId: string, seq: num
   try {
     const gate = await machine.provider.exec(machine.live.ref, gateCommand(jobId, seq, stepId), { timeoutMs: SHORT_MS });
     if (gate.exitCode !== 0) return false;
-    const killed = await machine.provider.exec(machine.live.ref, killCommand(jobId, seq, sessionsOf(gate.stdout), stepId), { user: 'root', timeoutMs: SHORT_MS });
-    return killed.exitCode === 0 && /(?:^|\n)left=0(?:\n|$)/.test(killed.stdout);
+    return await killed(machine.provider, machine.live.ref, killCommand(jobId, seq, sessionsOf(gate.stdout), stepId), SHORT_MS);
   } catch (error) {
     console.error('[Computer] A step could not be ended:', error instanceof Error ? error.name : 'unknown');
     return false;
@@ -270,6 +294,7 @@ const clamp = (value: number | undefined, usual: number, most: number): number =
 export async function handStep(jobId: string, input: HandStepInput): Promise<HandStepResult> {
   if (!STEP_ID.test(input.stepId)) return { ok: false, reason: 'failed' };
   const { action } = input;
+  if (action.kind === 'put' && action.upload !== undefined && !STEP_ID.test(action.upload)) return { ok: false, reason: 'failed' };
   if ((action.kind === 'check' || action.kind === 'end') && !STEP_ID.test(action.of)) return { ok: false, reason: 'failed' };
   // Only a job whose Brick does its own steps has a door here (asked first, so no computer is woken for another)
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { hands: true } });
@@ -312,7 +337,9 @@ export async function handStep(jobId: string, input: HandStepInput): Promise<Han
     case 'browser':
       return done(await startCommand(machine, jobId, input, row, { command: browserCommand(action), timeoutSeconds: BROWSER_SECONDS, waitSeconds: WAIT_MOST_SECONDS, kept: PICTURE_KEPT }));
     case 'put':
-      return done(await putFile(machine, jobId, input, row, action.path, Buffer.from(action.data, 'base64')));
+      return done(
+        await putFile(machine, jobId, input, row, action.path, Buffer.from(action.data, 'base64'), action.upload === undefined ? undefined : { upload: action.upload, offset: action.offset ?? 0, sha256: action.sha256 }),
+      );
     case 'end': {
       const target = await prisma.computerHandStep.findUnique({ where: { jobId_stepId: { jobId, stepId: action.of } } });
       if (!target) return done({ state: await settle(jobId, input.stepId, 'failed'), missing: true });

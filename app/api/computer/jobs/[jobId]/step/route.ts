@@ -20,7 +20,17 @@ const action = z.union([
   z.object({ kind: z.literal('run'), command, background: z.boolean().optional(), timeoutSeconds: z.number().int().positive().optional() }).strict(),
   z.object({ kind: z.literal('check'), of: stepId, waitSeconds: z.number().int().min(0).optional() }).strict(),
   z.object({ kind: z.literal('end'), of: stepId }).strict(),
-  z.object({ kind: z.literal('put'), path, data: z.string().max(Math.ceil(PUT_MOST_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]*={0,2}$/) }).strict(),
+  z
+    .object({
+      kind: z.literal('put'),
+      path,
+      data: z.string().max(Math.ceil(PUT_MOST_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]*={0,2}$/),
+      // One step's part of a larger file: which file, where in it, and with the last part the whole file's checksum
+      upload: stepId.optional(),
+      offset: z.number().int().min(0).optional(),
+      sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    })
+    .strict(),
   z.object({ kind: z.literal('get'), path, offset: z.number().int().min(0).optional(), length: z.number().int().positive().max(GET_MOST_BYTES).optional() }).strict(),
   z.object({ kind: z.literal('browser'), action: z.literal('open'), url: z.string().max(2_000).regex(/^(https?|file):\/\//) }).strict(),
   z.object({ kind: z.literal('browser'), action: z.literal('text') }).strict(),
@@ -42,11 +52,11 @@ const bodySchema = z
 
 /**
  * POST /api/computer/jobs/:jobId/step { epoch, generation, stepId, purpose?, action } - one step of a job the Brick does itself on its
- * computer (lib/computer-hands): `setup`, `run` (also in the background), `check` a command, `end` one, `put` or `get` a file, or one
- * action of the `browser`. A step id is run once; asked again it answers how it stands.
+ * computer (lib/computer-hands): `setup`, `run` (also in the background), `check` a command, `end` one, `put` (1 MB a step; a larger
+ * file in several) or `get` a file, or one action of the `browser`. A step id is run once; asked again it answers how it stands.
  *
  * 200 `{ ok: true, step: { state: running|done|failed|cut|unknown, ... } }`. `unknown`: whether it ran cannot be told, so it is checked
- * on the computer and never simply repeated. 409 `{ ok: false, reason }`: `superseded` (another worker has the job), `control_changed`
+ * on the computer and never simply repeated; a later `check` may settle it. `failed` with `never: true`: nothing of it ran or ever will. 409 `{ ok: false, reason }`: `superseded` (another worker has the job), `control_changed`
  * (the computer changed hands since the generation named), `person_has_it`, `not_running`, `finish_pending`, `starting` (ask again),
  * `reused` (that step id was another step), `no_machine`. Auth: service token only.
  */

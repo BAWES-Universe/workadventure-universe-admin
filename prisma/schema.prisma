@@ -4151,8 +4151,12 @@ model ComputerJob {
   hands          Boolean   @default(false)
   /// Goes up with every step of a `hands` job that is admitted to the machine. The computer is told the highest step a Stop, Pause or take over closed, so a step that was still on its way never runs after it.
   handSeq        Int       @default(0) @map("hand_seq")
-  /// The steps at or under this number are proven ended on the computer (Stop, Pause, take over, the job's end). The sweep ends the rest.
+  /// The steps at or under this number are to be ended: written by the database itself (trigger `computer_jobs_hand_cut`) in the statement that stops, pauses, ends or hands over the job.
+  handCutTo      Int       @default(0) @map("hand_cut_to")
+  /// The steps at or under this number are proven ended on the computer. While it is under `handCutTo` the sweep ends the rest.
   handCutSeq     Int       @default(0) @map("hand_cut_seq")
+  /// When the sweep last tried to end this job's steps.
+  handCutTried   DateTime? @map("hand_cut_tried")
 
   bot     Bot              @relation(fields: [botId], references: [id], onDelete: Cascade)
   handSteps ComputerHandStep[]
@@ -4213,7 +4217,7 @@ model ComputerJobStep {
   @@map("computer_job_steps")
 }
 
-/// One step the Brick did on its computer for a `hands` job: the private record of the work, and what makes a repeat of the same step id answer instead of running again. Outputs are cleared when the job ends.
+/// One step the Brick did on its computer for a `hands` job: the private record of the work, and what makes a repeat of the same step id answer instead of running again. No output is ever on the row.
 model ComputerHandStep {
   jobId      String    @map("job_id")
   /// The caller's own id for the step (the same id is never run twice on a job)
@@ -4227,7 +4231,7 @@ model ComputerHandStep {
   seq        Int
   ownerEpoch Int       @map("owner_epoch")
   generation Int
-  // running | done | failed | cut (stopped by a Stop, Pause or take over) | unknown (the answer was lost: never run again)
+  // running | done | failed | cut (stopped by a Stop, Pause or take over) | unknown (the answer was lost: never run again; a later look may settle it)
   state      String    @default("running") @db.VarChar(10)
   outcome    Json?
   startedAt  DateTime  @default(now()) @map("started_at")
