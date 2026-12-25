@@ -151,6 +151,8 @@ export interface JobView {
   pausedWhy: PausedWhy | null;
   /** The job was paused before and has its work so far (a job "Do this next" put back in line carries on by itself, next). */
   pausedBefore: boolean;
+  /** A paused job's computer time so far, in whole seconds, from what was recorded at its pauses. Only on a paused job that has run. */
+  pausedSeconds?: number;
   /** The names of the chat files the job was asked to work on, given when it started ("with 1 file"): not a promise that each one was copied, which the copy's own answer says. Never a link, a path or a size. Empty for every job that has none. */
   files: string[];
 }
@@ -219,6 +221,8 @@ type JobRow = {
   pausedAt?: Date | null;
   pausedWhy?: string | null;
   pauses?: number;
+  secondsRun?: number;
+  secondsBilled?: number;
   effects?: { effectKey: string; kind: string; state: string; evidence: string | null }[];
   /** The chat file(s) the person said yes to copy onto the computer for this job (file reading, step 5). */
   inputs?: { name: string }[];
@@ -240,6 +244,7 @@ function jobView(row: JobRow): JobView {
       const [what, where] = (effect.evidence ?? '').split(DETAILS_SEPARATOR);
       return { key: effect.effectKey, what: what ?? '', where: where ?? '' };
     });
+  const pausedSeconds = row.queuedFor === 'paused' ? (row.secondsRun ?? 0) + (row.secondsBilled ?? 0) : 0;
   return {
     id: row.id,
     title: row.title,
@@ -261,6 +266,7 @@ function jobView(row: JobRow): JobView {
     pausedAt: row.queuedFor === 'paused' ? (row.pausedAt ?? null) : null,
     pausedWhy: row.queuedFor === 'paused' ? ((row.pausedWhy ?? null) as PausedWhy | null) : null,
     pausedBefore: (row.pauses ?? 0) > 0,
+    ...(pausedSeconds > 0 ? { pausedSeconds } : {}),
     // The names of the files the job was asked to work on (given when it started): not a list of copies that finished, which the broker's own answer says
     files: (row.inputs ?? []).map((input) => input.name),
   };
@@ -1783,7 +1789,7 @@ async function claimMachineFor(job: { id: string; botId: string; writes: boolean
           where: { id: job.id, status: 'queued', ...NOT_PAUSED },
           // A job that carries on is not ready to be worked on until its own browser is back (or a clean one is proved clean): `prep_state` keeps it out of the runnable list, refuses a claim and refuses every call until then (GPT round 6, finding 7).
           // Nothing is billable before readiness: `stretch_started` stays NULL (a stretch computed from NULL is 0 s) and is written by the ready write, never here; `started_at` stays, the restore timeout reads it (round 8, B2)
-          data: { status: 'running', queuedFor: null, reservationKey: key, startedAt: now, stretchStarted: null, ...(options.restoring ? { prepState: 'restoring' as const } : {}) },
+          data: { status: 'running', queuedFor: null, reservationKey: key, startedAt: now, stretchStarted: null, countedFrom: null, ...(options.restoring ? { prepState: 'restoring' as const } : {}) },
         });
         return { ok: true as const, count: done.count };
       },
@@ -1804,7 +1810,7 @@ async function claimMachineFor(job: { id: string; botId: string; writes: boolean
 async function markReady(jobId: string, key: string, at: Date): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const done = await prisma.$executeRaw`UPDATE "computer_jobs" SET "stretch_started" = ${at} WHERE "id" = ${jobId} AND "status" IN ('running', 'waiting') AND "reservation_key" = ${key} AND "prep_state" IS NULL AND "stretch_started" IS NULL`;
+      const done = await prisma.$executeRaw`UPDATE "computer_jobs" SET "stretch_started" = ${at}, "counted_from" = ${at} WHERE "id" = ${jobId} AND "status" IN ('running', 'waiting') AND "reservation_key" = ${key} AND "prep_state" IS NULL AND "stretch_started" IS NULL`;
       return done === 1;
     } catch (error) {
       console.error('[Computer] Could not mark a job ready:', error instanceof Error ? error.message : 'unknown');

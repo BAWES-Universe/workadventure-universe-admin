@@ -285,7 +285,7 @@ export async function decidePauseIn(tx: Prisma.TransactionClient, jobId: string,
   if (options.clock) now = options.clock();
   const job = await tx.computerJob.findUniqueOrThrow({
     where: { id: jobId },
-    select: { botId: true, secondsRun: true, secondsBilled: true, stretchStarted: true, reservationKey: true, startedAt: true, pauses: true, firstTurnSentAt: true, agentResponseId: true, awakeProvedAt: true },
+    select: { botId: true, secondsRun: true, secondsBilled: true, stretchStarted: true, reservationKey: true, startedAt: true, countedFrom: true, pauses: true, firstTurnSentAt: true, agentResponseId: true, awakeProvedAt: true },
   });
   const stretch = job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
   const counted = job.secondsRun + stretch;
@@ -355,7 +355,7 @@ export async function decidePauseIn(tx: Prisma.TransactionClient, jobId: string,
   const grantsPrint = await grantsPrintIn(tx, job.botId);
   // What the month or a limit refused (finding 5): the sweep carries the job on only once that much fits again, so unchanged funds restart nothing
   const blocked = (why === 'allowance' || why === 'rule') && options.blocked ? { blockedKind: options.blocked.kind, blockedMicros: BigInt(Math.max(0, Math.round(options.blocked.micros))), blockedMonth: now.toISOString().slice(0, 7), blockedRuleRev: await ruleRevIn(tx, row.personId) } : {};
-  await tx.computerJobPause.create({ data: { jobId, n, why, roomKey: job.reservationKey, seconds, startedAt: job.startedAt, at: now, pricedUntil, grantsPrint, heldScreen, ...blocked } });
+  await tx.computerJobPause.create({ data: { jobId, n, why, roomKey: job.reservationKey, seconds, startedAt: job.startedAt, countedFrom: job.countedFrom, at: now, pricedUntil, grantsPrint, heldScreen, ...blocked } });
   await staleCarriedOn(tx, jobId, now);
   // The month or a limit: Brick tells the person once, from this very commit (their own tap is never told back to them); a screen taken back says so, in place of the usual line
   if (!options.backInLine && (why === 'allowance' || why === 'rule')) await tellIn(tx, jobId, 'paused', why, now, { heldScreen });

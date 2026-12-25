@@ -21,7 +21,7 @@ export type ReceiptOutcome = 'done' | 'partial' | 'refunded' | 'failed' | 'uncon
  *  - deciding: nothing was verified and Orbit is still deciding whether the computer's cost is given back (the person is charged provisionally meanwhile).
  *  - refund_pending: the computer's cost is owed back and the books have not acknowledged it yet ("$0.03 refund pending"), so it is not "refunded" yet.
  */
-export type ActivityOutcome = ReceiptOutcome | 'stopped' | 'deciding' | 'refund_pending';
+export type ActivityOutcome = ReceiptOutcome | 'stopped' | 'deciding' | 'refund_pending' | 'paused';
 /**
  * How one Instant action of a task ended: it worked (the run's own record says so, or the provider's log confirmed it later), it did not
  * (the provider said so), or `unknown`: nobody could confirm whether it went out. An unknown action is never called a failure, and what
@@ -132,6 +132,39 @@ export interface LineEvent {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** When one part of a computer job that ran in parts began and ended (ISO). */
+export interface RunPart {
+  from: string;
+  to: string;
+}
+
+/** How far a part's clock span may be from its counted seconds (rounding, and the moment between two writes). Under the minute the times are shown in. */
+const PART_SLACK_SECONDS = 30;
+
+/**
+ * The parts a finished computer job ran in, when its pauses split it: each pause row holds when counting began for the stretch before it (`countedFrom`, the readiness write, never
+ * the claim: a wake takes minutes and none of it is counted), and the job itself holds the stretch after the last one. Nothing is returned unless every part is known from the record,
+ * each part's span is the time that was counted for it, and there are at least two. A machine that went down or was held away inside a stretch leaves a gap that was no pause (the span
+ * is longer than what was counted), so it says nothing: the line under the receipt speaks only of the time it was paused.
+ */
+export function runParts(
+  job: { countedFrom: Date | null; endedAt: Date | null; pricedUntil: Date | null; secondsRun: number },
+  pauses: readonly { why: string; countedFrom: Date | null; at: Date; pricedUntil: Date | null; seconds: number }[],
+): RunPart[] | undefined {
+  if (pauses.length === 0 || pauses.some((pause) => pause.why === 'machine')) return undefined;
+  const stretches = pauses.filter((pause) => pause.seconds > 0).map((pause) => ({ from: pause.countedFrom, to: pause.pricedUntil ?? pause.at, seconds: pause.seconds }));
+  // Seconds since the last pause: it ran again, and ended in a stretch of its own (a job cancelled while paused has none)
+  if (job.secondsRun > 0) stretches.push({ from: job.countedFrom, to: job.pricedUntil ?? job.endedAt ?? new Date(Number.NaN), seconds: job.secondsRun });
+  if (stretches.length < 2) return undefined;
+  const parts: RunPart[] = [];
+  for (const { from, to, seconds } of stretches) {
+    if (!from || Number.isNaN(to.getTime()) || from.getTime() > to.getTime()) return undefined;
+    if (Math.abs((to.getTime() - from.getTime()) / 1000 - seconds) > PART_SLACK_SECONDS) return undefined;
+    parts.push({ from: from.toISOString(), to: to.toISOString() });
+  }
+  return parts;
+}
+
 /** A computer's time that was given back: the job failed on our side, so none of it was taken from the person. */
 export const givenBackTime = (event: Pick<LineEvent, 'kind' | 'detail'>): boolean => event.kind === 'computer_time' && isRecord(event.detail) && event.detail.givenBack === true;
 
@@ -139,6 +172,14 @@ export const givenBackTime = (event: Pick<LineEvent, 'kind' | 'detail'>): boolea
 export const givenBackCall = (event: Pick<LineEvent, 'kind' | 'detail'>): boolean => event.kind === 'model_call' && isRecord(event.detail) && event.detail.givenBack === true;
 
 const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
+
+/** How long, in whole minutes (at least one), with the hours said apart from an hour on: 90 minutes is "1 hour 30 minutes", never "2 hours". */
+export function durationWords(seconds: number): string {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return plural(minutes, 'minute', 'minutes');
+  const hours = plural(Math.floor(minutes / 60), 'hour', 'hours');
+  return minutes % 60 === 0 ? hours : `${hours} ${plural(minutes % 60, 'minute', 'minutes')}`;
+}
 
 /**
  * What an Instant use took from the person's credit. The executor's own record of a run carries two figures: the provider's charge to us
@@ -193,12 +234,20 @@ interface Group {
 }
 
 /**
+ * Whether a receipt line is the computer's: its label is "Computer", with its time after a comma when there is one. A Brick's own name is in other
+ * labels and may itself start with "Computer" ("Computer Helper's own thinking").
+ */
+export function isComputerLine(line: Pick<ReceiptLine, 'label'>): boolean {
+  return /^Computer(?:, [\d a-z]+)?$/.test(line.label);
+}
+
+/**
  * The computer's line of a receipt, once it is known what became of a cost that was given back. A cost the books have not yet acknowledged giving back is
  * "Refund pending", never "Nothing": the credit is not back until they say so. One that came back says so and what came back. Any other line is left as it is.
  */
 export function withComputerRefund(lines: readonly ReceiptLine[], refund: { returnedMicros: number; pendingMicros: number }): ReceiptLine[] {
   return lines.map((line) => {
-    if (!line.label.startsWith('Computer') || line.amountMicros !== undefined || line.note !== 'Nothing') return line;
+    if (!isComputerLine(line) || line.amountMicros !== undefined || line.note !== 'Nothing') return line;
     if (refund.pendingMicros > 0) return { label: line.label, note: 'Refund pending' };
     if (refund.returnedMicros > 0) return { label: line.label, note: 'Given back', returnedMicros: refund.returnedMicros };
     return line;
@@ -283,7 +332,7 @@ export function receiptLines(events: readonly LineEvent[], botName: string): Rec
     .map((found): ReceiptLine => {
       let label = found.label;
       if (found.count > 0) label = `${label}, ${plural(found.count, 'use', 'uses')}`;
-      if (found.seconds > 0) label = `${label}, ${found.seconds >= 3600 ? plural(Math.round(found.seconds / 3600), 'hour', 'hours') : plural(Math.max(1, Math.round(found.seconds / 60)), 'minute', 'minutes')}`;
+      if (found.seconds > 0) label = `${label}, ${durationWords(found.seconds)}`;
       if (!found.charged) return found.note ? { label, note: found.note } : { label, note: 'Nothing' };
       // What it took from credit: the known part, and when some use has no price yet, that is said and no total is made up
       if (found.unpriced) return { label, note: 'Price not known yet' };

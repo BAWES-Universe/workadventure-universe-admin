@@ -18,11 +18,13 @@ import {
   receiptLines,
   receiptLink,
   RUN_OPEN_STATES,
+  runParts,
   spentOf,
   stateOfOutcome,
   settlingForRun,
   takenForRun,
   withComputerRefund,
+  isComputerLine,
   type ActionOutcome,
   type ActivityOutcome,
   type LineEvent,
@@ -31,9 +33,11 @@ import {
   type ReceiptLine,
   type ReceiptOutcome,
   type ReceiptState,
+  type RunPart,
 } from '@/lib/task-receipts-values';
-import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, outcomeNote, outcomeTextOf, type NoteFacts } from '@/lib/task-receipt-words';
-import { isOver } from '@/lib/computer-values';
+import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, OUTCOME_WORDS, outcomeNote, outcomeTextOf, pausedNote, type NoteFacts } from '@/lib/task-receipt-words';
+import { pausedWords } from '@/lib/computer-job-steps';
+import { isOver, type PausedWhy } from '@/lib/computer-values';
 import { isUnconfirmedRun } from '@/lib/instant/values';
 
 /**
@@ -77,6 +81,10 @@ export interface ActivityItem {
   /** The label as the reader sees it ("Paid by you"). */
   paidBy: string;
   lines: ReceiptLine[];
+  /** Set while the task's computer job is paused: what paused it. The receipt is what it used so far. */
+  paused?: { why: PausedWhy };
+  /** A finished computer job that ran in more than one part because it was paused: when each part began and ended. */
+  parts?: RunPart[];
 }
 
 export interface ActivityAction {
@@ -758,21 +766,41 @@ async function computerMoneyOf(jobs: readonly { id: string; given: boolean }[]):
   return out;
 }
 
+/** A paused job's receipt so far (steering mock, pictures 25 and D7): headed Paused, with what paused it and that nothing is counted meanwhile. */
+function pausedItem(item: ActivityItem, why: PausedWhy, pausedAt: Date | null, unbooked: boolean): ActivityItem {
+  return {
+    ...item,
+    at: pausedAt?.toISOString() ?? item.at,
+    state: 'done',
+    outcome: 'paused',
+    outcomeText: OUTCOME_WORDS.paused,
+    outcomeNote: pausedNote(pausedWords(why)),
+    spentMicros: unbooked ? null : item.spentMicros,
+    // While a pause's time is not in the books yet, the computer's line would be only the earlier pauses' minutes and amount: neither is said
+    lines: unbooked ? item.lines.map((line) => (isComputerLine(line) ? { label: 'Computer', note: 'Price not known yet' } : line)) : item.lines,
+    paused: { why },
+  };
+}
+
 /**
- * The Activity list of a person: their finished tasks, newest first, at most `ACTIVITY_LISTED`. Tasks that are still running are not
+ * The Activity list of a person: their finished tasks and their paused computer jobs, newest first, at most `ACTIVITY_LISTED`. Tasks that are still running are not
  * listed (their status is in the chat), and neither is one the system is still looking up (an answer did not come back): it is listed
  * as done or refunded once the lookup settles, so nobody reads a state they cannot act on. Reads only; it never starts or changes anything.
  */
 export async function activityFor(personId: string, limit: number = ACTIVITY_LISTED): Promise<ActivityItem[]> {
-  const [rows, jobs] = await Promise.all([
+  const [rows, ended, pausedJobs] = await Promise.all([
     receiptsNewest(personId, limit),
     // A job a rule the person said refused before it ever ran took nothing and did nothing: it is not a task they had, so it is not listed
     prisma.computerJob.findMany({ where: { personId, status: { in: ['done', 'stopped', 'failed'] }, endedAt: { not: null }, OR: [{ endedBy: null }, { endedBy: { not: 'rule' } }, { startedAt: { not: null } }] }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], take: limit }),
+    // A job paused after it ran: its time so far was counted at the pause, so it has a receipt so far. One paused while only waiting in line used nothing and has none
+    prisma.computerJob.findMany({ where: { personId, status: 'queued', queuedFor: 'paused', secondsBilled: { gt: 0 } }, orderBy: [{ pausedAt: 'desc' }, { id: 'desc' }], take: limit }),
   ]);
   const headers = rows.map(headerOfRow);
   // A computer's job with a receipt of its own is that receipt: shown once. One whose receipt is still being looked up (checking) is not
   // listed either, so it does not come back as the job's own line
-  const lookingUp = jobs.length === 0 ? [] : await prisma.taskReceipt.findMany({ where: { personId, state: 'checking', taskKey: { in: jobs.map((job) => job.id) } }, select: { botId: true, taskKey: true } });
+  const lookingUp = ended.length === 0 ? [] : await prisma.taskReceipt.findMany({ where: { personId, state: 'checking', taskKey: { in: ended.map((job) => job.id) } }, select: { botId: true, taskKey: true } });
+  // A paused job is listed even while its task's receipt is still open: the person can act on it
+  const jobs = [...ended, ...pausedJobs];
   const kept = new Set([...rows, ...lookingUp].map((row) => `${row.botId}:${row.taskKey}`));
   const youPay = (id: string): Payer => ({ kind: 'person', personId: id, name: null });
   const computerHeaders: Header[] = jobs
@@ -780,7 +808,7 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
     .map((job) => ({
       id: jobActivityIdOf(job.id),
       title: job.title,
-      at: job.endedAt ?? job.createdAt,
+      at: job.endedAt ?? job.pausedAt ?? job.createdAt,
       // Filled in below from what the books say it took
       state: 'done' as ReceiptState,
       category: 'computer' as ReceiptCategory,
@@ -808,9 +836,11 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
   // while its job is not among the newest jobs
   const listedJobIds = new Set(jobs.map((job) => job.id));
   const receiptJobKeys = rows.map((row) => row.taskKey).filter((key) => !listedJobIds.has(key));
-  const behindReceipts = receiptJobKeys.length === 0 ? [] : await prisma.computerJob.findMany({ where: { personId, id: { in: receiptJobKeys } }, select: { id: true, botId: true, status: true, endedBy: true, startedAt: true } });
+  const behindReceipts = receiptJobKeys.length === 0 ? [] : await prisma.computerJob.findMany({ where: { personId, id: { in: receiptJobKeys } }, select: { id: true, botId: true, status: true, endedBy: true, startedAt: true, endedAt: true, pausedAt: true, pausedWhy: true, queuedFor: true, pauses: true, secondsRun: true, secondsBilled: true, pricedUntil: true, countedFrom: true } });
   const jobRows = new Map([...jobs, ...behindReceipts].map((job) => [`${job.botId}:${job.id}`, job]));
   const failedJobs = new Set([...jobRows.values()].filter((job) => givenBackJob(job.status, job.endedBy)).map((job) => `${job.botId}:${job.id}`));
+  const pausedIds = [...jobRows.values()].filter((job) => job.pauses > 0).map((job) => job.id);
+  const pauseRows = pausedIds.length === 0 ? [] : await prisma.computerJobPause.findMany({ where: { jobId: { in: pausedIds } }, orderBy: [{ jobId: 'asc' }, { n: 'asc' }], select: { jobId: true, why: true, countedFrom: true, at: true, pricedUntil: true, seconds: true, bookedAt: true } });
   const computerMoney = await computerMoneyOf([...jobRows.values()].map((job) => ({ id: job.id, given: givenBackJob(job.status, job.endedBy) })));
   // Runs of these tasks whose credit is on hold or was given back and that were let go unconfirmed, or did not work (nobody could confirm them, or later evidence said they failed): said as
   // a hold being released, or released, not as a charge or as "nothing taken", until the books acknowledge the release. A run let go unconfirmed (its own reason is `unclear`) keeps that
@@ -848,7 +878,15 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
     // A job still going has not come out yet; one that never started did nothing
     const over = jobRow !== null && isOver(jobRow.status) && jobRow.startedAt !== null;
     const job: Header['job'] = !over ? null : givenBackJob(jobRow.status, jobRow.endedBy) ? 'returned' : jobRow.status === 'failed' ? 'failed' : jobRow.status === 'stopped' ? 'stopped' : 'worked';
-    return itemOf({ ...header, state, job, stoppedBy: jobRow?.status === 'stopped' ? jobRow.endedBy ?? null : null, refund: job === 'returned' ? { returnedMicros: money?.returnedMicros ?? 0, pendingMicros: money?.pendingMicros ?? 0 } : { returnedMicros: 0, pendingMicros: 0 }, deciding: job === 'failed' ? money?.deciding ?? null : null, unreachable: job === 'returned' && money?.unreachable === true, reached: job === 'returned' && money?.reached === true, heldRuns: new Set(header.actions.filter((action) => held.has(action.run)).map((action) => action.run)), releasedRuns: new Map(header.actions.filter((action) => released.has(action.run)).map((action) => [action.run, released.get(action.run) as number] as const)), letGoRuns: new Set(header.actions.filter((action) => letGo.has(action.run)).map((action) => action.run)) }, forHeader, names.get(header.botId) ?? 'Brick', personId);
+    const item = itemOf({ ...header, state, job, stoppedBy: jobRow?.status === 'stopped' ? jobRow.endedBy ?? null : null, refund: job === 'returned' ? { returnedMicros: money?.returnedMicros ?? 0, pendingMicros: money?.pendingMicros ?? 0 } : { returnedMicros: 0, pendingMicros: 0 }, deciding: job === 'failed' ? money?.deciding ?? null : null, unreachable: job === 'returned' && money?.unreachable === true, reached: job === 'returned' && money?.reached === true, heldRuns: new Set(header.actions.filter((action) => held.has(action.run)).map((action) => action.run)), releasedRuns: new Map(header.actions.filter((action) => released.has(action.run)).map((action) => [action.run, released.get(action.run) as number] as const)), letGoRuns: new Set(header.actions.filter((action) => letGo.has(action.run)).map((action) => action.run)) }, forHeader, names.get(header.botId) ?? 'Brick', personId);
+    if (!jobRow) return item;
+    const pauses = pauseRows.filter((pause) => pause.jobId === jobRow.id);
+    if (jobRow.status === 'queued' && jobRow.queuedFor === 'paused' && jobRow.secondsBilled > 0) {
+      // A pause whose time is not written to the books yet would make the amount too small: no amount is said until it is
+      return pausedItem(item, (jobRow.pausedWhy ?? 'person') as PausedWhy, jobRow.pausedAt, pauses.some((pause) => pause.seconds > 0 && !pause.bookedAt));
+    }
+    const parts = isOver(jobRow.status) ? runParts(jobRow, pauses) : undefined;
+    return parts ? { ...item, parts } : item;
   });
   return items.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : -1)).slice(0, limit);
 }
