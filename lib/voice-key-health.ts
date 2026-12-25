@@ -5,6 +5,7 @@ import { startOfMonth } from '@/lib/ai-keys';
 import { decryptApiKey } from '@/lib/encryption';
 import { checkVoiceKeyWithCompany } from '@/lib/voice-key-check';
 import { isOwnSpeechAdapter, loadOwnSpeechServer } from '@/lib/voice-own-server';
+import { voiceKeyVersion } from '@/lib/voice-key-version';
 import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, REFUSED_IN_A_ROW_TO_DOWN, judgeFailedReply, type DownReason, type ReplyVerdict } from '@/lib/ai-key-health';
 
 /**
@@ -21,7 +22,7 @@ import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, REFUSED_IN_A_ROW_TO_DOWN, judgeFail
 export type { DownReason };
 
 /** What the bot server saw when it used a key: it worked (with the bot it spoke for, when it says), or it failed with the HTTP status the provider answered (none: a dropped connection or a timeout). */
-export type VoiceCallOutcome = { ok: true; botId?: string } | { ok: false; status?: number; rejected?: boolean };
+export type VoiceCallOutcome = ({ ok: true; botId?: string } | { ok: false; status?: number; rejected?: boolean }) & { keyVersion?: string };
 
 export interface VoiceKeyHealth {
   status: 'working' | 'down';
@@ -142,8 +143,10 @@ export async function reportVoiceKeyCall(
 ): Promise<VoiceKeyHealth | null> {
   const key = await prisma.voiceProvider.findFirst({ where: personal(id), select: { id: true, downSince: true, downReason: true, downPart: true, adapter: true, apiKeyEncrypted: true, endpoint: true, region: true } });
   if (!key) return null;
+  if (outcome.ok && part === 'speech' && outcome.botId) await countVoiceReply(id, outcome.botId, now);
+  // A call made before the key or its address was edited says nothing about the key as it is now
+  if (outcome.keyVersion !== undefined && outcome.keyVersion !== voiceKeyVersion(key)) return healthOf(key);
   if (outcome.ok) {
-    if (part === 'speech' && outcome.botId) await countVoiceReply(id, outcome.botId, now);
     // What follows is written on the key as it was read: one edited since keeps its own state and runs
     const asRead = { adapter: key.adapter, apiKeyEncrypted: key.apiKeyEncrypted, endpoint: key.endpoint, region: key.region };
     if (key.downSince) {

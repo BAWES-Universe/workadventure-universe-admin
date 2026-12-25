@@ -11,6 +11,7 @@ import { effectiveBotVoice } from '@/lib/bot-voice';
 import { prisma } from '@/lib/db';
 import { startOfMonth } from '@/lib/ai-keys';
 import { claimVoiceKeyTry, reportVoiceKeyCall } from '@/lib/voice-key-health';
+import { voiceKeyVersion } from '@/lib/voice-key-version';
 import { REFUSED_IN_A_ROW_TO_DOWN } from '@/lib/ai-key-health';
 import { voiceProviderTable, type ProviderRow } from '../helpers/voice-provider-rows';
 
@@ -200,6 +201,15 @@ describe('what the bot server reports', () => {
       jest.spyOn(table, 'findUnique').mockRejectedValue(new Error('db went away'));
       await expect(reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1))).resolves.toMatchObject({ status: 'working' });
       expect(rows[0].refusedSpeech).toBe(1);
+    });
+
+    it('counts nothing for a call made before the key was edited: the version served with it no longer matches', async () => {
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403, keyVersion: 'before-the-edit' }, at(1));
+      expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 0 });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 401, keyVersion: 'before-the-edit' }, at(1));
+      expect(rows[0].downSince).toBeNull();
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 401, keyVersion: voiceKeyVersion(rows[0] as never) }, at(2));
+      expect(rows[0].downSince).toEqual(at(2));
     });
 
     it('leaves a key Working that went Down and came back while its company was asked', async () => {

@@ -10,9 +10,10 @@ export const runtime = 'nodejs';
 
 const part = z.enum(['recognition', 'speech']);
 const botId = z.string().trim().min(1).max(100);
+const keyVersion = z.string().min(1).max(64);
 const outcomeSchema = z.union([
-  z.object({ part, ok: z.literal(true), botId: botId.optional() }).strict(),
-  z.object({ part, ok: z.literal(false), status: z.number().int().min(100).max(599).optional(), rejected: z.boolean().optional(), botId: botId.optional() }).strict(),
+  z.object({ part, ok: z.literal(true), botId: botId.optional(), keyVersion: keyVersion.optional() }).strict(),
+  z.object({ part, ok: z.literal(false), status: z.number().int().min(100).max(599).optional(), rejected: z.boolean().optional(), botId: botId.optional(), keyVersion: keyVersion.optional() }).strict(),
 ]);
 
 /** Whether the named bot speaks with this key now, the rule the key is served by. No bot named, or one that isn't there, does not. */
@@ -38,6 +39,7 @@ async function speaksWith(botId: string | undefined, providerId: string): Promis
  *
  * `botId` (optional, on a call that worked) names the bot it was for: a speaking call that worked and names a bot is one voice reply
  * counted for that key, bot and month ("This month" on the AI keys page). A report without it works as before and counts nothing.
+ * `keyVersion` (optional) is the one served with the credentials: a call made before the key or its address was edited counts for nothing.
  * The bot server names the bot on a failed call too. A 402 or 403 has the company asked about the key only when that bot speaks with it now.
  *
  * Auth: service token only.
@@ -46,7 +48,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   try {
     requireServiceToken(request);
     const parsed = outcomeSchema.safeParse(await request.json().catch(() => null));
-    if (!parsed.success) return NextResponse.json({ error: 'Send { part, ok: true, botId? } or { part, ok: false, status?, rejected?, botId? }' }, { status: 400 });
+    if (!parsed.success) return NextResponse.json({ error: 'Send { part, ok: true, botId?, keyVersion? } or { part, ok: false, status?, rejected?, botId?, keyVersion? }' }, { status: 400 });
     const { id } = await params;
     const health = await reportVoiceKeyCall(id, parsed.data.part, parsed.data, new Date(), () => speaksWith(parsed.data.botId, id));
     if (!health) return NextResponse.json({ error: 'Provider not found' }, { status: 404 });
