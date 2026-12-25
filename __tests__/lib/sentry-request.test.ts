@@ -174,9 +174,23 @@ describe('addresses and long texts', () => {
   });
 
   it("keeps the module name of a package's frame, which Sentry groups errors by", () => {
-    const frames = [{ module: '@prisma.client.runtime:library' }, { module: 'srv.sara@example.test:index' }];
+    const frames = [
+      { filename: '/app/node_modules/@prisma/client/runtime/library.js', module: '@prisma.client.runtime:library' },
+      { filename: '/app/node_modules/@sentry/node/build/x.mjs', module: '@sentry.node.build:x' },
+      { filename: '/app/srv/index.ts', module: 'srv.sara@example.test:index.ts' },
+    ];
     const event = cleanSentryRequest({ exception: { values: [{ stacktrace: { frames } }] } });
-    expect(event.exception.values[0].stacktrace.frames).toEqual([{ module: '@prisma.client.runtime:library' }, { module: '[email]:index' }]);
+    const modules = event.exception.values[0].stacktrace.frames.map((frame) => frame.module);
+    expect(modules).toEqual(['@prisma.client.runtime:library', '@sentry.node.build:x', '[email]:index.ts']);
+  });
+
+  it.each([
+    ['@sara_example.test:chat.test', '[chat id]'],
+    ['https://user:secret@host.example.test/x', 'https://host.example.test/x'],
+  ])("cleans a module that does not name the frame's file: %s", (module, sent) => {
+    const frames = [{ filename: '/app/srv/index.js', module }];
+    const event = cleanSentryRequest({ exception: { values: [{ stacktrace: { frames } }] } });
+    expect(event.exception.values[0].stacktrace.frames[0].module).toBe(sent);
   });
 
   it("takes a token out of the trace's name in the envelope", () => {

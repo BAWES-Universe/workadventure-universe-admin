@@ -135,6 +135,16 @@ function keptHeaders(headers: object): Record<string, unknown> {
   );
 }
 
+// The SDK writes a package's file as @prisma.client.runtime:library (its folders with dots, then the file's name), which
+// reads like a chat id, and Sentry groups errors by it. Only a name that ends in the frame's own file is read that way
+function namesTheFile(module: string, filename: unknown): boolean {
+  const colon = module.lastIndexOf(':');
+  if (colon < 0 || typeof filename !== 'string') return false;
+  const file = filename.slice(Math.max(filename.lastIndexOf('/'), filename.lastIndexOf('\\')) + 1);
+  const name = module.slice(colon + 1);
+  return name === file || name === file.replace(/\.[cm]?js$/, '');
+}
+
 // In a stack frame a ? is code, not a query: only who a person is, and a name and password in an address, are taken out
 function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<object>, inStack = false): void {
   if (seen.has(holder)) return;
@@ -147,9 +157,8 @@ function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<obj
       // A log's message can be a String object. Only a changed text is written back
       const text = String(value);
       let cleaned: string;
-      if (inStack && key === 'module') {
-        // The SDK writes a package's file as @prisma.client:library, which looks like a chat id, and Sentry groups errors by it
-        cleaned = text.split(':').map(withoutPeople).join(':');
+      if (inStack && key === 'module' && namesTheFile(text, holder.filename)) {
+        cleaned = text.replace(SIGN_IN, '//').split(':').map(withoutPeople).join(':');
       } else if (inStack) {
         cleaned = withoutPeople(text.replace(SIGN_IN, '//'));
       } else {
