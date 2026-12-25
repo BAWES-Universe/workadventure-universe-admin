@@ -141,7 +141,7 @@ export async function botAiOptions(input: {
       const list = await keyModels(key).catch(() => ({ ok: false as const, message: 'Its models could not be loaded. Try again.' }));
       if (!list.ok) return { lend, models: null, problem: list.message };
       // A model its provider refused is not offered: only the Brick's own pick stays in the list, so it can be seen and changed
-      return { lend, models: allowedModels(list.models, lend).filter((id) => !isRefusedModel(key.settings, id) || id === bot?.aiModel).map((id) => ({ id, ...modelFactsOf(key, id), ...(isRefusedModel(key.settings, id) ? { notWorking: true } : {}) })).filter(canCallTools), problem: null };
+      return { lend, models: allowedModels(list.models, lend).filter((id) => !isRefusedModel(key.settings, id) || (key.providerId === bot?.aiProviderRef && id === bot?.aiModel)).map((id) => ({ id, ...modelFactsOf(key, id), ...(isRefusedModel(key.settings, id) ? { notWorking: true } : {}) })).filter(canCallTools), problem: null };
     }),
   );
   const currentLend = current ? lendModels(current.lends[0]?.models) : null;

@@ -136,8 +136,9 @@ async function rememberFacts(key: KeyForModels, facts: ModelFactsById, modelCoun
     const settings = { ...(isRecord(row.settings) ? row.settings : {}), modelFacts: slim, modelCount };
     // Written only over the settings just read: a model marked meanwhile is never lost
     const unchanged = { equals: (row.settings ?? Prisma.DbNull) as Prisma.InputJsonValue };
-    await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: row.model, settings: unchanged }, data: { settings } });
-    key.settings = settings;
+    const written = await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: row.model, settings: unchanged }, data: { settings } });
+    // Something else was saved in between (a model marked, say): the caller goes by what the row says now
+    key.settings = written.count > 0 ? settings : ((await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } }))?.settings ?? key.settings);
   } catch (error) {
     console.error('[AiKeys] Could not keep the model facts:', error instanceof Error ? error.message : 'unknown');
   }

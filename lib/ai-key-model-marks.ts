@@ -24,8 +24,8 @@ export const modelNoticePrefix = (providerId: string, model?: string) => `model:
  * Changes the refused models of the key as it was read (one edited since is left alone), with its row held, so changes landing
  * together keep each other's. `change` returns null to write nothing. True when written.
  */
-async function changeMarks(key: MarkedKey, change: (marks: Record<string, string>, settings: Record<string, unknown>) => Record<string, string> | null): Promise<boolean> {
-  const where = { providerId: key.providerId, ownerId: { not: null }, ...keyConfigWhere(key) };
+async function changeMarks(key: MarkedKey, change: (marks: Record<string, string>, settings: Record<string, unknown>) => Record<string, string> | null, only: Prisma.BotsAiProviderWhereInput = {}): Promise<boolean> {
+  const where = { providerId: key.providerId, ownerId: { not: null }, ...keyConfigWhere(key), ...only };
   return await prisma.$transaction(async (tx) => {
     // A write that changes nothing takes the key's row until the transaction ends
     const held = await tx.botsAiProvider.updateMany({ where, data: { refusedInARow: { increment: 0 } } });
@@ -49,9 +49,10 @@ export async function markModels(
   key: MarkedKey,
   { refused = [], answered = [], unpaid = [] }: { refused?: string[]; answered?: string[]; unpaid?: string[] },
   /** `seen`: the marks as they were when the models were asked. An answer takes off only the mark that was there then, never a later one. */
-  { quiet = false, onReplies = false, seen }: { quiet?: boolean; onReplies?: boolean; seen?: Record<string, string> } = {},
-): Promise<void> {
-  if (refused.length === 0 && answered.length === 0) return;
+  /** `only`: what the key's row must still say for anything to be written, looked at with the row held. */
+  { quiet = false, onReplies = false, seen, only }: { quiet?: boolean; onReplies?: boolean; seen?: Record<string, string>; only?: Prisma.BotsAiProviderWhereInput } = {},
+): Promise<boolean> {
+  if (refused.length === 0 && answered.length === 0) return false;
   // Kept under the id the provider is asked with, whichever name the caller holds
   const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
   const ids = (models: string[]) => (kind ? models.map((model) => cleanModelId(model, kind)) : models);
@@ -76,8 +77,9 @@ export async function markModels(
     for (const model of back) delete next[model];
     for (const model of refused) next[model] = now;
     return next;
-  });
+  }, only);
   if (written && key.ownerId) await tellOwner(key.ownerId, key, quiet ? [] : added, cleared, now, unpaid);
+  return written;
 }
 
 /** How often each model was marked for failing real replies, with none working since: { model: times }. */
@@ -105,11 +107,21 @@ export async function forgetTripped(key: MarkedKey, model: string): Promise<void
   if (written && key.ownerId) await tellOwner(key.ownerId, key, [], [id], new Date().toISOString());
 }
 
-/** A mark made quietly, for a move that then did not happen: its owner is told after all, if it still stands. */
+/**
+ * A mark that stands with no notice open gets one: one made quietly for a move that then did not happen, or one whose notice
+ * was cleared by a change that did not take the mark off.
+ */
 export async function tellStillMarked(key: MarkedKey, model: string): Promise<void> {
   const id = askedId(key, model);
   const stamp = await markedSince(key, id);
-  if (stamp !== null && key.ownerId) await tellOwner(key.ownerId, key, [id], [], stamp);
+  if (stamp === null || !key.ownerId) return;
+  try {
+    const open = await prisma.userNotice.findFirst({ where: { userId: key.ownerId, kind: NOTICE_KIND, dedupeKey: { startsWith: modelNoticePrefix(key.providerId, id) }, dismissedAt: null }, select: { id: true } });
+    // Under a key of its own: a notice for this mark may have been written and cleared already
+    if (!open) await tellOwner(key.ownerId, key, [id], [], `${stamp}:again`);
+  } catch (error) {
+    console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
+  }
 }
 
 /** A notice that can't be written or cleared changes nothing about what is served. */

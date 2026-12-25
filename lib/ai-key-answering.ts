@@ -30,6 +30,8 @@ export async function firstAnswering(
   facts: ModelFactsById = {},
   /** How one model is asked, when it isn't the plain probe of `target`. */
   ask: (model: string) => Promise<ChatResult> = (model) => probeChat({ ...target, model }),
+  /** Already marked Not working. */
+  marked: (model: string) => boolean = () => false,
 ): Promise<Answering> {
   const first = suggested && models.includes(suggested) ? [suggested] : [];
   const rest = models.filter((id) => !first.includes(id));
@@ -40,6 +42,8 @@ export async function firstAnswering(
   let perModel: { message: string; reason: ProbeFailure } | null = null;
   // A busy or failing Responses route of one model (the chat route had answered the redirect): that model is skipped, and if none answers the search ends on it, so nothing is decided about the key
   let momentary: { message: string; reason: ProbeFailure } | null = null;
+  // The same from a marked model holds nothing up: it is the answer only when nothing else was said
+  let held: { message: string; reason: ProbeFailure; status?: number } | null = null;
   for (const model of ordered.slice(0, ANSWER_TRIES)) {
     let answer = asked.get(model);
     if (!answer) {
@@ -51,6 +55,10 @@ export async function firstAnswering(
     // Asked with a tool, as a bot asks: a refusal can be about the tool, so the model is never taken on its say
     if (chat.reason === 'request' && !target.withTool) {
       refusedRequest ??= model;
+      continue;
+    }
+    if ((chat.reason === 'busy' || chat.reason === 'unreachable') && marked(model)) {
+      held ??= chat;
       continue;
     }
     // A model that went says less than any other failure: "gone" is only the answer when every model asked said so
@@ -71,7 +79,7 @@ export async function firstAnswering(
     if (chat.reason !== 'gone' && chat.reason !== 'other' && chat.reason !== 'credit' && chat.reason !== 'request') return { ok: false, message: chat.message, reason: chat.reason };
   }
   if (refusedRequest && !credit) return { ok: true, model: refusedRequest };
-  const why = momentary ?? credit ?? perModel ?? last ?? { message: 'No model answered.', reason: 'other' as const };
+  const why = momentary ?? credit ?? perModel ?? last ?? held ?? { message: 'No model answered.', reason: 'other' as const };
   const status = 'status' in why ? (why as { status?: number }).status : undefined;
   return { ok: false, message: why.message, reason: why.reason, ...(status === undefined ? {} : { status }), ...(why === momentary ? { momentary: true as const } : {}) };
 }
@@ -115,7 +123,7 @@ export async function answeringBeforeDown(
   let hint = candidates.length > 0 ? suggested : undefined;
   let round = candidates.length > 0 ? candidates : inUse.slice(0, ANSWER_TRIES);
   while (round.length > 0) {
-    const next = await firstAnswering(target, round, hint, asked, facts, ask);
+    const next = await firstAnswering(target, round, hint, asked, facts, ask, marked);
     if (next.ok) return next;
     if (next.momentary) unsure ??= next;
     // A refused key speaks for itself; busy or no answer ends the search without undoing what is unsure

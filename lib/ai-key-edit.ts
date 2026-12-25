@@ -4,10 +4,10 @@ import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, type ModelFactsById } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
-import { modelNoticePrefix } from '@/lib/ai-key-model-marks';
+import { modelNoticePrefix, tellStillMarked } from '@/lib/ai-key-model-marks';
 import { clearNotices } from '@/lib/notices';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
-import { canCallTools, forgetKeyModels, isRefusedModel, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
+import { canCallTools, forgetKeyModels, isRefusedModel, keyModels, lendModels, noToolsWords, slimFacts, toolModels, refusedModels } from '@/lib/ai-key-model-list';
 
 /**
  * Changing where a saved key points, or which model it uses (#374). The row stays the same row, so its lends and the
@@ -243,6 +243,11 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   // Where a mark went, its notice goes too
   try {
     await clearNotices(ownerId, 'ai-key-down', newAddress ? modelNoticePrefix(id) : modelNoticePrefix(id, model));
+    // A model refused again since this change was saved keeps its notice
+    const row = await prisma.botsAiProvider.findUnique({ where: { providerId: id }, select: { providerId: true, name: true, ownerId: true, endpoint: true, apiKeyEncrypted: true, settings: true } });
+    for (const marked of row ? Object.keys(refusedModels(row.settings)) : []) {
+      if (newAddress || marked === model) await tellStillMarked(row!, marked);
+    }
   } catch (error) {
     console.error('[AiKeys] Could not clear the model notices:', error instanceof Error ? error.message : 'unknown');
   }

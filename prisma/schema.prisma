@@ -3691,7 +3691,7 @@ model VoiceProvider {
   // Health of a person's key (#749). downSince is set while the key is Down (null = Working); downReason is why ("credit",
   // "rejected", "errors", "model", "stopped"). failedRecognition and failedSpeech count the calls of each job that failed in a row (a call that works for one job
   // does not clear the other's); two mark the key Down, and downPart says which job ("recognition", "speech"; null when the
-  // provider turned the whole key away, "both" when each job failed by itself). A Down key is
+  // provider turned the whole key away, or each job failed by itself: see downEachSince). A Down key is
   // tried again at most every 5 minutes: healthCheckedAt is when it last was. Server providers have none of this.
   downSince          DateTime? @map("down_since")
   downReason         String?  @map("down_reason") @db.VarChar(20)
@@ -3704,6 +3704,8 @@ model VoiceProvider {
   // When each job was last refused: a run whose last refusal is a day old is over
   refusedRecognitionAt DateTime? @map("refused_recognition_at")
   refusedSpeechAt      DateTime? @map("refused_speech_at")
+  // Each job failed by itself (downPart is null then, as for a key turned away whole): the downSince of that outage
+  downEachSince        DateTime? @map("down_each_since")
   // Names the check a refused call has out with the company. A call that works, or a change of state, clears it, so that check's answer no longer counts
   checkClaim         String?   @map("check_claim")
   healthCheckedAt    DateTime? @map("health_checked_at")

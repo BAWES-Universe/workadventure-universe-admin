@@ -301,7 +301,9 @@ export async function checkKey(key: KeyRow, options: { askChat?: boolean; sent?:
   const result = await checkKeyAndModel(key, options, seen);
   // An account with no credit for the check model either is out of credit: that is the key's, not the first model's
   const account = !result.ok && !('busy' in result) && result.reason === 'credit';
-  if (!seen.refused || account) return result;
+  // ...and while that is still open (busy, no answer), "no credit" is not yet said of the one model either
+  const undecided = !result.ok && 'busy' in result && !!seen.unpaid;
+  if (!seen.refused || account || undecided) return result;
   return { ...result, refused: [...(result.refused ?? []), seen.refused], ...(seen.unpaid ? { unpaid: [...(result.unpaid ?? []), seen.refused] } : {}) };
 }
 
@@ -637,8 +639,8 @@ async function countRefusedReply(key: KeyRow, run: string | null): Promise<numbe
  * One more failed reply on this model in the key's run; how many of the run were on it now. A run mixes the key's models, and
  * only a model's own count speaks for it. `first`: the run has just started, so what the last one left is dropped.
  */
-async function countOnModel(providerId: string, model: string, first: boolean): Promise<number> {
-  const rows = await prisma.$queryRaw<{ n: number | null }[]>`
+async function countOnModel(tx: Pick<Prisma.TransactionClient, '$queryRaw'>, providerId: string, model: string, first: boolean): Promise<number> {
+  const rows = await tx.$queryRaw<{ n: number | null }[]>`
     UPDATE "bots_ai_providers"
     SET "settings" = jsonb_set(COALESCE("settings", '{}')::jsonb, '{failedOn}',
       (CASE WHEN ${first} THEN '{}'::jsonb ELSE COALESCE("settings"::jsonb -> 'failedOn', '{}'::jsonb) END)
@@ -790,14 +792,18 @@ export async function recordReply(
     }
   }
   // The key can be revoked between the read above and this count: then there is nothing left to count and the report is done
-  const bumped = await prisma.botsAiProvider
-    .update({ where: { providerId }, data: { failedReplies: { increment: 1 } }, select: { failedReplies: true } })
+  // The key's count and the model's move together: the first write holds the row until the second is in
+  const bumped = await prisma
+    .$transaction(async (tx) => {
+      const { failedReplies } = await tx.botsAiProvider.update({ where: { providerId }, data: { failedReplies: { increment: 1 } }, select: { failedReplies: true } });
+      return { failedReplies, onSent: sent ? await countOnModel(tx, providerId, sent, failedReplies === 1) : 0 };
+    })
     .catch((error: unknown) => {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') return null;
       throw error;
     });
   if (!bumped) return;
-  const onSent = sent ? await countOnModel(providerId, sent, bumped.failedReplies === 1) : 0;
+  const { onSent } = bumped;
   if (bumped.failedReplies < FAILED_REPLIES_TO_DOWN) return;
   if (sent && (!botId || (await mayRunOn(key, botId)))) {
     // A model that answers when asked is not condemned on two failures (one may have been another model's): only on a long run
@@ -853,7 +859,12 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
   const address = key.endpoint ?? undefined;
   const failing = cleanModelId(sent, info.kind);
   const models = await probeModels({ kind: info.kind, address, apiKey });
-  if (!models.ok && !models.noList) return 'key';
+  // Busy or a server error says nothing about the key. A run of failed replies is different: a provider that stopped answering is Down
+  const noWord = (reason: ProbeFailure) => run !== 'failedReplies' && (reason === 'busy' || reason === 'unreachable');
+  // A list that can't be had just now is no word on a run of refusals either
+  if (!models.ok && !models.noList) return run === 'refusedInARow' && noWord(models.reason) ? 'unsure' : 'key';
+  // The run these failures belong to, as it is before anything is waited for
+  const seen = run ? await prisma.botsAiProvider.findFirst({ where: { providerId: key.providerId }, select: { failedReplies: true, refusedInARow: true, checkClaim: true } }) : null;
   const listed = models.ok ? models.models.filter((model) => model !== failing && models.facts?.[model]?.tools !== false && !isRefusedModel(key.settings, model)) : [];
   // The models bots are on count too, listed or not, and marked ones before the key is judged
   const used = (await botModels(key, info.kind)).filter((model) => model !== failing);
@@ -861,19 +872,18 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
   if (others.length === 0 && used.length === 0) return 'key';
   if (!trustReplies) {
     const own = await probeChat({ kind: info.kind, address, apiKey, model: failing, withTool: true });
-    if (own.ok || own.reason === 'request' || (credit && own.reason !== 'credit')) return 'answers';
+    if (own.ok || own.reason === 'request') return 'answers';
+    if (credit && own.reason !== 'credit') return noWord(own.reason) ? 'unsure' : 'answers';
   }
   const check = key.model ? cleanModelId(key.model, info.kind) : null;
   const found = await answeringBeforeDown({ kind: info.kind, address, apiKey, withTool: true }, others, used, check && others.includes(check) ? check : info.suggestedModel, models.ok ? models.facts : {}, undefined, (model) => isRefusedModel(key.settings, model));
-  // Busy or a server error says nothing about the key. A run of failed replies is different: a provider that stopped answering is Down
-  if (!found.ok) return run !== 'failedReplies' && (found.reason === 'busy' || found.reason === 'unreachable') ? 'unsure' : 'key';
-  if (run) {
-    const now = await prisma.botsAiProvider.findFirst({ where: { providerId: key.providerId }, select: { failedReplies: true, refusedInARow: true } });
-    // A reply worked while this was asked: nothing is marked on older word
-    if (now && now[run] === 0) return 'answers';
-  }
+  if (!found.ok) return noWord(found.reason) ? 'unsure' : 'key';
   // Marked on the word of real replies, with the tiny test not asked: it is remembered, as that test may well pass
-  await markModels(key, { refused: [failing], ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}), ...(credit ? { unpaid: [failing] } : {}) }, { onReplies: trustReplies && run === 'failedReplies', seen: refusedModels(key.settings) });
+  // A reply worked while this was asked: nothing is marked on older word. Looked at in the same step as the mark is written, and
+  // only for the run that was seen (a new one started since has not reached its count, or carries another name)
+  const stillTheRun = run && seen ? { [run]: { gte: Math.max(1, seen[run]) }, ...(run === 'refusedInARow' && seen.checkClaim ? { checkClaim: seen.checkClaim } : {}) } : {};
+  const marked = await markModels(key, { refused: [failing], ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}), ...(credit ? { unpaid: [failing] } : {}) }, { onReplies: trustReplies && run === 'failedReplies', seen: refusedModels(key.settings), only: stillTheRun });
+  if (!marked) return 'answers';
   await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, downSince: null, ...keyConfigWhere(key) }, data: { failedReplies: 0, refusedInARow: 0 } });
   return 'alone';
 }

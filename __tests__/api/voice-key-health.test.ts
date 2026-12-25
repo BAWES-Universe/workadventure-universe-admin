@@ -47,6 +47,7 @@ const row = (changes: ProviderRow = {}): ProviderRow => ({
   downSince: null,
   downReason: null,
   downPart: null,
+  downEachSince: null,
   failedRecognition: 0,
   failedSpeech: 0,
   refusedRecognition: 0,
@@ -282,12 +283,30 @@ describe('what the bot server reports', () => {
       for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(n));
       expect(rows[0]).toMatchObject({ downPart: 'recognition', refusedSpeech: REFUSED_IN_A_ROW_TO_DOWN - 1 });
       await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(8));
-      expect(rows[0]).toMatchObject({ downSince: at(0), downPart: 'both', downReason: 'credit' });
+      expect(rows[0]).toMatchObject({ downSince: at(0), downPart: null, downEachSince: at(0), downReason: 'credit' });
       // One job works again: the key stays Down for the other, until that one works too
       await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(9));
       expect(rows[0]).toMatchObject({ downSince: at(0), downPart: 'recognition' });
       await reportVoiceKeyCall('k1', 'recognition', { ok: true }, at(15));
       expect(rows[0]).toMatchObject({ downSince: null, downPart: null });
+    });
+
+    it('brings a key Down for both back when both jobs report working at once', async () => {
+      rows[0] = row({ recognition: true, downSince: THEN, downReason: 'errors', downPart: null, downEachSince: THEN });
+      await Promise.all([reportVoiceKeyCall('k1', 'recognition', { ok: true }, at(1)), reportVoiceKeyCall('k1', 'speech', { ok: true }, at(1))]);
+      expect(rows[0]).toMatchObject({ downSince: null, downPart: null, downEachSince: null });
+    });
+
+    it('reads an outage an older Orbit started as the whole key, whatever was kept from before', async () => {
+      rows[0] = row({ recognition: true, downSince: at(3), downReason: 'rejected', downPart: null, downEachSince: THEN });
+      await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(9));
+      expect(rows[0]).toMatchObject({ downSince: null });
+    });
+
+    it('leaves the other job’s refusals when one job goes Down', async () => {
+      rows[0] = row({ recognition: true, refusedSpeech: REFUSED_IN_A_ROW_TO_DOWN - 1 });
+      await reportVoiceKeyCall('k1', 'recognition', { ok: false, status: 404 }, at(1));
+      expect(rows[0]).toMatchObject({ downPart: 'recognition', refusedSpeech: REFUSED_IN_A_ROW_TO_DOWN - 1 });
     });
 
     it('ends a turned away key’s outage on either job', async () => {
@@ -301,7 +320,7 @@ describe('what the bot server reports', () => {
       await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 503 }, at(1));
       expect(rows[0]).toMatchObject({ downPart: 'recognition', failedSpeech: 1 });
       await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 503 }, at(2));
-      expect(rows[0]).toMatchObject({ downSince: at(0), downPart: 'both', downReason: 'errors' });
+      expect(rows[0]).toMatchObject({ downSince: at(0), downPart: null, downEachSince: at(0), downReason: 'errors' });
     });
 
     it('starts a served job’s refusals again after a quiet day, however often the other job is tried', async () => {
@@ -401,7 +420,7 @@ describe('what the bot server reports', () => {
     await call({ ok: false, status: 404 }, 'recognition');
     rows[0].downPart = 'speech';
     await call({ ok: false, status: 404 }, 'recognition');
-    expect(rows[0]).toMatchObject({ downPart: 'both', downReason: 'model' });
+    expect(rows[0]).toMatchObject({ downPart: null, downReason: 'model' });
   });
 
   it('counts a refused call once: a check that fails after it is not an error to the reporter', async () => {

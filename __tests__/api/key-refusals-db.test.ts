@@ -24,6 +24,7 @@ import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { askModelNow, askRefusedModelsIfDue, markModels, modelNoticePrefix } from '@/lib/ai-key-model-marks';
 import { editSavedKey } from '@/lib/ai-key-edit';
+import { reportVoiceKeyCall } from '@/lib/voice-key-health';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -1038,5 +1039,48 @@ run('a key\'s refused replies, in a real database', () => {
     }
     clock.mockRestore();
     expect(seen.size).toBe(51);
+  });
+
+  it('a busy model list leaves a run of refusals for credit undecided', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], () => broke);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 4 } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: false, reason: 'busy', message: 'busy' });
+    (probeChat as jest.Mock).mockResolvedValue(busy);
+    await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+    expect(await key.read()).toMatchObject({ downSince: null });
+  });
+
+  it('a busy check says nothing yet about one model’s credit', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], (model) => (model === 'paid-1' ? broke : busy));
+    await checkAndRecord(await key.read(), { afterReply: true, sent: 'paid-1' });
+    expect(await key.marks()).toEqual([]);
+    await expect(prisma.userNotice.count({ where: { dedupeKey: { startsWith: modelNoticePrefix(key.providerId) } } })).resolves.toBe(0);
+  });
+
+  it('a reply that works while another model is asked leaves no mark', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 4 } });
+    (probeChat as jest.Mock).mockImplementation(async ({ model }: { model: string }) => {
+      if (model === 'paid-1') return broke;
+      await recordReply(key.providerId, { ok: true });
+      return ok;
+    });
+    await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+    expect(await key.marks()).toEqual([]);
+    expect(await key.read()).toMatchObject({ downSince: null, refusedInARow: 0 });
+  });
+
+  it('a voice key’s two jobs go Down and come back each by itself', async () => {
+    const sara = await person('sara');
+    const made = await prisma.voiceProvider.create({ data: { ownerId: sara.id, adapter: 'elevenlabs', name: `Voice ${tag}`, apiKeyEncrypted: 'x', recognition: true, speech: true, models: [] } });
+    const state = () => prisma.voiceProvider.findUniqueOrThrow({ where: { id: made.id }, select: { downSince: true, downPart: true, downEachSince: true } });
+    await reportVoiceKeyCall(made.id, 'recognition', { ok: false, status: 404 });
+    for (let n = 0; n < 2; n += 1) await reportVoiceKeyCall(made.id, 'speech', { ok: false, status: 503 });
+    const both = await state();
+    expect(both.downPart).toBeNull();
+    expect(both.downEachSince).toEqual(both.downSince);
+    await Promise.all([reportVoiceKeyCall(made.id, 'recognition', { ok: true }), reportVoiceKeyCall(made.id, 'speech', { ok: true })]);
+    expect(await state()).toEqual({ downSince: null, downPart: null, downEachSince: null });
+    await prisma.voiceProvider.delete({ where: { id: made.id } });
   });
 });
