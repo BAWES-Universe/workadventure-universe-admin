@@ -6,7 +6,7 @@ import { createWamFile, patchWamMapUrl } from '@/lib/map-storage';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
+    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), count: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     favorite: { count: async () => 0 },
     $queryRaw: jest.fn(async () => [{ id: 'world' }]),
@@ -220,10 +220,17 @@ describe('room WAM storage requests', () => {
       }
       return room;
     });
+    // The room is still at this address, so it is not told that the address changed.
+    (prisma.room.count as jest.Mock).mockResolvedValueOnce(1);
     const result = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
     // A successful answer, or the game shows "Connection error" in place of this message.
     expect(result.status).toBe(200);
-    expect((await result.json())).toEqual(expect.objectContaining({ status: 'error', type: 'error', code: 'ROOM_CHANGED' }));
+    expect((await result.json())).toEqual(expect.objectContaining({
+      status: 'error', type: 'error', code: 'WAM_NOT_READY', details: 'It was saved while you were opening it.',
+    }));
+    expect(prisma.room.count).toHaveBeenCalledWith({
+      where: { id: room.id, slug: 'r', world: { slug: 'w', universe: { slug: 'u' } } },
+    });
     expect(writes).toEqual([]);
   });
 

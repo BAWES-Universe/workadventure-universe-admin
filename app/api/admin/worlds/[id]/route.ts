@@ -237,8 +237,9 @@ export async function PATCH(
         );
       }
       const rooms = await prisma.room.findMany({ where: { worldId: id }, select: { slug: true, wamUrl: true } });
-      if (await hasBuiltRoom(rooms.map(room => ({ ...room, universe: existing.universe.slug, world: existing.slug })))) {
-        return NextResponse.json({ error: addressBuiltMessage('world'), code: ADDRESS_BUILT }, { status: 409 });
+      const built = await hasBuiltRoom(rooms.map(room => ({ ...room, universe: existing.universe.slug, world: existing.slug })));
+      if (built) {
+        return NextResponse.json({ error: addressBuiltMessage('world', built), code: ADDRESS_BUILT }, { status: 409 });
       }
     }
     

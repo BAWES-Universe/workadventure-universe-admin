@@ -242,7 +242,15 @@ export async function GET(request: NextRequest) {
           // These two answer 200: the game shows the message only from a successful answer, and on any other
           // status it shows its own "Connection error" instead.
           if (error instanceof WamAddressChanged || (error instanceof Error && 'code' in error && error.code === 'P2025')) {
-            return NextResponse.json({
+            // A map switch or another save during the visit ends here too, with the room still at this address.
+            const stillHere = await prisma.room.count({
+              where: { id: roomData.id, slug: roomSlug, world: { slug: worldSlug, universe: { slug: universeSlug } } },
+            });
+            return NextResponse.json(stillHere ? {
+              status: 'error', type: 'error', code: 'WAM_NOT_READY',
+              title: 'Room not ready', subtitle: 'Please try again.',
+              details: 'It was saved while you were opening it.',
+            } : {
               status: 'error', type: 'error', code: 'ROOM_CHANGED',
               title: 'Room changed', subtitle: 'This room\u2019s address just changed.',
               details: 'Still not opening? Ask for the new link.',

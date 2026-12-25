@@ -66,9 +66,53 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
     expect(prisma[place].update).toHaveBeenCalled();
   });
 
-  it('stays when what is built cannot be checked', async () => {
+  it('stays when what is built cannot be checked, and says which room', async () => {
     jest.mocked(fetch).mockRejectedValue(new Error('down'));
-    expect((await save(place, { slug: 'new' })).status).toBe(503);
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: 'Could not check the room at u/w/empty. Please try again.' });
     expect(prisma[place].update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a megaphone that is on', { settings: { megaphone: { enabled: true } } }],
+    ['a map name', { metadata: { name: 'Town hall' } }],
+    ['a map description', { metadata: { description: 'Where we meet' } }],
+    ['a picture', { metadata: { thumbnail: 'https://pictures.example.test/a.png' } }],
+    ['tags', { vendor: { tags: ['work'] } }],
+  ])('stays while one of its rooms has %s, and says so', async (_what, set) => {
+    files['play.example.test/u/w/office/map.wam'] = { ...file([]), ...set };
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe(
+      `A room in this ${place} has its megaphone on or its own map details, so its address can't change. You can still change its name.`);
+  });
+
+  it('changes when the megaphone was switched off again and the details are empty', async () => {
+    files['play.example.test/u/w/office/map.wam'] = {
+      ...file([]), settings: { megaphone: { enabled: false, title: 'Talk' } },
+      metadata: { name: '', description: '' }, vendor: { tags: [] }, lastCommandId: 'last',
+    };
+    expect((await save(place, { slug: 'new' })).status).toBe(200);
+  });
+
+  it('names areas or objects when a later room has them', async () => {
+    files['play.example.test/u/w/empty/map.wam'] = { ...file([]), settings: { megaphone: { enabled: true } } };
+    files['play.example.test/u/w/office/map.wam'] = file([{ name: 'Exit' }]);
+    expect((await (await save(place, { slug: 'new' })).json()).error).toContain('already have areas or objects');
+  });
+
+  it('stays for an object placed seconds ago, before the file is saved', async () => {
+    const stored = file([]);
+    jest.mocked(fetch).mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (!url.pathname.includes('/office/')) {
+        return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+      }
+      return Response.json(url.searchParams.has('_wamCheck') ? stored : file([{ name: 'Exit' }]));
+    });
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toContain('already have areas or objects');
   });
 });

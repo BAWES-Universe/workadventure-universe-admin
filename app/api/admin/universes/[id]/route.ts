@@ -280,8 +280,9 @@ export async function PATCH(
         select: { slug: true, wamUrl: true, world: { select: { slug: true } } },
       });
       const addressed = rooms.map(({ slug, wamUrl, world }) => ({ universe: existing.slug, world: world.slug, slug, wamUrl }));
-      if (await hasBuiltRoom(addressed)) {
-        return NextResponse.json({ error: addressBuiltMessage('universe'), code: ADDRESS_BUILT }, { status: 409 });
+      const built = await hasBuiltRoom(addressed);
+      if (built) {
+        return NextResponse.json({ error: addressBuiltMessage('universe', built), code: ADDRESS_BUILT }, { status: 409 });
       }
     }
     

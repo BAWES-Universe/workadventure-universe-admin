@@ -418,8 +418,9 @@ export async function PATCH(
         }, { status: 409 });
       }
       const { world, slug, wamUrl } = existing;
-      if (await hasBuiltRoom([{ universe: world.universe.slug, world: world.slug, slug, wamUrl }])) {
-        return NextResponse.json({ error: addressBuiltMessage('room'), code: ADDRESS_BUILT }, { status: 409 });
+      const built = await hasBuiltRoom([{ universe: world.universe.slug, world: world.slug, slug, wamUrl }]);
+      if (built) {
+        return NextResponse.json({ error: addressBuiltMessage('room', built), code: ADDRESS_BUILT }, { status: 409 });
       }
       const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug,
         tx => tx.room.update({ ...update, data: { ...updateData, wamUrl: null } }), existing);
