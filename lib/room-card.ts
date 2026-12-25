@@ -1,0 +1,81 @@
+import { prisma } from '@/lib/db';
+import type { SessionUser } from '@/lib/auth-session';
+import { memberWorldIdsOf } from '@/lib/access-scope';
+import { bansCoveringWorld } from '@/lib/moderation';
+import { canSeeRoom } from '@/lib/room-visibility';
+import { parsePlayUri } from '@/lib/utils';
+
+/** What the game draws on the card of a room link sent in chat: only for somebody who may enter the room. */
+export interface RoomCard {
+  room: { id: string; name: string };
+  world: { name: string };
+  universe: { name: string };
+  /** The preview picture of the template the room was made from. A room with its own map link has none. */
+  pictureUrl: string | null;
+}
+
+/** The slugs of a room's path, `/@/universe/world/room`, or null when it is not one. */
+export function parseRoomPath(path: string | null): { universe: string; world: string; room: string } | null {
+  if (!path?.startsWith('/@/')) return null;
+  try {
+    const url = new URL(path, 'http://play.invalid');
+    if (url.pathname.split('/').filter(Boolean).length !== 4) return null;
+    const { universe, world, room } = parsePlayUri(url.toString());
+    return { universe, world, room };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The room at these slugs as `viewer` (null for a guest) may see it, or null when there is no such room or they may not
+ * enter it: the two are not told apart, so a card never says that a private room exists. "May enter" is the game's own
+ * rule, canSeeRoom and no ban covering the world, on their account or their address.
+ */
+export async function findRoomCard(
+  slugs: { universe: string; world: string; room: string },
+  viewer: Pick<SessionUser, 'id' | 'isSuperAdmin'> | null,
+  ipAddress: string | null,
+): Promise<RoomCard | null> {
+  const room = await prisma.room.findFirst({
+    where: { slug: slugs.room, world: { slug: slugs.world, universe: { slug: slugs.universe } } },
+    select: {
+      id: true,
+      name: true,
+      isPublic: true,
+      mapUrl: true,
+      templateMap: { select: { previewImageUrl: true, mapUrl: true } },
+      world: {
+        select: {
+          id: true,
+          name: true,
+          isPublic: true,
+          universeId: true,
+          universe: { select: { name: true, isPublic: true, ownerId: true } },
+        },
+      },
+    },
+  });
+  if (!room) return null;
+
+  const memberWorldIds = viewer ? await memberWorldIdsOf(viewer.id, [room.world.id]) : new Set<string>();
+  if (!canSeeRoom(room, viewer, memberWorldIds)) return null;
+
+  const who = [...(viewer ? [{ userId: viewer.id }] : []), ...(ipAddress ? [{ ipAddress }] : [])];
+  if (who.length) {
+    const ban = await prisma.ban.findFirst({
+      where: { AND: [bansCoveringWorld(room.world), { OR: who }] },
+      select: { id: true },
+    });
+    if (ban) return null;
+  }
+
+  const template = room.templateMap;
+  return {
+    room: { id: room.id, name: room.name },
+    world: { name: room.world.name },
+    universe: { name: room.world.universe.name },
+    // A room moved to its own map link keeps its template's id: that template's preview is no longer a picture of it
+    pictureUrl: template?.previewImageUrl && (!room.mapUrl || room.mapUrl === template.mapUrl) ? template.previewImageUrl : null,
+  };
+}
