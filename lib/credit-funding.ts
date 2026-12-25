@@ -1,3 +1,4 @@
+import { lastAppVersion } from './app-limit-history';
 import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
 import { asNumber, CreditRefused, monthEnd, monthStart } from '@/lib/credit-values';
@@ -53,12 +54,23 @@ export async function platformAccount(db: Pick<Db, 'fundingAccount'> = prisma): 
 export async function listFundingAccounts(): Promise<FundingAccountView[]> {
   await platformAccount();
   const rows = await prisma.fundingAccount.findMany({ include: { admins: { select: { userId: true } } }, orderBy: [{ kind: 'asc' }, { createdAt: 'asc' }] });
-  return rows.map(view);
+  const version = await lastAppVersion(prisma, new Date());
+  return rows.map(row => {
+    const account = view(row);
+    if (account.kind === 'platform' && version?.accountBudget) account.budgetMicros = version.active.rolloutBudgetMicros;
+    return account;
+  });
 }
 
-export async function getFundingAccount(id: string, db: Pick<Db, 'fundingAccount'> = prisma): Promise<FundingAccountView | null> {
+export async function getFundingAccount(id: string, db: Pick<Db, 'fundingAccount'> & Partial<Pick<typeof prisma, 'appSetting'>> = prisma): Promise<FundingAccountView | null> {
   const row = await db.fundingAccount.findUnique({ where: { id }, include: { admins: { select: { userId: true } } } });
-  return row ? view(row) : null;
+  if (!row) return null;
+  const account = view(row);
+  if (account.kind === 'platform' && db.appSetting) {
+    const version = await lastAppVersion({ appSetting: db.appSetting }, new Date());
+    if (version?.accountBudget) account.budgetMicros = version.active.rolloutBudgetMicros;
+  }
+  return account;
 }
 
 /**
