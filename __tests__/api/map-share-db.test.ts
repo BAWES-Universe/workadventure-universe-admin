@@ -7,7 +7,7 @@ import { prisma } from '@/lib/db';
 import { checkAppUse } from '@/lib/app-connections';
 import { claim, createRequest, decide, OWNER_CARDS_PER_PERSON } from '@/lib/bot-actions';
 import { takeBack } from '@/lib/app-sharing';
-import { narrowSharesAfterMove } from '@/lib/map-share';
+import { holdForRoomSave, narrowSharesAfterMove } from '@/lib/map-share';
 import { flag } from '@/lib/permissions';
 import { GET } from '@/app/api/bots/[id]/shared-apps/route';
 import { DELETE, PUT } from '@/app/api/bots/[id]/shared-apps/[connectionId]/route';
@@ -217,6 +217,17 @@ run('Apps a map Brick owner lets it use', () => {
     await narrowSharesAfterMove(prisma, botId, people.owner.id);
     expect((await grant()).audience).toBe('everyone');
     await narrowSharesAfterMove(prisma, botId, people.manager.id);
+    expect((await grant()).audience).toBe('onlyMe');
+  });
+
+  it('treats a save that carries the old room as a move, when the Brick has moved since it was read', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'everyone' })).status).toBeLessThan(300);
+    const { roomId } = await prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: { roomId: true } });
+    const stale = (to: string) => prisma.$transaction((tx) => holdForRoomSave(tx, botId, to, people.manager.id));
+    expect(await stale(roomId!)).toBe(false);
+    expect((await grant()).audience).toBe('everyone');
+    expect(await stale(randomUUID())).toBe(true);
     expect((await grant()).audience).toBe('onlyMe');
   });
 

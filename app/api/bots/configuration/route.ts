@@ -11,12 +11,12 @@ import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
 import { checkAiProviderRef } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { toolTimeoutSecondsSchema } from '@/lib/bot-tool-timeout';
-import { lockBotForApps, maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
+import { maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
 import { mustStayPrivateAfterMove } from '@/lib/bot-privacy';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { tellKeyOwnerMovedOff } from '@/lib/ai-key-moved-off';
 import { z } from 'zod';
-import { narrowSharesAfterMove } from '@/lib/map-share';
+import { holdForRoomSave } from '@/lib/map-share';
 import type { Prisma } from '@prisma/client';
 import { corsHeaders } from '@/lib/cors';
 import { ROOM_BOTS_ONLY, brickHasNoRoomText } from '@/lib/brick';
@@ -595,13 +595,12 @@ export async function POST(request: NextRequest) {
         },
       });
       // A share is never open in a place its owner did not choose (lib/map-share.ts), whichever route moves the Brick
-      bot = movesRoom
-        ? await prisma.$transaction(async (tx) => {
-            await lockBotForApps(tx, botId);
-            await narrowSharesAfterMove(tx, botId, userId ?? null);
-            return save(tx);
-          })
-        : await save(prisma);
+      bot = await prisma.$transaction(async (tx) => {
+        const moved = await holdForRoomSave(tx, botId, roomId, userId ?? null);
+        // Moved since this save read the room: the same privacy check as any move
+        if (moved && !movesRoom) keepPrivate = await mustStayPrivateAfterMove(botId, roomId);
+        return save(tx);
+      });
       statusCode = 200;
       // What the bot runs on changed: the notices that said where it was are out of date
       if (moveOffModel) await clearBotRunsOnNotices(validatedData.botId);

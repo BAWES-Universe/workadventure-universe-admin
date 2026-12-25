@@ -204,6 +204,18 @@ export async function narrowSharesAfterMove(tx: Prisma.TransactionClient, botId:
 }
 
 /**
+ * For a save that names a room: holds the Brick and reads where it is now, so that a save which started before another move is
+ * treated as the move it then is. Narrows as above when the room changes, and says whether it did change.
+ */
+export async function holdForRoomSave(tx: Prisma.TransactionClient, botId: string, toRoomId: string, moverId: string | null): Promise<boolean> {
+  await lockBotForApps(tx, botId);
+  const held = await tx.bot.findUnique({ where: { id: botId }, select: { roomId: true } });
+  if (!held?.roomId || held.roomId === toRoomId) return false;
+  await narrowSharesAfterMove(tx, botId, moverId);
+  return true;
+}
+
+/**
  * What a shared App may do is its owner's choice alone: another manager of the Brick may turn it off or take it off, and may
  * never change its headings, move its tools or switch it back on. Does nothing for a grant that is not a share.
  */

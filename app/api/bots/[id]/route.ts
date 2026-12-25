@@ -11,7 +11,7 @@ import { parsePlayUri } from '@/lib/utils';
 import { z } from 'zod';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { toolTimeoutSecondsSchema } from '@/lib/bot-tool-timeout';
-import { lockBotForApps, maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
+import { maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
 import type { Prisma } from '@prisma/client';
 import { keepToolCallSetting, keepVisionPick } from '@/lib/bot-config-helpers';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
@@ -20,7 +20,7 @@ import { corsHeaders } from '@/lib/cors';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
-import { narrowSharesAfterMove } from '@/lib/map-share';
+import { holdForRoomSave } from '@/lib/map-share';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -611,14 +611,16 @@ export async function PUT(
     });
     // A share is never open in a place its owner did not choose (lib/map-share.ts). Narrowed in the move's own transaction with
     // the Brick held, so a move that fails narrows nothing and nothing is shared in between
-    const bot =
-      resolvedRoomId && resolvedRoomId !== currentRoomId
-        ? await prisma.$transaction(async (tx) => {
-            await lockBotForApps(tx, id);
-            await narrowSharesAfterMove(tx, id, userId ?? null);
-            return save(tx);
-          })
-        : await save(prisma);
+    const bot = resolvedRoomId
+      ? await prisma.$transaction(async (tx) => {
+          const moved = await holdForRoomSave(tx, id, resolvedRoomId, userId ?? null);
+          // Moved since this save read the room: the same privacy check as any move
+          if (moved && resolvedRoomId === currentRoomId && (await mustStayPrivateAfterMove(id, resolvedRoomId))) {
+            updateData.hideConversations = true;
+          }
+          return save(tx);
+        })
+      : await save(prisma);
 
     // What the bot runs on changed: the notices that said where it was are out of date
     if (nextRef !== existingBot.aiProviderRef || (validatedData.aiModel !== undefined && validatedData.aiModel !== existingBot.aiModel)) {

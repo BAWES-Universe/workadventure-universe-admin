@@ -7,7 +7,7 @@ import { PUT } from '@/app/api/bots/[id]/route';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 
-jest.mock('@/lib/map-share', () => ({ narrowSharesAfterMove: jest.fn() }));
+jest.mock('@/lib/map-share', () => ({ holdForRoomSave: jest.fn(async () => false) }));
 jest.mock('@/lib/db', () => {
   const prisma: Record<string, unknown> = {
     bot: { findUnique: jest.fn(), update: jest.fn() },
