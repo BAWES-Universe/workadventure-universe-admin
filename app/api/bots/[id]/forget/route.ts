@@ -47,7 +47,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
 
     if (!(await isBotHidden(id))) {
-      return json(request, { error: 'Forget is for bots whose chat telemetry is off.' }, 409);
+      return json(request, { error: 'Forget is for Bricks whose chat telemetry is off.' }, 409);
     }
 
     if ('everyone' in parsed.data) {
@@ -60,7 +60,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
-    if (!person) return json(request, { error: 'The bot does not remember that person.' }, 404);
+    if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
     // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
     const [, deleted] = await prisma.$transaction([
       prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),

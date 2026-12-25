@@ -43,6 +43,23 @@ interface DatabaseStats {
   recommendations: string[];
 }
 
+interface CleanupCounts {
+  conversationCount?: number;
+  metricCount?: number;
+  rowCount?: number;
+}
+
+interface CleanupPreview {
+  note?: string;
+  willDelete: CleanupCounts & { estimatedSizeBytes: number; botsAffected: number };
+  willKeep: CleanupCounts;
+}
+
+interface CleanupResult {
+  deletedCount: number;
+  botsAffected: number;
+}
+
 export default function BotDatabasePage() {
   const router = useRouter();
   const replacePage = useReplacePage();
@@ -52,7 +69,7 @@ export default function BotDatabasePage() {
   const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false);
   const [cleanupOptionsDialogOpen, setCleanupOptionsDialogOpen] = useState(false);
   const [cleanupType, setCleanupType] = useState<'metrics' | 'conversations' | 'memory' | 'testResults' | 'all' | null>(null);
-  const [cleanupPreview, setCleanupPreview] = useState<any>(null);
+  const [cleanupPreview, setCleanupPreview] = useState<CleanupPreview | null>(null);
   const [cleanupLoading, setCleanupLoading] = useState(false);
   const [cleanupOptions, setCleanupOptions] = useState({
     strategy: 'deleteAll' as 'deleteAll' | 'olderThanDays' | 'maxPerBot' | 'maxTotal' | 'maxRows',
@@ -230,13 +247,13 @@ export default function BotDatabasePage() {
       
       // Cleanup all tables
       const tables = ['metrics', 'conversations', 'memory', 'test-results'];
-      const results: any[] = [];
+      const results: Array<CleanupResult & { table: string }> = [];
       
       for (const table of tables) {
         try {
           const response = await authenticatedFetch(`/api/bots/${table}/cleanup?deleteAll=true`, { method: 'DELETE' });
           if (response.ok) {
-            const data = await response.json();
+            const data: CleanupResult = await response.json();
             results.push({ table, ...data });
           }
         } catch (err) {
@@ -286,8 +303,8 @@ export default function BotDatabasePage() {
     <div className="grid min-w-0 gap-6">
       <PageHeader
         kind="bot"
-        title="Bot database"
-        context={<span>How much each bot table holds, and cleanup.</span>}
+        title="Brick database"
+        context={<span>How much each Brick table holds, and cleanup.</span>}
         stats={
           stats ? (
             <Figures>
@@ -448,7 +465,7 @@ export default function BotDatabasePage() {
                   <Label htmlFor="cleanupStrategy">What to delete</Label>
                   <Select
                     value={cleanupOptions.strategy}
-                    onValueChange={(value) => setCleanupOptions({ ...cleanupOptions, strategy: value as any })}
+                    onValueChange={(value) => setCleanupOptions({ ...cleanupOptions, strategy: value as typeof cleanupOptions.strategy })}
                   >
                     <SelectTrigger id="cleanupStrategy" className="h-11">
                       <SelectValue />
@@ -456,10 +473,10 @@ export default function BotDatabasePage() {
                     <SelectContent>
                       <SelectItem value="deleteAll">Delete all (start fresh)</SelectItem>
                       <SelectItem value="olderThanDays">Delete older than X days</SelectItem>
-                      {cleanupType === 'metrics' && <SelectItem value="maxRows">Keep last N rows per bot</SelectItem>}
+                      {cleanupType === 'metrics' && <SelectItem value="maxRows">Keep last N rows per Brick</SelectItem>}
                       {cleanupType === 'conversations' && (
                         <>
-                          <SelectItem value="maxPerBot">Keep last N per bot</SelectItem>
+                          <SelectItem value="maxPerBot">Keep last N per Brick</SelectItem>
                           <SelectItem value="maxTotal">Keep last N total</SelectItem>
                         </>
                       )}
@@ -483,7 +500,7 @@ export default function BotDatabasePage() {
 
                 {cleanupOptions.strategy === 'maxPerBot' && (
                   <div className="space-y-2">
-                    <Label htmlFor="maxPerBot">Keep the last N per bot</Label>
+                    <Label htmlFor="maxPerBot">Keep the last N per Brick</Label>
                     <Input
                       className="h-11"
                       id="maxPerBot"
@@ -511,7 +528,7 @@ export default function BotDatabasePage() {
 
                 {cleanupOptions.strategy === 'maxRows' && (
                   <div className="space-y-2">
-                    <Label htmlFor="maxRows">Keep the last N rows per bot</Label>
+                    <Label htmlFor="maxRows">Keep the last N rows per Brick</Label>
                     <Input
                       className="h-11"
                       id="maxRows"
@@ -578,7 +595,7 @@ export default function BotDatabasePage() {
                       )}
                       {cleanupPreview.willDelete?.botsAffected && (
                         <p>
-                          <strong>Bots affected:</strong> {cleanupPreview.willDelete.botsAffected}
+                          <strong>Bricks affected:</strong> {cleanupPreview.willDelete.botsAffected}
                         </p>
                       )}
                     </>
