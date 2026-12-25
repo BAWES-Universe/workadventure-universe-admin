@@ -1,0 +1,87 @@
+/** @jest-environment jsdom */
+
+import React from 'react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+
+/** The short Limits page: what each person gets, what everyone shares, and one line to the safety limits. */
+
+const fetchMock = jest.fn();
+const replacePage = jest.fn();
+jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
+jest.mock('@/components/ui/toast', () => ({ useToast: () => ({ addToast: jest.fn() }) }));
+jest.mock('next/navigation', () => ({ useRouter: () => ({ push: jest.fn() }) }));
+jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replacePage }));
+
+import LimitsPage from '@/app/admin/limits/page';
+
+const money = (amountMicros: number | null) => ({ set: amountMicros !== null, amountMicros, interval: amountMicros === null ? 'none' : 'monthly', recipients: { kind: 'all' } });
+const overview = {
+  each: { aiReplies: { signedIn: 30, guest: 10, windowHours: 5 }, computers: money(5_000_000), instant: money(null), files: 1024 ** 3, appUses: 2_000_000 },
+  together: [
+    { key: 'apps', limit: 10_000_000, used: 6_100_000 },
+    { key: 'computers', limit: null, used: 0 },
+    { key: 'voice', limit: 0, used: 0 },
+    { key: 'gifts', limit: 1_000_000, used: 999_999 },
+  ],
+  stats: { appUses: { ranOut: 2, of: 140, period: 'last month', middleShare: 0.2 } },
+};
+
+const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  replacePage.mockReset();
+  fetchMock.mockImplementation((url: string) => ok(url === '/api/admin/limits' ? overview : {}));
+});
+
+describe('Limits page', () => {
+  it('shows what each person gets as saved, and what everyone shares as a part used', async () => {
+    render(<LimitsPage />);
+    expect(await screen.findByRole('button', { name: 'Change AI replies: 30 every 5 hours' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change Computer time: $5 a month' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change Files: 1 GB' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change App uses: $2 a month' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change Instant Apps: Not set' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change Apps: 61% used' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change Computers: Not set' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change Voice: Set to 0' })).toBeTruthy();
+    // Never 100% while something is left
+    expect(screen.getByRole('button', { name: 'Change Gifts and extra: 99% used' })).toBeTruthy();
+    expect(screen.getByTestId('limits-safety').getAttribute('href')).toBe('/admin/limits/safety');
+  });
+
+  it('says how many ran out, and saves the typed amount where it has always been kept', async () => {
+    render(<LimitsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change App uses: $2 a month' }));
+    const sheet = await screen.findByRole('dialog');
+    expect(within(sheet).getByTestId('limits-ran-out').textContent).toContain('2 of 140 people ran out last month. Most used less than a third.');
+    fireEvent.change(within(sheet).getByRole('textbox', { name: 'App uses for each person' }), { target: { value: '3.50' } });
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/meter-settings', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ appUseMemberCeilingMicros: 3_500_000 }) })));
+  });
+
+  it('saves files and the shared voice minutes in their own units, and nothing while the box is not a figure', async () => {
+    render(<LimitsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change Files: 1 GB' }));
+    let sheet = await screen.findByRole('dialog');
+    const box = within(sheet).getByRole('textbox', { name: 'Files for each person' });
+    fireEvent.change(box, { target: { value: '' } });
+    expect((within(sheet).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(box, { target: { value: '2' } });
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/workbench', expect.objectContaining({ body: JSON.stringify({ maxKeptBytesPerPerson: 2 * 1024 ** 3 }) })));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change Voice: Set to 0' }));
+    sheet = await screen.findByRole('dialog');
+    fireEvent.change(within(sheet).getByRole('textbox', { name: 'Voice, everyone together' }), { target: { value: '90' } });
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/meter-settings', expect.objectContaining({ body: JSON.stringify({ speechCeilingSeconds: 5400 }) })));
+  });
+
+  it('sends someone who may not see it away', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: 'Unauthorized' }) }));
+    render(<LimitsPage />);
+    await waitFor(() => expect(replacePage).toHaveBeenCalledWith('/admin'));
+  });
+});
