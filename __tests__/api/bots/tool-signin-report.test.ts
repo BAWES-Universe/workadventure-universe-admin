@@ -85,3 +85,15 @@ describe('a real call', () => {
     expect(report).not.toHaveBeenCalled();
   });
 });
+
+describe('when it was seen', () => {
+  it('is worked out on this server’s clock when the bot server says how long ago', async () => {
+    worked.mockResolvedValue({ changed: false });
+    const before = Date.now();
+    expect((await call({ state: 'ok', used: true, at: '2000-01-01T00:00:00Z', ageMs: 5000 }, 'bot-server-token')).status).toBe(200);
+    const at = worked.mock.calls[worked.mock.calls.length - 1][2] as Date;
+    expect(at.getTime()).toBeGreaterThanOrEqual(before - 5000);
+    expect(at.getTime()).toBeLessThanOrEqual(Date.now() - 5000);
+  });
+});
+

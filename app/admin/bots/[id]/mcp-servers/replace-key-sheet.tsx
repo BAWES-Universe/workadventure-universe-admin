@@ -60,6 +60,11 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
         return;
       }
       if (data.saved) setSaved(true);
+      // Not saved, though not refused: the app answered with an error, so nothing is known about the key
+      if (!data.saved && data.check !== 'refused') {
+        setError(key.trim() ? `${words.saveFailed} ${words.oldKeyKept}` : words.saveFailed);
+        return;
+      }
       if (!data.saved || data.check === 'refused') {
         setTypedKeyRefused(!data.saved && !!key.trim());
         setOutcome('refused');

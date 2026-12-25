@@ -74,3 +74,12 @@ it('checks a new key before saving, says refused, then accepted after the header
   fireEvent.click(screen.getByRole('button', { name: 'Done' }));
   await waitFor(() => expect(closed).toHaveBeenCalledWith(true));
 });
+
+it('says it could not save, not that the key was refused, when the app answered with an error', async () => {
+  fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ saved: false, success: false, error: 'Initialize error: something broke' }) });
+  render(<ReplaceKeySheet botId="b1" server={STITCH} words={en} arabic={false} onClose={jest.fn()} />);
+  fireEvent.change(screen.getByLabelText('New key'), { target: { value: 'secret' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save and check' }));
+  expect(await screen.findByText('Couldn’t save it. Try again. The key you had is still saved.')).toBeInTheDocument();
+  expect(screen.queryByText('Key refused')).not.toBeInTheDocument();
+});

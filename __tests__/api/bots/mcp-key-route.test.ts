@@ -12,7 +12,7 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/bot-permissions', () => ({ canManageBotMcpServers: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ encryptApiKey: (value: string) => `enc:${value}`, decryptApiKey: (value: string) => value.replace(/^enc:/, '') }));
-jest.mock('@/lib/mcp/check-app', () => ({ checkMcpApp: jest.fn() }));
+jest.mock('@/lib/mcp/check-app', () => ({ ...jest.requireActual('@/lib/mcp/check-app'), checkMcpApp: jest.fn() }));
 jest.mock('@/lib/mcp/record-check', () => ({ recordCheck: jest.fn(), storedResult: jest.fn(() => ({ kept: true })) }));
 jest.mock('@/lib/tool-signin', () => ({ markToolReconnected: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: { botMcpServer: { findUnique: jest.fn(), updateMany: jest.fn(), update: jest.fn() } } }));
@@ -98,4 +98,19 @@ it('leaves the extra headers unwritten when none has the key’s name, and saves
   await call({ key: 'new', header: 'X-Goog-Api-Key' });
   expect(db.updateMany.mock.calls[0][0].data).not.toHaveProperty('headers');
   expect(db.updateMany.mock.calls[0][0].where.headers).toEqual({ equals: { 'X-Tenant': '1' } });
+});
+
+it('keeps the saved key when the app answers with an error it cannot read', async () => {
+  check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error: 'Initialize error: something broke', status: null });
+  expect((await call({ key: 'new' })).body).toMatchObject({ saved: false });
+  expect(db.updateMany).not.toHaveBeenCalled();
+});
+
+it.each([
+  [{ error: 'Connection timed out after 10 seconds' }],
+  [{ error: 'Initialize failed: HTTP 503', status: 503 }],
+])('saves a key unchecked when nothing answered', async (failure) => {
+  check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], ...failure });
+  expect((await call({ key: 'new' })).body).toMatchObject({ saved: true });
+  expect(db.updateMany).toHaveBeenCalled();
 });

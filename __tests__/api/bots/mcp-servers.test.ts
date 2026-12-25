@@ -727,6 +727,22 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(prisma.botMcpServer.updateMany).not.toHaveBeenCalled();
     });
 
+    it('asks for the extra headers again when the address changes', async () => {
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com/mcp', authType: 'none', headers: { 'x-tenant-key': 'k' }, enabled: true,
+      });
+      const response = await PATCH(
+        new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serverUrl: 'https://elsewhere.example.org/mcp' }),
+        }),
+        { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) }
+      );
+      expect(response.status).toBe(400);
+      expect(prisma.botMcpServer.update).not.toHaveBeenCalled();
+    });
+
     it('drops a sign-in’s tokens when the address changes, and keeps the app’s own details', async () => {
       const stored = { clientId: 'c', clientSecret: 's', authorizeUrl: 'https://id.example.com/a', tokenUrl: 'https://id.example.com/t', accessToken: 'at', refreshToken: 'rt' };
       (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({

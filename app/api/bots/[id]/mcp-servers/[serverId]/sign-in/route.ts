@@ -20,12 +20,14 @@ const reportSchema = z.object({
   onCall: z.boolean().optional(),
   // "ok" seen on a real call: the key or sign-in was accepted
   used: z.boolean().optional(),
+  // How long before this report it was seen. Read instead of `at`: the two servers' clocks need not agree
+  ageMs: z.number().int().min(0).max(31_536_000_000).optional(),
 });
 
 /**
  * PUT /api/bots/:id/mcp-servers/:serverId/sign-in
  * The bot server tells Orbit what it saw when a bot really used this tool server (game #1819). Body:
- * { state: "expired" | "no-answer" | "ok", at?: ISO time it saw it, status?: 401 | 403 (expired only),
+ * { state: "expired" | "no-answer" | "ok", at?: ISO time it saw it, ageMs?: how long ago that was, status?: 401 | 403 (expired only),
  *   onCall?: true when a real call was refused (expired only), used?: true when a real call worked (ok only) }.
  * "expired" is a refused sign-in: Orbit keeps the first time as "since" and tells the person who connected it, once. "no-answer"
  * is a timeout or server error, shown as "Didn't answer" with no notice. "ok" clears both. A repeat changes nothing.
@@ -43,7 +45,8 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     const parsed = reportSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
 
-    const at = parsed.data.at ? new Date(parsed.data.at) : undefined;
+    const { ageMs } = parsed.data;
+    const at = ageMs !== undefined ? new Date(Date.now() - ageMs) : parsed.data.at ? new Date(parsed.data.at) : undefined;
     const outcome =
       parsed.data.state === 'ok' && parsed.data.used
         ? await noteToolWorked(id, serverId, at)

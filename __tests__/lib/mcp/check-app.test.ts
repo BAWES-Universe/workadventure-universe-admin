@@ -137,4 +137,16 @@ describe('checkMcpApp', () => {
     }) as unknown as typeof fetch;
     expect(await checkMcpApp(STITCH)).toMatchObject({ success: false, check: 'refused' });
   });
+
+  it.each(['Invalid token', 'Token expired', 'Invalid key', 'API key not found', 'Not authorized', 'Access denied'])('says refused when the door answers "%s"', async (words) => {
+    global.fetch = (async () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 'init', error: { code: -32000, message: words } }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: false, check: 'refused' });
+  });
+
+  it('does not call a server fault about its own sign-in a refused key', async () => {
+    global.fetch = (async () => new Response('database authentication failed', { status: 500 })) as unknown as typeof fetch;
+    const result = await checkMcpApp(STITCH);
+    expect(result.success).toBe(false);
+    expect(result.check).toBeUndefined();
+  });
 });

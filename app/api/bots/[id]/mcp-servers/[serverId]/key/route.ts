@@ -9,7 +9,7 @@ import { corsHeaders } from '@/lib/cors';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { unsendableCharacter, unsendableMessage } from '@/lib/mcp/header-text';
 import { keyHeaderFor, keyHeaderProblem, suggestedKeyHeader, withoutHeader } from '@/lib/mcp/key-header';
-import { checkMcpApp } from '@/lib/mcp/check-app';
+import { checkMcpApp, didNotAnswer } from '@/lib/mcp/check-app';
 import { recordCheck, storedResult } from '@/lib/mcp/record-check';
 import { markToolReconnected } from '@/lib/tool-signin';
 
@@ -30,8 +30,8 @@ const bodySchema = z.object({
 /**
  * POST /api/bots/:id/mcp-servers/:serverId/key
  * Replace the key (or token) of a Brick's own app, checked before it is saved. Body: { key?: string, header?: string }.
- * A key the app refuses is not saved, so the one in use stays. One that cannot be checked (the app lists its tools to anyone, or does
- * not answer) is saved and said to be unchecked.
+ * A key the app refuses, or answers with an error, is not saved, so the one in use stays. One that cannot be checked (the app lists
+ * its tools to anyone, or does not answer) is saved and said to be unchecked.
  * Answers { saved, check?, success, toolCount, error?, status?, errorBody? }; 409 for an app lent to the Brick (it is changed on its
  * own page) or one changed while this ran.
  */
@@ -104,7 +104,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       status: result.status ?? null,
       errorBody: result.errorBody ?? null,
     };
-    if (changed && result.check === 'refused') return json(request, { saved: false, ...answer });
+    // Refused, or the app answered with an error that may be about the key: the one in use stays, as it cannot be read back.
+    // Only an app that did not answer at all has a new key saved unchecked.
+    if (changed && (result.check === 'refused' || (!result.success && !didNotAnswer(result)))) return json(request, { saved: false, ...answer });
 
     const written = await prisma.botMcpServer.updateMany({
       // Extra headers saved while the key was being checked were not part of the check

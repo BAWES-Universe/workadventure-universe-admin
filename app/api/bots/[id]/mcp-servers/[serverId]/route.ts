@@ -133,7 +133,6 @@ async function getAuthorizedBot(botId: string, actorUserId: string): Promise<{ i
 /** How many times a save is re-merged onto a config that changed under it. */
 const SAVE_ATTEMPTS = 3;
 
-const originOf = (url: string): string => (URL.canParse(url) ? new URL(url).origin : url);
 const addressOf = (url: string): string => (URL.canParse(url) ? new URL(url).href : url);
 
 /**
@@ -145,7 +144,7 @@ const addressOf = (url: string): string => (URL.canParse(url) ? new URL(url).hre
 function mergeOAuthConfig(storedEncrypted: string, incomingRaw: string, moved: boolean): string {
   const existingParsed = JSON.parse(decryptApiKey(storedEncrypted));
   const incomingParsed = JSON.parse(incomingRaw);
-  if (incomingParsed.tokenUrl && existingParsed.tokenUrl && originOf(incomingParsed.tokenUrl) !== originOf(existingParsed.tokenUrl) && incomingParsed.clientSecret === undefined) {
+  if (incomingParsed.tokenUrl && existingParsed.tokenUrl && addressOf(incomingParsed.tokenUrl) !== addressOf(existingParsed.tokenUrl) && incomingParsed.clientSecret === undefined) {
     incomingParsed.clientSecret = null;
   }
   if (
@@ -242,6 +241,12 @@ export async function PATCH(
         { error: `The address changed, so paste the ${effectiveType === 'bearer' ? 'access token' : 'key'} again.` },
         { status: 400, headers: corsHeaders(request) }
       );
+    }
+
+    // An extra header can hold a key too: it goes to a new address only when the save names it
+    const oldHeaders = Object.keys((existing.headers as Record<string, string> | null) ?? {}).length;
+    if (moved && validatedData.headers === undefined && oldHeaders > 0) {
+      return NextResponse.json({ error: 'The address changed, so send the extra headers again.' }, { status: 400, headers: corsHeaders(request) });
     }
 
     // Build update data
