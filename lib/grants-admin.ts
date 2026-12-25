@@ -3,9 +3,10 @@ import { getMeterSettings, saveMeterSettings, scheduleMemberAllowance } from '@/
 import { getServerLimits } from '@/lib/bot-limits';
 import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
+import { answerFromSharedCredit } from '@/lib/credit-issue';
+import { answerRequestsOfMany, reopenRequests } from '@/lib/meter-requests';
 import {
   ClashRefused,
-  endProgram,
   endPrograms,
   endProgramsIn,
   listPrograms,
@@ -525,14 +526,25 @@ export async function endException(id: string, issuer: Issuer, now: Date = new D
 }
 
 export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string }, issuer: Issuer, now: Date = new Date()): Promise<ProgramView> {
-  return createGift(await giftInput(request, now), issuer, now);
+  // A gift of Instant Apps credit to people picked answers what they asked for, as extra usage answers an ask for computer time: in the
+  // gift's own save, so both are kept or neither. The credit itself is written when first needed, so "End it now" can still take it back
+  const asked = request.audience.kind === 'people' && scopeCovers(request.scope).includes('instant_apps') ? [...request.audience.userIds].sort() : [];
+  return createGift(await giftInput(request, now), issuer, now, async (tx) => {
+    await answerRequestsOfMany(asked, `gift:${request.grantKey ?? 'unkeyed'}`, now, 'apps', tx);
+  });
 }
 
 /** "End it now" for a gift: stops it reaching anyone new. Only a gift can be ended here, never a default or an exception. */
 export async function endGift(programId: string, issuer: Issuer, now: Date = new Date()): Promise<'ended' | 'already_ended' | 'not_found'> {
-  const program = await prisma.grantProgram.findUnique({ where: { id: programId }, select: { kind: true } });
+  const program = await prisma.grantProgram.findUnique({ where: { id: programId }, select: { kind: true, requestKey: true } });
   if (!program || program.kind !== 'gift') return 'not_found';
-  return endProgram(programId, issuer, now);
+  // What the gift answered and never paid for is asked for again, in the same commit as the end
+  return prisma.$transaction(async (tx) => {
+    const [result] = await endProgramsIn(tx, [programId], issuer, now);
+    // Also when it was ended already: an earlier Orbit ends a gift without opening its requests again, and ending it once more puts that right
+    if (result !== 'not_found' && program.requestKey) await answerFromSharedCredit(tx, await reopenRequests(`gift:${program.requestKey}`, programId, tx), now);
+    return result;
+  }, { timeout: 30_000, maxWait: 10_000 });
 }
 
 /** "Mark as billed": says a gift that was to be billed was, and when. Said once; a gift is never owed, so it cannot be marked. */

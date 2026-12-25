@@ -496,7 +496,8 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
     name: nameOf.get(request.personId) ?? 'Someone',
     woka: wokas.get(request.personId) ?? [],
     askedAt: request.createdAt.toISOString(),
-    category: request.what === 'apps' ? 'apps' : 'computer',
+    // Only what was actually asked for is named
+    ...(request.what === 'apps' || request.what === 'computer' ? { category: request.what } : {}),
     ...attribution(request),
   }));
 

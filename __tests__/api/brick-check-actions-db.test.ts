@@ -14,7 +14,7 @@ import { createConnection, disconnect, grantToBrick, removeGrant } from '@/lib/a
 import { forgetMyEverything } from '@/lib/bot-memory-person';
 import { createBrick } from '@/lib/brick-create';
 import { MAX_HANDED_RECORDS } from '@/lib/brick-check-records';
-import { claimDueRuns, markDelivered, finishRun, type DeliveredReport } from '@/lib/brick-items';
+import { checkRun, claimDueRuns, claimWork, markDelivered, finishRun, type DeliveredReport } from '@/lib/brick-items';
 import { prisma } from '@/lib/db';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -343,6 +343,66 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect((await forget(request({ userId: owner.uuid }, true), ctx)).status).toBe(200);
     expect(await prisma.brickCheckRecord.count({ where: { itemId } })).toBe(0);
     expect(JSON.stringify(await prisma.brickItemRun.findFirst({ where: { id: runId } }))).not.toContain('item-88');
+  });
+
+  it('gives a picked reminder only to a bot server that sends it without a model, and gives up one a rolled-back server was handed', async () => {
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const { ctx, choice, itemId, runId } = await sample(owner);
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
+    const remindAt = later();
+    expect((await tap(request({ ...choice, action: 'remind', remindAt }), ctx)).status).toBe(200);
+    const after = new Date(new Date(remindAt).getTime() + 1000);
+    const reminders = (work: { runs: { itemId: string; itemReminder?: unknown }[] }) => work.runs.filter((one) => one.itemId === itemId && one.itemReminder);
+    expect(reminders(await claimWork(after, 20, undefined, undefined, OLD_SERVER))).toEqual([]);
+    expect(await prisma.brickItemRun.count({ where: { itemId, itemReminder: true } })).toBe(0);
+    expect(reminders(await claimWork(after))).toHaveLength(1);
+    // Handed out, then the server is rolled back before it sends
+    const past = new Date(after.getTime() + 60 * 60_000);
+    expect(reminders(await claimWork(past, 1000, undefined, undefined, OLD_SERVER))).toEqual([]);
+    const given = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId, itemReminder: true } });
+    expect(given.state).toBe('dropped');
+    expect(await prisma.brickCheckRecord.count({ where: { itemId, settlement: 'remind' } })).toBe(1);
+    // A server that can send it takes the same run back, so a message that did go out is never sent twice
+    // A new try of it, so the server it was taken from can no longer report
+    expect(reminders(await claimWork(new Date(past.getTime() + 1000), 1000))).toMatchObject([{ runId: given.id, attempt: 2 }]);
+  });
+
+  it('takes a given-up reminder run back only for a reminder its message would have carried, else makes a new one', async () => {
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const { ctx, choice, itemId, runId } = await sample(owner);
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
+    const remindAt = later();
+    expect((await tap(request({ ...choice, action: 'remind', remindAt }), ctx)).status).toBe(200);
+    const after = new Date(new Date(remindAt).getTime() + 60_000);
+    expect((await claimWork(after, 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder)).toHaveLength(1);
+    await claimWork(new Date(after.getTime() + 60 * 60_000), 1000, undefined, undefined, OLD_SERVER);
+    const given = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId, itemReminder: true, state: 'dropped' } });
+    // The reminder that is due now was picked for after the given-up run's own time, though before it was claimed
+    await prisma.brickCheckRecord.updateMany({ where: { itemId, settlement: 'remind' }, data: { remindAt: new Date(given.dueAt.getTime() + 1000) } });
+    const again = (await claimWork(new Date(after.getTime() + 61 * 60_000), 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder);
+    expect(again).toHaveLength(1);
+    expect(again[0].runId).not.toBe(given.id);
+    expect(await checkRun(again[0].runId, again[0].attempt, new Date(after.getTime() + 61 * 60_000))).toEqual({ ok: true });
+  });
+
+  it('forgetting also drops what a kept report holds back beside what it raised', async () => {
+    const held = [{ source: 'mail', ref: 'held-31', state: 'sent' }];
+    const { ctx, target, runId } = await sample(owner, { ...message, held });
+    expect((await forget(request({ ...target, userId: owner.uuid }, true), ctx)).status).toBe(200);
+    expect(JSON.stringify(await prisma.brickItemRun.findUniqueOrThrow({ where: { id: runId } }))).not.toContain('held-31');
+  });
+
+  it.each(['disconnect', 'remove'] as const)('%s also drops that App\'s held-back references and keeps another App\'s', async (action) => {
+    const app = await createConnection(owner.id, { name: 'Parcel', serverUrl: 'https://example.test', authType: 'none', source: 'link' });
+    const grant = await grantToBrick(owner.id, app.id, owner.botId);
+    const held = [{ source: grant!.id, ref: 'held-51', state: 'sent' }, { source: 'calendar', ref: 'held-52', state: 'due' }];
+    const beside = await sample(owner, { ...message, held });
+    // One whose only trace of the App is what was held back
+    const onlyHeld = await sample(owner, { ...message, raised: [message.raised![1]], held: [held[0]] });
+    expect(await (action === 'disconnect' ? disconnect(owner.id, app.id) : removeGrant(owner.id, app.id, owner.botId))).toBe(true);
+    const kept = async (id: string) => (await prisma.brickItemRun.findUniqueOrThrow({ where: { id } })).deliveredReport as DeliveredReport;
+    expect((await kept(beside.runId)).held?.map((one) => one.ref)).toEqual(['held-52']);
+    expect((await kept(onlyHeld.runId)).held).toEqual([]);
   });
 
   it.each(['disconnect', 'remove'] as const)('%s removes the exact App and preserves another App and its reminder', async (action) => {
