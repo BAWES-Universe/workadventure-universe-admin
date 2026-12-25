@@ -23,7 +23,7 @@ import { holdScreenWrites, readBesideJob, resetScreenHomeForTests, untilScreenWr
 import { POST } from '@/app/api/bots/[id]/computer-look/route';
 import { LOOKS_A_MINUTE, resetLooksForTests } from '@/lib/computer-look';
 import { saveMeterSettings } from '@/lib/meter';
-import { lookPlaces, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
+import { underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -197,27 +197,52 @@ run('a Brick looks at its own computer, in a real database', () => {
     expect(await look(khalid)).toMatchObject({ now: true });
   });
 
-  it('one fence never waits for another on the same computer', async () => {
-    const began = Date.now();
-    expect(await withLooksHeldOff('bot-two-fences', () => withLooksHeldOff('bot-two-fences', async () => 'done'))).toBe('done');
-    expect(Date.now() - began).toBeLessThan(5_000);
+  const marks = async () => Number((await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n);
+
+  it('any number of fences and looks run at once, none waits for another, and nothing stays held', async () => {
+    const before = await marks();
+    let inside = 0;
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const stay = async () => { inside++; await gate; return 'done'; };
+    const all = [
+      ...Array.from({ length: 12 }, (_, n) => withLooksHeldOff(`many-${n % 3}`, stay)),
+      ...Array.from({ length: 12 }, (_, n) => underLookLock(`other-${n % 3}`, stay)),
+    ];
+    while (inside < 24) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await marks()).toBeGreaterThan(before);
+    open();
+    expect(await Promise.all(all)).toEqual(Array(24).fill('done'));
+    expect(await marks()).toBe(before);
+  });
+
+  it('two looks at once never read each other as a fence', async () => {
+    const answers = await Promise.all(Array.from({ length: 20 }, () => underLookLock('same-brick', async () => 'sent')));
+    expect(answers).toEqual(Array(20).fill('sent'));
   });
 
   it('a fence that fails still says why, and runs once', async () => {
     let times = 0;
+    const before = await marks();
     await expect(withLooksHeldOff('no-such-brick', async () => { times++; throw new Error('fence broke'); })).rejects.toThrow('fence broke');
     expect(times).toBe(1);
+    expect(await marks()).toBe(before);
   });
 
-  it('with every place taken a look says the server is busy, and sends nothing', async () => {
-    const khalid = await person('busy');
-    await working(khalid);
-    const taken = [lookPlaces.tryTake(), lookPlaces.tryTake(), lookPlaces.tryTake()];
-    const before = looks();
-    expect(await look(khalid)).toMatchObject({ now: false, notNow: 'busy' });
-    expect(looks()).toBe(before);
-    taken.forEach((release) => release?.());
-    expect(await look(khalid)).toMatchObject({ now: true });
+  it('a lost connection lets go of the marks, and the next one is made on a new one', async () => {
+    const before = await marks();
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    let inside = false;
+    const running = withLooksHeldOff('lost-brick', async () => { inside = true; await gate; return 'done'; });
+    while (!inside) await new Promise((resolve) => setTimeout(resolve, 20));
+    await prisma.$queryRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(await marks()).toBe(before);
+    expect(await underLookLock('lost-brick', async () => 'sent')).toBe('sent');
+    open();
+    expect(await running).toBe('done');
+    expect(await marks()).toBe(before);
   });
 
   it('a computer the provider says is asleep is not sent a command (a command would wake it)', async () => {

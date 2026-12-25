@@ -45,7 +45,7 @@ import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
-import { inventoryPlaces, underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
+import { underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
 import { takeInventory } from '@/lib/computer-look-script';
 import { computersArePaused } from '@/lib/capability-pause';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
@@ -3171,20 +3171,16 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
  * fence and the machine's rest do. Best effort: a take that fails keeps the one before.
  */
 async function keepInventory(botId: string, providerRef: string, provider: Provider): Promise<void> {
-  // The place is waited for before this counts as a look: nothing waits for a command that is not about to be sent
-  const release = await inventoryPlaces.take();
   await readBesideJob(botId, async (stillOn) => {
-    const inventory = await underLookLock(botId, 15_000, async (db) => {
-      const row = await db.brickComputer.findUnique({ where: { botId } });
+    const inventory = await underLookLock(botId, async () => {
+      const row = await prisma.brickComputer.findUnique({ where: { botId } });
       if (!stillOn() || row?.providerRef !== providerRef || row.machine !== 'working') return null;
       return takeInventory((command) => provider.exec(providerRef, command, { timeoutMs: 15_000 }), new Date());
     });
     if (!inventory || inventory === 'fenced') return;
     // Only the inventory is written, so a list taken since stands, and never over one that was read later
     await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = jsonb_set("files_list"::jsonb, '{inventory}', ${JSON.stringify(inventory)}::jsonb) WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND "files_list" IS NOT NULL AND COALESCE("files_list"::jsonb -> 'inventory' ->> 'takenAt', '') <= ${inventory.takenAt}`;
-  })
-    .catch((error) => console.error('[Computer] Could not keep the inventory of a computer:', error instanceof Error ? error.message : 'unknown'))
-    .finally(release);
+  }).catch((error) => console.error('[Computer] Could not keep the inventory of a computer:', error instanceof Error ? error.message : 'unknown'));
 }
 
 /** How long a claim for handing over files is believed: the hand-over ends within its own time budget, so one older than this was left by a server that stopped. */

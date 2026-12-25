@@ -18,7 +18,7 @@ import { inventoryFrom, keptInventory, lookCommand, parseLookAnswer, type Invent
 import { redactFileText } from '@/lib/computer-redact';
 import { effectsOf, endingFacts, fileNameOf, filesMadeBy, type ReportEffect } from '@/lib/computer-report';
 import { handedPathsOf } from '@/lib/computer-file-cards';
-import { LONGEST_COMMAND_MS, lookPlaces, underLookLock } from '@/lib/computer-look-lock';
+import { LONGEST_COMMAND_MS, underLookLock } from '@/lib/computer-look-lock';
 import { readBesideJob } from '@/lib/computer-screen-home';
 import { stepsOf } from '@/lib/computer-job-steps';
 import { BRICK_SHAPE } from '@/lib/agent37/rates';
@@ -37,8 +37,7 @@ export interface LookInput {
 }
 
 /** Why the computer was not looked at just now: it is asleep, control is changing hands, it did not answer, or it was looked at too often in the last minute. */
-/** `busy`: this server is reading as many computers as it reads at once. */
-export type NotNow = 'asleep' | 'changing_hands' | 'unreachable' | 'too_many' | 'busy';
+export type NotNow = 'asleep' | 'changing_hands' | 'unreachable' | 'too_many';
 
 export interface LookedFile {
   path: string;
@@ -168,20 +167,20 @@ async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unk
     const awake = provider.awakeOnce ? await provider.awakeOnce(ref, AWAKE_TIMEOUT_MS) : await provider.awake(ref);
     if (!awake) return 'asleep';
     let gone: NotNow | null = null;
-    const release = lookPlaces.tryTake();
-    if (!release) return 'busy';
     const done = await readBesideJob(botId, (stillOn) =>
-      // Under the lock a rest or a take-over waits for, on whichever server it runs
-      underLookLock(botId, LOOK_TIMEOUT_MS, async (db) => {
+      // Marked as a look, which a rest or a take-over waits for on whichever server it runs
+      underLookLock(botId, async () => {
         // Read again right before the command: the job may have ended, the machine gone to rest or control started to move while the provider was asked
-        const still = await db.brickComputer.findUnique({ where: { botId } });
-        const holding = await db.computerJob.count({ where: { botId, status: { in: HOLDING } } });
+        const [still, holding] = await Promise.all([
+          prisma.brickComputer.findUnique({ where: { botId } }),
+          prisma.computerJob.count({ where: { botId, status: { in: HOLDING } } }),
+        ]);
         if (still?.controlState === 'fencing' || still?.controlState === 'returning') gone = 'changing_hands';
         // A rest that stopped waiting for this look has gone ahead: a command now would wake the computer again
         else if (!stillOn() || !still || still.providerRef !== ref || !still.enabled || still.machine !== 'working' || holding === 0) gone = 'asleep';
         return gone ? null : provider.exec(ref, lookCommand(ask), { timeoutMs: LOOK_TIMEOUT_MS });
       }),
-    ).finally(release);
+    );
     if (done === 'fenced' || !done) return gone ?? 'changing_hands';
     if (done.exitCode !== 0 || done.truncated) return 'unreachable';
     return parseLookAnswer(done.stdout) ?? 'unreachable';
