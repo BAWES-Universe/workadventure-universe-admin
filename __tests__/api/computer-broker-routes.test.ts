@@ -183,7 +183,7 @@ describe('the running jobs', () => {
     const answer = await running(req('GET'));
     expect(await answer.json()).toEqual({ jobs: [job], nextCursor: 'next_j' });
     expect(answer.headers.get('Cache-Control')).toBe('no-store');
-    expect(list).toHaveBeenLastCalledWith(50, null);
+    expect(list).toHaveBeenLastCalledWith(50, null, false);
     list.mockRejectedValueOnce(new Error('db'));
     expect((await running(req('GET'))).status).toBe(500);
   });
@@ -192,9 +192,11 @@ describe('the running jobs', () => {
     const list = computer.runnableJobsPage as jest.Mock;
     list.mockResolvedValue({ jobs: [], nextCursor: null });
     await running(req('GET', undefined, undefined, '?cursor=2026-01-01T00:00:00.000Z_abc'));
-    expect(list).toHaveBeenLastCalledWith(50, '2026-01-01T00:00:00.000Z_abc');
+    expect(list).toHaveBeenLastCalledWith(50, '2026-01-01T00:00:00.000Z_abc', false);
+    await running(req('GET', undefined, undefined, '?hands=1'));
+    expect(list).toHaveBeenLastCalledWith(50, null, true);
     await running(req('GET', undefined, undefined, `?cursor=${'x'.repeat(500)}`));
-    expect(list).toHaveBeenLastCalledWith(50, null);
+    expect(list).toHaveBeenLastCalledWith(50, null, false);
   });
 });
 

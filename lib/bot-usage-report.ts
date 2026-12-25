@@ -81,7 +81,8 @@ export async function botUsageReport(
              "channel", "talked_person_id" AS person_id, "talked_guest" AS guest,
              CASE WHEN "talked_guest" THEN "talked_user_id" END AS guest_id,
              "provider_id", "key_owner_id",
-             count(*)::int AS replies,
+             -- A call that is part of answering adds its tokens and cost, and is not a reply
+             (count(*) FILTER (WHERE NOT "not_reply"))::int AS replies,
              coalesce(sum("tokens_used"), 0)::float8 AS tokens,
              sum("cost_micros") FILTER (WHERE "cost_basis" IN (${Prisma.join(PRICED)}))::float8 AS cost_micros,
              (count(*) FILTER (WHERE "cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join(PRICED)})))::int AS unpriced,

@@ -179,3 +179,10 @@ describe('what a job keeps and how well it was recorded', () => {
     expect(READ_PAD_MS).toBeGreaterThanOrEqual(CLOCK_SKEW_MS);
   });
 });
+
+describe("the Brick's look at its own page", () => {
+  it('is not somewhere the browser went, while anything else on the computer itself is', () => {
+    const read = parseReadBack(back([line({ h: '127.0.0.1:41233', p: '/.universe-check/party.html' }), line({ h: '127.0.0.1:3000', p: '/app' }), line({ p: '/.universe-check/x' })]));
+    expect(read.lines.map((l) => ('host' in l ? `${l.host}${l.path}` : l.kind))).toEqual(['127.0.0.1:3000/app', 'shop.example/.universe-check/x']);
+  });
+});

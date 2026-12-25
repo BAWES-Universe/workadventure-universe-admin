@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
+import { runningExtra } from '@/lib/meter-grants';
+import { getMeterSettings } from '@/lib/meter';
+import { monthOf } from '@/lib/meter-values';
 
 /**
  * What Brick tells the person about a job that their month of computer time, or a spending limit they set, paused (piece 3 of the computer job controls), kept as rows
@@ -12,11 +16,12 @@ import { prisma } from '@/lib/db';
  *    job or every computer is busy. `carried_on` then comes only in the write that sets the job running (never while it waits in line).
  *  - `screen_back` (8 Dec): "You closed my screen, so I took it back and carried on with “<title>”. Tap Take over any time." Once per automatic hand back (the person left the screen and it did not come back in time).
  *  - `reminder` (8 Dec): "“<title>” is still waiting for you." Once per wait, halfway through the wait a super admin set for a job nobody has answered.
+ *  - `month_low`: "most of this month's computer time is used…" Once a month for each person, after a piece of their work ends (the usage screens approved 25 Dec).
  * The person's own Pause, Resume, Cancel and Stop are never told back to them (they just did it). Orbit never speaks in a chat: the bot server reads these with the reports
  * (it must say it understands the kinds) and says each one; no number and no price is ever in them.
  */
 
-export const TELLING_KINDS = ['paused', 'carried_on', 'can_carry_on', 'back_in_line', 'screen_back', 'reminder'] as const;
+export const TELLING_KINDS = ['paused', 'carried_on', 'can_carry_on', 'back_in_line', 'screen_back', 'reminder', 'month_low'] as const;
 export type TellingKind = (typeof TELLING_KINDS)[number];
 
 /** Writes one thing to tell, in the caller's transaction (which holds the job's row lock: the sequence is read and written under it). */
@@ -25,6 +30,30 @@ export async function tellIn(tx: Prisma.TransactionClient, jobId: string, kind: 
   const seq = (last._max.seq ?? 0) + 1;
   await tx.computerJobTelling.create({ data: { jobId, seq, kind, why, heldScreen: !!extra.heldScreen, createdAt: now } });
   return seq;
+}
+
+/**
+ * The one warning before a month of computer time runs out: written once a month for each person, when work of theirs ends with nine tenths of the month used and
+ * room to start still left (with no room left, the pause says it). It names no amount. True when it was written.
+ */
+export async function warnMonthLow(jobId: string, roomMicros: number, now: Date = new Date()): Promise<boolean> {
+  const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { personId: true } });
+  if (!job) return false;
+  const state = await memberAllowance(job.personId, now, await getMeterSettings());
+  if (!state || state.unlimited || state.leftMicros === null) return false;
+  const extra = await runningExtra(job.personId, now);
+  const total = state.baseMicros * (extra?.multiplier ?? 1) + state.creditTotalMicros;
+  const left = state.leftMicros - (await heldRoom(job.personId, now));
+  if (total <= 0 || left > total / 10 || left < roomMicros) return false;
+  return prisma.$transaction(async (tx) => {
+    // Two pieces of their work ending together take turns here, so the month's warning is written once
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`month_low:${job.personId}`}))`;
+    const told = await tx.computerJobTelling.count({ where: { kind: 'month_low', createdAt: { gte: monthOf(now).start }, job: { personId: job.personId } } });
+    if (told > 0) return false;
+    await tx.$queryRaw`SELECT id FROM computer_jobs WHERE id = ${jobId} FOR UPDATE`;
+    await tellIn(tx, jobId, 'month_low', null, now);
+    return true;
+  });
 }
 
 /**
@@ -87,7 +116,7 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
       seen.push(one.id);
       // A newer telling replaces this one when it is of the older kinds (each says the state of the job as it was) or of the same kind. `reminder` and `screen_back` say something of their
       // own and replace nothing else: a reminder written while a `carried_on` waited unsaid would otherwise make it stale for good, though the job is still on the machine
-      const newer = await prisma.computerJobTelling.count({ where: { jobId: one.jobId, seq: { gt: one.seq }, OR: [{ kind: { notIn: ['reminder', 'screen_back'] } }, { kind: one.kind }] } });
+      const newer = await prisma.computerJobTelling.count({ where: { jobId: one.jobId, seq: { gt: one.seq }, OR: [{ kind: { notIn: ['reminder', 'screen_back', 'month_low'] } }, { kind: one.kind }] } });
       const job = one.job;
       // `screen_back` is written when the hand back begins and is true once the job is Brick's again: while the computer is still going back (`returning`) it is neither offered nor made stale (the sweep finishes a return whose leader died)
       if (one.kind === 'screen_back' && job.bot?.computer?.controlState === 'returning') continue;
@@ -100,8 +129,8 @@ export async function tellingsToTell(limit: number, now: Date, kinds?: readonly 
       // ...and it is told only of a job that is running or waiting: one back in line (a person's manual restart into a busy queue, a start that did not take) is not carrying on yet (CodeRabbit on #1025, 57)
       const onTheMachine = job.status === 'running' || job.status === 'waiting';
       // `screen_back` is true while Brick has the job again (it carried on): never said while the screen is the person's again or the job is paused. `reminder` is true while the job still waits, and Brick's to wait for (the person has not answered, nobody took it over since), and only for the wait it was written in: one not yet said when that wait was answered and a new one began is stale, so two never land close together
-      const stillTrue =
-        !ended &&
+      // `month_low` is about the month, not the job: true for as long as that month lasts, though the job has ended
+      const stillTrue = one.kind === 'month_low' ? one.createdAt.getTime() >= monthOf(now).start.getTime() : !ended &&
         newer === 0 &&
         (one.kind === 'carried_on'
           ? onTheMachine && !pausedNow

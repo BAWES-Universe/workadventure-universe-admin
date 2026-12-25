@@ -719,7 +719,7 @@ run('a Brick’s computer, in a real database', () => {
       await finishJob(job.job.id, 'failed', minutes(5), null, 'ours');
       const [item] = await activityFor(sara.id);
       expect(item).toMatchObject({ title: 'Visa form', state: 'refunded', spentMicros: null });
-      expect(item.lines).toEqual([{ label: 'Computer, 5 minutes', note: 'Nothing' }]);
+      expect(item.lines).toEqual([expect.objectContaining({ label: 'Computer, 5 minutes', note: 'Nothing' })]);
     });
 
     it('is the same when the worker was lost: a job whose room lapsed is stopped by the sweep and not charged to the person', async () => {
@@ -734,7 +734,7 @@ run('a Brick’s computer, in a real database', () => {
       // Activity says the same for a job stopped by an error as for one that failed: refunded, nothing taken
       const [item] = await activityFor(sara.id);
       expect(item).toMatchObject({ title: 'A', state: 'refunded', spentMicros: null });
-      expect(item.lines).toEqual([{ label: 'Computer, 1 hour', note: 'Nothing' }]);
+      expect(item.lines).toEqual([expect.objectContaining({ label: 'Computer, 1 hour', note: 'Nothing' })]);
     });
 
     it('is written the same way when the sweep writes it later, and a job that ran fine or was stopped by the person is still theirs', async () => {

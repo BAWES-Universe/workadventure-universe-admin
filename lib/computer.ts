@@ -6,8 +6,9 @@ import { ownsBrick } from '@/lib/brick';
 import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
+import { closeHandSteps, cutHandSteps, sweepHandSteps, tidyHandSteps } from '@/lib/computer-hands-cut';
 import { drawComputerCredit } from '@/lib/computer-credit';
-import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
+import { DISK_ROOM_PREFIX, diskRoomKey, heldRoom, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
 import { checkSpend } from '@/lib/spend-rules';
 import { priceChanges, pinnedMicrosPerMinute } from '@/lib/spend-rules-values';
@@ -34,7 +35,7 @@ import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
 import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
-import { tellIn } from '@/lib/computer-tellings';
+import { tellIn, warnMonthLow } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { reconcileComputers } from '@/lib/computer-reconcile';
@@ -52,6 +53,7 @@ import { cleanEndNote } from '@/lib/computer-report';
 import { hasFinishIntent, hasPoolCutoff, hasTurnAdmitted, lockCutoff, lockRelayReach } from '@/lib/computer-faults';
 import { extendHoldIn } from '@/lib/computer-lease';
 import { epochMatches, leaseUntil, lockJob, lockJobRow, noEndingWhere, ownerWhere, SUPERSEDED, type EpochSaid } from '@/lib/computer-owner';
+import { endAnswerWait, leaveHandoverWait } from '@/lib/computer-hands-wait';
 import { POOL_BUSY_WORDS } from '@/lib/task-receipt-words';
 import { recordRefundObligationsForBrick, sweepRefundObligations } from '@/lib/computer-refunds';
 import { decidePendingForPurge, decideRunnerFinish, lockPerson, readGiveBackLimits, writeDecision, writeOrbitDecision, markDeliveredLate, noteEffectSettled, sweepGiveBackDecisions, sweepLateEvidence, type Verdict } from '@/lib/computer-giveback';
@@ -64,7 +66,10 @@ import {
   screenHeldByPerson,
   outwardWait,
   costOfSeconds,
+  countedTo, waitedIn,
   givenBackJob,
+  ourEnding,
+  OUR_ENDINGS,
   type FinishCause,
   isOver,
   roomFor,
@@ -173,7 +178,7 @@ export interface ComputerView {
    */
   queued: ViewedJob[];
   /** The person's month for computers: the share left (0 to 1), or null when no allowance is set up yet. Never a count or a price. */
-  month: { leftFraction: number; unlimited: boolean; endsAt: Date } | null;
+  month: { leftFraction: number; unlimited: boolean; endsAt: Date; /** Too little is left to start or carry on a job: a job paused for it offers Ask for more. */ out: boolean } | null;
   files: { bytes: number; savedAt: Date | null; /** What was on the computer when its last job ended; null until one has. */ list: FilesList | null };
   /** The day its files came from, after a restore from a backup. */
   restoredFrom: Date | null;
@@ -283,16 +288,25 @@ export function providerFor(row: { provider: string } | null): Provider | null {
   return row && row.provider !== provider.kind ? null : provider;
 }
 
+/** A Brick's machine only when it is working now, for ending the Brick's own steps on it (lib/computer-hands-cut): ending never wakes one. */
+export async function handsReach(botId: string): Promise<{ ref: string; provider: Provider } | null> {
+  const row = await prisma.brickComputer.findUnique({ where: { botId } });
+  const provider = providerFor(row);
+  return row?.providerRef && provider && row.machine === 'working' ? { ref: row.providerRef, provider } : null;
+}
+
 /** A person's month as the owner is shown it: a share, never a count or a price. */
-async function monthOfPerson(personId: string, now: Date): Promise<ComputerView['month']> {
+async function monthOfPerson(personId: string, now: Date, microsPerMinute: number | null): Promise<ComputerView['month']> {
   const settings = await getMeterSettings();
   const state = await memberAllowance(personId, now, settings);
   if (!state || settings.memberAllowanceMicros === null) return null;
   const endsAt = monthOf(now).end;
-  if (state.unlimited || state.leftMicros === null) return { leftFraction: 1, unlimited: true, endsAt };
+  if (state.unlimited || state.leftMicros === null) return { leftFraction: 1, unlimited: true, endsAt, out: false };
   // Against what they have now: their month (the default, or what an exception says for them) and credit given to them for computers
   const total = state.baseMicros + state.creditTotalMicros;
-  return { leftFraction: total > 0 ? Math.max(0, Math.min(1, state.leftMicros / total)) : 0, unlimited: false, endsAt };
+  // The same room a start asks for, after what is already held: less than that and nothing starts or carries on
+  const out = state.leftMicros - (await heldRoom(personId, now)) < roomFor(settings.renewMinutes, microsPerMinute);
+  return { leftFraction: total > 0 ? Math.max(0, Math.min(1, state.leftMicros / total)) : 0, unlimited: false, endsAt, out };
 }
 
 /** What the owner sees about a Brick's computer. Null when the Brick is not theirs. Reads only: it never makes or wakes anything. */
@@ -324,7 +338,7 @@ export async function computerView(botId: string, ownerId: string, now: Date = n
     machine: (row?.machine ?? 'none') as MachineState,
     job: holding ? viewed(holding) : null,
     queued: jobs.filter((job) => job.status === 'queued').map(viewed),
-    month: row?.enabled ? await monthOfPerson(ownerId, now) : null,
+    month: row?.enabled ? await monthOfPerson(ownerId, now, providerFor(row)?.microsPerMinute() ?? null) : null,
     files: { bytes: toNumber(row?.filesBytes), savedAt: row?.filesSavedAt ?? null, list: readFilesList(row?.filesList) },
     restoredFrom: row?.restoredFrom ?? null,
     olderCopyUsed: !!row && row.olderCopyUsed,
@@ -1232,7 +1246,7 @@ export interface JobOrigin {
   ref: string;
 }
 
-type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number }>; /** The look at that chat file, made only when this start would MAKE a job (after the job its run or key made, or the one it carries on, was found): a start that is answered by an existing job never meets a file that was removed since. */ fileCheck?: () => Promise<{ ok: true; files: Array<{ id: string; name: string; bytes: number }> } | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }> };
+type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number }>; /** The Brick that chats does the job itself, with the computer as its own tools (header `X-Computer-Hands`, lib/computer-hands): decided here, once, so an agent and the Brick never both work one request. */ hands?: boolean; /** The look at that chat file, made only when this start would MAKE a job (after the job its run or key made, or the one it carries on, was found): a start that is answered by an existing job never meets a file that was removed since. */ fileCheck?: () => Promise<{ ok: true; files: Array<{ id: string; name: string; bytes: number }> } | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }> };
 type Begun = { done: Started } | { created: { id: string } };
 
 export async function startJob(input: StartInput, now: Date = new Date()): Promise<Started> {
@@ -1458,7 +1472,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   };
   let created;
   try {
-    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(files?.length ? { inputs: { create: files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
+    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, hands: input.hands === true, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(files?.length ? { inputs: { create: files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
     if (input.acks && input.startKey) {
       // A start that acks: decided under the person's lock in the SAME transaction that makes the job, so two starts at once cannot both pass. An earlier start of this person on this Brick that the game has not confirmed
       // (the oldest is named) makes this one make nothing; a job this very key made (a start of it at the same moment) is the answer instead
@@ -2690,9 +2704,12 @@ export async function renewJob(
       // The finalizer owns the ending once an intent is kept or a cutoff is decided: no room is added, nothing is written
       if ((await hasFinishIntent(tx, jobId)) || (await hasPoolCutoff(tx, jobId))) return { kind: 'ending' as const };
       if (job.status === 'queued') return { kind: 'ok' as const, epoch: job.ownerEpoch };
-      const key = (await tx.computerJob.findUnique({ where: { id: jobId }, select: { reservationKey: true } }))?.reservationKey;
+      const held = await tx.computerJob.findUnique({ where: { id: jobId }, select: { reservationKey: true, stretchStarted: true, answerWaitSince: true } });
+      const key = held?.reservationKey;
       if (!key) return { kind: 'over' as const };
-      const room = await renewRoomIn(tx, { key, moreMicros }, now);
+      // While it waits for the person's answer nothing is counted, so nothing more of their month is taken: the hold is renewed as it is
+      const waitsForThem = !!held.stretchStarted && !!held.answerWaitSince && held.answerWaitSince >= held.stretchStarted;
+      const room = await renewRoomIn(tx, { key, moreMicros: waitsForThem ? 0 : moreMicros }, now);
       if (room.ok) {
         // The machine was read awake for this renewal: the stretch is proved up to the moment the renewal began (the read came after it). Never moved back
         if (look === 'awake') await tx.$executeRaw`UPDATE "computer_jobs" SET "awake_proved_at" = ${now} WHERE "id" = ${jobId} AND "stretch_started" IS NOT NULL AND "stretch_started" <= ${now} AND ("awake_proved_at" IS NULL OR "awake_proved_at" < ${now})`;
@@ -2872,6 +2889,18 @@ const saidByIntent = (intent: { outcome: string; why: string | null; cause: stri
   run: intent.run,
 });
 
+/** After finished work, the month's one warning when it is due (lib/computer-tellings). Never holds up or fails the finish. */
+async function warnWhenMonthLow(jobId: string, now: Date): Promise<void> {
+  try {
+    const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { bot: { select: { computer: true } } } });
+    const settings = await getMeterSettings();
+    const microsPerMinute = providerFor(job?.bot.computer ?? null)?.microsPerMinute() ?? null;
+    await warnMonthLow(jobId, roomFor(settings.renewMinutes, microsPerMinute), now);
+  } catch (error) {
+    console.error('[Computer] Could not look whether the month is nearly used:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 /**
  * The one way a runner's finish ends a job. `guard` is what the very write that lands the ending must still find true (the control generation the runner acts under, Brick's control, the owner epoch of the worker that ends it), `intentFirst` that no finish intent was kept
  * before it (read under the cutoff lock in that write: when one was, the job ends as the intent said, never as this finish says). Answers whether the generation had moved (`stale`), whether THIS call wrote the ending (`ended`), whether
@@ -2905,6 +2934,7 @@ async function finishWith(
     }
     if (!report.intent) break;
   }
+  if (report.ended && said.outcome === 'done') await warnWhenMonthLow(jobId, said.now);
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, include: JOB_INCLUDE });
   return { stale: report.stale === true, superseded: report.superseded === true, ended: report.ended === true, notBrick: report.notBrick === true, job: job ? jobView(job) : null };
 }
@@ -3316,7 +3346,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       return;
     }
     const held = job.status === 'running' || job.status === 'waiting';
-    const stretch = held && job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
+    const stretch = held && job.stretchStarted ? Math.max(0, Math.round((countedTo(job, now).getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
     seconds = job.secondsRun + stretch;
     // Post-0.5.0 B, an `unanswered` ending (the sweep's): the machine is read once, as a renewal reads it. Found asleep (a stop that landed late and nothing renewed since), the stretch ends at the last proof of awake and only those
     // seconds are priced, never the time up to this ending. A look that does not answer is priced the same way (second GPT audit, O3, Opus): what a person is charged is only ever what was proved, so an hour of waiting is never billed to them
@@ -3349,19 +3379,20 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       control: 'brick',
       stretchStarted: null,
       secondsRun: seconds,
+      waitedSeconds: { increment: waitedIn(job, now) },
       pricedUntil,
       agentResponseId: null,
       brief: null,
       // What it waited for is kept when nobody answered, so Brick can say which step it waited at; no wait is left to tell about
       endWaitingFor: endedBy === 'unanswered' ? job.waitingFor : null,
       handoverUntold: false,
-      // The person's own Stop, a computer turned off and a Brick deleted are never told: they just did it
-      endToldAt: silentEnding(endedBy) ? now : null,
+      // The person's own Stop, a computer turned off and a Brick deleted are never told: they just did it. A job the Brick did itself and finished is not told either: it delivered it in the chat as it went
+      endToldAt: silentEnding(endedBy) || (job.hands && status === 'done') ? now : null,
       ...(note ? { endNote: note } : {}),
       // A job that finished well and writes files hands them over next: it says so in the SAME write that ends it, so there is no moment when it is over and nothing says its time is
       // still to be added (a sweep that settled its room in that gap would settle too little, and a room's first settlement is the one kept). The hand-over clears it when it is
       // done; one that never runs (the server stopped) leaves a mark that ages out after HAND_OVER_ALIVE_MS, and the sweep settles the job then, once
-      ...(outside && held && status === 'done' && job.writes ? { handOverAliveAt: now } : {}),
+      ...(outside && held && status === 'done' && job.writes && !job.hands ? { handOverAliveAt: now } : {}),
     } as const;
     // An ending the runner reported as ours is decided from the relay's durable rows and the bound on goodwill (lib/computer-giveback), in the same transaction that
     // writes the ending and under the person's give-back lock, so two of their jobs ending together cannot both take the last give-back. A job that is not given back
@@ -3370,7 +3401,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     // A failure the runner did not call ours is read against the rows too (the turns it named, or the last turn with a row): a confirmed fault of ours is given back, an unresolved one is bounded goodwill, nothing recorded stays the person's
     const hintJudged = runner !== null && runner.hint !== 'ours' && endedBy === null && status === 'failed' && job.startedAt !== null;
     // An ending Orbit saw itself is always given back; it is kept in the same record
-    const orbitSeen = runner === null && (endedBy === 'error' || endedBy === 'pool') && job.startedAt !== null;
+    const orbitSeen = runner === null && ourEnding(endedBy) && job.startedAt !== null;
     const turnHold = held && !!job.firstTurnSentAt && !job.agentResponseId;
     // `pauses` is part of every end write: a pause and a start between the read and the write restore the other fields to what was read, and the end that follows must be made from the pause count of the row it ends (its copy goes with it)
     const where = { id: jobId, status: job.status, secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, pauses: job.pauses, ...(guard.notStarted ? { queuedFor: job.queuedFor, stepDone: job.stepDone } : {}), ...(guard.reservation ? { reservationKey: guard.reservation } : {}), ...(guard.generation !== undefined && guard.generation !== null ? { controlGeneration: guard.generation } : {}), ...(guard.brick ? { control: 'brick' as const } : {}), ...(guard.owner ? { ownerEpoch: guard.owner.epoch ?? 0 } : {}), ...(guard.observed ? { control: guard.observed.control, controlGeneration: guard.observed.controlGeneration, ownerEpoch: guard.observed.ownerEpoch, leaseVersion: guard.observed.leaseVersion, handoverSeq: guard.observed.handoverSeq } : {}), agentResponseId: job.agentResponseId };
@@ -3510,16 +3541,21 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   await revokeJobTokens(jobId, now).catch((error) => console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'));
   // A turn the agent was still running is cancelled, so it does not go on working (and spending) for a job that is over
   if (outside && held && job.agentResponseId) await cancelAgentTurn(job.botId, job.agentResponseId);
+  // The same for a job the Brick does itself: its commands are ended, with what they started, before its files are handed over
+  if (outside && job.hands) await cutHandSteps(job.botId, handsReach, jobId);
   // A job that was ever paused may have its sign-ins put away: they go with its ending, whatever the ending
   if (outside && job.pauses > 0) await dropProfile(job.botId, jobId, now).catch((error) => console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'));
 
   // A job that finished well hands over the files it made while its machine is still awake for it (the file card). The time that takes is the machine held for the
   // job, so it is counted with the job's; one that cannot be handed over is only named in the message. It never holds up the end of the job for long: it is limited by time.
   // The message about it waits for the ending to be closed below, so it never goes without its cards.
-  if (outside && held && status === 'done') seconds += await handOverJobFiles(job, now);
+  // A job the Brick does itself sent its files in the chat as it went: none is handed over again as a card
+  if (outside && held && status === 'done' && !job.hands) seconds += await handOverJobFiles(job, now);
   // The chat files copied onto the computer for this job go with its ending, whatever the ending (file reading, step 5). Before the list of files after a job is taken, so a copy is never listed as the person's file
   // A job that was paused and is still in line (not held) keeps its copy while it waits for its turn; ended there (the person stopped it), the copy goes too. `removeJobInputs` leaves a computer that is not working alone, so no sleeping machine is woken for it
   if (outside && (held || job.pauses > 0)) await removeJobInputs(job.id, job.botId);
+  // What its steps printed leaves the computer with it
+  if (outside && job.hands) await tidyHandSteps(job.botId, job.id, handsReach);
 
   try {
     if (job.reservationKey) {
@@ -3799,7 +3835,7 @@ async function giveBackMissingModelCalls(batch: number, botId: string | undefine
       WITH matching AS (
         SELECT j."id", j."person_id" AS "personId", j."ended_at" AS "endedAt"
         FROM "computer_jobs" j
-        WHERE (j."status" IN ('failed', 'stopped') AND j."ended_by" IN ('error', 'pool')) ${only}
+        WHERE (j."status" IN ('failed', 'stopped') AND j."ended_by" IN (${Prisma.join([...OUR_ENDINGS])})) ${only}
           AND (
             EXISTS (SELECT 1 FROM "meter_events" e WHERE e."source_ref" = 'computer_jobs:' || j."id" AND e."job_id" = j."id" AND e."kind" = 'model_call' AND e."pool" = 'computer' AND e."payer_kind" = 'universe' AND e."person_key" = 'person:' || j."person_id" AND ${CALL_IN_LAST_STRETCH})
             -- ...or the job's own time, written against the person by an end that overlapped the decision that gave the job back (the decision found no event to detach)
@@ -3862,6 +3898,8 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   let started = 0;
   // What the provider keeps up between jobs (the real one builds its image, a step at a time); a failure here never stops the sweep
   await getComputerProvider()?.maintain().catch((error) => console.error('[Computer] The provider could not be kept up:', error instanceof Error ? error.message : 'unknown'));
+  // A step of a job that stopped, paused or changed hands that could not be proved ended at the time
+  await sweepHandSteps(handsReach, batch).catch((error) => console.error('[Computer] Steps could not be ended:', error instanceof Error ? error.message : 'unknown'));
   // Give-backs that could not be decided yet (Limits, or an outside effect still to be confirmed) are decided again, and an old one is told to Sentry
   await sweepGiveBackDecisions(now).catch((error) => console.error('[Computer] The give-back decisions could not be decided again:', error instanceof Error ? error.message : 'unknown'));
   // Evidence that was stored while a decision was being made is looked at again for every decision it is newer than (the route that stores it does not have to succeed at that)
@@ -3906,13 +3944,16 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   });
   // A job waiting for its person (it asked them to take over, or they did) is not one that went quiet: the worker renews nothing
   // while it waits, so the sweep renews the room for them, a little before it would lapse. If the allowance cannot give more, the job still stops safely.
+  // A job the Brick does itself has no worker that renews: it is renewed here too while its owner still beats (a bot server that
+  // stopped beating renews nothing, and the room lapses as any worker's does). No room left pauses it, as a refused renewal does.
   const soon = await prisma.meterReservation.findMany({
     where: { state: 'held', expiresAt: { gt: now, lte: new Date(now.getTime() + PERSON_RENEW_AHEAD_MS) }, jobId: { not: null }, reservationKey: { startsWith: 'computer:job:' } },
     take: 200,
   });
   for (const reservation of soon) {
     const job = reservation.jobId ? await prisma.computerJob.findUnique({ where: { id: reservation.jobId } }) : null;
-    if (job && job.status === 'waiting' && job.reservationKey === reservation.reservationKey) await renewJob(job.id, now, { epoch: job.ownerEpoch });
+    const beating = !!job && job.hands && job.status === 'running' && !!job.ownerLeaseUntil && job.ownerLeaseUntil > now;
+    if (job && (job.status === 'waiting' || beating) && job.reservationKey === reservation.reservationKey) await renewJob(job.id, now, { epoch: job.ownerEpoch });
   }
   const lapsed = await prisma.meterReservation.findMany({ where: { state: 'held', expiresAt: { lte: now }, jobId: { not: null }, reservationKey: { startsWith: 'computer:job:' } }, take: 200 });
   for (const reservation of lapsed) {
@@ -4233,11 +4274,12 @@ export async function requestHandoverAs(
     let landed = 0;
     if (job.status === 'running') {
       // The stretch so far is counted, and the machine stays awake for them
-      const stretch = job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
+      const stretch = job.stretchStarted ? Math.max(0, Math.round((countedTo(job, now).getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
       const done = await tx.computerJob.updateMany({
         where: { id: jobId, status: 'running', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts },
         // A new wait is one more thing to tell the person, once (the report back); asked again while it waits it is the same wait
-        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
+        // A job the Brick does itself counts nothing from here until the person takes the screen or answers (lib/computer-hands-wait)
+        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, waitedSeconds: { increment: waitedIn(job, now) }, stretchStarted: job.stretchStarted ? now : null, ...(job.hands ? { answerWaitSince: now, answerWaitAsked: true } : {}), handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
       });
       landed = done.count;
     } else if (job.status === 'waiting') {
@@ -4316,6 +4358,9 @@ async function fenceMachineHeld(botId: string, stillLeader: StillLeader | undefi
       if (turn.agentResponseId) await provider.cancelTurn(ref, turn.agentResponseId).catch((error) => console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown'));
       await prisma.computerJob.updateMany({ where: { id: turn.id, agentResponseId: turn.agentResponseId }, data: { agentResponseId: null } });
     }
+    // The steps of a job the Brick does itself are closed too: one still on its way never starts, and what runs is ended (the fence below would stop it as well)
+    await closeHandSteps(botId);
+    await cutHandSteps(botId, handsReach);
     // The mark is Orbit's own (never read back from the computer, where the agent could have rewritten it). A computer row with none (a machine made ready before marks
     // were kept here, or one whose mark was damaged) cannot be proved clear: it goes the way an unproved fence goes, and the next wake takes a mark
     // A restart Orbit is doing right now (a restore, park, clear or the clean-up after a job, all under the clean claim) saves the new browser's parts only once it is done:
@@ -4516,6 +4561,7 @@ export async function agentCannotRun(botId: string): Promise<boolean> {
  */
 async function moveJobsToPerson(botId: string, now: Date): Promise<{ changed: number; moved: number }> {
   // The jobs already waiting for the person are theirs first: from here a job that starts sees the person has the machine and waits
+  await leaveHandoverWait(prisma, { botId }, now);
   const changed = await prisma.computerJob.updateMany({ where: { botId, status: 'waiting', control: 'brick' }, data: { control: 'person', leaseVersion: { increment: 1 } } });
   let moved = 0;
   for (let round = 0; round < 5; round++) {
@@ -4523,10 +4569,10 @@ async function moveJobsToPerson(botId: string, now: Date): Promise<{ changed: nu
     if (runningJobs.length === 0) break;
     moved += runningJobs.length;
     for (const running of runningJobs) {
-      const stretch = running.stretchStarted ? Math.max(0, Math.round((now.getTime() - running.stretchStarted.getTime()) / SECOND)) : 0;
+      const stretch = running.stretchStarted ? Math.max(0, Math.round((countedTo(running, now).getTime() - running.stretchStarted.getTime()) / SECOND)) : 0;
       await prisma.computerJob.updateMany({
         where: { id: running.id, status: 'running' },
-        data: { status: 'waiting', waitingFor: null, control: 'person', secondsRun: running.secondsRun + stretch, stretchStarted: running.stretchStarted ? now : null, readyWhat: null, readyWhere: null, leaseVersion: { increment: 1 } },
+        data: { status: 'waiting', waitingFor: null, control: 'person', secondsRun: running.secondsRun + stretch, waitedSeconds: { increment: waitedIn(running, now) }, stretchStarted: running.stretchStarted ? now : null, readyWhat: null, readyWhere: null, leaseVersion: { increment: 1 } },
       });
     }
   }
@@ -4799,14 +4845,14 @@ async function wakeForReturn(botId: string): Promise<'up' | 'pending'> {
  * version moves, as every change of a job's billed basis does.
  */
 async function bankStretches(botId: string, now: Date, held: 'brick' | 'person', ref: string): Promise<void> {
-  const running = await prisma.computerJob.findMany({ where: { botId, status: 'running', NOT: { stretchStarted: null } }, select: { id: true, secondsRun: true, stretchStarted: true, awakeProvedAt: true } });
+  const running = await prisma.computerJob.findMany({ where: { botId, status: 'running', NOT: { stretchStarted: null } }, select: { id: true, secondsRun: true, stretchStarted: true, awakeProvedAt: true, answerWaitSince: true, answerWaitAsked: true } });
   for (const job of running) {
     if (!job.stretchStarted) continue;
     const proof = provedAtOf(job, now)?.getTime() ?? job.stretchStarted.getTime();
     const stop = held === 'person' ? await prisma.computerPowerOp.findFirst({ where: { botId, providerRef: ref, sentAt: { gt: job.stretchStarted } }, orderBy: { sentAt: 'asc' }, select: { sentAt: true } }) : null;
     const cap = Math.min(now.getTime(), Math.max(proof, stop?.sentAt.getTime() ?? 0));
-    const stretch = Math.max(0, Math.round((cap - job.stretchStarted.getTime()) / SECOND));
-    await prisma.computerJob.updateMany({ where: { id: job.id, status: 'running', stretchStarted: job.stretchStarted }, data: { secondsRun: job.secondsRun + stretch, stretchStarted: null, awakeProvedAt: new Date(cap), leaseVersion: { increment: 1 } } });
+    const stretch = Math.max(0, Math.round((Math.min(cap, countedTo(job, now).getTime()) - job.stretchStarted.getTime()) / SECOND));
+    await prisma.computerJob.updateMany({ where: { id: job.id, status: 'running', stretchStarted: job.stretchStarted }, data: { secondsRun: job.secondsRun + stretch, waitedSeconds: { increment: waitedIn(job, new Date(cap)) }, stretchStarted: null, awakeProvedAt: new Date(cap), leaseVersion: { increment: 1 } } });
   }
 }
 
@@ -4816,6 +4862,8 @@ async function bankStretches(botId: string, now: Date, held: 'brick' | 'person',
  * machine answered at `now`, which is also the proof the stretch carries from here).
  */
 async function restartBankedStretches(botId: string, now: Date): Promise<void> {
+  // A job still waiting for its person's answer goes on waiting in the new stretch
+  await prisma.computerJob.updateMany({ where: { botId, status: 'running', stretchStarted: null, prepState: null, NOT: [{ awakeProvedAt: null }, { answerWaitSince: null }] }, data: { stretchStarted: now, answerWaitSince: now, awakeProvedAt: now, leaseVersion: { increment: 1 } } });
   await prisma.computerJob.updateMany({ where: { botId, status: 'running', stretchStarted: null, prepState: null, NOT: { awakeProvedAt: null } }, data: { stretchStarted: now, awakeProvedAt: now, leaseVersion: { increment: 1 } } });
 }
 
@@ -5404,6 +5452,8 @@ export interface RunnableJob {
   continuesJobId: string | null;
   /** The chat files this job was started with (file reading, step 5): the runner brings them onto the computer before its first turn, and tells the agent where they are. Names only; empty for every other job. */
   files: string[];
+  /** A job the Brick does itself: where it was asked and the person's chat there, so a bot server that takes it up can answer them. */
+  asked?: { matrixUserId: string | null; userId: string | null; isGuest: boolean; room: string | null; ownerEpoch: number };
 }
 
 /** The most jobs one page of the running list holds. */
@@ -5427,17 +5477,42 @@ function readCursor(cursor: string | null | undefined): { startedAt: Date; id: s
 }
 
 /**
+ * Jobs an agent turn was working (or had in line) when the Brick began to do its work itself (lib/computer-hands). The bot server that
+ * works that way runs no agent, so each is stopped, its files stay on the computer, and the person is told where it stands (`moved`).
+ * One whose person holds the screen is left until they hand it back, and one whose ending is already on record is finished as that.
+ * Asked with every sweep of such a server, so one an older server started meanwhile is moved too. Those in line go first, so ending
+ * a job never starts another of these.
+ */
+export async function moveOldJobs(now: Date = new Date(), batch: number = SWEEP_BATCH): Promise<number> {
+  const old = await prisma.computerJob.findMany({ where: { hands: false, status: { in: ['queued', 'running', 'waiting'] }, control: 'brick', finishIntent: { is: null } }, select: { id: true }, orderBy: [{ status: 'asc' }, { createdAt: 'asc' }], take: batch });
+  let moved = 0;
+  for (const { id } of old) {
+    const report: EndReport = {};
+    // Each by itself: one that cannot be ended is reported and tried again, and never holds up the rest
+    try {
+      await endJob(id, 'stopped', 'updated', now, false, undefined, true, null, false, { brick: true }, report);
+    } catch (error) {
+      Sentry.captureException(error, { tags: { area: 'computer', step: 'move_old_job' }, extra: { jobId: id } });
+      continue;
+    }
+    if (report.ended) moved += 1;
+  }
+  return moved;
+}
+
+/**
  * Jobs running under Brick's hands now (not waiting for their person, not in the person's hands), oldest first and then by id, a page at a
  * time: the runner asks for each page after the one it has, so no running job stays out of its sight however many there are. A cursor
  * that is not understood starts from the beginning.
  */
-export async function runnableJobsPage(limit = 50, cursor?: string | null): Promise<RunnablePage> {
+export async function runnableJobsPage(limit = 50, cursor?: string | null, /** The jobs the Brick does itself (lib/computer-hands), or those an agent turn works: never both in one list. */ hands = false): Promise<RunnablePage> {
   const size = Math.max(1, Math.min(limit, RUNNABLE_PAGE_MAX));
   const after = readCursor(cursor);
   const rows = await prisma.computerJob.findMany({
     where: {
       status: 'running',
       control: 'brick',
+      hands,
       // A job that carries on is listed only once its browser is settled: a runner that took it up earlier would work on a browser that is not its own (GPT round 6, finding 7). A fresh job is listed only once its ready write has landed (`stretch_started`):
       // the ready write is the one signal that its machine is up and its time is booked, so no runner owns a job whose machine is still waking (CodeRabbit on #1025, O44)
       prepState: null,
@@ -5446,13 +5521,15 @@ export async function runnableJobsPage(limit = 50, cursor?: string | null): Prom
     },
     orderBy: [{ startedAt: 'asc' }, { id: 'asc' }],
     take: size + 1,
-    select: { id: true, botId: true, title: true, brief: true, writes: true, agentResponseId: true, startedAt: true, continuesJobId: true, // Every file the job was started with that is not taken off yet (a copy under way and a failed one too): the runner asks to bring them before its first turn, and a failed one is answered by that ask with its reason (never dropped from the list)
+    select: { id: true, botId: true, personId: true, originKind: true, originRef: true, ownerEpoch: true, title: true, brief: true, writes: true, agentResponseId: true, startedAt: true, continuesJobId: true, // Every file the job was started with that is not taken off yet (a copy under way and a failed one too): the runner asks to bring them before its first turn, and a failed one is answered by that ask with its reason (never dropped from the list)
     inputs: { where: { state: { in: ['pending', 'copying', 'copied', 'failed'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
   });
   const page = rows.slice(0, size);
   const last = page[page.length - 1];
+  const people = hands && page.length > 0 ? await prisma.user.findMany({ where: { id: { in: [...new Set(page.map((row) => row.personId))] } }, select: { id: true, matrixChatId: true, uuid: true, isGuest: true } }) : [];
+  const whoOf = new Map(people.map((person) => [person.id, person]));
   return {
-    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => input.name) })),
+    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => input.name), ...(hands ? { asked: { matrixUserId: whoOf.get(row.personId)?.matrixChatId ?? null, userId: whoOf.get(row.personId)?.uuid ?? null, isGuest: whoOf.get(row.personId)?.isGuest ?? false, room: row.originKind === 'dm' ? row.originRef : null, ownerEpoch: row.ownerEpoch } } : {}) })),
     nextCursor: rows.length > size && last?.startedAt ? cursorOf(last.startedAt, last.id) : null,
   };
 }
@@ -5462,11 +5539,11 @@ export async function runnableJobs(limit = 50): Promise<RunnableJob[]> {
   return (await runnableJobsPage(limit)).jobs;
 }
 
-export async function getJob(jobId: string): Promise<(JobView & { botId: string; personId: string; /** The control generation the job is on now (it moves each time the person takes the machine and each time it is handed back): what a runner says it acts under. */ controlGeneration: number; /** Who owns the job: the epoch of the worker that last claimed it (0 = nobody ever did), and that worker's run. A runner claims with the epoch it saw here. */ ownerEpoch: number; ownerRun: string | null; /** Set only while the job is still on and its runner has committed to ending it (the finish still to be completed); null otherwise, an ended job included. */ finishPending: FinishPending | null; /** The job was paused before: its runner carries on in the same agent conversation, starting with the resume words. */ resumed: boolean; /** Its last pause took the screen back from the person in the middle of their step: on resume the runner asks the person for that step again (as a paused waiting job does). */ askAgain: boolean; /** How many times the person chose to restart this job's computer, and (only while that ask is still open: until the person has had the screen and handed back) the ask that was open then: Brick gets its page ready again and asks with the same words. */ restarts: number; restartAsk: { kind: WaitingFor | 'person'; what: string | null; where: string | null } | null }) | null> {
+export async function getJob(jobId: string): Promise<(JobView & { botId: string; personId: string; /** Set when the Brick that chats does the job itself (lib/computer-hands). */ hands?: true; /** With `hands`: how long a question to the person waits, the same rule as for a job nobody answers. */ answerMinutes?: number; /** The control generation the job is on now (it moves each time the person takes the machine and each time it is handed back): what a runner says it acts under. */ controlGeneration: number; /** Who owns the job: the epoch of the worker that last claimed it (0 = nobody ever did), and that worker's run. A runner claims with the epoch it saw here. */ ownerEpoch: number; ownerRun: string | null; /** Set only while the job is still on and its runner has committed to ending it (the finish still to be completed); null otherwise, an ended job included. */ finishPending: FinishPending | null; /** The job was paused before: its runner carries on in the same agent conversation, starting with the resume words. */ resumed: boolean; /** Its last pause took the screen back from the person in the middle of their step: on resume the runner asks the person for that step again (as a paused waiting job does). */ askAgain: boolean; /** How many times the person chose to restart this job's computer, and (only while that ask is still open: until the person has had the screen and handed back) the ask that was open then: Brick gets its page ready again and asks with the same words. */ restarts: number; restartAsk: { kind: WaitingFor | 'person'; what: string | null; where: string | null } | null }) | null> {
   const row = await prisma.computerJob.findUnique({ where: { id: jobId }, include: { ...JOB_INCLUDE, finishIntent: true } });
   if (!row) return null;
   const pending = row.finishIntent && !isOver(row.status) ? pendingOf(row.finishIntent) : null;
-  return { ...jobView(row), botId: row.botId, personId: row.personId, controlGeneration: row.controlGeneration, ownerEpoch: row.ownerEpoch, ownerRun: row.ownerRun, finishPending: pending, resumed: row.pauses > 0, askAgain: row.pauses > 0 && !!(await prisma.computerJobPause.findUnique({ where: { jobId_n: { jobId: row.id, n: row.pauses } }, select: { heldScreen: true } }))?.heldScreen, restarts: row.restarts, restartAsk: row.restartedAt && row.restartKind ? { kind: row.restartKind as WaitingFor | 'person', what: row.restartWhat, where: row.restartWhere } : null };
+  return { ...jobView(row), botId: row.botId, personId: row.personId, controlGeneration: row.controlGeneration, ownerEpoch: row.ownerEpoch, ownerRun: row.ownerRun, finishPending: pending, ...(row.hands ? { hands: true as const, answerMinutes: (await getBrickLimits()).computerWait } : {}), resumed: row.pauses > 0, askAgain: row.pauses > 0 && !!(await prisma.computerJobPause.findUnique({ where: { jobId_n: { jobId: row.id, n: row.pauses } }, select: { heldScreen: true } }))?.heldScreen, restarts: row.restarts, restartAsk: row.restartedAt && row.restartKind ? { kind: row.restartKind as WaitingFor | 'person', what: row.restartWhat, where: row.restartWhere } : null };
 }
 
 /**
@@ -5523,6 +5600,8 @@ async function claimJobIn(
       if (job.ownerEpoch !== 0 && job.ownerLeaseUntil && job.ownerLeaseUntil > now) return { ok: false as const, reason: 'held' as const, until: job.ownerLeaseUntil };
       await tx.$executeRaw`UPDATE "computer_jobs" SET "owner_epoch" = "owner_epoch" + 1, "owner_run" = ${input.run}, "lease_version" = "lease_version" + 1, "prepare_claimed_at" = NULL, "owner_lease_until" = ${leaseUntil(now)} WHERE "id" = ${jobId}`;
       await revokeJobTokens(jobId, now, undefined, tx);
+      // A question the last owner had open went with it (a yes card): the wait ends here, and the job's time counts again from now
+      if (job.status === 'running') await endAnswerWait(tx, jobId, job.ownerEpoch + 1, now);
       return { ok: true as const, epoch: job.ownerEpoch + 1 };
     },
     { timeout: 15_000, maxWait: 15_000 },
@@ -5698,7 +5777,7 @@ export async function computerTimeInBooks(botId: string, now: Date = new Date())
   // a write that failed shows here). Once the jobs are gone nothing can find those calls to give them back, so the Brick waits for the next sweep
   const owed = await prisma.$queryRaw<Array<{ n: bigint }>>(Prisma.sql`
     SELECT COUNT(*)::bigint AS "n" FROM "computer_jobs" j
-    WHERE j."bot_id" = ${botId} AND (j."status" IN ('failed', 'stopped') AND j."ended_by" IN ('error', 'pool'))
+    WHERE j."bot_id" = ${botId} AND (j."status" IN ('failed', 'stopped') AND j."ended_by" IN (${Prisma.join([...OUR_ENDINGS])}))
       AND (
         EXISTS (SELECT 1 FROM "meter_events" e WHERE e."source_ref" = 'computer_jobs:' || j."id" AND e."job_id" = j."id" AND e."kind" = 'model_call' AND e."pool" = 'computer' AND e."payer_kind" = 'universe' AND e."person_key" = 'person:' || j."person_id" AND ${CALL_IN_LAST_STRETCH})
         -- ...or the job's own time, written against the person by an end that overlapped the decision that gave the job back (the same condition the repair sweep looks for): once the job is gone nothing can find it to detach it
@@ -5718,6 +5797,7 @@ export const controlInternals = {
   tryStart: (jobId: string, now: Date, options: Parameters<typeof tryStart>[2] = {}) => tryStart(jobId, now, options),
   startNext,
   cancelAgentTurn,
+  cutHandSteps: (botId: string, jobId?: string) => cutHandSteps(botId, handsReach, jobId),
   restIfUnheld,
   recordComputerTime,
   recordJobVisits,

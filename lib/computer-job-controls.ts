@@ -30,7 +30,7 @@ import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
 import { revokeJobTokens } from '@/lib/computer-token';
 import { settleRoomIn } from '@/lib/meter-allowance';
 import { pinnedMicrosPerMinute } from '@/lib/spend-rules-values';
-import { costOfSeconds, isOver, type PausedWhy } from '@/lib/computer-values';
+import { costOfSeconds, countedTo, waitedIn, isOver, type PausedWhy } from '@/lib/computer-values';
 import { dropProfile, parkProfile, settlePark, signInsKept } from '@/lib/computer-browser-profile';
 import { grantsPrintIn, tellIn } from '@/lib/computer-tellings';
 import { releaseIfUnheld } from '@/lib/computer-control';
@@ -285,9 +285,9 @@ export async function decidePauseIn(tx: Prisma.TransactionClient, jobId: string,
   if (options.clock) now = options.clock();
   const job = await tx.computerJob.findUniqueOrThrow({
     where: { id: jobId },
-    select: { botId: true, secondsRun: true, secondsBilled: true, stretchStarted: true, reservationKey: true, startedAt: true, pauses: true, firstTurnSentAt: true, agentResponseId: true, awakeProvedAt: true },
+    select: { botId: true, secondsRun: true, secondsBilled: true, stretchStarted: true, reservationKey: true, startedAt: true, pauses: true, firstTurnSentAt: true, agentResponseId: true, awakeProvedAt: true, answerWaitSince: true, answerWaitAsked: true },
   });
-  const stretch = job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
+  const stretch = job.stretchStarted ? Math.max(0, Math.round((countedTo(job, now).getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
   const counted = job.secondsRun + stretch;
   // Post-0.5.0 B: only the seconds the machine was proved awake. The stretch is one run from its readiness `began` (the hand-overs in between carry it on in `seconds_run`); the proof is the last renewal that read the machine
   // awake, or that readiness itself. Never more than was counted, never less than nothing
@@ -328,6 +328,7 @@ export async function decidePauseIn(tx: Prisma.TransactionClient, jobId: string,
       secondsRun: 0,
       awakeProvedAt: null,
       secondsBilled: { increment: seconds },
+      waitedSeconds: { increment: waitedIn(job, pricedUntil ?? now) },
       stretchStarted: null,
       reservationKey: null,
       // The agent's conversation is kept (`agent_session_id`): it carries on in it. The turn it was on is over
@@ -382,6 +383,8 @@ export async function afterPause(jobId: string, decided: PauseDecision, asked: D
   const now = decided.at;
   // Rule C: only now, and only the turn the commit read
   if (decided.responseId) await controlInternals.cancelAgentTurn(botId, decided.responseId);
+  // A job the Brick does itself has no turn: its commands are ended instead, with what they started
+  await controlInternals.cutHandSteps(botId, jobId);
   await bookPause(jobId, n, now);
   // Where its browser went so far is kept before anything can clear it
   await controlInternals.recordJobVisits({ id: jobId, botId, startedAt: (await prisma.computerJobPause.findUnique({ where: { jobId_n: { jobId, n } }, select: { startedAt: true } }))?.startedAt ?? null }, now);

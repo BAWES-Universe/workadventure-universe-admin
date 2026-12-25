@@ -2421,6 +2421,10 @@ model BotsAiUsage {
   // opened an image). Universe pays for it and it is that person's Universe AI use, but it is not a reply: it is never counted in their
   // Universe AI window, a bot's own limit per person, the guests' pool or a goal's share, and it never limits anyone's own key.
   imageRead       Boolean  @default(false) @map("image_read")
+  // A model call that is part of answering and not the answer itself (the Brick's loop books each call as it ends and one row per
+  // message is the reply). Its cost and tokens count as usage; the row is never a reply. Such a row is also marked `greeting`, which
+  // every reply count already leaves out.
+  notReply        Boolean  @default(false) @map("not_reply")
   // The run of a goal or task this call was made for (game #2002), when the bot server says. A run with a call here has started using its
   // room, so it no longer holds a place in it. Null for chat and for a bot server that does not send it.
   brickRunId      String?  @map("brick_run_id") @db.VarChar(36)
@@ -4041,6 +4045,12 @@ model ComputerJob {
   stretchStarted DateTime? @map("stretch_started")
   /// Post-0.5.0 B: the last moment this job's machine was proved awake under its billed stretch (null = only the readiness that began it). A machine found asleep ends the stretch here.
   awakeProvedAt  DateTime? @map("awake_proved_at")
+  /// A job the Brick does itself that waits for its person's answer (a yes, a question): since when. That time is not counted
+  /// (lib/computer-values `countedTo`). One older than the current stretch is a finished wait's leftover and means nothing.
+  answerWaitSince DateTime? @map("answer_wait_since")
+  answerWaitAsked Boolean @default(false) @map("answer_wait_asked")
+  /// Seconds of the finished waits for the person's answer, which were not counted (Usage says them).
+  waitedSeconds  Int       @default(0) @map("waited_seconds")
   /// Only the seconds a machine was proved awake were priced (found asleep at an ending): the moment of that proof. The time is priced over a window that ends here, not where it was found; null = priced to `ended_at`.
   pricedUntil    DateTime? @map("priced_until")
   createdAt      DateTime  @default(now()) @map("created_at")
@@ -4147,8 +4157,20 @@ model ComputerJob {
   /// A job that is getting ready and may not be worked on yet (GPT round 6, finding 7): `restoring` while its browser is being brought back after a pause, `recover` when that could not be settled. Such a job is
   /// not offered to a runner, cannot be claimed and authorizes no call. Null = ready (the usual).
   prepState      String?   @map("prep_state") @db.VarChar(10)
+  /// One seamless Brick: the job is done by the Brick that chats, with the computer as its own tools (lib/computer-hands), never by an agent turn. Decided at the start and never changed, so only one of the two ever works on a request.
+  hands          Boolean   @default(false)
+  /// Goes up with every step of a `hands` job that is admitted to the machine. The computer is told the highest step a Stop, Pause or take over closed, so a step that was still on its way never runs after it.
+  handSeq        Int       @default(0) @map("hand_seq")
+  /// The steps at or under this number are to be ended: written by the database itself (trigger `computer_jobs_hand_cut`) in the statement that stops, pauses, ends or hands over the job.
+  handCutTo      Int       @default(0) @map("hand_cut_to")
+  /// The steps at or under this number are proven ended on the computer. While it is under `handCutTo` the sweep ends the rest.
+  handCutSeq     Int       @default(0) @map("hand_cut_seq")
+  /// When the sweep last tried to end this job's steps.
+  handCutTried   DateTime? @map("hand_cut_tried")
 
   bot     Bot              @relation(fields: [botId], references: [id], onDelete: Cascade)
+  handSteps ComputerHandStep[]
+  handRecords ComputerHandRecord[]
   effects ComputerEffect[]
   faults  ComputerJobFault[]
   finishIntent ComputerFinishIntent?
@@ -4204,6 +4226,47 @@ model ComputerJobStep {
 
   @@unique([jobId, seq])
   @@map("computer_job_steps")
+}
+
+/// The record of a `hands` job (lib/computer-hands-record): what a bot server that restarts needs to lose nothing. Append only; removed by the database when the job is over.
+model ComputerHandRecord {
+  jobId String   @map("job_id")
+  n     Int
+  at    DateTime
+  kind  String   @db.VarChar(20)
+  data  Json
+
+  job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@id([jobId, n])
+  @@map("computer_hand_records")
+}
+
+/// One step the Brick did on its computer for a `hands` job: the private record of the work, and what makes a repeat of the same step id answer instead of running again. No output is ever on the row.
+model ComputerHandStep {
+  jobId      String    @map("job_id")
+  /// The caller's own id for the step (the same id is never run twice on a job)
+  stepId     String    @map("step_id") @db.VarChar(64)
+  personId   String    @map("person_id")
+  /// Why the Brick did it, in a short word of the bot server's (kept for the count of use)
+  purpose    String    @default("work") @db.VarChar(20)
+  // run | check | end | put | get | browser | setup
+  kind       String    @db.VarChar(10)
+  argsHash   String    @map("args_hash") @db.VarChar(64)
+  seq        Int
+  ownerEpoch Int       @map("owner_epoch")
+  generation Int
+  // running | done | failed | cut (stopped by a Stop, Pause or take over) | unknown (the answer was lost: never run again; a later look may settle it)
+  state      String    @default("running") @db.VarChar(10)
+  outcome    Json?
+  startedAt  DateTime  @default(now()) @map("started_at")
+  endedAt    DateTime? @map("ended_at")
+
+  job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@id([jobId, stepId])
+  @@index([state, startedAt])
+  @@map("computer_hand_steps")
 }
 
 /// One pause of a running job: the time it ran since it last started (`seconds`, from `startedAt` to `at`), priced on the room it held (`roomKey`, settled in the same transaction that paused it) and written

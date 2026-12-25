@@ -2,7 +2,7 @@ import * as Sentry from '@sentry/nextjs';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getComputerProvider, type ComputerProvider, type ProviderDay } from '@/lib/computer-provider';
-import { COLD_RUN_MAX_MS } from '@/lib/computer-values';
+import { COLD_RUN_MAX_MS, countedTo } from '@/lib/computer-values';
 
 /**
  * The daily check of our books against the computer provider's own bill (build handoff v2, section 8: "Reconciliation: daily, against
@@ -123,7 +123,7 @@ async function booksFor(day: string, now: Date): Promise<Books> {
   }
   const jobs = await prisma.computerJob.findMany({
     where: { startedAt: { not: null, lt: to }, OR: [{ endedAt: null }, { endedAt: { gt: from } }] },
-    select: { botId: true, startedAt: true, endedAt: true, secondsRun: true, stretchStarted: true },
+    select: { botId: true, startedAt: true, endedAt: true, secondsRun: true, stretchStarted: true, answerWaitSince: true },
   });
   // Two jobs that held the machine at the same time held it once: the time each held (the part of it inside the day, never more than the seconds it
   // recorded, from where it started) is put on a line per Brick and the line's covered length is what is counted, so overlapping read-only jobs are not
@@ -135,7 +135,7 @@ async function booksFor(day: string, now: Date): Promise<Books> {
     const from0 = Math.max(started.getTime(), from.getTime());
     const overlap = Math.max(0, (Math.min(ended.getTime(), to.getTime()) - from0) / 1000);
     // A job that is over held the machine for the seconds it recorded; one still running has its stretch so far besides
-    const held = job.endedAt ? job.secondsRun : job.secondsRun + (job.stretchStarted ? Math.max(0, (now.getTime() - job.stretchStarted.getTime()) / 1000) : 0);
+    const held = job.endedAt ? job.secondsRun : job.secondsRun + (job.stretchStarted ? Math.max(0, (countedTo(job, now).getTime() - job.stretchStarted.getTime()) / 1000) : 0);
     const length = Math.min(overlap, held) * 1000;
     if (length <= 0) continue;
     const list = spans.get(job.botId) ?? [];

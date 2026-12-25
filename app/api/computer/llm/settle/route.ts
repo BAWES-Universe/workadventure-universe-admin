@@ -19,6 +19,8 @@ const bodySchema = z
     route: z.enum(['universe-ai', 'own-key', 'provider']).optional(),
     tokens: z.object({ input: count, output: count, cached: count, reasoning: count }).strict().optional(),
     cutShort: z.boolean().optional(),
+    // The call failed on our side or was made again because of us: our cost, written against nobody
+    ours: z.boolean().optional(),
   })
   .strict();
 
@@ -49,6 +51,7 @@ export async function POST(request: NextRequest) {
       route: body.route ?? (body.payerPersonId ? 'own-key' : 'universe-ai'),
       tokens: body.tokens,
       cutShort: body.cutShort,
+      ours: body.ours,
     });
     return NextResponse.json(answer, { status: answer.ok ? 200 : 404 });
   } catch (error) {

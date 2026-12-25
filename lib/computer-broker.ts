@@ -26,12 +26,12 @@ import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
  * no turn, and a person who has taken over is never talked over.
  */
 
-type Live = { jobId: string; botId: string; generation: number; ownerEpoch: number; ref: string; sessionId: string | null; responseId: string | null; firstTurnSentAt: Date | null; /** "Try again" (piece 8): the ended job whose conversation this one carries on, or null. */ continuesJobId: string | null };
+export type Live = { jobId: string; botId: string; generation: number; ownerEpoch: number; ref: string; sessionId: string | null; responseId: string | null; firstTurnSentAt: Date | null; /** "Try again" (piece 8): the ended job whose conversation this one carries on, or null. */ continuesJobId: string | null; /** The job is done by the Brick that chats, with the computer as its tools (lib/computer-hands). */ hands: boolean };
 
 export type NotLive = { ok: false; reason: 'not_found' | 'not_running' | 'person_has_it' | 'no_machine' | 'finish_pending' | 'superseded' };
 
 /** The job as it stands, when Brick may act on it. `owner` is the worker that asks (the epoch it says): another worker's job is not its to act on (`superseded`); left out, for Orbit's own looks. */
-async function liveJob(jobId: string, owner?: { epoch: EpochSaid }): Promise<{ ok: true; job: Live; provider: NonNullable<ReturnType<typeof providerFor>> } | NotLive> {
+export async function liveJob(jobId: string, owner?: { epoch: EpochSaid }): Promise<{ ok: true; job: Live; provider: NonNullable<ReturnType<typeof providerFor>> } | NotLive> {
   const job = await prisma.computerJob.findUnique({ where: { id: jobId } });
   if (!job) return { ok: false, reason: 'not_found' };
   if (job.status === 'waiting' && job.control === 'person') return { ok: false, reason: 'person_has_it' };
@@ -44,7 +44,7 @@ async function liveJob(jobId: string, owner?: { epoch: EpochSaid }): Promise<{ o
   const row = await prisma.brickComputer.findUnique({ where: { botId: job.botId } });
   const provider = providerFor(row);
   if (!row?.providerRef || !provider || row.machine !== 'working') return { ok: false, reason: 'no_machine' };
-  return { ok: true, job: { jobId: job.id, botId: job.botId, generation: job.controlGeneration, ownerEpoch: job.ownerEpoch, ref: row.providerRef, sessionId: job.agentSessionId, responseId: job.agentResponseId, firstTurnSentAt: job.firstTurnSentAt, continuesJobId: job.continuesJobId }, provider };
+  return { ok: true, job: { jobId: job.id, botId: job.botId, generation: job.controlGeneration, ownerEpoch: job.ownerEpoch, ref: row.providerRef, sessionId: job.agentSessionId, responseId: job.agentResponseId, firstTurnSentAt: job.firstTurnSentAt, continuesJobId: job.continuesJobId, hands: job.hands }, provider };
 }
 
 /** Where the model relay is: an https address with no login, query or fragment, ending where /v1 begins. */
@@ -124,9 +124,11 @@ export async function prepareJob(jobId: string, relay: unknown, now: Date = new 
   // One key is made and written at a time for a job: ending the old keys, making the new one and writing it are one piece, so a second
   // prepare at the same moment cannot end this one's key after it was written, or write an older key over a newer one
   // A worker that does not own the job does not even take the claim (it would hold the real owner's prepare off for nothing): decided again, in the key's own transaction, below
-  const first = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { ownerEpoch: true } });
+  const first = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { ownerEpoch: true, hands: true } });
   if (!first) return { ok: false, reason: 'not_found' };
   if (!epochMatches(first.ownerEpoch, options.epoch)) return { ok: false, reason: 'superseded' };
+  // No agent works such a job, so it gets no model key (its own setup is a step, lib/computer-hands)
+  if (first.hands) return { ok: false, reason: 'not_running' };
   const claim = await claimOnJob(jobId, 'prepareClaimedAt', PREPARE_CLAIM_STALE_MS, PREPARE_CLAIM_WAIT_MS);
   if (claim === 'gone') return { ok: false, reason: 'not_found' };
   if (claim === 'busy') return { ok: false, reason: 'preparing' };
@@ -305,7 +307,7 @@ async function relayProbe(provider: NonNullable<ReturnType<typeof providerFor>>,
  * The git half of preparing a job: a "git" key and the shell that writes the login, when the job may have one; otherwise the shell
  * that removes it. Never fails the preparing: a computer without git still works, and the reason is only logged.
  */
-async function gitLoginFor(jobId: string, generation: number, now: Date, epoch: EpochSaid): Promise<{ on: boolean; command: string }> {
+export async function gitLoginFor(jobId: string, generation: number, now: Date, epoch: EpochSaid): Promise<{ on: boolean; command: string }> {
   const off = { on: false, command: NO_GIT_COMMAND };
   try {
     const access = await jobGitAccess(jobId);
@@ -332,13 +334,8 @@ export type StartedTurn =
   | { ok: false; reason: 'starting' }
   | { ok: false; reason: 'failed' };
 
-/**
- * Sends the agent a message and gives its events as they come. The turn's ids are kept on the job the moment they are known, and only
- * while the job is still the one that was asked: if the person took over in between, the turn is cancelled at once and the stream says it
- * was fenced. A second turn is never started on a conversation that is still working.
- */
-export async function startTurn(jobId: string, text: unknown, signal?: AbortSignal, owner: { epoch: EpochSaid } = { epoch: undefined }): Promise<StartedTurn> {
-  if (typeof text !== 'string' || text.trim() === '' || text.length > 200_000) return { ok: false, reason: 'failed' };
+/** `liveJob`, after waking a machine that a hand back or a bank left stopped. 'starting': a stop of ours may still land, the caller asks again. */
+export async function awakeJob(jobId: string, owner: { epoch: EpochSaid }): Promise<Awaited<ReturnType<typeof liveJob>> | { ok: false; reason: 'starting' }> {
   let live = await liveJob(jobId, owner);
   // A job that is Brick's and running on a machine that is stopped: a hand back that could not wake it yet (a stop of ours was still in flight) left it so, and nothing else will wake it before the next renewal finds it asleep. It is woken
   // here, waiting only for a live stop as a start does, and looked at again; a stop that still can land answers "starting", so the caller asks again (Opus on #1040)
@@ -350,8 +347,21 @@ export async function startTurn(jobId: string, text: unknown, signal?: AbortSign
     if (row && (await wakeIfStopped(row.botId, { ms: powerTiming().waitMs, dead: false })) === 'pending') return { ok: false, reason: 'starting' };
     live = await liveJob(jobId, owner);
   }
+  return live;
+}
+
+/**
+ * Sends the agent a message and gives its events as they come. The turn's ids are kept on the job the moment they are known, and only
+ * while the job is still the one that was asked: if the person took over in between, the turn is cancelled at once and the stream says it
+ * was fenced. A second turn is never started on a conversation that is still working.
+ */
+export async function startTurn(jobId: string, text: unknown, signal?: AbortSignal, owner: { epoch: EpochSaid } = { epoch: undefined }): Promise<StartedTurn> {
+  if (typeof text !== 'string' || text.trim() === '' || text.length > 200_000) return { ok: false, reason: 'failed' };
+  const live = await awakeJob(jobId, owner);
   if (!live.ok) return live;
   const { job, provider } = live;
+  // A job done by the Brick itself (lib/computer-hands) never has an agent turn: one request is worked by one of the two
+  if (job.hands) return { ok: false, reason: 'not_running' };
   // A turn is kept but its conversation is not known (the agent did not say it): whether it still runs cannot be asked, so the caller is
   // sent to reconnect to it; a turn that is gone says so there and its id is cleared
   if (job.responseId && !job.sessionId) return { ok: false, reason: 'busy', responseId: job.responseId };
