@@ -172,6 +172,7 @@ describe('the amounts a pay card names', () => {
     expect(card?.total).toHaveLength(10);
   });
   it.each(['You will pay $780.00', 'To be charged: $780.00', 'سيتم خصم $780.00'])('reads "%s" beside the form as what is paid', (line) => {
-    expect(on(`<form><p>Express $5.00</p><button id="x">Pay now</button></form><aside>${line}</aside>`)?.total).toEqual(['$780.00']);
+    // jsdom has no innerText: the line breaks a browser would give are written into the page
+    expect(on(`<form><p>Express $5.00</p><button id="x">Pay now</button></form>\n<aside>${line}</aside>`)?.total).toEqual(['$780.00']);
   });
 });
