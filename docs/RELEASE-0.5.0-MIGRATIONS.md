@@ -419,6 +419,7 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261225090000_brick_hands`
 253. `20261225120000_brick_counting`
 254. `20261225180000_brick_waited`
+255. `20261225210000_computer_job_ended_by_update`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
