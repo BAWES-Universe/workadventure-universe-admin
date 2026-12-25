@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'crypto';
 import { prisma } from '@/lib/db';
 import { BUDGET_PATH, LIMITS_PATH, superAdmins, toTell } from './check';
 import { warningMessage, type WarningFacts } from './values';
+import { monthOf } from '@/lib/meter-values';
 
 /**
  * The same warnings, said in the super admin's Universe chat by their own Brick. Orbit cannot send chat: the bot server asks for what is
@@ -49,7 +50,9 @@ export function pageUrl(path: string, env: NodeJS.ProcessEnv = process.env): str
 
 /** What is waiting to be said. A person with no Brick or no chat address still has the warning on Orbit home. */
 export async function claimMessages(now = new Date()): Promise<BudgetMessage[]> {
-  const open = await prisma.budgetWarning.findMany({ where: { closedAt: null }, orderBy: { openedAt: 'asc' } });
+  const all = await prisma.budgetWarning.findMany({ where: { closedAt: null }, orderBy: { openedAt: 'asc' } });
+  // A limit's warning is about its month: one not yet closed when the month turns is no longer true, and is not sent
+  const open = all.filter((warning) => !/^(limit|share)_/.test(warning.item) || warning.openedAt >= monthOf(now).start);
   if (!open.length) return [];
   const lease = randomUUID();
   const out: BudgetMessage[] = [];

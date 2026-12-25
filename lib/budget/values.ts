@@ -214,6 +214,8 @@ export interface WarningFacts {
   quiet?: number;
   /** Some use this month has no price, so `used` is the least it can be. */
   atLeast?: boolean;
+  /** Gifts and extra goes by the platform funding account's own budget, not the number on Limits. */
+  ownBudget?: boolean;
 }
 
 /** Another paid account that is switched on: one row each, told apart by a mark of the provider. */
@@ -257,7 +259,9 @@ export function warningTitle(facts: WarningFacts, lang: Lang = 'en'): string {
     const what = lang === 'ar' ? (computers ? 'ميزانية الشهر' : 'الحد الشهري') : computers ? 'monthly budget' : 'monthly limit';
     if (facts.share === 100 && shortForSomeone(facts)) return lang === 'ar' ? `${name}: بلغ ${what}` : `${name}: ${what} reached`;
     if (facts.share === 100) return lang === 'ar' ? `${name}: اكتمل استخدام ${what}` : `${name}: ${what} used up`;
-    return lang === 'ar' ? `${name}: استُخدم ${facts.share}% من ${what}` : `${name}: ${facts.share}% of the ${what} used`;
+    // Computers also count what is set aside, so a step can be reached before that much has been spent
+    const taken = computers ? (lang === 'ar' ? 'استُخدم أو حُجز' : 'used or set aside') : lang === 'ar' ? 'استُخدم' : 'used';
+    return lang === 'ar' ? `${name}: ${taken} ${facts.share}% من ${what}` : `${name}: ${facts.share}% of the ${what} ${taken}`;
   }
   if (facts.blocked) return lang === 'ar' ? `${name}: متوقفة` : `${name}: stopped`;
   if (facts.out || facts.days === null) return lang === 'ar' ? `${name}: نفد الرصيد` : `${name}: used up`;
@@ -281,9 +285,12 @@ function shareBody(facts: WarningFacts, lang: Lang, timeZone?: string): string {
   const amount = (value: number) => (seconds ? Math.floor(value / 60).toLocaleString('en') : usd(value));
   const used = amount(facts.used ?? 0);
   const ceiling = seconds ? `${amount(facts.ceiling ?? 0)} ${ar ? 'دقيقة' : 'minutes'}` : amount(facts.ceiling ?? 0);
-  const given = facts.item === 'share_gifts';
-  const sum = ar ? `${given ? 'مُنح' : 'استُخدم'} ${used}${facts.atLeast ? ' على الأقل' : ''} من ${ceiling} هذا الشهر.` : `${facts.atLeast ? 'At least ' : ''}${used} of ${ceiling} ${given ? 'given' : 'used'} this month.`;
-  if (facts.share !== 100) return sum;
+  const taken = facts.item === 'share_gifts' ? ['given', 'مُنح'] : facts.item === 'share_computers' ? ['used or set aside', 'استُخدم أو حُجز'] : ['used', 'استُخدم'];
+  const sum = ar ? `${taken[1]} ${used}${facts.atLeast ? ' على الأقل' : ''} من ${ceiling} هذا الشهر.` : `${facts.atLeast ? 'At least ' : ''}${used} of ${ceiling} ${taken[0]} this month.`;
+  // Raising the number on Limits would do nothing here, so it is not offered
+  const own = facts.ownBudget ? (ar ? ' المعمول به هو ميزانية حساب التمويل الخاص بالمنصة، لا الرقم في صفحة الحدود.' : ' The platform funding account’s own budget is the one in force, not the number on Limits.') : '';
+  if (facts.share !== 100) return `${sum}${own}`;
+  if (own) return `${sum} ${AT_LIMIT.share_gifts[ar ? 1 : 0]}.${own}`;
   // Gifts and extra can be full with money left: not enough of it for someone who is due credit
   if (shortForSomeone(facts)) {
     const until = facts.resetsAt ? dayWords(new Date(facts.resetsAt), lang, timeZone) : null;

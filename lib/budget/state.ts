@@ -86,8 +86,8 @@ export interface BudgetState {
   month: MonthState;
   computers: { heldMicros: number; setAsideMicros: number };
   speechSeconds: { used: number; ceiling: number | null };
-  /** The shared monthly limits and how far into each this month is. */
-  shares: ShareRow[];
+  /** The shared monthly limits and how far into each this month is. Null when they could not be read. */
+  shares: ShareRow[] | null;
   settings: MeterSettings;
 }
 
@@ -101,6 +101,8 @@ export interface ShareRow {
   reached: ShareStep | 0;
   /** Some use this month has no price, so `used` is the least it can be. */
   atLeast?: boolean;
+  /** Gifts and extra goes by the platform funding account's own budget, not the number on Limits. */
+  ownBudget?: boolean;
 }
 
 /** Too little left for a call of the usual size: the same test that turns new computer work away. */
@@ -155,7 +157,7 @@ export async function sharedLimits(now: Date = new Date()): Promise<ShareRow[]> 
     ...shareRow('share_computers', 'usd', Math.max(0, envelope.totalMicros - envelope.reservedMicros), computers, computers !== null && computersOut(envelope, computers), unpricedComputer > 0),
     ...shareRow('share_apps', 'usd', apps.everyone.usedMicros, apps.everyone.limitMicros, apps.everyone.atLimit, appPace.unpriced > 0),
     ...shareRow('share_speech', 'seconds', apps.speech.usedSeconds, speech, speech !== null && speechOut(apps.speech.usedSeconds, voice.limits.replySeconds, speech)),
-    ...shareRow('share_gifts', 'usd', rollout.issuedMicros, gifts, giftsOut),
+    ...shareRow('share_gifts', 'usd', rollout.issuedMicros, gifts, giftsOut).map((row) => (rollout.accountBudgetMicros === null ? row : { ...row, ownBudget: true })),
   ];
 }
 
@@ -402,7 +404,11 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
     month,
     computers: { heldMicros: envelope.reservedMicros, setAsideMicros: envelope.keptStorageMicros + envelope.reserveMicros },
     speechSeconds: { used: apps.speech.usedSeconds, ceiling: settings.speechCeilingSeconds },
-    shares: await sharedLimits(now),
+    // Their own reads failing leaves the balances and the days-left warnings working
+    shares: await sharedLimits(now).catch((error) => {
+      console.error('[Budget] The shared limits could not be read:', error instanceof Error ? error.name : 'unknown');
+      return null;
+    }),
     settings,
   };
 }

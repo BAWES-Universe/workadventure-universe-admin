@@ -592,23 +592,23 @@ run('the Budget page and its warnings', () => {
     await look(at(0.01));
     await look(at(0.02));
     expect(await openShares()).toEqual(['share_computers:50']);
-    expect(await homeTitles()).toEqual(['Computers: 50% of the monthly budget used']);
+    expect(await homeTitles()).toEqual(['Computers: 50% of the monthly budget used or set aside']);
     const [notice] = await openNotices(people.boss.id);
-    expect(notice.body).toBe('$21.00 of $40.00 used this month. Tap to change the limit.');
+    expect(notice.body).toBe('$21.00 of $40.00 used or set aside this month. Tap to change the limit.');
     expect(notice.href).toBe('/admin/limits');
     expect(await openNotices(people.other.id)).toHaveLength(0);
     const first = await claimMessages(at(0.02));
     expect(first).toHaveLength(1);
     expect(first[0]).toMatchObject({ botId: bossBrick, address: people.boss.matrix });
-    expect(first[0].text).toContain('**Computers: 50% of the monthly budget used.**');
-    expect(first[0].text).toContain('أجهزة الكمبيوتر: استُخدم 50% من ميزانية الشهر');
+    expect(first[0].text).toContain('**Computers: 50% of the monthly budget used or set aside.**');
+    expect(first[0].text).toContain('أجهزة الكمبيوتر: استُخدم أو حُجز 50% من ميزانية الشهر');
     expect(first[0].text).toContain('[Open Limits · افتح الحدود](https://orbit.example.test/admin/limits)');
     await messageSent(first[0].key, at(0.02));
 
     await spend(10);
     await look(at(0.03));
-    expect(await homeTitles()).toEqual(['Computers: 75% of the monthly budget used']);
-    expect(await sayAll(at(0.03))).toEqual(['Computers: 75% of the monthly budget used.']);
+    expect(await homeTitles()).toEqual(['Computers: 75% of the monthly budget used or set aside']);
+    expect(await sayAll(at(0.03))).toEqual(['Computers: 75% of the monthly budget used or set aside.']);
 
     // Used up: said once, by the 100% warning, and not again by the days-left one
     await spend(9);
@@ -626,7 +626,7 @@ run('the Budget page and its warnings', () => {
     await spend(32);
     await look(now);
     expect(await openShares()).toEqual(['share_computers:75']);
-    expect(await sayAll(now)).toEqual(['Computers: 75% of the monthly budget used.']);
+    expect(await sayAll(now)).toEqual(['Computers: 75% of the monthly budget used or set aside.']);
   });
 
   it('starts again under a raised limit, without repeating a step already passed there', async () => {
@@ -644,14 +644,14 @@ run('the Budget page and its warnings', () => {
     // The next step under the new number is news
     await spend(10);
     await look(at(0.03));
-    expect(await sayAll(at(0.03))).toEqual(['Computers: 75% of the monthly budget used.']);
+    expect(await sayAll(at(0.03))).toEqual(['Computers: 75% of the monthly budget used or set aside.']);
     // Raised far enough that nothing is half used: gone, and 50% is said again when it is reached
     await meter({ poolCeilingMicros: 200_000_000 });
     await look(at(0.04));
     expect(await openShares()).toEqual([]);
     await spend(60);
     await look(at(0.05));
-    expect(await sayAll(at(0.05))).toEqual(['Computers: 50% of the monthly budget used.']);
+    expect(await sayAll(at(0.05))).toEqual(['Computers: 50% of the monthly budget used or set aside.']);
   });
 
   it('never says a step twice when use only dips, and starts again each month', async () => {
@@ -722,6 +722,47 @@ run('the Budget page and its warnings', () => {
     expect(await gifts()).toMatchObject({ percent: 45, reached: 0 });
   });
 
+  it('does not send a message about a month that has ended, even before the check has closed its warning', async () => {
+    await settleShares([{ item: 'share_apps', used: 120_000_000, ceiling: 100_000_000, measure: 'usd', percent: 100, reached: 100 }], now);
+    expect(await claimMessages(new Date('2031-04-01T00:05:00.000Z'))).toEqual([]);
+    expect((await claimMessages(at(0.01))).length).toBeGreaterThan(0);
+  });
+
+  it('says computers money is used or set aside, since a step can be reached with nothing spent', async () => {
+    await meter({ poolCeilingMicros: 2_000_000, reserveMicros: 1_200_000 });
+    await look(now);
+    expect(await homeTitles()).toContain('Computers: 50% of the monthly budget used or set aside');
+    expect((await openNotices(people.boss.id)).map((notice) => notice.body).join(' ')).toContain('$1.20 of $2.00 used or set aside this month.');
+  });
+
+  it('does not offer to raise the Limits number for gifts that go by the funding account’s own budget', async () => {
+    await meter({ rolloutBudgetMicros: 100_000_000 });
+    await prisma.fundingAccount.update({ where: { id: 'funding-platform' }, data: { budgetMicros: BigInt(10_000_000) } });
+    try {
+      await prisma.creditLot.create({ data: { slotKey: `gift:budget-test-${tag}`, subjectKey: `person:${people.other.id}`, periodKey: 'gift', fundingAccountId: 'funding-platform', personId: people.other.id, source: 'gift', amountMicros: BigInt(10_000_000), covers: ['computer'], startsAt: now, issuedAt: at(-0.05) } });
+      await look(now);
+      const body = (await openNotices(people.boss.id))[0].body;
+      expect(body).toBe('$10.00 of $10.00 given this month. No more credit is given out. The platform funding account’s own budget is the one in force, not the number on Limits. Tap to see the limits.');
+    } finally {
+      await prisma.fundingAccount.update({ where: { id: 'funding-platform' }, data: { budgetMicros: null } });
+    }
+  });
+
+  it('keeps the other warnings working when the shared limits cannot be read', async () => {
+    await meter({ rolloutBudgetMicros: 10_000_000 });
+    await settleShares([{ item: 'share_apps', used: 80_000_000, ceiling: 100_000_000, measure: 'usd', percent: 80, reached: 75 }], now);
+    const skips = jest.spyOn(prisma.creditIssueSkip, 'findMany').mockRejectedValue(new Error('no database'));
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect((await readBudgetState({ now, services: [] })).shares).toBeNull();
+      await expect(look(at(0.01))).resolves.toBe(true);
+    } finally {
+      skips.mockRestore();
+      log.mockRestore();
+    }
+    expect(await openShares()).toHaveLength(1);
+  });
+
   // ---------- From the fifth money read (25 Dec): each of these once said something false ----------
 
   it('stops saying "used up" as soon as a raise or a top-up leaves something, however little history there is', async () => {
@@ -765,7 +806,7 @@ run('the Budget page and its warnings', () => {
     await used('model_call', 'computer', 'universe-ai', null, at(-0.05));
     await look(now);
     const bodies = (await openNotices(people.boss.id)).map((notice) => notice.body);
-    expect(bodies).toContain('At least $21.00 of $40.00 used this month. Tap to change the limit.');
+    expect(bodies).toContain('At least $21.00 of $40.00 used or set aside this month. Tap to change the limit.');
   });
 
   it('shows on the Limits page the figures the warnings are read from', async () => {
