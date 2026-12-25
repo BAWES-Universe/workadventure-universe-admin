@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { UNKNOWN_OUTCOME_WAIT_MS, WRITE_ROOM_MS } from '@/lib/artifact-service';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import {
   cleanEmojiName,
@@ -24,12 +25,10 @@ import { ADMIN_KEY, EVERYONE_KEY, MEMBER_KEY } from '@/lib/roles';
 
 const STANDARD = new Set<string>(standardNames);
 const LIMITS_KEY = 'emoji_limits';
-/** How long a file written for an emoji that never got its row waits before the sweep takes it out. */
-const PENDING_MS = 60 * 60_000;
 
 export class EmojiError extends Error {
   constructor(
-    readonly code: 'not_found' | 'forbidden' | 'bad_name' | 'name_taken' | 'full' | 'not_a_picture' | 'too_big' | 'storage_not_configured',
+    readonly code: 'not_found' | 'forbidden' | 'bad_name' | 'name_taken' | 'full' | 'not_a_picture' | 'too_big' | 'too_slow' | 'storage_not_configured',
     readonly status: number,
     message: string,
   ) {
@@ -194,7 +193,7 @@ export async function addEmoji(
   const id = randomUUID();
   const key = `emoji/${universeId}/${id}.webp`;
   // Listed before it is written: a file whose row never lands is taken out later
-  await prisma.libraryPendingFile.create({ data: { key, notBefore: new Date(now.getTime() + PENDING_MS) } });
+  await prisma.libraryPendingFile.create({ data: { key, notBefore: new Date(now.getTime() + UNKNOWN_OUTCOME_WAIT_MS) } });
   try {
     await files.put(key, bytes, 'image/webp');
   } catch (error) {
@@ -221,7 +220,10 @@ export async function addEmoji(
         data: { id, universeId, name, animated, fileKey: key, sizeBytes: bytes.length, addedById: userId },
         include: { addedBy: { select: { name: true } } },
       });
-      await tx.libraryPendingFile.delete({ where: { key } });
+      // Taken off the sweep's list only while the sweep can't have picked it yet: an upload that stalled until its time
+      // was nearly up is turned away, so a row never names a file that is about to be removed
+      const claimed = await tx.libraryPendingFile.deleteMany({ where: { key, notBefore: { gt: new Date(Date.now() + WRITE_ROOM_MS) } } });
+      if (claimed.count !== 1) throw new EmojiError('too_slow', 503, 'Adding took too long. Try again.');
       return { row: created, held };
     });
     return view(row, files, userId, held);

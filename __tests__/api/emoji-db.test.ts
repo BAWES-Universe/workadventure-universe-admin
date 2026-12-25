@@ -198,6 +198,19 @@ run('universe emojis', () => {
     });
   });
 
+  it('turns away an upload that took nearly as long as its file is left alone', async () => {
+    const other = await makeUniverse('slow');
+    const startedAgo = async (minutes: number, name: string) =>
+      addEmoji({ universeId: other, userId: people.owner.id, name, picture: await png() }, fakeFiles, new Date(Date.now() - minutes * 60_000));
+
+    await expect(startedAgo(56, 'tea_slow')).rejects.toMatchObject({ code: 'too_slow', status: 503 });
+    expect(await prisma.universeEmoji.count({ where: { universeId: other } })).toBe(0);
+    // Its file is still listed, so the sweep takes it out
+    expect(await prisma.libraryPendingFile.count({ where: { key: { startsWith: `emoji/${other}/` } } })).toBe(1);
+
+    await expect(startedAgo(50, 'tea_in_time')).resolves.toMatchObject({ name: 'tea_in_time' });
+  });
+
   it('lists the files of a deleted universe for removal', async () => {
     const other = await makeUniverse('gone');
     const emoji = await add(other, 'owner', 'bye', await png());
