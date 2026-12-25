@@ -73,43 +73,77 @@ export const RESTRICTED_ROOMS = { isPublic: false, enterRoleIds: { isEmpty: fals
 /**
  * Of the rooms `where` matches, the ids of those open to chosen roles only that this person may neither enter nor edit.
  * For the lists and lookups that otherwise name any room: these they leave out. Nobody signed in may enter none of
- * them; a super admin may enter all.
+ * them; a super admin may enter all. `editorsPass: false` asks what the door refuses them, editor or not.
  */
 export async function lockedRooms(
   viewer: { id: string; isSuperAdmin?: boolean } | null,
   where: Prisma.RoomWhereInput,
+  options?: { editorsPass?: boolean },
 ): Promise<Set<string>> {
-  if (viewer?.isSuperAdmin) return new Set();
-  const rooms = await prisma.room.findMany({
-    where: { AND: [where, RESTRICTED_ROOMS] },
-    select: { id: true, isPublic: true, enterRoleIds: true, world: { select: { id: true, universe: { select: { ownerId: true } } } } },
-  });
-  if (rooms.length === 0) return new Set();
-  if (!viewer) return new Set(rooms.map((room) => room.id));
-  const others = rooms.filter((room) => room.world.universe.ownerId !== viewer.id);
-  if (others.length === 0) return new Set();
-  const [open, edited] = await Promise.all([
-    roomsOpenByRole(viewer.id, others),
-    prisma.worldMember.findMany({
-      where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] }, tags: { hasSome: [ADMIN_KEY, EDITOR_KEY] } },
-      select: { worldId: true },
-    }),
-  ]);
-  const edits = new Set(edited.map((membership) => membership.worldId));
-  return new Set(others.filter((room) => !open.has(room.id) && !edits.has(room.world.id)).map((room) => room.id));
+  return new Set((await lockedRows(viewer, where, options)).map((room) => room.id));
 }
 
 /**
- * Whether the room is closed to this account, where only the id is known: what somebody may not enter, they may not
- * act inside either, by placing or keeping a Brick there.
+ * How many of each world's (or universe's) rooms are kept from this person, to take off the room count shown beside it:
+ * a count must not tell of a room the list beside it leaves out.
+ */
+export async function lockedRoomCounts(
+  viewer: { id: string; isSuperAdmin?: boolean },
+  place: { worlds: string[] } | { universes: string[] },
+): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  const ids = 'worlds' in place ? place.worlds : place.universes;
+  if (ids.length === 0) return counts;
+  const rows = await lockedRows(viewer, 'worlds' in place ? { worldId: { in: ids } } : { world: { universeId: { in: ids } } });
+  for (const { world } of rows) {
+    const key = 'worlds' in place ? world.id : world.universeId;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+async function lockedRows(
+  viewer: { id: string; isSuperAdmin?: boolean } | null,
+  where: Prisma.RoomWhereInput,
+  { editorsPass = true }: { editorsPass?: boolean } = {},
+) {
+  if (viewer?.isSuperAdmin) return [];
+  const rooms = await prisma.room.findMany({
+    where: { AND: [where, RESTRICTED_ROOMS] },
+    select: { id: true, isPublic: true, enterRoleIds: true, world: { select: { id: true, universeId: true, universe: { select: { ownerId: true } } } } },
+  });
+  if (rooms.length === 0 || !viewer) return rooms;
+  const others = rooms.filter((room) => room.world.universe.ownerId !== viewer.id);
+  if (others.length === 0) return [];
+  const [open, edited] = await Promise.all([
+    roomsOpenByRole(viewer.id, others),
+    editorsPass
+      ? prisma.worldMember.findMany({
+          where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] }, tags: { hasSome: [ADMIN_KEY, EDITOR_KEY] } },
+          select: { worldId: true },
+        })
+      : [],
+  ]);
+  const edits = new Set(edited.map((membership) => membership.worldId));
+  return others.filter((room) => !open.has(room.id) && !edits.has(room.world.id));
+}
+
+/**
+ * Whether the room's door refuses this account, where only the id is known: what somebody may not enter, they may not
+ * act inside either, by placing, keeping or running a Brick there. No exception for room editors, unlike the lists:
+ * they may change the room, but go in only with one of its roles.
  */
 export async function isLockedOut(userId: string, roomId: string): Promise<boolean> {
-  return (await lockedRoomsOfAccount(userId, { id: roomId })).size > 0;
+  return (await lockedRoomsOfAccount(userId, { id: roomId }, { editorsPass: false })).size > 0;
 }
 
 /** As lockedRooms, where only the account's id is known: whether it is a super admin is looked up when it matters. */
-export async function lockedRoomsOfAccount(userId: string, where: Prisma.RoomWhereInput): Promise<Set<string>> {
-  const locked = await lockedRooms({ id: userId }, where);
+export async function lockedRoomsOfAccount(
+  userId: string,
+  where: Prisma.RoomWhereInput,
+  options?: { editorsPass?: boolean },
+): Promise<Set<string>> {
+  const locked = await lockedRooms({ id: userId }, where, options);
   if (locked.size === 0) return locked;
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
   return isSuperAdmin(user?.email ?? null) ? new Set() : locked;

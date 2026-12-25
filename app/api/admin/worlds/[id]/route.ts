@@ -122,7 +122,8 @@ export async function GET(
 
     const responseData = {
       ...world,
-      rooms,
+      // Which roles open a room is for the people who set it (they read it from the room), hidden roles included
+      rooms: rooms.map(({ enterRoleIds: _enterRoleIds, ...room }) => room),
       canEdit,
       manages,
       starCount,

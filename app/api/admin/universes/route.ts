@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId } from '@/lib/system-user';
+import { lockedRoomCounts } from '@/lib/room-entry';
 
 const createUniverseSchema = z.object({
   slug: z.string().min(1).max(100).refine(validWamSegment, 'Invalid address.'),
@@ -45,6 +46,8 @@ export async function GET(request: NextRequest) {
       // Admin token - require it
       requireAuth(request);
     }
+    // Who the room counts are for: the game's token is told of every room
+    const viewer = userId ? { id: userId, isSuperAdmin } : null;
     
     const { searchParams } = new URL(request.url);
     const page = parseInt(searchParams.get('page') || '1');
@@ -287,8 +290,11 @@ export async function GET(request: NextRequest) {
       favoritesByUniverse.map((fb) => [fb.universeId!, fb._count.id])
     );
 
+    const kept = viewer
+      ? await lockedRoomCounts(viewer, { universes: universeIds })
+      : new Map<string, number>();
     const universesWithCounts = universes.map((universe: any) => {
-      const totalRooms = universe.worlds?.reduce((sum: number, world: any) => sum + (world._count?.rooms || 0), 0) || 0;
+      const totalRooms = (universe.worlds?.reduce((sum: number, world: any) => sum + (world._count?.rooms || 0), 0) || 0) - (kept.get(universe.id) ?? 0);
       const totalMembers = universe.worlds?.reduce((sum: number, world: any) => sum + (world._count?.members || 0), 0) || 0;
       const totalFavorites = favoritesCountMap.get(universe.id) || 0;
       return {

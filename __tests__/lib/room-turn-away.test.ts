@@ -9,13 +9,15 @@ jest.mock('@/lib/db', () => ({
     user: { findMany: jest.fn() },
     worldMember: { findMany: jest.fn() },
     role: { findMany: jest.fn() },
+    brickHome: { findMany: jest.fn() },
+    brickVisit: { findMany: jest.fn() },
   },
 }));
 
 import { prisma } from '@/lib/db';
 import { closedRoomScreen, LOOK_AGAIN_MS, peopleInside, turnAwayThoseInside } from '@/lib/room-turn-away';
 
-const db = prisma as unknown as Record<'room' | 'user' | 'worldMember' | 'role', { findMany: jest.Mock }> & {
+const db = prisma as unknown as Record<'room' | 'user' | 'worldMember' | 'role' | 'brickHome' | 'brickVisit', { findMany: jest.Mock }> & {
   room: { findFirst: jest.Mock };
   roomAccess: { groupBy: jest.Mock };
 };
@@ -42,6 +44,8 @@ beforeEach(() => {
   jest.clearAllMocks();
   db.roomAccess.groupBy.mockResolvedValue([]);
   db.room.findFirst.mockResolvedValue(null);
+  db.brickHome.findMany.mockResolvedValue([]);
+  db.brickVisit.findMany.mockResolvedValue([]);
   process.env.PLAY_URL = 'https://play.test';
   process.env.ADMIN_API_TOKEN = 'token';
   global.fetch = fetchMock as unknown as typeof fetch;
@@ -129,6 +133,17 @@ describe('turning away the people inside', () => {
       { roomUrl: 'https://play.test/@/acme/hq/finance', userUuids: ['u-omar'], screen: expect.objectContaining({ subtitle: 'It’s open only to Accountant' }) },
       { roomUrl: 'https://play.test/@/acme/hq/finance', userUuids: ['guest-1'], screen: expect.objectContaining({ subtitle: 'It’s open only to some roles' }) },
     ]);
+  });
+
+  it('sends out the Bricks of people who may no longer enter, although their person is elsewhere', async () => {
+    db.brickHome.findMany.mockResolvedValue([
+      { roomId: 'finance', botId: 'omars', placedBy: { uuid: 'u-omar' } },
+      { roomId: 'finance', botId: 'alis', placedBy: { uuid: 'u-ali' } },
+    ]);
+    db.brickVisit.findMany.mockResolvedValue([{ roomId: 'finance', botId: 'walking', user: { uuid: 'u-omar' } }]);
+    gameWith(() => []);
+    await turnAwayThoseInside({ id: 'finance' });
+    expect(sent()).toMatchObject([{ roomUrl: 'https://play.test/@/acme/hq/finance', userUuids: ['bot-omars', 'bot-walking'] }]);
   });
 
   it('looks again shortly after, for somebody who arrived just after the first look', async () => {

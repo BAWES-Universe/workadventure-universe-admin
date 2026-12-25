@@ -6,7 +6,7 @@ import { GET as getSettings, PUT as putSettings } from '@/app/api/friends/settin
 import { GET as relationship } from '@/app/api/friends/relationship/route';
 import { POST as places } from '@/app/api/friends/places/route';
 import { MAX_OPEN_REQUESTS } from '@/lib/friends';
-import { addUser, db } from '../../helpers/friends-db';
+import { addUser, db, fakePrisma } from '../../helpers/friends-db';
 import { notifyFriendAccepted, notifyFriendRequest } from '@/lib/push-messages';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 
@@ -380,6 +380,26 @@ describe('/api/friends', () => {
     it('needs 2 to 64 characters', async () => {
       expect((await get(search, '/search', { userUuid: 'uuid-a', q: ' b ' })).status).toBe(400);
       expect((await get(search, '/search', { userUuid: 'uuid-a', q: 'b'.repeat(65) })).status).toBe(400);
+    });
+  });
+
+  it('places keeps a room open to chosen roles from everyone who may not go in', async () => {
+    const link = 'https://play.example/@/bawes/hub/finance';
+    const finance = {
+      id: 'finance', slug: 'finance', name: 'Finance', isPublic: false, enterRoleIds: ['r-accountant'],
+      world: { id: 'hub', slug: 'hub', name: 'Hub', universe: { slug: 'bawes', name: 'Bawes', ownerId: 'somebody' } },
+    };
+    const find = jest.mocked(fakePrisma.room.findMany);
+    find.mockResolvedValueOnce([finance] as never);
+    expect(await (await send(places, '/places', 'POST', { playUris: [link] })).json()).toEqual({
+      places: { [link]: { universe: 'Bawes', world: 'Hub', room: 'Private room', restricted: true } },
+    });
+    // Its universe's owner is named it
+    const owner = db.users[0];
+    find.mockResolvedValueOnce([finance] as never);
+    find.mockResolvedValueOnce([{ ...finance, world: { ...finance.world, universe: { ownerId: owner.id } } }] as never);
+    expect(await (await send(places, '/places', 'POST', { playUris: [link], viewerUuid: owner.uuid })).json()).toEqual({
+      places: { [link]: { universe: 'Bawes', world: 'Hub', room: 'Finance' } },
     });
   });
 

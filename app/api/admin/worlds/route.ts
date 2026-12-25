@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
+import { lockedRoomCounts } from '@/lib/room-entry';
 
 const createWorldSchema = z.object({
   universeId: z.string().uuid(),
@@ -35,6 +36,7 @@ export async function GET(request: NextRequest) {
       authHeader.replace('Bearer ', '').trim() === process.env.ADMIN_API_TOKEN;
     
     let userId: string | null = null;
+    let viewer: { id: string; isSuperAdmin?: boolean } | null = null;
     
     if (!isAdminToken) {
       // Try to get user from session
@@ -44,6 +46,7 @@ export async function GET(request: NextRequest) {
         return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
       }
       userId = sessionUser.id;
+      viewer = sessionUser;
     } else {
       // Admin token - require it
       requireAuth(request);
@@ -263,10 +266,12 @@ export async function GET(request: NextRequest) {
     );
 
     // Add favorites count to each world
+    const kept = viewer ? await lockedRoomCounts(viewer, { worlds: worldIds }) : new Map<string, number>();
     const worldsWithFavorites = worlds.map((world) => ({
       ...world,
       _count: {
         ...world._count,
+        rooms: world._count.rooms - (kept.get(world.id) ?? 0),
         favorites: favoritesCountMap.get(world.id) || 0,
       },
     }));

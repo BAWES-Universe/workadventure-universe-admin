@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
+import { lockedRoomCounts } from '@/lib/room-entry';
 
 // GET /api/admin/users/[id] - Get a single user
 export async function GET(
@@ -190,18 +191,27 @@ export async function GET(
       favoritesByWorld.map((fb) => [fb.worldId!, fb._count.id])
     );
 
+    // Rooms open to chosen roles only are not counted for people they are kept from
+    const kept = viewer.kind === 'user'
+      ? await lockedRoomCounts(viewer.user, {
+          worlds: [...new Set([...worldIds, ...user.ownedUniverses.flatMap((universe: any) => universe.worlds?.map((world: any) => world.id) ?? [])])],
+        })
+      : new Map<string, number>();
     const userWithCounts = {
       ...user,
       // Their Woka, for the profile's avatar; empty when they never picked one.
       woka: await wokaLayersFor(user.id, await viewerWorldId(request, viewer).catch(() => undefined)).catch(() => []),
       ownedUniverses: user.ownedUniverses.map((universe: any) => {
-        const totalRooms = universe.worlds?.reduce((sum: number, world: any) => sum + (world._count?.rooms || 0), 0) || 0;
+        const worlds = universe.worlds?.map((world: any) => ({
+          _count: { ...world._count, rooms: (world._count?.rooms || 0) - (kept.get(world.id) ?? 0) },
+        }));
+        const totalRooms = worlds?.reduce((sum: number, world: any) => sum + world._count.rooms, 0) || 0;
         const totalMembers = universe.worlds?.reduce((sum: number, world: any) => sum + (world._count?.members || 0), 0) || 0;
         const totalFavorites = favoritesCountMap.get(universe.id) || 0;
         return {
           ...universe,
           // Counts only; the world ids above were just for the visibility check
-          worlds: universe.worlds?.map((world: any) => ({ _count: world._count })),
+          worlds,
           _count: {
             ...universe._count,
             rooms: totalRooms,
@@ -216,6 +226,7 @@ export async function GET(
           ...membership.world,
           _count: {
             ...membership.world._count,
+            rooms: (membership.world._count?.rooms || 0) - (kept.get(membership.world.id) ?? 0),
             favorites: worldFavoritesCountMap.get(membership.world.id) || 0,
           },
         },

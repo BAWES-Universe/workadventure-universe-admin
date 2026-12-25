@@ -12,7 +12,7 @@ jest.mock('@/lib/db', () => ({
 }));
 
 import { prisma } from '@/lib/db';
-import { isLockedOut, lockedRooms, nextEnterRoleIds, roomsOpenByRole, type EntryRole } from '@/lib/room-entry';
+import { isLockedOut, lockedRoomCounts, lockedRooms, nextEnterRoleIds, roomsOpenByRole, type EntryRole } from '@/lib/room-entry';
 import { keyForName } from '@/lib/universe-route';
 import { flag } from '@/lib/permissions';
 import { canSeeRoom } from '@/lib/room-visibility';
@@ -138,6 +138,22 @@ describe('rooms kept out of lists and lookups', () => {
     expect(await lockedFor({ id: 'ali' })).toEqual([]);
     expect(await lockedFor({ id: 'owner' })).toEqual([]);
     expect(await lockedFor({ id: 'root', isSuperAdmin: true })).toEqual([]);
+  });
+
+  it('refuses an editor without a listed role what the door refuses, though the lists still name the room to them', async () => {
+    ali('editor', 'member');
+    expect(await lockedFor({ id: 'ali' })).toEqual([]);
+    expect(await isLockedOut('ali', 'finance')).toBe(true);
+    ali('accountant', 'editor');
+    expect(await isLockedOut('ali', 'finance')).toBe(false);
+  });
+
+  it('counts what each world keeps from them, so a room count tells of no room they are not shown', async () => {
+    ali('member');
+    expect(await lockedRoomCounts({ id: 'ali' }, { worlds: ['w'] })).toEqual(new Map([['w', 1]]));
+    ali('accountant', 'member');
+    expect(await lockedRoomCounts({ id: 'ali' }, { worlds: ['w'] })).toEqual(new Map());
+    expect(await lockedRoomCounts({ id: 'root', isSuperAdmin: true }, { worlds: ['w'] })).toEqual(new Map());
   });
 
   it('only ever looks at rooms open to chosen roles, so other rooms stay as they were', async () => {

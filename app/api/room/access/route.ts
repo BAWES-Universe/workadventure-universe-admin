@@ -678,21 +678,24 @@ export async function GET(request: NextRequest) {
       // Ensure membership tags are passed correctly
       const webhookTags = membershipTags;
       
-      notifyRoomAccess({
-        userName: webhookUserName,
-        userEmail: webhookUserEmail,
-        userUuid: visitorUuid,
-        isGuest: webhookIsGuest,
-        tags: webhookTags,
-        playUri: playUri,
-        universe: universe,
-        world: world,
-        room: room,
-        ipAddress: ipAddress,
-      }).catch((error) => {
-        // Log but don't fail the request if webhook fails
-        console.error('Failed to send Discord webhook:', error);
-      });
+      // A room open to chosen roles only is not told of: the notice would post its link and who went in
+      if (!isRestricted(entering)) {
+        notifyRoomAccess({
+          userName: webhookUserName,
+          userEmail: webhookUserEmail,
+          userUuid: visitorUuid,
+          isGuest: webhookIsGuest,
+          tags: webhookTags,
+          playUri: playUri,
+          universe: universe,
+          world: world,
+          room: room,
+          ipAddress: ipAddress,
+        }).catch((error) => {
+          // Log but don't fail the request if webhook fails
+          console.error('Failed to send Discord webhook:', error);
+        });
+      }
       
       return NextResponse.json(response);
     } catch (parseError) {

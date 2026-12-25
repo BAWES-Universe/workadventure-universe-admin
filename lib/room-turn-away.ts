@@ -15,8 +15,8 @@ import { buildPlayUri, parsePlayUri } from '@/lib/utils';
 /** The game takes at most this many people in one request. */
 const BATCH = 500;
 const TIMEOUT_MS = 5000;
-/** The game is asked about at most this many rooms in one request. */
-const ROOMS_PER_ASK = 1000;
+/** The game is asked about at most this many rooms in one request: it reads no body over 100 KB. */
+const ROOMS_PER_ASK = 300;
 /** How many rooms people are sent out of at once. */
 const ROOMS_AT_ONCE = 10;
 /** A second look, for somebody who was let in just before the change and arrived just after the first one. */
@@ -261,38 +261,70 @@ export async function hiddenFrom(viewerId: string | null, userIds: string[]): Pr
   );
 }
 
-/** Sends out of one room, at one address, those of the people there who may no longer be in it. */
-async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, inside: string[]): Promise<void> {
+/** Asks the game to send these out of the room at this address, with this screen. */
+async function sendOut(game: Game, roomUrl: string, userUuids: string[], screen: Awaited<ReturnType<typeof closedRoomScreen>>): Promise<void> {
+  for (let from = 0; from < userUuids.length; from += BATCH) {
+    const response = await fetch(new URL('/room/turn-away', game.playUrl), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: game.token },
+      body: JSON.stringify({ roomUrl, userUuids: userUuids.slice(from, from + BATCH), screen }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
+  }
+}
+
+/** A Brick standing or walking in a room, and the person it is there for. */
+type PlacedBrick = { botId: string; ownerUuid: string };
+
+/**
+ * The Bricks saved as standing or walking in each of these rooms. The game does not list them among the people, and
+ * their person may be elsewhere, so they are read from what is saved.
+ */
+async function bricksIn(rooms: ClosedRoom[]): Promise<Map<string, PlacedBrick[]>> {
+  const where = { roomId: { in: rooms.map((room) => room.id) } };
+  const [homes, visits] = await Promise.all([
+    prisma.brickHome.findMany({ where, select: { roomId: true, botId: true, placedBy: { select: { uuid: true } } } }),
+    prisma.brickVisit.findMany({ where, select: { roomId: true, botId: true, user: { select: { uuid: true } } } }),
+  ]);
+  const placed = new Map<string, PlacedBrick[]>();
+  const add = (roomId: string, brick: PlacedBrick) => placed.set(roomId, [...(placed.get(roomId) ?? []), brick]);
+  for (const home of homes) add(home.roomId, { botId: home.botId, ownerUuid: home.placedBy.uuid });
+  for (const visit of visits) if (visit.roomId) add(visit.roomId, { botId: visit.botId, ownerUuid: visit.user.uuid });
+  return placed;
+}
+
+/**
+ * Sends out of one room, at one address, those of the people there who may no longer be in it, and the Bricks whose
+ * person may not.
+ */
+async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, inside: string[], bricks: PlacedBrick[]): Promise<void> {
   const leaving = await whoCannotStay(room, inside);
   for (const member of [true, false]) {
     const people = leaving.filter((person) => person.member === member);
     if (people.length === 0) continue;
-    const screen = await closedRoomScreen(room, true, member);
-    for (let from = 0; from < people.length; from += BATCH) {
-      const response = await fetch(new URL('/room/turn-away', game.playUrl), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: game.token },
-        body: JSON.stringify({ roomUrl, userUuids: people.slice(from, from + BATCH).map((person) => person.userUuid), screen }),
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
-      if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
-    }
+    await sendOut(game, roomUrl, people.map((person) => person.userUuid), await closedRoomScreen(room, true, member));
   }
+  if (bricks.length === 0) return;
+  const refused = new Set((await whoCannotStay(room, [...new Set(bricks.map((brick) => brick.ownerUuid))])).map((person) => person.userUuid));
+  const out = [...new Set(bricks.filter((brick) => refused.has(brick.ownerUuid)).map((brick) => `bot-${brick.botId}`))];
+  if (out.length > 0) await sendOut(game, roomUrl, out, await closedRoomScreen(room, true, false));
 }
 
 async function onePass(rooms: ClosedRoom[]): Promise<void> {
   const game = gameAddress();
   if (!game || rooms.length === 0) return;
   const addresses = await addressesOf(game.playUrl, rooms);
-  const inside = await peopleAt(game, [...addresses.values()].flat());
+  const [inside, placed] = await Promise.all([peopleAt(game, [...addresses.values()].flat()), bricksIn(rooms)]);
   const occupied = rooms.flatMap((room) =>
     (addresses.get(room.id) ?? []).flatMap((url) => {
       const people = inside.get(url) ?? [];
-      return people.length > 0 ? [{ room, url, people }] : [];
+      const bricks = placed.get(room.id) ?? [];
+      return people.length > 0 || bricks.length > 0 ? [{ room, url, people, bricks }] : [];
     }));
   for (let from = 0; from < occupied.length; from += ROOMS_AT_ONCE) {
     const results = await Promise.allSettled(
-      occupied.slice(from, from + ROOMS_AT_ONCE).map(({ room, url, people }) => turnAwayFrom(game, room, url, people)),
+      occupied.slice(from, from + ROOMS_AT_ONCE).map(({ room, url, people, bricks }) => turnAwayFrom(game, room, url, people, bricks)),
     );
     for (const result of results) {
       if (result.status === 'rejected') {
