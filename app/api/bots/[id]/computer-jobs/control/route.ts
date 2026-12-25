@@ -1,3 +1,4 @@
+import { numberOfRef } from '@/lib/computer-job-files';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
@@ -25,7 +26,7 @@ const bodySchema = z.discriminatedUnion('action', [
   // `expected`: the state the person was asked about (a job that had not started needs no question): the cancel is refused as `started` if the job has started since
   z.object({ action: z.literal('cancel'), personId: z.string().min(1).max(255), isGuest: z.boolean().optional(), jobId: jobIdSchema, expected: z.literal('not_started').optional() }).strict(),
   z.object({ action: z.literal('first'), personId: z.string().min(1).max(255), isGuest: z.boolean().optional(), jobId: jobIdSchema, pauseRunning: z.boolean().optional() }).strict(),
-  z.object({ action: z.literal('note'), personId: z.string().min(1).max(255), isGuest: z.boolean().optional(), jobId: jobIdSchema, text: z.string().trim().min(1).max(NOTE_MAX) }).strict(),
+  z.object({ action: z.literal('note'), personId: z.string().min(1).max(255), isGuest: z.boolean().optional(), jobId: jobIdSchema, text: z.string().trim().min(1).max(NOTE_MAX), files: z.array(z.object({ ref: z.union([z.string().min(1).max(12), z.number().int().min(1).max(999_999_999)]) }).strict()).max(1).optional() }).strict(),
 ]);
 
 /**
@@ -40,7 +41,8 @@ const bodySchema = z.discriminatedUnion('action', [
  *  - `activity` (jobId): `{ ok: true, job: { id, title, status }, steps: [{ seq, label, at }] }`, oldest first.
  *  - `pause`, `resume`, `cancel` (jobId), `first` (jobId, `pauseRunning`): `{ ok: true, view }`.
  *  - `cancel` with `expected: 'not_started'` (the person was told the job had not started, so nothing was asked): cancelled only while that is still true, decided in the very write that ends it. A job that has started, been paused or done a step since is NOT cancelled: HTTP 200 `{ ok: false, reason: 'started' }` (kept under the command id, so a retry answers the same). Left out, a cancel behaves as it always did.
- *  - `note` (jobId, text): `{ ok: true, view, note: { seq, delivery } }`, delivery: now, answer, after_hand_back, when_it_starts.
+ *  - `note` (jobId, text, files?): `{ ok: true, view, note: { seq, delivery } }`, delivery: now, answer, after_hand_back, when_it_starts. `files` (one `{ ref }`) is a chat file of theirs that goes to the job with the words,
+ *    checked like a file a job is started with: `file_gone`, `file_not_yours`, `file_too_big`, `file_not_dm`, and then neither the file nor the words are kept.
  *  - `stop`: ends everything on the computer, paused jobs included: `{ ok: true, view }`.
  *  - `stop_all` (confirmedJobIds, round 8 D2; `stop` takes it too): ends ONLY the live jobs in the set the person confirmed (1 to 50 ids; ids over or unknown are skipped) on the FIRST dispatch:
  *    `{ ok: true, view, stopped: [ids], left: [{ id, title }] }` (`left` = the jobs that were live and outside the confirmed set when the command was FIRST dispatched, as objects with their id and title: a snapshot kept as the command's outcome, never a live status. A retry of the same command returns that same list unchanged, with a fresh `view` beside it, so a job in it that finished since is still named; read `view` for how things stand now). The set is part of the command: the same command id with another set is 409 `command_reused`.
@@ -99,7 +101,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         return NextResponse.json(activity.ok ? { ok: true, job: activity.job, steps: activity.steps } : { ok: false, reason: activity.reason });
       }
       case 'note': {
-        const noted = await addJobNote(id, ownerId, body.jobId, body.text, new Date(), control);
+        const ref = body.files?.[0]?.ref;
+        const number = ref === undefined ? undefined : numberOfRef(ref);
+        if (number === null) return answer({ ok: false, reason: 'file_gone' });
+        const noted = await addJobNote(id, ownerId, body.jobId, body.text, new Date(), control, number);
         return noted.ok ? NextResponse.json({ ok: true, view: noted.view, note: noted.note }) : answer({ ok: false, reason: noted.reason });
       }
       case 'pause':
