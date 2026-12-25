@@ -40,7 +40,8 @@ export function stopWords(stop: Stop): { text: string; buttons: TellButton[] } {
   const next = stop.action === 'start-again' ? stop.after : stop.action === 'try-again' ? `${stop.after} I’ll tell you when it’s working.` : stop.after;
   const fix = stop.action === 'start-again' ? '' : ` ${stop.fix}`;
   const buttons: TellButton[] = [];
-  if (stop.link?.href.startsWith('https://')) buttons.push({ label: stop.link.label, href: stop.link.href });
+  // Short in chat, so the two buttons sit side by side as pictured
+  if (stop.link?.href.startsWith('https://')) buttons.push({ label: 'Open account page', href: stop.link.href });
   buttons.push({ label: stop.action === 'try-again' ? 'Try again now' : stop.action === 'start-again' ? 'Start again' : 'See what stopped', href: '#status' });
   return { text: `${stop.title}. ${stop.cause}${fix} ${next}`, buttons };
 }
