@@ -25,7 +25,8 @@ async function clearLocked(tx: Tx, ids: string[], source?: string) {
       SELECT item_id AS id FROM brick_check_records WHERE item_id IN (${Prisma.join(ids)}) AND source = ${source}
       UNION
       SELECT item_id AS id FROM brick_item_runs WHERE item_id IN (${Prisma.join(ids)})
-        AND delivered_report->'raised' @> jsonb_build_array(jsonb_build_object('source', ${source}::text))`;
+        AND (delivered_report->'raised' @> jsonb_build_array(jsonb_build_object('source', ${source}::text))
+          OR delivered_report->'held' @> jsonb_build_array(jsonb_build_object('source', ${source}::text)))`;
     ids = affected.map((row) => row.id);
     if (ids.length === 0) return;
     // The cutoff below stops any report that began earlier from writing again, the late recovery of a delivered message included. A message
@@ -53,8 +54,8 @@ async function clearLocked(tx: Tx, ids: string[], source?: string) {
   await tx.brickCheckRecord.deleteMany({ where: { itemId, ...(source ? { source } : {}) } });
   if (!source) {
     await tx.$executeRaw`
-      UPDATE brick_item_runs SET delivered_report = delivered_report - 'raised'
-      WHERE item_id IN (${Prisma.join(ids)}) AND delivered_report ? 'raised'`;
+      UPDATE brick_item_runs SET delivered_report = delivered_report - 'raised' - 'held'
+      WHERE item_id IN (${Prisma.join(ids)}) AND (delivered_report ? 'raised' OR delivered_report ? 'held')`;
   } else {
     // The check's chat positions must not shift when one App disappears. The record itself
     // keeps its original index. Null slots also keep the original number of items unambiguous.
@@ -65,6 +66,14 @@ async function clearLocked(tx: Tx, ids: string[], source?: string) {
       ))
       WHERE item_id IN (${Prisma.join(ids)})
         AND delivered_report->'raised' @> jsonb_build_array(jsonb_build_object('source', ${source}::text))`;
+    // What was left out has no chat positions: that App's entries are simply gone
+    await tx.$executeRaw`
+      UPDATE brick_item_runs SET delivered_report = jsonb_set(delivered_report, '{held}', (
+        SELECT COALESCE(jsonb_agg(entry ORDER BY idx) FILTER (WHERE entry->>'source' IS DISTINCT FROM ${source}), '[]'::jsonb)
+        FROM jsonb_array_elements(delivered_report->'held') WITH ORDINALITY AS entries(entry, idx)
+      ))
+      WHERE item_id IN (${Prisma.join(ids)})
+        AND delivered_report->'held' @> jsonb_build_array(jsonb_build_object('source', ${source}::text))`;
   }
 }
 

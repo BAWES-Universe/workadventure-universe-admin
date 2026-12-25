@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { hasSecretShape } from '@/lib/computer-redact';
 import { redactCredentialMaterial } from '@/lib/mcp/test-result';
@@ -211,49 +211,83 @@ export interface CheckHistory {
 }
 
 /** One previous run and one actual delivery per check, requested separately so a quiet or failed read cannot erase a message.
- * The stored result already has the run's VARCHAR(1000) bound. No transcript or new copy is kept. */
-export async function historyOf(run: { itemId: string; runId: string }, db: Tx | typeof prisma = prisma): Promise<CheckHistory> {
-  const { recordsClearedAt } = await db.brickItem.findUniqueOrThrow({ where: { id: run.itemId }, select: { recordsClearedAt: true } });
-  const scope = { itemId: run.itemId, id: { not: run.runId }, ...(recordsClearedAt ? { claimedAt: { gt: recordsClearedAt } } : {}) };
-  const [last, delivered] = await Promise.all([
-    db.brickItemRun.findFirst({
-      where: { ...scope, itemReminder: false, state: { in: ['done', 'failed'] }, finishedAt: { not: null } },
-      orderBy: [{ finishedAt: 'desc' }, { id: 'desc' }],
-      select: { finishedAt: true, state: true, outcome: true, complete: true },
-    }),
-    db.brickItemRun.findFirst({
-      where: { ...scope, deliveredAt: { not: null }, deliveredEventId: { not: null } },
-      orderBy: [{ deliveredAt: 'desc' }, { id: 'desc' }],
-      select: { deliveredAt: true, result: true, deliveredReport: true },
-    }),
+ * The stored result already has the run's VARCHAR(1000) bound. No transcript or new copy is kept.
+ * Asked for every check of a poll at once (two reads, however many), and answered by run id. */
+export async function historiesOf(runs: { itemId: string; runId: string }[], db: Tx | typeof prisma = prisma): Promise<Map<string, CheckHistory>> {
+  if (runs.length === 0) return new Map();
+  const asked = Prisma.sql`(VALUES ${Prisma.join(runs.map((run) => Prisma.sql`(${run.itemId}::text, ${run.runId}::text)`))}) AS v("item_id", "run_id")
+    JOIN "brick_items" i ON i."id" = v."item_id"`;
+  // Never the run being handed out, and nothing from before the records were cleared
+  const earlier = Prisma.sql`r."item_id" = v."item_id" AND r."id" <> v."run_id" AND (i."records_cleared_at" IS NULL OR r."claimed_at" > i."records_cleared_at")`;
+  const [finished, sent] = await Promise.all([
+    db.$queryRaw<{ run_id: string; finished_at: Date; state: string; outcome: string | null; complete: boolean }[]>(Prisma.sql`
+      SELECT v."run_id", one.* FROM ${asked}
+      CROSS JOIN LATERAL (
+        SELECT r."finished_at", r."state", r."outcome", r."complete" FROM "brick_item_runs" r
+        WHERE ${earlier} AND NOT r."item_reminder" AND r."state" IN ('done', 'failed') AND r."finished_at" IS NOT NULL
+        ORDER BY r."finished_at" DESC, r."id" DESC LIMIT 1
+      ) one`),
+    db.$queryRaw<{ run_id: string; delivered_at: Date; result: string | null; delivered_report: Prisma.JsonValue }[]>(Prisma.sql`
+      SELECT v."run_id", one.* FROM ${asked}
+      CROSS JOIN LATERAL (
+        SELECT r."delivered_at", r."result", r."delivered_report" FROM "brick_item_runs" r
+        WHERE ${earlier} AND r."delivered_at" IS NOT NULL AND r."delivered_event_id" IS NOT NULL
+        ORDER BY r."delivered_at" DESC, r."id" DESC LIMIT 1
+      ) one`),
   ]);
-  const copy = delivered?.deliveredReport;
-  // What was delivered comes first: the finish report's result can differ from the text that was sent.
-  const text = (copy && typeof copy === 'object' && !Array.isArray(copy) && typeof copy.result === 'string' ? copy.result : null) ?? delivered?.result ?? null;
-  return {
-    lastRun: last?.finishedAt ? {
-      at: last.finishedAt.toISOString(),
-      outcome: last.state === 'failed' ? 'failed' : !last.complete ? 'partial' : last.outcome === 'spoke' || last.outcome === 'waiting' ? last.outcome : 'quiet',
-      complete: last.complete,
-    } : null,
-    lastMessage: delivered?.deliveredAt ? { at: delivered.deliveredAt.toISOString(), result: text === null ? null : hiddenCheckResult(text).slice(0, 1000) } : null,
-  };
+  const lastOf = new Map(finished.map((row) => [row.run_id, row]));
+  const sentOf = new Map(sent.map((row) => [row.run_id, row]));
+  return new Map(runs.map(({ runId }) => {
+    const last = lastOf.get(runId);
+    const delivered = sentOf.get(runId);
+    const copy = delivered?.delivered_report;
+    // What was delivered comes first: the finish report's result can differ from the text that was sent.
+    const text = (copy && typeof copy === 'object' && !Array.isArray(copy) && typeof copy.result === 'string' ? copy.result : null) ?? delivered?.result ?? null;
+    return [runId, {
+      lastRun: last ? {
+        at: last.finished_at.toISOString(),
+        outcome: last.state === 'failed' ? 'failed' : !last.complete ? 'partial' : last.outcome === 'spoke' || last.outcome === 'waiting' ? last.outcome : 'quiet',
+        complete: last.complete,
+      } : null,
+      lastMessage: delivered ? { at: delivered.delivered_at.toISOString(), result: text === null ? null : hiddenCheckResult(text).slice(0, 1000) } : null,
+    } satisfies CheckHistory];
+  }));
 }
 
-/** Newest records per check. A requested reminder must reach the host even if newer observations filled the page. */
+/** Newest records per check. A requested reminder must reach the host even if newer observations filled the page.
+ * Asked for every check of a poll at once: three reads, however many there are. */
 export async function checkpointsOf(itemIds: string[], db: Tx | typeof prisma = prisma, now: Date = new Date()): Promise<Map<string, Checkpoint>> {
   const out = new Map<string, Checkpoint>();
-  for (const itemId of new Set(itemIds)) {
-    const item = await db.brickItem.findUniqueOrThrow({ where: { id: itemId }, select: { ownerId: true, botId: true, recordsClearedAt: true } });
-    const scope = { itemId, ownerId: item.ownerId, botId: item.botId };
-    const [due, records, last] = await Promise.all([
-      db.brickCheckRecord.findMany({ where: { ...scope, settlement: 'remind', remindAt: { lte: now } }, orderBy: [{ remindAt: 'asc' }, { id: 'asc' }], take: MAX_HANDED_RECORDS }),
-      db.brickCheckRecord.findMany({ where: scope, orderBy: [{ lastSeenAt: 'desc' }, { id: 'asc' }], take: MAX_RECORDS_PER_CHECK }),
-      db.brickItemRun.findFirst({
-        where: { itemId, state: 'done', complete: true, itemReminder: false, finishedAt: { not: null }, ...(item.recordsClearedAt ? { claimedAt: { gt: item.recordsClearedAt } } : {}) },
-        orderBy: { claimedAt: 'desc' }, select: { claimedAt: true },
-      }),
-    ]);
+  if (itemIds.length === 0) return out;
+  const items = await db.brickItem.findMany({ where: { id: { in: [...new Set(itemIds)] } }, select: { id: true, ownerId: true, botId: true } });
+  if (items.length === 0) return out;
+  const [kept, complete] = await Promise.all([
+    // A check keeps a bounded number of records (`MAX_RECORDS_PER_CHECK`), so this is bounded by the checks asked for
+    db.brickCheckRecord.findMany({ where: { OR: items.map(({ id, ownerId, botId }) => ({ itemId: id, ownerId, botId })) }, orderBy: [{ lastSeenAt: 'desc' }, { id: 'asc' }] }),
+    db.$queryRaw<{ item_id: string; claimed_at: Date }[]>(Prisma.sql`
+      SELECT i."id" AS "item_id", one."claimed_at" FROM "brick_items" i
+      CROSS JOIN LATERAL (
+        SELECT r."claimed_at" FROM "brick_item_runs" r
+        WHERE r."item_id" = i."id" AND r."state" = 'done' AND r."complete" AND NOT r."item_reminder" AND r."finished_at" IS NOT NULL
+          AND (i."records_cleared_at" IS NULL OR r."claimed_at" > i."records_cleared_at")
+        ORDER BY r."claimed_at" DESC LIMIT 1
+      ) one
+      WHERE i."id" IN (${Prisma.join(items.map((item) => item.id))})`),
+  ]);
+  const keptOf = new Map<string, typeof kept>();
+  for (const row of kept) {
+    const own = keptOf.get(row.itemId);
+    if (own) own.push(row);
+    else keptOf.set(row.itemId, [row]);
+  }
+  const lastCompleteOf = new Map(complete.map((row) => [row.item_id, row.claimed_at]));
+  for (const { id: itemId } of items) {
+    const all = keptOf.get(itemId) ?? [];
+    const due = all
+      .filter((row) => row.settlement === 'remind' && row.remindAt && row.remindAt <= now)
+      .sort((a, b) => a.remindAt!.getTime() - b.remindAt!.getTime() || a.id.localeCompare(b.id))
+      .slice(0, MAX_HANDED_RECORDS);
+    const records = all.slice(0, MAX_RECORDS_PER_CHECK);
     const rows = [...new Map([...due, ...records].map((row) => [row.id, row])).values()];
     const told: HandedRecord[] = [];
     const repeats: string[] = [];
@@ -272,7 +306,7 @@ export async function checkpointsOf(itemIds: string[], db: Tx | typeof prisma = 
       }
       told.push({ source, ref, state, toldState: toldRunId ? toldState : null, toldAt: row.toldAt?.toISOString() ?? null, version, settlement, remindAt: row.remindAt?.toISOString() ?? null, toldRunId });
     }
-    out.set(itemId, { lastCompleteAt: last?.claimedAt.toISOString() ?? null, told, ...(repeats.length ? { repeats } : {}) });
+    out.set(itemId, { lastCompleteAt: lastCompleteOf.get(itemId)?.toISOString() ?? null, told, ...(repeats.length ? { repeats } : {}) });
   }
   return out;
 }
