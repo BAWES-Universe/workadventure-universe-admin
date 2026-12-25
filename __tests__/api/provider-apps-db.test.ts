@@ -400,6 +400,22 @@ run('every App the provider lists, in a real database', () => {
       expect((await dir('?q=slack')).apps[0].key).toBe('slack');
     });
 
+    it('lists the Search Apps as a group: by the category the provider gives them, and by name for a row read before the group existed', async () => {
+      const keys = async () => ((await dir('?group=search')).apps as { key: string; groups: string[] }[]);
+      const first = await keys();
+      expect(first.map((app) => app.key)).toContain('serpapi');
+      expect(first.map((app) => app.key)).not.toContain('gmail');
+      expect(first.every((app) => app.groups.includes('search'))).toBe(true);
+      // Read before the group existed: its stored groups hold no search, and it is still a Search App by its name
+      await prisma.providerApp.update({ where: { key: 'serpapi' }, data: { groups: ['data'] } });
+      forgetNames();
+      const old = await keys();
+      expect(old.find((app) => app.key === 'serpapi')?.groups).toEqual(['data', 'search']);
+      const summary = await (await groups(request('/api/me/apps/directory/groups'))).json();
+      expect(summary.groups.find((group: { key: string }) => group.key === 'search')?.count).toBe(old.length);
+      expect((await dir('?group=search&q=serp')).apps.map((app: { key: string }) => app.key)).toEqual(['serpapi']);
+    });
+
     it('makes an App one tap once a super admin gave it a sign-in setup, and counts groups and the most connected', async () => {
       expect((await dir('?q=buffer')).apps[0].connect).toBe('setup');
       await saveReadyMadeApps({ apps: { buffer: { authConfigId: 'ac_buffer' } } }, boss);
