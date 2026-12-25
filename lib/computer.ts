@@ -5423,7 +5423,7 @@ export interface RunnableJob {
   /** The chat files this job was started with (file reading, step 5): the runner brings them onto the computer before its first turn, and tells the agent where they are. Names only; empty for every other job. */
   files: string[];
   /** A job the Brick does itself: where it was asked and the person's chat there, so a bot server that takes it up can answer them. */
-  asked?: { matrixUserId: string | null; room: string | null; ownerEpoch: number };
+  asked?: { matrixUserId: string | null; userId: string | null; isGuest: boolean; room: string | null; ownerEpoch: number };
 }
 
 /** The most jobs one page of the running list holds. */
@@ -5472,10 +5472,10 @@ export async function runnableJobsPage(limit = 50, cursor?: string | null, /** T
   });
   const page = rows.slice(0, size);
   const last = page[page.length - 1];
-  const people = hands && page.length > 0 ? await prisma.user.findMany({ where: { id: { in: [...new Set(page.map((row) => row.personId))] } }, select: { id: true, matrixChatId: true } }) : [];
-  const chatOf = new Map(people.map((person) => [person.id, person.matrixChatId ?? null]));
+  const people = hands && page.length > 0 ? await prisma.user.findMany({ where: { id: { in: [...new Set(page.map((row) => row.personId))] } }, select: { id: true, matrixChatId: true, uuid: true, isGuest: true } }) : [];
+  const whoOf = new Map(people.map((person) => [person.id, person]));
   return {
-    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => input.name), ...(hands ? { asked: { matrixUserId: chatOf.get(row.personId) ?? null, room: row.originKind === 'dm' ? row.originRef : null, ownerEpoch: row.ownerEpoch } } : {}) })),
+    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => input.name), ...(hands ? { asked: { matrixUserId: whoOf.get(row.personId)?.matrixChatId ?? null, userId: whoOf.get(row.personId)?.uuid ?? null, isGuest: whoOf.get(row.personId)?.isGuest ?? false, room: row.originKind === 'dm' ? row.originRef : null, ownerEpoch: row.ownerEpoch } } : {}) })),
     nextCursor: rows.length > size && last?.startedAt ? cursorOf(last.startedAt, last.id) : null,
   };
 }
