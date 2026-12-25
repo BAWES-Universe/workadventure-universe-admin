@@ -159,3 +159,19 @@ describe('a click that pays, sends or deletes is held until the person says yes'
     expect(on(`<button type="button" id="x">${filler.repeat(3)}</button>`)).toBeNull();
   });
 });
+
+describe('the amounts a pay card names', () => {
+  it('names the price beside the button that is pressed, not beside another with the same words', () => {
+    const card = on('<div><p>Mouse $10.00</p><button>Buy now</button></div><div><p>Screen $499.00</p><button id="x">Buy now</button></div><div><p>Desk $30.00</p><button>Buy now</button></div>');
+    expect(card?.total).toEqual(['$499.00']);
+  });
+  it('names the total nearest the button first, however many other totals the page shows', () => {
+    const past = Array.from({ length: 12 }, (_, i) => `<p>Order ${i + 1} total: $${i + 1}.00</p>`).join('');
+    const card = on(`<div>${past}</div><form><p>Total: $780.00</p><button id="x">Pay now</button></form>`);
+    expect(card?.total[0]).toBe('$780.00');
+    expect(card?.total).toHaveLength(10);
+  });
+  it.each(['You will pay $780.00', 'To be charged: $780.00', 'سيتم خصم $780.00'])('reads "%s" beside the form as what is paid', (line) => {
+    expect(on(`<form><p>Express $5.00</p><button id="x">Pay now</button></form><aside>${line}</aside>`)?.total).toEqual(['$780.00']);
+  });
+});

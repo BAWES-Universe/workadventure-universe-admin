@@ -25,7 +25,7 @@ const SEND_WORDS = String.raw`(?<![a-z])(send|post|publish|submit|confirm|delete
 const CURRENCY = String.raw`(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|JOD|EGP|KD)\b|د\.ك|ر\.س|د\.إ|ر\.ق|د\.ب|ر\.ع|ج\.م|دينار|ريال|درهم)`;
 const MONEY = String.raw`${CURRENCY}\s?\d[\d.,]*|\d[\d.,]*\s?${CURRENCY}(?!\d)`;
 /** A word that says an amount is the one to be paid: the amount after it is shown first. */
-const TOTAL_WORDS = String.raw`(?<![a-z])(total|amount due|balance due|to pay|you pay|gesamt|summe|montant|importe)(?![a-z])|المجموع|الإجمالي|الاجمالي|المطلوب|المبلغ|合计|总计|итого`;
+const TOTAL_WORDS = String.raw`(?<![a-z])(total|amount due|balance due|to pay|you pay|you will pay|you['’]ll pay|to be charged|gesamt|summe|montant|importe)(?![a-z])|المجموع|الإجمالي|الاجمالي|المطلوب|المبلغ|ستدفع|سيتم خصم|للدفع|合计|总计|итого`;
 /**
  * What may stand before the word that says what a button does: "Yes, delete", "Proceed to checkout". The signs are taken one at a
  * time, so there is one way to read them: a repeat inside a repeat would let a row of stars freeze the page.
@@ -121,15 +121,34 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
   // What the card names is what a yes holds to, no more and no less. First what the button names and what a word for total
   // stands before, wherever that is. Where there is neither, the form's own prices. Where there are none, the one amount
   // nearest the button. Other prices (other things on offer, a ticker) are neither shown nor held
-  let stated = (latin(words).match(money()) || []).concat(prices.filter((one) => after.has(one[1])).map((one) => one[0]));
-  if (!stated.length && scope !== doc.body) stated = amounts(shown).found.map((one) => one[0]);
-  if (!stated.length && prices.length) {
-    const label = latin(tidy(el.innerText || el.value));
-    const start = read.indexOf(latin(shown).slice(0, 200));
-    const inside = label ? latin(shown).lastIndexOf(label) : -1;
-    const at = start >= 0 && inside >= 0 ? start + inside : label && read.lastIndexOf(label) >= 0 ? read.lastIndexOf(label) : read.length;
-    stated = [prices.reduce((best, one) => (Math.abs(one[1] - at) < Math.abs(best[1] - at) ? one : best))[0]];
+  // Where the button itself stands: by how much of the page's writing comes before it, never by its words, which other
+  // buttons may share. Counted without spaces, so it is the same however the page breaks its lines
+  const spot = () => {
+    let anchor = el;
+    while (anchor.getRootNode() !== doc && anchor.getRootNode().host) anchor = anchor.getRootNode().host;
+    let before = 0;
+    const walker = doc.createTreeWalker(doc.body || doc.documentElement, 4);
+    for (let text; (text = walker.nextNode()); ) {
+      if (anchor.contains(text) || anchor.compareDocumentPosition(text) & 4) break;
+      const holder = text.parentElement;
+      if (!holder || holder.closest("script, style, noscript, template") || (holder.checkVisibility && !holder.checkVisibility({ visibilityProperty: true }))) continue;
+      before += latin(text.nodeValue).replace(/\s/g, "").length;
+    }
+    return before;
+  };
+  const button = prices.length ? spot() : 0;
+  let written = 0;
+  let from = 0;
+  const far = new Map();
+  for (const one of prices) {
+    written += read.slice(from, one[1]).replace(/\s/g, "").length;
+    from = one[1];
+    far.set(one[1], Math.abs(written - button));
   }
+  const nearest = (list) => list.slice().sort((a, b) => far.get(a[1]) - far.get(b[1]));
+  let stated = (latin(words).match(money()) || []).concat(nearest(prices.filter((one) => after.has(one[1]))).map((one) => one[0]));
+  if (!stated.length && scope !== doc.body) stated = amounts(shown).found.map((one) => one[0]);
+  if (!stated.length && prices.length) stated = [nearest(prices)[0][0]];
   const held = Array.from(new Set(stated));
   const total = held.slice(0, 10);
   const entry = fields.length ? fields : Array.from(scope.querySelectorAll("input, select, textarea"));
