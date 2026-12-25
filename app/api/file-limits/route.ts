@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import { fileValues } from '@/lib/file-limits';
+import { recentFileValues } from '@/lib/file-limits';
 import { corsHeaders } from '@/lib/cors';
 
 export const dynamic = 'force-dynamic';
@@ -15,7 +15,7 @@ export async function OPTIONS(request: NextRequest) {
 // Anonymous numerical configuration for the Game, uploader and bot server, including guest chat.
 export async function GET(request: NextRequest) {
   try {
-    return NextResponse.json({ values: await fileValues() }, { headers: headers(request) });
+    return NextResponse.json({ values: await recentFileValues() }, { headers: headers(request) });
   } catch {
     return NextResponse.json({ error: 'FILE_LIMITS_UNAVAILABLE' }, { status: 503, headers: headers(request) });
   }

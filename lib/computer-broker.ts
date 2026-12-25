@@ -13,7 +13,6 @@ import { Agent37Error, TurnNotSent } from '@/lib/agent37/client';
 import type { TurnEvent } from '@/lib/agent37/turn-events';
 import { gitLoginCommand, jobGitAccess, NO_GIT_COMMAND, relayBase } from '@/lib/github/git-login';
 import { carriedOnFrom } from '@/lib/computer-continue';
-import { computerInputBytes } from '@/lib/file-limits';
 import { getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { checkFileById, copiedPath, copyCommand, failureOfExit, judgeSnapshotFile, linkOk, removeCommand, type CopyFailure, type SnapshotFile } from '@/lib/computer-job-files';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
@@ -851,7 +850,6 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const again = await liveJob(jobId, { epoch: input.epoch ?? undefined });
     if (!again.ok) return again;
     const limits = (await getServerLimitsOrThrow()).files;
-    const maxBytes = await computerInputBytes();
     // The finish intent, the computer's own control and the chat file are read in the same statement as the copies and their job: a finish the runner committed to, a take-over that began (the computer's row moves before the job's) or a file removed after the look above is no job (or file) to give a path for
     const held = await prisma.$queryRaw<Array<SnapshotFile & { inputId: string; inputName: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>(Prisma.sql`
       SELECT i."id" AS "inputId", i."name" AS "inputName", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
@@ -867,7 +865,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     if (held[0].finishing) return { ok: false, reason: 'finish_pending' };
     if (held[0].machine !== 'agent') return { ok: false, reason: 'person_has_it' };
     for (const row of held) {
-      const file = judgeSnapshotFile(row, job.botId, job.personId, new Date(), limits, maxBytes);
+      const file = judgeSnapshotFile(row, job.botId, job.personId, new Date(), limits);
       if (!file.ok) {
         const why: CopyFailure = file.reason === 'file_gone' ? 'gone' : 'not_yours';
         // Marked failed BEFORE the folder is taken off (as for a copy found removed at the start): a removal that did not happen leaves the `failed` row for the sweep
@@ -1051,7 +1049,6 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     // control number and owner), decided in ONE statement (one snapshot of the row and its job: no hand-over or removal can fall between the two reads): a path is given only for a copy that is still on the list of a job that has not changed hands
     // The finish intent, the computer's own control and the chat file are part of the same snapshot (a finish committed to, a take-over that began or a file removed after the looks above gives no path)
     const finalLimits = (await getServerLimitsOrThrow()).files;
-    const finalMaxBytes = await computerInputBytes();
     const [current] = await prisma.$queryRaw<Array<SnapshotFile & { state: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>`
       SELECT i."state" AS "state", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
         (f."job_id" IS NOT NULL) AS "finishing", COALESCE(c."control_state", 'agent') AS "machine", ${SNAPSHOT_FILE}
@@ -1065,7 +1062,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     if (current.status !== 'running' || current.control !== 'brick' || current.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
     if (current.finishing) return { ok: false, reason: 'finish_pending' };
     if (current.machine !== 'agent') return { ok: false, reason: 'person_has_it' };
-    const lastLook = judgeSnapshotFile(current, job.botId, job.personId, new Date(), finalLimits, finalMaxBytes);
+    const lastLook = judgeSnapshotFile(current, job.botId, job.personId, new Date(), finalLimits);
     if (!lastLook.ok) {
       const why: CopyFailure = lastLook.reason === 'file_gone' ? 'gone' : 'not_yours';
       await markFailed(row.id, ['copied'], why);

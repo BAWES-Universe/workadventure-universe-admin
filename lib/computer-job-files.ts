@@ -94,12 +94,12 @@ export type SnapshotFile = {
   fcreated: Date | null;
 };
 
-export function judgeSnapshotFile(file: SnapshotFile, botId: string, personId: string, now: Date, limits: FileLimits, maxBytes: number): Checked {
+export function judgeSnapshotFile(file: SnapshotFile, botId: string, personId: string, now: Date, limits: FileLimits): Checked {
   const row: Row | null =
     file.fid === null
       ? null
       : { id: file.fid, number: file.fnumber ?? 0, botId: file.fbot ?? '', ownerId: file.fowner, source: file.fsource ?? '', name: file.fname ?? '', sizeBytes: file.fbytes, bucket: file.fbucket, fileId: file.ffileid, url: file.furl, chatKind: file.fchat ?? '', expiresAt: file.fexpires, createdAt: file.fcreated ?? new Date(0) };
-  return judge(row, botId, personId, now, limits, maxBytes);
+  return judge(row, botId, personId, now, limits, HANDOFF_MAX_BYTES);
 }
 
 /** At the offer and at the start: the file the person named by its short id, as the rules above allow it. */
@@ -108,10 +108,14 @@ export async function checkFileByNumber(botId: string, personId: string, number:
   return judge(row, botId, personId, now, limits ?? (await getServerLimitsOrThrow()).files, await computerInputBytes());
 }
 
-/** Again, at the moment of copying: the row the job was made with. A file the person removed since is gone; one that is not theirs any more is not theirs. */
+/**
+ * Again, at the moment of copying: the row the job was made with. A file the person removed since is gone; one that is not theirs any more is not theirs.
+ * The size set for "Copy to a computer" is asked once, at the offer and the start: a job keeps the file it began with when that number is lowered since
+ * (only the fixed most a computer takes still holds).
+ */
 export async function checkFileById(botId: string, personId: string, botFileId: string, now: Date = new Date(), limits?: FileLimits): Promise<Checked> {
   const row = await prisma.botFile.findUnique({ where: { id: botFileId }, select: SELECT });
-  return judge(row, botId, personId, now, limits ?? (await getServerLimitsOrThrow()).files, await computerInputBytes());
+  return judge(row, botId, personId, now, limits ?? (await getServerLimitsOrThrow()).files, HANDOFF_MAX_BYTES);
 }
 
 /** The most bytes a copy's name may take on disk: well under the 255 most filesystems allow. */

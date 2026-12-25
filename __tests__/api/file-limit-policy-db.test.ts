@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { FILE_KEYS, FILE_CEILINGS, FILE_DEFAULTS, allowedFileValue } from '@/lib/file-limit-values';
 import { GET as publicRead, OPTIONS as publicOptions } from '@/app/api/file-limits/route';
 import { GET, PATCH } from '@/app/api/admin/file-limits/route';
+import { forgetRecentFileValues } from '@/lib/file-limits';
 
 let mockOwner = true;
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: async () => ({ id: 'test', email: 'test@example.test' }) }));
@@ -44,7 +45,7 @@ it.each(FILE_KEYS)('validates default, exact ceiling and one more for %s', key =
 
 db('file limits on a throwaway database', () => {
   const clean = () => prisma.appSetting.deleteMany({ where: { key: { startsWith: 'file-limit.' } } });
-  beforeEach(async () => { mockOwner = true; await clean(); });
+  beforeEach(async () => { mockOwner = true; await clean(); forgetRecentFileValues(); });
   afterAll(async () => { await clean(); await prisma.$disconnect(); });
 
   it('separates file audiences, page and code. Anonymous reads expose only the numerical contract', async () => {
@@ -81,6 +82,22 @@ db('file limits on a throwaway database', () => {
       expect((await write(body)).status).toBe(400);
     }
     expect(await (await getPublic()).json()).toEqual({ values: FILE_DEFAULTS });
+  });
+
+  it('reads a number saved above today’s maximum as the maximum, and the panel can save over it', async () => {
+    await prisma.appSetting.create({ data: { key: 'file-limit.personFileMb', value: 500 } });
+    expect((await (await getPublic()).json()).values).toEqual({ ...FILE_DEFAULTS, personFileMb: 50 });
+    expect((await read()).status).toBe(200);
+    expect((await write({ key: 'personFileMb', value: 30 })).status).toBe(200);
+    expect((await (await getPublic()).json()).values.personFileMb).toBe(30);
+  });
+
+  it('answers the public read from the last few seconds, and at once after a save', async () => {
+    expect((await (await getPublic()).json()).values.filesPerSend).toBe(10);
+    await prisma.appSetting.create({ data: { key: 'file-limit.filesPerSend', value: 3 } });
+    expect((await (await getPublic()).json()).values.filesPerSend).toBe(10);
+    expect((await write({ key: 'guestFiles', value: 2 })).status).toBe(200);
+    expect((await (await getPublic()).json()).values).toMatchObject({ filesPerSend: 3, guestFiles: 2 });
   });
 
   it('refuses corrupt settings without advertising a reset or exposing the row', async () => {
