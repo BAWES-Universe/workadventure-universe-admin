@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { purgeTrash } from '@/lib/drive-trash';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
 
@@ -37,6 +38,11 @@ export async function OPTIONS(request: NextRequest) {
  *
  * Auth: whoever manages the bot.
  */
+/** Forget leaves nothing to put back: the matching deleted files are removed for good. */
+async function forgetTrash(where: { botId: string; ownerId?: string }): Promise<void> {
+  while ((await purgeTrash(where)) > 0);
+}
+
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params;
@@ -56,6 +62,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         prisma.botsMemory.deleteMany({ where: { botId: id } }),
         prisma.botFile.deleteMany({ where: forgetFilesWhere(id, 'everyone') }),
       ]);
+      await forgetTrash({ botId: id });
       return json(request, { forgotten: deleted.count, everyone: true });
     }
 
@@ -72,6 +79,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         ? [prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`]
         : []),
     ]);
+    // Their deleted files of this Brick go too, for good
+    if (person.userId) await forgetTrash({ botId: id, ownerId: person.userId });
     return json(request, { forgotten: deleted.count, everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });

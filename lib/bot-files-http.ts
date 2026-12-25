@@ -139,6 +139,8 @@ export const keepTextSchema = z
   })
   .strict();
 
+export const fingerprintSchema = z.object({ ...botCall, ref: shortId, sha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
+
 const day = z.string().max(40).nullish();
 
 export const findSchema = z

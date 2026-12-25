@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import type { FileLimits } from '@/lib/bot-files';
+import { lockStored, moveToTrash } from '@/lib/drive-trash';
 import { resultTotalsOf, resultsOf, type ResultDelivery } from '@/lib/computer-file-cards';
 import { readFilesList } from '@/lib/computer-files';
 
@@ -250,25 +251,17 @@ export async function listBrickFilesPage(
 /**
  * Delete a file the person sent their Brick. False when it is not one of theirs to delete: someone else's, one the Brick
  * made (those are the person's to keep, and are deleted from Your artifacts), or one that is gone. The Brick can no
- * longer find, read or send it, the text kept from it goes with it, and an uploader file waits in the removal list until
- * the bot server has taken it out of the uploader (see lib/bot-file-removals.ts), unless another row still opens the same stored file.
+ * longer find, read or send it at once. It waits 30 days in the person's Deleted files (lib/drive-trash.ts), and the
+ * uploader's copy goes when it is cleared from there or those days pass.
  */
-export async function deleteSentFile(botId: string, userId: string, fileId: string): Promise<boolean> {
+export async function deleteSentFile(botId: string, userId: string, fileId: string, now: Date = new Date()): Promise<boolean> {
   const row = await prisma.botFile.findFirst({ where: { id: fileId, botId, ownerId: userId, source: 'person' }, select: { id: true, bucket: true, fileId: true } });
   if (!row) return false;
   const { bucket, fileId: stored } = row;
   return prisma.$transaction(async (tx) => {
-    // The same stored file can be named by more than one row. Rows of one stored file are deleted one at a time, so of two that delete
-    // the last two rows at the same moment, the second sees the first one gone and queues the removal; neither leaves the file behind
-    if (bucket && stored) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`bot-file:${bucket}:${stored}`}, 0))`;
-    const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
-    if (deleted.count === 0) return false;
-    if (bucket && stored) {
-      // The uploader's file goes only when no other row still opens it
-      const stillUsed = await tx.botFile.count({ where: { bucket, fileId: stored } });
-      if (stillUsed === 0) await tx.botFileRemoval.upsert({ where: { bucket_fileId: { bucket, fileId: stored } }, update: {}, create: { botId, bucket, fileId: stored } });
-    }
-    return true;
+    // The same stored file can be named by more than one row, and rows of one stored file change one at a time
+    if (bucket && stored) await lockStored(tx, bucket, stored);
+    return moveToTrash(tx, row.id, userId, now);
   });
 }
 

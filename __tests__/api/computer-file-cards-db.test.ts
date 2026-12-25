@@ -245,12 +245,12 @@ run('The files a finished computer job made reach the chat as cards, in a real d
     expect(state).toEqual({ 'taken.pdf': 'delivered', 'refused.pdf': 'not_delivered', 'later.pdf': 'not_delivered' });
     expect(results[0].jobTitle).toBe('Visa form');
     // They are in the Files view, owner only, and open whole
-    const view = await listBrickFiles(sara.brickId, sara.id, { text: 2_000_000, findable: 0, guestDays: 1 });
+    const view = await listBrickFiles(sara.brickId, sara.id, { text: 2_000_000, findable: 0, guestDays: 1, drive: 0 });
     expect(view.results.map((one) => one.name).sort()).toEqual(['later.pdf', 'refused.pdf', 'taken.pdf']);
     expect((await readResult(sara.brickId, sara.id, idOf('refused.pdf')))?.data.toString()).toBe('b');
     // Someone else's Files never has them
     const mia = await person('mia');
-    expect((await listBrickFiles(mia.brickId, mia.id, { text: 2_000_000, findable: 0, guestDays: 1 })).results).toEqual([]);
+    expect((await listBrickFiles(mia.brickId, mia.id, { text: 2_000_000, findable: 0, guestDays: 1, drive: 0 })).results).toEqual([]);
     expect(await readResult(sara.brickId, mia.id, idOf('refused.pdf'))).toBeNull();
     expect(await deleteResult(sara.brickId, mia.id, idOf('refused.pdf'))).toBe(false);
     // The owner deletes one: the copy goes

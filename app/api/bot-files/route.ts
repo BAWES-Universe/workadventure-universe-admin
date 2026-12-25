@@ -14,6 +14,7 @@ export const runtime = 'nodejs';
  *
  * Auth: BOT_SERVICE_TOKEN (the admin token also works). Body: { botId, person, chat, source, kind, name, mimeType?,
  * sizeBytes?, store: { bucket, fileId } | { url }, line?, others? }
+ * A person whose Drive is full (409 drive_full) has nothing more of theirs kept.
  * Response: { file, hidden }
  */
 export const POST = botFileRoute('POST /api/bot-files', addSchema, (body, ctx) => addFile(body, ctx));

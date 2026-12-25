@@ -14,6 +14,7 @@
  * **Reading a copy and sending from it are heavy**, so only so many happen at once, for each person and on each server (`Gate`); the rest are told
  * it is being prepared.
  */
+import { Leftovers } from '@/lib/computer-leftovers';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
@@ -78,6 +79,8 @@ export interface CopyIndex {
   files: Map<string, IndexedFile>;
   /** There were more files than a list holds: the rest are neither listed nor downloadable. */
   cut: boolean;
+  /** Bytes of what Clear would take off the computer (lib/computer-leftovers.ts). */
+  leftovers: number;
 }
 
 /** The most files of one copy that are listed: what one server keeps in memory for one person. Far past a project folder once dependencies are left out. */
@@ -175,6 +178,7 @@ export async function indexCopy(stream: Readable): Promise<CopyIndex> {
   let prefix: string | null = null;
   let entry = -1;
   let cut = false;
+  const leftovers = new Leftovers();
   const read = entriesOf(stream);
   try {
     for await (const one of read.entries) {
@@ -194,6 +198,7 @@ export async function indexCopy(stream: Readable): Promise<CopyIndex> {
       }
       // A later entry of the same name takes its place, as unpacking would
       files.delete(path);
+      if (one.kind === 'file') leftovers.see(path, one.size);
       if (one.kind !== 'file' || !shownPath(path)) continue;
       if (files.size >= INDEX_MAX) {
         cut = true;
@@ -221,7 +226,7 @@ export async function indexCopy(stream: Readable): Promise<CopyIndex> {
     }
   }
   for (const path of files.keys()) if (refused.has(path) || inProfile(path)) files.delete(path);
-  return { files, cut };
+  return { files, cut, leftovers: leftovers.bytes() };
 }
 
 /**
