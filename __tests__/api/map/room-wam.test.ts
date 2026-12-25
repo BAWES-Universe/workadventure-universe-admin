@@ -6,7 +6,7 @@ import { createWamFile, patchWamMapUrl } from '@/lib/map-storage';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
+    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), count: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     favorite: { count: async () => 0 },
     $queryRaw: jest.fn(async () => [{ id: 'world' }]),
@@ -208,7 +208,8 @@ describe('room WAM storage requests', () => {
     bytes = undefined;
     jest.mocked(prisma.$queryRaw).mockResolvedValueOnce([]);
     const result = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
-    expect(result.status).toBe(409);
+    expect(result.status).toBe(200);
+    expect((await result.json()).code).toBe('ROOM_CHANGED');
     expect(writes).toEqual([]);
   });
 
@@ -219,9 +220,17 @@ describe('room WAM storage requests', () => {
       }
       return room;
     });
+    // The room is still at this address, so it is not told that the address changed.
+    (prisma.room.count as jest.Mock).mockResolvedValueOnce(1);
     const result = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
-    expect(result.status).toBe(409);
-    expect((await result.json()).wamUrl).toBeUndefined();
+    // A successful answer, or the game shows "Connection error" in place of this message.
+    expect(result.status).toBe(200);
+    expect((await result.json())).toEqual(expect.objectContaining({
+      status: 'error', type: 'error', code: 'WAM_NOT_READY', details: 'It was saved while you were opening it.',
+    }));
+    expect(prisma.room.count).toHaveBeenCalledWith({
+      where: { id: room.id, slug: 'r', world: { slug: 'w', universe: { slug: 'u' } } },
+    });
     expect(writes).toEqual([]);
   });
 
@@ -337,9 +346,12 @@ describe('room WAM storage requests', () => {
       if (init?.method === 'PUT') return new Response(null, { status: 403 });
       return realFetch(url, init);
     });
+    const report = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const response = await visit(new NextRequest(play + '/api/map?playUri=' + encodeURIComponent(play + '/@/u/w/r')));
-    expect(response.status).toBe(second === 200 ? 200 : 503);
+    expect(response.status).toBe(200);
     const data = await response.json();
+    // Reported once per room for the life of the process, so only the first refused case sees it.
+    if (second === 404) expect(report).toHaveBeenCalledWith(expect.stringContaining('Could not create a room map'), expect.anything());
     if (second === 200) {
       expect(data.wamUrl).toBe(wamUrl);
       expect(prisma.room.update).toHaveBeenNthCalledWith(2, repair);

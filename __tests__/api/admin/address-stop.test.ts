@@ -1,0 +1,134 @@
+/** A world or universe keeps its address while a room under it has something built there. */
+import { NextRequest } from 'next/server';
+import { PATCH as patchUniverse } from '@/app/api/admin/universes/[id]/route';
+import { PATCH as patchWorld } from '@/app/api/admin/worlds/[id]/route';
+import { prisma } from '@/lib/db';
+
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    universe: { findUnique: jest.fn(), update: jest.fn() },
+    world: { findUnique: jest.fn(), update: jest.fn() },
+    room: { findMany: jest.fn() },
+  },
+}));
+jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
+
+const play = 'https://play.example.test';
+const file = (areas: unknown[]) => ({ areas, entities: {} });
+let files: Record<string, unknown>;
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  jest.replaceProperty(process, 'env', {
+    ...process.env, PUBLIC_MAP_STORAGE_URL: 'https://storage.example.test', MAP_STORAGE_API_TOKEN: 'test',
+    PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
+  });
+  jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  files = {};
+  jest.spyOn(global, 'fetch').mockImplementation(async (input) => {
+    const found = files[new URL(String(input)).pathname.slice(1)];
+    return found ? Response.json(found) : new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+  });
+  (prisma.universe.findUnique as jest.Mock).mockImplementation(async ({ where }) => (where.id ? { id: 'u1', slug: 'u' } : null));
+  (prisma.world.findUnique as jest.Mock).mockImplementation(async ({ where }) =>
+    where.id ? { id: 'w1', slug: 'w', universeId: 'u1', universe: { ownerId: 'o', slug: 'u' } } : null);
+  (prisma.room.findMany as jest.Mock).mockResolvedValue(
+    ['empty', 'office'].map(slug => ({ slug, wamUrl: null, world: { slug: 'w' } })));
+  (prisma.universe.update as jest.Mock).mockResolvedValue({});
+  (prisma.world.update as jest.Mock).mockResolvedValue({});
+});
+afterEach(() => jest.restoreAllMocks());
+
+const places = { universe: patchUniverse, world: patchWorld } as const;
+const save = (place: keyof typeof places, body: object) => places[place](
+  new NextRequest(`${play}/api/admin/${place}s/1`, {
+    method: 'PATCH', headers: { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN }, body: JSON.stringify(body),
+  }),
+  { params: Promise.resolve({ id: `${place[0]}1` }) },
+);
+
+describe.each(['universe', 'world'] as const)('the address of a %s', (place) => {
+  it('stays while one of its rooms has something built, and the name can still change', async () => {
+    files['play.example.test/u/w/office/map.wam'] = file([{ name: 'Exit' }]);
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      code: 'ADDRESS_BUILT',
+      error: `Rooms in this ${place} already have areas or objects, so its address can't change. You can still change its name.`,
+    });
+    expect(prisma[place].update).not.toHaveBeenCalled();
+    expect((await save(place, { name: 'New name' })).status).toBe(200);
+  });
+
+  it('changes while nothing is built', async () => {
+    files['play.example.test/u/w/office/map.wam'] = file([]);
+    expect((await save(place, { slug: 'new' })).status).toBe(200);
+    expect(prisma[place].update).toHaveBeenCalled();
+  });
+
+  it('stays when what is built cannot be checked, and says which room', async () => {
+    jest.mocked(fetch).mockRejectedValue(new Error('down'));
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: 'Could not check the room at u/w/empty. Please try again.' });
+    expect(prisma[place].update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a megaphone that is on', { settings: { megaphone: { enabled: true } } }],
+    ['a map name', { metadata: { name: 'Town hall' } }],
+    ['a map description', { metadata: { description: 'Where we meet' } }],
+    ['a picture', { metadata: { thumbnail: 'https://pictures.example.test/a.png' } }],
+    ['tags', { vendor: { tags: ['work'] } }],
+  ])('stays while one of its rooms has %s, and says so', async (_what, set) => {
+    files['play.example.test/u/w/office/map.wam'] = { ...file([]), ...set };
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe(
+      `A room in this ${place} has its megaphone on or its own map details, so its address can't change. You can still change its name.`);
+  });
+
+  it('changes when the megaphone was switched off again and the details are empty', async () => {
+    files['play.example.test/u/w/office/map.wam'] = {
+      ...file([]), settings: { megaphone: { enabled: false, title: 'Talk' } },
+      metadata: { name: '', description: '' }, vendor: { tags: [] }, lastCommandId: 'last',
+    };
+    expect((await save(place, { slug: 'new' })).status).toBe(200);
+  });
+
+  it('names areas or objects when a later room has them', async () => {
+    files['play.example.test/u/w/empty/map.wam'] = { ...file([]), settings: { megaphone: { enabled: true } } };
+    files['play.example.test/u/w/office/map.wam'] = file([{ name: 'Exit' }]);
+    expect((await (await save(place, { slug: 'new' })).json()).error).toContain('already have areas or objects');
+  });
+
+  it('stops checking after 45 seconds in all, though each batch is in time', async () => {
+    (prisma.room.findMany as jest.Mock).mockResolvedValue(
+      Array.from({ length: 100 }, (_, i) => ({ slug: `room-${i}`, wamUrl: null, world: { slug: 'w' } })));
+    let now = Date.now();
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+    jest.mocked(fetch).mockImplementation(async () => {
+      now += 1_000;
+      return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+    });
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: 'Could not check this room address. Please try again.' });
+    expect(prisma[place].update).not.toHaveBeenCalled();
+    expect(jest.mocked(fetch).mock.calls.length).toBeLessThan(60);
+  });
+
+  it('stays for an object placed seconds ago, before the file is saved', async () => {
+    const stored = file([]);
+    jest.mocked(fetch).mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (!url.pathname.includes('/office/')) {
+        return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+      }
+      return Response.json(url.searchParams.has('_wamCheck') ? stored : file([{ name: 'Exit' }]));
+    });
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toContain('already have areas or objects');
+  });
+});

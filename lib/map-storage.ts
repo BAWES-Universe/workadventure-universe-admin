@@ -128,14 +128,20 @@ export async function safeWamExists(
   return checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken);
 }
 
-// Bypass CDN and editor memory: what is read is what is stored.
-export async function readStoredWam(url: string, apiToken: string, deadline?: number) {
+async function readWam(url: string, param: string, apiToken: string, deadline?: number) {
   const check = new URL(url);
-  check.searchParams.set('_wamCheck', crypto.randomUUID());
+  check.searchParams.set(param, crypto.randomUUID());
   const readback = await storageFetch(check.href, apiToken, { method: 'GET' }, deadline);
   if (!readback.ok) throw new Error(`Map confirmation failed (HTTP ${readback.status})`);
   return readback.json();
 }
+
+// Bypass CDN and editor memory: what is read is what is stored.
+export const readStoredWam = (url: string, apiToken: string, deadline?: number) =>
+  readWam(url, '_wamCheck', apiToken, deadline);
+
+// As a visitor gets it: the editor's copy while a room is being edited, which can be seconds ahead of the stored file.
+export const readLiveWam = (url: string, apiToken: string, deadline?: number) => readWam(url, '_', apiToken, deadline);
 
 /**
  * Nobody has built in this file: no areas, objects or room settings, and no editor change. A room that someone

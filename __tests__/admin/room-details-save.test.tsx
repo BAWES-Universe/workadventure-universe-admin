@@ -46,13 +46,18 @@ const room = {
 
 describe('room details page save', () => {
   let patches: unknown[];
+  /** What each save said the page had loaded (lib/stale-save.ts). */
+  let loads: unknown[];
   let loadedRoom: object;
   beforeEach(() => {
     patches = [];
+    loads = [];
     loadedRoom = room;
     (authenticatedFetch as jest.Mock).mockReset().mockImplementation((url: string, init?: { method?: string; body?: string }) => {
       if (init?.method === 'PATCH') {
-        patches.push(JSON.parse(init.body ?? '{}'));
+        const { loaded, ...sent } = JSON.parse(init.body ?? '{}');
+        patches.push(sent);
+        loads.push(loaded);
         return json({ ...room, description: 'New words' });
       }
       if (url === '/api/auth/me') return json({ user: { id: 'me', isSuperAdmin: true } });
@@ -129,12 +134,27 @@ describe('room details page save', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(patches[0]).toEqual({ description: 'New words' }); // not the name, not the slug, not the map
+    expect(loads[0]).toEqual({ slug: 'lounge', isPublic: true, mapUrl: room.mapUrl, templateMapId: null });
   });
 
   it('sends nothing when nothing was changed', async () => {
     await openEditor();
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument());
+    expect(patches).toEqual([]);
+  });
+
+  it('brings the same error into view again on the next press', async () => {
+    const scroll = jest.fn();
+    Element.prototype.scrollIntoView = scroll;
+    // A custom map with no address: the page refuses before it sends anything.
+    await openEditor();
+    fireEvent.change(screen.getByDisplayValue(room.mapUrl), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await screen.findByText('Map URL is required when using custom map');
+    expect(scroll).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(scroll).toHaveBeenCalledTimes(2));
     expect(patches).toEqual([]);
   });
 });

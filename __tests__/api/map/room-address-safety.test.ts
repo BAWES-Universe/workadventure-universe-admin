@@ -152,12 +152,40 @@ describe('switching a room with a file under two host names', () => {
 });
 
 describe('room addresses', () => {
-  it('lets a renamed room return to its address, with its areas and its current map', async () => {
+  it('refuses a new address for a room with something built in it, and still takes a new name', async () => {
     files.set(at('r'), furnished());
+    const response = await save({ slug: 'typo' });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      code: 'ADDRESS_BUILT',
+      error: "This room already has areas or objects, so its address can't change. You can still change its name.",
+    });
+    expect(room.slug).toBe('r');
+    expect(writes).toEqual([]);
+    expect((await save({ slug: 'r', name: 'Renamed' })).status).toBe(200);
+    expect(room.name).toBe('Renamed');
+  });
+
+  it.each([
+    ['nothing built', blank()],
+    ['only the trace of an edit since undone', { ...blank(), lastCommandId: 'edit' }],
+  ])('takes a new address for a room with %s, and marks the file left behind', async (_name, file) => {
+    files.set(at('r'), file);
     expect((await save({ slug: 'typo' })).status).toBe(200);
     expect(files.get(at('r'))!.vendor.orbit).toEqual({ roomId: 'room', worldId: 'world' });
+  });
 
-    room.mapUrl = play + '/two.tmj'; // switched while it was at the other address
+  it('keeps the address when what is built cannot be read', async () => {
+    jest.mocked(fetch).mockRejectedValue(new Error('down'));
+    expect((await save({ slug: 'typo' })).status).toBe(503);
+    expect(room.slug).toBe('r');
+  });
+
+  it('lets a room renamed before return to its address, with its areas and its current map', async () => {
+    // Renamed while that was still allowed: its built file stayed behind, marked as its own.
+    files.set(at('r'), { ...furnished(), vendor: { orbit: { roomId: 'room', worldId: 'world' } } });
+    room.slug = 'typo';
+    room.mapUrl = play + '/two.tmj';
     expect((await save({ slug: 'r' })).status).toBe(200);
     expect(files.get(at('r'))).toMatchObject({ mapUrl: play + '/two.tmj', areas: [{ name: 'Exit' }] });
   });

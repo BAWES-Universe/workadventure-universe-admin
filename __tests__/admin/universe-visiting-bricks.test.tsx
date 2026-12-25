@@ -5,7 +5,7 @@ import { UniverseDetailPage } from '@/app/admin/universes/[id]/detail';
 
 /**
  * Visiting Bricks (game #2005): one switch per universe in Edit universe, under Visibility, with the words of the mock
- * (Part 15, picture 9). A universe that exists today starts with it off; saving sends what the form shows.
+ * (Part 15, picture 9). A universe that exists today starts with it off; saving sends what was edited.
  */
 const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
@@ -45,7 +45,7 @@ beforeEach(() => {
     if (url === '/api/admin/universes/u1' && init?.method === 'PATCH') {
       const body = JSON.parse(init.body as string);
       patches.push(body);
-      stored = body.allowVisitingBricks;
+      stored = body.allowVisitingBricks ?? stored;
       return ok(universe());
     }
     if (url === '/api/admin/universes/u1') return ok(universe());
@@ -66,7 +66,7 @@ test('shows the switch off for a universe that exists today, with the mock’s w
   expect(screen.getByText('People can bring their own Brick along. It walks beside them and anyone here can talk to it. Off: their Brick still answers them in direct messages.')).toBeInTheDocument();
 });
 
-test('turning it on is saved by Save and sends exactly what the form shows', async () => {
+test('turning it on is saved by Save', async () => {
   stored = false;
   const toggle = await openEdit();
   fireEvent.click(toggle);
@@ -76,12 +76,16 @@ test('turning it on is saved by Save and sends exactly what the form shows', asy
   expect(patches[0].allowVisitingBricks).toBe(true);
 });
 
-test('saving other changes sends the switch as it was', async () => {
+test('saving other changes leaves the switch out, so an old page cannot put it back', async () => {
   stored = false;
   await openEdit();
+  fireEvent.change(screen.getByDisplayValue('Test universe'), { target: { value: 'New name' } });
   fireEvent.click(screen.getByRole('button', { name: /Save/ }));
   await waitFor(() => expect(patches).toHaveLength(1));
-  expect(patches[0].allowVisitingBricks).toBe(false);
+  expect(patches[0]).toEqual({
+    name: 'New name',
+    loaded: { slug: 'u', isPublic: true, hideBotConversations: false, allowVisitingBricks: false },
+  });
 });
 
 test('a universe that never says shows it on, as a universe made today starts', async () => {
