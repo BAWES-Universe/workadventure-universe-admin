@@ -173,6 +173,12 @@ describe('addresses and long texts', () => {
     });
   });
 
+  it("keeps the module name of a package's frame, which Sentry groups errors by", () => {
+    const frames = [{ module: '@prisma.client.runtime:library' }, { module: 'srv.sara@example.test:index' }];
+    const event = cleanSentryRequest({ exception: { values: [{ stacktrace: { frames } }] } });
+    expect(event.exception.values[0].stacktrace.frames).toEqual([{ module: '@prisma.client.runtime:library' }, { module: '[email]:index' }]);
+  });
+
   it("takes a token out of the trace's name in the envelope", () => {
     const metadata = { dynamicSamplingContext: { transaction: 'call Bearer abcdefgh12345678' } };
     const event = cleanSentryRequest({ sdkProcessingMetadata: metadata });

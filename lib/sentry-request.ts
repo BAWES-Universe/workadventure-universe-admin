@@ -146,9 +146,15 @@ function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<obj
     } else if (typeof value === 'string' || value instanceof String) {
       // A log's message can be a String object. Only a changed text is written back
       const text = String(value);
-      const cleaned = withoutPeople(
-        inStack ? text.replace(SIGN_IN, '//') : ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text),
-      );
+      let cleaned: string;
+      if (inStack && key === 'module') {
+        // The SDK writes a package's file as @prisma.client:library, which looks like a chat id, and Sentry groups errors by it
+        cleaned = text.split(':').map(withoutPeople).join(':');
+      } else if (inStack) {
+        cleaned = withoutPeople(text.replace(SIGN_IN, '//'));
+      } else {
+        cleaned = withoutPeople(ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text));
+      }
       if (cleaned !== text) holder[key] = cleaned;
     } else if (value !== null && typeof value === 'object') {
       // A copy: the same headers object can still be in use by the request being served
