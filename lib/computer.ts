@@ -34,8 +34,8 @@ import {
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
 import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
-import { endPhonePage, turnPhonePageOn } from '@/lib/computer-phone';
-import type { PhonePageArea, PhoneSize } from '@/lib/computer-phone-script';
+import { endPhonePage, openAddress, turnPhonePageOn } from '@/lib/computer-phone';
+import { phonePageCommand, readWhereAnswer, type PhonePageArea, type PhoneSize } from '@/lib/computer-phone-script';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
@@ -3332,6 +3332,9 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     const session = await prisma.computerJob.findFirst({ where: { id: jobId, route: 'browser', status: { in: ['running', 'waiting'] }, NOT: { browserUsedAt: null } }, select: { botId: true, personId: true } });
     if (session) await keepOwnerSignIns(session.botId, session.personId).catch((error) => console.error('[Computer] Could not keep an owner’s sign-ins:', error instanceof Error ? error.message : 'unknown'));
   }
+  // Stop, the month running out and an idle close end a held job without a hand back: the phone page goes with it
+  const inHand = await prisma.computerJob.findFirst({ where: { id: jobId, status: 'waiting', control: 'person' }, select: { botId: true } });
+  if (inHand) await endPhonePage(inHand.botId).catch((error) => console.error('[Computer] Could not put the computer layout back:', error instanceof Error ? error.message : 'unknown'));
   // The job can change under this (a person's answer moves it between running and waiting): the end is tried again on what it is now, and
   // only a job that is over, or no longer the one the caller meant, is let go
   let job: NonNullable<Awaited<ReturnType<typeof prisma.computerJob.findUnique>>> | null = null;
@@ -5172,10 +5175,29 @@ export async function showPhonePage(botId: string, ownerId: string, size: PhoneS
   if (epoch === null) return 'not_yours';
   const area = await turnPhonePageOn(botId, size);
   if ((await holds()) !== epoch) {
-    await endPhonePage(botId);
+    // A hand back that ran while the page was starting may have found nothing to switch off and cleared the mark
+    await endPhonePage(botId, true);
     return 'not_yours';
   }
   return area ?? 'failed';
+}
+
+/** The owner typed an address while their computer is in their hands: it opens in the page on screen. Only web addresses. */
+export async function openPageAddress(botId: string, ownerId: string, address: string): Promise<'opened' | 'not_found' | 'not_yours' | 'failed'> {
+  if (!(await brickOf(botId, ownerId))) return 'not_found';
+  const [row, held] = await Promise.all([
+    prisma.brickComputer.findUnique({ where: { botId }, select: { controlState: true } }),
+    prisma.computerJob.count({ where: { botId, status: 'waiting', control: 'person' } }),
+  ]);
+  if (row?.controlState !== 'human_ready' || held === 0) return 'not_yours';
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return 'failed';
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return 'failed';
+  return (await openAddress(botId, url.href)) ? 'opened' : 'failed';
 }
 
 /** The owner asked for the computer's own layout again ("Whole screen"). */
@@ -5198,11 +5220,8 @@ export async function browserPage(botId: string, ownerId: string): Promise<{ hos
   const provider = providerFor(row);
   if (open === 0 || !row?.providerRef || !provider || row.machine !== 'working' || row.controlState !== 'human_ready') return null;
   try {
-    const done = await provider.exec(row.providerRef, 'curl -s --max-time 3 http://127.0.0.1:9222/json/list', { timeoutMs: 8_000 });
-    if (done.exitCode !== 0 || done.truncated) return null;
-    const pages = JSON.parse(done.stdout) as Array<{ type?: unknown; url?: unknown }>;
-    const url = new URL(String(pages.find((page) => page.type === 'page')?.url ?? ''));
-    return url.protocol === 'https:' || url.protocol === 'http:' ? { host: url.host, secure: url.protocol === 'https:' } : null;
+    const done = await provider.exec(row.providerRef, phonePageCommand('where'), { timeoutMs: 8_000 });
+    return done.truncated ? null : readWhereAnswer(done.exitCode, done.stdout);
   } catch {
     return null;
   }

@@ -115,7 +115,7 @@ run('“Open browser”, in a real database', () => {
         if (phone === 'off') return { stdout: 'phone=0 off=1\n' };
         return { stdout: `phone=1 w=${/^WIDE="([0-9]+)"$/m.exec(command)?.[1]} h=${/^HIGH="([0-9]+)"$/m.exec(command)?.[1]} y=0\n` };
       }
-      if (command.includes('/json/list')) return { stdout: JSON.stringify([{ type: 'page', url: pageUrl }]) };
+      if (/^ACTION="where"$/m.test(command)) return /^https?:/.test(pageUrl) ? { stdout: `phone=2 secure=1 at=https://${new URL(pageUrl).host}\n` } : { exitCode: 1, stdout: 'phone=0 reason=browser\n' };
       // Everything else (the take-over fence among them) as the pretend machine always answers
       return machine(command);
     };

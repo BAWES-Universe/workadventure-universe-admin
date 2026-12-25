@@ -87,7 +87,7 @@ case "$ACTION" in drop|forget)
   if [ -n "$PARK_ROOT" ] && [ -d "$PARK_ROOT" ] && [ ! -L "$PARK_ROOT" ]; then rm -rf "${'${PARK_ROOT:?}'}"/* "${'${PARK_ROOT:?}'}"/.[!.]* || { say "0 reason=remove"; exit 1; }; fi
   ;;
 esac
-python3 - "$ACTION" "$ROOT/$PERSON.json" "$DEVTOOLS" "$ANSWER_WAIT" <<'PYEND'
+python3 -I - "$ACTION" "$ROOT/$PERSON.json" "$DEVTOOLS" "$ANSWER_WAIT" <<'PYEND'
 import base64, json, os, socket, struct, sys, time, urllib.request
 mode, path, address, wait = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 host, port = address.rsplit(":", 1)

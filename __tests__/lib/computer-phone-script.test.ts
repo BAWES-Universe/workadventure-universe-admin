@@ -9,7 +9,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { phonePageCommand, phoneSize, readPhonePageAnswer, type PhonePagePlaces } from '@/lib/computer-phone-script';
+import { phonePageCommand, phoneSize, readGoAnswer, readPhonePageAnswer, readWhereAnswer, type PhonePagePlaces } from '@/lib/computer-phone-script';
 
 const FAKE_BROWSER = `
 import base64, hashlib, json, os, struct, sys, threading, time
@@ -35,7 +35,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Upgrade") != "websocket":
             if self.path == "/json/version":
                 return self.answer({"webSocketDebuggerUrl": base + "/devtools/browser"})
-            return self.answer([{"type": "page", "id": "T1", "webSocketDebuggerUrl": base + "/devtools/page/T1"}])
+            return self.answer([{"type": "page", "id": "T1", "url": "https://bank.example/account?token=private", "webSocketDebuggerUrl": base + "/devtools/page/T1"}])
         accept = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         self.send_response(101)
         self.send_header("Upgrade", "websocket")
@@ -88,7 +88,10 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "Browser.setWindowBounds":
             state["window"] = params["bounds"]["windowState"]
         elif method == "Runtime.evaluate":
-            result = {"result": {"value": [56, 900]}}
+            result = {"result": {"value": "visible" if params.get("expression") == "document.visibilityState" else [56, 900]}}
+        elif method == "Security.enable":
+            refused = os.path.exists(os.path.join(folder, "badcert"))
+            self.say({"method": "Security.visibleSecurityStateChanged", "params": {"visibleSecurityState": {"securityState": "insecure-broken" if refused else "secure"}}})
         elif method == "Target.getTargets":
             result = {"targetInfos": [{"type": "page", "targetId": "T1"}]}
         elif method == "Target.setAutoAttach":
@@ -218,4 +221,35 @@ test('no browser: it says so and nothing keeps running', () => {
   expect(on.answer).toBeNull();
   expect(on.out).toContain('phone=0 reason=browser');
   expect(programAlive()).toBe(false);
+});
+
+test('where: only the site, and secure only when the browser vouches for the connection', () => {
+  const where = () => {
+    const done = spawnSync('sh', ['-c', phonePageCommand('where', undefined, places)], { encoding: 'utf8', timeout: 30_000 });
+    expect(done.stdout).not.toContain('private');
+    return readWhereAnswer(done.status ?? -1, done.stdout);
+  };
+  expect(where()).toEqual({ host: 'bank.example', secure: true });
+  writeFileSync(join(folder, 'badcert'), '');
+  expect(where()).toEqual({ host: 'bank.example', secure: false });
+});
+
+test('go: the address opens in the page on screen, whatever it holds, and no key is pressed', () => {
+  const address = 'https://example.org/a?q="$(touch ' + join(folder, 'planted') + ')"';
+  const done = spawnSync('sh', ['-c', phonePageCommand('go', undefined, places, undefined, address)], { encoding: 'utf8', timeout: 30_000 });
+  expect(readGoAnswer(done.status ?? -1, done.stdout)).toBe(true);
+  expect(sent().find((one) => one.method === 'Page.navigate')?.params).toEqual({ url: address });
+  expect(existsSync(join(folder, 'planted'))).toBe(false);
+});
+
+test('off: a second copy left by two requests at once leaves too', () => {
+  expect(run('on').answer).not.toBeNull();
+  const program = join(places.state, 'phone-layout.py');
+  const other = spawn('python3', ['-I', program, 'run', places.devtools, places.state, '390', '844', '90'], { stdio: 'ignore' });
+  try {
+    expect(run('off').answer).toBe('off');
+    expect(programAlive()).toBe(false);
+  } finally {
+    other.kill('SIGKILL');
+  }
 });

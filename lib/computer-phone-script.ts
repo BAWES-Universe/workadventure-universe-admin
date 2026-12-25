@@ -12,12 +12,16 @@
  * `on` again for TTL seconds (the person's phone asks while it shows the page), and when the browser closes. Leaving, it clears the phone
  * setting and gives the window back; if it was killed, the pages lose the setting by themselves and `off` gives the window back.
  *
+ * The same program answers two more questions for the address field, while the browser is theirs: `where` says the site of the page on screen
+ * and whether the browser vouches for its connection, and `go` opens an address in that page. Keys cannot do that on a phone page: a window
+ * that fills the screen has no address bar to take them, and they would reach the site.
+ *
  * It runs as the image's own user, which the browser's DevTools answer anyway, and nothing on its command line is a secret. The script avoids
  * backticks and dollar-braces on purpose, so it sits in a plain template string without escaping (as the sign-ins script does).
  */
 import { DEVTOOLS_CLIENT } from '@/lib/computer-browser-profile-script';
 
-export type PhonePageAction = 'on' | 'off';
+export type PhonePageAction = 'on' | 'off' | 'where' | 'go';
 
 export interface PhonePagePlaces {
   /** The browser's DevTools address (loopback). */
@@ -50,9 +54,11 @@ export function phoneSize(width: number, height: number): PhoneSize {
   return { width: clamp(width, PHONE_WIDTH), height: clamp(height, PHONE_HEIGHT) };
 }
 
-export function phonePageCommand(action: PhonePageAction, size: PhoneSize = { width: 390, height: 844 }, places: PhonePagePlaces = PHONE_PAGE_PLACES, ttl: number = PHONE_TTL_SECONDS): string {
+export function phonePageCommand(action: PhonePageAction, size: PhoneSize = { width: 390, height: 844 }, places: PhonePagePlaces = PHONE_PAGE_PLACES, ttl: number = PHONE_TTL_SECONDS, address: string = ''): string {
   const fit = phoneSize(size.width, size.height);
-  return PHONE_PAGE_SCRIPT.replace('__ACTION__', action)
+  // The address travels as base64: nothing a person types is ever part of the command's own words
+  return PHONE_PAGE_SCRIPT.replace('__ADDRESS__', Buffer.from(address, 'utf8').toString('base64'))
+    .replace('__ACTION__', action)
     .replace('__WIDE__', String(fit.width))
     .replace('__HIGH__', String(fit.height))
     .replace('__TTL__', String(Math.max(1, Math.round(ttl))))
@@ -61,7 +67,22 @@ export function phonePageCommand(action: PhonePageAction, size: PhoneSize = { wi
 }
 
 /** What the command said on its last line: the page it now shows (`on`), or that it is off; null when it did not do what it was asked. */
-export function readPhonePageAnswer(action: PhonePageAction, exitCode: number, stdout: string): PhonePageArea | 'off' | null {
+/** The site of the page on screen: its host, and whether the browser vouches for the connection; null when it is no web page or could not be read. */
+export function readWhereAnswer(exitCode: number, stdout: string): { host: string; secure: boolean } | null {
+  const line = stdout.split('\n').map((one) => one.trim()).filter((one) => one.startsWith('phone=')).at(-1) ?? '';
+  const found = /^phone=2 secure=([01]) at=(https?:\/\/\S+)$/.exec(line);
+  if (exitCode !== 0 || !found) return null;
+  try {
+    return { host: new URL(found[2]).host, secure: found[1] === '1' };
+  } catch {
+    return null;
+  }
+}
+
+/** Whether `go` opened the address. */
+export const readGoAnswer = (exitCode: number, stdout: string): boolean => exitCode === 0 && /^phone=2 go=1$/m.test(stdout);
+
+export function readPhonePageAnswer(action: 'on' | 'off', exitCode: number, stdout: string): PhonePageArea | 'off' | null {
   const line = stdout.split('\n').map((one) => one.trim()).filter((one) => one.startsWith('phone=')).at(-1) ?? '';
   if (exitCode !== 0) return null;
   if (action === 'off') return line === 'phone=0 off=1' ? 'off' : null;
@@ -78,26 +99,36 @@ HIGH="__HIGH__"
 TTL="__TTL__"
 DEVTOOLS="__DEVTOOLS__"
 STATE="__STATE__"
+ADDRESS="__ADDRESS__"
 [ -n "$STATE" ] || STATE="$(getent passwd "$(id -u)" | cut -d: -f6)/.universe"
 say() { echo "phone=$*"; }
 umask 077
 mkdir -p "$STATE" 2>/dev/null || { say "0 reason=folder"; exit 1; }
 PROG="$STATE/phone-layout.py"
 RUNNING="$STATE/phone.running"
+# Whether this number is a copy of the program that keeps the page
+ours() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qF "python3 -I $PROG run "
+}
 # The program that is running, when the number written down still is one of ours
 pid_now() {
   p="$(cut -d' ' -f1 "$RUNNING" 2>/dev/null)"
-  case "$p" in ''|*[!0-9]*) return 1 ;; esac
-  grep -qa 'phone-layout.py' "/proc/$p/cmdline" 2>/dev/null || return 1
+  ours "$p" || return 1
   echo "$p"
 }
+# Every copy, the one written down and any that two requests at once left beside it
+all_now() {
+  grep -la 'phone-layout.py' /proc/[0-9]*/cmdline 2>/dev/null | cut -d/ -f3 | while read -r n; do ours "$n" && echo "$n"; done
+}
 stop_it() {
-  p="$(pid_now)" || { rm -f "$RUNNING"; return 0; }
-  kill -TERM "$p" 2>/dev/null
+  ps="$(all_now)"
+  [ -n "$ps" ] || { rm -f "$RUNNING"; return 0; }
+  kill -TERM $ps 2>/dev/null
   n=0
-  while pid_now >/dev/null; do
+  while [ -n "$(all_now)" ]; do
     n=$((n+1))
-    [ "$n" -ge 40 ] && { kill -KILL "$p" 2>/dev/null; break; }
+    [ "$n" -ge 40 ] && { kill -KILL $(all_now) 2>/dev/null; break; }
     sleep 0.1
   done
   rm -f "$RUNNING"
@@ -167,6 +198,46 @@ if mode == "restore":
             os.remove(windows_file)
         except OSError:
             pass
+    sys.exit(0)
+
+def on_screen():
+    pages = [one for one in http("GET", "/json/list") if one.get("type") == "page" and one.get("webSocketDebuggerUrl")]
+    for one in pages:
+        try:
+            if Socket(one["webSocketDebuggerUrl"]).send("Runtime.evaluate", {"expression": "document.visibilityState", "returnByValue": True})["result"]["value"] == "visible":
+                return one
+        except Exception:
+            pass
+    return pages[0] if pages else None
+
+if mode == "go":
+    page = on_screen()
+    if not page:
+        sys.exit(1)
+    Socket(page["webSocketDebuggerUrl"]).send("Page.navigate", {"url": base64.b64decode(sys.argv[4]).decode("utf-8")})
+    sys.exit(0)
+
+if mode == "where":
+    page = on_screen()
+    url = str((page or {}).get("url", ""))
+    if not url.startswith(("http://", "https://")):
+        sys.exit(1)
+    secure = url.startswith("https://")
+    if secure:
+        # What the browser itself says of the connection: an https page whose certificate it refused is not secure
+        try:
+            conn = Events(page["webSocketDebuggerUrl"])
+            conn.sock.settimeout(2)
+            conn.post("Security.enable")
+            for _ in range(20):
+                said = conn.receive()
+                if said.get("method") == "Security.visibleSecurityStateChanged":
+                    secure = said["params"]["visibleSecurityState"]["securityState"] == "secure"
+                    break
+        except Exception:
+            pass
+    parts = url.split("/")
+    print("phone=2 secure=%d at=%s//%s" % (secure, parts[0], parts[2].split("@")[-1].split("?")[0].split("#")[0]))
     sys.exit(0)
 
 wide, high, ttl = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
@@ -301,6 +372,15 @@ off)
   # Left filling the screen only when the program was killed before it could give the window back
   if [ -s "$STATE/phone.windows" ]; then write_program && python3 -I "$PROG" restore "$DEVTOOLS" "$STATE" >/dev/null 2>&1; fi
   say "0 off=1"
+  ;;
+where)
+  write_program || { say "0 reason=folder"; exit 1; }
+  python3 -I "$PROG" where "$DEVTOOLS" "$STATE" 2>/dev/null || { say "0 reason=browser"; exit 1; }
+  ;;
+go)
+  write_program || { say "0 reason=folder"; exit 1; }
+  python3 -I "$PROG" go "$DEVTOOLS" "$STATE" "$ADDRESS" >/dev/null 2>&1 || { say "0 reason=browser"; exit 1; }
+  say "2 go=1"
   ;;
 *) say "0 reason=action"; exit 1 ;;
 esac

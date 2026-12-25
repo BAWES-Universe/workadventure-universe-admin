@@ -4,7 +4,7 @@
  */
 import { prisma } from '@/lib/db';
 import { getComputerProvider } from '@/lib/computer-provider';
-import { phonePageCommand, readPhonePageAnswer, type PhonePageArea, type PhoneSize } from '@/lib/computer-phone-script';
+import { phonePageCommand, readGoAnswer, readPhonePageAnswer, type PhonePageArea, type PhoneSize } from '@/lib/computer-phone-script';
 
 /** The person waits for both: the game gives up on a request at 20 s. */
 const ON_MS = 15_000;
@@ -34,13 +34,28 @@ export async function turnPhonePageOn(botId: string, size: PhoneSize): Promise<P
   }
 }
 
+/** Opens an address in the page on the screen of an awake machine; false when it could not. */
+export async function openAddress(botId: string, address: string): Promise<boolean> {
+  const machine = await awakeMachine(botId);
+  if (!machine) return false;
+  try {
+    const done = await machine.provider.exec(machine.ref, phonePageCommand('go', undefined, undefined, undefined, address), { timeoutMs: OFF_MS });
+    return readGoAnswer(done.exitCode, done.stdout);
+  } catch (error) {
+    console.error('[Computer] Could not open an address:', error instanceof Error ? error.message : 'unknown');
+    return false;
+  }
+}
+
 /**
  * Back to the computer's own layout, when a phone page was asked for. A machine that is not working has no browser left to switch. A command
  * that does not get through leaves the mark, so the next call asks again; the program on the computer also leaves on its own.
+ *
+ * `unmarked`: send it whatever the mark says, for a page that may have been switched on after another caller cleared the mark.
  */
-export async function endPhonePage(botId: string): Promise<void> {
+export async function endPhonePage(botId: string, unmarked = false): Promise<void> {
   const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { phonePageOn: true } });
-  if (!row?.phonePageOn) return;
+  if (!row?.phonePageOn && !unmarked) return;
   const machine = await awakeMachine(botId);
   if (machine) {
     try {
