@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import type { SessionUser } from '@/lib/auth-session';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { parseHouseRules, strictest } from '@/lib/house-rules';
 import { parsePlayUri } from '@/lib/utils';
 import { HIDE_LOCATION_KEY, SHARING_KEYS, shareRoomFromRows } from '@/lib/people-settings';
 
@@ -188,13 +189,15 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
       name: true,
       slug: true,
       isPublic: true,
+      houseRules: true,
       world: {
         select: {
           id: true,
           name: true,
           slug: true,
           isPublic: true,
-          universe: { select: { id: true, name: true, slug: true, isPublic: true, ownerId: true } },
+          houseRules: true,
+          universe: { select: { id: true, name: true, slug: true, isPublic: true, ownerId: true, houseRules: true } },
         },
       },
     },
@@ -257,7 +260,11 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
   const latest = new Map<string, { since: number; place: LivePlace }>();
   for (const room of visibleRooms) {
     const key = slugKey(room.world.universe.slug, room.world.slug, room.slug);
-    const entries = (usersByKey.get(key) ?? []).filter((entry) => shown.has(entry.uuid));
+    // House rules can hide which room someone is in: then nobody is named or counted here but yourself.
+    const rules = strictest(...[room.world.universe, room.world, room].map((place) => parseHouseRules(place.houseRules)));
+    const entries = (usersByKey.get(key) ?? []).filter(
+      (entry) => shown.has(entry.uuid) && (!rules.hideRoomName || entry.uuid === viewer.uuid),
+    );
     const visitors = visitorsByKey.get(key) ?? { guests: 0, bots: 0 };
     const count = entries.length + visitors.guests;
     if (count === 0 && visitors.bots === 0) continue;

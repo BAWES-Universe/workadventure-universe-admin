@@ -34,6 +34,7 @@ import {
   isOpenByLink,
   mediaKeyFor,
   mediaOf,
+  musicPage,
   mergeMedia,
   newFileKey,
   linkFollowsLatest,
@@ -565,15 +566,17 @@ export async function makeArtifact(input: MakeInput, ctx: Context = defaultConte
   if (!title) throw new ArtifactError('title_required', 422, 'An artifact needs a title.');
   if (!isOneOf(ARTIFACT_KINDS, input.kind)) throw new ArtifactError('invalid_kind', 422, 'Unknown kind of artifact.');
   const { maxBytes, maxMediaBytes, maxMediaFiles } = await limitsOf(ctx);
-  checkContent(input.content, maxBytes);
   const merged = mergeMedia([], input.media ?? [], [], input.kind, maxMediaBytes, maxMediaFiles);
+  // A song's page is written here (game #1643): what was sent as its text is not used
+  const content = input.kind === 'music' ? musicPage(merged.add[0].name) : input.content;
+  checkContent(content, maxBytes);
   const { botName, hidden } = await passBotGate(input);
   const who = await resolvePerson(input.person, true);
 
   const id = randomUUID();
   const fileKey = newFileKey(id, 1, input.kind);
   const media = placeMedia(fileKey, merged);
-  const artifact = await storing(files, fileKey, input.kind, input.content, media, () =>
+  const artifact = await storing(files, fileKey, input.kind, content, media, () =>
     prisma.artifact.create({
       data: {
         id,
@@ -595,7 +598,7 @@ export async function makeArtifact(input: MakeInput, ctx: Context = defaultConte
             askedById: who.userId,
             askedByName: who.name,
             fileKey,
-            sizeBytes: byteLength(input.content),
+            sizeBytes: byteLength(content),
             media: media.files as unknown as Prisma.InputJsonValue,
           },
         },
@@ -661,9 +664,13 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
   const kind = artifact.kind as ArtifactKind;
   const latest = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: artifact.latestVersion } } });
   if (!latest) throw new ArtifactError('file_missing', 502, 'The latest version could not be found.');
-  const content = hasContent ? (input.content as string) : hasEdits ? applyEdits(await files.get(latest.fileKey), input.edits as ArtifactEdit[], maxBytes) : await files.get(latest.fileKey);
-  checkContent(content, maxBytes);
+  if (kind === 'music' && (hasContent || hasEdits)) throw new ArtifactError('one_song', 422, 'A song has no text to edit: send the new song.');
   const merged = mergeMedia(mediaOf(latest), input.media ?? [], input.dropMedia ?? [], kind, maxMediaBytes, maxMediaFiles);
+  const content =
+    kind === 'music'
+      ? musicPage((merged.add[0] ?? merged.keep[0]).name)
+      : hasContent ? (input.content as string) : hasEdits ? applyEdits(await files.get(latest.fileKey), input.edits as ArtifactEdit[], maxBytes) : await files.get(latest.fileKey);
+  checkContent(content, maxBytes);
   const title = cleanLine(input.title, MAX_TITLE_LENGTH);
   if (copying) return changeInACopy({ input, artifact, latestNumber: latest.number, who, botName, hidden, content, merged, title, ownerAsks: isOwner(artifact, reader) }, ctx);
 
@@ -1881,8 +1888,17 @@ export async function listOwned(userId: string, offset = 0): Promise<ArtifactPag
 }
 
 /** The same list for the game's window (game #1609), named by the game's server. A guest owns none. */
-export async function listOwnedBy(person: Person, offset = 0): Promise<ArtifactPage> {
+export async function listOwnedBy(person: Person, offset = 0, kind?: 'music'): Promise<ArtifactPage<ArtifactView & { songBytes?: number }>> {
   const who = await resolvePerson(person, false);
   if (!who.userId) return { artifacts: [], total: 0, next: null };
-  return listOwned(who.userId, offset);
+  if (kind !== 'music') return listOwned(who.userId, offset);
+  // The player's "Your music" (game #1643): songs only, each with the size of its latest version's song
+  const page = await pageOf({ ownerId: who.userId, kind }, offset);
+  if (page.artifacts.length === 0) return page;
+  const latest = await prisma.artifactVersion.findMany({
+    where: { OR: page.artifacts.map((song) => ({ artifactId: song.id, number: song.version })) },
+    select: { artifactId: true, media: true },
+  });
+  const bytes = new Map(latest.map((row) => [row.artifactId, mediaOf(row)[0]?.sizeBytes]));
+  return { ...page, artifacts: page.artifacts.map((song) => ({ ...song, songBytes: bytes.get(song.id) })) };
 }

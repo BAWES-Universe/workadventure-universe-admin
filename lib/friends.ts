@@ -1,6 +1,9 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from './db';
+import { effectiveRules, parseHouseRules, placesAt, reach, strictest } from './house-rules';
+import { fetchPresenceSnapshot } from './live-presence';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
+import { forgetMet, lockAccounts, lockPair, metWith } from './people-met';
 import { parsePlayUri } from './utils';
 import { wokaTexturesForMany } from './woka-avatar';
 import {
@@ -232,7 +235,15 @@ export interface FriendsList {
     lastSeenAt: string | null;
   }[];
   /** Requests carry the person's Woka layers and never their chat ID, which is built from their email. */
-  incoming: { uuid: string; name: string | null; characterTextures: WokaLayers; sharedWorld: string | null; requestedAt: string }[];
+  incoming: {
+    uuid: string;
+    name: string | null;
+    characterTextures: WokaLayers;
+    sharedWorld: string | null;
+    /** The room of your latest bubble with them and when, or null when you haven't shared one. */
+    met: { room: string; at: string } | null;
+    requestedAt: string;
+  }[];
   outgoing: { uuid: string; name: string | null; characterTextures: WokaLayers; sentAt: string }[];
   blocked: { uuid: string; name: string | null }[];
 }
@@ -255,7 +266,13 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   const friendIds = friendRows.map((row) => otherId(me.id, row));
   const settings = await loadPeopleSettingsFor(friendIds);
   const lastSeen = await lastRoomEntries(friendIds.filter((id) => settings.get(id)?.friendsSeeLocation !== false));
-  const shared = await sharedWorldNames(me.id, incomingRows.map((row) => otherId(me.id, row)));
+  const incomingIds = incomingRows.map((row) => otherId(me.id, row));
+  const shared = await sharedWorldNames(me.id, incomingIds);
+  // An extra line on a request: without it, the list still loads.
+  const met = await metRooms(me.id, incomingIds).catch((error) => {
+    console.error('[Friends] Where requesters were met could not be read:', error);
+    return new Map<string, { room: string; at: string }>();
+  });
   // Never fails the list: someone without a Woka here is drawn with the game's default one.
   const drawn = rows.filter((row) => relationshipFor(me.id, row) !== 'blocked_by_me' && relationshipFor(me.id, row) !== 'blocked_by_them');
   const wokas = await wokaTexturesForMany(drawn.map((row) => otherId(me.id, row))).catch(() => new Map<string, WokaLayers>());
@@ -282,6 +299,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         name: user.name,
         characterTextures: wokas.get(id) ?? [],
         sharedWorld: shared.get(id) ?? null,
+        met: met.get(id) ?? null,
         requestedAt: row.createdAt.toISOString(),
       });
     } else if (relationship === 'request_sent') {
@@ -297,6 +315,18 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   list.outgoing.sort(byName);
   list.blocked.sort(byName);
   return list;
+}
+
+/** For each of `otherIds` that `meId` has met in a room that still exists: its name and when. */
+async function metRooms(meId: string, otherIds: string[]): Promise<Map<string, { room: string; at: string }>> {
+  const met = await metWith(meId, otherIds);
+  const places = await placeNames([...met.values()].slice(0, MAX_PLACES).map((entry) => entry.playUri));
+  const result = new Map<string, { room: string; at: string }>();
+  for (const [id, entry] of met) {
+    const room = places[entry.playUri]?.room;
+    if (room) result.set(id, { room, at: entry.metAt.toISOString() });
+  }
+  return result;
 }
 
 /** Each user's latest room entry. */
@@ -318,6 +348,10 @@ export interface PlaceNames {
   universe: string;
   world: string;
   room: string;
+  /** House rules there: rings are off (a quiet room). */
+  quiet?: true;
+  /** House rules there: someone inside shows as in the world, never the room. */
+  hideRoomName?: true;
 }
 
 /** Display names for room links, for showing where friends are. Unknown or malformed links map to null. */
@@ -342,14 +376,41 @@ export async function placeNames(playUris: string[]): Promise<Record<string, Pla
         world: { slug: world, universe: { slug: universe } },
       })),
     },
-    select: { slug: true, name: true, world: { select: { slug: true, name: true, universe: { select: { slug: true, name: true } } } } },
+    select: {
+      slug: true,
+      name: true,
+      houseRules: true,
+      world: { select: { slug: true, name: true, houseRules: true, universe: { select: { slug: true, name: true, houseRules: true } } } },
+    },
   });
   for (const [playUri, wanted] of slugs) {
     const found = rooms.find((room) =>
       room.slug === wanted.room && room.world.slug === wanted.world && room.world.universe.slug === wanted.universe);
-    if (found) result[playUri] = { universe: found.world.universe.name, world: found.world.name, room: found.name };
+    if (!found) continue;
+    const rules = strictest(...[found.world.universe, found.world, found].map((place) => parseHouseRules(place.houseRules)));
+    result[playUri] = {
+      universe: found.world.universe.name,
+      world: found.world.name,
+      room: found.name,
+      ...(rules.rings === 'off' ? { quiet: true as const } : {}),
+      ...(rules.hideRoomName ? { hideRoomName: true as const } : {}),
+    };
   }
   return result;
+}
+
+/**
+ * The rooms each of these players has a tab in right now, as the game says: what decides which house rules hold for
+ * them. Nobody is listed when the game can't say (or for someone who is offline): they are inside no place then.
+ */
+async function roomsOfPeople(uuids: string[]): Promise<Map<string, string[]>> {
+  const snapshot = await fetchPresenceSnapshot();
+  const wanted = new Set(uuids);
+  return new Map(
+    (snapshot?.users ?? [])
+      .filter((user) => wanted.has(user.uuid))
+      .map((user) => [user.uuid, user.sessions.map((session) => session.playUri)]),
+  );
 }
 
 /** Applies `action` from `me` towards `target` and returns how the pair looks afterwards. */
@@ -379,9 +440,17 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
 
       const settings = await loadPeopleSettings(target.id);
       if (settings.friendRequestsFrom === 'nobody') throw new FriendsError('not_accepting_requests', 403);
-      if (settings.friendRequestsFrom === 'shared_world' && !(await sharedWorldNames(me.id, [target.id])).has(target.id)) {
+      // "People I've met or share a world with"
+      if (
+        settings.friendRequestsFrom === 'shared_world' &&
+        !(await sharedWorldNames(me.id, [target.id])).has(target.id) &&
+        !(await metWith(me.id, [target.id])).has(target.id)
+      ) {
         throw new FriendsError('no_shared_world', 403);
       }
+      // The house rules where they are now: only members of the place may, or nobody.
+      const rooms = (await roomsOfPeople([target.uuid])).get(target.uuid);
+      if (rooms && (await reach('friendRequests', me.id, rooms)) !== 'ok') throw new FriendsError('not_accepting_requests', 403);
       const open = await prisma.friendship.count({ where: { requestedById: me.id, status: { in: OPEN_REQUEST } } });
       if (open >= MAX_OPEN_REQUESTS) throw new FriendsError('too_many_open_requests', 429);
 
@@ -410,21 +479,45 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       await prisma.friendship.deleteMany({ where: { ...pair, status: 'accepted' } });
       return 'none';
     case 'block':
-      if (current === 'blocked_by_me' || current === 'blocked_by_them') return current;
-      if (row) {
-        await prisma.friendship.update({
-          where: { id: row.id },
-          data: { status: 'blocked', requestedById: me.id, acceptedAt: null },
-        });
-      } else {
-        await prisma.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
-      }
-      return 'blocked_by_me';
+      return block(me, target);
     case 'unblock':
       if (current !== 'blocked_by_me') return current;
       await prisma.friendship.deleteMany({ where: { ...pair, status: 'blocked', requestedById: me.id } });
       return 'none';
   }
+}
+
+/**
+ * Blocks `target`. It decides on what is there once the pair is held, not on an earlier read: the other person can
+ * block, cancel or unfriend at the same moment. Cancel and unfriend take no pair lock, so each write says what it
+ * expects to find and the loop goes round when that has changed. A block the other person made first stays theirs.
+ */
+async function block(me: Account, target: Account): Promise<Relationship> {
+  const pair = orderedPair(me.id, target.id);
+  const blocked = { status: 'blocked', requestedById: me.id, acceptedAt: null };
+  // The block and the end of "you've met" happen together, or neither does.
+  return prisma.$transaction(async (tx) => {
+    await lockPair(tx, me.id, target.id);
+    // Either account can be deleted at the same moment.
+    if ((await lockAccounts(tx, [me.id, target.id])).size < 2) throw new FriendsError('player_not_found', 404);
+    let after: Relationship = 'blocked_by_me';
+    for (;;) {
+      const updated = await tx.friendship.updateMany({ where: { ...pair, status: { not: 'blocked' } }, data: blocked });
+      if (updated.count > 0) break;
+      const row = await tx.friendship.findUnique({
+        where: { user1Id_user2Id: pair },
+        select: { user1Id: true, user2Id: true, status: true, requestedById: true },
+      });
+      if (row?.status === 'blocked') {
+        after = relationshipFor(me.id, row);
+        break;
+      }
+      // skipDuplicates: a request arriving now leaves the transaction usable, and the next round blocks over it.
+      if (!row && (await tx.friendship.createMany({ data: [{ ...pair, ...blocked }], skipDuplicates: true })).count > 0) break;
+    }
+    await forgetMet(me.id, target.id, tx);
+    return after;
+  });
 }
 
 async function accept(me: Account, target: Account): Promise<Relationship> {
@@ -506,10 +599,19 @@ export async function searchPeople(me: Account, rawQuery: string): Promise<Searc
   // Never fails the search: someone without a Woka here is drawn with the game's default one.
   const wokas = await wokaTexturesForMany(users.map((user) => user.id)).catch(() => new Map<string, WokaLayers>());
 
+  // A place can turn "Find me by name" off for everyone inside it.
+  const rooms = await roomsOfPeople(users.map((user) => user.uuid));
+  const places = await placesAt([...rooms.values()].flat());
+  const unfindable = (uuid: string) =>
+    (rooms.get(uuid) ?? []).some((playUri) => {
+      const place = places.get(playUri);
+      return !!place && effectiveRules(place).findByName === 'off';
+    });
+
   const results: SearchResult[] = [];
   for (const user of users) {
     const relationship = relationshipFor(me.id, rowFor.get(user.id));
-    if (relationship === 'blocked_by_me' || relationship === 'blocked_by_them') continue;
+    if (relationship === 'blocked_by_me' || relationship === 'blocked_by_them' || unfindable(user.uuid)) continue;
     const audience = sharePassportFromRows(user.preferences);
     const mayShowPlaces = audience === 'everyone' || (audience === 'friends' && relationship === 'friends');
     const universes = mayShowPlaces

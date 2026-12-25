@@ -42,6 +42,9 @@ model User {
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
+  peopleMet1        PersonMet[]       @relation("PersonMet1")
+  peopleMet2        PersonMet[]       @relation("PersonMet2")
+  friendLink        FriendLink?
   roomAccesses      RoomAccess[]
   visitCard         VisitCard?
   membershipInvitationsSent MembershipInvitation[] @relation("InvitedBy")
@@ -492,6 +495,8 @@ model Universe {
   // Visiting Bricks (game #2005): whether people may bring their own Brick along here. On for every universe,
   // those that existed before it shipped included (migration 20261114120000); a host can turn it off.
   allowVisitingBricks Boolean @default(true) @map("allow_visiting_bricks")
+  // House rules (lib/house-rules.ts): what this place makes quieter for everyone inside it. Null: no rule of its own.
+  houseRules Json? @map("house_rules")
   // Set when the universe was passed to this owner (#820): when, and from whom. Null for the person who created it.
   ownerSince      DateTime? @map("owner_since")
   previousOwnerId String?   @map("previous_owner_id")
@@ -529,6 +534,8 @@ model World {
   isPublic    Boolean  @default(true) @map("is_public")
   featured    Boolean  @default(false) // For discovery
   thumbnailUrl String? @map("thumbnail_url")
+  // House rules (lib/house-rules.ts): what this place makes quieter for everyone inside it. Null: no rule of its own.
+  houseRules Json? @map("house_rules")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
@@ -560,6 +567,8 @@ model Room {
   templateMapId String? @map("template_map_id") // Reference to template map if created from template
   authenticationMandatory Boolean @default(false) @map("authentication_mandatory")
   isPublic    Boolean  @default(true) @map("is_public")
+  // House rules (lib/house-rules.ts): what this place makes quieter for everyone inside it. Null: no rule of its own.
+  houseRules Json? @map("house_rules")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
@@ -875,6 +884,34 @@ model Friendship {
   @@index([user1Id])
   @@index([user2Id])
   @@map("friendships")
+}
+
+// People a signed-in player has shared a proximity bubble with (lib/people-met.ts). One row per pair, stored with
+// user1Id < user2Id, holding only the room of their latest bubble and when. Rows older than 90 days are deleted.
+model PersonMet {
+  user1Id String   @map("user1_id")
+  user2Id String   @map("user2_id")
+  playUri String   @map("play_uri")
+  metAt   DateTime @map("met_at")
+
+  user1 User @relation("PersonMet1", fields: [user1Id], references: [id], onDelete: Cascade)
+  user2 User @relation("PersonMet2", fields: [user2Id], references: [id], onDelete: Cascade)
+
+  @@id([user1Id, user2Id])
+  @@index([user2Id])
+  @@index([metAt])
+  @@map("people_met")
+}
+
+// A player's friend link (/u/<code> in the game): opening it shows their card with Add friend.
+model FriendLink {
+  userId    String   @id @map("user_id")
+  code      String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("friend_links")
 }
 
 // Visit Cards

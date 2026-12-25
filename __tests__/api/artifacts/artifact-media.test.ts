@@ -6,6 +6,7 @@ import { POST as restore } from '@/app/api/artifacts/[id]/restore/route';
 import { POST as copy } from '@/app/api/artifacts/[id]/copy/route';
 import { POST as open } from '@/app/api/artifacts/[id]/open/route';
 import { DELETE as remove } from '@/app/api/artifacts/[id]/route';
+import { POST as owned } from '@/app/api/artifacts/owned/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { pruneExpired, resetPruneClock } from '@/lib/artifact-service';
@@ -334,5 +335,69 @@ describe('media rules', () => {
     const merged = mergeMedia(kept, [{ name: 'song.mp3', contentType: 'audio/mpeg', body: bytes(950) }], [], 'page', 1000);
     expect(merged.keep).toEqual([]);
     expect(merged.add).toHaveLength(1);
+  });
+});
+
+describe('a song as its own artifact (game #1643)', () => {
+  const env = { bot: process.env.BOT_SERVICE_TOKEN, admin: process.env.ADMIN_API_TOKEN };
+  beforeAll(() => {
+    process.env.BOT_SERVICE_TOKEN = BOT_TOKEN;
+    process.env.ADMIN_API_TOKEN = ADMIN_TOKEN;
+  });
+  afterAll(() => {
+    process.env.BOT_SERVICE_TOKEN = env.bot;
+    process.env.ADMIN_API_TOKEN = env.admin;
+  });
+  beforeEach(() => {
+    db.reset();
+    resetPruneClock();
+    addUser('owner');
+    addBot('bot1', 'Imagine');
+    (checkBotAccess as jest.Mock).mockReset().mockResolvedValue({ allowed: true, code: 'allowed', reason: null });
+    (loadBotPrivacy as jest.Mock).mockReset().mockResolvedValue({ hidden: false });
+  });
+
+  const songBody = (extra: object = {}) => makeBody({ kind: 'music', title: 'Desert Drive', content: 'ignored', ...extra });
+  const pageOfVersion = (id: string, number: number) => db.files.get(versionRow(id, number).fileKey) as string;
+
+  it('keeps the song beside a player page Orbit writes, owned by whoever asked', async () => {
+    const res = await send(make, songBody(), [SONG]);
+    expect(res.status).toBe(200);
+    expect(res.body.artifact).toMatchObject({ kind: 'music', title: 'Desert Drive', version: 1 });
+    expect(res.body.version.media).toEqual([{ name: 'song.mp3', contentType: 'audio/mpeg', sizeBytes: 1000 }]);
+    expect(pageOfVersion(res.body.artifact.id, 1)).toContain('src="song.mp3"');
+    expect(pageOfVersion(res.body.artifact.id, 1)).not.toContain('ignored');
+  });
+
+  it('needs exactly one song, and only a song', async () => {
+    expect((await send(make, songBody(), [COVER])).body.error).toBe('media_type_not_allowed');
+    expect((await send(make, songBody())).body.error).toBe('one_song');
+    expect((await send(make, songBody(), [SONG, { ...SONG, name: 'two.mp3' }])).body.error).toBe('one_song');
+    expect(db.artifacts).toHaveLength(0);
+  });
+
+  it('makes a new version of the same song when a new one is sent, under any name', async () => {
+    const made = (await send(make, songBody(), [SONG])).body;
+    const res = await send(change, changeBody(), [{ name: 'faster.wav', type: 'audio/wav', bytes: 1500 }], { id: made.artifact.id });
+    expect(res.status).toBe(200);
+    expect(res.body.artifact).toMatchObject({ id: made.artifact.id, version: 2 });
+    expect(res.body.version.media).toEqual([{ name: 'faster.wav', contentType: 'audio/wav', sizeBytes: 1500 }]);
+    expect(pageOfVersion(made.artifact.id, 2)).toContain('src="faster.wav"');
+    // Version 1 keeps its own song
+    expect(pageOfVersion(made.artifact.id, 1)).toContain('src="song.mp3"');
+
+    const text = await send(change, changeBody({ content: '<html></html>' }), [], { id: made.artifact.id });
+    expect(text.body.error).toBe('one_song');
+  });
+
+  it('lists only the songs for Your music, each with its size', async () => {
+    await makeWithSong();
+    const song = (await send(make, songBody(), [{ ...SONG, bytes: 4321 }])).body;
+    const res = await send(owned, { person: owner, kind: 'music' }, [], { token: ADMIN_TOKEN });
+    expect(res.status).toBe(200);
+    expect(res.body.total).toBe(1);
+    expect(res.body.artifacts).toEqual([expect.objectContaining({ id: song.artifact.id, kind: 'music', songBytes: 4321 })]);
+    const all = await send(owned, { person: owner }, [], { token: ADMIN_TOKEN });
+    expect(all.body.total).toBe(2);
   });
 });

@@ -5,7 +5,7 @@ import { observeCheck } from './artifact-analytics/observation';
  * Live artifacts (game #1422, Orbit #622): the rules that need no database. What a bot may make, how a change is
  * applied, and who may open or change one. The list, the versions and the files are kept by lib/artifact-service.ts.
  */
-export const ARTIFACT_KINDS = ['app', 'page', 'markdown', 'svg'] as const;
+export const ARTIFACT_KINDS = ['app', 'page', 'markdown', 'svg', 'music'] as const;
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
 
 /**
@@ -39,6 +39,8 @@ const FILE_TYPES: Record<ArtifactKind, { extension: string; contentType: string 
   page: { extension: 'html', contentType: 'text/html; charset=utf-8' },
   markdown: { extension: 'md', contentType: 'text/markdown; charset=utf-8' },
   svg: { extension: 'svg', contentType: 'image/svg+xml' },
+  // A song (game #1643): its file is a page that plays it, written here (musicPage), and the song sits beside it as its one media file
+  music: { extension: 'html', contentType: 'text/html; charset=utf-8' },
 };
 
 export function fileTypeOf(kind: ArtifactKind): { extension: string; contentType: string } {
@@ -84,8 +86,8 @@ export const MEDIA_TYPES: Record<string, string[]> = {
   'video/quicktime': ['mov'],
 };
 
-/** Only pages and mini apps carry media: Orbit draws a document from its text, and an SVG drawing has no page around it. */
-export const MEDIA_KINDS: readonly ArtifactKind[] = ['app', 'page'];
+/** Only pages, mini apps and songs carry media: Orbit draws a document from its text, and an SVG drawing has no page around it. */
+export const MEDIA_KINDS: readonly ArtifactKind[] = ['app', 'page', 'music'];
 
 /** A media file a version carries, as the version row keeps it. */
 export interface MediaFile {
@@ -118,7 +120,16 @@ export function checkMediaFile(name: string, contentType: string, kind: Artifact
   const extension = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
   if (!extensions.includes(extension)) throw new ArtifactError('media_type_mismatch', 422, `"${name}" is ${type}: name it .${extensions[0]}.`);
   if (!MEDIA_KINDS.includes(kind)) throw new ArtifactError('media_not_allowed', 422, 'Only pages and mini apps can carry songs, images and videos.');
+  if (kind === 'music' && !type.startsWith('audio/')) throw new ArtifactError('media_type_not_allowed', 422, `"${name}" is ${type}: a song artifact carries the song only.`);
   return type;
+}
+
+/**
+ * The file of a song artifact (game #1643): the game plays the song in its own player, and this is what opens anywhere else.
+ * Orbit writes it, so it can only ever be a player for the song beside it (a checked media name: nothing to escape).
+ */
+export function musicPage(songName: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#110e1f"><audio controls preload="metadata" src="${songName}" style="width:min(92vw,480px)"></audio></body></html>`;
 }
 
 /** "An artifact can carry up to 50 MB of media", or that it can carry none. */
@@ -154,7 +165,11 @@ export function mergeMedia(
   for (const name of drop) {
     if (!kept.some((file) => file.name === name)) throw new ArtifactError('media_not_found', 422, `"${clipText(name, 60)}" is not in this artifact.`);
   }
-  const keep = kept.filter((file) => !names.has(file.name) && !drop.includes(file.name));
+  // A song artifact holds exactly one song (game #1643): a new one takes the place of the one before, whatever its name
+  if (kind === 'music' && (add.length > 1 || (add.length === 0 && (drop.length > 0 || kept.length !== 1)))) {
+    throw new ArtifactError('one_song', 422, 'A song artifact holds one song: send one song, and it takes the place of the one before.');
+  }
+  const keep = kept.filter((file) => !names.has(file.name) && !drop.includes(file.name) && !(kind === 'music' && add.length > 0));
   if (add.reduce((sum, file) => sum + file.body.byteLength, 0) > maxMediaBytes) throw tooMuchMedia(maxMediaBytes);
   const files = keep.length + add.length;
   // only a save that leaves more files than before is held to it: one already over a lowered limit can still be
