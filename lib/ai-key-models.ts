@@ -82,6 +82,9 @@ export type LoadModelsResult = { ok: true; models: string[]; facts: ModelFactsBy
 /** A chat probe that refused only the tiny request itself: Add key and Edit key then ask the same request without the tool, and keep a model that refuses both ways. */
 export const refusedTinyRequest = (chat: { reason: string; badRequest?: boolean }): boolean => chat.reason === 'request' || chat.badRequest === true;
 
+/** A reply of the size a saved key is set to (`maxTokens` on its row), for the second ask of a model that refused the tiny one. */
+export const NORMAL_REPLY_TOKENS = 500;
+
 export type ProbeFailure = 'unreachable' | 'rejected' | 'busy' | 'credit' | 'gone' | 'request' | 'other';
 /** What a provider says about one model in its list, when it says: can it call tools, take images, how much can it read, and how much can it write in one reply (#673). */
 export type ModelFacts = {
@@ -91,7 +94,7 @@ export type ModelFacts = {
   output?: number;
 };
 export type ModelFactsById = Record<string, ModelFacts>;
-export type ProbeModelsResult = { ok: true; models: string[]; facts: ModelFactsById } | { ok: false; message: string; reason: ProbeFailure; noList?: true };
+export type ProbeModelsResult = { ok: true; models: string[]; facts: ModelFactsById } | { ok: false; message: string; reason: ProbeFailure; noList?: true; empty?: true };
 
 /**
  * What a provider's 400 or 422 says when the problem is the model (it does not exist, or this key may not use it) and not the
@@ -274,6 +277,7 @@ export async function probeModels(input: KeyTargetInput & { apiKey?: unknown }):
     return {
       ok: false,
       reason: 'other',
+      empty: true,
       message: info.group === 'own-computer' ? 'It answered, but no model is loaded. Load one in your server first.' : `${info.label} has no models for this key.`,
     };
   }
@@ -332,7 +336,7 @@ export function withinTime<T>(work: Promise<T>, ms: number): Promise<{ done: tru
  * for a retry (Alibaba's thinking mode, the Responses redirect) still leaves the retry a full wait. Add key's search passes it for each model, so a model's
  * chat request, its Responses request and Alibaba's retry share the wait that model was given, and the search budget holds for them together.
  */
-export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; model: string; noList?: boolean; withTool?: boolean; timeoutMs?: number; startedAt?: number }): Promise<{ ok: true } | { ok: false; message: string; reason: ProbeFailure; status?: number; viaResponses?: boolean; badRequest?: boolean }> {
+export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; model: string; noList?: boolean; withTool?: boolean; maxTokens?: number; timeoutMs?: number; startedAt?: number }): Promise<{ ok: true } | { ok: false; message: string; reason: ProbeFailure; status?: number; viaResponses?: boolean; badRequest?: boolean }> {
   const resolved = keyTarget(input);
   if (!resolved.ok) return { ...resolved, reason: 'other' };
   const { info, modelsUrl } = resolved.target;
@@ -363,7 +367,7 @@ export async function probeChat(input: KeyTargetInput & { apiKey?: unknown; mode
     return safeRequest(target, {
       method: 'POST',
       headers: authHeaders(info, apiKey),
-      body: responses ? responsesProbeBody(input.model) : { ...chatProbeBody(info, input.model, { withTool: input.withTool }), ...extra },
+      body: responses ? responsesProbeBody(input.model, input.maxTokens) : { ...chatProbeBody(info, input.model, { withTool: input.withTool, maxTokens: input.maxTokens }), ...extra },
       // A server on your own computer may load its model on the first call, which can take well over 30 seconds
       timeoutMs: remaining,
       maxBytes: 200_000,
