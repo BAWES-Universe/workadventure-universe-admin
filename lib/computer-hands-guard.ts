@@ -109,23 +109,29 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     for (let m; found.length < 5000 && (m = next.exec(read)); ) found.push([m[0], m.index]);
     return { read, found };
   };
-  let priced = amounts(shown);
-  // A form with no price in it: the order it pays for is beside it
-  if (!priced.found.length && doc.body && scope !== doc.body) priced = amounts(tidy(doc.body.innerText || doc.body.textContent));
-  const { read, found: prices } = priced;
+  // The form's own text and the whole page's: the total often stands beside the form
+  const whole = doc.body && scope !== doc.body ? tidy(doc.body.innerText || doc.body.textContent) : shown;
+  const { read, found: prices } = amounts(whole);
   const after = new Set();
   const word = new RegExp(${JSON.stringify(TOTAL_WORDS)}, "gi");
   for (let m, i = 0, seen = 0; seen < 5000 && (m = word.exec(read)); seen++) {
     while (i < prices.length && prices[i][1] < m.index) i++;
     if (i < prices.length && prices[i][1] - m.index <= 80) after.add(prices[i][1]);
   }
-  // First what the button itself names, then what a word for total stands before, then the nearest to the button
-  const label = latin(tidy(el.innerText || el.value));
-  const at = label && read.lastIndexOf(label) >= 0 ? read.lastIndexOf(label) : read.length;
-  const rank = (one) => (after.has(one[1]) ? 0 : 1);
-  const nearest = prices.slice().sort((a, b) => rank(a) - rank(b) || Math.abs(a[1] - at) - Math.abs(b[1] - at));
-  const onButton = latin(words).match(money()) || [];
-  const total = Array.from(new Set(onButton.concat(nearest.map((one) => one[0])))).slice(0, 10);
+  // What the card names is what a yes holds to, no more and no less. First what the button names and what a word for total
+  // stands before, wherever that is. Where there is neither, the form's own prices. Where there are none, the one amount
+  // nearest the button. Other prices (other things on offer, a ticker) are neither shown nor held
+  let stated = (latin(words).match(money()) || []).concat(prices.filter((one) => after.has(one[1])).map((one) => one[0]));
+  if (!stated.length && scope !== doc.body) stated = amounts(shown).found.map((one) => one[0]);
+  if (!stated.length && prices.length) {
+    const label = latin(tidy(el.innerText || el.value));
+    const start = read.indexOf(latin(shown).slice(0, 200));
+    const inside = label ? latin(shown).lastIndexOf(label) : -1;
+    const at = start >= 0 && inside >= 0 ? start + inside : label && read.lastIndexOf(label) >= 0 ? read.lastIndexOf(label) : read.length;
+    stated = [prices.reduce((best, one) => (Math.abs(one[1] - at) < Math.abs(best[1] - at) ? one : best))[0]];
+  }
+  const held = Array.from(new Set(stated));
+  const total = held.slice(0, 10);
   const entry = fields.length ? fields : Array.from(scope.querySelectorAll("input, select, textarea"));
   const named = (f) => tidy((f.labels && f.labels[0] && f.labels[0].textContent) || f.getAttribute("aria-label") || f.getAttribute("placeholder") || f.name || f.id).slice(0, 60);
   const filled = entry
@@ -135,10 +141,6 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     .slice(0, 20);
   const kept = entry.map((f) => [f.name || f.id || "", f.type || "", secret(f) ? String(f.value || "").length : String(f.value || ""), !!f.checked]);
   const steady = shown.slice(0, 4000).replace(new RegExp(${JSON.stringify(TICKING)}, "gi"), "#");
-  // What a yes holds to: what the button names and what a word for total stands before; only where there is neither, the
-  // form's own prices. Other prices on the page (other things on offer, a ticker) may change and the yes still counts
-  let held = onButton.concat(prices.filter((one) => after.has(one[1])).map((one) => one[0]));
-  if (!held.length) held = amounts(shown).found.map((one) => one[0]);
   return { kind, what: (said[0] || "a button").slice(0, 200), where: view.location.origin + view.location.pathname, total, filled, holds: [view.location.href, words, held, kept, steady] };
 }`;
 
