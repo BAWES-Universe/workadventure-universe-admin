@@ -7,7 +7,8 @@ type ChatResult = Awaited<ReturnType<typeof probeChat>>;
 export type Answering =
   | { ok: true; model: string }
   /** `momentary`: one model's route was busy or failing just now, so nothing may be decided about the key from the others */
-  | { ok: false; message: string; reason: ProbeFailure; status?: number; momentary?: true };
+  /** `held`: all that was said is that an already marked model was busy or failing, so it says nothing either way */
+  | { ok: false; message: string; reason: ProbeFailure; status?: number; momentary?: true; held?: true };
 
 /**
  * The first of a key's listed models that answers one tiny reply, the provider's suggested model first (#575). A list can
@@ -81,7 +82,7 @@ export async function firstAnswering(
   if (refusedRequest && !credit) return { ok: true, model: refusedRequest };
   const why = momentary ?? credit ?? perModel ?? last ?? held ?? { message: 'No model answered.', reason: 'other' as const };
   const status = 'status' in why ? (why as { status?: number }).status : undefined;
-  return { ok: false, message: why.message, reason: why.reason, ...(status === undefined ? {} : { status }), ...(why === momentary ? { momentary: true as const } : {}) };
+  return { ok: false, message: why.message, reason: why.reason, ...(status === undefined ? {} : { status }), ...(why === momentary ? { momentary: true as const } : {}), ...(why === held ? { held: true as const } : {}) };
 }
 
 /** A failure that is one model's, so the next may still answer. A rejected key, a busy provider or no answer says the same for all. */
@@ -107,6 +108,8 @@ export async function answeringBeforeDown(
   const asked = new Map<string, Promise<ChatResult>>();
   let first: Answering | null = null;
   let unsure: Answering | null = null;
+  // Only marked models busy or failing: it neither ends the search nor takes the place of what the others said
+  let aside: Answering | null = null;
   // Refusals are not the last word while a model that may well work only gave a server error, was busy or did not answer
   const settled = async (verdict: Answering): Promise<Answering> => {
     if (verdict.ok) return verdict;
@@ -126,11 +129,12 @@ export async function answeringBeforeDown(
     const next = await firstAnswering(target, round, hint, asked, facts, ask, marked);
     if (next.ok) return next;
     if (next.momentary) unsure ??= next;
+    else if (next.held) aside ??= next;
     // A refused key speaks for itself; busy or no answer ends the search without undoing what is unsure
     else if (!oneModels(next)) return next.reason === 'rejected' ? next : settled(next);
     else first ??= next;
     hint = undefined;
     round = inUse.filter((model) => !asked.has(model)).slice(0, ANSWER_TRIES);
   }
-  return settled(unsure ?? first ?? { ok: false, message: 'No model answered.', reason: 'other' });
+  return settled(unsure ?? first ?? aside ?? { ok: false, message: 'No model answered.', reason: 'other' });
 }

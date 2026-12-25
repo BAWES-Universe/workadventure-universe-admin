@@ -1083,4 +1083,27 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await state()).toEqual({ downSince: null, downPart: null, downEachSince: null });
     await prisma.voiceProvider.delete({ where: { id: made.id } });
   });
+
+  it.each([
+    ['busy', { ok: false, reason: 'busy', status: 429, message: 'busy' }],
+    ['failing on the other route', { ok: false, reason: 'unreachable', status: 503, viaResponses: true, message: 'no' }],
+  ])('a marked model that is %s does not undo what the others said about credit', async (_what, answer) => {
+    const key = await listedKey('sara', ['gpt-x'], () => broke);
+    for (const model of ['a', 'b', 'c', 'd', 'mine']) await brickOn(key.providerId, model);
+    await markModels(await key.read(), { refused: ['mine'] });
+    (probeChat as jest.Mock).mockImplementation(async ({ model }: { model: string }) => (model === 'mine' ? answer : broke));
+    await checkAndRecord(await key.read(), { afterReply: true });
+    expect(await key.read()).toMatchObject({ downReason: 'credit' });
+  });
+
+  it.each([
+    ['said no credit', broke],
+    ['said gone again', gone],
+  ])('a busy model list leaves a missing model that then %s undecided', async (_what, again) => {
+    const key = await listedKey('sara', ['gpt-x'], () => again);
+    const botId = await brickOn(key.providerId, 'mine');
+    (probeModels as jest.Mock).mockResolvedValue({ ok: false, reason: 'busy', message: 'busy' });
+    await recordReply(key.providerId, { ok: false, status: 404 }, botId, undefined, undefined, { sentModel: 'mine' });
+    expect(await key.read()).toMatchObject({ downSince: null });
+  });
 });

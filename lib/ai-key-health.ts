@@ -861,10 +861,12 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
   const models = await probeModels({ kind: info.kind, address, apiKey });
   // Busy or a server error says nothing about the key. A run of failed replies is different: a provider that stopped answering is Down
   const noWord = (reason: ProbeFailure) => run !== 'failedReplies' && (reason === 'busy' || reason === 'unreachable');
-  // A list that can't be had just now is no word on a run of refusals either
-  if (!models.ok && !models.noList) return run === 'refusedInARow' && noWord(models.reason) ? 'unsure' : 'key';
+  // A busy list is no word on the key, and one that can't be had is none on refusals for credit either
+  if (!models.ok && !models.noList) return models.reason === 'busy' ? (run === 'failedReplies' ? 'key' : 'unsure') : credit && noWord(models.reason) ? 'unsure' : 'key';
   // The run these failures belong to, as it is before anything is waited for
   const seen = run ? await prisma.botsAiProvider.findFirst({ where: { providerId: key.providerId }, select: { failedReplies: true, refusedInARow: true, checkClaim: true } }) : null;
+  // A reply has worked since these failures were counted: there is no run left to judge
+  if (run && seen && seen[run] === 0) return 'answers';
   const listed = models.ok ? models.models.filter((model) => model !== failing && models.facts?.[model]?.tools !== false && !isRefusedModel(key.settings, model)) : [];
   // The models bots are on count too, listed or not, and marked ones before the key is judged
   const used = (await botModels(key, info.kind)).filter((model) => model !== failing);
