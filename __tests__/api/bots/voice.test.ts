@@ -121,7 +121,7 @@ const asGame = { Authorization: 'Bearer service-secret' };
 
 beforeEach(() => {
   process.env.BOT_SERVICE_TOKEN = 'service-secret';
-  bot = { id: 'bot-1', createdById: 'u-maker', roomId: 'room-1', voiceEnabled: false, voiceRevision: null, voiceSideTalkCheck: false };
+  bot = { id: 'bot-1', createdById: 'u-maker', roomId: 'room-1', voiceEnabled: false, voiceRevision: null };
   universe = { allowVoiceBots: true };
   draft = null;
   revisions = [];
@@ -169,29 +169,22 @@ describe('who the speaker is talking to', () => {
     decisionConnection: { findUnique: async () => ({ company: 'typesafe', url: 'https://api.typesafe.ai/v1/systems/run' }) },
   });
 
-  it('starts at answering everything, and the check cannot be chosen while none is in use', async () => {
-    expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ check: false, company: null });
-    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBeFalsy();
-    const refused = await call(putVoice, 'PUT', { sideTalkCheck: true });
-    expect(refused.status).toBe(409);
-    expect(bot.voiceSideTalkCheck).toBe(false);
+  it('checks nothing while no check is in use, and offers no setting to choose', async () => {
+    expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ company: null });
+    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBe(false);
+    expect((await call(putVoice, 'PUT', { sideTalkCheck: true })).status).toBe(400);
   });
 
-  it('answers everything, whatever was chosen, while no monthly amount is typed: nothing would be checked', async () => {
+  it('checks nothing while no monthly amount is typed', async () => {
     live(null);
-    bot.voiceSideTalkCheck = true;
-    expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ check: true, company: null });
-    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBeFalsy();
+    expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ company: null });
+    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBe(false);
   });
 
-  it('can be chosen and put back, naming the company the words go to, and the bot server is told', async () => {
+  it('checks every Brick once a check is in use, names the company the words go to, and tells the bot server', async () => {
     live();
-    const chosen = await call(putVoice, 'PUT', { sideTalkCheck: true });
-    expect((await chosen.json()).sideTalk).toEqual({ check: true, company: 'TypeSafe' });
+    expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ company: 'TypeSafe' });
     expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBe(true);
-    expect((await call(putVoice, 'PUT', { sideTalkCheck: false })).status).toBe(200);
-    expect(bot.voiceSideTalkCheck).toBe(false);
-    expect((await call(putVoice, 'PUT', { sideTalkCheck: true, enabled: true })).status).toBe(400);
   });
 });
 
@@ -208,7 +201,7 @@ describe('a bot that has never had voice', () => {
       draft: { profile: {}, updatedAt: null },
       revisions: [],
       lentKeys: [],
-      sideTalk: { check: false, company: null },
+      sideTalk: { company: null },
       // No server provider is the default yet, so Universe AI has nothing to speak or listen with
       universeAi: { recognition: null, speech: null },
       voiceLimits: expect.objectContaining({ revision: 0, limits: expect.objectContaining({ turnSeconds: 180 }), window: expect.objectContaining({ hours: 5 }) }),

@@ -18,9 +18,9 @@ deploys no service. The address is held to the rules for any address a person ty
 addresses, the connection going to the address that was checked, never a private network or a company in the list. No redirects, personal keys,
 content logging, second route or cross-route retries.
 
-Each Brick has one choice (`PUT /api/bots/:id/voice { sideTalkCheck }`): answer everything, as before, or check who the speaker is talking to. The
-bot server reads it as `sideTalkCheck` from `GET /api/bots/:id/voice/active` and only then calls `POST /api/voice/addressed`. It reads false, whatever
-was chosen, while there is no model in use or no monthly amount.
+There is no per-Brick setting: while a model is in use and a monthly amount is typed, a line spoken to any Brick in a group is checked for being
+meant for it. The bot server reads that as `sideTalkCheck` from `GET /api/bots/:id/voice/active` and only then calls `POST /api/voice/addressed`.
+Without a model or an amount it reads false and voice works as it did before. `GET /api/bots/:id/voice` names the company the words go to.
 
 ## Calibration and timing
 

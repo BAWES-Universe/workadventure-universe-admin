@@ -297,7 +297,6 @@ export async function readBotVoice(botId: string) {
     select: {
       voiceEnabled: true,
       voiceRevision: true,
-      voiceSideTalkCheck: true,
       createdById: true,
       ownerId: true,
       roomId: true,
@@ -325,8 +324,9 @@ export async function readBotVoice(botId: string) {
   const parsed = speaking ? voiceProfileSchema.safeParse(speaking.profile) : null;
   return {
     enabled: bot.voiceEnabled,
-    // "Check who I'm talking to", and who the words would go to: the company of the voice check in use now (null: none is in use)
-    sideTalk: { check: bot.voiceSideTalkCheck, company: await voiceCheckCompany() },
+    // Who a group's spoken lines go to, to be checked for being meant for this Brick (null: no check is in use). It is not a setting:
+    // while a check is in use, every Brick in a group is checked
+    sideTalk: { company: await voiceCheckCompany() },
     universeAllows: room ? room.world.universe.allowVoiceBots : true,
     ...(await payersOf(parsed?.success ? parsed.data : null)),
     serverProviderIds: await serverProvidersIn(parsed?.success ? parsed.data : null),
@@ -437,17 +437,6 @@ export async function setBotVoiceEnabled(botId: string, enabled: boolean) {
   return readBotVoice(botId);
 }
 
-/**
- * The Brick's one choice about side talk: answer everything, or check who the speaker is talking to. Choosing the check needs a voice
- * check in use (nothing to choose otherwise); answering everything always works.
- */
-export async function setBotVoiceSideTalk(botId: string, check: boolean) {
-  await homeOf(botId);
-  if (check && !(await voiceCheckCompany())) throw new BotSettingsError(409, 'There is no voice check to use yet');
-  await prisma.bot.update({ where: { id: botId }, data: { voiceSideTalkCheck: check }, select: { id: true } });
-  return readBotVoice(botId);
-}
-
 export type VoiceOffReason = 'off' | 'universe' | 'no-profile' | 'provider' | 'key-down';
 
 // "key-down" has no line: it never stops voice being turned on, it only keeps the bot in text for now
@@ -477,7 +466,6 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
     select: {
       voiceEnabled: true,
       voiceRevision: true,
-      voiceSideTalkCheck: true,
       createdById: true,
       ownerId: true,
       roomId: true,
@@ -496,8 +484,8 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
     speaks: reason === null,
     reason,
     // Whether the bot server asks Orbit (POST /api/voice/addressed) before sending a line spoken in a group
-    // What is really in effect: with no check to use, voice works as it does today whatever was chosen
-    sideTalkCheck: bot.voiceSideTalkCheck && (await voiceCheckCompany()) !== null,
+    // With no check to use (no model, or no monthly amount), voice works as it does today
+    sideTalkCheck: (await voiceCheckCompany()) !== null,
     ...(await payersOf(profile)),
     revision,
     profile,
