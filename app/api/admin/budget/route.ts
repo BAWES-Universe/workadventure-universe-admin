@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
-import { WARN_SETTING, checkBudget } from '@/lib/budget/check';
+import { WARN_SETTING, checkAfterSave } from '@/lib/budget/check';
 import { readBalance, saveSonioxKey } from '@/lib/budget/providers';
 import { budgetReport } from '@/lib/budget/report';
 import { takeReadings } from '@/lib/budget/state';
@@ -22,15 +22,6 @@ const failed = (what: string, error: unknown) => {
 async function superAdmin(request: NextRequest) {
   const user = await getSessionUser(request);
   return user && isSuperAdmin(user.email) ? user : null;
-}
-
-/** The warnings follow a change at once; the change is saved either way. */
-async function lookAgain() {
-  try {
-    await checkBudget({ force: true });
-  } catch (error) {
-    console.error('[Budget] The warning check failed:', error instanceof Error ? error.message : 'unknown');
-  }
 }
 
 /** GET /api/admin/budget - what runs out soon, this month, what is left at each paid service, and who changed a limit. Super admins only. */
@@ -53,7 +44,7 @@ export async function PATCH(request: NextRequest) {
   try {
     const value = { ...checked.value };
     await prisma.appSetting.upsert({ where: { key: WARN_SETTING }, create: { key: WARN_SETTING, value, updatedById: user.id }, update: { value, updatedById: user.id } });
-    await lookAgain();
+    await checkAfterSave();
     return NextResponse.json(await budgetReport({ viewerId: user.id }));
   } catch (error) {
     return failed('save when to warn', error);
@@ -81,7 +72,7 @@ export async function PUT(request: NextRequest) {
     }
     await saveSonioxKey(key, user.id);
     if (key !== null) await takeReadings([{ item: 'listening', source: 'soniox', key: () => key, base: 'https://api.soniox.com', kind: 'balance' }], new Date(), undefined, 'soniox');
-    await lookAgain();
+    await checkAfterSave();
     return NextResponse.json(await budgetReport({ viewerId: user.id }));
   } catch (error) {
     return failed('save the key', error);

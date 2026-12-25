@@ -5,7 +5,7 @@ import { INSTANT_ROUTE, sureOf, type Sure } from '@/lib/meter-costs';
 import { monthOf, type MeterSettings } from '@/lib/meter-values';
 import { getAppLimitPace, getAppUseReport } from '@/lib/app-use-report';
 import { USUAL_CALL_ROOM_MICROS, envelopeIn } from '@/lib/meter-allowance';
-import { rolloutThisMonth } from '@/lib/credit-funding';
+import { monthKeyOf, rolloutThisMonth } from '@/lib/credit-funding';
 import { servedVoiceLimits } from '@/lib/voice-limits';
 import { TOP_UP_URLS, accountOf, readBalance, servicesInUse, type FetchLike, type Service, type Source } from './providers';
 import { DAY_MS, MIN_FORECAST_DAYS, PACE_DAYS, noOutlook, outlookOf, paceOfReadings, paceOfUse, shareReached, type ItemId, type Outlook, type ShareItem, type ShareStep, type Unit, type WarningFacts } from './values';
@@ -99,6 +99,8 @@ export interface ShareRow {
   measure: 'usd' | 'seconds';
   percent: number;
   reached: ShareStep | 0;
+  /** Some use this month has no price, so `used` is the least it can be. */
+  atLeast?: boolean;
 }
 
 /** Too little left for a call of the usual size: the same test that turns new computer work away. */
@@ -106,30 +108,50 @@ const computersOut = (envelope: { totalMicros: number; reservedMicros: number },
 /** No room for one more spoken reply. */
 const speechOut = (usedSeconds: number, replySeconds: number, ceiling: number) => usedSeconds + replySeconds > ceiling;
 
-function shareRow(item: ShareItem, measure: ShareRow['measure'], used: number, ceiling: number | null, out: boolean): ShareRow[] {
+function shareRow(item: ShareItem, measure: ShareRow['measure'], used: number, ceiling: number | null, out: boolean, atLeast = false): ShareRow[] {
   // No number yet, or 0 on purpose: nothing to be a share of
   if (!ceiling) return [];
   const reached = shareReached(used, ceiling, out || used >= ceiling);
-  return [{ item, used, ceiling, measure, percent: reached === 100 ? 100 : Math.max(0, Math.floor((used * 100) / ceiling)), reached }];
+  return [{ item, used, ceiling, measure, percent: reached === 100 ? 100 : Math.max(0, Math.floor((used * 100) / ceiling)), reached, ...(atLeast ? { atLeast } : {}) }];
+}
+
+/**
+ * The most that any one grant left out this month, for want of budget, would have given: with less than this left, someone due credit still
+ * cannot have it. A shared pool counts its whole amount, as giving it takes all of it.
+ */
+async function largestLeftOut(now: Date): Promise<number> {
+  const skips = await prisma.creditIssueSkip.findMany({ where: { monthKey: monthKeyOf(now), reason: 'over_budget' }, distinct: ['programId'], select: { programId: true } });
+  if (!skips.length) return 0;
+  const rules = await prisma.grantRule.findMany({ where: { programId: { in: skips.map((skip) => skip.programId) }, state: 'current', program: { status: 'active' } }, select: { amount: true } });
+  return Math.max(0, ...rules.map((rule) => Number(rule.amount ?? 0)));
 }
 
 /**
  * How far into each shared monthly limit this month is: what the 50%, 75% and 100% warnings are read from, and what a page showing
  * "% used" should read, so the two never disagree. Computers count what is spent, kept and set aside, not the room a running job holds
- * for the moment. Gifts and extra is the credit given out against the budget for it, and counts as used up once someone due credit has not had it
- * and what is left is less than one more person is given.
+ * for the moment. Gifts and extra is the credit given out against the budget for it, and counts as full while what is left is less than a
+ * grant someone was due this month and did not get.
  */
 export async function sharedLimits(now: Date = new Date()): Promise<ShareRow[]> {
   const settings = await getMeterSettingsStrict();
-  const [envelope, apps, voice, rollout] = await Promise.all([envelopeIn(prisma, now, settings), getAppUseReport(now), servedVoiceLimits(), rolloutThisMonth(now)]);
+  const month = monthOf(now);
+  const [envelope, apps, voice, rollout, leftOut, appPace, unpricedComputer] = await Promise.all([
+    envelopeIn(prisma, now, settings),
+    getAppUseReport(now),
+    servedVoiceLimits(),
+    rolloutThisMonth(now),
+    largestLeftOut(now),
+    getAppLimitPace(month.start, now),
+    prisma.meterEvent.count({ where: { pool: 'computer', payerKind: 'universe', costMicros: null, kind: { not: 'stored_bytes' }, occurredAt: { gte: month.start, lt: month.end } } }),
+  ]);
   const computers = settings.poolCeilingMicros;
   const speech = settings.speechCeilingSeconds;
   // The platform account's own budget, when it has one, is the one giving goes by
   const gifts = rollout.accountBudgetMicros ?? settings.rolloutBudgetMicros;
-  const giftsOut = gifts !== null && rollout.notGivenPeople > 0 && gifts - rollout.issuedMicros < rollout.perPersonMicros;
+  const giftsOut = gifts !== null && gifts - rollout.issuedMicros < leftOut;
   return [
-    ...shareRow('share_computers', 'usd', Math.max(0, envelope.totalMicros - envelope.reservedMicros), computers, computers !== null && computersOut(envelope, computers)),
-    ...shareRow('share_apps', 'usd', apps.everyone.usedMicros, apps.everyone.limitMicros, apps.everyone.atLimit),
+    ...shareRow('share_computers', 'usd', Math.max(0, envelope.totalMicros - envelope.reservedMicros), computers, computers !== null && computersOut(envelope, computers), unpricedComputer > 0),
+    ...shareRow('share_apps', 'usd', apps.everyone.usedMicros, apps.everyone.limitMicros, apps.everyone.atLimit, appPace.unpriced > 0),
     ...shareRow('share_speech', 'seconds', apps.speech.usedSeconds, speech, speech !== null && speechOut(apps.speech.usedSeconds, voice.limits.replySeconds, speech)),
     ...shareRow('share_gifts', 'usd', rollout.issuedMicros, gifts, giftsOut),
   ];

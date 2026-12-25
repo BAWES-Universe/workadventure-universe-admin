@@ -212,6 +212,8 @@ export interface WarningFacts {
   measure?: 'usd' | 'seconds';
   /** Steps up to this one are not said: they had been passed already when the limit was raised. */
   quiet?: number;
+  /** Some use this month has no price, so `used` is the least it can be. */
+  atLeast?: boolean;
 }
 
 /** Another paid account that is switched on: one row each, told apart by a mark of the provider. */
@@ -233,8 +235,9 @@ export const ITEM_NAMES: Record<Job, [string, string]> = {
   apps_service: ['Apps', 'التطبيقات'],
   files_service: ['File storage', 'تخزين الملفات'],
   limit_computers: ['Computers', 'أجهزة الكمبيوتر'],
-  limit_apps: ['Connected Apps', 'التطبيقات المتصلة'],
-  limit_speech: ['Speech', 'الكلام'],
+  // The shared limits go by the names the Limits page gives them, in both kinds of warning
+  limit_apps: ['Apps', 'التطبيقات'],
+  limit_speech: ['Voice', 'الصوت'],
   share_computers: ['Computers', 'أجهزة الكمبيوتر'],
   share_apps: ['Apps', 'التطبيقات'],
   share_speech: ['Voice', 'الصوت'],
@@ -252,6 +255,7 @@ export function warningTitle(facts: WarningFacts, lang: Lang = 'en'): string {
   if (facts.share) {
     const computers = facts.item === 'share_computers';
     const what = lang === 'ar' ? (computers ? 'ميزانية الشهر' : 'الحد الشهري') : computers ? 'monthly budget' : 'monthly limit';
+    if (facts.share === 100 && shortForSomeone(facts)) return lang === 'ar' ? `${name}: بلغ ${what}` : `${name}: ${what} reached`;
     if (facts.share === 100) return lang === 'ar' ? `${name}: اكتمل استخدام ${what}` : `${name}: ${what} used up`;
     return lang === 'ar' ? `${name}: استُخدم ${facts.share}% من ${what}` : `${name}: ${facts.share}% of the ${what} used`;
   }
@@ -268,6 +272,8 @@ const AT_LIMIT: Record<ShareItem, [string, string]> = {
   share_gifts: ['No more credit is given out', 'لا يُمنح رصيد جديد'],
 };
 
+const shortForSomeone = (facts: WarningFacts) => facts.item === 'share_gifts' && (facts.used ?? 0) < (facts.ceiling ?? 0);
+
 /** "$50.00 of $100.00 used this month.", or the same in minutes of voice; at 100% also what waits, and until when. */
 function shareBody(facts: WarningFacts, lang: Lang, timeZone?: string): string {
   const ar = lang === 'ar';
@@ -276,8 +282,13 @@ function shareBody(facts: WarningFacts, lang: Lang, timeZone?: string): string {
   const used = amount(facts.used ?? 0);
   const ceiling = seconds ? `${amount(facts.ceiling ?? 0)} ${ar ? 'دقيقة' : 'minutes'}` : amount(facts.ceiling ?? 0);
   const given = facts.item === 'share_gifts';
-  const sum = ar ? `${given ? 'مُنح' : 'استُخدم'} ${used} من ${ceiling} هذا الشهر.` : `${used} of ${ceiling} ${given ? 'given' : 'used'} this month.`;
+  const sum = ar ? `${given ? 'مُنح' : 'استُخدم'} ${used}${facts.atLeast ? ' على الأقل' : ''} من ${ceiling} هذا الشهر.` : `${facts.atLeast ? 'At least ' : ''}${used} of ${ceiling} ${given ? 'given' : 'used'} this month.`;
   if (facts.share !== 100) return sum;
+  // Gifts and extra can be full with money left: not enough of it for someone who is due credit
+  if (shortForSomeone(facts)) {
+    const until = facts.resetsAt ? dayWords(new Date(facts.resetsAt), lang, timeZone) : null;
+    return ar ? `${sum} لا يمكن منح شخص رصيده المستحق حتى ترفع الحد${until ? ` أو حتى ${until}` : ''}.` : `${sum} Someone due credit cannot be given it until you raise it${until ? `, or until ${until}` : ''}.`;
+  }
   const what = AT_LIMIT[facts.item as ShareItem][ar ? 1 : 0];
   const until = facts.resetsAt ? dayWords(new Date(facts.resetsAt), lang, timeZone) : null;
   return ar ? `${sum} ${what} حتى ترفع الحد${until ? ` أو حتى ${until}` : ''}.` : `${sum} ${what} until you raise it${until ? `, or until ${until}` : ''}.`;

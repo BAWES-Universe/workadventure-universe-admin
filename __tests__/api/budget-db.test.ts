@@ -17,16 +17,12 @@ import { encryptApiKey } from '@/lib/encryption';
 import { recentChanges } from '@/lib/budget/changes';
 import { readBudgetState, sharedLimits, type ShareRow } from '@/lib/budget/state';
 import { accountOf, balanceFrom, servicesInUse, type Service } from '@/lib/budget/providers';
-import { rolloutThisMonth } from '@/lib/credit-funding';
+import { getLimitsOverview } from '@/lib/limits-overview';
+import { sharedState } from '@/lib/limits-overview-view';
 import { warningBody, type WarningFacts } from '@/lib/budget/values';
 
 const mockUser: { current: { id: string; email: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
-// The real one unless a test says otherwise: the grant rules in a shared test database are not this suite's to set up
-jest.mock('@/lib/credit-funding', () => {
-  const actual = jest.requireActual('@/lib/credit-funding');
-  return { ...actual, rolloutThisMonth: jest.fn(actual.rolloutThisMonth) };
-});
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -61,6 +57,7 @@ run('the Budget page and its warnings', () => {
     await prisma.meterReservation.deleteMany();
     await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'budget-check', 'budget-soniox-key'] } } });
     await prisma.creditIssueSkip.deleteMany();
+    await prisma.grantProgram.deleteMany({ where: { label: 'budget-test' } });
     await prisma.creditLot.deleteMany({ where: { slotKey: { startsWith: 'gift:budget-test' } } });
     await prisma.appSetting.upsert({ where: { key: 'budget-warnings' }, create: { key: 'budget-warnings', value: { warnDays: 7, urgentDays: 2 } }, update: { value: { warnDays: 7, urgentDays: 2 } } });
     await prisma.budgetChange.deleteMany();
@@ -699,24 +696,81 @@ run('the Budget page and its warnings', () => {
     ]);
   });
 
-  it('counts gifts and extra as used up once someone due credit could not be given it', async () => {
+  it('counts gifts and extra as full while what is left is less than a grant someone went without', async () => {
     await meter({ rolloutBudgetMicros: 10_000_000 });
-    const rollout = { issuedMicros: 9_000_000, notGivenPeople: 0, perPersonMicros: 2_000_000, accountBudgetMicros: null };
-    const spy = jest.mocked(rolloutThisMonth);
-    const real = spy.getMockImplementation()!;
-    spy.mockImplementation(async () => rollout);
+    await prisma.creditLot.create({ data: { slotKey: `gift:budget-test-${tag}`, subjectKey: `person:${people.other.id}`, periodKey: 'gift', fundingAccountId: 'funding-platform', personId: people.other.id, source: 'gift', amountMicros: BigInt(9_000_000), covers: ['computer'], startsAt: now, issuedAt: at(-0.05) } });
     const gifts = async () => (await sharedLimits(now)).find((row) => row.item === 'share_gifts');
-    try {
-      expect(await gifts()).toMatchObject({ percent: 90, reached: 75 });
-      // $1 is left and one more person is given $2, and someone has already gone without
-      rollout.notGivenPeople = 1;
-      expect(await gifts()).toMatchObject({ percent: 100, reached: 100 });
-      // A raised budget funds the next person again
-      rollout.accountBudgetMicros = 20_000_000 as never;
-      expect(await gifts()).toMatchObject({ percent: 45, reached: 0 });
-    } finally {
-      spy.mockImplementation(real);
-    }
+    expect(await gifts()).toMatchObject({ percent: 90, reached: 75 });
+    // A $2 pool shared by several people could not be made: $1 is left
+    const category = await prisma.creditCategory.findFirstOrThrow();
+    const program = await prisma.grantProgram.create({ data: { categoryId: category.id, kind: 'gift', label: 'budget-test', createdById: people.boss.id } });
+    await prisma.grantRule.create({ data: { programId: program.id, version: 1, fundingAccountId: 'funding-platform', covers: ['computer'], benefitKind: 'add_credit', amount: BigInt(2_000_000), schedule: 'once', share: 'shared', recipientType: 'all', claimStartsAt: at(-1), createdById: people.boss.id } });
+    await prisma.creditIssueSkip.create({ data: { personId: people.quiet.id, programId: program.id, monthKey: '2031-03', reason: 'over_budget' } });
+    expect(await gifts()).toMatchObject({ percent: 100, reached: 100 });
+    await look(now);
+    expect(await homeTitles()).toEqual(['Gifts and extra: monthly limit reached']);
+    expect((await openNotices(people.boss.id))[0].body).toContain('$9.00 of $10.00 given this month. Someone due credit cannot be given it until you raise it, or until 1 April.');
+    // A raised budget leaves enough for it
+    await meter({ rolloutBudgetMicros: 20_000_000 });
+    expect(await gifts()).toMatchObject({ percent: 45, reached: 0 });
+  });
+
+  // ---------- From the fifth money read (25 Dec): each of these once said something false ----------
+
+  it('stops saying "used up" as soon as a raise or a top-up leaves something, however little history there is', async () => {
+    await meter({ poolCeilingMicros: 40_000_000 });
+    await spend(40);
+    await look(now);
+    expect(await sayAll(now)).toEqual(['Computers: monthly budget used up.']);
+    await meter({ poolCeilingMicros: 80_000_000 });
+    await look(at(0.01));
+    expect(await homeTitles()).toEqual([]);
+    expect(await sayAll(at(0.01))).toEqual([]);
+    expect(await openWarnings()).toEqual([]);
+    // A service topped up from nothing is the same
+    left = 0;
+    await check(at(0.02));
+    expect(await homeTitles()).toEqual(['Computer machines: used up']);
+    // A balance is read again after most of an hour
+    left = 60;
+    await check(at(0.1));
+    expect(await homeTitles()).toEqual([]);
+  });
+
+  it('ends "used up" when room comes back without a raise, and says it again when it is used up again', async () => {
+    await meter({ poolCeilingMicros: 40_000_000, reserveMicros: 20_000_000 });
+    await spend(20);
+    await look(now);
+    expect(await sayAll(now)).toEqual(['Computers: monthly budget used up.']);
+    await meter({ poolCeilingMicros: 40_000_000, reserveMicros: 0 });
+    await look(at(0.01));
+    expect(await openShares()).toEqual(['share_computers:50']);
+    expect(await homeTitles()).toEqual([]);
+    expect(await sayAll(at(0.01))).toEqual([]);
+    await spend(20);
+    await look(at(0.02));
+    expect(await sayAll(at(0.02))).toEqual(['Computers: monthly budget used up.']);
+  });
+
+  it('says "at least" when some of the month has no price', async () => {
+    await meter({ poolCeilingMicros: 40_000_000 });
+    await spend(21);
+    await used('model_call', 'computer', 'universe-ai', null, at(-0.05));
+    await look(now);
+    const bodies = (await openNotices(people.boss.id)).map((notice) => notice.body);
+    expect(bodies).toContain('At least $21.00 of $40.00 used this month. Tap to change the limit.');
+  });
+
+  it('shows on the Limits page the figures the warnings are read from', async () => {
+    await meter({ poolCeilingMicros: 40_000_000, appUseCeilingMicros: 20_000_000 });
+    await spend(14);
+    await prisma.meterReservation.create({ data: { reservationKey: randomUUID(), personKey: `person:${people.other.id}`, personId: people.other.id, botId: 'brick-1', amountMicros: 18_000_000, state: 'held', expiresAt: at(0.01) } as never });
+    await used('app_use', 'chat', 'app', 9_920_000, at(-0.05));
+    const together = (await getLimitsOverview(now)).together;
+    expect(together.filter((row) => row.key === 'apps' || row.key === 'computers').map((row) => sharedState(row).words)).toEqual(['49% used', '35% used']);
+    await meter({ poolCeilingMicros: 14_000_000 });
+    const full = (await getLimitsOverview(now)).together.find((row) => row.key === 'computers')!;
+    expect(sharedState(full).words).toBe('100% used');
   });
 
   it('says chat only to someone who can be told there', async () => {

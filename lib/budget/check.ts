@@ -78,10 +78,10 @@ function noticeWords(facts: WarningFacts) {
   return { title: warningTitle(facts), body: `${warningBody(facts, 'en', 'UTC')} ${facts.fix === 'topup' ? 'Tap to top up.' : 'Tap to change the limit.'}` };
 }
 
-async function close(warningId: string, now: Date): Promise<void> {
-  await prisma.budgetWarning.updateMany({ where: { id: warningId, closedAt: null }, data: { closedAt: now } });
+async function close(warningId: string, now: Date, db: Pick<Prisma.TransactionClient, 'budgetWarning' | 'userNotice'> = prisma): Promise<void> {
+  await db.budgetWarning.updateMany({ where: { id: warningId, closedAt: null }, data: { closedAt: now } });
   // Off everyone's home, not only today's super admins': whoever was one when it was said must not keep its figures
-  await prisma.userNotice.updateMany({ where: { kind: NOTICE_KIND, dedupeKey: { startsWith: `budget:${warningId}:` }, dismissedAt: null }, data: { dismissedAt: now } });
+  await db.userNotice.updateMany({ where: { kind: NOTICE_KIND, dedupeKey: { startsWith: `budget:${warningId}:` }, dismissedAt: null }, data: { dismissedAt: now } });
 }
 
 /** Whether the month a limit's warning was about, or the plan period a service's was about, has ended since. */
@@ -93,15 +93,20 @@ function periodOver(warning: { item: string; openedAt: Date; facts: unknown }, r
 
 /**
  * The 50%, 75% and 100% warnings: one open per shared limit for the month, saying the highest step reached. A limit that is raised starts
- * again: what is already passed under the new number is kept quiet, and the next step up is said. Use that only dips never says a step twice.
+ * again: what is already passed under the new number is kept quiet, and the next step up is said. Under 100%, use that only dips never says
+ * a step twice. "Used up" is different: it says work waits, so the moment there is room again it ends, and running out again is said again.
  */
 export async function settleShares(shares: ShareRow[], now: Date): Promise<void> {
   const open = await prisma.budgetWarning.findMany({ where: { closedAt: null, item: { startsWith: 'share_' } } });
   const month = monthOf(now);
-  const create = async (row: ShareRow, share: 50 | 75 | 100, quiet: number) => {
-    const facts: WarningFacts = { item: row.item, fix: 'limit', days: null, out: share === 100, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: null, resetsAt: month.end.toISOString(), share, quiet, used: row.used, ceiling: row.ceiling, measure: row.measure };
+  // The old one is closed and the new one opened together: a check running beside this one never finds neither and says a quiet step
+  const start = async (row: ShareRow, share: 50 | 75 | 100, quiet: number, instead?: string) => {
+    const facts: WarningFacts = { item: row.item, fix: 'limit', days: null, out: share === 100, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: null, resetsAt: month.end.toISOString(), share, quiet, used: row.used, ceiling: row.ceiling, measure: row.measure, atLeast: row.atLeast };
     try {
-      await prisma.budgetWarning.create({ data: { item: row.item, openedAt: now, facts: facts as unknown as Prisma.InputJsonValue } });
+      await prisma.$transaction(async (tx) => {
+        if (instead) await close(instead, now, tx);
+        await tx.budgetWarning.create({ data: { item: row.item, openedAt: now, facts: facts as unknown as Prisma.InputJsonValue } });
+      });
     } catch (error) {
       // Someone else opened it first
       if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) throw error;
@@ -114,19 +119,20 @@ export async function settleShares(shares: ShareRow[], now: Date): Promise<void>
   for (const row of shares) {
     const current = open.find((warning) => warning.item === row.item && warning.openedAt >= month.start);
     if (!current) {
-      if (row.reached) await create(row, row.reached, 0);
+      if (row.reached) await start(row, row.reached, 0);
       continue;
     }
     const before = current.facts as unknown as WarningFacts;
     const share = before.share ?? 50;
-    if (row.ceiling > (before.ceiling ?? 0) && row.reached < share) {
-      await close(current.id, now);
-      if (row.reached) await create(row, row.reached, row.reached);
+    // Room again under "used up", or a raised limit: what is already passed is not said again, the next step up is
+    if (row.reached < share && (share === 100 || row.ceiling > (before.ceiling ?? 0))) {
+      if (row.reached) await start(row, row.reached, row.reached, current.id);
+      else await close(current.id, now);
       continue;
     }
     // Use that dipped under the step already said leaves its words as they were said
     if (row.reached < share) continue;
-    const facts: WarningFacts = { ...before, share: row.reached as 50 | 75 | 100, out: row.reached === 100, used: row.used, ceiling: row.ceiling };
+    const facts: WarningFacts = { ...before, share: row.reached as 50 | 75 | 100, out: row.reached === 100, used: row.used, ceiling: row.ceiling, atLeast: row.atLeast };
     await prisma.budgetWarning.update({ where: { id: current.id }, data: { facts: facts as unknown as Prisma.InputJsonValue } });
   }
 }
@@ -144,6 +150,11 @@ export async function settleWarnings(state: BudgetState, settings: WarnSettings,
     // its line also ends on added room when some use has no price, since `recovered` never closes one on such a figure
     const unpriced = !!row.outlook.atMost || row.outlook.why === 'unpriced';
     if (current && (periodOver(current, 'renewsAt' in row ? row : {}, now) || ((current.urgentAt || (level === null && unpriced)) && toppedUp(row.outlook, settings, current.facts as unknown as WarningFacts, worked)))) {
+      await close(current.id, now);
+      current = undefined;
+    }
+    // It said "used up" and there is something left again: that is over, whatever is known of the pace. A failed read settles nothing
+    if (current && (current.facts as unknown as WarningFacts).out && !row.outlook.out && row.outlook.why !== 'unknown') {
       await close(current.id, now);
       current = undefined;
     }
@@ -195,6 +206,15 @@ export async function tellOnHome(): Promise<void> {
       const earlier: Step[] = level === 'urgent' ? ['soon'] : level === '75' ? ['50'] : level === '100' ? ['50', '75'] : [];
       if (fresh) for (const step of earlier) await clearNotices(admin.id, NOTICE_KIND, noticeKey(warning.id, step));
     }
+  }
+}
+
+/** The check, at once, after someone saved a limit or a key: the warnings match what they see. A failure here never fails their save. */
+export async function checkAfterSave(): Promise<void> {
+  try {
+    await checkBudget({ force: true });
+  } catch (error) {
+    console.error('[Budget] The warning check failed:', error instanceof Error ? error.message : 'unknown');
   }
 }
 
