@@ -19,7 +19,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     requireServiceToken(request);
     const { runId } = await params;
     const attempt = Number(new URL(request.url).searchParams.get('attempt'));
-    if (!Number.isInteger(attempt) || attempt < 1) return NextResponse.json({ error: 'attempt is the try the bot server holds' }, { status: 400 });
+    if (!Number.isInteger(attempt) || attempt < 1) return NextResponse.json({ error: 'attempt is the try the Brick server holds' }, { status: 400 });
     const answer = await checkRun(runId, attempt);
     return NextResponse.json(answer, { status: !answer.ok && answer.reason === 'not_found' ? 404 : 200 });
   } catch (error) {

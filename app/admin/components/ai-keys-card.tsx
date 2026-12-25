@@ -93,7 +93,7 @@ function keyLine(key: Row): string {
   if (key.lentTo.length === 0) return 'Not lent to a universe yet';
   const bots = key.lentTo.reduce((total, lent) => total + lent.bots.length, 0);
   const where = key.lentTo.length <= 2 ? `Lent to ${names(key.lentTo.map((lent) => lent.universeName))}` : `Lent to ${key.lentTo.length} universes`;
-  return bots > 0 ? `${where} · ${plural(bots, 'bot')}` : where;
+  return bots > 0 ? `${where} · ${plural(bots, 'Brick')}` : where;
 }
 
 function Dot({ down }: { down: boolean }) {
@@ -145,7 +145,7 @@ export function AiKeysCard() {
     return (
       <Shell title="AI keys">
         <p className="text-[15px] leading-snug text-muted-foreground">
-          Bots you make run on Universe AI. Add your own key to pick the AI they think with, or keep them on your own computer.
+          Bricks you make run on Universe AI. Add your own key to pick the AI they think with, or keep them on your own computer.
         </p>
         <div className="flex flex-wrap items-center gap-1 text-foreground/80" data-testid="ai-keys-card-logos">
           {SHOWN_KINDS.map((kind) => (
