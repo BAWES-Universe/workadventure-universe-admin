@@ -308,6 +308,8 @@ export async function listFriends(me: Account): Promise<FriendsList> {
     if (one.kind === 'person') list.blocked.push({ uuid: user.uuid, name: user.name });
     else list.requestBlocked.push(user.uuid);
   }
+  // A request that reached the pair's row from someone under your everyday Block (an older Orbit sent it) is not shown
+  const requestsBlocked = new Set(blocks.filter((one) => one.kind === 'requests').map((one) => one.blockedId));
   for (const row of rows) {
     const id = otherId(me.id, row);
     const user = byId.get(id);
@@ -323,7 +325,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         since: row.acceptedAt?.toISOString() ?? null,
         lastSeenAt: lastSeen.get(id)?.toISOString() ?? null,
       });
-    } else if (relationship === 'request_received' && row.status === 'pending') {
+    } else if (relationship === 'request_received' && row.status === 'pending' && !requestsBlocked.has(id)) {
       list.incoming.push({
         uuid: user.uuid,
         name: user.name,
@@ -586,8 +588,16 @@ async function accept(db: Db, me: Account, target: Account, notices: (() => void
 /** How the pair really stands: for the server's own decisions. What a person is told is `shownRelationship`. */
 export async function relationshipBetween(me: Account, target: Account): Promise<Relationship> {
   if (await hasBlock(me.id, target.id, 'person')) return 'blocked_by_me';
-  if (await hasBlock(target.id, me.id, 'person')) return 'blocked_by_them';
-  return relationshipFor(me.id, await findPair(me.id, target.id));
+  // Your own stands first: the pair's row holds only the first Block, and yours may be in it when they blocked back
+  const standing = relationshipFor(me.id, await findPair(me.id, target.id));
+  if (standing === 'blocked_by_me') return standing;
+  return (await hasBlock(target.id, me.id, 'person')) ? 'blocked_by_them' : standing;
+}
+
+/** For the game's server, which refuses by a block: as the pair really stands, except that a held request reads as sent. */
+export async function serverRelationship(me: Account, target: Account): Promise<Relationship> {
+  const relationship = await relationshipBetween(me, target);
+  return relationship === 'none' && (await heldRequest(me.id, target.id)) ? 'request_sent' : relationship;
 }
 
 /** How `me` sees the pair: a block by the other person is never shown, and a held request looks sent. */

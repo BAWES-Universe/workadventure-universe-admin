@@ -291,6 +291,31 @@ describe('/api/friends', () => {
       expect((await friendsOf('a')).requestBlocked).toEqual([]);
     });
 
+    it('tells the game a held request is sent, and still tells it of a block', async () => {
+      const standing = () => get(relationship, '/relationship', { userUuid: 'uuid-b', targetUuid: 'uuid-a' }).then((res) => res.json());
+      await action('a', 'b', 'block_requests');
+      await action('b', 'a', 'request');
+      expect((await standing()).relationship).toBe('request_sent');
+      await action('a', 'b', 'block');
+      expect((await standing()).relationship).toBe('blocked_by_them');
+    });
+
+    it('keeps your own Block as yours when they block back', async () => {
+      await action('a', 'b', 'block');
+      await action('b', 'a', 'block');
+      for (const from of ['a', 'b']) {
+        const to = from === 'a' ? 'b' : 'a';
+        const res = await get(relationship, '/relationship', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}` });
+        expect((await res.json()).relationship).toBe('blocked_by_me');
+      }
+    });
+
+    it('does not list a request an older Orbit let through an everyday Block', async () => {
+      await action('b', 'a', 'request');
+      db.playerBlocks.push({ blockerId: 'a', blockedId: 'b', kind: 'requests', createdAt: new Date() });
+      expect((await friendsOf('a')).incoming).toEqual([]);
+    });
+
     it('can block back without learning they blocked first', async () => {
       await action('a', 'b', 'block');
       expect((await action('b', 'a', 'block')).body).toEqual({ relationship: 'blocked_by_me' });
