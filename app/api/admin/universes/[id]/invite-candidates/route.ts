@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { FriendsError, listFriends, searchPeople, SEARCH_MAX_LENGTH, SEARCH_MIN_LENGTH } from '@/lib/friends';
 import { worldsAllowing } from '@/lib/role-access';
 import { NOT_SYSTEM_USER } from '@/lib/system-user';
+import { lockedRooms } from '@/lib/room-entry';
 import { failed, needs, universeContext } from '@/lib/universe-route';
 import { withWokas } from '@/lib/woka-avatar';
 
@@ -103,6 +104,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const friendIds = new Set(friendList.friends.map((friend) => accountOf.get(friend.uuid)?.id).filter((value): value is string => !!value));
     const lastVisit = new Map(friendVisits.flatMap((row) => (row.userId && row._max.accessedAt ? [[row.userId, row._max.accessedAt] as const] : [])));
 
+    // Where they were is not said for a room open to chosen roles only that keeps the inviter out
+    const roomIds = [...visitedBy.values()].flatMap((visit) => (visit.room ? [visit.room.id] : []));
+    const locked = roomIds.length > 0 ? await lockedRooms(user, { id: { in: roomIds } }) : new Set<string>();
+
     const visitors = [...visitedBy.values()]
       .filter((visit) => visit.userId && !left.has(visit.userId))
       .slice(0, VISITORS_SHOWN)
@@ -111,8 +116,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         name: visit.user?.name ?? 'Someone',
         friend: friendIds.has(visit.userId as string),
         at: visit.accessedAt.toISOString(),
-        room: visit.room,
-        world: visit.world,
+        room: visit.room && locked.has(visit.room.id) ? null : visit.room,
+        world: visit.room && locked.has(visit.room.id) ? null : visit.world,
       }));
     const shownIds = new Set(visitors.map((visitor) => visitor.userId));
 

@@ -1,12 +1,9 @@
-import type { Prisma } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { validateAdminToken } from '@/lib/auth';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { canManageThisBot } from '@/lib/bot-permissions';
 import { isBrick, ownsBrick } from '@/lib/brick';
-import { canSeeRoom, isRestricted } from '@/lib/room-visibility';
-import { lockedRooms, roomsOpenByRole } from '@/lib/room-entry';
 
 /**
  * Who is making a request to the admin API.
@@ -131,27 +128,6 @@ export type AccessScope =
   | { universeId: string }
   | { worldId: string }
   | { roomId: string };
-
-/**
- * Of the rooms `where` matches, the ids of those this viewer could not see, so no list of visits names them to them.
- */
-export async function unseenRoomIds(viewer: Viewer, where: Prisma.RoomWhereInput): Promise<string[]> {
-  if (viewer.kind === 'admin-token' || viewer.user.isSuperAdmin) return [];
-  const rooms = await prisma.room.findMany({
-    where,
-    select: { id: true, isPublic: true, enterRoleIds: true, world: { select: { id: true, isPublic: true, universe: { select: { isPublic: true, ownerId: true } } } } },
-  });
-  if (rooms.length === 0) return [];
-  const [memberWorldIds, openByRole] = await Promise.all([
-    memberWorldIdsOf(viewer.user.id, [...new Set(rooms.map((room) => room.world.id))]),
-    roomsOpenByRole(viewer.user.id, rooms),
-  ]);
-  const unseen = rooms.filter((room) => !canSeeRoom(room, viewer.user, memberWorldIds, openByRole));
-  // A room open to chosen roles only is still run by the people who edit the world's rooms
-  const gated = unseen.filter(isRestricted).map((room) => room.id);
-  const locked = gated.length > 0 ? await lockedRooms(viewer.user, { id: { in: gated } }) : new Set<string>();
-  return unseen.filter((room) => !isRestricted(room) || locked.has(room.id)).map((room) => room.id);
-}
 
 /**
  * How much per-visitor detail a viewer may see in room access records:
