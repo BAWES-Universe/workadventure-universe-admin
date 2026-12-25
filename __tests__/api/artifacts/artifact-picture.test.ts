@@ -1,0 +1,248 @@
+import { NextRequest } from 'next/server';
+import { POST as make } from '@/app/api/artifacts/route';
+import { POST as pictureRoute } from '@/app/api/artifacts/[id]/versions/[number]/picture/route';
+import { PUT as share } from '@/app/api/artifacts/[id]/share/route';
+import { DELETE as remove } from '@/app/api/artifacts/[id]/route';
+import { checkBotAccess } from '@/lib/bot-access';
+import { loadBotPrivacy } from '@/lib/bot-privacy';
+import { ensurePicture, forgetPictures, pictureDocument, pictureKeyFor, takePicture } from '@/lib/artifact-picture';
+import { resetPruneClock } from '@/lib/artifact-service';
+import { addBot, addUser, db, fakeFiles, fakePrisma } from '../../helpers/artifacts-db';
+
+jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
+jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
+jest.mock('@/lib/bot-access', () => ({ checkBotAccess: jest.fn() }));
+jest.mock('@/lib/bot-privacy', () => ({ loadBotPrivacy: jest.fn() }));
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
+
+/**
+ * The picture of a page on its chat card: taken once by a service of its own, kept beside the version's file, given only
+ * to someone who may open the page, and gone when the page is.
+ */
+
+const NEARBY = { kind: 'nearby', ref: 'bubble-1' };
+const person = (id: string) => ({ signedIn: true, identifier: `uuid-${id}`, name: id });
+const viewer = (id: string, inChat = true) => ({ person: person(id), inChat, chat: NEARBY });
+
+type Handler = (request: NextRequest, context: { params: Promise<Record<string, string>> }) => Promise<Response>;
+
+async function call(handler: unknown, body: unknown, params: { id?: string; number?: string } = {}, method = 'POST', token = 'admin', media: File[] = []) {
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  let payload: BodyInit = JSON.stringify(body);
+  if (media.length) {
+    const form = new FormData();
+    form.append('request', JSON.stringify(body));
+    for (const file of media) form.append('media', file, file.name);
+    payload = form;
+  } else {
+    headers['Content-Type'] = 'application/json';
+  }
+  const request = new NextRequest('http://localhost:3333/api/artifacts', { method, headers, body: payload });
+  const response = await (handler as Handler)(request, { params: Promise.resolve({ id: params.id ?? '', number: params.number ?? '' }) });
+  return { status: response.status, body: await response.json() };
+}
+
+const PHOTO = new File([Uint8Array.from([1, 2, 3])], 'tea.png', { type: 'image/png' });
+const SONG = new File([Uint8Array.from([4, 5])], 'song.mp3', { type: 'audio/mpeg' });
+
+async function makePage(kind = 'page'): Promise<string> {
+  const content = kind === 'svg' ? '<svg xmlns="http://www.w3.org/2000/svg"></svg>' : '<h1>Menu</h1><img src="tea.png">';
+  const body = { botId: 'bot1', person: person('owner'), chat: NEARBY, title: 'Menu', kind, content };
+  const res = await call(make, body, {}, 'POST', 'bot', kind === 'page' ? [PHOTO, SONG] : []);
+  expect(res.status).toBe(200);
+  return res.body.artifact.id as string;
+}
+
+const ask = (id: string, who = 'owner', inChat = true) => call(pictureRoute, { viewer: viewer(who, inChat) }, { id, number: '1' });
+const PICTURE = /\/card-[0-9a-f]{32}\.webp$/;
+const pictures = () => [...db.files.keys()].filter((key) => PICTURE.test(key));
+
+describe('the picture of a page', () => {
+  let service: jest.SpyInstance;
+  const sent = () => service.mock.calls[0][1].body as FormData;
+
+  beforeEach(() => {
+    process.env.BOT_SERVICE_TOKEN = 'bot';
+    process.env.ADMIN_API_TOKEN = 'admin';
+    process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example.test';
+    process.env.ARTIFACT_PICTURES_URL = 'http://pictures:3000/';
+    db.reset();
+    forgetPictures();
+    resetPruneClock();
+    jest.restoreAllMocks();
+    addUser('owner');
+    addUser('friend');
+    addBot('bot1', 'Brick');
+    (checkBotAccess as jest.Mock).mockReset().mockResolvedValue({ allowed: true, code: 'allowed', reason: null });
+    (loadBotPrivacy as jest.Mock).mockReset().mockResolvedValue({ universeHides: false, choice: 'follow', hidden: false });
+    service = jest.spyOn(global, 'fetch').mockImplementation(async () => new Response(Uint8Array.from([9, 9, 9]), { status: 200 }));
+  });
+
+  afterAll(() => {
+    delete process.env.ARTIFACT_PICTURES_URL;
+  });
+
+  it('is taken once, kept beside the page, and sent with the page’s pictures but not its songs', async () => {
+    const id = await makePage();
+    const [first, second] = await Promise.all([ask(id), ask(id, 'friend')]);
+    expect(first.status).toBe(200);
+    expect(first.body).toEqual({ createdAt: expect.any(String), picture: expect.stringMatching(PICTURE) });
+    expect(second.body.picture).toBe(first.body.picture);
+    expect((await ask(id)).body.picture).toBe(first.body.picture);
+
+    expect(service).toHaveBeenCalledTimes(1);
+    expect(service.mock.calls[0][0]).toBe('http://pictures:3000/forms/chromium/screenshot/html');
+    expect(sent().getAll('files').map((file) => (file as File).name)).toEqual(['index.html', 'tea.png']);
+    expect(await (sent().getAll('files')[0] as File).text()).toContain('<h1>Menu</h1>');
+    expect(pictures()).toHaveLength(1);
+  });
+
+  it('is not asked for by someone who may not open the page', async () => {
+    const id = await makePage();
+    expect((await ask(id, 'friend', false)).status).toBe(404);
+    expect(service).not.toHaveBeenCalled();
+  });
+
+  it('is not taken of a "Just you" page, and goes when a page becomes one', async () => {
+    const id = await makePage();
+    await ask(id);
+    expect(pictures()).toHaveLength(1);
+
+    expect((await call(share, { viewer: viewer('owner'), openScope: 'me' }, { id }, 'PUT')).status).toBe(200);
+    expect(pictures()).toEqual([]);
+    expect((await ask(id)).body.picture).toBeNull();
+    expect(service).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes with the page when it is deleted', async () => {
+    const id = await makePage();
+    await ask(id);
+    expect((await call(remove, { viewer: viewer('owner') }, { id }, 'DELETE')).status).toBe(200);
+    expect(pictures()).toEqual([]);
+  });
+
+  it('does not stay when the page was deleted while it was being taken', async () => {
+    const id = await makePage();
+    service.mockImplementation(async () => {
+      db.versions.length = 0;
+      return new Response(Uint8Array.from([9]), { status: 200 });
+    });
+    expect((await ask(id)).body.picture).toBeNull();
+    expect(pictures()).toEqual([]);
+  });
+
+  it('is left out, and not tried again at once, when the service cannot take it', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const id = await makePage();
+    service.mockImplementation(async () => new Response('busy', { status: 503 }));
+    expect((await ask(id)).body.picture).toBeNull();
+    expect((await ask(id)).body.picture).toBeNull();
+    expect(service).toHaveBeenCalledTimes(1);
+
+    const later = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60_000);
+    service.mockImplementation(async () => new Response(Uint8Array.from([9]), { status: 200 }));
+    expect((await ask(id)).body.picture).not.toBeNull();
+    later.mockRestore();
+  });
+
+  it('is left out without a service', async () => {
+    delete process.env.ARTIFACT_PICTURES_URL;
+    const id = await makePage();
+    expect((await ask(id)).body.picture).toBeNull();
+    expect(service).not.toHaveBeenCalled();
+  });
+
+  it('is not taken of a document', async () => {
+    const id = await makePage('markdown');
+    expect((await ask(id)).body.picture).toBeNull();
+    expect(service).not.toHaveBeenCalled();
+  });
+
+  it('gives the page the limits it opens under, ahead of anything it holds; a drawing runs nothing', () => {
+    const page = pictureDocument('<script>x()</script>', 'page');
+    expect(page.indexOf('Content-Security-Policy')).toBeLessThan(page.indexOf('x()'));
+    expect(page).toContain("default-src 'none'");
+    expect(page).toContain("connect-src 'none'");
+    expect(pictureDocument('<svg/>', 'svg')).not.toContain('script-src');
+  });
+
+  it('has its own address for every version, one saved before pages had folders too, and it does not give the page’s away', () => {
+    const [first, second] = [pictureKeyFor('artifacts/a1/v1-aaaa.html'), pictureKeyFor('artifacts/a1/v2-bbbb.html')];
+    expect(first).not.toBe(second);
+    expect(first).toMatch(/^artifacts\/a1\/card-[0-9a-f]{32}\.webp$/);
+    const inFolder = pictureKeyFor('artifacts/a1/v3-0123456789abcdef/index.html');
+    expect(inFolder).toMatch(PICTURE);
+    expect(inFolder).not.toContain('0123456789abcdef');
+  });
+
+  it('draws two at once and one of any one owner’s, and turns a long line away without holding it against the page', async () => {
+    const held: (() => void)[] = [];
+    service.mockImplementation(() => new Promise<Response>((done) => held.push(() => done(new Response(Uint8Array.from([9]))))));
+    const draw = (name: string, owner: string) => {
+      const fileKey = `artifacts/${name}/v1-aaaa.html`;
+      db.files.set(fileKey, '<p>x</p>');
+      if (!db.versions.some((version) => version.fileKey === fileKey)) db.versions.push({ fileKey } as (typeof db.versions)[number]);
+      return ensurePicture(fakeFiles, fileKey, 'page', [], owner);
+    };
+    const settle = () => new Promise((done) => setTimeout(done, 10));
+
+    const mine = Array.from({ length: 7 }, (_, n) => draw(`m${n}`, 'me'));
+    const theirs = draw('t0', 'them');
+    await settle();
+    // One of mine and theirs are being drawn; five of mine wait, and the seventh was turned away at once
+    expect(service).toHaveBeenCalledTimes(2);
+    expect(await mine[6]).toBe(false);
+    for (let n = 0; n < 10; n++) {
+      held.splice(0).forEach((finish) => finish());
+      await settle();
+    }
+    expect(await Promise.all([...mine.slice(0, 6), theirs])).toEqual(Array(7).fill(true));
+
+    const again = draw('m6', 'me');
+    await settle();
+    held.splice(0).forEach((finish) => finish());
+    expect(await again).toBe(true);
+  });
+
+  it('answers a card that has waited long enough, and still makes its picture', async () => {
+    let finish: () => void = () => undefined;
+    service.mockImplementation(() => new Promise<Response>((done) => (finish = () => done(new Response(Uint8Array.from([9]))))));
+    const fileKey = 'artifacts/slow/v1-aaaa.html';
+    db.files.set(fileKey, '<p>x</p>');
+    db.versions.push({ fileKey } as (typeof db.versions)[number]);
+
+    jest.useFakeTimers();
+    const first = ensurePicture(fakeFiles, fileKey, 'page', [], 'me');
+    await jest.advanceTimersByTimeAsync(20_000);
+    expect(await first).toBe(false);
+    jest.useRealTimers();
+
+    finish();
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
+    expect(service).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not keep a picture it cannot account for', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const listed = jest.spyOn(fakePrisma.libraryPendingFile, 'createMany');
+    jest.spyOn(fakePrisma.artifactVersion, 'count').mockRejectedValueOnce(new Error('the database went away'));
+    const id = await makePage();
+    expect((await ask(id)).body.picture).toBeNull();
+    expect(pictures()).toEqual([]);
+    expect(listed.mock.calls[0][0]).toEqual(expect.objectContaining({ data: [expect.objectContaining({ key: expect.stringMatching(PICTURE) })] }));
+  });
+
+  it('is not kept when the service answers with more than a picture could be', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const id = await makePage();
+    service.mockImplementation(async () => new Response(new Uint8Array(2 * 1024 * 1024 + 1)));
+    expect((await ask(id)).body.picture).toBeNull();
+    expect(pictures()).toEqual([]);
+  });
+
+  it('signs in to a service that asks for it, keeping the password out of the address', async () => {
+    await takePicture('https://orbit:secret@pictures.example.test', '<p>x</p>', []);
+    expect(service.mock.calls[0][0]).toBe('https://pictures.example.test/forms/chromium/screenshot/html');
+    expect(service.mock.calls[0][1].headers).toEqual({ Authorization: `Basic ${Buffer.from('orbit:secret').toString('base64')}` });
+  });
+});

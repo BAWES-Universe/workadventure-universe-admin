@@ -198,6 +198,7 @@ const client: Row = {
     },
   },
   artifactVersion: {
+    count: async ({ where }: Row) => db.versions.filter((v) => matches(v, where)).length,
     findUnique: async ({ where }: Row) => {
       const key = where.artifactId_number;
       return db.versions.find((v) => v.artifactId === key.artifactId && v.number === key.number) ?? null;
