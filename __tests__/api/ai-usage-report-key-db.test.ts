@@ -76,4 +76,15 @@ run('the report key of a usage row', () => {
     expect(seen.ranOn).toEqual([expect.objectContaining({ kind: 'universe-ai', replies: 1, tokens: 100 })]);
     await prisma.botsAiUsage.deleteMany({ where: { botId: of } });
   });
+
+  it('keeps one row for a call of the loop reported again under the same id', async () => {
+    const of = `${botId}-again`;
+    const call = { botId: of, notReply: true, eventId: 'hands-one', tokensUsed: 40, apiCalls: 1, costMicros: 9 };
+    await report(call);
+    await rows(of, 1);
+    await report(call);
+    await report({ ...call, eventId: 'hands-two' });
+    expect((await rows(of, 2)).map((row) => row.tokensUsed)).toEqual([40, 40]);
+    await prisma.botsAiUsage.deleteMany({ where: { botId: of } });
+  });
 });

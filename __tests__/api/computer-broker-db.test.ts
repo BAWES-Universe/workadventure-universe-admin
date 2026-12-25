@@ -1999,7 +1999,9 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       const taken = await takeOver(sara.brickId, sara.id, NOW);
       expect(taken.ok).toBe(true);
       expect(fake.cancelledTurns).toEqual(['resp-5']);
-      expect(fake.commands.map((entry) => (isFenceCheckCommand(entry.command) ? 'check' : isPlainFence(entry.command) ? 'fence' : entry.command))).toEqual(['fence', 'check']);
+      // The Home page on the screen is told the job's state too (lib/computer-screen-home): that write is not part of the take over
+      const taking = fake.commands.filter((entry) => !entry.command.includes('.universe/screen'));
+      expect(taking.map((entry) => (isFenceCheckCommand(entry.command) ? 'check' : isPlainFence(entry.command) ? 'fence' : entry.command))).toEqual(['fence', 'check']);
       expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('working');
       expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).agentResponseId).toBeNull();
     });

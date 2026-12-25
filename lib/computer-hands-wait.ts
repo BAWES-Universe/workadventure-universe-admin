@@ -35,7 +35,11 @@ export async function answerWait(jobId: string, epoch: number, waiting: boolean,
     await prisma.$executeRaw`UPDATE "computer_jobs" SET "answer_wait_since" = ${now} WHERE "id" = ${jobId} AND "owner_epoch" = ${epoch} AND "status" = 'running' AND "control" = 'brick' AND ("answer_wait_since" IS NULL OR "stretch_started" IS NULL OR "answer_wait_since" < "stretch_started")`;
     return { ok: true };
   }
-  // The stretch begins later by as long as it waited, so what is counted from it from here on leaves the wait out
-  await prisma.$executeRaw`UPDATE "computer_jobs" SET "stretch_started" = CASE WHEN "answer_wait_since" >= "stretch_started" AND "answer_wait_since" < ${now} THEN "stretch_started" + (${now}::timestamp(3) - "answer_wait_since") ELSE "stretch_started" END, "answer_wait_since" = NULL WHERE "id" = ${jobId} AND "owner_epoch" = ${epoch} AND "answer_wait_since" IS NOT NULL`;
+  await endAnswerWait(prisma, jobId, epoch, now);
   return { ok: true };
+}
+
+/** The wait is over: the stretch begins later by as long as it waited, so what is counted from it from here on leaves the wait out. */
+export function endAnswerWait(db: Pick<Prisma.TransactionClient, '$executeRaw'>, jobId: string, epoch: number, now: Date) {
+  return db.$executeRaw`UPDATE "computer_jobs" SET "stretch_started" = CASE WHEN "answer_wait_since" >= "stretch_started" AND "answer_wait_since" < ${now} THEN "stretch_started" + (${now}::timestamp(3) - "answer_wait_since") ELSE "stretch_started" END, "answer_wait_since" = NULL WHERE "id" = ${jobId} AND "owner_epoch" = ${epoch} AND "answer_wait_since" IS NOT NULL`;
 }

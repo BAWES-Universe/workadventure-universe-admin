@@ -92,7 +92,13 @@ export async function POST(request: NextRequest) {
     // This report's own id, made here and never taken from the request: every write of this report carries it, so a write that meets the row an
     // earlier write of the same report left (its commit went through and only the answer was lost) is told so by the database, exactly
     // A reply's report names the message it answers, so a report of the same message again (a bot server that restarted) meets the same row
-    const reportKey = typeof replyTo === 'string' && replyTo && notReply !== true ? replyKey(botId, replyTo) : randomUUID();
+    // So does the report of one call that is part of answering, which the bot server sends again under the same id when it may not have arrived
+    const reportKey =
+      typeof replyTo === 'string' && replyTo && notReply !== true
+        ? replyKey(botId, replyTo)
+        : notReply === true && typeof clientEventId === 'string' && clientEventId
+          ? replyKey(botId, `call:${clientEventId}`)
+          : randomUUID();
     const writeOnce = async (row: Parameters<typeof prisma.botsAiUsage.create>[0]['data']) => {
       try {
         return await prisma.botsAiUsage.create({ data: row });

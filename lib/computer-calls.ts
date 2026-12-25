@@ -544,16 +544,33 @@ export async function giveBackModelCalls(jobId: string, personId: string, now: D
   await giveBackComputerCredit(jobId, now);
 }
 
+/** Whose own key this Brick's job runs on; the person the job is for when that cannot be read (an own key's call is never the platform's). */
+async function ownKeyOwner(botId: string, personId: string): Promise<string> {
+  try {
+    const { credentialsForBot } = await import('@/lib/bot-ai-credentials');
+    const answer = await credentialsForBot(botId, { asker: personId });
+    if (answer.status === 200 && 'keyOwnerId' in answer.body && answer.body.keyOwnerId) return answer.body.keyOwnerId;
+  } catch (error) {
+    console.error('[Computer] Could not read whose key a call ran on:', error instanceof Error ? error.message : 'unknown');
+  }
+  return personId;
+}
+
 /** The figures of a finished call go to the books once, and its room is settled. Safe to say twice. Not for a call nobody authorized. */
 export async function settleModelCall(jobId: string, callId: string, facts: CallFacts, now: Date = new Date()): Promise<{ ok: true } | { ok: false; reason: 'unknown_call' }> {
   if (!CALL_ID.test(callId)) return { ok: false, reason: 'unknown_call' };
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { id: true, botId: true, personId: true, status: true, endedBy: true } });
   if (!job) return { ok: false, reason: 'unknown_call' };
   const reservation = await prisma.meterReservation.findUnique({ where: { reservationKey: callRoomKey(job.id, callId) } });
+  // The bot server could not read whose key it was: the call was let through as one on their own key, so Orbit says whose it is
+  let payer = facts.payer;
+  if (!reservation && payer.kind === 'universe' && facts.route === 'own-key' && (await hasOwnKeyCall(prisma, job.id))) {
+    payer = { kind: 'person', personId: await ownKeyOwner(job.botId, job.personId) };
+  }
   // A call on the owner's own key took no room, so there is none to find: it is still recorded. Anything else with no room was never authorized
-  if (!reservation && facts.payer.kind === 'universe') return { ok: false, reason: 'unknown_call' };
+  if (!reservation && payer.kind === 'universe') return { ok: false, reason: 'unknown_call' };
   const cost = facts.costMicros === null ? null : Math.max(0, Math.min(MAX_MICROS, Math.round(facts.costMicros)));
-  const paidByOther = facts.payer.kind === 'person';
+  const paidByOther = payer.kind === 'person';
   const eventId = `computer:${job.id}:call:${callId}`;
   // A call can cost more than the room held for it (the room is an upper reading made before the call; the price is known after). It cannot be
   // taken back, so it is written as it was, said as an overrun beside the figure, and counted from then on: it comes off the person's allowance
@@ -578,7 +595,7 @@ export async function settleModelCall(jobId: string, callId: string, facts: Call
     botId: job.botId,
     brick: true,
     payerKind: paidByOther ? 'person' : 'universe',
-    payerPersonId: facts.payer.kind === 'person' ? facts.payer.personId : null,
+    payerPersonId: payer.kind === 'person' ? payer.personId : null,
     route: facts.route,
     jobId: job.id,
     quantity: 1,

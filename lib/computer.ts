@@ -53,7 +53,7 @@ import { cleanEndNote } from '@/lib/computer-report';
 import { hasFinishIntent, hasPoolCutoff, hasTurnAdmitted, lockCutoff, lockRelayReach } from '@/lib/computer-faults';
 import { extendHoldIn } from '@/lib/computer-lease';
 import { epochMatches, leaseUntil, lockJob, lockJobRow, noEndingWhere, ownerWhere, SUPERSEDED, type EpochSaid } from '@/lib/computer-owner';
-import { leaveHandoverWait } from '@/lib/computer-hands-wait';
+import { endAnswerWait, leaveHandoverWait } from '@/lib/computer-hands-wait';
 import { POOL_BUSY_WORDS } from '@/lib/task-receipt-words';
 import { recordRefundObligationsForBrick, sweepRefundObligations } from '@/lib/computer-refunds';
 import { decidePendingForPurge, decideRunnerFinish, lockPerson, readGiveBackLimits, writeDecision, writeOrbitDecision, markDeliveredLate, noteEffectSettled, sweepGiveBackDecisions, sweepLateEvidence, type Verdict } from '@/lib/computer-giveback';
@@ -2700,9 +2700,12 @@ export async function renewJob(
       // The finalizer owns the ending once an intent is kept or a cutoff is decided: no room is added, nothing is written
       if ((await hasFinishIntent(tx, jobId)) || (await hasPoolCutoff(tx, jobId))) return { kind: 'ending' as const };
       if (job.status === 'queued') return { kind: 'ok' as const, epoch: job.ownerEpoch };
-      const key = (await tx.computerJob.findUnique({ where: { id: jobId }, select: { reservationKey: true } }))?.reservationKey;
+      const held = await tx.computerJob.findUnique({ where: { id: jobId }, select: { reservationKey: true, stretchStarted: true, answerWaitSince: true } });
+      const key = held?.reservationKey;
       if (!key) return { kind: 'over' as const };
-      const room = await renewRoomIn(tx, { key, moreMicros }, now);
+      // While it waits for the person's answer nothing is counted, so nothing more of their month is taken: the hold is renewed as it is
+      const waitsForThem = !!held.stretchStarted && !!held.answerWaitSince && held.answerWaitSince >= held.stretchStarted;
+      const room = await renewRoomIn(tx, { key, moreMicros: waitsForThem ? 0 : moreMicros }, now);
       if (room.ok) {
         // The machine was read awake for this renewal: the stretch is proved up to the moment the renewal began (the read came after it). Never moved back
         if (look === 'awake') await tx.$executeRaw`UPDATE "computer_jobs" SET "awake_proved_at" = ${now} WHERE "id" = ${jobId} AND "stretch_started" IS NOT NULL AND "stretch_started" <= ${now} AND ("awake_proved_at" IS NULL OR "awake_proved_at" < ${now})`;
@@ -5555,6 +5558,8 @@ async function claimJobIn(
       if (job.ownerEpoch !== 0 && job.ownerLeaseUntil && job.ownerLeaseUntil > now) return { ok: false as const, reason: 'held' as const, until: job.ownerLeaseUntil };
       await tx.$executeRaw`UPDATE "computer_jobs" SET "owner_epoch" = "owner_epoch" + 1, "owner_run" = ${input.run}, "lease_version" = "lease_version" + 1, "prepare_claimed_at" = NULL, "owner_lease_until" = ${leaseUntil(now)} WHERE "id" = ${jobId}`;
       await revokeJobTokens(jobId, now, undefined, tx);
+      // A question the last owner had open went with it (a yes card): the wait ends here, and the job's time counts again from now
+      if (job.status === 'running') await endAnswerWait(tx, jobId, job.ownerEpoch + 1, now);
       return { ok: true as const, epoch: job.ownerEpoch + 1 };
     },
     { timeout: 15_000, maxWait: 15_000 },

@@ -389,6 +389,44 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     ]);
   });
 
+  it('a wait left open by a server that stopped ends when another takes the job', async () => {
+    const at = await working();
+    const began = await ranFor(at.jobId, 1000);
+    await answerWait(at.jobId, at.epoch, true, after(began, 100));
+    await prisma.computerJob.update({ where: { id: at.jobId }, data: { ownerLeaseUntil: new Date(Date.now() - 1000) } });
+    const again = await claimJob(at.jobId, { run: 'run-2', seen: at.epoch });
+    expect(again.ok).toBe(true);
+    expect((await jobRow(at.jobId)).answerWaitSince).toBeNull();
+  });
+  it('a call on their own key whose key owner could not be read is still in the books', async () => {
+    const at = await working();
+    expect(await call(at.jobId, at.epoch, 'own2', { payer: 'own-key' })).toMatchObject({ ok: true });
+    const said = await settleModelCall(at.jobId, 'own2', { costMicros: 700, basis: 'measured', payer: { kind: 'universe' }, route: 'own-key' });
+    expect(said).toEqual({ ok: true });
+    expect(await prisma.meterEvent.count({ where: { jobId: at.jobId, kind: 'model_call' } })).toBe(1);
+  });
+  it('waiting for the person takes no more of their month', async () => {
+    const at = await working();
+    const first = await prisma.meterReservation.findUniqueOrThrow({ where: { reservationKey: (await jobRow(at.jobId)).reservationKey! } });
+    const one = Number(first.amountMicros);
+    await saveMeterSettings({ memberAllowanceMicros: one * 2 + 1, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+    await answerWait(at.jobId, at.epoch, true, minutes(1));
+    for (const minute of [9, 18, 27, 36, 45]) {
+      await beatJob(at.jobId, minutes(minute), { epoch: at.epoch });
+      await sweepComputers(minutes(minute));
+    }
+    expect((await jobRow(at.jobId)).status).toBe('running');
+  });
+  it('taken over while a yes is open: the person\'s own time counts', async () => {
+    const at = await working();
+    const began = await ranFor(at.jobId, 420);
+    await answerWait(at.jobId, at.epoch, true, after(began, 100));
+    await takeOver(at.sara.brickId, at.sara.id, after(began, 200));
+    await answerWait(at.jobId, at.epoch, false, after(began, 300));
+    const row = await jobRow(at.jobId);
+    expect(row).toMatchObject({ secondsRun: 100, stretchStarted: after(began, 200), answerWaitSince: null });
+  });
+
   it('a paused job works again when it carries on', async () => {
     const at = await working();
     await at.done({ kind: 'run', command: 'echo one >> log' });
