@@ -52,7 +52,7 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
     background: radial-gradient(1200px 700px at 85% -10%, rgba(134,41,252,.28), transparent 60%),
                 radial-gradient(900px 600px at -10% 110%, rgba(40,86,135,.35), transparent 60%),
                 rgb(var(--ink));
-    color: #fff; font-family: "Inter", "Noto Sans", "Noto Sans Arabic", "DejaVu Sans", system-ui, sans-serif;
+    color: #fff; font-family: "Inter", "DejaVu Sans", "Liberation Sans", "Noto Sans Arabic", system-ui, sans-serif;
     padding: 40px 64px 28px; display: flex; flex-direction: column; gap: 26px; overflow: hidden;
   }
   header { display: flex; align-items: center; gap: 24px; }
@@ -85,6 +85,15 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
   .search { display: flex; gap: 0; flex: 1; } .search input { flex: 1; min-width: 0; font: inherit; font-size: 28px; color: #fff; background: transparent; border: 0; outline: 0; }
   .search input::placeholder { color: rgba(255,255,255,.78); font-weight: 700; }
   footer { font-size: 22px; color: rgba(255,255,255,.45); display: flex; justify-content: space-between; }
+  /* English stays on the faces it had: "Noto Sans" (added to the image for other scripts) is taller and pushed the privacy line off a waiting screen with a two-line title.
+     Arabic letters are taller: tighter lines keep the privacy line on screen, and the search box keeps room for the dots under its letters */
+  html[lang="ar"] body { font-family: "Inter", "Noto Sans", "Noto Sans Arabic", "DejaVu Sans", system-ui, sans-serif; line-height: 1.3; padding-top: 32px; padding-bottom: 20px; gap: 22px; }
+  html[lang="ar"] h1 { line-height: 1.45; }
+  html[lang="ar"] .title { line-height: 1.5; letter-spacing: 0; padding-bottom: .15em; }
+  html[lang="ar"] .now { padding-block: 20px; gap: 14px; }
+  html[lang="ar"] .tile { padding-block: 18px; }
+  html[lang="ar"] .search input { height: 1.9em; }
+  html[lang="ar"] .clock { white-space: nowrap; }
 </style>
 </head>
 <body class="ready">
@@ -134,11 +143,11 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
           own: "كمبيوتر {n}", fallbackName: "كمبيوتر Brick الخاص بك",
           now: "الآن", needs: "يحتاجك", last: "آخر مهمة",
           idleTitle: "جاهز لمهمته التالية", idleWhat: "اطلب من Brick في المحادثة أن يبدأ واحدة.",
-          workingWhat: "يعمل", since: "منذ", waitWhat: "اضغط «تولَّ التحكم» في الأسفل، أو أجب في المحادثة.",
+          workingWhat: "", since: "الوقت المنقضي", waitWhat: "اضغط «تولَّ التحكم» في الأسفل، أو أجب في المحادثة.",
           doneWhat: "انتهى. ملفاته في «ملفات صنعها».",
           files: "ملفات صنعها", filesSub: "تُحفظ لك بعد كل مهمة", comp: "هذا الكمبيوتر",
           spec: "{c} معالج · {m} جيجا ذاكرة · {d} جيجا تخزين", search: "ابحث في الويب",
-          foot: "أنت فقط من يمكنه مشاهدة هذه الشاشة. لا يكتب شيئًا من بياناتك." }
+          foot: "أنت وحدك من يمكنه مشاهدة هذه الشاشة. لا يكتب الـBrick أيًّا من بياناتك." }
   };
   var DEMO = {
     working: { state: "working", name: "Research Brick", title: "Blender live view", step: "Installing Blender 4.5 · step 2 of 6", since: Date.now()/1000 - 131, spec: { cpu: 2, memoryGb: 4, diskGb: 4 } },
@@ -161,7 +170,8 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
     $("state").textContent = w[state];
     $("label").textContent = state === "waiting" ? w.needs : state === "done" ? w.last : w.now;
     $("title").textContent = state === "ready" || !now.title ? w.idleTitle : clip(now.title, 120);
-    $("what").textContent = state === "working" ? w.workingWhat + " " + w.since : state === "waiting" ? w.waitWhat : state === "done" ? w.doneWhat : w.idleWhat;
+    // Arabic says "time passed", so it cannot be read as a start time; with no start time to count from it says only "working"
+    $("what").textContent = state === "working" ? (lang === "ar" && !now.since ? w.working : (w.workingWhat + " " + w.since).trim()) : state === "waiting" ? w.waitWhat : state === "done" ? w.doneWhat : w.idleWhat;
     $("step").textContent = (state === "working" || state === "waiting") && now.step ? clip(now.step, 140) : "";
     $("q").placeholder = w.search; $("filesT").textContent = w.files; $("filesS").textContent = w.filesSub; $("specT").textContent = w.comp;
     var s = now.spec || {};
@@ -174,7 +184,9 @@ export const HOME_PAGE = String.raw`<!DOCTYPE html>
     var el = $("clock");
     if (!tick.since) { el.textContent = ""; return; }
     var t = Math.max(0, Math.floor(Date.now() / 1000 - tick.since)), m = Math.floor(t / 60), sec = t % 60, h = Math.floor(m / 60);
-    el.textContent = (h ? h + ":" + String(m % 60).padStart(2, "0") : m) + ":" + String(sec).padStart(2, "0");
+    // In Arabic the parts carry their units (CLDR narrow: س hours, د minutes, ث seconds), so a length of time never looks like a time of day
+    el.textContent = document.documentElement.lang === "ar" ? (h ? h + " س " : "") + (m % 60) + " د " + sec + " ث"
+      : (h ? h + ":" + String(m % 60).padStart(2, "0") : m) + ":" + String(sec).padStart(2, "0");
   }
   setInterval(tick, 1000);
   // On the machine: read the status file Orbit writes, every 3 seconds. A missing or broken file keeps the page as it is (Ready).

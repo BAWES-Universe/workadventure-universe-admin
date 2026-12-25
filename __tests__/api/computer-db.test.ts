@@ -44,6 +44,7 @@ import { CONTROL_TIMING } from '@/lib/computer-control';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { pauseJob } from '@/lib/computer-job-controls';
 import { controlInternals } from '@/lib/computer';
+import { showOwnersScreens, untilScreenWritten } from '@/lib/computer-screen-home';
 import { setPowerTimingForTests } from '@/lib/computer-power';
 import { FILES_LIST_COMMAND } from '@/lib/computer-files';
 import {
@@ -455,6 +456,31 @@ run('a Brick’s computer, in a real database', () => {
       expect(provider.commands.filter((entry) => entry.command === 'universe-clean')).toHaveLength(1);
       const names = provider.calls.map((call) => call.name);
       expect(names.indexOf('exec')).toBeLessThan(names.indexOf('rest'));
+    });
+
+    it('writes the Home page again in the owner’s language once their game says it, on a computer that is awake', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' }, NOW);
+      if (!started.ok) throw new Error('did not start');
+      const seen = homeStatuses(provider).length;
+      await prisma.userPreference.create({ data: { userId: sara.id, key: 'language', value: 'ar-SA' } });
+      await showOwnersScreens(sara.id);
+      expect(await untilHomeStatus(provider, (status) => (status as { lang?: string }).lang === 'ar', seen)).toBe(true);
+    });
+
+    it('writes the Home page again in the owner’s language on an awake computer with no job', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' }, NOW);
+      if (!started.ok) throw new Error('did not start');
+      await finishJob(started.job.id, 'done', minutes(1));
+      await untilScreenWritten(sara.brickId);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { machine: 'working' } });
+      const seen = homeStatuses(provider).length;
+      await prisma.userPreference.create({ data: { userId: sara.id, key: 'language', value: 'ar-SA' } });
+      await showOwnersScreens(sara.id);
+      expect(await untilHomeStatus(provider, (status) => (status as { lang?: string }).lang === 'ar', seen)).toBe(true);
     });
 
     it('refreshes the Home page when a job ends while another job still holds the machine: it shows the one that holds it, not the one that ended', async () => {
