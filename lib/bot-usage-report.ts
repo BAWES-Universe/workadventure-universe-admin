@@ -32,6 +32,7 @@ type Group = {
   tokens: number;
   cost_micros: number | null;
   unpriced: number;
+  priced: number;
   first_at: Date;
   last_at: Date;
   last_reply_at: Date | null;
@@ -76,6 +77,9 @@ export async function botUsageReport(
   // A day of slack on the indexed column, then the exact local days
   const roughSince = new Date(now.getTime() - (USAGE_RANGES[range] + 1) * 24 * 60 * 60 * 1000);
 
+  // The rows this page is about: replies, and failed calls that a person's own key still paid for
+  const counted = Prisma.sql`("error" = false OR ("key_owner_id" IS NOT NULL AND ("tokens_used" > 0 OR coalesce("cost_micros", 0) > 0)))`;
+
   const [groups, anyUsage, hits, settings] = await Promise.all([
     prisma.$queryRaw<Group[]>(Prisma.sql`
       SELECT to_char(("timestamp" AT TIME ZONE 'UTC') AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') AS day,
@@ -86,7 +90,8 @@ export async function botUsageReport(
              coalesce(sum("tokens_used") FILTER (WHERE "error" = false OR "key_owner_id" IS NOT NULL), 0)::float8 AS tokens,
              sum("cost_micros") FILTER (WHERE "cost_basis" IN (${Prisma.join(PRICED)}))::float8 AS cost_micros,
              (count(*) FILTER (WHERE "error" = false AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join(PRICED)}))))::int AS unpriced,
-             min("timestamp") AS first_at, max("timestamp") AS last_at,
+             (count(*) FILTER (WHERE ${counted} AND "cost_basis" IN (${Prisma.join(PRICED)})))::int AS priced,
+             min("timestamp") FILTER (WHERE ${counted}) AS first_at, max("timestamp") FILTER (WHERE ${counted}) AS last_at,
              max("timestamp") FILTER (WHERE "error" = false) AS last_reply_at
         FROM "bots_ai_usage"
        WHERE "bot_id" = ${bot.id} AND "image_read" = false AND "timestamp" >= ${roughSince}
@@ -112,7 +117,7 @@ export async function botUsageReport(
   const guests = { ...emptySplit(), replies: 0 };
   const guestIds = new Set<string>();
   const people = new Map<string, Split & { replies: number; lastAt: Date }>();
-  const ranOn = new Map<string, { kind: 'own-key' | 'universe-ai'; providerId: string | null; replies: number; tokens: number; costMicros: number; unpricedReplies: number; firstAt: Date; lastAt: Date }>();
+  const ranOn = new Map<string, { kind: 'own-key' | 'universe-ai'; providerId: string | null; replies: number; tokens: number; costMicros: number; unpricedReplies: number; pricedCalls: number; firstAt: Date; lastAt: Date }>();
   let replies = 0;
   let tokens = 0;
 
@@ -143,12 +148,13 @@ export async function botUsageReport(
     const line = ranOn.get(key) ?? {
       kind: g.key_owner_id ? ('own-key' as const) : ('universe-ai' as const),
       providerId: g.key_owner_id ? g.provider_id : null,
-      replies: 0, tokens: 0, costMicros: 0, unpricedReplies: 0, firstAt: g.first_at, lastAt: g.last_at,
+      replies: 0, tokens: 0, costMicros: 0, unpricedReplies: 0, pricedCalls: 0, firstAt: g.first_at, lastAt: g.last_at,
     };
     line.replies += g.replies;
     line.tokens += g.tokens;
     line.costMicros += g.cost_micros ?? 0;
     line.unpricedReplies += g.unpriced;
+    line.pricedCalls += g.priced;
     if (g.first_at < line.firstAt) line.firstAt = g.first_at;
     if (g.last_at > line.lastAt) line.lastAt = g.last_at;
     ranOn.set(key, line);
@@ -204,7 +210,7 @@ export async function botUsageReport(
           replies: line.replies,
           tokens: line.tokens,
           // Only a personal key costs its owner anything; Universe AI is free to them. Null when nothing on it had a price.
-          costMicros: line.kind === 'own-key' && (line.replies > line.unpricedReplies || line.costMicros > 0) ? line.costMicros : null,
+          costMicros: line.kind === 'own-key' && line.pricedCalls > 0 ? line.costMicros : null,
           unpricedReplies: line.kind === 'own-key' ? line.unpricedReplies : 0,
           firstAt: line.firstAt.toISOString(),
           lastAt: line.lastAt.toISOString(),

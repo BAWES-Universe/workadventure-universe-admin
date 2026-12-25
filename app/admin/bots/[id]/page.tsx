@@ -102,6 +102,7 @@ interface UsageStats {
   totalCalls: number;
   totalTokens: number;
   totalCost: number;
+  estimateCost: number;
   oldEstimateCost: number;
   unknownCalls: number;
   totalDuration: number;
@@ -113,6 +114,7 @@ interface UsageStats {
     calls: number;
     tokens: number;
     cost: number;
+    estimateCost: number;
     oldEstimateCost: number;
     unknownCalls: number;
     duration: number;
@@ -747,6 +749,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
               <Figure value={stats.totalCalls} label="API calls" />
               <Figure value={stats.totalTokens} label="tokens" />
               <Figure value={formatUsd(stats.totalCost)} label="cost" />
+              {stats.estimateCost > 0 && <Figure value={formatUsd(stats.estimateCost)} label="estimate" />}
               {stats.oldEstimateCost > 0 && <Figure value={formatUsd(stats.oldEstimateCost)} label="old estimate" />}
               {stats.unknownCalls > 0 && <Figure value={stats.unknownCalls} label="calls with no price" />}
               <Figure value={formatDuration(stats.totalDuration)} label="duration" />
@@ -780,6 +783,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
                     aside={
                       <span className="grid justify-items-end">
                         <strong className="text-sm">{formatUsd(provider.cost)}</strong>
+                        {provider.estimateCost > 0 && <span className="text-xs text-muted-foreground">{formatUsd(provider.estimateCost)} estimate</span>}
                         {provider.oldEstimateCost > 0 && <span className="text-xs text-muted-foreground">{formatUsd(provider.oldEstimateCost)} old estimate</span>}
                         {provider.unknownCalls > 0 && <span className="text-xs text-muted-foreground">{count(provider.unknownCalls, 'call')} with no price</span>}
                       </span>

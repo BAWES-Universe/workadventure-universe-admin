@@ -63,10 +63,12 @@ export function readUsagePriceFacts(body: Record<string, unknown>): UsagePriceFa
   };
 }
 
-/** What a set of rows cost, kept in three parts so the old estimates and the new figures are never added together. */
+/** What a set of rows cost, kept in parts so that estimates are never added into real prices. */
 export interface CostTotals {
   /** Dollars from rows that have a real price (including real zeros). */
   cost: number;
+  /** Dollars from calls stopped before the provider said what they used (`estimated`), shown apart. */
+  estimateCost: number;
   /** Dollars from rows made before price facts existed. A flat-rate guess, shown apart. */
   oldEstimateCost: number;
   /** How many calls could not be priced. They add nothing to `cost`. */
@@ -74,7 +76,7 @@ export interface CostTotals {
 }
 
 export function emptyCostTotals(): CostTotals {
-  return { cost: 0, oldEstimateCost: 0, unknownCalls: 0 };
+  return { cost: 0, estimateCost: 0, oldEstimateCost: 0, unknownCalls: 0 };
 }
 
 interface CostRow {
@@ -87,7 +89,8 @@ interface CostRow {
 /** Adds one row in. Money is added as whole millionths so many tiny replies do not drift. */
 export function addCostRow(totals: CostTotals, row: CostRow): void {
   if (row.costMicros !== null && row.costMicros !== undefined) {
-    totals.cost = (Math.round(totals.cost * 1e6) + row.costMicros) / 1e6;
+    const part = row.costBasis === 'estimated' ? 'estimateCost' : 'cost';
+    totals[part] = (Math.round(totals[part] * 1e6) + row.costMicros) / 1e6;
   } else if (row.costBasis === 'unknown') {
     totals.unknownCalls += row.apiCalls;
   } else if (row.cost !== null && row.cost !== undefined) {

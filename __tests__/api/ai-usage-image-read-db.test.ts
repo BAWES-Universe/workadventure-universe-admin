@@ -203,6 +203,24 @@ run('a look Universe AI takes at an image, in a real database', () => {
     const unpriced = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
     expect(unpriced.hasUsage).toBe(true);
     expect(unpriced.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, tokens: 45, costMicros: null })]);
+    // A known price of nothing (their own computer) is nothing, never "not known"
+    await prisma.botsAiUsage.updateMany({ where: { botId: lina.brickId }, data: { costMicros: 0, costBasis: 'own_computer' } });
+    const free = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
+    expect(free.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, tokens: 45, costMicros: 0 })]);
     expect(after.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, costMicros: 90 })]);
+  });
+
+  it('dates what it ran on by the replies, never by a later failed Universe AI call', async () => {
+    const tala = await person('tala');
+    await report(tala, { costMicros: 100, costBasis: 'priced', inputTokens: 40, outputTokens: 5 });
+    await report(tala, { costMicros: 90, costBasis: 'priced', inputTokens: 40, outputTokens: 5, error: true });
+    await settle();
+    const [reply, failed] = await prisma.botsAiUsage.findMany({ where: { botId: tala.brickId }, orderBy: { id: 'asc' } });
+    // Both on the same day, an hour apart, ending just before now
+    const at = new Date(Date.now() - 2 * 60 * 60_000);
+    await prisma.botsAiUsage.update({ where: { id: reply.id }, data: { timestamp: at } });
+    await prisma.botsAiUsage.update({ where: { id: failed.id }, data: { timestamp: new Date(at.getTime() + 60 * 60_000) } });
+    const page = await botUsageReport({ id: tala.brickId, createdById: tala.id }, { range: '7d', timeZone: 'UTC' });
+    expect(page.ranOn).toEqual([expect.objectContaining({ kind: 'universe-ai', firstAt: at.toISOString(), lastAt: at.toISOString() })]);
   });
 });

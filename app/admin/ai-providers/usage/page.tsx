@@ -14,6 +14,8 @@ interface UsageStats {
   totalCalls: number;
   totalTokens: number;
   totalCost: number;
+  /** Dollars worked out for calls stopped before the provider said what they used, shown apart. */
+  estimateCost: number;
   /** Dollars from calls made before real prices were kept: a flat-rate guess, shown apart. */
   oldEstimateCost: number;
   /** Calls whose model has no known price; they add nothing to the cost. */
@@ -27,6 +29,7 @@ interface UsageStats {
     calls: number;
     tokens: number;
     cost: number;
+    estimateCost: number;
     oldEstimateCost: number;
     unknownCalls: number;
     duration: number;
@@ -38,6 +41,7 @@ interface UsageStats {
     calls: number;
     tokens: number;
     cost: number;
+    estimateCost: number;
     oldEstimateCost: number;
     unknownCalls: number;
     duration: number;
@@ -141,10 +145,11 @@ export default function AiUsagePage() {
     }
   }
 
-  /** The cost of a row as stat items: the price, then the old estimate and the unpriced calls when there are any. */
-  function costItems(row: { cost: number; oldEstimateCost: number; unknownCalls: number }) {
+  /** The cost of a row as stat items: the price, then the estimates and the unpriced calls when there are any. */
+  function costItems(row: { cost: number; estimateCost: number; oldEstimateCost: number; unknownCalls: number }) {
     return [
       formatUsd(row.cost),
+      row.estimateCost > 0 && `${formatUsd(row.estimateCost)} estimate`,
       row.oldEstimateCost > 0 && `${formatUsd(row.oldEstimateCost)} old estimate`,
       row.unknownCalls > 0 && `${count(row.unknownCalls, 'call')} with no price`,
     ];
@@ -166,6 +171,7 @@ export default function AiUsagePage() {
               <Figure value={formatNumber(stats.totalCalls)} label="calls" />
               <Figure value={formatNumber(stats.totalTokens)} label="tokens" />
               <Figure value={formatUsd(stats.totalCost)} label="cost" />
+              {stats.estimateCost > 0 && <Figure value={formatUsd(stats.estimateCost)} label="estimate" />}
               {stats.oldEstimateCost > 0 && <Figure value={formatUsd(stats.oldEstimateCost)} label="old estimate" />}
               {stats.unknownCalls > 0 && <Figure value={formatNumber(stats.unknownCalls)} label="calls with no price" />}
               <Figure value={formatDuration(stats.totalDuration)} label="duration" />
