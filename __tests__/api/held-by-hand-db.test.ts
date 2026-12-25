@@ -1,8 +1,8 @@
 /**
- * Pause now, for each paid capability on its own (Instant Apps, Apps, computers), against a real database with a FAKE adapter and the
- * PRETEND computer provider. A paused one refuses NEW work (kindly, before anything is counted or sent) and keeps what is made; work
- * going finishes; only a super admin pauses and resumes. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY
- * database.
+ * What was stopped by hand before the Pause buttons were removed (Instant Apps, Apps, computers), against a real database with a
+ * FAKE adapter and the PRETEND computer provider. It stays stopped (new work refused kindly, before anything is counted or sent),
+ * nothing can stop anything any more, and only a super admin starts it again from the Status page. Runs only with ROLES_DB_TEST=yes
+ * and a DATABASE_URL to a migrated THROWAWAY database.
  */
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
@@ -19,7 +19,7 @@ import { POST as connectReadyMadeApp } from '@/app/api/me/apps/ready-made/route'
 import { POST as useApp } from '@/app/api/ready-made/use/route';
 import { POST as linkApp } from '@/app/api/ready-made/link/route';
 import { POST as askUseCheck } from '@/app/api/bots/[id]/mcp-servers/[serverId]/use/route';
-import { GET as pauseGet, POST as pausePost } from '@/app/api/admin/capability-pause/route';
+import { GET as stopsGet, POST as stopsPost } from '@/app/api/admin/stops/route';
 import { grantToBrick } from '@/lib/app-connections';
 import { saveMeterSettings } from '@/lib/meter';
 import { createBrick } from '@/lib/brick-create';
@@ -60,9 +60,15 @@ const fake = () =>
 
 const asBoss = () => (mockUser.current = { id: boss, email: 'boss@example.test' });
 const asSara = () => (mockUser.current = { id: sara, email: `sara-${tag}@example.test` });
-const command = (capability: string, action: string) => pausePost(request('/api/admin/capability-pause', { method: 'POST', body: { capability, action } }));
+/** The rows as the Pause buttons left them: there is no way to make one any more. */
+async function command(capability: 'instant' | 'apps' | 'computers', action: 'pause' | 'resume') {
+  if (action === 'resume') return stopsPost(request('/api/admin/stops', { method: 'POST', body: { key: capability, action: 'start-again' } }));
+  const at = new Date().toISOString();
+  const [key, value] = capability === 'instant' ? ['instant-state', { paused: true, reason: 'manual', at }] : [capability === 'apps' ? 'apps-pause' : 'computer-pause', { paused: true, at }];
+  await prisma.appSetting.upsert({ where: { key: key as string }, create: { key: key as string, value }, update: { value } });
+}
 
-run('pausing each capability on its own, in a real database', () => {
+run('what was stopped by hand stays stopped until it is started again, in a real database', () => {
   beforeAll(async () => {
     process.env.BOT_SERVICE_TOKEN = SERVICE_TOKEN;
     process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
@@ -96,51 +102,44 @@ run('pausing each capability on its own, in a real database', () => {
     await prisma.$disconnect();
   });
 
-  describe('the command', () => {
-    it('is for super admins only: nobody else can pause, resume or read it, and nothing changes', async () => {
+  describe('the Status page', () => {
+    const stops = async () => ((await (await stopsGet(request('/api/admin/stops'))).json()).stops as { key: string; action: string | null; title: string; jobsWaiting?: number }[]);
+
+    it('is for super admins only: nobody else can read it or start anything, and nothing changes', async () => {
+      await command('apps', 'pause');
       for (const user of [null, { id: sara, email: `sara-${tag}@example.test` }, { id: sara, email: null }]) {
         mockUser.current = user;
-        expect((await command('apps', 'pause')).status).toBe(403);
-        expect((await command('computers', 'resume')).status).toBe(403);
-        expect((await pauseGet(request('/api/admin/capability-pause'))).status).toBe(403);
+        expect((await command('apps', 'resume'))!.status).toBe(403);
+        expect((await stopsGet(request('/api/admin/stops'))).status).toBe(403);
       }
-      expect((await getCapabilityPause('apps')).paused).toBe(false);
+      expect((await getCapabilityPause('apps')).paused).toBe(true);
     });
 
-    it('refuses anything it was not told clearly, and changes nothing', async () => {
+    it('has no way to stop anything, and refuses what it was not told clearly', async () => {
       asBoss();
-      expect((await command('everything', 'pause')).status).toBe(400);
-      expect((await command('apps', 'stop')).status).toBe(400);
-      expect((await pausePost(request('/api/admin/capability-pause', { method: 'POST', body: {} }))).status).toBe(400);
-      expect((await getCapabilityPause('apps')).paused).toBe(false);
+      for (const body of [{}, { key: 'apps', action: 'pause' }, { key: 'everything', action: 'start-again' }]) {
+        expect((await stopsPost(request('/api/admin/stops', { method: 'POST', body }))).status).toBe(400);
+      }
+      // Nothing on the page ends a job
+      expect((await stopsPost(request('/api/admin/stops', { method: 'POST', body: { key: 'computers', action: 'end-jobs' } }))).status).toBe(400);
+      expect(await isWindingDown()).toBe(false);
     });
 
-    it('pauses and resumes each one on its own, at once, and says where each stands', async () => {
+    it('lists each one stopped by hand with a button to start it again, and starting one leaves the others', async () => {
       asBoss();
-      const stands = async () => Object.fromEntries(((await (await pauseGet(request('/api/admin/capability-pause'))).json()).capabilities as { key: string; paused: boolean }[]).map((row) => [row.key, row.paused]));
-      expect(await stands()).toEqual({ instant: false, apps: false, computers: false });
-      expect((await command('apps', 'pause')).status).toBe(200);
-      expect(await stands()).toEqual({ instant: false, apps: true, computers: false });
+      expect(await stops()).toEqual([]);
+      await command('apps', 'pause');
       await command('computers', 'pause');
       await command('instant', 'pause');
-      expect(await stands()).toEqual({ instant: true, apps: true, computers: true });
-      await command('apps', 'resume');
-      expect(await stands()).toEqual({ instant: true, apps: false, computers: true });
+      expect((await stops()).map((stop) => [stop.key, stop.action])).toEqual([['instant', 'start-again'], ['apps', 'start-again'], ['computers', 'start-again']]);
+      expect((await command('apps', 'resume'))!.status).toBe(200);
+      expect((await stops()).map((stop) => stop.key)).toEqual(['instant', 'computers']);
       await command('instant', 'resume');
       await command('computers', 'resume');
-      expect(await stands()).toEqual({ instant: false, apps: false, computers: false });
+      expect(await stops()).toEqual([]);
       // Asked twice it is the same
       await command('apps', 'resume');
-      expect(await stands()).toEqual({ instant: false, apps: false, computers: false });
-    });
-
-    it('says in words when Instant paused itself, and one resume answers both', async () => {
-      await pauseInstant('failure_rate');
-      asBoss();
-      const row = ((await (await pauseGet(request('/api/admin/capability-pause'))).json()).capabilities as { key: string; paused: boolean; reason: string; words: string }[]).find((one) => one.key === 'instant');
-      expect(row).toMatchObject({ paused: true, reason: 'failure_rate', words: 'Paused by itself: too many runs failed' });
-      await command('instant', 'resume');
-      expect((await getInstantPause()).paused).toBe(false);
+      expect(await stops()).toEqual([]);
     });
   });
 
@@ -304,8 +303,8 @@ run('pausing each capability on its own, in a real database', () => {
     it('stands closed while the deeper wind-down is on, and one resume lifts both', async () => {
       await startWindDown('boss@example.test', NOW);
       asBoss();
-      const row = ((await (await pauseGet(request('/api/admin/capability-pause'))).json()).capabilities as { key: string; paused: boolean; reason: string }[]).find((one) => one.key === 'computers');
-      expect(row).toMatchObject({ paused: true, reason: 'wind_down' });
+      const row = ((await (await stopsGet(request('/api/admin/stops'))).json()).stops as { key: string; action: string }[]).find((one) => one.key === 'computers');
+      expect(row).toMatchObject({ action: 'start-again' });
       await command('computers', 'resume');
       expect(await isWindingDown()).toBe(false);
       expect((await giveComputer(saraBrick, sara)).ok).toBe(true);
@@ -322,7 +321,7 @@ run('pausing each capability on its own, in a real database', () => {
   });
 
   describe('Instant Apps', () => {
-    it('is paused by the team in the very row it pauses itself in, so every run reads it first and one resume answers both', async () => {
+    it('stays stopped: no fault takes it over, and it never comes back by itself', async () => {
       asBoss();
       await command('instant', 'pause');
       expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'manual' });

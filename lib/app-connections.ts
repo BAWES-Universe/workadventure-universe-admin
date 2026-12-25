@@ -24,6 +24,7 @@ import { GITHUB_ROW_KEY, GITHUB_SOURCE, revokeGitHub } from '@/lib/github/connec
 import { logoPath } from '@/lib/provider-apps/directory';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
+import { noteStopped } from '@/lib/stops/noticed';
 import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
 
 /**
@@ -143,7 +144,10 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   const connection = row.connection;
   if (!connection) return refuse('gone');
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
-  if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+  if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) {
+    if (connection.ownerId) await noteStopped('apps', connection.ownerId);
+    return refuse('paused');
+  }
 
   // A room bot: through a lend of a person's app, or through its universe's own app
   if (row.bot.roomId !== null) {

@@ -3,10 +3,14 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import type { InstantAdapter, InstantCall, InstantLog, ReadyMadeAdapter } from '@/lib/app-adapter/types';
+import { heldInstantTools, holdInstantTool } from '@/lib/instant/held';
 import { reportInstantRunIn } from '@/lib/instant/report';
 import { monthOf } from '@/lib/meter-values';
 import { brickHasApp } from '@/lib/instant/asker';
 import { getInstantFunds, type InstantFunds } from '@/lib/instant/funds';
+import { instantPauseNow } from '@/lib/instant/recover';
+import { noteStopped } from '@/lib/stops/noticed';
+import { toolSchemas } from '@/lib/instant/schema-cache';
 import { getInstantLimits, getInstantPause, pauseInstant } from '@/lib/instant/state';
 import {
   INSTANT_PROVIDER,
@@ -144,13 +148,21 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
   if (!instant) return refuse('not_set');
   const limits = await getInstantLimits();
   if (missingInstantLimits(limits).length > 0) return refuse('not_set');
-  if ((await getInstantPause()).paused) return refuse('paused');
+  if ((await instantPauseNow(now, adapter)).paused) {
+    await noteStopped('instant', input.personId);
+    return refuse('paused');
+  }
 
   const admitted = admitInstantTool(input.tool, input.arguments);
   if (!admitted.ok) return refuse(admitted.reason);
   // Research Apps are on for every Brick's owner by default; one whose own App of the same service is on for this Brick uses that instead
   if (!(await brickHasApp(input.botId, admitted.toolkit))) return refuse('not_offered');
   if (admitted.topMicros > (limits.maxRunMicros ?? 0)) return refuse('too_costly');
+  // A tool that cost more than we charge for it is held until our price covers it
+  if ((await heldInstantTools(now))[input.tool]) {
+    await noteStopped('instant-price', input.personId);
+    return refuse('price_held');
+  }
 
   // A rule the owner said in chat that says no is final, and nothing is held or sent
   try {
@@ -208,6 +220,7 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
           toolkit: admitted.toolkit,
           argsHash: fingerprint,
           priceVersion: admitted.priceVersion,
+          units: admitted.units,
           topMicros: BigInt(admitted.topMicros),
           holdMicros: BigInt(holdMicros),
           markupBps: limits.markupBps ?? 0,
@@ -407,6 +420,8 @@ async function finishCall(runId: string, call: InstantCall, ctx: Ctx): Promise<I
       case 'rejected': {
         // Refused before anything ran: nothing is charged to anyone
         const reason = reasonOfRejection(call.code, call.status);
+        // It may be gone or changed: read live before it is offered again
+        toolSchemas.delete(run.toolSlug);
         // The run says it failed first: the event is written from the run as it now stands
         await tx.instantRun.update({ where: { id: run.id }, data: { state: 'failed', reason, finishedAt: ctx.now, detail: { status: call.status, code: call.code } } });
         // Nothing ran, so there is no call fee either: it is settled at nothing owed
@@ -570,8 +585,11 @@ async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: nu
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT instant_meter_event`;
     console.error('[Instant] Could not write the meter event:', error instanceof Error ? error.message : 'unknown');
   }
-  // An old cost over the top price says nothing about today's prices, so it never pauses Instant now
-  if (!isLetGoForAge(run.detail) && owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx);
+  // An old cost over the top price says nothing about today's prices, so it never stops Instant now
+  if (!isLetGoForAge(run.detail) && owed > asNumber(run.topMicros)) {
+    await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
+    await holdInstantTool(tx, run, owed, now);
+  }
 }
 
 /** A measured `micros` is Composio's charge for the tool (`instant_charge`), billed apart from the call fee; an estimate is the top price, fee included. */
@@ -770,7 +788,10 @@ export async function applyLateEvidence(run: Row, line: InstantLog, tx: Prisma.T
   if (verified !== null) await reportInstantRunIn(tx, run.id, now, { insertIsBestEffort: true });
   // A figure found late that is above the top price means the table is too low, as for one found on time: Instant stops (the person's side is not touched)
   // Not for a run that was let go for its age: an old cost says nothing about today's prices
-  if (owed !== null && owed > asNumber(run.topMicros) && !isLetGoForAge(detail)) await pauseInstant('price_over_top', null, tx);
+  if (owed !== null && owed > asNumber(run.topMicros) && !isLetGoForAge(detail)) {
+    await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
+    await holdInstantTool(tx, run, owed, now);
+  }
 }
 
 /**

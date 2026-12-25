@@ -16,7 +16,8 @@ import { setAdapterForTests, type InstantAdapter, type InstantCall, type Instant
 import { applyLateEvidence, evaluatePause, exposureIn, giveBack, instantRunKey, reconcileRun, runInstant, setInstantHooks } from '@/lib/instant/executor';
 import { setInstantFunds, shutFunds, type InstantFunds } from '@/lib/instant/funds';
 import { getInstantPause, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
-import { checkPriceDrift, forgetDriftClock, sweepInstant } from '@/lib/instant/sweep';
+import { checkPriceDrift } from '@/lib/instant/drift';
+import { forgetDriftClock, sweepInstant } from '@/lib/instant/sweep';
 import { customerAmountOf, instantReportingGaps, instantRunsUnsettled, reportInstantRun, repairInstantReporting } from '@/lib/instant/report';
 import { denyInstantOnSessions } from '@/lib/instant/sessions';
 import { admitInstantTool, instantCallFeeMicros } from '@/lib/instant/values';
@@ -146,7 +147,7 @@ run('the bounded Instant executor, in a real database', () => {
     setInstantFunds(undefined);
     forgetDriftClock();
     await resumeInstant(sara);
-    await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-reporting-cursor'] } } });
+    await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-held-tools', 'instant-reporting-cursor'] } } });
   });
   afterEach(async () => {
     setAdapterForTests(undefined);
@@ -160,7 +161,7 @@ run('the bounded Instant executor, in a real database', () => {
   afterAll(async () => {
     if (envBefore.service === undefined) delete process.env.BOT_SERVICE_TOKEN;
     else process.env.BOT_SERVICE_TOKEN = envBefore.service;
-    await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state', 'instant-reporting-cursor'] } } });
+    await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state', 'instant-held-tools', 'instant-reporting-cursor'] } } });
     await prisma.bot.deleteMany({ where: { id: { in: [brick, omarBrick] } } });
     await prisma.user.deleteMany({ where: { id: { in: [sara, omar] } } });
     await prisma.$disconnect();
@@ -262,7 +263,7 @@ run('the bounded Instant executor, in a real database', () => {
     it('does not run while paused', async () => {
       await setLimits();
       const { pauseInstant } = await import('@/lib/instant/state');
-      await pauseInstant('manual', sara);
+      await pauseInstant('failure_rate', sara);
       const p = fakeProvider();
       expect(await runInstant(ask(), { adapter: p.adapter, funds: fakeFunds(1_000_000).funds })).toMatchObject({ reason: 'paused' });
       expect(p.instant.run).not.toHaveBeenCalled();
@@ -656,6 +657,9 @@ run('the bounded Instant executor, in a real database', () => {
       expect(await runInstant(ask({ callId: over }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'done', chargedMicros: TOP });
       expect(Number((await runOf(await runIdOf(over))).providerMicros)).toBe(TOP + 1);
       expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
+      // Back on, that tool alone stays held until our price covers what it cost
+      await resumeInstant(sara);
+      expect(await runInstant(ask(), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'price_held' });
     });
   });
 
@@ -1380,7 +1384,7 @@ run('the bounded Instant executor, in a real database', () => {
         expect((await readyToUse()).body.apps?.map((app) => app.key)).toEqual(['exa']);
         // Paused (the real pause, the Apps still served): nothing is ready to use, and it comes back on resume
         const { pauseInstant } = await import('@/lib/instant/state');
-        await pauseInstant('manual', sara);
+        await pauseInstant('failure_rate', sara);
         try {
           expect((await readyToUse()).status).toBe(404);
         } finally {
@@ -1896,7 +1900,7 @@ run('the bounded Instant executor, in a real database', () => {
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
       const { pauseInstant } = await import('@/lib/instant/state');
-      setInstantHooks({ beforeRun: async () => { await pauseInstant('manual', sara); return null; } });
+      setInstantHooks({ beforeRun: async () => { await pauseInstant('failure_rate', sara); return null; } });
       const key = callId();
       expect(await runInstant(ask({ callId: key }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'paused' });
       expect(f.funds.reserve).not.toHaveBeenCalled();
@@ -1916,7 +1920,7 @@ run('the bounded Instant executor, in a real database', () => {
         setInstantHooks({
           beforeRun: async () => {
             await prisma.instantRun.create({ data: { runKey: instantRunKey(brick, key), botId: brick, personId: owner, toolSlug: 'EXA_SEARCH', toolkit: 'exa', argsHash: `h-${randomUUID().slice(0, 6)}`, priceVersion: 'v', topMicros: BigInt(TOP), holdMicros: BigInt(TOP), state: 'succeeded', customerState: 'charged', customerMicros: BigInt(7_000), providerState: 'settled', providerMicros: BigInt(7_000), providerUserId: `u-${randomUUID().slice(0, 6)}`, finishedAt: new Date() } as never });
-            await pauseInstant('manual', sara);
+            await pauseInstant('failure_rate', sara);
             return null;
           },
         });

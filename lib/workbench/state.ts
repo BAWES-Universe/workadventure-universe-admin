@@ -1,5 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { getInstantLimits } from '@/lib/instant/state';
+import { readInstantLimits, type InstantLimits } from '@/lib/instant/values';
 import { readCodeJobLimits, type CodeJobLimits } from '@/lib/workbench/values';
 
 /**
@@ -77,7 +79,8 @@ export async function pauseCodeJobs(reason: string, userId: string | null = null
     // A read that fails fails the pause (the caller sees it and tries again): an unreadable pause is not "already paused", so nothing is skipped and nothing is reported as written
     const current = await readCodeJobPause(tx);
     if (current.paused) return current;
-    const state = { paused: true, reason, at: new Date().toISOString() };
+    const at = new Date();
+    const state = { paused: true, reason, at: at.toISOString(), ...(reason === 'manual' ? {} : await nextStrike(tx, at)) };
     const value = state as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     console.error(`[CodeJob] Paused: ${reason}`);
@@ -85,12 +88,61 @@ export async function pauseCodeJobs(reason: string, userId: string | null = null
   });
 }
 
-/** A super admin turns code jobs back on after looking at why they stopped. */
-export async function resumeCodeJobs(userId: string): Promise<CodeJobPause> {
+interface Strikes {
+  strikes?: number;
+  struckAt?: string;
+}
+
+async function savedStrikes(db: SettingsDb): Promise<Strikes> {
+  const row = await db.appSetting.findUnique({ where: { key: STATE_KEY } });
+  const value = isRecord(row?.value) ? row.value : {};
+  return typeof value.strikes === 'number' && typeof value.struckAt === 'string' ? { strikes: value.strikes, struckAt: value.struckAt } : {};
+}
+
+async function nextStrike(db: SettingsDb, at: Date): Promise<Strikes> {
+  const before = await savedStrikes(db);
+  const forgotten = readInstantLimits((await db.appSetting.findUnique({ where: { key: 'instant-limits' } }))?.value).forgetStopsMinutes * 60_000;
+  const recent = !!before.struckAt && at.getTime() - Date.parse(before.struckAt) < forgotten;
+  return { strikes: (recent ? (before.strikes ?? 0) : 0) + 1, struckAt: at.toISOString() };
+}
+
+/** Turns code jobs back on: a super admin asking, or (with `only`) the stop that was waited out. */
+export async function resumeCodeJobs(userId: string | null, only?: CodeJobPause): Promise<CodeJobPause> {
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${STATE_LOCK}))`;
-    const value = { paused: false } as Prisma.InputJsonValue;
+    if (only) {
+      const current = await readCodeJobPause(tx);
+      if (!current.paused || current.at !== only.at || current.reason !== only.reason) return current;
+    }
+    const value = { paused: false, resumedAt: new Date().toISOString(), ...(await savedStrikes(tx)) } as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     return { paused: false, reason: null, at: null };
   });
+}
+
+/** When code jobs that stopped themselves are next tried: one window after the stop, doubled for each stop in a row, up to the longest wait. */
+export async function codeJobRetryAt(pause: CodeJobPause, waits: Pick<InstantLimits, 'pauseWindowMinutes' | 'longestWaitMinutes'>, db: SettingsDb = prisma): Promise<string | null> {
+  const at = pause.paused && pause.reason !== 'manual' && pause.at ? Date.parse(pause.at) : NaN;
+  if (Number.isNaN(at)) return null;
+  const { strikes } = await savedStrikes(db);
+  const window = waits.pauseWindowMinutes;
+  const wait = Math.min(window * 2 ** Math.max(0, (strikes ?? 1) - 1), Math.max(window, waits.longestWaitMinutes));
+  return new Date(at + wait * 60_000).toISOString();
+}
+
+/**
+ * Whether code jobs are stopped, asked by everything about to start one. A stop they made themselves lifts once its wait is over;
+ * the next job is the check, and the same fault stops them again for twice as long. One made by hand stays until it is lifted.
+ */
+export async function codeJobPauseNow(now: Date = new Date(), seen?: CodeJobPause): Promise<CodeJobPause> {
+  const pause = seen ?? (await getCodeJobPause());
+  if (!pause.paused || pause.reason === 'manual' || pause.reason === 'unreadable') return pause;
+  try {
+    const due = await codeJobRetryAt(pause, await getInstantLimits());
+    if (!due || now.getTime() < Date.parse(due)) return pause;
+    return await resumeCodeJobs(null, pause);
+  } catch (error) {
+    console.error('[CodeJob] Could not try to come back:', error instanceof Error ? error.message : 'unknown');
+    return pause;
+  }
 }

@@ -46,6 +46,7 @@ import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
 import { computersArePaused } from '@/lib/capability-pause';
+import { noteStopped as noteWhoMetStop } from '@/lib/stops/noticed';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
 import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles } from '@/lib/computer-file-cards';
 import { cleanEndNote } from '@/lib/computer-report';
@@ -1438,7 +1439,10 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   if (!routed.ok) return { done: { ok: false, reason: 'cheaper_route', app: routed.app } };
   // The team paused computers: no new job starts (one already going finishes, and a job already in line waits with its work saved).
   // A retry of a run that already has its job was answered above, so a pause never hides the job a run already made
-  if (await computersArePaused()) return { done: { ok: false, reason: 'paused' } };
+  if (await computersArePaused()) {
+    await noteWhoMetStop('computers', input.personId);
+    return { done: { ok: false, reason: 'paused' } };
+  }
   // The job this run (or this key) made while the file was looked at again: a start that is only a second delivery of it is answered by that job, never by a refusal (its insert would have met the unique run or key)
   const jobMadeMeanwhile = async (): Promise<Started | null> => {
     if (input.runId) {
@@ -4119,6 +4123,12 @@ async function windDownFlag(db: Pick<typeof prisma, 'appSetting'> = prisma): Pro
   const row = await db.appSetting.findUnique({ where: { key: WIND_DOWN_KEY } });
   const value = (row?.value && typeof row.value === 'object' ? row.value : {}) as { on?: unknown; since?: unknown; by?: unknown };
   return { on: value.on === true, since: typeof value.since === 'string' ? value.since : null, by: typeof value.by === 'string' ? value.by : null };
+}
+
+/** When the wind-down that is on was started; null when none is on. */
+export async function windingDownSince(): Promise<string | null> {
+  const flag = await windDownFlag();
+  return flag.on ? flag.since : null;
 }
 
 /** True while the team's wind-down is on: no computer takes new work, and none is given. */

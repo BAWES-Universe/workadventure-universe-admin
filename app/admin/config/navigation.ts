@@ -1,4 +1,5 @@
 import {
+  Activity,
   Orbit,
   Telescope,
   Earth,
@@ -70,6 +71,7 @@ export const NAV_ITEMS: NavItem[] = [
   // What Bricks hit, counted across every Brick (mock "Brick reports inbox")
   { href: '/admin/brick-reports', label: 'Brick reports', icon: Inbox, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/discover/cases', label: 'Pages on Discover', icon: Inbox, requiresSuperAdmin: true, group: 'admin' },
+  { href: '/admin/status', label: 'Status', icon: Activity, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/ai-providers', label: 'Universe AI', icon: Sparkles, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/people', label: 'People', icon: UsersRound, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/limits', label: 'Limits', icon: Gauge, requiresSuperAdmin: true, group: 'admin' },

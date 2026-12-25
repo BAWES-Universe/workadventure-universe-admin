@@ -1,14 +1,14 @@
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
+import { checkPriceDrift, type DriftReport } from '@/lib/instant/drift';
+import { instantPauseNow } from '@/lib/instant/recover';
 import { evaluatePause, lateRunsDueWhere, reconcileRun, sweepGoodwill, type GoodwillSweep } from '@/lib/instant/executor';
 import { getInstantFunds, type InstantFunds } from '@/lib/instant/funds';
 import { denyInstantOnSessions, type SessionSweep } from '@/lib/instant/sessions';
-import { pauseInstant } from '@/lib/instant/state';
 import { repairInstantReporting, type ReportingRepair } from '@/lib/instant/report';
 import { settleCheckingReceipts } from '@/lib/task-receipts';
 import { sweepPageOrders, type OrderSweep } from '@/lib/app-direct/pay';
-import { instantListedPrices, usdToMicros } from '@/lib/instant/values';
 
 /**
  * The bot server asks for this now and then (like the computer sweep). It looks unfinished runs up by their own id and settles what
@@ -19,49 +19,6 @@ import { instantListedPrices, usdToMicros } from '@/lib/instant/values';
 const BATCH = 50;
 const DRIFT_EVERY_MS = 6 * 60 * 60 * 1000;
 let lastDriftAt = 0;
-
-export interface DriftReport {
-  checkedAt: string;
-  /** The live price words differ from the words the table was read against, and the live figure is higher: Instant was paused. */
-  up: string[];
-  /** The words differ, but the figure does not read higher (or cannot be read): for a person to look at. */
-  changed: string[];
-  /** Composio no longer lists the tool or no longer serves it as Instant: runs of it will be refused by Composio. */
-  gone: string[];
-  /** Composio could not be asked about these this time. */
-  unreachable: string[];
-}
-
-/** The first dollar figure in Composio's price words, in micros (exact), or null. "$0.007 per search" is 7,000. */
-function firstDollars(words: string): number | null {
-  const match = /\$(\d+(?:\.\d+)?)/.exec(words);
-  return match ? usdToMicros(match[1]) : null;
-}
-
-export async function checkPriceDrift(adapter: ReadyMadeAdapter | null = getAdapter(), pause: (reason: string) => Promise<unknown> = pauseInstant): Promise<DriftReport> {
-  const report: DriftReport = { checkedAt: new Date().toISOString(), up: [], changed: [], gone: [], unreachable: [] };
-  const instant = adapter?.instant;
-  if (!instant) return report;
-  for (const row of instantListedPrices()) {
-    try {
-      const live = await instant.tool(row.tool);
-      if (!live || !live.instantSupported) {
-        report.gone.push(row.tool);
-        continue;
-      }
-      if (live.priceWords === row.listed) continue;
-      // Words we cannot read a figure from count as higher: a price we cannot read is not a price we can hold a run to
-      const figure = live.priceWords ? firstDollars(live.priceWords) : null;
-      if (figure === null || figure > row.unitMicros) report.up.push(row.tool);
-      else report.changed.push(row.tool);
-    } catch (error) {
-      report.unreachable.push(row.tool);
-      console.error('[Instant] Could not read a tool price:', error instanceof Error ? error.message : 'unknown');
-    }
-  }
-  if (report.up.length > 0) await pause('price_drift');
-  return report;
-}
 
 export interface SweepResult {
   looked: number;
@@ -82,6 +39,8 @@ export async function sweepInstant(deps: { funds?: InstantFunds; adapter?: Ready
   const funds = deps.funds ?? getInstantFunds();
   const adapter = deps.adapter === undefined ? getAdapter() : deps.adapter;
   const now = deps.now ?? new Date();
+  // A stop whose wait is over is tried again here as well as on the next ask. First, so a fault this very pass finds is never lifted by it
+  await instantPauseNow(now, adapter).catch((error) => console.error('[Instant] Could not try to come back:', error instanceof Error ? error.message : 'unknown'));
   const open = await prisma.instantRun.findMany({
     where: {
       OR: [
