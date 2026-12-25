@@ -30,6 +30,25 @@ describe('the name a sign-in gives itself', () => {
     expect(found).toMatchObject({ tokenUrl: 'https://acme.com/token', issuer: null });
   });
 
+  it.each([
+    ['its page for sign-ins', 'https://id.parent.example/.well-known/oauth-authorization-server/tenant'],
+    ['its OpenID page', 'https://id.parent.example/tenant/.well-known/openid-configuration'],
+  ])('of a third site is kept when %s names the same token address', async (_what, page) => {
+    const issuer = 'https://id.parent.example/tenant';
+    const own = at({ issuer });
+    const found = await findSignIn('https://mcp.acme.com/mcp', async (url, init) => (url === page ? json({ issuer, token_endpoint: 'https://acme.com/token' }) : own(url, init)));
+    expect(found?.issuer).toBe(issuer);
+  });
+
+  it.each([
+    ['names another token address', { issuer: 'https://accounts.third.example', token_endpoint: 'https://accounts.third.example/token' }],
+    ['calls itself something else', { issuer: 'https://someone.else.example', token_endpoint: 'https://acme.com/token' }],
+  ])('of a third site is not kept when its page %s', async (_what, said) => {
+    const own = at({ issuer: 'https://accounts.third.example' });
+    const found = await findSignIn('https://mcp.acme.com/mcp', async (url, init) => (url.startsWith('https://accounts.third.example/.well-known/') ? json(said) : own(url, init)));
+    expect(found?.issuer).toBeNull();
+  });
+
   it('missing: nothing is kept', async () => {
     expect((await find({}))?.issuer).toBeNull();
   });
@@ -68,6 +87,10 @@ describe('the same site', () => {
     ['https://www.dropbox.com', 'https://api.dropboxapi.com/oauth2/token', true],
     ['https://accounts.google.com', 'https://bucket.storage.googleapis.com/token', false],
     ['https://accounts.google.com', 'https://script.google.com/macros/s/x/exec', false],
+    ['https://accounts.google.com', 'https://www.googleapis.com/oauth2/v4/token', true],
+    ['https://accounts.google.com', 'https://www.googleapis.com/upload/drive/v3/files', false],
+    ['https://accounts.google.com', 'https://www.googleapis.com/oauth2/../upload/drive/v3/files', false],
+    ['https://www.dropbox.com', 'https://api.dropboxapi.com/2/files/create_folder_v2', false],
   ])('%s and %s: %s', (a, b, same) => {
     expect(sameSite(a, b)).toBe(same);
   });

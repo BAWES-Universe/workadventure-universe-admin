@@ -1,16 +1,18 @@
 import { getDomain } from 'tldts';
 
 /**
- * Token and sign-in addresses a company keeps on a second domain of its own, listed one by one: the rest of those domains can be rented
- * by anyone. And the one address on a company's domain that runs anyone's code.
+ * Sign-in addresses a company keeps on a second domain of its own, listed by host and the start of the path: the rest of those domains
+ * and hosts takes other people's content.
  */
-const HOSTS: Record<string, string> = {
-  'oauth2.googleapis.com': 'google.com',
-  'www.googleapis.com': 'google.com',
-  'api.dropboxapi.com': 'dropbox.com',
-  'open.tiktokapis.com': 'tiktok.com',
-  'script.google.com': 'script.google.com',
-};
+const SECOND_DOMAINS: ReadonlyArray<{ host: string; path: string; site: string }> = [
+  { host: 'oauth2.googleapis.com', path: '/', site: 'google.com' },
+  { host: 'www.googleapis.com', path: '/oauth2/', site: 'google.com' },
+  { host: 'api.dropboxapi.com', path: '/oauth2/', site: 'dropbox.com' },
+  { host: 'open.tiktokapis.com', path: '/v2/oauth/', site: 'tiktok.com' },
+];
+
+/** The one host on a company's domain that runs anyone's code: a site of its own. */
+const OWN_SITE = new Set(['script.google.com']);
 
 /**
  * The site an address belongs to: the name someone registered ("acme.com" for auth.acme.com), with hosts that rent names to anyone
@@ -18,9 +20,11 @@ const HOSTS: Record<string, string> = {
  */
 function siteOf(address: string): string | null {
   try {
-    const { hostname } = new URL(address);
+    const { hostname, pathname } = new URL(address);
     const host = hostname.toLowerCase();
-    return HOSTS[host] ?? getDomain(host, { allowPrivateDomains: true }) ?? (host || null);
+    if (OWN_SITE.has(host)) return host;
+    const second = SECOND_DOMAINS.find((one) => one.host === host && pathname.startsWith(one.path));
+    return second?.site ?? getDomain(host, { allowPrivateDomains: true }) ?? (host || null);
   } catch {
     return null;
   }
