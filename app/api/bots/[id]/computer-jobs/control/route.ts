@@ -102,8 +102,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       }
       case 'note': {
         const ref = body.files?.[0]?.ref;
-        const number = ref === undefined ? undefined : numberOfRef(ref);
-        if (number === null) return answer({ ok: false, reason: 'file_gone' });
+        // A name that is no file's number is looked up as number 0, which no file has: refused as gone, and kept under the command like any refusal
+        const number = ref === undefined ? undefined : (numberOfRef(ref) ?? 0);
         const noted = await addJobNote(id, ownerId, body.jobId, body.text, new Date(), control, number);
         return noted.ok ? NextResponse.json({ ok: true, view: noted.view, note: noted.note }) : answer({ ok: false, reason: noted.reason });
       }

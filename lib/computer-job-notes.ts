@@ -51,6 +51,7 @@ type Decided =
   | { kind: 'over' }
   | { kind: 'ending' }
   | { kind: 'kept'; seq: number; delivery: NoteDelivery; cancel: { responseId: string } | null; waitEnded?: boolean }
+  | { kind: 'refused'; reason: FileRefusal }
   | { kind: 'seen'; seen: Exclude<Claimed, { fresh: true }> };
 
 /**
@@ -68,12 +69,9 @@ export async function addJobNote(botId: string, ownerId: string, jobId: string, 
     const seen = await seenCommand(under.command, under.row);
     if (seen) return notedOf(botId, ownerId, seen, now);
   }
-  let file: { id: string; name: string; bytes: number } | undefined;
-  if (fileNumber !== undefined) {
-    const checked = await checkFileByNumber(botId, ownerId, fileNumber);
-    if (!checked.ok) return { ok: false, reason: checked.reason };
-    file = { id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes };
-  }
+  const checked = fileNumber === undefined ? undefined : await checkFileByNumber(botId, ownerId, fileNumber);
+  if (checked && !checked.ok && !under) return { ok: false, reason: checked.reason };
+  const file = checked?.ok ? { id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes } : undefined;
   const decided: Decided = await prisma.$transaction(
     async (tx) => {
       const row = await lockJob(tx, jobId);
@@ -82,6 +80,11 @@ export async function addJobNote(botId: string, ownerId: string, jobId: string, 
       if (under) {
         const claimed = await claimCommandIn(tx, under.command, under.row);
         if (!('fresh' in claimed)) return { kind: 'seen' as const, seen: claimed };
+      }
+      // A file that may not go: nothing is kept but the answer, so this command is never run again with other words or another file
+      if (checked && !checked.ok) {
+        await keepOutcome(tx, under!.command, { ok: false, reason: checked.reason }, { turnResponseId: null });
+        return { kind: 'refused' as const, reason: checked.reason };
       }
       const out = await noteIn(tx, jobId, row, kept, now);
       // With the note, in the same commit: the job is never told about a file it was not given, nor given one it is not told about
@@ -92,6 +95,7 @@ export async function addJobNote(botId: string, ownerId: string, jobId: string, 
     { timeout: 15_000, maxWait: 15_000 },
   );
   if (decided.kind === 'seen') return notedOf(botId, ownerId, decided.seen, now);
+  if (decided.kind === 'refused') return { ok: false, reason: decided.reason };
   if (decided.kind === 'over') return { ok: false, reason: 'over' };
   if (decided.kind === 'ending') return { ok: false, reason: 'ending' };
   // After the write, outside any lock, and only for the turn that write read (Rule C)
@@ -107,7 +111,7 @@ export async function addJobNote(botId: string, ownerId: string, jobId: string, 
 async function notedOf(botId: string, ownerId: string, seen: Exclude<Claimed, { fresh: true }>, now: Date): Promise<Noted> {
   if ('reused' in seen) return { ok: false, reason: 'command_reused' };
   const outcome = seen.replay;
-  if (outcome && !outcome.ok) return { ok: false, reason: outcome.reason as 'over' | 'ending' };
+  if (outcome && !outcome.ok) return { ok: false, reason: outcome.reason as 'over' | 'ending' | FileRefusal };
   const view = await computerView(botId, ownerId, now);
   if (!view) return { ok: false, reason: 'not_found' };
   if (!outcome?.note) return { ok: false, reason: 'over' };
@@ -115,7 +119,7 @@ async function notedOf(botId: string, ownerId: string, seen: Exclude<Claimed, { 
 }
 
 /** The note itself, under the job's locks (see the file's comment). */
-async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNullable<Awaited<ReturnType<typeof lockJob>>>, kept: string, now: Date): Promise<Exclude<Decided, { kind: 'seen' }>> {
+async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNullable<Awaited<ReturnType<typeof lockJob>>>, kept: string, now: Date): Promise<Exclude<Decided, { kind: 'seen' | 'refused' }>> {
       if (isOver(row.status)) return { kind: 'over' as const };
       if ((await hasFinishIntent(tx, jobId)) || (await hasPoolCutoff(tx, jobId))) return { kind: 'ending' as const };
       const detail = await tx.computerJob.findUnique({ where: { id: jobId }, select: { waitingFor: true } });
@@ -146,11 +150,14 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
       return { kind: 'kept' as const, seq, delivery: 'when_it_starts' as const, cancel: null };
 }
 
-/** The file a note brought goes on the job's own list, to be copied onto the computer before the agent reads the note. One given already stays as it is; one whose copy failed or was taken off is tried again. */
+/**
+ * The file a note brought goes on the job's own list, to be copied onto the computer before the agent reads the note. One given already stays as it is; one whose copy failed or was taken off is tried again.
+ * One taken back AFTER its copy stays so: the job's folder went with it, and the job ends on it.
+ */
 async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { id: string; name: string; bytes: number }): Promise<void> {
-  const given = await tx.computerJobInput.findUnique({ where: { jobId_botFileId: { jobId, botFileId: file.id } }, select: { id: true, state: true } });
+  const given = await tx.computerJobInput.findUnique({ where: { jobId_botFileId: { jobId, botFileId: file.id } }, select: { id: true, state: true, copiedAt: true } });
   if (!given) await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes, added: true } });
-  else if (given.state === 'failed' || given.state === 'removed') await tx.computerJobInput.update({ where: { id: given.id }, data: { state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true } });
+  else if ((given.state === 'failed' && given.copiedAt === null) || given.state === 'removed') await tx.computerJobInput.update({ where: { id: given.id }, data: { state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true } });
 }
 
 /** Cancels exactly one turn of the agent on a Brick's machine. Best effort: a turn already over, or a machine that does not answer, is not an error. Never throws. */

@@ -134,7 +134,8 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       ...(row.status === 'running' && row.control !== 'person' && !row.stretchStarted && row.secondsRun === 0 && row.stepDone === 0 ? { starting: true as const } : {}),
       brought: row.inputs.flatMap((one) => {
         const name = fileNameOf(one.name);
-        return name ? [{ name, state: one.state === 'copied' ? ('there' as const) : one.state === 'failed' ? ('failed' as const) : ('copying' as const) }] : [];
+        // `removed` on a job still going: taken off with the job's folder, so its computer does not have it
+        return name ? [{ name, state: one.state === 'copied' ? ('there' as const) : one.state === 'failed' || one.state === 'removed' ? ('failed' as const) : ('copying' as const) }] : [];
       }),
     }));
   const handedRows =

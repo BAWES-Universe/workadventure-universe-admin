@@ -46,8 +46,9 @@ export const WATCH_LINK_SECONDS = 60;
 
 /** A resting machine wakes in 5 to 15 seconds, a cold one in about two minutes, and its health answers 502 for a few seconds more. */
 const READY_WITHIN_MS = 4 * 60_000;
-/** How many times a machine is looked at when its start got no answer, to see it has left sleep or stop. */
-const START_LOOKS = 10;
+/** How long a machine is looked at when its start got no answer, to see it has left sleep or stop, and how long one look may take. By the clock: a look never asked again, so slow answers cannot stretch it. */
+const START_RECOVERY_MS = 60_000;
+const START_LOOK_MS = 10_000;
 /** Where the current `universe-cold` is put on a machine before a pack-away (a root-only folder the file scan skips, next to the list). */
 const COLD_SCRIPT = '/usr/local/share/universe/cold-bin/universe-cold';
 /** Prints the seconds left of the margin after the unpack of the image (the change time of the image's two marker files, the earlier of the two); nothing at all when it cannot tell. */
@@ -552,12 +553,13 @@ export class Agent37ComputerProvider implements ComputerProvider {
     await this.untilHealthy(ref, instance.url);
   }
 
-  /** Whether a machine that was sleeping or stopped is seen to leave that state within a few looks (a look that gets no answer counts as not seen). */
+  /** Whether a machine that was sleeping or stopped is seen to leave that state in time (a look that gets no answer counts as not seen). */
   private async leftDown(ref: string): Promise<boolean> {
-    for (let looks = 0; looks < START_LOOKS; looks++) {
-      if (looks > 0) await this.pause(POLL_MS);
-      const status = await this.client.getInstance(ref).then((instance) => String(instance.status), () => null);
+    const until = this.now() + START_RECOVERY_MS;
+    for (let left = START_RECOVERY_MS; left > 0; left = until - this.now()) {
+      const status = await this.client.getInstanceOnce(ref, Math.min(START_LOOK_MS, left)).then((instance) => String(instance.status), () => null);
       if (status !== null && status !== 'sleeping' && status !== 'stopped') return !gone(status);
+      await this.pause(POLL_MS);
     }
     return false;
   }

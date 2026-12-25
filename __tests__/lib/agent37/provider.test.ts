@@ -394,7 +394,13 @@ describe('the Agent37 provider', () => {
     (w.client as unknown as { startInstance: (id: string) => Promise<unknown> }).startInstance = async () => {
       throw new Agent37Unreached('TimeoutError');
     };
+    w.calls.length = 0;
     await expect(p.wake('m1')).rejects.toBeInstanceOf(Agent37Unreached);
+    // looked at with one short, never-repeated call at a time, for a bounded time by the clock
+    const looks = w.calls.filter((call) => call.startsWith('getOnce:m1:'));
+    expect(looks.length).toBeGreaterThan(1);
+    expect(looks.length).toBeLessThanOrEqual(60);
+    expect(looks.every((call) => Number(call.split(':')[2]) <= 10_000)).toBe(true);
   });
 
   it('waits for a machine that is stopping to be down, then starts it exactly once', async () => {
