@@ -171,6 +171,28 @@ run('a start whose answer the game never confirmed, in a real database', () => {
     expect(await start(omar, 'Visa form', keyOf())).toMatchObject({ ok: true });
   });
 
+  it('a start that broke and never ran holds nothing back: the next new start is made, though nobody ever acked the broken one', async () => {
+    for (const status of ['failed', 'stopped']) {
+      const sara = await owner();
+      const a = await start(sara, 'Rave page', keyOf());
+      if (!a.ok) throw new Error('no');
+      // As a broken start leaves it: over, no time on the machine, nothing ever sent to the agent, never acked
+      await prisma.computerJob.update({ where: { id: a.job.id }, data: { status, endedBy: status === 'failed' ? 'error' : 'person', endedAt: NOW, startedAt: NOW, secondsRun: 0, stretchStarted: null, stepDone: 0, firstTurnSentAt: null } });
+      expect(await start(sara, 'Another', keyOf())).toMatchObject({ ok: true });
+      expect(await jobsOf(sara.id)).toBe(2);
+    }
+  });
+
+  it('a job that is over but did run still holds the next start back until it is told', async () => {
+    for (const ran of [{ secondsRun: 40 }, { stepDone: 1 }, { firstTurnSentAt: NOW }, { turnSeenAt: NOW }]) {
+      const sara = await owner();
+      const a = await start(sara, 'Visa form', keyOf());
+      if (!a.ok) throw new Error('no');
+      await prisma.computerJob.update({ where: { id: a.job.id }, data: { status: 'failed', endedBy: 'error', endedAt: NOW, startedAt: NOW, secondsRun: 0, stretchStarted: null, stepDone: 0, firstTurnSentAt: null, ...ran } });
+      expect(await start(sara, 'Another', keyOf())).toMatchObject({ ok: false, reason: 'earlier', job: { id: a.job.id, state: 'ended' } });
+    }
+  });
+
   it('names the oldest of several unconfirmed jobs (they can exist when the game acked none of them across a rollback)', async () => {
     const sara = await owner();
     const make = (title: string, startKey: string, at: Date) => prisma.computerJob.create({ data: { botId: sara.brickId, personId: sara.id, title, writes: false, startKey, startAckedAt: null, route: 'computer', expectedMicros: BigInt(0), status: 'done', createdAt: at } });

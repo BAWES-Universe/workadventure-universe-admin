@@ -300,7 +300,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     });
     // The refusal could not be kept on the key: nothing final is answered, the game asks again (CodeRabbit on #1025, I8)
     if (!started.ok && started.reason === 'not_kept') return NextResponse.json({ error: 'Could not keep the answer, ask again', retry: true }, { status: 503 });
-    return NextResponse.json(startAnswerBody(started));
+    // The start named a file and was answered by a job that was already there (a "try again" already carried on): that job does not have the file, and the answer says so, so Brick never says it does
+    const without = started.ok && fileRef !== null && !(await jobHasFile(id, started.job.id, fileRef));
+    return NextResponse.json({ ...startAnswerBody(started), ...(without ? { fileNotTaken: true } : {}) });
   } catch (error) {
     // A registered start that failed before it was handed to the start lets its attempt go (only when this request made it): it is asked again under the same key and reopened
     if (registration?.opened && key && !handedOn) await closeRegistered(key);
@@ -310,6 +312,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } finally {
     await registration?.release();
   }
+}
+
+/** Whether the job was given this chat file of the Brick's (`f12` or 12). */
+async function jobHasFile(botId: string, jobId: string, ref: string | number): Promise<boolean> {
+  const number = numberOfRef(ref);
+  const file = number === null ? null : await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: { id: true } });
+  return !!file && (await prisma.computerJobInput.count({ where: { jobId, botFileId: file.id } })) > 0;
 }
 
 /** A registered start that failed before its decision: its attempt is let go (state `expired`, so a retry of the key reopens it). Never throws. */

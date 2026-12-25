@@ -96,6 +96,18 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
     expect(jobs.live[2]).toMatchObject({ status: 'queued', queuedFor: 'paused' });
   });
 
+  it('a job whose computer is still waking is told as starting, and no longer once its time has begun', async () => {
+    const khalid = await person('k-waking');
+    const row = await job(khalid, 'Rave page', { status: 'running', startedAt: minutes(-1) });
+    // Nothing from the chat was sent with it, and it says so
+    expect((await look(khalid)).jobs.live[0]).toMatchObject({ status: 'running', starting: true, brought: [] });
+    await prisma.computerJob.update({ where: { id: row.id }, data: { stretchStarted: minutes(0) } });
+    expect((await look(khalid)).jobs.live[0]).not.toHaveProperty('starting');
+    // A job that had run before and is between two stretches is not one that never ran
+    await prisma.computerJob.update({ where: { id: row.id }, data: { stretchStarted: null, secondsRun: 30 } });
+    expect((await look(khalid)).jobs.live[0]).not.toHaveProperty('starting');
+  });
+
   it('a job waiting for the person says what for, and who has the screen', async () => {
     const khalid = await person('k-wait');
     await job(khalid, 'Visa form', { status: 'waiting', waitingFor: 'signin', control: 'person', startedAt: minutes(-4) });
@@ -195,6 +207,33 @@ run('a Brick sees its own computer jobs, live and lately ended, in a real databa
     const failed = await job(owner, 'Preview', { status: 'failed', endedBy: 'error', startedAt: minutes(-4), endedAt: minutes(-3), endClosedAt: minutes(-2), endNote: 'Unable to open /home/runner/output/preview.jpg' });
     expect((await look(owner)).jobs.ended[0].why).toBeNull();
     expect((await reportsToTell()).find((one) => one.jobId === failed.id)).toMatchObject({ why: null });
+  });
+
+  it('an ended job says which of their files reached its computer and which never did', async () => {
+    const khalid = await person('k-inputs');
+    const failed = await job(khalid, 'Rave page', { status: 'failed', endedBy: 'error', startedAt: minutes(-30), endedAt: minutes(-20) });
+    await prisma.computerJobInput.create({ data: { jobId: failed.id, botFileId: 'f-a', name: 'song.mp3', bytes: 1, state: 'removed' } });
+    await prisma.computerJobInput.create({ data: { jobId: failed.id, botFileId: 'f-b', name: 'notes.txt', bytes: 1, state: 'removed', copiedAt: minutes(-25) } });
+    const { jobs } = await look(khalid);
+    expect(jobs.ended[0]).toMatchObject({ brought: ['notes.txt'], missed: ['song.mp3'] });
+  });
+
+  it('a live job says where each of their files is: there, still being copied, or never got there', async () => {
+    const khalid = await person('k-live-inputs');
+    const running = await job(khalid, 'Rave page', { status: 'running', startedAt: minutes(-3) });
+    const input = (botFileId: string, name: string, state: string) => prisma.computerJobInput.create({ data: { jobId: running.id, botFileId, name, bytes: 1, state } });
+    await input('f-a', 'song.mp3', 'copied');
+    await input('f-b', 'art.png', 'pending');
+    await input('f-c', 'clip.mp4', 'copying');
+    await input('f-d', 'big.zip', 'failed');
+    const { jobs } = await look(khalid);
+    expect(jobs.live[0].brought).toHaveLength(4);
+    expect(jobs.live[0].brought).toEqual(expect.arrayContaining([
+      { name: 'song.mp3', state: 'there' },
+      { name: 'art.png', state: 'copying' },
+      { name: 'clip.mp4', state: 'copying' },
+      { name: 'big.zip', state: 'failed' },
+    ]));
   });
 
   it('an ended job says how it ended, the cleaned reason of one that could not go on, and the files it handed over', async () => {

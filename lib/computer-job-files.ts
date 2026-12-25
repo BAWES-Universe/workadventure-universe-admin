@@ -142,6 +142,18 @@ export function inputNameOf(name: string): string {
   return `${kept}${ending}` || 'file';
 }
 
+/**
+ * The name one more of a job's files is copied under, given the names its other files were copied under. Two files that would take one name on disk (two uploads called `song.mp3`, or `a:b.txt` and `a?b.txt`)
+ * never write over each other: the later one is numbered. It is chosen when the file's copy is first claimed and kept on its row (`copyName`), so no file given later can move it. What it answers goes to
+ * `copyCommand` and `copiedPath`, which both make it safe (`inputNameOf`).
+ */
+export function freeName(name: string, taken: readonly string[]): string {
+  const held = new Set(taken.map(inputNameOf));
+  let free = name;
+  for (let number = 2; held.has(inputNameOf(free)); number++) free = `(${number}) ${cardName(name)}`;
+  return free;
+}
+
 /** A link the computer may fetch: https, no login in it, plain characters only (it is put between quotes in one command), not long. */
 export function linkOk(link: unknown): link is string {
   if (typeof link !== 'string' || link.length > 2048 || !/^https:\/\/[^\s'"\\`$<>|;]+$/.test(link)) return false;
@@ -151,6 +163,19 @@ export function linkOk(link: unknown): link is string {
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a copy's file is on the computer: under its name, with the recorded size (a file gets its name only after its size is checked, so one that is there is that copy). Exit 0: there. 1: not there.
+ * Anything else says nothing.
+ */
+export function arrivedCommand(jobId: string, name: string, bytes: number): string {
+  return [
+    'cd "${HOME:-/home/node}" 2>/dev/null || exit 2',
+    `f=${shellQuote(copiedPath(jobId, name))}`,
+    '[ -f "$f" ] && [ ! -L "$f" ] || exit 1',
+    `[ "$(wc -c < "$f" | tr -d '[:space:]')" = "${bytes}" ] || exit 1`,
+  ].join('\n');
 }
 
 /** How a copy that did not work is told apart (at most 20 characters, they are kept on the file's row). */

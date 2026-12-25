@@ -27,6 +27,7 @@ import { FILES_LIST_COMMAND, parseFilesList } from '@/lib/computer-files';
 import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK } from '@/lib/computer-job-files';
 import { POST } from '@/app/api/bots/[id]/computer-jobs/route';
 import { POST as BRING } from '@/app/api/computer/jobs/[jobId]/bring/route';
+import { POST as CONTROL } from '@/app/api/bots/[id]/computer-jobs/control/route';
 
 /** A throwaway home and a short PATH for a real shell run. */
 const envOf = (home: string, path = '/usr/bin:/bin'): NodeJS.ProcessEnv => ({ ...process.env, PATH: path, HOME: home });
@@ -179,6 +180,31 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await prisma.computerJobInput.count({ where: { jobId: first.job.id } })).toBe(1);
     });
 
+    it('a "try again" already carried on, asked with a new file, is answered by that job and says it does not have the file', async () => {
+      const sara = await owner('nottaken');
+      const ended = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it', origin: { kind: 'dm', ref: CHAT } });
+      if (!ended.ok) throw new Error('the job did not start');
+      await prisma.computerJob.update({ where: { id: ended.job.id }, data: { agentSessionId: 'sess-nottaken' } });
+      await finishJob(ended.job.id, 'failed', new Date(), null, 'ours');
+      const tryAgain = async (files: Array<{ ref: number }>) =>
+        (await POST(
+          new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/computer-jobs`, {
+            method: 'POST',
+            body: JSON.stringify({ userId: sara.uuid, title: 'Open it again', origin: { kind: 'dm', ref: CHAT }, files }),
+            headers: { 'content-type': 'application/json', 'x-computer-start-attempt': key(), 'x-computer-continues': ended.job.id },
+          }),
+          { params: Promise.resolve({ id: sara.brickId }) },
+        )).json();
+      const taken = await fileOf(sara);
+      const made = await tryAgain([{ ref: taken.number }]);
+      expect(made).toMatchObject({ ok: true });
+      expect(made).not.toHaveProperty('fileNotTaken');
+      const later = await fileOf(sara);
+      expect(await tryAgain([{ ref: later.number }])).toMatchObject({ ok: true, job: { id: made.job.id }, fileNotTaken: true });
+      expect(await tryAgain([{ ref: taken.number }])).not.toHaveProperty('fileNotTaken');
+      expect(await prisma.computerJobInput.count({ where: { jobId: made.job.id, botFileId: later.id } })).toBe(0);
+    });
+
     it('a job that names no file has none (every other start is as before)', async () => {
       const sara = await owner('plain');
       const started = await post(sara, {});
@@ -244,6 +270,167 @@ run('a chat file on the computer for one job, in a real database', () => {
         { params: Promise.resolve({ id: sara.brickId }) },
       );
       expect(res.status).toBe(400);
+    });
+  });
+
+  describe('a file given to a job that is already going (with what they told it)', () => {
+    const tell = async (sara: Owner, jobId: string, files: Array<{ ref: string | number }>) =>
+      (await CONTROL(
+        new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/computer-jobs/control`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'note', personId: sara.uuid, jobId, text: 'Use this song instead.', files }),
+          headers: { 'content-type': 'application/json', 'x-computer-command': randomUUID() },
+        }),
+        { params: Promise.resolve({ id: sara.brickId }) },
+      )).json();
+
+    async function going(name: string) {
+      const sara = await owner(name);
+      const started = await post(sara, {});
+      if (!started.ok) throw new Error(`the job did not start: ${JSON.stringify(started)}`);
+      return { sara, jobId: started.job.id as string };
+    }
+
+    it('goes on the job’s own list with the words, and is copied like any other', async () => {
+      const { sara, jobId } = await going('added');
+      const file = await fileOf(sara, { name: 'song.mp3' });
+      expect(await tell(sara, jobId, [{ ref: `f${file.number}` }])).toMatchObject({ ok: true });
+      const asked = await bringJobFiles(jobId, {});
+      expect(asked).toMatchObject({ ok: true, pending: [{ name: 'song.mp3', added: true }] });
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true, ready: [{ name: 'song.mp3', path: `Inputs/${jobId}/song.mp3` }] });
+      expect(await prisma.computerJobNote.count({ where: { jobId } })).toBe(1);
+    });
+
+    it('that is not theirs to send keeps neither the file nor the words', async () => {
+      const { sara, jobId } = await going('refused');
+      const other = await owner('other');
+      const theirs = await fileOf(other);
+      const inGroup = await fileOf(sara, { chatKind: 'bubble' });
+      expect(await tell(sara, jobId, [{ ref: 999_000_000 }])).toEqual({ ok: false, reason: 'file_gone' });
+      expect(await tell(sara, jobId, [{ ref: inGroup.number }])).toEqual({ ok: false, reason: 'file_not_dm' });
+      expect(theirs.botId).not.toBe(sara.brickId);
+      expect(await prisma.computerJobInput.count({ where: { jobId } })).toBe(0);
+      expect(await prisma.computerJobNote.count({ where: { jobId } })).toBe(0);
+    });
+
+    it('whose copy fails is told as added, and the job goes on: every later ask still names it as skipped, never as a failure of the job', async () => {
+      const { sara, jobId } = await going('failed-added');
+      const file = await fileOf(sara, { name: 'song.mp3' });
+      await tell(sara, jobId, [{ ref: file.number }]);
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      expect(await bringJobFiles(jobId, { links: { [row.id]: 'http://not-https.example.test/x' } })).toEqual({ ok: false, reason: 'file_failed', file: 'song.mp3', why: 'link', added: true });
+      // The answer above may have been lost: nothing is forgotten
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: true, ready: [], pending: [], copying: [], skipped: ['song.mp3'] });
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: true, ready: [], pending: [], copying: [], skipped: ['song.mp3'] });
+      // Given again, it is tried again
+      expect(await tell(sara, jobId, [{ ref: file.number }])).toMatchObject({ ok: true });
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, pending: [{ name: 'song.mp3' }] });
+    });
+
+    it('that is taken back after its copy stops the job on every ask, a lost answer included: its folder is gone', async () => {
+      const { sara, jobId } = await going('taken-back');
+      const first = await fileOf(sara, { name: 'notes.txt' });
+      const second = await fileOf(sara, { name: 'song.mp3' });
+      await tell(sara, jobId, [{ ref: first.number }]);
+      await tell(sara, jobId, [{ ref: second.number }]);
+      const rows = await prisma.computerJobInput.findMany({ where: { jobId } });
+      expect(await bringJobFiles(jobId, { links: Object.fromEntries(rows.map((row) => [row.id, LINK])) })).toMatchObject({ ok: true, ready: [{}, {}] });
+      await prisma.botFile.delete({ where: { id: second.id } });
+      const gone = { ok: false, reason: 'file_failed', file: 'song.mp3', why: 'gone' };
+      expect(await bringJobFiles(jobId, {})).toEqual(gone);
+      // Asked again (the answer was lost): never `notes.txt` as ready, its folder went with the other
+      expect(await bringJobFiles(jobId, {})).toEqual(gone);
+      // the other one went with the folder, and says so; telling the job about the revoked file again does not put it back to be copied
+      expect((await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, botFileId: first.id } })).state).toBe('removed');
+      await prisma.computerJobInput.updateMany({ where: { jobId, state: 'failed' }, data: { copiedAt: new Date() } });
+      const back = await fileOf(sara, { name: 'other.mp3' });
+      await tell(sara, jobId, [{ ref: back.number }]);
+      expect(await bringJobFiles(jobId, {})).toEqual(gone);
+    });
+
+    it('whose copy’s answer is lost is never written off while it may be on the computer: there, it is a copy; not yet, it stays claimed and is asked about later', async () => {
+      const { sara, jobId } = await going('added-lost');
+      await tell(sara, jobId, [{ ref: (await fileOf(sara, { name: 'song.mp3' })).number }]);
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      let there = 1;
+      fake.execAnswer = async (command) => {
+        if (command.includes('--max-filesize')) throw new Error('connection lost');
+        return command.includes('wc -c') ? { exitCode: there } : {};
+      };
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true, ready: [], copying: ['song.mp3'], copyingAdded: ['song.mp3'] });
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copying');
+      there = 0;
+      await prisma.computerJobInput.update({ where: { id: row.id }, data: { copyingAt: new Date(Date.now() - 10 * 60_000) } });
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'song.mp3', added: true }] });
+    });
+
+    it('whose refusal is kept under its command: the same command without the file is another command, not a new note', async () => {
+      const { sara, jobId } = await going('refused-kept');
+      const command = randomUUID();
+      const send = async (extra: Record<string, unknown>) =>
+        (await CONTROL(
+          new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/computer-jobs/control`, {
+            method: 'POST',
+            body: JSON.stringify({ action: 'note', personId: sara.uuid, jobId, text: 'Use this song instead.', ...extra }),
+            headers: { 'content-type': 'application/json', 'x-computer-command': command },
+          }),
+          { params: Promise.resolve({ id: sara.brickId }) },
+        )).json();
+      for (const ref of ['f999999', 'song']) {
+        expect(await send({ files: [{ ref }] })).toMatchObject({ ok: false });
+      }
+      expect(await send({ files: [{ ref: 'f999999' }] })).toEqual({ ok: false, reason: 'file_gone' });
+      expect(await send({})).toEqual({ ok: false, reason: 'command_reused' });
+      expect(await prisma.computerJobNote.count({ where: { jobId } })).toBe(0);
+    });
+
+    it('with the same name as one already there gets a name of its own, and keeps it', async () => {
+      const { sara, jobId } = await going('same-name');
+      const first = await fileOf(sara, { name: 'song.mp3' });
+      const second = await fileOf(sara, { name: 'song.mp3' });
+      await tell(sara, jobId, [{ ref: first.number }]);
+      await tell(sara, jobId, [{ ref: second.number }]);
+      const rows = await prisma.computerJobInput.findMany({ where: { jobId }, orderBy: { createdAt: 'asc' } });
+      fake.commands.length = 0;
+      const paths = [{ name: 'song.mp3', path: `Inputs/${jobId}/song.mp3` }, { name: 'song.mp3', path: `Inputs/${jobId}/(2) song.mp3` }];
+      expect(await bringJobFiles(jobId, { links: Object.fromEntries(rows.map((row) => [row.id, LINK])) })).toMatchObject({ ok: true, ready: paths });
+      expect(fake.commands.filter((entry) => entry.command.includes('--max-filesize')).map((entry) => /\nn='([^']*)'/.exec(entry.command)?.[1])).toEqual(['song.mp3', '(2) song.mp3']);
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: paths });
+    });
+
+    it('a few links at a time: a file with no link in this ask waits for the next one, and is not failed', async () => {
+      const { sara, jobId } = await going('batches');
+      for (const name of ['a.txt', 'b.txt']) await tell(sara, jobId, [{ ref: (await fileOf(sara, { name })).number }]);
+      const [a, b] = await prisma.computerJobInput.findMany({ where: { jobId }, orderBy: { createdAt: 'asc' } });
+      expect(await bringJobFiles(jobId, { links: { [a.id]: LINK } })).toMatchObject({ ok: true, ready: [{ name: 'a.txt' }], pending: [{ id: b.id, added: true }] });
+      expect(await bringJobFiles(jobId, { links: { [b.id]: LINK } })).toMatchObject({ ok: true, ready: [{ name: 'a.txt' }, { name: 'b.txt' }], pending: [] });
+    });
+
+    it('being copied by another ask is named as added, so the runner does not end the job waiting for it', async () => {
+      const { sara, jobId } = await going('under-way');
+      await tell(sara, jobId, [{ ref: (await fileOf(sara, { name: 'song.mp3' })).number }]);
+      await prisma.computerJobInput.updateMany({ where: { jobId }, data: { state: 'copying', copyingAt: new Date() } });
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: true, ready: [], pending: [], copying: ['song.mp3'], copyingAdded: ['song.mp3'] });
+    });
+
+    it('a note sent again after its file was removed is still answered as kept', async () => {
+      const { sara, jobId } = await going('note-again');
+      const file = await fileOf(sara, { name: 'song.mp3' });
+      const command = randomUUID();
+      const send = async () =>
+        (await CONTROL(
+          new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/computer-jobs/control`, {
+            method: 'POST',
+            body: JSON.stringify({ action: 'note', personId: sara.uuid, jobId, text: 'Use this song instead.', files: [{ ref: file.number }] }),
+            headers: { 'content-type': 'application/json', 'x-computer-command': command },
+          }),
+          { params: Promise.resolve({ id: sara.brickId }) },
+        )).json();
+      expect(await send()).toMatchObject({ ok: true, note: { seq: 1 } });
+      await prisma.botFile.delete({ where: { id: file.id } });
+      expect(await send()).toMatchObject({ ok: true, note: { seq: 1 } });
+      expect(await prisma.computerJobNote.count({ where: { jobId } })).toBe(1);
     });
   });
 
@@ -528,7 +715,20 @@ run('a chat file on the computer for one job, in a real database', () => {
     it('a copy that was claimed long ago and never finished is asked for again', async () => {
       const { jobId, row } = await brought('stale');
       await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'copying', copyingAt: new Date(Date.now() - 10 * 60_000) } });
+      // the computer says it is not there
+      fake.execAnswer = async (command) => (command.includes('wc -c') && !command.includes('--max-filesize') ? { exitCode: 1 } : {});
       expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, copying: [], pending: [{ name: 'review-pack.zip' }] });
+    });
+
+    it('a copy claimed long ago whose file did land is kept as copied, so it is checked and taken off like any other; with no answer it is asked about again', async () => {
+      const { jobId, row } = await brought('landed');
+      await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'copying', copyingAt: new Date(Date.now() - 10 * 60_000) } });
+      let said = 2;
+      fake.execAnswer = async (command) => (command.includes('wc -c') && !command.includes('--max-filesize') ? { exitCode: said } : {});
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [], pending: [], copying: ['review-pack.zip'] });
+      said = 0;
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'review-pack.zip' }], copying: [] });
+      expect(await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ state: 'copied', copiedAt: expect.any(Date) });
     });
 
     it('a copy that is already on the computer is looked at again: a file the person removed since is taken off and the job cannot go on with it', async () => {
@@ -791,14 +991,14 @@ run('a chat file on the computer for one job, in a real database', () => {
       const spy = jest.spyOn(prisma.botFile, 'findUnique').mockImplementationOnce(((args: never) =>
         prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'copying', copyingAt: new Date(), claimId: 'other-claim' } }).then(() => original(args))) as never);
       try {
-        expect(await bringJobFiles(jobId, { links: {} })).toMatchObject({ ok: true, ready: [], copying: ['review-pack.zip'] });
+        expect(await bringJobFiles(jobId, { links: { [row.id]: 'http://bad.example.test/x' } })).toMatchObject({ ok: true, ready: [], copying: ['review-pack.zip'] });
       } finally {
         spy.mockRestore();
       }
       expect(await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ state: 'copying', claimId: 'other-claim' });
       // a row that is still pending IS failed by a bad link, as before
       await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'pending', copyingAt: null, claimId: null } });
-      expect(await bringJobFiles(jobId, { links: {} })).toEqual({ ok: false, reason: 'file_failed', file: 'review-pack.zip', why: 'link' });
+      expect(await bringJobFiles(jobId, { links: { [row.id]: 'http://bad.example.test/x' } })).toEqual({ ok: false, reason: 'file_failed', file: 'review-pack.zip', why: 'link' });
     });
 
     it('a request that lost its claim (it was slow to come back) records nothing and removes nothing while the job is live', async () => {
