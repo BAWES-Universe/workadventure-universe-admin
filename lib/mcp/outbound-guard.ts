@@ -40,8 +40,50 @@ function isSharedOrReservedIpv4(ip: string): boolean {
     /^0\./.test(ip) ||
     /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) ||
     /^192\.0\.0\./.test(ip) ||
-    /^198\.1[89]\./.test(ip)
+    /^198\.1[89]\./.test(ip) ||
+    // Multicast, the reserved top block and the broadcast address 255.255.255.255
+    /^(22[4-9]|2[34]\d|25[0-5])\./.test(ip)
   );
+}
+
+/** The eight numbers of an IPv6 address, or null for anything else. */
+function ipv6Groups(ip: string): number[] | null {
+  if (isIP(ip) !== 6) return null;
+  let text = ip.toLowerCase().split('%')[0];
+  const dotted = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  if (dotted) {
+    const [a, b, c, d] = dotted.slice(1).map(Number);
+    text = `${text.slice(0, dotted.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [head, tail] = text.split('::');
+  const numbers = (part: string | undefined) => (part ? part.split(':').map((one) => parseInt(one, 16)) : []);
+  const before = numbers(head);
+  const after = numbers(tail);
+  const groups = tail === undefined ? before : [...before, ...Array<number>(Math.max(0, 8 - before.length - after.length)).fill(0), ...after];
+  return groups.length === 8 ? groups : null;
+}
+
+/** An IPv4 address, written in the last 32 bits of an IPv6 one, that is not on the public internet. */
+function isInternalIpv4(high: number, low: number): boolean {
+  const ip = `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+  return /^(10|127)\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip) || /^(192\.168|169\.254)\./.test(ip) || isSharedOrReservedIpv4(ip);
+}
+
+/**
+ * IPv6 addresses that are not on the public internet, besides the loopback, link-local, unique-local and mapped forms checked by name:
+ * ::/96 and the IPv4-translated form, an internal IPv4 address carried by 64:ff9b::/96 or 6to4, 64:ff9b:1::/48, discard, site-local and
+ * multicast.
+ */
+function isInternalIpv6(ip: string): boolean {
+  const g = ipv6Groups(ip);
+  if (!g) return false;
+  const zeros = (from: number, to: number) => g.slice(from, to).every((one) => one === 0);
+  if (zeros(0, 6)) return true;
+  if (zeros(0, 4) && g[4] === 0xffff && g[5] === 0) return true;
+  if (g[0] === 0x64 && g[1] === 0xff9b) return zeros(2, 6) ? isInternalIpv4(g[6], g[7]) : true;
+  if (g[0] === 0x2002) return isInternalIpv4(g[1], g[2]);
+  if (g[0] === 0x100 && zeros(1, 4)) return true;
+  return (g[0] & 0xffc0) === 0xfec0 || (g[0] & 0xff00) === 0xff00;
 }
 
 // Reject MCP server URLs that point to internal infrastructure (SSRF prevention)
@@ -78,6 +120,7 @@ export function isAllowedServerUrl(url: string): boolean {
     if (/^f[cd][0-9a-f]{0,3}:/i.test(cleanHostname)) return false; // fc00::/7 unique-local
     if (/^fe[89a-b][0-9a-f]:/i.test(cleanHostname)) return false;         // fe80::/10 link-local
     if (/^::$/.test(cleanHostname)) return false;                    // :: (unspecified)
+    if (isInternalIpv6(cleanHostname)) return false;
 
     // Reject cloud metadata endpoints
     if (cleanHostname === '169.254.169.254') return false;
@@ -150,6 +193,9 @@ export async function isAllowedServerIp(serverUrl: string): Promise<{ allowed: b
       if (/^fe[89a-b][0-9a-f]:/i.test(hostname)) {
         return { allowed: false, error: 'Server uses link-local IPv6 address (fe80::/10)' };
       }
+      if (isInternalIpv6(hostname)) {
+        return { allowed: false, error: `Server uses an internal or reserved IPv6 address (${hostname})` };
+      }
       // IP literal that passed all checks — still resolve it to catch CNAME-based bypasses
     }
 
@@ -157,6 +203,9 @@ export async function isAllowedServerIp(serverUrl: string): Promise<{ allowed: b
     for (const addr of addresses) {
       const ip = addr.address;
       // Reject private and loopback ranges
+      if (isInternalIpv6(ip)) {
+        return { allowed: false, error: `Server resolves to an internal or reserved address (${ip})` };
+      }
       if (ip === '::1' || ip === '0.0.0.0') {
         return { allowed: false, error: `Server resolves to loopback address (${ip})` };
       }
@@ -244,8 +293,11 @@ function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
  */
 export function pinnedLookup(addresses: ReadonlyArray<{ address: string; family: number }>) {
   return (_name: string, options: { all?: boolean } | undefined, callback: (...args: unknown[]) => void): void => {
-    if (options && options.all) callback(null, addresses.map(({ address, family }) => ({ address, family })));
-    else callback(null, addresses[0].address, addresses[0].family);
+    // On the next tick, as a real look-up answers, so the request is listening before the socket can fail
+    process.nextTick(() => {
+      if (options && options.all) callback(null, addresses.map(({ address, family }) => ({ address, family })));
+      else callback(null, addresses[0].address, addresses[0].family);
+    });
   };
 }
 

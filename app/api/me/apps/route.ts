@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { unsendableIssueMessage } from '@/lib/mcp/server-input';
 import { addLinkSchema, connectByLink, listConnections, madeByRequestKey, ownBricks, NOT_FOUND } from '@/lib/app-connections';
 import { connectFromCatalog } from '@/lib/app-catalog';
-import { checkLink } from '@/lib/app-link-check';
+import { checkLink, checkListedKey } from '@/lib/app-link-check';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
 
 export const runtime = 'nodejs';
@@ -26,8 +26,8 @@ export async function GET(request: NextRequest) {
 }
 
 /**
- * POST /api/me/apps { name, serverUrl, authType, authConfig?, headers?, requestKey? } - connect an app by its link, or { catalogKey } for
- * one of the list a super admin keeps. Takes exactly what a bot's own app takes, with the same checks. No Brick uses it until the
+ * POST /api/me/apps { name, serverUrl, authType, authConfig?, headers?, requestKey? } - connect an app by its link, or { catalogKey, key? }
+ * for one of the list a super admin keeps (`key` for one that takes each person's own: without it 409 `key_needed`). Takes exactly what a bot's own app takes, with the same checks. No Brick uses it until the
  * person lets one (POST /api/me/apps/:id/bricks).
  *
  * `requestKey` (optional, up to 200 characters) makes a repeat safe: the game sends one key per attempt, and the same key from the
@@ -45,7 +45,15 @@ export async function POST(request: NextRequest) {
     if (body && typeof body === 'object' && 'catalogKey' in body) {
       const key = (body as { catalogKey: unknown }).catalogKey;
       if (typeof key !== 'string' || !key) return respond({ error: 'Invalid input data' }, 400);
-      const made = await connectFromCatalog(user.id, key);
+      // An App with each person's own key (lib/added-apps): the key is tried at its address before anything is saved
+      const secret = (body as { key?: unknown }).key;
+      if (secret !== undefined && (typeof secret !== 'string' || !secret.trim() || secret.length > 2_000)) return respond({ error: 'Invalid input data' }, 400);
+      if (typeof secret === 'string') {
+        const failed = await checkListedKey(key, secret.trim());
+        // 503 when the App could not be asked at all, so the person is not told their key is wrong
+        if (failed) return respond({ error: failed.code, message: failed.message }, failed.code === 'not_reached' || failed.code === 'not_working' ? 503 : 422);
+      }
+      const made = await connectFromCatalog(user.id, key, typeof secret === 'string' ? secret.trim() : undefined);
       if (!made) return respond({ error: NOT_FOUND }, 404);
       return respond({ id: made.id }, made.created ? 201 : 200);
     }

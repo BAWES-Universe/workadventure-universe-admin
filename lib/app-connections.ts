@@ -24,6 +24,8 @@ import { GITHUB_ROW_KEY, GITHUB_SOURCE, revokeGitHub } from '@/lib/github/connec
 import { logoPath } from '@/lib/provider-apps/directory';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
+import { hasOwnSignIn, ownSignInAppKeys } from '@/lib/app-own-sign-in-read';
+import { resolveOnApp } from '@/lib/provider-apps/resolve';
 import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
 
 /**
@@ -142,8 +144,16 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });
   const connection = row.connection;
   if (!connection) return refuse('gone');
+  // An App made with its own sign-in (lib/app-own-sign-in.ts) is the same App as the ready-made one: the team's pause and the App being
+  // switched off stop it too
+  const ownSignInApp = connection.source === 'listed' && !!connection.catalogKey && (await hasOwnSignIn(connection.catalogKey)) ? connection.catalogKey : null;
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
-  if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+  if (input.callId && (connection.source === 'ready_made' || connection.source === 'universe' || ownSignInApp) && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+  // An App Universe pays for that a super admin removed (lib/added-apps): its entry is gone, and so is the way to it
+  if (connection.source === 'universe' && !connection.catalogKey) return refuse('gone');
+  // Turned off by a super admin, it takes no use and no charge
+  if (connection.source === 'universe' && !(await prisma.appCatalogEntry.findFirst({ where: { key: connection.catalogKey!, access: 'universe', enabled: true }, select: { id: true } }))) return refuse('off');
+  if (ownSignInApp && !(await resolveOnApp(ownSignInApp))) return refuse('off');
 
   // A room bot: through a lend of a person's app, or through its universe's own app
   if (row.bot.roomId !== null) {
@@ -186,7 +196,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   // The person's own copy of this App works and is on for this Brick (lib/app-same.ts): it comes first, so the ready-made copy is as good as
   // off here and nothing is sent to it or paid for, whatever a bot server that does not read `ownCopyServerId` asks
   if (connection.source === 'ready_made' && ownCopyOf(await ownGrantsOf(botId, (own) => connectedState(own).connected), { key: connection.providerToolkit, name: connection.name })) return refuse('off');
-  const allowed: AppUseVerdict = { allowed: true, viaConnection: true, ...(connection.source === 'ready_made' || connection.source === 'github' ? { readyMade: true } : {}) };
+  const allowed: AppUseVerdict = { allowed: true, viaConnection: true, ...(connection.source === 'ready_made' || connection.source === 'github' || connection.source === 'universe' ? { readyMade: true } : {}) };
   if (input.forOwner === true) return allowed;
   const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
   if (asker && !asker.isGuest && asker.id === connection.ownerId) return allowed;
@@ -249,7 +259,7 @@ export const addConnectionSchema = createMcpServerSchema
 export const addLinkSchema = addConnectionSchema.safeExtend({ requestKey: z.string().trim().min(1, 'requestKey must not be empty').max(200, 'requestKey must be at most 200 characters').nullish() });
 
 /** A connection made from a person's own input is "link"; the list (lib/app-catalog.ts) adds `catalogKey` for its own. */
-type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null; connectKind?: 'none' | 'signIn' | 'key' | 'setup' | null };
+type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github' | 'universe'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null; connectKind?: 'none' | 'signIn' | 'key' | 'setup' | null };
 
 /** The person connects an app. The way in is stored encrypted and never read back by a screen. */
 export async function createConnection(ownerId: string, input: NewConnection, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<AppConnection> {
@@ -387,7 +397,7 @@ async function keysWithLogo(connections: readonly AppConnection[]): Promise<Set<
   return new Set(rows.map((row) => row.key));
 }
 
-function toView(connection: ConnectionWithGrants, off: ReadonlySet<string>, logos: ReadonlySet<string>): ConnectionView {
+function toView(connection: ConnectionWithGrants, off: SwitchedOff, logos: ReadonlySet<string>): ConnectionView {
   const listKey = listKeyOf(connection);
   const state = connectedState(connection);
   return {
@@ -405,7 +415,7 @@ function toView(connection: ConnectionWithGrants, off: ReadonlySet<string>, logo
     connectedAt: connection.createdAt,
     lendable: isAppLendable(connection),
     shareable: isAppShareable(connection),
-    switchedOff: !!connection.providerToolkit && off.has(connection.providerToolkit),
+    switchedOff: off(connection),
     logo: listKey && logos.has(listKey) ? logoPath(listKey) : null,
     bricks: connection.grants
       // A Brick that waits deleted for Undo uses nothing and is not listed; a room bot that uses it through a lend is listed under "Lent to"
@@ -439,9 +449,17 @@ export async function listConnections(ownerId: string): Promise<ConnectionView[]
   return confirmed.map((row) => toView(row, off, logos));
 }
 
-/** The keys of the Apps a super admin turned off (one small setting, kept in memory for a few seconds). */
-async function appsSwitchedOff(): Promise<Set<string>> {
-  return new Set([...(await readOverrides())].filter(([, override]) => override.enabled === false).map(([key]) => key));
+type SwitchedOff = (connection: Pick<AppConnection, 'source' | 'providerToolkit' | 'catalogKey'>) => boolean;
+
+/**
+ * Which connections are of an App a super admin turned off (one small setting, kept in memory for a few seconds): a ready-made one, and one
+ * made with that App's own sign-in.
+ */
+async function appsSwitchedOff(): Promise<SwitchedOff> {
+  const off = new Set([...(await readOverrides())].filter(([, override]) => override.enabled === false).map(([key]) => key));
+  const own = off.size > 0 ? await ownSignInAppKeys() : new Set<string>();
+  return (connection) =>
+    off.has(connection.providerToolkit ?? '') || (connection.source === 'listed' && own.has(connection.catalogKey ?? '') && off.has(connection.catalogKey ?? ''));
 }
 
 export async function readConnection(connectionId: string, ownerId: string): Promise<ConnectionView | null> {

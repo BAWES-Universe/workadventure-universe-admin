@@ -2,17 +2,21 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { Cpu, ExternalLink } from 'lucide-react';
+import { ChevronRight, Cpu, ExternalLink, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { PickCard, PickChip, Radio } from '@/components/ui/choice';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, StatLine } from '../../components/ds';
 import styles from '../../components/ds/ds.module.css';
 import { dollars } from '@/lib/costs-words';
-import { GITHUB_APP_KEY, askedLine, byRouteLine, costLine, costTotalLabel, costTotalNote, dayWords, githubAppWords, runsOnWords, sheetLine, usesLine } from '@/lib/app-demand-words';
+import { GITHUB_APP_KEY, askedLine, byRouteLine, costLine, costTotalLabel, costTotalNote, dayWords, findWords, githubAppWords, runsOnWords, sheetLine, signInWords, connectWords, usesLine } from '@/lib/app-demand-words';
 import type { AppRow, DemandReport } from '@/lib/app-demand';
 import type { AppRouteName } from '@/lib/app-routes';
+import { AddedAppSheet, AddedAppsList, useAddedApps } from './added-apps';
+import { addedWords } from '@/lib/added-apps/words';
+import type { AddedAppView } from '@/lib/added-apps/admin';
 
 const RANGES = [7, 30, 90];
 
@@ -88,11 +92,41 @@ export default function AppsDemandPage() {
     load();
   }, [load]);
 
+  // The Apps added from here, and the sheet that adds one (null) or changes one
+  const added = useAddedApps();
+  const [adding, setAdding] = useState<{ app: AddedAppView | null } | null>(null);
+
+  // Search over every App, used or not. Only the latest answer shows
+  const [query, setQuery] = useState('');
+  const [found, setFound] = useState<{ q: string; apps: AppRow[] | null } | null>(null);
+  const latestFind = useRef(0);
+  const q = query.trim();
+  useEffect(() => {
+    const mine = ++latestFind.current;
+    if (!q) return;
+    const timer = setTimeout(async () => {
+      let apps: AppRow[] | null = null;
+      try {
+        const { authenticatedFetch } = await import('@/lib/client-auth');
+        const response = await authenticatedFetch(`/api/admin/apps-find?q=${encodeURIComponent(q)}`);
+        if (response.ok) apps = ((await response.json()) as { apps: AppRow[] }).apps;
+      } catch {
+        // Said below as a search that failed
+      }
+      if (mine === latestFind.current) setFound({ q, apps });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [q]);
+
   // A save can finish after the days were changed: it must read the days now shown, not the days it started with
   const loadRef = useRef(load);
   loadRef.current = load;
 
-  const app = report?.apps.find((row) => row.key === open) ?? null;
+  // An App that was used in these days is shown with its figures, also when it was found by search
+  const results = q && found?.q === q && found.apps ? found.apps.map((row) => report?.apps.find((used) => used.key === row.key) ?? row) : null;
+  const searchFailed = !!q && found?.q === q && found.apps === null;
+  const shownApps = q ? (results ?? []) : (report?.apps ?? []);
+  const app = report?.apps.find((row) => row.key === open) ?? found?.apps?.find((row) => row.key === open) ?? null;
   const thisOpening = opening.current;
 
   return (
@@ -113,6 +147,9 @@ export default function AppsDemandPage() {
         }
         actions={
           <>
+            <Button className="h-11" onClick={() => setAdding({ app: null })} data-testid="apps-add">
+              {addedWords.add}
+            </Button>
             <Button asChild variant="outline" className="h-11">
               <Link href="/admin/ai-providers/apps-asked" data-testid="apps-asked-link">Asked for</Link>
             </Button>
@@ -139,10 +176,16 @@ export default function AppsDemandPage() {
               {costTotalNote(report.totals.cost)}
             </p>
           )}
+          <div className="relative">
+            <Search size={16} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" className="h-11 ps-9" aria-label={findWords.label} placeholder={findWords.placeholder} value={query} onChange={(event) => setQuery(event.target.value)} data-testid="apps-find" />
+          </div>
+          <AddedAppsList apps={added.apps} failed={added.failed} retry={added.load} query={query} onEdit={(app) => setAdding({ app })} />
+
           <section aria-labelledby="apps-used" className="min-w-0" data-testid="apps-used">
-            <SectionHeader id="apps-used" title="Most used, by cost to us" count={report.apps.length} />
+            <SectionHeader id="apps-used" title={q ? findWords.found : 'Most used, by cost to us'} count={q ? results?.length : report.apps.length} />
             <div className="grid min-w-0 gap-0.5">
-              {report.apps.map((row) => (
+              {shownApps.map((row) => (
                 <button key={row.key} type="button" className={`${styles.row} text-left`} onClick={() => setOpen(row.key)} data-testid={`apps-row-${row.key}`}>
                   <div className={styles.rowText}>
                     <strong className="text-sm font-semibold leading-snug">{row.name}</strong>
@@ -162,7 +205,10 @@ export default function AppsDemandPage() {
                 </button>
               ))}
             </div>
-            {report.apps.length === 0 && <p className="text-sm text-muted-foreground">No Apps have been used in these days.</p>}
+            {!q && report.apps.length === 0 && <p className="text-sm text-muted-foreground">No Apps have been used in these days.</p>}
+            {q && !results && !searchFailed && <p className="text-sm text-muted-foreground">{findWords.looking}</p>}
+            {results?.length === 0 && <p className="text-sm text-muted-foreground" data-testid="apps-find-none">{findWords.none}</p>}
+            {searchFailed && <p role="alert" className="text-sm text-destructive" data-testid="apps-find-failed">{findWords.failed}</p>}
             <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
               “Instant” Apps work without connecting anything and use people’s Instant Apps credit. Apps on their own account stay free for them; the small cost here is ours. Tap an App to see more or change what it runs on.
             </p>
@@ -187,8 +233,10 @@ export default function AppsDemandPage() {
         </>
       )}
 
+      <AddedAppSheet open={adding !== null} app={adding?.app ?? null} onClose={() => setAdding(null)} onSaved={added.load} />
+
       <Sheet open={app !== null} onOpenChange={(next) => !next && setOpen(null)}>
-        <SheetContent side="bottom" data-testid="apps-sheet">
+        <SheetContent side="bottom" className="max-h-[92dvh] overflow-y-auto" data-testid="apps-sheet">
           {app && report && <RouteSheet key={`${app.key}:${app.routeVersion}`} app={app} githubApp={githubApp} days={report.days} note={note} onNote={(words) => opening.current === thisOpening && setNote(words)} onClose={() => opening.current === thisOpening && setOpen(null)} onSaved={() => loadRef.current()} />}
         </SheetContent>
       </Sheet>
@@ -278,6 +326,11 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
             {githubAppWords.runsOnOnly}
           </p>
         )}
+        {app.ownSignIn && (
+          <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-sign-in-runs-on-note">
+            {signInWords.runsOnOnly(app.name)}
+          </p>
+        )}
         <PickCard role="radio" tabIndex={route === 'composio' ? 0 : -1} picked={route === 'composio'} indicator={<Radio checked={route === 'composio'} />} title="Composio" onClick={() => setRoute('composio')} data-testid="apps-route-composio" />
         <PickCard
           role="radio"
@@ -292,9 +345,24 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
         />
       </div>
 
+      {app.signsIn && (
+        <Link href={`/admin/ai-providers/apps/${encodeURIComponent(app.key)}`} className="flex min-h-11 items-center justify-between gap-3 rounded-2xl border bg-card p-3 text-sm font-semibold" data-testid="apps-connect-link">
+          {connectWords.open}
+          <ChevronRight size={18} aria-hidden="true" className="shrink-0 rtl:rotate-180" />
+        </Link>
+      )}
+
       <p className="rounded-2xl border bg-card p-3 text-sm leading-relaxed text-muted-foreground" data-testid="apps-sheet-note">
-        People see no change: same name, same price, same credit. New runs go to the one you pick, so what people pay stays with us.
-        {app.onOwnVersionAtMostMicros !== null && app.byRoute.composio.uses > 0 && <> The same {app.byRoute.composio.uses.toLocaleString('en')} uses would cost us at most {dollars(app.onOwnVersionAtMostMicros)} on our own version.</>} Runs already going finish where they started. You can move it back any time.
+        {app.ownSignIn ? (
+          signInWords.note(app.name)
+        ) : app.ownSignIn === false ? (
+          signInWords.backNote(app.name)
+        ) : (
+          <>
+            People see no change: same name, same price, same credit. New runs go to the one you pick, so what people pay stays with us.
+            {app.onOwnVersionAtMostMicros !== null && app.byRoute.composio.uses > 0 && <> The same {app.byRoute.composio.uses.toLocaleString('en')} uses would cost us at most {dollars(app.onOwnVersionAtMostMicros)} on our own version.</>} Runs already going finish where they started. You can move it back any time.
+          </>
+        )}
       </p>
 
       {shown && (
