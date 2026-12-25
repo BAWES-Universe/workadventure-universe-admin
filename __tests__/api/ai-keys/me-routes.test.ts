@@ -68,6 +68,18 @@ describe('GET /api/me/ai-keys', () => {
     expect(transaction.mock.calls[0][1]).toEqual({ isolationLevel: 'RepeatableRead' });
   });
 
+  it('offers no "nothing moves" buttons for a Brick whose own model is marked Not working: it replies on another', async () => {
+    provider.findMany.mockResolvedValue([{ ...row, refusedBricks: { 'brick-1': 3, 'brick-2': 3 }, settings: { kind: 'deepseek', refusedModels: { 'deepseek-v4-pro': '2026-12-25T00:00:00.000Z' } } }]);
+    botRows.findMany.mockResolvedValue([
+      { id: 'brick-1', name: 'Moved', aiProviderRef: 'key-1', aiModel: 'deepseek-v4-pro' },
+      { id: 'brick-2', name: 'Sam', aiProviderRef: 'key-1', aiModel: null },
+    ]);
+    usage.groupBy.mockResolvedValue([]);
+    const body = await (await list()).json();
+    expect(body.keys[0].bricks.map((brick: { id: string }) => brick.id)).toEqual(['brick-2']);
+    expect(body.keys[0].refusedReplies).toBe(3);
+  });
+
   it('says how many models a key has when the provider last listed them, and nothing for a key not counted yet (#575)', async () => {
     provider.findMany.mockResolvedValue([
       { ...row, settings: { kind: 'deepseek', modelCount: 3 } },

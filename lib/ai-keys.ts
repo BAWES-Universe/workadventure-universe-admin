@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
-import { cleanFacts, lendModels, modelFactsOf, noModelWorks, refusedModels, servedModel } from '@/lib/ai-key-model-list';
+import { cleanFacts, isRefusedModel, lendModels, modelFactsOf, noModelWorks, refusedModels, servedModel } from '@/lib/ai-key-model-list';
 import { readReplyLimits, type ReplyLimits } from '@/lib/bot-limit-values';
 
 export type { AiKeyKind };
@@ -136,8 +136,9 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     const settings = (row.settings ?? {}) as { kind?: unknown; modelCount?: unknown };
     // Each of the owner's Bricks on this key has its own run, shown from its third refusal: one refused once is not shown with another's
     const runs = row.downSince ? {} : readRefusedBricks(row.refusedBricks);
+    // ...and only while it still replies on the model it picked: on one marked Not working it is served another, so "nothing moves" would not be so
     const refused = bricks
-      .filter((brick) => brick.aiProviderRef === row.providerId && (runs[brick.id] ?? 0) >= REFUSED_REPLIES_TO_SHOW)
+      .filter((brick) => brick.aiProviderRef === row.providerId && (runs[brick.id] ?? 0) >= REFUSED_REPLIES_TO_SHOW && !isRefusedModel(row.settings, brick.aiModel ?? row.model ?? ''))
       .map((brick) => ({ id: brick.id, name: brick.name, model: brick.aiModel ?? row.model, count: runs[brick.id] }));
     const refusedBricks = refused.map((brick) => ({ id: brick.id, name: brick.name, model: brick.model }));
     const info = kindInfo(settings.kind);
