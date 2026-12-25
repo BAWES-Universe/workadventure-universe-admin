@@ -224,7 +224,8 @@ run('a key\'s refused replies, in a real database', () => {
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-z'], facts: {} });
     (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockResolvedValueOnce({ ok: true });
     await checkAndRecord(await asRow());
-    expect((await keyRow()).model).toBe('gpt-z');
+    // The model the owner chose for another Brick is asked ahead of the ones merely listed
+    expect((await keyRow()).model).toBe('gpt-y');
     expect(await runOf(providerId)).toEqual({ [explicit.id]: 2 });
   });
 
@@ -273,7 +274,7 @@ run('a key\'s refused replies, in a real database', () => {
     // The follower was refused on the old model before the check; the report reaches Orbit after it, naming the number it went out on
     await recordReply(providerId, { ok: false, status: 400 }, follower.id, 'gpt-z', before.follower);
     expect(await runOf(providerId)).toEqual({});
-    await recordReply(providerId, { ok: false, status: 400 }, follower.id, 'gpt-z', before.follower + 1);
+    await recordReply(providerId, { ok: false, status: 400 }, follower.id, 'gpt-y', before.follower + 1);
     expect(await runOf(providerId)).toEqual({ [follower.id]: 1 });
   });
 
@@ -647,8 +648,80 @@ run('a key\'s refused replies, in a real database', () => {
     await markModels(await key.read(), { refused: ['gpt-x'] });
     others = ok;
     const marked = await key.read();
-    await askRefusedModelsIfDue(marked, new Date(Date.now() + 6 * 60_000), () => checkAndRecord(marked, { afterReply: true }));
+    await askRefusedModelsIfDue(marked, new Date(Date.now() + 6 * 60_000), () => checkAndRecord(marked, { replaceOnly: true }));
     expect(await key.read()).toMatchObject({ model: 'gpt-y', downSince: null });
+  });
+
+  const gone = { ok: false, reason: 'gone', status: 404, message: 'gone' };
+  /** A Brick of the key's owner on a model of its own. */
+  const brickOn = async (providerId: string, model: string) => {
+    const { ownerId } = await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    const brick = await createBrick({ ownerId: ownerId!, name: `Own ${model}` });
+    await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: providerId, aiModel: model } });
+  };
+
+  it('the look for a replacement never takes the key Down when none answers', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'a', 'b', 'c', 'd'], () => gone);
+    await markModels(await key.read(), { refused: ['gpt-x'] });
+    const marked = await key.read();
+    await askRefusedModelsIfDue(marked, new Date(Date.now() + 6 * 60_000), () => checkAndRecord(marked, { replaceOnly: true }));
+    expect(await key.read()).toMatchObject({ model: 'gpt-x', downSince: null });
+  });
+
+  it('it asks the models the owner’s Bricks are on first, listed or not', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'a', 'b', 'c', 'd'], (model) => (model === 'mine' ? ok : gone));
+    await brickOn(key.providerId, 'mine');
+    await markModels(await key.read(), { refused: ['gpt-x'] });
+    const marked = await key.read();
+    (probeChat as jest.Mock).mockClear();
+    await checkAndRecord(marked, { replaceOnly: true });
+    expect((probeChat as jest.Mock).mock.calls.map(([call]) => call.model)).toEqual(['gpt-x', 'mine']);
+    expect(await key.read()).toMatchObject({ model: 'mine', downSince: null });
+  });
+
+  it('a model that fails real replies but passes the tiny request is told of once and waits longer each time', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'flaky'], () => ok);
+    const settings = async () => (await key.read()).settings as { tripped?: Record<string, number>; refusedModels?: Record<string, string> };
+    const fail = async () => {
+      for (let i = 0; i < 5; i += 1) await recordReply(key.providerId, { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'flaky' });
+    };
+    await brickOn(key.providerId, 'flaky');
+    const ownerId = (await key.read()).ownerId!;
+    const notices = () => prisma.userNotice.count({ where: { userId: ownerId, dismissedAt: null, dedupeKey: { startsWith: `model:${key.providerId}:flaky:` } } });
+    await fail();
+    expect((await settings()).tripped).toEqual({ flaky: 1 });
+    expect(await notices()).toBe(1);
+    await askRefusedModelsIfDue(await key.read(), new Date(Date.now() + 6 * 60_000));
+    expect(await key.marks()).toEqual([]);
+    await fail();
+    expect((await settings()).tripped).toEqual({ flaky: 2 });
+    expect(await notices()).toBe(1);
+    // Twice tripped: six minutes is not yet enough
+    await askRefusedModelsIfDue(await key.read(), new Date(Date.now() + 6 * 60_000));
+    expect(await key.marks()).toEqual(['flaky']);
+    await askRefusedModelsIfDue(await key.read(), new Date(Date.now() + 11 * 60_000));
+    expect(await key.marks()).toEqual([]);
+    // A real reply that works ends it
+    await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'flaky' });
+    expect((await settings()).tripped).toEqual({});
+    expect(await notices()).toBe(0);
+  });
+
+  it('the notice for a model with no credit says so', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], (model) => (model === 'gpt-x' ? ok : broke));
+    await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+    const notice = await prisma.userNotice.findFirstOrThrow({ where: { dedupeKey: { startsWith: `model:${key.providerId}:paid-1:` } } });
+    expect(notice.body).toContain('there isn’t enough credit for this model on your key.');
+  });
+
+  it('many refusals for credit between working replies ask at most once in the wait', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], () => ok);
+    (probeModels as jest.Mock).mockClear();
+    for (let i = 0; i < 10; i += 1) {
+      await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+      await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'gpt-x' });
+    }
+    expect((probeModels as jest.Mock).mock.calls.length).toBeLessThanOrEqual(2);
   });
 
   it('no credit on two paid models marks each alone and leaves the key Working on the free one', async () => {

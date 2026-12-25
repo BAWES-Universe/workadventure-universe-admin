@@ -285,7 +285,7 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
     // For other people the lend to this universe decides which of the key's models may run (#575), as for any bot
     const mayUse = lent?.ok ? lent.lendModels : verdict.lendModels;
     // Models their provider refused are asked again now and then; the Brick is served another meanwhile and does not wait
-    void askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { afterReply: true }));
+    void askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { replaceOnly: true }));
     // Every model this Brick may use here is refused: the key can't answer it, so the owner's choice for a Down key applies
     if (noModelWorks(chosen, key, mayUse)) {
       if (key.ifDown === 'stop') return { status: 200, body: { source: 'resting', keyOwnerId: provider.ownerId, restingLine: RESTING_LINE } };

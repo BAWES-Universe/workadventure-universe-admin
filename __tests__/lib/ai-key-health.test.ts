@@ -1462,14 +1462,14 @@ describe('health is kept for each model', () => {
 
   it('no credit on one model alone asks the check model, and marks only the one that failed', async () => {
     chat.mockResolvedValueOnce({ ok: false, reason: 'credit', status: 402, message: 'no credit' }).mockResolvedValue({ ok: true });
-    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true, sent: 'deepseek-v4-pro' })).toEqual({ ok: true, refused: ['deepseek-v4-pro'] });
+    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true, sent: 'deepseek-v4-pro' })).toEqual({ ok: true, refused: ['deepseek-v4-pro'], unpaid: ['deepseek-v4-pro'] });
   });
 
   it('no credit for the check model alone marks it and keeps the owner’s choice; none replying takes the key Down for credit', async () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
     const broke = { ok: false, reason: 'credit', status: 402, message: 'no credit' };
     chat.mockResolvedValueOnce(broke).mockResolvedValue({ ok: true });
-    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true })).toEqual({ ok: true, refused: ['deepseek-v4-flash'] });
+    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true })).toEqual({ ok: true, refused: ['deepseek-v4-flash'], unpaid: ['deepseek-v4-flash'] });
     chat.mockReset().mockResolvedValue(broke);
     const none = await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true });
     expect(none).toMatchObject({ ok: false, reason: 'credit' });
@@ -1483,7 +1483,8 @@ describe('health is kept for each model', () => {
   });
 
   /** A Working key one failure into a run, with two listed models; `working` are the ones that answer a tiny request. */
-  const failing = (failures: number, working: string[]) => {
+  const failing = (failures: number, working: string[], onModel = failures) => {
+    (prisma.$queryRaw as unknown as jest.Mock).mockReset().mockResolvedValue([{ n: onModel }]);
     const row = { ...hosted, model: 'deepseek-v4-flash', failedReplies: failures - 1, refusedInARow: 0 };
     db.findFirst.mockResolvedValue(row);
     db.findUnique.mockResolvedValue(row);
@@ -1507,6 +1508,12 @@ describe('health is kept for each model', () => {
     failing(5, ['deepseek-v4-flash', 'deepseek-v4-pro']);
     await recordReply('key-1', { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'deepseek-v4-pro' });
     expect(writes().some((data) => data.settings?.refusedModels?.['deepseek-v4-pro'])).toBe(true);
+  });
+
+  it('a run mixed over two models is not taken as one model’s: the one that failed once is left alone while it answers', async () => {
+    failing(5, ['deepseek-v4-flash', 'deepseek-v4-pro'], 1);
+    await recordReply('key-1', { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'deepseek-v4-pro' });
+    expect(writes().some((data) => data.settings || data.downSince)).toBe(false);
   });
 
   it('failures reported together ask once', async () => {
