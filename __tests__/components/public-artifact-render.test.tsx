@@ -27,8 +27,18 @@ const say = async (source: Window | null, data: unknown = { universe: DRAWN }) =
   await act(async () => { window.dispatchEvent(new MessageEvent('message', { source, data })); });
 };
 /** The frame loads, and the page in it says it was drawn. */
-const draw = async (frame: HTMLIFrameElement) => {
+/** What the page posted to itself and has not yet had back (jsdom would deliver it without saying who sent it). */
+let notes: unknown[];
+const caughtUp = async () => {
+  for (const note of notes.splice(0)) await say(window, note);
+};
+/** The frame loads, and the page around it has caught up with what was said before. */
+const load = async (frame: HTMLIFrameElement) => {
   fireEvent.load(frame);
+  await caughtUp();
+};
+const draw = async (frame: HTMLIFrameElement) => {
+  await load(frame);
   await say(frame.contentWindow);
 };
 let navigation: string;
@@ -43,6 +53,8 @@ beforeEach(() => {
   visible = 'visible';
   ready = 'interactive';
   paints.clear();
+  notes = [];
+  jest.spyOn(window, 'postMessage').mockImplementation((note: unknown) => { notes.push(note); });
   let serial = 0;
   Object.defineProperties(performance, {
     getEntriesByType: { configurable: true, value: () => [{ type: navigation, activationStart }] },
@@ -107,7 +119,7 @@ it.each([
   ['a bare string from the page', (frame: HTMLIFrameElement) => frame.contentWindow, DRAWN],
 ])('never takes a load alone, or %s, for a render', async (_, source, data) => {
   const { frame } = mount();
-  fireEvent.load(frame);
+  await load(frame);
   await say(source(frame), data);
   settle();
   expect(sent).not.toHaveBeenCalled();
@@ -117,9 +129,14 @@ it('asks the page that has loaded, and forgets what was said in that window befo
   const { frame } = mount();
   const asked = jest.fn();
   frame.contentWindow!.postMessage = asked;
-  // Said by a page that was replaced before it finished loading
+  // Said by a page that was replaced before it finished loading: heard before the load, or still arriving after it
   await say(frame.contentWindow);
   fireEvent.load(frame);
+  await say(frame.contentWindow);
+  settle();
+  expect(sent).not.toHaveBeenCalled();
+  asked.mockClear();
+  await caughtUp();
   settle();
   expect(sent).not.toHaveBeenCalled();
   expect(asked).toHaveBeenCalledWith({ universe: DRAWN + '?' }, '*');
@@ -136,8 +153,8 @@ it.each(['no load', 'hidden', 'offscreen', 'transparent', 'closed', 'error', 'se
   const { frame, unmount } = mount();
   if (scenario === 'offscreen') frame.getBoundingClientRect = () => new DOMRect(-500, 0, 300, 300);
   if (scenario === 'transparent') frame.style.opacity = '0';
+  if (scenario !== 'no load') await load(frame);
   await say(frame.contentWindow);
-  if (scenario !== 'no load') fireEvent.load(frame);
   if (scenario === 'error') fireEvent.error(frame);
   if (scenario === 'second load') fireEvent.load(frame);
   if (scenario === 'pagehide') window.dispatchEvent(new Event('pagehide'));

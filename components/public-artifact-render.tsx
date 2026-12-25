@@ -19,6 +19,9 @@ function visible(frame: HTMLIFrameElement): boolean {
 // What a served page says to its parent once it has loaded (the script added to it, lib/page-links.ts), and the question
 // that asks a page that may have loaded before anyone here was listening.
 const DRAWN = 'universe-artifact-drawn';
+// What this page posts to itself when the frame loads. Messages arrive in the order they were posted, so once this one is
+// back, nothing an earlier document in the frame said is still on its way.
+const CAUGHT_UP = 'universe-artifact-caught-up';
 
 // A browser fires iframe load even for error pages, and hides the status of a file on another origin, so only the page
 // itself can say it was drawn. It is given no token, and one that can say so is running. A page without the line, and a
@@ -65,6 +68,7 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
     let loaded = document.readyState === 'complete';
     let cancelled = false;
     let drawn = false;
+    let behind = false;
     let paint: number | undefined;
     function cancel() {
       cancelled = true;
@@ -89,16 +93,25 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
     function loadedOnce() {
       if (loaded) return cancel();
       loaded = true;
-      // What an earlier document in this window said is not about this one: the one that has loaded is asked
+      if (markdown) return check();
+      // What an earlier document in this window said is not about this one: it is dropped, also what is still arriving, and
+      // then the one that has loaded is asked
       drawn = false;
-      ask();
-      check();
+      behind = true;
+      window.postMessage({ universe: CAUGHT_UP }, window.location.origin);
     }
     function hostLoaded() {
       loaded = true;
       check();
     }
     function heard(event: MessageEvent) {
+      if (behind) {
+        if (event.source === window && event.data?.universe === CAUGHT_UP) {
+          behind = false;
+          ask();
+        }
+        return;
+      }
       // Only the frame's own window, and only those words
       if (markdown || !frame || event.source !== frame.contentWindow || event.data?.universe !== DRAWN) return;
       drawn = true;
