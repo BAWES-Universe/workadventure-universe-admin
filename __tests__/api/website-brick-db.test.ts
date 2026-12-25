@@ -262,6 +262,26 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect((await visitorChat(siteKey, token)).messages.map((one) => one.text)).toEqual(['Do you teach?', 'Yes, two of them.']);
   });
 
+  it('keeps words with half of a two-part character, so closing never fails for good', async () => {
+    const token = await visitor('203.0.113.15');
+    const first = turnSchema.parse(turn(token, '203.0.113.15', 'Do you teach \uD83E?'));
+    expect(await claimTurn(first)).toMatchObject({ allowed: true });
+    await finishTurn(first.turnId, { failed: false, text: 'Yes \uDDEA, two.' });
+    expect((await visitorChat(siteKey, token)).messages.map((one) => one.text)).toEqual(['Do you teach \uFFFD?', 'Yes \uFFFD, two.']);
+  });
+
+  it('keeps the words that arrive after a try was closed from the note of its start', async () => {
+    const token = await visitor('203.0.113.16');
+    const first = turn(token, '203.0.113.16');
+    const claim = await claimTurn(first);
+    if (!claim.allowed) throw new Error('not allowed');
+    await finishTurn(first.turnId, { failed: true, text: '', called: true, attempt: claim.attempt });
+    await finishTurn(first.turnId, { failed: false, text: 'Yes, two of them.', attempt: claim.attempt });
+    await finishTurn(first.turnId, { failed: false, text: 'Yes, two of them.', attempt: claim.attempt });
+    expect((await visitorChat(siteKey, token)).messages.map((one) => one.text)).toEqual([first.message, 'Yes, two of them.']);
+    expect(await claimTurn(first)).toEqual({ allowed: false, answered: 'Yes, two of them.' });
+  });
+
   it('stops one visitor at their limit, also from a fresh chat, and says when', async () => {
     await saveWebsite(brickId, sara.id, { perVisitorReplies: 2, perVisitorSeconds: 60 });
     const now = new Date();
@@ -315,6 +335,20 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect((await send()).status).toBe(200);
     expect((await send()).status).toBe(200);
     expect(await prisma.botsAiUsage.count({ where: { botId: brickId } })).toBe(before + 1);
+  });
+
+  it('lets the report of what came of a call take the place of the note that it started', async () => {
+    const send = (tokensUsed: number, error: boolean) =>
+      reportUsage(
+        request('POST', '/api/bots/ai-usage', { botId: brickId, userId: sara.uuid, isGuest: false, channel: 'website', providerId: serverProviderId, tokensUsed, error, eventId: `web:${tag}-noted` }, { Authorization: `Bearer ${SERVICE_TOKEN}` }),
+      );
+    const before = await prisma.botsAiUsage.count({ where: { botId: brickId } });
+    expect((await send(0, true)).status).toBe(200);
+    expect((await send(9, false)).status).toBe(200);
+    // And never the other way round
+    expect((await send(0, true)).status).toBe(200);
+    expect(await prisma.botsAiUsage.count({ where: { botId: brickId } })).toBe(before + 1);
+    expect(await prisma.botsAiUsage.findFirst({ where: { botId: brickId }, orderBy: { id: 'desc' } })).toMatchObject({ tokensUsed: 9, error: false });
   });
 
   it('asks for a usage report again when the person it is for could not be looked up', async () => {

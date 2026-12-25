@@ -367,15 +367,20 @@ async function filesOfVisitor(visitorId: string, ids: string[]) {
 /** Which limit stopped a visitor's reply. `resetsAt` only when that limit has a time to give. */
 export type WebsiteLimit = { kind: 'visitor' | 'total' | 'owner' | 'unavailable'; resetsAt: string | null };
 
-/** The database holds no NUL character: left in, keeping the words fails, and the same request fails again each time it is sent. */
-const withoutNul = (value: unknown) => (typeof value === 'string' ? value.replaceAll('\u0000', '') : value);
+/**
+ * The database holds no NUL character and no half of a two-part character: left in, keeping the words fails, and the same request
+ * fails again each time it is sent.
+ */
+const storable = (value: unknown) => (typeof value === 'string' ? value.replaceAll('\u0000', '').replace(/\p{Surrogate}/gu, '\uFFFD') : value);
+/** The first `chars` of a text, never ending on half a character. */
+const firstChars = (text: string, chars: number) => storable(text.slice(0, chars)) as string;
 
 export const turnSchema = z
   .object({
     key: z.string().max(40),
     token: z.string().max(100),
     turnId: z.string().regex(/^[A-Za-z0-9._:-]{8,64}$/),
-    message: z.preprocess(withoutNul, z.string().max(200_000)),
+    message: z.preprocess(storable, z.string().max(200_000)),
     files: z.array(z.string().uuid()).max(FILES_MAX).default([]),
     ip: z.string().max(100).default(''),
   })
@@ -459,7 +464,7 @@ export function websiteSteering(website: Pick<WebsiteBrick, 'instructions' | 'no
   const knowledge = [
     website.instructions ? `Instructions from ${website.company}:\n${website.instructions}` : '',
     website.notes.length ? `Notes for visitors:\n${website.notes.map((note) => `- ${note}`).join('\n')}` : '',
-    ...pagesOf(website.pages).filter((page) => !page.failed).map((page) => `Public page ${page.url}${page.title ? ` (${page.title})` : ''}:\n${page.text.slice(0, readChars)}`),
+    ...pagesOf(website.pages).filter((page) => !page.failed).map((page) => `Public page ${page.url}${page.title ? ` (${page.title})` : ''}:\n${firstChars(page.text, readChars)}`),
     website.linkLabel && website.linkUrl ? `${website.linkLabel}: ${website.linkUrl}` : '',
   ]
     .filter(Boolean)
@@ -504,7 +509,7 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
 
   const credentials = await websiteCredentials(website);
   if (!credentials) return { allowed: false, limit: { kind: 'unavailable', resetsAt: null } };
-  const message = text.slice(0, credentials.limits.readChars);
+  const message = firstChars(text, credentials.limits.readChars);
   const ipHash = hashIp(input.ip);
   const payer = credentials.source === 'own-key' ? 'own-key' : 'universe-ai';
 
@@ -560,7 +565,7 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
     attempt,
     botId: website.botId,
     system: websiteSteering({ ...website, name: website.bot.name, company: companyOf(website) }, credentials.limits.roomChars, credentials.limits.readChars),
-    history: earlier.reverse().map((one) => ({ from: one.sender, text: one.text.slice(0, credentials.limits.readChars) })),
+    history: earlier.reverse().map((one) => ({ from: one.sender, text: firstChars(one.text, credentials.limits.readChars) })),
     message,
     files: attached.map((file) => ({ id: file.id, name: file.name, type: file.type })),
     credentials,
@@ -569,7 +574,7 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
 }
 
 /** `called`: whether the AI provider was called for this try. */
-export const finishSchema = z.object({ failed: z.boolean().default(false), text: z.preprocess(withoutNul, z.string().max(200_000).default('')), called: z.boolean().default(true), attempt: z.string().max(64).optional() }).strict();
+export const finishSchema = z.object({ failed: z.boolean().default(false), text: z.preprocess(storable, z.string().max(200_000).default('')), called: z.boolean().default(true), attempt: z.string().max(64).optional() }).strict();
 
 /** A try that failed before any call was made costs nothing and stops counting. */
 async function giveBack(reply: WebsiteReply, now: Date) {
@@ -597,6 +602,7 @@ export async function finishTurn(turnId: string, input: z.input<typeof finishSch
   const reply = await prisma.websiteReply.findFirst({ where: { turnId, finishedAt: null, ...(attempt ? { id: attempt } : {}) } });
   if (!reply) {
     if (!(await prisma.websiteReply.findFirst({ where: { turnId }, select: { id: true } }))) throw new WebsiteError('Reply not found', 404);
+    if (attempt && !said && text.trim()) await keepLateWords(turnId, attempt, text, now);
     return { turnId };
   }
   const failed = said || !text.trim();
@@ -615,6 +621,21 @@ export async function finishTurn(turnId: string, input: z.input<typeof finishSch
   return { turnId };
 }
 
+/**
+ * The words of a try that was first closed as failed: a bot server that stopped mid-call closes it from its note of the start, and the
+ * words can still arrive after that from the one that had them. Kept only while no other try of the turn is open or answered.
+ */
+async function keepLateWords(turnId: string, attempt: string, text: string, now: Date) {
+  await prisma.$transaction(async (tx) => {
+    const late = await tx.websiteReply.findFirst({ where: { id: attempt, turnId, failed: true, givenBack: false } });
+    if (!late || (await tx.websiteReply.count({ where: { turnId, id: { not: attempt }, OR: [{ finishedAt: null }, { failed: false }] } }))) return;
+    const changed = await tx.websiteReply.updateMany({ where: { id: attempt, failed: true }, data: { failed: false } });
+    if (changed.count && (await tx.websiteVisitor.findUnique({ where: { id: late.visitorId }, select: { id: true } }))) {
+      await tx.websiteMessage.create({ data: { visitorId: late.visitorId, turnId, sender: 'brick', text, createdAt: now } });
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // "Talk to a person"
 // ---------------------------------------------------------------------------------------------------------------------
@@ -624,7 +645,7 @@ export const handoffSchema = z
     key: z.string().max(40),
     token: z.string().max(100),
     requestId: z.string().regex(/^[A-Za-z0-9._:-]{8,64}$/),
-    question: z.preprocess(withoutNul, z.string().trim().min(1).max(4000)),
+    question: z.preprocess(storable, z.string().trim().min(1).max(4000)),
     email: z.union([z.string().trim().email().max(254), z.literal('')]).default(''),
     // Nothing is attached unless the visitor ticked it
     includeChat: z.boolean().default(false),

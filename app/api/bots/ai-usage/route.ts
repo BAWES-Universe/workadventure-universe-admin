@@ -67,7 +67,7 @@ export async function POST(request: NextRequest) {
 
     if (!provider) {
       // A website report sent again after its key was removed cannot be kept: a row needs its key. Said here, so it is never lost in silence
-      if (acknowledged) console.error('A website reply was not recorded, its key is gone:', { botId, providerId, tokensUsed, timestamp });
+      if (acknowledged) console.error('A website reply was not recorded, its key is gone:', { eventId: ownId, botId, providerId, tokensUsed, timestamp });
       return NextResponse.json(
         { error: 'Provider not found' },
         { status: 404 }
@@ -99,6 +99,10 @@ export async function POST(request: NextRequest) {
         if ((err as { code?: string } | null)?.code !== 'P2002') throw err;
         const written = await prisma.botsAiUsage.findUnique({ where: { reportKey } });
         if (!written) throw err;
+        // A website call is first noted as started, with nothing known of it, and a bot server that finds only the note sends it. The
+        // report of what came of the call can still arrive after: it takes the note's place
+        const onlyNoted = acknowledged && written.error && written.tokensUsed === 0;
+        if (onlyNoted && ((row.tokensUsed ?? 0) > 0 || !row.error)) return prisma.botsAiUsage.update({ where: { reportKey }, data: row });
         return written;
       }
     };
