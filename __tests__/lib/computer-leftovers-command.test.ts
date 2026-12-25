@@ -1,6 +1,6 @@
 /** @jest-environment node */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CLEAR_LEFTOVERS_COMMAND } from '@/lib/computer-leftovers';
@@ -31,6 +31,17 @@ describe('clearing building leftovers on a computer', () => {
     expect(run()).toBe(0);
     expect([there('site/node_modules'), there('py/__pycache__'), there('.cache/pip')]).toEqual([false, false, false]);
     expect([there('site/package.json'), there('kept/node_modules/mine.txt'), there('.tool/node_modules/b')]).toEqual([true, true, true]);
+  });
+
+  it('passes by a folder it cannot open, instead of failing the whole run', () => {
+    put('shut/inside');
+    chmodSync(join(home, 'shut'), 0o000);
+    try {
+      expect(run()).toBe(0);
+      expect(there('site/node_modules')).toBe(false);
+    } finally {
+      chmodSync(join(home, 'shut'), 0o755);
+    }
   });
 
   it('tries every step, and says so when any one of them fails', () => {

@@ -48,13 +48,13 @@ export class Leftovers {
 /**
  * The command that removes them, run in the home folder by the computer's own user. Each step ends itself, so nothing is still
  * removing once the two minutes Orbit waits are over and a job may start. Every step counts: if any one fails or runs out of
- * time, the command says so.
+ * time, the command says so. A folder the computer's user cannot open is passed by, so one of them never fails the rest.
  */
 export const CLEAR_LEFTOVERS_COMMAND = [
   'cd "$HOME" || exit 1',
   'failed=0',
-  `timeout 50 find . -mindepth 1 -name '.*' -prune -o -type d -name node_modules -prune -exec sh -c 'bad=0; for dir; do if [ -f "\${dir%/node_modules}/package.json" ]; then rm -rf -- "$dir" || bad=1; fi; done; exit $bad' sh {} + || failed=1`,
-  "timeout 30 find . -mindepth 1 -name '.*' -prune -o -type d -name __pycache__ -prune -exec rm -rf -- {} + || failed=1",
+  `timeout 50 find . -mindepth 1 -name '.*' -prune -o -type d \\( ! -readable -o ! -executable \\) -prune -o -type d -name node_modules -prune -exec sh -c 'bad=0; for dir; do if [ -f "\${dir%/node_modules}/package.json" ]; then rm -rf -- "$dir" || bad=1; fi; done; exit $bad' sh {} + || failed=1`,
+  "timeout 30 find . -mindepth 1 -name '.*' -prune -o -type d \\( ! -readable -o ! -executable \\) -prune -o -type d -name __pycache__ -prune -exec rm -rf -- {} + || failed=1",
   `timeout 30 rm -rf -- ${CACHE_DIRS.join(' ')} || failed=1`,
   'exit $failed',
 ].join('\n');
