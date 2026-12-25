@@ -401,7 +401,7 @@ describe('files in bot chats (game #1508)', () => {
       expect(db.removals.map((row) => row.fileId)).toEqual(['alone']);
     });
 
-    it('takes the stored file also when the days files can be found end before the guest days, or for someone signed in', async () => {
+    it('takes a signed-in file after the days files can be found, and a guest\'s only on their own day', async () => {
       const limits = { text: 2_000_000, findable: 30, guestDays: 60 };
       const added = async (who: unknown, chat: unknown, fileId: string) => {
         await addFile(song(who as typeof guest, chat as typeof DM) as Parameters<typeof addFile>[0], { now: new Date('2026-09-01T00:00:00Z'), limits });
@@ -413,7 +413,10 @@ describe('files in bot chats (game #1508)', () => {
       await added(person('owner'), DM, 'both');
       await added(person('owner'), DM, 'both');
       db.files[db.files.length - 1].chatKind = 'nearby';
-      expect(await pruneGoneFiles({ now: new Date('2026-10-05T00:00:00Z'), limits })).toBe(4);
+      expect(await pruneGoneFiles({ now: new Date('2026-10-05T00:00:00Z'), limits })).toBe(3);
+      expect(db.removals.map((row) => row.fileId)).toEqual(['signed-in']);
+      // Day 60: the guest's own day
+      expect(await pruneGoneFiles({ now: new Date('2026-10-31T00:00:01Z'), limits })).toBe(1);
       expect(db.removals.map((row) => row.fileId).sort()).toEqual(['guests', 'signed-in']);
     });
 

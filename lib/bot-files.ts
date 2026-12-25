@@ -524,7 +524,8 @@ export function resetFilePruneClock(): void {
 export async function pruneGoneFiles(ctx: Context = defaultContext()): Promise<number> {
   const { findable } = limitsOf(ctx);
   const gone: object[] = [{ expiresAt: { lte: ctx.now } }];
-  if (findable > 0) gone.push({ createdAt: { lte: new Date(ctx.now.getTime() - findable * DAY_MS) } });
+  // A guest's row has its own day and waits for it: past the findable days it is no longer found, and its stored copy is still theirs
+  if (findable > 0) gone.push({ expiresAt: null, createdAt: { lte: new Date(ctx.now.getTime() - findable * DAY_MS) } });
   const rows = await prisma.botFile.findMany({ where: { OR: gone }, select: { id: true }, take: PRUNE_BATCH });
   if (rows.length === 0) return 0;
   return deleteFileRows({ id: { in: rows.map((row) => row.id) } });
