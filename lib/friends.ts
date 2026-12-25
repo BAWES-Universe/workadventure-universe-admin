@@ -526,8 +526,11 @@ async function addReason(me: Account, target: Account, reason: string): Promise<
     data: { reason },
   });
   if (count > 0) return;
-  const row = await prisma.friendship.findUnique({ where: { user1Id_user2Id: pair }, select: { reason: true } });
-  if (row?.reason !== reason) throw new FriendsError('already_asked', 409);
+  const row = await prisma.friendship.findUnique({ where: { user1Id_user2Id: pair }, select: { reason: true, status: true } });
+  if (row?.reason !== reason) {
+    // They may have said yes a moment ago: that is why the words did not go
+    throw new FriendsError(row?.status === 'accepted' ? 'already_friends' : 'already_asked', 409);
+  }
 }
 
 async function accept(me: Account, target: Account): Promise<Relationship> {

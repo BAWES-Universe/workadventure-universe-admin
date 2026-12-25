@@ -255,6 +255,15 @@ describe('POST /api/bots/:id/people/ask', () => {
     expect(tellGameFriendsChanged).not.toHaveBeenCalled();
   });
 
+  it('says they are friends when the yes arrived while the words were being added', async () => {
+    row('a', 'l', 'pending', 'a');
+    jest.mocked(fakePrisma.friendship.updateMany).mockImplementationOnce(async () => {
+      db.friendships[0].status = 'accepted';
+      return { count: 0 };
+    });
+    expect(await ask(hello)).toEqual({ status: 409, body: { error: 'already_friends' } });
+  });
+
   it('needs the game credential, a signed-in sender and words', async () => {
     expect((await ask(hello, 'wrong')).status).toBe(401);
     expect((await ask(hello, BOT_TOKEN)).status).toBe(401);
