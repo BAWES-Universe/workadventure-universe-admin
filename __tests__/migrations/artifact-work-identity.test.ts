@@ -624,10 +624,12 @@ run('the work identity of versions made before it was kept', () => {
   });
 
   it('does not keep the calendar waiting on storage that does not answer', async () => {
-    const { identifier, publish } = await restoreOfPublished('other');
+    const { owner, identifier, publish } = await restoreOfPublished('other');
     await publish(down());
-    let answer = () => {};
-    const get = jest.spyOn(artifactFiles, 'get').mockImplementation(() => new Promise<string>((resolve) => { answer = () => resolve('x'); }));
+    // Nothing answers until the calendar has; then everything does, so that the look it left running can end inside this test
+    let silent = true;
+    const held: (() => void)[] = [];
+    const get = jest.spyOn(artifactFiles, 'get').mockImplementation(() => new Promise<string>((resolve) => { if (silent) held.push(() => resolve('x')); else resolve('x'); }));
     const before = process.env.ADMIN_API_TOKEN;
     process.env.ADMIN_API_TOKEN = 'calendar-test';
     try {
@@ -636,9 +638,12 @@ run('the work identity of versions made before it was kept', () => {
         body: JSON.stringify({ person: { identifier, signedIn: true }, timeZone: 'UTC' }),
       }));
       expect(asked.status).toBe(200);
+      expect(await credit(owner)).toEqual([{ ...none, waits: [expect.any(String)] }]);
     } finally {
-      answer();
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      silent = false;
+      held.forEach((release) => release());
+      // The waiting credit being answered is the last thing that look does
+      for (let tries = 0; tries < 200 && (await credit(owner))[0].waits.length; tries += 1) await new Promise((resolve) => setTimeout(resolve, 50));
       get.mockRestore();
       process.env.ADMIN_API_TOKEN = before;
     }
