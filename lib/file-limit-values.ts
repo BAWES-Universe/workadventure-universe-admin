@@ -17,7 +17,9 @@ export const FILE_KEYS = Object.keys(FILE_DEFAULTS) as FileLimit[];
 // overall reader allocation or service uploader. Other caps match the consuming codecs and queues.
 export const FILE_CEILINGS: FileValues = {
   ...FILE_DEFAULTS,
-  personFileMb: 50, brickFileMb: 50,
+  personFileMb: 50,
+  // A Brick is not sent more than it can read
+  brickFileMb: FILE_DEFAULTS.brickReadMb,
   textPreviewMb: FILE_DEFAULTS.previewMb,
   wordMb: FILE_DEFAULTS.previewMb, sheetMb: FILE_DEFAULTS.previewMb,
   brickMakeMb: 10,

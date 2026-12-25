@@ -77,7 +77,7 @@ db('file limits on a throwaway database', () => {
   });
 
   it('rejects extra fields, inherited keys, invalid types and attempts to exceed the media service bound', async () => {
-    for (const body of [null, [], { key: '__proto__', value: 1 }, { key: 'toString', value: 1 }, { key: 'personFileMb', value: 51 },
+    for (const body of [null, [], { key: '__proto__', value: 1 }, { key: 'toString', value: 1 }, { key: 'personFileMb', value: 51 }, { key: 'brickFileMb', value: 26 },
       { key: 'brickReadMb', value: '1' }, { key: 'brickFileMb', value: 1, updatedById: 'other' }]) {
       expect((await write(body)).status).toBe(400);
     }
