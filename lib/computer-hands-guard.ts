@@ -23,8 +23,13 @@ export const SECRET_FIELD = `(el) => {
 const PAY_WORDS = String.raw`(?<![a-z])(pay|buy|purchase|check[- ]?out|place (the |your |my )?order|complete (the |your |my )?(order|purchase|booking|payment)|order now|subscribe|donate|book now|transfer|withdraw|top ?up|upgrade|bezahlen|kaufen|bestellen|payer|acheter|commander|pagar|comprar|paga|acquista|afrekenen|betalen)(?![a-z])|оплатить|купить|支付|付款|购买|下单|ادفع|شراء|اشتر|اطلب|احجز|اشترك|تبرع|تحويل|حوّل`;
 const SEND_WORDS = String.raw`(?<![a-z])(send|post|publish|submit|confirm|delete|erase|reply|sign ?up|register|unsubscribe|deactivate|remove (the |my |this )?(account|card|member|user|page|project|post|all)|(close|cancel) (the |my )?(account|subscription|order|booking)|senden|löschen|envoyer|supprimer|enviar|eliminar)(?![a-z])|отправить|удалить|发送|删除|提交|أرسل|إرسال|انشر|نشر|تأكيد|أكد|احذف|حذف|سجل|قدم الطلب|إلغاء (الاشتراك|الحساب|الطلب)`;
 const MONEY = String.raw`(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)\s?\d[\d.,]*|\d[\d.,]*\s?(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)`;
-/** What may stand before the word that says what a button does: "Yes, delete", "Proceed to checkout". */
-const LEAD = String.raw`^(?:(?:yes|ok|okay|please|now|and|i agree|i accept|i want to|click (?:here )?to|tap to|proceed (?:to|and)|continue (?:to|and)|go to|نعم)[\s,،.!:&-]*|[^\p{L}\p{N}]+)*`;
+/**
+ * What may stand before the word that says what a button does: "Yes, delete", "Proceed to checkout". The signs are taken one at a
+ * time, so there is one way to read them: a repeat inside a repeat would let a row of stars freeze the page.
+ */
+const LEAD = String.raw`^(?:(?:yes|ok|okay|please|now|and|i agree|i accept|i want to|click (?:here )?to|tap to|proceed (?:to|and)|continue (?:to|and)|go to|نعم)|[^\p{L}\p{N}])*`;
+/** How much of a name the patterns about where a word stands are given. A longer one with such a word anywhere is asked about. */
+const NAME_MOST = 300;
 /** A second thing a button does: "Agree and pay", "Save & send", "Review then delete", "موافق وادفع". */
 const JOINED = String.raw`(?:(?<!\p{L})(?:and|then|und|dann|et|puis|ثم)\s+|&\s*|(?<!\p{L})و\s?)`;
 /** A link only opens a page, unless its words begin like this. */
@@ -52,6 +57,7 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     .concat(Array.from(node.labels || []).map((l) => l.textContent));
   const said = Array.from(new Set(names(el).concat(found === el ? [] : names(found)).map(tidy).filter(Boolean)));
   const words = said.join(" · ");
+  const cut = said.map((name) => name.slice(0, ${NAME_MOST}));
   const form = el.form || el.closest("form");
   const type = (el.getAttribute("type") || (el.tagName === "BUTTON" ? "submit" : "")).toLowerCase();
   const fields = form ? Array.from(form.elements) : [];
@@ -63,10 +69,11 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
   const link = !!href && !href.startsWith("#") && !/^javascript:/i.test(href) && !el.hasAttribute("onclick") && el.getAttribute("role") !== "button";
   // A link that a script turns into a change, or that says it pays or deletes, is not a plain one
   const acts = link && (["data-method", "hx-post", "hx-put", "hx-delete", "data-hx-post", "data-hx-put", "data-hx-delete"].some((a) => el.hasAttribute(a) && !/^get$/i.test(el.getAttribute(a))) || el.hasAttribute("data-confirm") || el.hasAttribute("hx-confirm"));
-  const begins = link && said.some((name) => new RegExp(${JSON.stringify(LEAD)} + ${JSON.stringify(LINK_WORDS)}, "iu").test(name));
+  const begins = link && cut.some((name) => new RegExp(${JSON.stringify(LEAD)} + ${JSON.stringify(LINK_WORDS)}, "iu").test(name));
   // In a longer name the word counts only where it says what the button does: first, last (as German has it), after "and" or beside an amount
   const says = (verbs) => said.some((name) => {
     if (!new RegExp(verbs, "i").test(name)) return false;
+    if (name.length > ${NAME_MOST}) return true;
     if (name.split(/\s+/).length <= 2 || new RegExp(${JSON.stringify(MONEY)}).test(name)) return true;
     const asked = "(?:" + verbs + ")";
     return new RegExp(${JSON.stringify(LEAD)} + asked, "iu").test(name)
@@ -87,7 +94,9 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
   if (kind !== "pay" && form && own(view.location.href) && own(form.getAttribute("action") || view.location.href)) return null;
   const scope = form || el.closest("dialog, [role=dialog], section, article, main") || doc.body || el;
   const shown = tidy(scope.innerText || scope.textContent);
-  const total = Array.from(new Set(shown.match(new RegExp(${JSON.stringify(MONEY)}, "g")) || [])).slice(0, 10);
+  // A run of digits longer than any price is taken out first: looking for money in it would take for ever
+  const priced = shown.replace(/[\d.,]{40,}/g, "#").slice(0, 20000);
+  const total = Array.from(new Set(priced.match(new RegExp(${JSON.stringify(MONEY)}, "g")) || [])).slice(0, 10);
   const entry = fields.length ? fields : Array.from(scope.querySelectorAll("input, select, textarea"));
   const named = (f) => tidy((f.labels && f.labels[0] && f.labels[0].textContent) || f.getAttribute("aria-label") || f.getAttribute("placeholder") || f.name || f.id).slice(0, 60);
   const filled = entry

@@ -121,4 +121,22 @@ describe('a click that pays, sends or deletes is held until the person says yes'
       expect(code).not.toMatch(/\/[sdwb][+*]?\/|\(\^\|s\)|\[\^?s[,\]]/);
     }
   });
+
+  it('is judged at once however many signs stand before the words, or digits on the page', () => {
+    const started = Date.now();
+    for (const sign of ['• ', '— ', '★ ', '!']) {
+      expect(on(`<button type="button" id="x">${sign.repeat(40)} read our send guide now</button>`)).toBeNull();
+      // Too long to tell where the word stands: asked about
+      expect(on(`<button type="button" id="x">${sign.repeat(5000)} read our send guide now</button>`)?.kind).toBe('send');
+      expect(on(`<button type="button" id="x">${sign.repeat(100)} send it</button>`)?.kind).toBe('send');
+    }
+    expect(on(`<p>${'1'.repeat(200000)}</p><p>Total $5.00</p><button type="button" id="x">Pay now</button>`)?.total).toEqual(['$5.00']);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('asks when a name too long to read for where its word stands has such a word', () => {
+    const filler = 'word '.repeat(90);
+    expect(on(`<button type="button" id="x">${filler}and pay ${filler}</button>`)?.kind).toBe('pay');
+    expect(on(`<button type="button" id="x">${filler.repeat(3)}</button>`)).toBeNull();
+  });
 });
