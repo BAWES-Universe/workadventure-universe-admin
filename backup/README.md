@@ -118,6 +118,9 @@ full one every night, kept for a month.
 Each whole copy is read back after it is written. One that fails this is reported, but the lock keeps it from being
 removed, so a restore may pick it until the next good one. If it will not unpack, give an earlier `--until`.
 
+A folder's whole copy holds every file that was there when it was packed, or it fails and is tried again: one removed
+in that moment, or shrinking while it is read, fails it.
+
 A source that is failing or held, or a run that cannot open the repository, makes no new whole copy. The last one is
 not removed by the job, but once its 30 days are over the lock no longer protects it.
 

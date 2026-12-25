@@ -9,7 +9,7 @@ import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
-import { LOCK_REFUSED, Safe } from './errors.mjs';
+import { LOCK_REFUSED, Safe, SHRANK } from './errors.mjs';
 import { run } from './exec.mjs';
 import { dropped } from './guard.mjs';
 import { withTempDir } from './lifecycle.mjs';
@@ -144,6 +144,11 @@ export const stampTime = (stamp) => Date.parse(stamp.replace(/T(\d\d)-(\d\d)-(\d
  */
 export const wholeRemote = (filesDest, host, password) => sealedRemote(`${filesDest}/${host}/locked`, password);
 export const wholeFolder = (kind, name) => `sealed:${kind}/${name}`;
+/** The whole copies there are, each with the store's own time of upload. A name can be chosen; that time cannot. */
+export async function wholeCopiesOf(env, kind, name) {
+  const listed = await run('rclone', ['lsjson', '--files-only', '--use-server-modtime', wholeFolder(kind, name)], { env }).catch(nothingThere);
+  return JSON.parse(listed || '[]').map((found) => ({ file: found.Name, uploaded: Date.parse(found.ModTime) }));
+}
 const wholeName = (takenAt) => `${folderStamp(new Date(takenAt))}.gz`;
 
 async function send(env, kind, name, file) {
@@ -160,20 +165,21 @@ export async function keepWhole(env, kind, name, takenAt, file, dir) {
   await send(env, kind, name, packed);
 }
 
-/** A folder as one archive. `count` is how many files it had before packing. */
+/**
+ * A folder as one archive. tar is given the names rather than left to walk the folder, so that one which goes away
+ * before it is packed is a failure (2) and never a silent gap. `count` is how many files the run began with.
+ */
 export async function keepWholeFolder(env, name, takenAt, path, dir, { count, percent }) {
   const packed = join(dir, wholeName(takenAt));
-  // GNU tar ends with 1 when a file changed, shrank or went away while it was read, which a folder in use does. What
-  // could not be read at all ends with 2
-  await run('tar', ['-czf', packed, '-C', path, '.']).catch((error) => {
-    if (!error.message.startsWith('tar exited 1:')) throw error;
+  const entries = await readdir(path, { recursive: true, withFileTypes: true });
+  const files = entries.filter((entry) => !entry.isDirectory()).length;
+  if (dropped(count, files, percent)) throw new Safe(`the folder was emptied while it was copied: ${files} of ${count} files were left to pack`);
+  const names = join(dir, 'names');
+  await writeFile(names, entries.map((entry) => `${relative(path, join(entry.parentPath, entry.name))}\0`).join(''), { mode: 0o600 });
+  // GNU tar ends with 1 when a file changed while it was read, which a folder in use does. One that shrank is not whole
+  await run('tar', ['-czf', packed, '-C', path, '--no-recursion', '--null', '--verbatim-files-from', '-T', names]).catch((error) => {
+    if (!error.message.startsWith('tar exited 1:') || error.message.includes(SHRANK)) throw error;
   });
-  // So what is in the archive is counted: a folder emptied or rewritten while it was packed must not pass for a copy
-  const listing = join(dir, 'packed');
-  await run('tar', ['-tzf', packed], { stdoutFile: listing });
-  let files = 0;
-  for await (const line of linesOf(listing)) if (line && !line.endsWith('/')) files++;
-  if (dropped(count, files, percent)) throw new Safe(`the folder changed too much while it was packed: ${files} of ${count} files are in the locked copy's archive`);
   await send(env, 'dir', name, packed);
 }
 
@@ -197,13 +203,14 @@ export async function lockHolds(env, takenAt) {
 
 /**
  * Removes whole copies made before `cutoff`, never the newest, so a source that has been failing for long keeps its
- * last one. Oldest first: once the lock holds one it holds the newer ones too, and they wait for a later night.
+ * last one. In the order they reached the store, which is what the lock goes by: once it holds one it holds all that
+ * came after, and they wait for a later night.
  */
 async function ageWhole(env, kind, name, cutoff) {
   const folder = wholeFolder(kind, name);
-  const files = (await run('rclone', ['lsf', '--files-only', folder], { env }).catch(nothingThere)).split('\n').filter(Boolean).sort();
-  for (const file of files.slice(0, -1)) {
-    if (file >= folderStamp(cutoff)) return;
+  const copies = (await wholeCopiesOf(env, kind, name)).sort((a, b) => a.uploaded - b.uploaded);
+  for (const { file, uploaded } of copies.slice(0, -1)) {
+    if (uploaded >= cutoff.getTime()) return;
     try {
       await run('rclone', ['deletefile', `${folder}/${file}`], { env });
     } catch (error) {

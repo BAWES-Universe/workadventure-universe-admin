@@ -26,7 +26,7 @@ import { dropped } from './guard.mjs';
 import { stopOnSignal, takeRunLock, withTempDir } from './lifecycle.mjs';
 import { linesOf, readList } from './lists.mjs';
 import { ask, reapplyDeletions, restoreDump, serverMajor } from './postgres.mjs';
-import { allSnapshots, bucketCurrent, bucketReplaced, folderStamp, nothingThere, replacedFolders, restoreFolder, sealedRemote, snapshots, stampTime, takeFile, wholeFolder, wholeRemote } from './store.mjs';
+import { allSnapshots, bucketCurrent, bucketReplaced, folderStamp, nothingThere, replacedFolders, restoreFolder, sealedRemote, snapshots, stampTime, takeFile, wholeCopiesOf, wholeFolder, wholeRemote } from './store.mjs';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -49,11 +49,10 @@ async function newestWhole(kind, after) {
   const env = await wholeCopies();
   // Both the name and the store's own time of upload: a name can be chosen by whoever holds the key, that time cannot,
   // and a copy named by a clock that ran ahead must not stand in front of newer ones
-  const listed = await run('rclone', ['lsjson', '--files-only', '--use-server-modtime', wholeFolder(kind, name)], { env }).catch(nothingThere);
-  const file = JSON.parse(listed || '[]')
-    .filter((found) => found.Name.endsWith('.gz') && Date.parse(found.ModTime) <= until)
-    .map((found) => found.Name)
-    .filter((name) => stampTime(name.slice(0, -3)) <= until && stampTime(name.slice(0, -3)) >= after)
+  const file = (await wholeCopiesOf(env, kind, name))
+    .filter((copy) => copy.file.endsWith('.gz') && copy.uploaded <= until)
+    .map((copy) => copy.file)
+    .filter((named) => stampTime(named.slice(0, -3)) <= until && stampTime(named.slice(0, -3)) >= after)
     .sort()
     .at(-1);
   if (!file) return undefined;

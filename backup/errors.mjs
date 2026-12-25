@@ -6,9 +6,12 @@ export class Safe extends Error {}
 
 /** What a destination's lock answers when asked to delete or change something it holds. */
 export const LOCK_REFUSED = 'a lock on the destination refused it';
+/** tar fills what is missing from such a file with zeros and carries on. */
+export const SHRANK = 'a file shrank while it was read';
 
 const CAUSES = [
   [/no space left on device/i, 'no space left on device'],
+  [/file shrank by/i, SHRANK],
   [/wrong password|unable to open (repository )?key|ciphertext verification failed/i, 'wrong password'],
   [/ObjectLockedByBucketPolicy/i, LOCK_REFUSED],
   [/password authentication failed|NOAUTH|WRONGPASS|AccessDenied|access denied|InvalidAccessKeyId|SignatureDoesNotMatch|403 Forbidden/i, 'sign-in refused'],

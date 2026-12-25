@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -497,8 +497,21 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       const planted = join(dir, 'aged-file');
       await writeFile(planted, 'x');
       const old = [90, 60].map((days) => `${folderStamp(new Date(Date.now() - days * 86_400_000))}.gz`);
+      // A local destination keeps a file's own time as its time of upload
+      const uploaded = async (path, daysAgo) => {
+        const time = new Date(Date.now() - daysAgo * 86_400_000);
+        await utimes(planted, time, time);
+        await run('rclone', ['copyto', planted, `sealed:${path}`], { env: sealed });
+      };
+      const plantOld = async (folder) => {
+        for (const [index, file] of old.entries()) await uploaded(`${folder}/${file}`, [90, 60][index]);
+      };
       // A source that works and one that does not, each with two copies long past their time
-      for (const path of old.flatMap((file) => [`dir/x/${file}`, `redis/gone/${file}`])) await run('rclone', ['copyto', planted, `sealed:${path}`], { env: sealed });
+      await plantOld('dir/x');
+      await plantOld('redis/gone');
+      // One under an early name that reached the store just now must not hold the others up
+      const early = `${folderStamp(new Date(Date.now() - 200 * 86_400_000))}.gz`;
+      await uploaded(`dir/x/${early}`, 0);
       own.BACKUP_REDIS_GONE = 'redis://127.0.0.1:1';
       const open = await backupOnce({}, own);
       assert.equal(item(open, 'check', 'lock').ok, false);
@@ -506,12 +519,13 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.equal(item(open, 'dir', 'x').ok, true);
       const kept = async (path) => (await run('rclone', ['lsf', '--files-only', `sealed:${path}`], { env: sealed })).split('\n').filter(Boolean);
       assert.deepEqual((await kept('dir/x')).filter((file) => old.includes(file)), []);
-      assert.equal((await kept('dir/x')).length, 1);
+      assert.equal((await kept('dir/x')).length, 2);
+      assert.ok((await kept('dir/x')).includes(early));
       // Nothing is removed for a source with something wrong
       assert.deepEqual((await kept('redis/gone')).sort(), [...old].sort());
       // Even past its time, the newest one there is stays
       await rm(join(dir, 'locks', 'aged', 'locked'), { recursive: true });
-      for (const file of old) await run('rclone', ['copyto', planted, `sealed:check/lock/${file}`], { env: sealed });
+      await plantOld('check/lock');
       await prune('aged', { wholeDays: 31 }, [], { whole: sealed });
       assert.deepEqual(await kept('check/lock'), [old[1]]);
       delete own.BACKUP_REDIS_GONE;
@@ -522,7 +536,7 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       const unsure = await answering('check/', 'i/o timeout');
       assert.match(item(unsure, 'check', 'lock').error, /could not be checked: .*could not connect/);
       // An old copy the lock still holds waits; one that cannot be removed for another reason is said
-      for (const file of old) await run('rclone', ['copyto', planted, `sealed:dir/x/${file}`], { env: sealed });
+      await plantOld('dir/x');
       const waiting = await answering('dir/', 'ObjectLockedByBucketPolicy: Object is protected');
       assert.equal(item(waiting, 'prune', 'repository').ok, true, JSON.stringify(waiting.items));
       const stuck = await answering('dir/', 'AccessDenied: Access Denied');
@@ -533,17 +547,23 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       const bin = await mkdtemp('/tmp/job-test-bin-');
       t.after(() => rm(bin, { recursive: true, force: true }));
       // tar ends with 1 when a file changed while it was read
-      // $GONE stands in for files that went away before tar reached them
-      const fake = ['#!/bin/sh', 'case "$1" in -czf) "$REAL" -czf "$2" -C "$4" --exclude="$GONE" . || exit $?; echo "tar: ./a: file changed as we read it" >&2; exit 1;; esac', 'exec "$REAL" "$@"'];
+      // $GONE goes away between the names being listed and tar reading them
+      const fake = ['#!/bin/sh', 'case "$1" in -czf) [ -n "$GONE" ] && rm "$4/$GONE"; "$REAL" "$@" || exit $?; echo "tar: ./a: $SAYS" >&2; exit 1;; esac', 'exec "$REAL" "$@"'];
       await writeFile(join(bin, 'tar'), `${fake.join('\n')}\n`, { mode: 0o755 });
       const stuff = join(dir, 'busy');
       for (let n = 0; n < 12; n++) await put(join(stuff, 'deep', `file-${n}`), 'x');
+      // Names are handed to tar as they are
+      await put(join(stuff, '-dash\nand a line break'), 'x');
+      await mkdir(join(stuff, 'empty'));
       const REAL = (await run('sh', ['-c', 'command -v tar'])).trim();
       const own = { ...common, BACKUP_NAME: 'busy', BACKUP_DIR_X: stuff, BACKUP_STATE_DIR: join(dir, 'state-busy'), RESTIC_REPOSITORY: join(dir, 'repository-busy') };
-      const packing = (GONE) => backupOnce({ PATH: `${bin}:${process.env.PATH}`, REAL, GONE }, own);
-      const report = await packing('nothing');
+      const packing = (SAYS, GONE = '') => backupOnce({ PATH: `${bin}:${process.env.PATH}`, REAL, SAYS, GONE }, own);
+      const report = await packing('file changed as we read it');
       assert.equal(item(report, 'dir', 'x').ok, true, JSON.stringify(report.items));
-      assert.match(item(await packing('file-*'), 'dir', 'x').error, /changed too much while it was packed: 0 of 12/);
+      await restore(['dir', 'x', join(dir, 'busy-back'), '--locked', '--until', new Date(Date.now() + 1000).toISOString()], {}, own);
+      assert.deepEqual((await readdir(join(dir, 'busy-back'), { recursive: true })).sort(), (await readdir(stuff, { recursive: true })).sort());
+      assert.match(item(await packing('File shrank by 3 bytes; padding with zeros'), 'dir', 'x').error, /a file shrank/);
+      assert.match(item(await packing('file changed as we read it', 'deep/file-3'), 'dir', 'x').error, /tar exited 2/);
     });
 
     await t.test('a stopped run leaves no readable copy behind', async () => {
