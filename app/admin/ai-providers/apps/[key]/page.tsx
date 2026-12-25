@@ -170,8 +170,8 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
       : null;
   const badge = view.on ? (checking ? null : works ? 'works' : 'broken') : view.readyMadeOn ? 'works' : 'broken';
   const newApp = !!register && !register.ended && view.connected === 0;
-  // Where the sign-in of the link being registered finishes, from the check of that same link
-  const registerHost = register && check && check.status !== 'none' && check.serverUrl === register.serverUrl ? check.tokenHost : null;
+  // Where the sign-in of the link being registered finishes, from the check of that same link. No secret is saved before it is known.
+  const registerAt = register && check && check.status !== 'none' && check.serverUrl === register.serverUrl ? check : null;
 
   const pickStraight = () => {
     if (saving || straightPicked) return;
@@ -202,10 +202,13 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
         <RegisterFirst
           view={view}
           register={register}
-          tokenHost={registerHost}
+          at={registerAt}
+          checking={checking}
+          problem={registerAt || checking ? null : checkProblem ?? words.checkFailed}
+          onCheckAgain={() => void runCheck(register.serverUrl)}
           saving={saving}
           error={error}
-          onSave={(clientId, clientSecret) => void save({ on: true, serverUrl: register.serverUrl, clientId, clientSecret: clientSecret || undefined, tokenHost: registerHost ?? undefined })}
+          onSave={(clientId, clientSecret) => registerAt && void save({ on: true, serverUrl: register.serverUrl, clientId, clientSecret: clientSecret || undefined, tokenHost: registerAt.tokenHost })}
           onKeep={() => {
             setError(null);
             // With codes that stopped working, going back to Composio is a choice to save, not only a screen to leave
@@ -365,10 +368,14 @@ function Fact({ icon, children }: { icon?: React.ReactNode; children: React.Reac
 }
 
 /** An App that wants Universe registered first: with the admin's Brick, or by hand. The admin signs in there and presses Create. */
-function RegisterFirst({ view, register, tokenHost, saving, error, onSave, onKeep }: {
+function RegisterFirst({ view, register, at, checking, problem, onCheckAgain, saving, error, onSave, onKeep }: {
   view: View;
   register: Register;
-  tokenHost: string | null;
+  /** Where the sign-in of this link finishes; null until the link is checked */
+  at: { tokenHost: string; tokenElsewhere: boolean } | null;
+  checking: boolean;
+  problem: string | null;
+  onCheckAgain: () => void;
   saving: boolean;
   error: string | null;
   onSave: (clientId: string, clientSecret: string) => void;
@@ -432,12 +439,21 @@ function RegisterFirst({ view, register, tokenHost, saving, error, onSave, onKee
           className="grid gap-3"
           onSubmit={(event) => {
             event.preventDefault();
-            if (clientId.trim()) onSave(clientId.trim(), clientSecret.trim());
+            if (clientId.trim() && at) onSave(clientId.trim(), clientSecret.trim());
           }}
         >
           <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]" data-testid="connect-codes-for">
-            {words.codesFor(shown(register.serverUrl))} {tokenHost && words.codesGoTo(tokenHost)}
+            {words.codesFor(shown(register.serverUrl))} {at ? words.codesGoTo(at.tokenHost) : checking ? words.checking : null}
           </p>
+          {at?.tokenElsewhere && (
+            <p role="status" className="text-sm text-amber-400 [overflow-wrap:anywhere]" data-testid="connect-codes-elsewhere">{words.elsewhere(at.tokenHost)}</p>
+          )}
+          {problem && (
+            <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive" data-testid="connect-codes-problem">
+              <span>{problem}</span>
+              <Button type="button" variant="outline" className="h-11" onClick={onCheckAgain} data-testid="connect-check-again">{words.checkAgain}</Button>
+            </div>
+          )}
           <div className="grid gap-1.5">
             <Label htmlFor="connect-client-id">{words.clientId}</Label>
             <Input id="connect-client-id" data-testid="connect-client-id" autoComplete="off" className="h-11" dir="ltr" value={clientId} onChange={(event) => setClientId(event.target.value)} />
@@ -447,7 +463,7 @@ function RegisterFirst({ view, register, tokenHost, saving, error, onSave, onKee
             <Input id="connect-client-secret" data-testid="connect-client-secret" type="password" autoComplete="off" className="h-11" dir="ltr" value={clientSecret} onChange={(event) => setClientSecret(event.target.value)} />
           </div>
           <div>
-            <Button type="submit" className="h-11" disabled={!clientId.trim() || saving} data-testid="connect-save-codes">{words.save}</Button>
+            <Button type="submit" className="h-11" disabled={!clientId.trim() || saving || !at} data-testid="connect-save-codes">{words.save}</Button>
           </div>
         </form>
       )}

@@ -25,9 +25,9 @@ describe('the name a sign-in gives itself', () => {
     expect((await find({ issuer: 'https://acme.auth0.com', token_endpoint: 'https://acme.auth0.com/token' }))?.issuer).toBe('https://acme.auth0.com');
   });
 
-  it('of a third site: the sign-in is not used', async () => {
-    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-    expect(await find({ issuer: 'https://accounts.third.example' })).toBeNull();
+  it('is not kept when it is of a third site, and the sign-in is still found', async () => {
+    const found = await find({ issuer: 'https://accounts.third.example' });
+    expect(found).toMatchObject({ tokenUrl: 'https://acme.com/token', issuer: null });
   });
 
   it('missing: nothing is kept', async () => {
@@ -64,6 +64,10 @@ describe('the same site', () => {
     ['http://93.184.216.34:8080/x', 'http://93.184.216.34/y', true],
     ['https://93.184.216.34', 'https://93.184.216.35', false],
     ['nonsense', 'nonsense', false],
+    ['https://accounts.google.com', 'https://oauth2.googleapis.com/token', true],
+    ['https://www.dropbox.com', 'https://api.dropboxapi.com/oauth2/token', true],
+    ['https://accounts.google.com', 'https://bucket.storage.googleapis.com/token', false],
+    ['https://accounts.google.com', 'https://script.google.com/macros/s/x/exec', false],
   ])('%s and %s: %s', (a, b, same) => {
     expect(sameSite(a, b)).toBe(same);
   });

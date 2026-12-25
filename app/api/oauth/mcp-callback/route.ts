@@ -195,10 +195,12 @@ export async function GET(request: NextRequest) {
       return new NextResponse('OAuth configuration missing required fields (clientId, tokenUrl)', { status: 400 });
     }
 
-    // RFC 9207: a return that names its issuer must name the one kept for this sign-in, or the site the code is sent to
+    // RFC 9207: a return that names its issuer must name the one kept for this sign-in, or be of the site the code is sent to. With no
+    // issuer kept, only the second holds.
     const from = searchParams.get('iss');
     const bare = (address: string) => address.replace(/\/+$/, '');
-    if (from && oauthConfig.issuer && bare(from) !== bare(oauthConfig.issuer) && !sameSite(from, oauthConfig.tokenUrl)) {
+    const kept = oauthConfig.issuer ? bare(oauthConfig.issuer) : null;
+    if (from && bare(from) !== kept && !sameSite(from, oauthConfig.tokenUrl)) {
       console.error('[OAuthCallback] The return came from another sign-in than the one set up');
       if (redirectUrl) return popupRedirect(openerBase, { oauth: 'error', message: 'sign_in_mismatch' });
       return new NextResponse('This sign-in did not match its setup, so it was not completed.', { status: 400 });
@@ -272,6 +274,8 @@ export async function GET(request: NextRequest) {
       expiresAt: tokenResponse.expires_in ? Math.floor(Date.now() / 1000) + tokenResponse.expires_in : undefined,
       scopesSupported: oauthConfig.scopesSupported ?? undefined,
       revocationUrl: oauthConfig.revocationUrl,
+      // Kept, so that the next sign-in on this connection is checked too
+      issuer: oauthConfig.issuer,
       // A fresh authorization clears any previous reconnect-required verdict.
       reconnectRequired: undefined,
     };

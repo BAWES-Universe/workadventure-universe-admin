@@ -355,12 +355,10 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Pr
     return null;
   }
 
-  // The issuer must be of the site the metadata is published on, or of the token address: the return is checked against it
+  // The issuer is kept only when it is of the site the metadata is published on, or of the token address: the return is checked against
+  // it. Without one, a return that names an issuer must be of the token address's site.
   const claimed = typeof metadata.issuer === 'string' && metadata.issuer.startsWith('https://') ? metadata.issuer : null;
-  if (claimed && !sameSite(claimed, metadata.publishedAt ?? serverUrl) && !sameSite(claimed, tokenUrl)) {
-    console.warn('[OAuthDiscover] Rejecting metadata whose issuer does not match its addresses');
-    return null;
-  }
+  const issuer = claimed && (sameSite(claimed, metadata.publishedAt ?? serverUrl) || sameSite(claimed, tokenUrl)) ? claimed : null;
 
   // Where the app takes a sign-in back (RFC 7009), kept with the sign-in so Disconnect can use it. Only a public address.
   const revocation = (metadata as unknown as { revocation_endpoint?: unknown }).revocation_endpoint;
@@ -368,7 +366,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Pr
 
   const documentationUrl = webPage((metadata as unknown as { service_documentation?: unknown }).service_documentation);
 
-  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, revocationUrl, documentationUrl, issuer: claimed, source: metadataSource! };
+  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, revocationUrl, documentationUrl, issuer, source: metadataSource! };
 }
 
 /**

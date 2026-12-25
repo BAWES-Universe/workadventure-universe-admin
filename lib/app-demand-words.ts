@@ -139,6 +139,8 @@ export const connectWords = {
   elsewhere: (host: string) => `The sign-in page is on one site and each sign-in finishes at another: ${host}. Use it only if you trust that.`,
   codesFor: (link: string) => `These codes are for ${link}.`,
   codesGoTo: (host: string) => `Universe sends them to ${host}.`,
+  checkFailed: 'Could not check the link.',
+  checkAgain: 'Check again',
   changeLink: 'Change the link',
   noLink: (app: string) => `No MCP link on that website. Paste the MCP link from ${app}’s help pages.`,
   noSignIn: (app: string) => `We couldn’t find a sign-in at this address. Check it in ${app}’s help pages.`,
