@@ -22,14 +22,22 @@ export type CheckedResult = Awaited<ReturnType<typeof testMcpConnection>> & { ch
 // Too many requests, or a gateway (Cloudflare's own codes included) saying the app behind it is down
 const DOWN = new Set([429, 502, 503, 504, 520, 521, 522, 523, 524]);
 
+// What such an answer says when it is only about being down or busy
+const OUTAGE =
+  /(service|server|temporarily|currently)[ _-]+(is )?(temporarily )?unavailable|\bunavailable$|bad gateway|gateway time-?out|tim(e|ed)[ -]?out|too many requests|rate[ _-]?limit|quota|overloaded|maintenance|upstream|error code:? ?5\d\d/i;
+const saysOnlyThat = (body: string): boolean => !body.trim() || /^\s*<(!doctype|html|head|body|center)/i.test(body) || OUTAGE.test(body.trim());
+
 /**
  * Whether nothing was said about the key: the app timed out, was not reached, or something in front of it says it is down or
- * busy. Any other failure is an answer with an error, which says nothing good about a key that was just given. So is one of
- * those codes with words that turn the caller away.
+ * busy: no words, a web page, or words about being down. Any other failure is an answer with an error, which says nothing good
+ * about a key that was just given. So is one of those codes with any other words, or ones that turn the caller away.
  */
 export function didNotAnswer(result: CheckedResult): boolean {
   if (result.success) return false;
-  if (result.status) return DOWN.has(result.status) && !turnsCallerAway(result.error ?? '') && !turnsCallerAway(result.errorBody ?? '');
+  if (result.status) {
+    const body = result.errorBody ?? '';
+    return DOWN.has(result.status) && !turnsCallerAway(result.error ?? '') && !turnsCallerAway(body) && saysOnlyThat(body);
+  }
   return result.error === 'Connection timed out after 10 seconds' || result.error === NOT_AN_MCP_SERVER.notReached;
 }
 

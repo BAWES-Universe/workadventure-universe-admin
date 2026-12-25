@@ -129,3 +129,20 @@ it.each(['Forbidden', 'Access denied', 'Token not valid', 'Not authorized'])('ke
   expect(db.updateMany).not.toHaveBeenCalled();
 });
 
+it.each(['Permission denied', 'You do not have access', 'Not allowed', 'Login required', 'Please sign in', 'Unknown token', 'API key inactive', '{"error":"account suspended"}'])(
+  'keeps the saved key when a gateway answer says something else than being down: %s',
+  async (words) => {
+    check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error: 'HTTP 503', status: 503, errorBody: words });
+    expect((await call({ key: 'new' })).body).toMatchObject({ saved: false });
+    expect(db.updateMany).not.toHaveBeenCalled();
+  }
+);
+
+it.each(['', 'Service Unavailable', '{"error":"rate limit exceeded"}', 'error code: 522', '<!DOCTYPE html><title>502 Bad gateway</title>', 'no healthy upstream'])(
+  'saves the new key when the answer is only about being down: %s',
+  async (words) => {
+    check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error: 'HTTP 503', status: 503, errorBody: words });
+    expect((await call({ key: 'new' })).body).toMatchObject({ saved: true });
+  }
+);
+
