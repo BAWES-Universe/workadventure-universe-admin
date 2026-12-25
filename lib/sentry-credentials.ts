@@ -60,13 +60,18 @@ function withoutEncodedSecrets(text: string): string {
   return out + text.slice(from);
 }
 
-export function withoutCredentialText(value: string): string {
-  return withoutEncodedSecrets(value)
-    .replace(SECRET_PARAM, `$1${FILTERED}`)
-    .replace(ENCODED_SECRET_PARAM, `$1${FILTERED}`)
+/** The secrets that end at a quote or a space. Before anything cuts or replaces the address in front: it holds the name they go by. */
+export function withoutQuotedSecrets(value: string): string {
+  return value
     .replace(SECRET_JSON_FIELD, `$1${FILTERED}`)
     .replace(SECRET_QUOTED, `$1${FILTERED}`)
-    .replace(BEARER, `$1${FILTERED}`)
+    .replace(BEARER, `$1${FILTERED}`);
+}
+
+export function withoutCredentialText(value: string): string {
+  return withoutEncodedSecrets(withoutQuotedSecrets(value))
+    .replace(SECRET_PARAM, `$1${FILTERED}`)
+    .replace(ENCODED_SECRET_PARAM, `$1${FILTERED}`)
     .replace(EMAIL, EMAIL_FILTERED);
 }
 

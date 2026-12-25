@@ -244,6 +244,14 @@ describe('addresses and long texts', () => {
     expect(event.exception.values[0].value).not.toContain('ENCSECRET');
   });
 
+  it.each(['/x?password=ONE%26TWOSECRET', '/x?authorization=Bearer TWOSECRET', '/x?code=ONE%26authorization=Bearer TWOSECRET', '/x?code=ONE%26password="TWO SECRET"'])(
+    'reads a secret past an encoded &, and what follows it, in error text: %s',
+    (value) => {
+      const event = cleanSentryRequest({ exception: { values: [{ type: 'Error', value }] } });
+      expect(event.exception.values[0].value).not.toMatch(/TWO|SECRET/);
+    },
+  );
+
   it('sends only the start of a long header', () => {
     const event = cleanSentryRequest({ request: { headers: { 'user-agent': '/'.repeat(100_000), accept: 'a'.repeat(501) } } });
     expect(event.request.headers).toEqual({ 'user-agent': '/'.repeat(500), accept: 'a'.repeat(500) });

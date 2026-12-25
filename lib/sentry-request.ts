@@ -4,7 +4,7 @@
  *
  * It is a list of what is kept, not of what is removed, so a header the app or a proxy adds later is left out too.
  */
-import { withoutCredentialText } from './sentry-credentials';
+import { withoutCredentialText, withoutQuotedSecrets } from './sentry-credentials';
 
 const KEPT_HEADERS = new Set(['user-agent', 'content-type', 'content-length', 'accept', 'host']);
 
@@ -91,7 +91,7 @@ function withoutSignIn(text: string): string {
 
 /** The same text with the query, fragment and any name and password cut from every address in it. */
 export function withoutQueries(value: string): string {
-  return withoutSignIn(value).replace(PIECE, withoutTail);
+  return withoutQuotedSecrets(withoutSignIn(value)).replace(PIECE, withoutTail);
 }
 
 /**
