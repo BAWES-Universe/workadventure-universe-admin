@@ -67,7 +67,10 @@ describe('a real call', () => {
     db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
     await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T1, status: 401, onCall: true });
     expect(db.botMcpServer.updateMany.mock.calls[0][0].data.signInLostOnCall).toBe(true);
-    expect(db.botMcpServer.updateMany.mock.calls[1][0]).toEqual({ where: { id: 's1', botId: 'bot-1', signInLostAt: { not: null } }, data: { signInLostOnCall: true } });
+    expect(db.botMcpServer.updateMany.mock.calls[1][0]).toEqual({
+      where: { id: 's1', botId: 'bot-1', signInLostAt: { not: null }, ...newerThan(db.botMcpServer.updateMany.mock.calls[0][0].data.signInLostAt) },
+      data: { signInLostOnCall: true },
+    });
   });
 
   it('that worked is kept, and marks nothing as connected again on an app that was never down', async () => {
@@ -122,6 +125,15 @@ describe('the words of the card', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key', shared: true }]));
     expect(words.body).toBe('In autonode-labs. Tavily refused this Brick’s key. In the game, open Chat, then Bricks, then Apps, and tap Replace key.');
     expect(toolSignInHref(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key', shared: true }]))).toBeNull();
+  });
+});
+
+describe('the words for a refused extra header', () => {
+  it('does not ask for a sign-in: it says to add the app again with the right header', () => {
+    const words = describeToolSignIn(data([{ id: 's1', name: 'Stitch', kind: 'open', at: T1.toISOString(), header: true }]));
+    expect(words.badge).toBe('Header refused');
+    expect(words.body).toContain('Stitch refused what its extra header sends: delete it on this Brick’s apps page and add it again with the right one.');
+    expect(words.body).not.toContain('asks for a sign-in');
   });
 });
 
@@ -232,11 +244,19 @@ describe('the bot server’s report', () => {
     db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
     expect(await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T1 })).toEqual({ changed: false });
     const [, lost, unanswered] = db.botMcpServer.updateMany.mock.calls.map(([call]) => call);
-    expect(lost.where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 } });
+    // A list alone never clears a key turned away on a real call
+    expect(lost.where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, NOT: { signInLostOnCall: true, authType: { not: 'oauth' } } });
     expect(unanswered.where).toEqual({ id: 's1', botId: 'bot-1', noAnswerAt: { lte: T1 } });
     expect(unanswered.data).toEqual({ noAnswerAt: null });
     expect(addNotice).not.toHaveBeenCalled();
     expect(dismissed()).toEqual([]);
+  });
+
+  it('"ok" from a call that worked clears a refusal met on a call too', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T1, proven: true });
+    expect(db.botMcpServer.updateMany.mock.calls[1][0].where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 } });
   });
 
   it('"ok" also clears a "didn’t answer" from before it, and tells nobody', async () => {

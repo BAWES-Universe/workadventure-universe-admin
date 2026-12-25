@@ -92,3 +92,10 @@ it('says so when the app was changed while the key was being checked', async () 
   expect((await call({ key: 'new' })).status).toBe(409);
   expect(markToolReconnected).not.toHaveBeenCalled();
 });
+
+it('leaves the extra headers unwritten when none has the key’s name, and saves only if they did not change meanwhile', async () => {
+  db.findUnique.mockResolvedValue({ ...ROW, headers: { 'X-Tenant': '1' } });
+  await call({ key: 'new', header: 'X-Goog-Api-Key' });
+  expect(db.updateMany.mock.calls[0][0].data).not.toHaveProperty('headers');
+  expect(db.updateMany.mock.calls[0][0].where.headers).toEqual({ equals: { 'X-Tenant': '1' } });
+});

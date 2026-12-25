@@ -51,7 +51,7 @@ const calls = (sent: Sent[]) => sent.filter((one) => one.method === 'tools/call'
 describe('checkMcpApp', () => {
   it('sends a key for a Google address under the header Google reads, and finds it accepted by one call that only reads', async () => {
     const sent = app();
-    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'accepted', toolCount: 3 });
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'accepted', proof: 'call', toolCount: 3 });
     // The one that needs nothing typed in and changes nothing, never another
     expect(new Set(calls(sent))).toEqual(new Set(['list_projects']));
     // The look without the key sends none
@@ -72,10 +72,25 @@ describe('checkMcpApp', () => {
     expect(JSON.stringify(result)).not.toContain('secret-key-123');
   });
 
-  it('finds the key accepted from the list alone when the list itself needs it, without calling anything', async () => {
-    const sent = app({ listNeedsKey: true });
-    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'accepted' });
+  it('finds the key accepted from the list alone when the list needs it and nothing can be called, and says that is all it saw', async () => {
+    const sent = app({ listNeedsKey: true, tools: [TOOLS[0]] });
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'accepted', proof: 'list' });
     expect(calls(sent)).toEqual([]);
+  });
+
+  it('calls with the key behind a closed list too: a door that takes any key does not make a wrong one right', async () => {
+    const sent = app({ listNeedsKey: true });
+    // The door only looks for something under the header; the call checks what it is
+    const door = global.fetch;
+    global.fetch = (async (url: string, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string> | undefined;
+      const method = init?.method === 'DELETE' ? '' : JSON.parse(String(init?.body)).method;
+      if (method !== 'tools/call' && headers?.['X-Goog-Api-Key']) return door(url, { ...init, headers: { ...headers, 'X-Goog-Api-Key': 'good-key' } });
+      return door(url, init);
+    }) as unknown as typeof fetch;
+    expect(await checkMcpApp({ ...STITCH, authConfig: 'enc:wrong' })).toMatchObject({ success: false, check: 'refused' });
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'accepted', proof: 'call' });
+    expect(calls(sent).length).toBeGreaterThan(0);
   });
 
   it('says refused when the door turns the key away', async () => {

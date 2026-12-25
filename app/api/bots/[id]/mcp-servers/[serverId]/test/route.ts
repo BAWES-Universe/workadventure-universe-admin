@@ -152,8 +152,9 @@ export async function POST(
         });
 
     // A key or address saved while this ran was not what was tested: nothing of it is kept
-    const now = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { serverUrl: true, authType: true, authConfig: true, keyHeader: true } });
-    const stale = !now || now.serverUrl !== row.serverUrl || now.authType !== row.authType || now.keyHeader !== row.keyHeader || (row.authType !== 'oauth' && now.authConfig !== row.authConfig);
+    const now = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { serverUrl: true, authType: true, authConfig: true, keyHeader: true, headers: true } });
+    const sorted = (headers: unknown) => JSON.stringify(Object.entries((headers as Record<string, string> | null) ?? {}).sort());
+    const stale = !now || sorted(now.headers) !== sorted(row.headers) || now.serverUrl !== row.serverUrl || now.authType !== row.authType || now.keyHeader !== row.keyHeader || (row.authType !== 'oauth' && now.authConfig !== row.authConfig);
     if (!stale) {
       await recordCheck(botId, serverId, result, startedAt);
       try {

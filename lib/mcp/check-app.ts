@@ -13,7 +13,11 @@ import { readsAsRefusal } from '@/lib/mcp/refusal';
 export type AppCheck = 'accepted' | 'refused' | 'unchecked' | 'not-needed';
 
 type Server = Parameters<typeof testMcpConnection>[0];
-export type CheckedResult = Awaited<ReturnType<typeof testMcpConnection>> & { check?: AppCheck };
+/**
+ * `proof` says how an `accepted` was seen: `call` is a tool that worked with the key, `list` is only that the list is refused without it.
+ * A list says nothing about a refusal met on a real call: some apps check at the door only that something was sent.
+ */
+export type CheckedResult = Awaited<ReturnType<typeof testMcpConnection>> & { check?: AppCheck; proof?: 'call' | 'list' };
 
 /**
  * Asks an app's link whether it accepts what this App sends. A list of tools proves nothing when the app shows it to anyone (some do),
@@ -40,8 +44,10 @@ export async function checkMcpApp(server: Server): Promise<CheckedResult> {
     headers: keyed ? withoutHeader(server.headers, keyHeaderFor(server.serverUrl, server.keyHeader)) : null,
   };
   const anyone = await testMcpConnection(anonymous);
-  if (!anyone.success && (anyone.status === 401 || anyone.status === 403)) return { ...result, check: 'accepted' };
-  if (!result.probe) return { ...result, check: 'unchecked' };
+  // Turned away without the key. That alone is as far as an app with nothing safe to call can be checked
+  const closed = !anyone.success && (anyone.status === 401 || anyone.status === 403);
+  const atTheDoor = closed ? ({ ...result, check: 'accepted', proof: 'list' } as const) : ({ ...result, check: 'unchecked' } as const);
+  if (!result.probe) return atTheDoor;
 
   const mine = (await testMcpConnection(server, { call: result.probe })).called;
   if (mine?.result === 'refused') {
@@ -54,7 +60,8 @@ export async function checkMcpApp(server: Server): Promise<CheckedResult> {
       errorBody: mine.errorBody ?? null,
     };
   }
-  if (mine?.result !== 'ok') return { ...result, check: 'unchecked' };
+  if (mine?.result !== 'ok') return atTheDoor;
+  if (closed) return { ...result, check: 'accepted', proof: 'call' };
   const theirs = (await testMcpConnection(anonymous, { call: result.probe })).called;
-  return { ...result, check: theirs?.result === 'refused' ? 'accepted' : 'unchecked' };
+  return theirs?.result === 'refused' ? { ...result, check: 'accepted', proof: 'call' } : { ...result, check: 'unchecked' };
 }

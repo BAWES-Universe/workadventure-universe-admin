@@ -29,8 +29,11 @@ export function storedResult(result: CheckedResult) {
  */
 export async function recordCheck(botId: string, serverId: string, result: CheckedResult, startedAt: Date): Promise<void> {
   try {
-    if (result.check === 'accepted') {
+    if (result.check === 'accepted' && result.proof === 'call') {
       await noteToolWorked(botId, serverId, startedAt);
+    } else if (result.check === 'accepted') {
+      // Only the list: it clears what a list met, never a refusal met on a real call, and is not a moment the key was seen working
+      await reportToolSignIn(botId, serverId, { state: 'ok', at: startedAt });
     } else if (result.check === 'refused') {
       const status = result.status === 403 ? 403 : 401;
       // A list that opens to a refused call is met on a real call; one refused at the door is not

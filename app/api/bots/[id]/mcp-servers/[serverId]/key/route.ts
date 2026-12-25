@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import * as Sentry from '@sentry/nextjs';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
@@ -79,6 +80,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const saved = row.headers as Record<string, string> | null;
     // An extra header of the key's name would be sent in its place: saving the key here replaces it
     const headers = changed && header ? withoutHeader(saved, header) : saved;
+    // Written only when one was really taken out
+    const removed = Object.keys(headers ?? {}).length !== Object.keys(saved ?? {}).length;
     // The address's own name is not stored, so it keeps following the address
     const keyHeader = header === null ? row.keyHeader : header === suggestedKeyHeader(row.serverUrl) ? null : header;
     const authConfig = key ? encryptApiKey(key) : row.authConfig;
@@ -104,8 +107,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (changed && result.check === 'refused') return json(request, { saved: false, ...answer });
 
     const written = await prisma.botMcpServer.updateMany({
-      where: { id: serverId, botId, serverUrl: row.serverUrl, authType: row.authType, authConfig: row.authConfig, keyHeader: row.keyHeader },
-      data: { authConfig, keyHeader, ...(headers !== saved ? { headers: headers ?? {} } : {}) },
+      // Extra headers saved while the key was being checked were not part of the check
+      where: { id: serverId, botId, serverUrl: row.serverUrl, authType: row.authType, authConfig: row.authConfig, keyHeader: row.keyHeader, headers: { equals: saved ?? Prisma.AnyNull } },
+      data: { authConfig, keyHeader, ...(removed ? { headers: headers ?? {} } : {}) },
     });
     if (written.count !== 1) return json(request, { error: 'This app was changed while it was being saved. Reload it and try again.' }, 409);
     if (changed) await markToolReconnected(serverId, userId);

@@ -91,7 +91,9 @@ function line(server: McpServer, status: AppStatus, words: AppCardWords, arabic:
       if (!status.at) return words.answersNoKey(name);
       return server.authType === 'oauth' ? words.signInAccepted(name, when(status.at, arabic)) : words.keyAccepted(name, when(status.at, arabic));
     case 'refused':
-      return server.connectionId ? words.refusedShared(name) : words.refused(name);
+      if (server.connectionId) return words.refusedShared(name);
+      // With no sign-in set there is no key to replace: only the extra headers were sent
+      return server.authType === 'none' ? words.refusedExtra(name) : words.refused(name);
     case 'signin-expired':
       return words.expired(name);
     case 'signin-needed':

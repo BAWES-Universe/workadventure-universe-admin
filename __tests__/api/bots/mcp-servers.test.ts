@@ -685,6 +685,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
     it.each([
       ['a new address', { serverUrl: 'https://new.example.com' }],
       ['the sign-in turned off', { authType: 'none' }],
+      ['a changed extra header', { headers: { 'x-tenant': 'other' } }],
     ])('calls %s a new connection: what failed was the old one, so a lost sign-in clears at once', async (_name, body) => {
       (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
         id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com', authType: 'bearer', enabled: true,
