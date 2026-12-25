@@ -207,6 +207,11 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await tryAgain([{ ref: later.number }], own)).toMatchObject({ ok: true, job: { id: made.job.id }, fileNotTaken: true });
       expect(await tryAgain([{ ref: later.number }], own)).toMatchObject({ ok: true, job: { id: made.job.id }, fileNotTaken: true });
       expect(await prisma.computerJobInput.count({ where: { jobId: made.job.id, botFileId: later.id } })).toBe(0);
+      // a file removed from the chat since: the job that holds it is not told as lacking it, and one it never had still is
+      await prisma.botFile.delete({ where: { id: later.id } });
+      expect(await tryAgain([{ ref: later.number }])).toMatchObject({ fileNotTaken: true });
+      await prisma.botFile.delete({ where: { id: taken.id } });
+      expect(await tryAgain([{ ref: taken.number }], own)).not.toHaveProperty('fileNotTaken');
     });
 
     it('a job that names no file has none (every other start is as before)', async () => {

@@ -317,11 +317,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   }
 }
 
-/** Whether the job was given this chat file of the Brick's (`f12` or 12). */
+/**
+ * Whether the job was given this chat file of the Brick's (`f12` or 12). One removed from the chat since has no record to match it by: a job that holds a file which has
+ * itself been removed since is taken to be holding that one, and one whose files are all still there does not.
+ */
 async function jobHasFile(botId: string, jobId: string, ref: string | number): Promise<boolean> {
   const number = numberOfRef(ref);
   const file = number === null ? null : await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: { id: true } });
-  return !!file && (await prisma.computerJobInput.count({ where: { jobId, botFileId: file.id } })) > 0;
+  if (file) return (await prisma.computerJobInput.count({ where: { jobId, botFileId: file.id } })) > 0;
+  if (number === null) return false;
+  const held = (await prisma.computerJobInput.findMany({ where: { jobId }, select: { botFileId: true } })).map((one) => one.botFileId);
+  return held.length > (await prisma.botFile.count({ where: { id: { in: held } } }));
 }
 
 /** A registered start that failed before its decision: its attempt is let go (state `expired`, so a retry of the key reopens it). Never throws. */
