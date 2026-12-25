@@ -54,6 +54,9 @@ const files: ArtifactFiles = {
   async get(key) {
     return bucket.get(key) ?? '';
   },
+  async etag(key) {
+    return bucket.get(key) ?? '';
+  },
   async read(key) {
     return new TextEncoder().encode(bucket.get(key) ?? '');
   },
