@@ -20,8 +20,8 @@ export function isPrivateFileTrace(context: { name?: string; attributes?: Record
 const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(?:cases|collections))(?:[/?#]|$)/;
 const isDiscoverRequest = (value: unknown) => typeof value === 'string' && DISCOVER_ROUTE.test(value);
 
-/** Linking a device: digits, secrets, tokens and keys travel only in these requests' bodies and headers. */
-const DEVICE_ROUTE = /\/api\/(?:me\/devices|devices\/gateway)(?:[/?#]|$)/;
+/** Linking and using a device: digits, secrets, tokens, tickets and keys travel only in these requests' bodies and headers. */
+const DEVICE_ROUTE = /\/api\/(?:me\/)?devices(?:[/?#]|$)/;
 const isDeviceRequest = (value: unknown) => typeof value === 'string' && DEVICE_ROUTE.test(value);
 const isUntraced = (value: unknown) => isDiscoverRequest(value) || isDeviceRequest(value);
 

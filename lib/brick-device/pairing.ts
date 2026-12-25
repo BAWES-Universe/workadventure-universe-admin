@@ -183,7 +183,7 @@ export async function confirmPairing(
 
     const before = await tx.brickDevice.findUnique({ where: { publicKey: row.publicKey }, select: { id: true, ownerId: true, linkNumber: true, revokedAt: true } });
     if (before && before.revokedAt === null) return null;
-    const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, lastSeenAt: now, revokedAt: null, secretDigest: nextDigest, previousSecretDigest: null };
+    const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, speechVersion: row.speechVersion, lastSeenAt: now, revokedAt: null, secretDigest: nextDigest, previousSecretDigest: null };
     let deviceId: string;
     if (before && before.ownerId === ownerId) {
       await lockDevice(tx, before.id);
@@ -293,7 +293,7 @@ export async function sendDigits(who: Linker, secret: unknown, code: unknown, no
  * The owner picks the Bricks, in order, and names the device. Orbit checks here, and again at the press, that each one
  * is theirs. Whether their sign-in is recent enough is the route's to check.
  */
-export async function approvePairing(who: Linker, secret: unknown, botIds: string[], name: string, now: Date = new Date()): Promise<Opened> {
+export async function approvePairing(who: Linker, secret: unknown, botIds: string[], name: string, speechVersion = 0, now: Date = new Date()): Promise<Opened> {
   const refused = await mayTry(who, now);
   if (refused) return refused;
   const found = await bySecret(secret);
@@ -307,6 +307,8 @@ export async function approvePairing(who: Linker, secret: unknown, botIds: strin
       data: { state: 'approved', botIds: picked, deviceName: name },
     });
     if (count !== 1) return badCode;
+    // After the pick, never with it: writing the pick clears an earlier yes in the database (migration 254)
+    await tx.brickDevicePairing.update({ where: { id: found.id }, data: { speechVersion } });
     return shownView(tx, await tx.brickDevicePairing.findUniqueOrThrow({ where: { id: found.id } }));
   });
 }

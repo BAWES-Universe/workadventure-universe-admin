@@ -13,6 +13,8 @@ import { monthOf } from '@/lib/meter-values';
  *   hearing that failed with a charge, or was lost, stays counted: nothing says it was free.
  * - Spoken replies admitted for a person (`voice_reply_uses`): the longest a reply may be, from admission until the usage of what was said
  *   has had time to arrive (`REPLY_HOLD_MS`), or the reply is given back (its row is deleted).
+ * - Sound claimed for a turn spoken on a linked device (`brick_device_turns`) on Universe AI and still not in the books when that time
+ *   is over: the longest it may have been, until it is reported or counted (lib/brick-device/turns.ts `settleSpeech`).
  *
  * Every writer that moves seconds between these two states, or admits a new use, takes `lockSpeech` first.
  */
@@ -27,7 +29,7 @@ export const REPLY_HOLD_MS = 10 * 60_000;
 /** A note reserved and never started stops counting as one waiting to be heard after this long: it is given back at its next lease or sweep. */
 export const NOTE_START_MS = 2 * 60_000;
 
-type Tx = Pick<Prisma.TransactionClient, '$executeRaw' | 'voiceNoteTurn' | 'voiceReplyUse'>;
+type Tx = Pick<Prisma.TransactionClient, '$executeRaw' | 'voiceNoteTurn' | 'voiceReplyUse' | 'brickDeviceTurn'>;
 
 /** The one lock every speech reservation and every move of pending speech into the books is made under. Held to the end of the transaction. */
 export const lockSpeech = (tx: Pick<Prisma.TransactionClient, '$executeRaw'>) => tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('voice-note-reserve'))`);
@@ -54,14 +56,22 @@ export async function speechReserved(tx: Tx, input: { personKey: string | null; 
     const [kept, unkept] = await Promise.all([tx.voiceReplyUse.aggregate({ _sum: { seconds: true }, where }), tx.voiceReplyUse.count({ where: { ...where, seconds: null } })]);
     return (kept._sum.seconds ?? 0) + unkept * replySeconds;
   };
-  const [allNotes, myNotes, allReplies, myReplies] = await Promise.all([
+  const unreported: Prisma.BrickDeviceTurnWhereInput = {
+    speechPayer: 'universe-ai',
+    spokenSeconds: null,
+    speechAt: { lte: new Date(now.getTime() - REPLY_HOLD_MS), gte: monthOf(now).start },
+  };
+  const ownerId = personKey?.startsWith('person:') ? personKey.slice('person:'.length) : null;
+  const [allNotes, myNotes, allReplies, myReplies, allDevice, myDevice] = await Promise.all([
     tx.voiceNoteTurn.aggregate({ _sum: { seconds: true }, where: notes }),
     personKey ? tx.voiceNoteTurn.aggregate({ _sum: { seconds: true }, where: { ...notes, personKey } }) : null,
     held(replies),
     personKey ? held({ ...replies, personKey }) : 0,
+    tx.brickDeviceTurn.aggregate({ _sum: { speechMaxSeconds: true }, where: unreported }),
+    ownerId ? tx.brickDeviceTurn.aggregate({ _sum: { speechMaxSeconds: true }, where: { ...unreported, ownerId } }) : null,
   ]);
   return {
-    all: (allNotes._sum.seconds ?? 0) + allReplies,
-    mine: (myNotes?._sum.seconds ?? 0) + myReplies,
+    all: (allNotes._sum.seconds ?? 0) + allReplies + (allDevice._sum.speechMaxSeconds ?? 0),
+    mine: (myNotes?._sum.seconds ?? 0) + myReplies + (myDevice?._sum.speechMaxSeconds ?? 0),
   };
 }

@@ -3,6 +3,8 @@ const mockOwner = jest.fn();
 const mockSession = jest.fn();
 const mockApprove = jest.fn();
 const mockOpen = jest.fn();
+const mockWork = jest.fn<Promise<boolean>, unknown[]>(async () => true);
+const mockRedeem = jest.fn();
 jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn(async () => ({ email: 'a@example.test' })) } } }));
 jest.mock('@/lib/brick-api', () => ({ brickOwner: (...args: unknown[]) => mockOwner(...args) }));
 jest.mock('@/lib/auth-token', () => ({ getSessionId: () => 'session', getSessionData: (...args: unknown[]) => mockSession(...args) }));
@@ -11,11 +13,22 @@ jest.mock('@/lib/brick-device/pairing', () => ({
   openPairing: (...args: unknown[]) => mockOpen(...args),
 }));
 
+jest.mock('@/lib/brick-device/turns', () => ({
+  redeemTicket: (...args: unknown[]) => mockRedeem(...args),
+  turnStillOn: (...args: unknown[]) => mockWork(...args),
+  claimSpeech: (...args: unknown[]) => mockWork(...args),
+  recordSpoken: (...args: unknown[]) => mockWork(...args),
+}));
+
 import { NextRequest } from 'next/server';
 import { fromGateway, gatewayRoute, answer } from '@/lib/brick-device/http';
 import { mayLinkDevice } from '@/lib/brick-device/allowed';
 import { POST as approve } from '@/app/api/me/devices/pairing/approve/route';
 import { POST as open } from '@/app/api/me/devices/pairing/open/route';
+import { POST as redeem } from '@/app/api/devices/turns/redeem/route';
+import { POST as live } from '@/app/api/devices/turns/live/route';
+import { POST as speak } from '@/app/api/devices/turns/speak/route';
+import { POST as spoken } from '@/app/api/devices/turns/spoken/route';
 import { scrubDeviceSecret, scrubKeyRequest } from '@/lib/sentry-private';
 
 const request = (headers: Record<string, string> = {}, body: unknown = {}) =>
@@ -79,7 +92,16 @@ describe('approving a link', () => {
     mockSession.mockResolvedValue({ authTime: Math.floor(Date.now() / 1000) - 60 });
     const response = await approve(request({}, body));
     expect(response.status).toBe(200);
-    expect(mockApprove).toHaveBeenCalledWith(expect.objectContaining({ id: 'user-1' }), body.secret, ['brick-1'], 'Pocket Brick');
+    expect(mockApprove).toHaveBeenCalledWith(expect.objectContaining({ id: 'user-1' }), body.secret, ['brick-1'], 'Pocket Brick', 0);
+  });
+
+  it('passes on that the screen said the device can talk, and takes nothing else for it', async () => {
+    mockSession.mockResolvedValue({ authTime: Math.floor(Date.now() / 1000) - 60 });
+    expect((await approve(request({}, { ...body, speech: 1 }))).status).toBe(200);
+    expect(mockApprove).toHaveBeenLastCalledWith(expect.anything(), body.secret, ['brick-1'], 'Pocket Brick', 1);
+    mockApprove.mockClear();
+    expect((await approve(request({}, { ...body, speech: 2 }))).status).toBe(400);
+    expect(mockApprove).not.toHaveBeenCalled();
   });
 });
 
@@ -134,5 +156,41 @@ describe('error reports', () => {
     const event = scrubDeviceSecret({ request: { url: `https://orbit.test/admin/devices/link#device=${secret}` }, breadcrumbs: [{ data: { from: `/admin/login?redirect=x#device=${secret}` } }] });
     expect(JSON.stringify(event)).not.toContain(secret);
     expect(JSON.stringify(event)).toContain('#device=[secret]');
+  });
+});
+
+describe('a turn’s ticket', () => {
+  const ask = (authorization: string) => redeem(request({ authorization }, { ticket: 'bdu_one' }));
+
+  it('is taken by the bot server’s own token and no other, so the gateway can never learn whose turn it is', async () => {
+    mockRedeem.mockReset().mockResolvedValue({ ok: true, botId: 'bot-1' });
+    for (const header of ['Bearer gateway-secret', 'Bearer admin-secret', 'Bearer nope']) expect((await ask(header)).status).toBe(401);
+    expect(mockRedeem).not.toHaveBeenCalled();
+    const answer = await ask('Bearer bot-secret');
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toEqual({ botId: 'bot-1' });
+    expect(answer.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('says only Refused when the ticket is no good', async () => {
+    mockRedeem.mockReset().mockResolvedValue(null);
+    const answer = await ask('Bearer bot-secret');
+    expect(answer.status).toBe(404);
+    expect(await answer.json()).toEqual({ error: 'Refused' });
+  });
+});
+
+describe('what the bot server asks while it works on a turn', () => {
+  const routes = [['live', live], ['speak', speak], ['recorded', spoken]] as const;
+
+  it.each(routes)('answers %s to the service token only', async (name, route) => {
+    process.env.BOT_SERVICE_TOKEN = 'service-secret';
+    for (const authorization of ['', 'Bearer nope', `Bearer ${process.env.BRICK_DEVICE_GATEWAY_TOKEN}`]) {
+      expect((await route(request({ authorization }, { turnId: 'dev:one' }))).status).toBe(401);
+    }
+    expect(mockWork).not.toHaveBeenCalled();
+    const response = await route(request({ authorization: 'Bearer service-secret' }, { turnId: 'dev:one' }));
+    expect(await response.json()).toEqual({ [name]: true });
+    mockWork.mockClear();
   });
 });

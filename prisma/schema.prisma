@@ -4482,6 +4482,8 @@ model VoiceNoteTurn {
   // "owner" or "universe-ai", fixed when the note is reserved
   payer        String    @db.VarChar(16)
   providerId   String?   @map("provider_id") @db.VarChar(64)
+  // Set for a turn spoken on a linked device: that device's id
+  deviceId     String?   @map("device_id") @db.VarChar(64)
   seconds      Int
   heardSeconds Int?      @map("heard_seconds")
   // reserved, hearing, heard, answering, answered, delivered, failed, uncertain
@@ -5468,6 +5470,8 @@ model BrickDevice {
   createdAt          DateTime  @default(now()) @map("created_at")
   lastSeenAt         DateTime? @map("last_seen_at")
   revokedAt          DateTime? @map("revoked_at")
+  // What the owner was told when the link was made (lib/brick-device/values.ts SPEECH_CONSENT)
+  speechVersion      Int       @default(0) @map("speech_version")
 
   owner  User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   seats  BrickDeviceSeat[]
@@ -5512,6 +5516,7 @@ model BrickDevicePairing {
   claimedById      String?  @map("claimed_by_id")
   botIds           String[] @default([]) @map("bot_ids")
   deviceName       String?  @map("device_name") @db.VarChar(40)
+  speechVersion    Int      @default(0) @map("speech_version")
   deviceId         String?  @map("device_id")
   createdAt        DateTime @default(now()) @map("created_at")
   expiresAt        DateTime @map("expires_at")
@@ -5535,6 +5540,39 @@ model BrickDeviceToken {
 
   @@index([deviceId])
   @@map("brick_device_tokens")
+}
+
+// One turn spoken on a device (device link contract v2.2, part 8): which seat, which bytes and under which link number.
+// No words and no sound. Rows are deleted an hour after the turn began.
+model BrickDeviceTurn {
+  id              String    @id @default(uuid())
+  // No relations: a turn whose sound is not in the books yet outlives its Brick, device and account
+  deviceId        String    @map("device_id")
+  ownerId         String    @map("owner_id")
+  // The board's own name for the turn, "dev:<random>"
+  turn            String    @db.VarChar(64)
+  seatId          String    @map("seat_id") @db.VarChar(64)
+  botId           String    @map("bot_id")
+  // The link number the turn began under: once it goes up, nothing more of this turn reaches the device
+  linkNumber      Int       @map("link_number")
+  contentHash     String    @map("content_hash") @db.VarChar(64)
+  seconds         Int
+  // The one ticket the gateway may hand the bot server: a digest only, gone once used
+  ticketDigest    String?   @unique @map("ticket_digest") @db.VarChar(64)
+  ticketExpiresAt DateTime? @map("ticket_expires_at")
+  // Set the one time this turn's answer is made into sound, with the longest it may take and whose key makes it, and what
+  // that sound took once it is in the books. Never taken away while it is not in the books
+  speechAt         DateTime? @map("speech_at")
+  // The bot server's name for that claim: only it may ask again, say what was made, or take it back
+  speechClaim      String?   @map("speech_claim") @db.VarChar(64)
+  speechMaxSeconds Int?      @map("speech_max_seconds")
+  speechPayer      String?   @map("speech_payer") @db.VarChar(12)
+  spokenSeconds    Int?      @map("spoken_seconds")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  @@unique([deviceId, turn])
+  @@index([createdAt])
+  @@map("brick_device_turns")
 }
 
 // A short log per device: linked, disconnected, by whom, when.
