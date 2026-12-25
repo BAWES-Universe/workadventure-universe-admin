@@ -29,6 +29,7 @@ import {
   passAddress,
   passFolderAddress,
 } from '@/lib/artifact-pass';
+import { withLinkOpener } from '@/lib/page-links';
 import {
   PRIVATE_HEADERS,
   placeMedia,
@@ -1176,7 +1177,8 @@ export async function serveLibraryFile(request: PrivateFileRequest, ctx: Context
     const early = fresh ? await files.get(row.fileKey) : null;
     const cookie = await tieToBrowser(pass, request, tokenHash, now, libraryPassStore);
     if (cookie) headers['Set-Cookie'] = cookie;
-    return { status: 200, headers, body: early ?? (await files.get(row.fileKey)) };
+    const text = early ?? (await files.get(row.fileKey));
+    return { status: 200, headers, body: kind === 'svg' ? text : withLinkOpener(text) };
   }
 
   const media = mediaOf(row).find((file) => file.name === request.name);
