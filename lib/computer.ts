@@ -3174,8 +3174,11 @@ async function keepInventory(botId: string, providerRef: string, provider: Provi
   await readBesideJob(botId, async (stillOn) => {
     const inventory = await underLookLock(botId, async (inTime) => {
       const row = await prisma.brickComputer.findUnique({ where: { botId } });
-      if (!stillOn() || !inTime() || row?.providerRef !== providerRef || row.machine !== 'working') return null;
-      return takeInventory((command) => provider.exec(providerRef, command, { timeoutMs: 15_000 }), new Date());
+      // Not on a person's turn, and not kept when control moved while it was read
+      if (!stillOn() || !inTime() || row?.providerRef !== providerRef || row.machine !== 'working' || row.controlState !== 'agent') return null;
+      const taken = await takeInventory((command) => provider.exec(providerRef, command, { timeoutMs: 15_000 }), new Date());
+      const after = await prisma.brickComputer.findUnique({ where: { botId } });
+      return after?.controlState === 'agent' && after.controlEpoch === row.controlEpoch ? taken : null;
     });
     if (!inventory || inventory === 'fenced') return;
     // Only the inventory is written, so a list taken since stands, and never over one that was read later

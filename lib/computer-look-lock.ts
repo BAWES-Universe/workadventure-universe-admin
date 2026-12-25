@@ -8,8 +8,8 @@ import { prisma } from '@/lib/db';
  *  - a fence holds `fence` for as long as it runs (some fences write nothing on the row). A look that sees it sends nothing.
  *
  * A server holds all its marks on ONE connection of its own. This process keeps the list of marks it wants, and one step at a time makes the connection agree with that list:
- * takes what is missing, lets go of what is no longer wanted. A connection that does not answer is thrown away (its session ended from the next one) and the wanted marks are
- * taken again on a new one, so no mark is left behind and none that is still wanted stays lost. The marks are shared and nobody ever asks for one alone, so taking one never
+ * takes what is missing, lets go of what is no longer wanted. A connection that does not answer is thrown away and the wanted marks are taken on a new one at once; only then is
+ * the old session ended, so no mark is left behind and none that is still wanted stays lost. The marks are shared and nobody ever asks for one alone, so taking one never
  * waits for another holder; the app's own pool is not touched and no transaction is held open.
  */
 const lookKey = (botId: string): string => `computer-look:${botId}`;
@@ -21,6 +21,12 @@ export const LONGEST_COMMAND_MS = 20_000;
 export const SEND_WITHIN_MS = 4_000;
 const LOOK_WAIT_MS = LONGEST_COMMAND_MS + SEND_WITHIN_MS + 2_000;
 const LOOK_POLL_MS = 200;
+/**
+ * A mark that reads as gone may be one whose connection was lost, and which is being taken again: it counts as gone only after staying gone for a while.
+ * Longer once it was seen held. Shorter when it never was (the usual case, which every end of a job pays for): still enough for a new connection.
+ */
+const CLEAR_AFTER_HELD_MS = 600;
+const CLEAR_FIRST_MS = 100;
 const CONNECT_MS = 3_000;
 const ANSWER_MS = 2_000;
 const MARK_MS = 7_000;
@@ -39,7 +45,7 @@ let connection: Held | null = null;
 /** Sessions of connections that were thrown away: the database may not know yet, and still hold their marks. */
 let stranded: { pid: number; since: string }[] = [];
 let steps: Promise<void> = Promise.resolve();
-let again: ReturnType<typeof setTimeout> | null = null;
+let again: { timer: ReturnType<typeof setTimeout>; at: number } | null = null;
 
 const said = (error: unknown): string => (error instanceof Error ? error.message : 'unknown');
 
@@ -63,6 +69,7 @@ function drop(lost: Held): void {
   connection = null;
   stranded.push({ pid: lost.pid, since: lost.since });
   cut(lost.client);
+  soon(0);
 }
 
 async function open(): Promise<Held> {
@@ -72,7 +79,6 @@ async function open(): Promise<Held> {
     if (!made || connection !== made) return;
     console.error('[Computer] The connection that marks looks was lost:', said(error));
     drop(made);
-    soon();
   };
   client.on('error', lost);
   client.on('end', () => lost());
@@ -81,10 +87,6 @@ async function open(): Promise<Held> {
     // So that the database also lets go by itself when it can no longer reach this server
     await ask(client, "SELECT set_config('tcp_keepalives_idle', '30', false), set_config('tcp_keepalives_interval', '10', false), set_config('tcp_keepalives_count', '3', false)");
     const [me] = await ask<{ pid: number; since: string }>(client, 'SELECT pid, backend_start::text AS since FROM pg_stat_activity WHERE pid = pg_backend_pid()');
-    for (const old of stranded) {
-      await ask(client, 'SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND backend_start::text = $2 AND usename = current_user', [old.pid, old.since]);
-    }
-    stranded = [];
     // It stays open between looks, so it must not by itself keep a process from ending
     socketOf(client)?.unref?.();
     made = { client, pid: me.pid, since: me.since, keys: new Set() };
@@ -104,6 +106,11 @@ async function agree(): Promise<void> {
       if (on.keys.has(key)) continue;
       await ask(on.client, 'SELECT pg_advisory_lock_shared(hashtextextended($1, 0))', [key]);
       on.keys.add(key);
+    }
+    // Old sessions are ended only now that the wanted marks are held here, so none of them is ever let go of in between
+    for (const old of [...stranded]) {
+      await ask(on.client, 'SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND backend_start::text = $2 AND usename = current_user', [old.pid, old.since]);
+      stranded = stranded.filter((one) => one !== old);
     }
     for (const key of [...on.keys]) {
       if (wanted.has(key)) continue;
@@ -126,25 +133,42 @@ function sync(): Promise<void> {
 }
 
 /** Tries again while the database does not hold what is wanted. */
-function soon(): void {
-  if (again) return;
-  again = setTimeout(() => {
+function soon(after: number = AGAIN_MS): void {
+  const at = Date.now() + after;
+  if (again && again.at <= at) return;
+  if (again) clearTimeout(again.timer);
+  const timer = setTimeout(() => {
     again = null;
     void sync().catch(() => undefined);
-  }, AGAIN_MS);
-  again.unref?.();
+  }, after);
+  timer.unref?.();
+  again = { timer, at };
 }
 
 /** Wants a mark. `taken` settles within MARK_MS; `release` returns at once (the database is told behind it). Until then the mark is retaken if a connection is lost. */
 function mark(key: string): { taken: Promise<void>; release: () => void } {
   wanted.set(key, (wanted.get(key) ?? 0) + 1);
+  let released = false;
+  // A step that fails (a connection that had died quietly) is tried again, on a new connection, while there is time
+  const held = async (): Promise<void> => {
+    const until = Date.now() + MARK_MS;
+    for (;;) {
+      try {
+        return await within(sync(), Math.max(1, until - Date.now()));
+      } catch (error) {
+        if (released || Date.now() + LOOK_POLL_MS >= until) throw error;
+        await new Promise((resolve) => setTimeout(resolve, LOOK_POLL_MS));
+      }
+    }
+  };
   const release = (): void => {
+    released = true;
     const left = (wanted.get(key) ?? 1) - 1;
     if (left > 0) wanted.set(key, left);
     else wanted.delete(key);
     void sync().catch(() => undefined);
   };
-  return { taken: within(sync(), MARK_MS), release };
+  return { taken: held(), release };
 }
 
 /** Whether any server holds this mark now. Read from the database's own list of locks: asking takes nothing, so two who ask never see each other. */
@@ -166,7 +190,7 @@ export async function underLookLock<T>(botId: string, run: (inTime: () => boolea
     await look.taken;
     const from = Date.now();
     // Asked after the look is marked, so a fence that starts later waits for this look
-    if (await marked(fenceKey(botId))) return 'fenced';
+    if (await within(marked(fenceKey(botId)), ANSWER_MS)) return 'fenced';
     return await run(() => Date.now() - from < SEND_WITHIN_MS);
   } finally {
     look.release();
@@ -176,14 +200,27 @@ export async function underLookLock<T>(botId: string, run: (inTime: () => boolea
 /** Waits until no server's look at this computer is running (at most `maxMs`). Call it after the row, or a fence's mark, says why no new look may send. */
 export async function untilLookedElsewhere(botId: string, maxMs: number = LOOK_WAIT_MS): Promise<void> {
   const until = Date.now() + maxMs;
-  try {
-    while (await marked(lookKey(botId))) {
-      if (Date.now() >= until) return;
-      await new Promise((resolve) => setTimeout(resolve, LOOK_POLL_MS));
+  let clearSince: number | null = null;
+  let clearFor = CLEAR_FIRST_MS;
+  let failed: unknown;
+  for (;;) {
+    try {
+      if (await within(marked(lookKey(botId)), ANSWER_MS)) {
+        clearSince = null;
+        clearFor = CLEAR_AFTER_HELD_MS;
+      } else clearSince ??= Date.now();
+      failed = undefined;
+    } catch (error) {
+      // Not knowing is not "no look": it is asked again while there is time
+      clearSince = null;
+      clearFor = CLEAR_AFTER_HELD_MS;
+      failed = error;
     }
-  } catch (error) {
-    console.error('[Computer] Could not wait for a look at a computer:', said(error));
+    if (clearSince !== null && Date.now() - clearSince >= clearFor) return;
+    if (Date.now() >= until) break;
+    await new Promise((resolve) => setTimeout(resolve, clearSince === null ? LOOK_POLL_MS : Math.min(clearFor, LOOK_POLL_MS)));
   }
+  if (failed) console.error('[Computer] Could not wait for a look at a computer:', said(failed));
 }
 
 /** Runs a fence while no look may start on any server. A fence is never stopped by this: when it cannot be marked in time, it runs without, and is marked as soon as it can be. */
@@ -199,7 +236,7 @@ export async function withLooksHeldOff<T>(botId: string, run: () => Promise<T>):
 
 /** For tests: as a server that just started. */
 export function resetLookMarksForTests(): void {
-  if (again) clearTimeout(again);
+  if (again) clearTimeout(again.timer);
   again = null;
   if (connection) cut(connection.client);
   connection = null;

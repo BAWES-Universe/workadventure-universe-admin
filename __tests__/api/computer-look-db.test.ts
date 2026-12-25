@@ -255,52 +255,120 @@ run('a Brick looks at its own computer, in a real database', () => {
 
   it('a connection that stops answering delays nothing for ever, and leaves no mark behind', async () => {
     const before = await marks();
-    const real = new URL(process.env.DATABASE_URL!);
-    let silent = false;
-    const waiting: (() => void)[] = [];
-    const sockets: Socket[] = [];
-    // Everything goes through to the database until told to be silent: then nothing is passed on, in either direction, and nothing is closed
-    const proxy = createServer((near) => {
-      const far = connect(Number(real.port || 5432), real.hostname);
-      sockets.push(near, far);
-      for (const [from, to] of [[near, far], [far, near]]) {
-        from.on('data', (chunk) => { if (!silent) to.write(chunk); else waiting.push(() => to.write(chunk)); });
-        from.on('error', () => undefined);
-      }
-    });
-    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
-    const direct = process.env.DATABASE_URL;
-    const through = new URL(direct!);
-    through.hostname = '127.0.0.1';
-    through.port = String((proxy.address() as { port: number }).port);
+    const way = await quietable();
     try {
-      resetLookMarksForTests();
-      process.env.DATABASE_URL = through.toString();
       expect(await underLookLock('quiet-brick', async () => 'sent')).toBe('sent');
       await settled(before);
 
-      // A mark is held when the connection goes quiet: letting go of it does not delay the answer
+      // A mark is held when the database goes quiet: letting go of it does not delay the answer
       let began = 0;
-      expect(await underLookLock('quiet-brick', async () => { silent = true; began = Date.now(); return 'sent'; })).toBe('sent');
+      expect(await underLookLock('quiet-brick', async () => { way.quiet(true); began = Date.now(); return 'sent'; })).toBe('sent');
       expect(Date.now() - began).toBeLessThan(1_000);
 
       // A fence still starts, and a look says it cannot be marked, in bounded time
       began = Date.now();
       expect(await withLooksHeldOff('quiet-brick', async () => 'fenced anyway')).toBe('fenced anyway');
       await expect(underLookLock('quiet-brick', async () => 'sent')).rejects.toThrow();
-      expect(Date.now() - began).toBeLessThan(20_000);
+      expect(Date.now() - began).toBeLessThan(25_000);
 
-      silent = false;
-      waiting.length = 0;
+      way.quiet(false);
       await settled(before);
       expect(await underLookLock('quiet-brick', async () => 'sent')).toBe('sent');
     } finally {
-      process.env.DATABASE_URL = direct;
-      resetLookMarksForTests();
-      sockets.forEach((socket) => socket.destroy());
-      proxy.close();
+      way.close();
     }
   }, 60_000);
+
+  it('nothing is read while a person has the computer', async () => {
+    const khalid = await person('held-by-them');
+    await working(khalid);
+    await prisma.brickComputer.update({ where: { botId: khalid.brickId }, data: { controlState: 'human_ready' } });
+    const before = looks();
+    for (const query of ['', '&view=files', '&view=read&path=Outputs%2Fnotes.txt', '&view=search&query=tempo']) {
+      expect(await look(khalid, query)).toMatchObject({ now: false, notNow: 'person_has_it' });
+    }
+    expect(looks()).toBe(before);
+  });
+
+  it.each([
+    ['is still with them', { controlState: 'human_ready' }, 'person_has_it'],
+    ['went to them and came back', { controlState: 'agent' }, 'changing_hands'],
+  ])('what a command saw is dropped when control moved while it ran and %s', async (name, data, notNow) => {
+    const khalid = await person(`moved-${notNow}`);
+    await working(khalid);
+    const answer = provider.execAnswer!;
+    provider.execAnswer = async (command: string) => {
+      const result = await answer(command);
+      if (command.includes('python3 -I -')) await prisma.brickComputer.update({ where: { botId: khalid.brickId }, data: { ...data, controlEpoch: { increment: 2 } } });
+      return result;
+    };
+    const seen = await look(khalid, '&view=read&path=Outputs%2Fnotes.txt');
+    expect(seen).toMatchObject({ now: false, notNow });
+    expect(JSON.stringify(seen)).not.toContain('tempo is');
+  });
+
+  /** A way to the database that can go quiet: what is on a quiet socket is passed nowhere, and nothing is closed. */
+  async function quietable() {
+    const real = new URL(process.env.DATABASE_URL!);
+    const sockets: { near: Socket; far: Socket; quiet: boolean; waiting: (() => void)[] }[] = [];
+    let all = false;
+    const proxy = createServer((near) => {
+      const far = connect(Number(real.port || 5432), real.hostname);
+      const one = { near, far, quiet: false, waiting: [] as (() => void)[] };
+      sockets.push(one);
+      for (const [from, to] of [[near, far], [far, near]]) {
+        from.on('data', (chunk) => { if (!all && !one.quiet) to.write(chunk); });
+        from.on('error', () => undefined);
+      }
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const through = new URL(process.env.DATABASE_URL!);
+    through.hostname = '127.0.0.1';
+    through.port = String((proxy.address() as { port: number }).port);
+    const direct = process.env.DATABASE_URL;
+    resetLookMarksForTests();
+    process.env.DATABASE_URL = through.toString();
+    return {
+      /** The connections made so far go quiet; new ones work. */
+      quietOnes: () => sockets.forEach((one) => { one.quiet = true; }),
+      quiet: (on: boolean) => { all = on; },
+      close: () => {
+        process.env.DATABASE_URL = direct;
+        resetLookMarksForTests();
+        sockets.forEach((one) => { one.near.destroy(); one.far.destroy(); });
+        proxy.close();
+      },
+    };
+  }
+
+  it('a connection that had died quietly does not leave a fence unmarked', async () => {
+    const before = await marks();
+    const way = await quietable();
+    try {
+      await underLookLock('dead-brick', async () => 'sent');
+      await settled(before);
+      way.quietOnes();
+      expect(await withLooksHeldOff('dead-brick', async () => underLookLock('dead-brick', async () => 'sent'))).toBe('fenced');
+    } finally {
+      way.close();
+    }
+  }, 60_000);
+
+  it('a look whose connection is lost is still waited for', async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    let inside = false;
+    const looking = underLookLock('dropped-brick', async () => { inside = true; await gate; return 'sent'; });
+    while (!inside) await new Promise((resolve) => setTimeout(resolve, 20));
+    await prisma.$queryRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+    let waited = false;
+    const wait = untilLookedElsewhere('dropped-brick').then(() => { waited = true; });
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(waited).toBe(false);
+    open();
+    await looking;
+    await wait;
+  }, 30_000);
 
   it('a computer the provider says is asleep is not sent a command (a command would wake it)', async () => {
     const khalid = await person('dozed');

@@ -37,7 +37,8 @@ export interface LookInput {
 }
 
 /** Why the computer was not looked at just now: it is asleep, control is changing hands, it did not answer, or it was looked at too often in the last minute. */
-export type NotNow = 'asleep' | 'changing_hands' | 'unreachable' | 'too_many';
+/** `person_has_it`: a person has taken control of the computer, so what is on it now is theirs to see. */
+export type NotNow = 'asleep' | 'changing_hands' | 'person_has_it' | 'unreachable' | 'too_many';
 
 export interface LookedFile {
   path: string;
@@ -149,6 +150,8 @@ export function resetLooksForTests(): void {
   lookLine.clear();
 }
 
+const notTheBricks = (controlState: string): NotNow => (controlState === 'human_ready' ? 'person_has_it' : 'changing_hands');
+
 /** Runs one look on the computer itself, only while a job holds it awake. */
 function lookNow(botId: string, ask: LookAsk): Promise<Record<string, unknown> | NotNow> {
   return oneAtATime(botId, async () => (withinLimit(botId) ? lookOnce(botId, ask) : 'too_many'));
@@ -158,7 +161,8 @@ async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unk
   const row = await prisma.brickComputer.findUnique({ where: { botId } });
   const provider = providerFor(row);
   if (!row?.providerRef || !provider || !row.enabled || row.machine !== 'working') return 'asleep';
-  if (row.controlState === 'fencing' || row.controlState === 'returning') return 'changing_hands';
+  // Only while the Brick has it: what a person does on their turn is not read, and nothing runs while it changes hands
+  if (row.controlState !== 'agent') return notTheBricks(row.controlState);
   const ref = row.providerRef;
   // Only beside a job: with none the computer is about to rest, and a command would wake it again
   if ((await prisma.computerJob.count({ where: { botId, status: { in: HOLDING } } })) === 0) return 'asleep';
@@ -175,12 +179,18 @@ async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unk
           prisma.brickComputer.findUnique({ where: { botId } }),
           prisma.computerJob.count({ where: { botId, status: { in: HOLDING } } }),
         ]);
-        if (still?.controlState === 'fencing' || still?.controlState === 'returning') gone = 'changing_hands';
+        if (still && still.controlState !== 'agent') gone = notTheBricks(still.controlState);
         // A rest that stopped waiting for this look has gone ahead: a command now would wake the computer again
         else if (!stillOn() || !still || still.providerRef !== ref || !still.enabled || still.machine !== 'working' || holding === 0) gone = 'asleep';
         // Reads that dragged (a full pool) leave too little of the time a rest waits: then nothing goes out
         if (!gone && !inTime()) gone = 'unreachable';
-        return gone ? null : provider.exec(ref, lookCommand(ask), { timeoutMs: LOOK_TIMEOUT_MS });
+        if (gone || !still) return null;
+        const answered = await provider.exec(ref, lookCommand(ask), { timeoutMs: LOOK_TIMEOUT_MS });
+        // Control that moved while the command ran may have let it see a person's turn: that answer is dropped
+        const after = await prisma.brickComputer.findUnique({ where: { botId } });
+        if (after?.controlState === 'agent' && after.controlEpoch === still.controlEpoch) return answered;
+        gone = after && after.controlState !== 'agent' ? notTheBricks(after.controlState) : 'changing_hands';
+        return null;
       }),
     );
     if (done === 'fenced' || !done) return gone ?? 'changing_hands';
