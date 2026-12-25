@@ -114,3 +114,36 @@ run('the template maps after the upgrade', () => {
     expect(await map('a')).toMatchObject({ is_active: true, map_url: `${MAPS}adventure.tmj`, preview_image_url: `${MAPS}templates/previews/auditorium.jpg` });
   });
 });
+
+// The live list may not use the seed's template names: the placeholders say which template is which.
+run('a list whose templates are named otherwise', () => {
+  let db: Throwaway | undefined;
+
+  beforeAll(async () => {
+    db = await createThrowaway('real_template_maps_named');
+    expect(deploy(db, stage(manifest.shipping.migrations.filter((name) => name < MIGRATION))).status).toBe(0);
+    const row = (id: string, template: string, slug: string) =>
+      `('${id}', '${template}', '${slug}', '${slug}', '${LIVE_PLACEHOLDER}', now())`;
+    await db.client.query(`
+      INSERT INTO room_template_categories (id, slug, name, updated_at) VALUES ('c', 'c', 'C', now());
+      INSERT INTO room_templates (id, category_id, slug, name, updated_at) VALUES
+        ('work', 'c', 'our-work', 'Work', now()), ('social', 'c', 'our-social', 'Social', now()),
+        ('knowledge', 'c', 'our-knowledge', 'Knowledge', now());
+      INSERT INTO room_template_maps (id, template_id, slug, name, map_url, updated_at) VALUES
+        ${row('w1', 'work', 'standard')}, ${row('w2', 'work', 'support-desk')}, ${row('s', 'social', 'lounge')},
+        ${row('k', 'knowledge', 'classroom')};
+    `);
+    expect(deploy(db).status).toBe(0);
+  });
+  afterAll(() => dropThrowaway(db));
+
+  it('puts the real maps in them and takes the four old entries off', async () => {
+    const { rows } = await (db as Throwaway).client.query(
+      'SELECT template_id, slug FROM room_template_maps WHERE is_active ORDER BY template_id, "order"',
+    );
+    expect(rows.map((row) => `${row.template_id}:${row.slug}`)).toEqual([
+      'knowledge:olive-academy', 'knowledge:quiet-observatory', 'social:lantern-souk', 'social:tea-garden',
+      'work:maker-workshop', 'work:mission-control',
+    ]);
+  });
+});

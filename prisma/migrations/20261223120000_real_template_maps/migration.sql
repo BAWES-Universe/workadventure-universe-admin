@@ -32,11 +32,23 @@ WHERE "description" = 'Stage with audience seating and broadcast focus.'
 -- hand does not switch off a placeholder that someone has switched back on. The rows stay, so rooms made from them
 -- still say which map they started from. A placeholder is one of these four entries on the empty island (the seed's) or
 -- on the outside test map the live list points them at; one pointed at any other map stays listed.
-WITH added AS (
+-- A template is known by the placeholder it holds, else by its seeded name: a live list may have named it otherwise.
+WITH target AS (
+SELECT v.template_slug, v.placeholders, COALESCE(
+  (SELECT p."template_id" FROM "room_template_maps" p WHERE p."slug" = ANY (v.placeholders) AND p."map_url" IN (
+    'https://bawes-universe.github.io/universe-maps/universe-empty.tmj', 'https://bozbyte.github.io/boz-test/space.tmj')
+   ORDER BY (p."map_url" = 'https://bozbyte.github.io/boz-test/space.tmj') DESC, p."created_at", p."id" LIMIT 1),
+  (SELECT t."id" FROM "room_templates" t WHERE t."slug" = v.template_slug)) AS template_id
+FROM (VALUES
+  ('work-room', ARRAY['standard', 'support-desk']),
+  ('social-room', ARRAY['lounge']),
+  ('knowledge-room', ARRAY['classroom'])
+) AS v(template_slug, placeholders)
+), added AS (
 INSERT INTO "room_template_maps"
   ("id", "template_id", "slug", "name", "tagline", "description", "map_url", "preview_image_url", "size_label",
    "recommended_world_tags", "author_id", "order", "created_at", "updated_at")
-SELECT gen_random_uuid()::text, t."id", m.slug, m.name, m.tagline, m.description,
+SELECT gen_random_uuid()::text, target.template_id, m.slug, m.name, m.tagline, m.description,
   'https://bawes-universe.github.io/universe-maps/' || m.map_path,
   'https://bawes-universe.github.io/universe-maps/templates/previews/' || m.picture || '.jpg',
   m.size_label, m.tags, m.author_id, m.position, now(), now()
@@ -60,7 +72,7 @@ FROM (VALUES
    'templates/2026-10-11-r1/research-observatory/map32/map.tmj', 'quiet-observatory',
    'Medium', ARRAY[]::text[], 'author-universe-core', 1)
 ) AS m(template_slug, slug, name, tagline, description, map_path, picture, size_label, tags, author_id, position)
-JOIN "room_templates" t ON t."slug" = m.template_slug
+JOIN target ON target.template_slug = m.template_slug AND target.template_id IS NOT NULL
 ON CONFLICT ("template_id", "slug") DO NOTHING
 RETURNING "template_id"
 )
@@ -72,14 +84,13 @@ SET "is_active" = false, "updated_at" = now(),
     THEN 'Was listed as Standard, Support Desk, Lounge and Classroom.' ELSE old."description" END,
   "preview_image_url" = CASE WHEN old."map_url" = 'https://bozbyte.github.io/boz-test/space.tmj'
     THEN 'https://bawes-universe.github.io/universe-maps/templates/previews/green-ring.jpg' ELSE old."preview_image_url" END
-FROM "room_templates" t
-WHERE old."template_id" = t."id"
+FROM target
+WHERE old."template_id" = target.template_id
+  AND old."slug" = ANY (target.placeholders)
   AND old."template_id" IN (SELECT "template_id" FROM added)
   AND old."map_url" IN (
     'https://bawes-universe.github.io/universe-maps/universe-empty.tmj',
-    'https://bozbyte.github.io/boz-test/space.tmj')
-  AND (t."slug", old."slug") IN (
-    ('work-room', 'standard'), ('work-room', 'support-desk'), ('social-room', 'lounge'), ('knowledge-room', 'classroom'));
+    'https://bozbyte.github.io/boz-test/space.tmj');
 
 -- 4. The names and short lines the picture shows, for the maps that were already listed.
 UPDATE "room_template_maps" SET "name" = 'Empty Room', "tagline" = 'Build it yourself', "updated_at" = now()

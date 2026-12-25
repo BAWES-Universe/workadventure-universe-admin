@@ -68,4 +68,24 @@ describe('Maps people can pick', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show Green ring in space' }));
     await waitFor(() => expect(puts()).toEqual([['/api/admin/templates/maps/standard', { isActive: true }]]));
   });
+
+  it('moves the rooms of the old map back after asking', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/auth/me') return ok({ user: { isSuperAdmin: true } });
+      if (url.startsWith('/api/admin/templates/maps?')) {
+        const own = 'https://bawes-universe.github.io/universe-maps/templates/green-ring/space.tmj';
+        return ok({ maps: ROWS.map((map) => (map.mapUrl === ring.mapUrl ? { ...map, mapUrl: own } : map)) });
+      }
+      return ok({ rooms: 1 });
+    });
+    render(<PickableMapsPage />);
+    const more = await screen.findByRole('button', { name: /More.*Green ring in space/ });
+    fireEvent.keyDown(more, { key: 'Enter' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Move its rooms back to the old page' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Move the rooms back?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move them back' }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith('/api/admin/templates/maps/old-map', { method: 'DELETE' }),
+    );
+  });
 });

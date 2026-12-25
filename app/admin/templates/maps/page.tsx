@@ -19,6 +19,7 @@ import { AddMapDialog, type MapTemplateChoice } from '@/components/templates/Add
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { listMaps, mapLine, type ListedMap, type MapRow } from '@/lib/map-list';
 import { fileName, findMissing, readMap } from '@/lib/map-picture';
+import { OWN_MAP } from '@/lib/old-map';
 import { cn } from '@/lib/utils';
 import { LoadError, LoadingRows } from '../../components/ds';
 
@@ -44,6 +45,7 @@ export default function PickableMapsPage() {
   const [sheet, setSheet] = useState(false);
   const [adding, setAdding] = useState(false);
   const [roomsOf, setRoomsOf] = useState<ListedMap | null>(null);
+  const [goingBack, setGoingBack] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [health, setHealth] = useState<Record<string, Health>>({});
   const checked = useRef(new Set<string>());
@@ -118,6 +120,23 @@ export default function PickableMapsPage() {
       await load();
     } catch {
       setProblem(`${map.name} could not be ${shown ? 'shown' : 'hidden'}. Try again.`);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // The way back for the rooms that were moved onto our own copy of the old map.
+  async function moveBack() {
+    setGoingBack(false);
+    setBusy('back');
+    setProblem(null);
+    try {
+      const { authenticatedFetch } = await import('@/lib/client-auth');
+      const response = await authenticatedFetch('/api/admin/templates/maps/old-map', { method: 'DELETE' });
+      if (!response.ok) throw new Error((await response.json()).error || 'The rooms could not be moved back.');
+      await load();
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : 'The rooms could not be moved back.');
     } finally {
       setBusy(null);
     }
@@ -262,6 +281,9 @@ export default function PickableMapsPage() {
                     <DropdownMenuItem asChild>
                       <Link href={`/admin/templates/maps/${map.key}`}>Edit</Link>
                     </DropdownMenuItem>
+                    {map.mapUrl === OWN_MAP && map.roomCount > 0 && (
+                      <DropdownMenuItem onSelect={() => setGoingBack(true)}>Move its rooms back to the old page</DropdownMenuItem>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </li>
@@ -321,6 +343,21 @@ export default function PickableMapsPage() {
               </li>
             ))}
           </ul>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={goingBack} onOpenChange={setGoingBack}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Move the rooms back?</DialogTitle>
+            <DialogDescription>
+              They open the old map on the outside page again, and stay there. They look the same either way.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <Button type="button" variant="outline" className="h-11" onClick={() => setGoingBack(false)}>Cancel</Button>
+            <Button type="button" className="h-11" onClick={() => void moveBack()}>Move them back</Button>
+          </div>
         </DialogContent>
       </Dialog>
 
