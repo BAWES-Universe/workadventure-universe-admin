@@ -7,6 +7,8 @@ import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
+import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-publishing/record';
+import { keepTies, reconcileWork } from '@/lib/daily-publishing/reconcile';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -948,6 +950,27 @@ export async function readVersionCode(id: string, number: number, viewer: Viewer
   return { version: versionView(row, addressOf(artifact, row, files), undefined, shown), content: await files.get(row.fileKey) };
 }
 
+/** Where a page that is shared by link is published: listed in Public, or only by its link. */
+const destinationOf = (artifact: { openScope: string }) => (artifact.openScope === 'public' ? 'discover' : 'link');
+
+/**
+ * The daily record of what an owner did with their page (lib/daily-publishing), written in the same step as the action, so
+ * neither lands without the other. Only a publish can earn a day; the rest keep the record and the profile pins in step.
+ */
+async function recordOwnerAction(
+  tx: Prisma.TransactionClient,
+  userId: string | null,
+  event: { artifactId: string; version: number; action: PublishEvent['action']; destination: 'link' | 'discover'; previouslyPublished: boolean; unsureOf?: string[]; succeededAt: Date; requestId?: string; timeZone?: string },
+): Promise<void> {
+  if (!userId) return;
+  await recordPublish(tx, { ...event, userId, trigger: 'person', requestId: event.requestId ?? randomUUID() });
+}
+
+/** A link that showed every change has shown every version: once it stops, publishing one of them is still not new work. */
+async function keepShown(tx: Prisma.TransactionClient, artifact: ArtifactRow): Promise<void> {
+  if (linkFollowsLatest(artifact)) await tx.artifactVersion.updateMany({ where: { artifactId: artifact.id }, data: { shownBefore: true } });
+}
+
 export interface SharingInput {
   openScope?: unknown;
   changeScope?: unknown;
@@ -977,10 +1000,22 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       kind: 'share', version: artifact.latestVersion, fromScope: artifact.openScope, toScope: data.openScope ?? artifact.openScope,
       fromChange: artifact.changeScope, toChange: data.changeScope ?? artifact.changeScope,
     });
+    // The daily record of it, in the same step. No longer shared by link, its profile pin goes too; shared by link again, what
+    // was published is public again
+    const openAfter = isOpenByLink({ openScope: data.openScope ?? artifact.openScope });
+    const receipt = async (tx: Prisma.TransactionClient) => {
+      if (data.followsLatest === false) await keepShown(tx, artifact);
+      const event = { artifactId: artifact.id, previouslyPublished: true, succeededAt: now };
+      if (isOpenByLink(artifact) && !openAfter) {
+        await recordOwnerAction(tx, who.userId, { ...event, version: artifact.publishedVersion ?? artifact.latestVersion, action: 'share', destination: destinationOf(artifact) });
+      } else if (!isOpenByLink(artifact) && openAfter && artifact.publishedVersion !== null) {
+        await recordOwnerAction(tx, who.userId, { ...event, version: artifact.publishedVersion, action: 'relist', destination: destinationOf({ openScope: data.openScope! }) });
+      }
+    };
     // Becoming "Just you" is more than a word in a column: its files move first (see makeJustYou)
     if (data.openScope === 'me' && !isJustYou(artifact)) {
       try {
-        await makeJustYou(artifact, data.changeScope, ctx);
+        await makeJustYou(artifact, data.changeScope, ctx, receipt);
       } catch (error) {
         // Only who may ask for changes or the published version moved between the read and the write: read it again, as the other ways of
         // sharing do. A new version or another sharing in that moment keeps the answer it always had (409, asked again by the person)
@@ -994,7 +1029,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // those addresses stop opening in the same step (as when it is unpublished)
     if (data.followsLatest === false) {
       try {
-        await moveFiles(artifact, ctx, data);
+        await moveFiles(artifact, ctx, data, undefined, receipt);
       } catch (error) {
         if (error instanceof ArtifactError && (error.code === 'stale_version' || error.code === 'stale_scope')) continue;
         // The change was made; only the removal of the old files was refused, and they stay listed for the next tidy-up
@@ -1007,9 +1042,13 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
     const count = await prisma.$transaction(async (tx) => {
-      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope }, data });
+      // The published version too: the record names what this change takes away or brings back
+      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion }, data });
       // Narrower access takes the listing off in the same step (Discover, D13)
-      if (written === 1) await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
+      if (written === 1) {
+        await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
+        await receipt(tx);
+      }
       return written;
     });
     if (count !== 1) continue;
@@ -1024,6 +1063,8 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
 export interface PublishInput {
   /** The version to publish: the one the owner was looking at when they pressed Publish. The latest when left out. */
   version?: number | null;
+  /** The owner's IANA time zone, for the day this counts on. */
+  timeZone?: string;
 }
 
 /**
@@ -1043,6 +1084,24 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
     requireOwner(artifact, who);
     if (!isOpenByLink(artifact)) throw new ArtifactError('not_shared', 409, 'Share it with anyone with the link, or make it Public, before publishing.');
     const row = await findVersion(artifact, input.version ?? artifact.latestVersion);
+    // Asked before the write. A link that showed every change has already shown this version
+    if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id);
+    const seen = who.userId === null ? { shown: false, unsureOf: [] } : await wasShown(prisma, who.userId, artifact.id, row.number);
+    const previouslyPublished = linkFollowsLatest(artifact) || seen.shown;
+    const destination = destinationOf(artifact);
+    const receipt = async (tx: Prisma.TransactionClient) => {
+      await keepShown(tx, artifact);
+      // The same publication asked for again keeps its first receipt. After a withdrawal or another version it is a new one
+      const earlier = who.userId === null ? [] : await tx.dailyPublication.findMany({
+        where: { userId: who.userId, artifactId: artifact.id, destination: { in: ['link', 'discover'] }, action: { in: ['publish', 'unpublish', 'share'] } },
+        select: { action: true, version: true, destination: true },
+      });
+      const since = earlier.filter((one) => !(one.action === 'publish' && one.version === row.number && one.destination === destination)).length;
+      await recordOwnerAction(tx, who.userId, {
+        artifactId: artifact.id, version: row.number, action: 'publish', destination, previouslyPublished, unsureOf: seen.unsureOf, succeededAt: now,
+        requestId: `publish:${artifact.id}:${row.number}:${destination}${since ? `:${since}` : ''}`, timeZone: zoneOf(input.timeZone),
+      });
+    };
     // An older link that showed every change handed out direct file addresses for every version. Publishing ends that, so those
     // addresses stop opening in the same step that publishes (the files move, as when it is unpublished)
     if (linkFollowsLatest(artifact)) {
@@ -1050,7 +1109,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
         // The version remembers when it went live in the same step that publishes
         await moveFiles(artifact, ctx, { publishedVersion: row.number, publishedTitle: artifact.title, publishedAt: now, followsLatest: false, updatedAt: artifact.updatedAt }, async (tx) => {
           await tx.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
-        });
+        }, receipt);
       } catch (error) {
         if (error instanceof ArtifactError && (error.code === 'stale_version' || error.code === 'stale_scope')) continue;
         // It is published: only the removal of the old files was refused, and they stay listed for the next tidy-up
@@ -1073,6 +1132,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
       await tx.artifactVersion.updateMany({ where: { artifactId: artifact.id, number: row.number }, data: { publishedAt: now } });
       // D13 (Discover): the version that was on Discover leaves in this same step, and the new one waits to be checked
       await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
+      await receipt(tx);
       return true;
     });
     if (!landed) continue;
@@ -1110,7 +1170,13 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     // Only while it is still shared the way it was read, and with no version made meanwhile, as when it becomes "Just you": the files
     // move to addresses nobody was given in the same step, so an address a visitor kept stops opening the page
     try {
-      await moveFiles(artifact, ctx, { publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, updatedAt: artifact.updatedAt });
+      await moveFiles(artifact, ctx, { publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, updatedAt: artifact.updatedAt },
+        undefined, async (tx) => {
+          await keepShown(tx, artifact);
+          await recordOwnerAction(tx, who.userId, {
+            artifactId: artifact.id, version: artifact.publishedVersion ?? artifact.latestVersion, action: 'unpublish', destination: destinationOf(artifact), previouslyPublished: true, succeededAt: now,
+          });
+        });
     } catch (error) {
       if (error instanceof ArtifactError && (error.code === 'stale_version' || error.code === 'stale_scope')) continue;
       // It is unpublished: only the removal of the old files was refused. They stay listed and every tidy-up tries again (and so does
@@ -1185,10 +1251,10 @@ export function moveStepMs(versions: number): number {
  * until it is gone; the owner is told it is not finished, and asking again finishes it (see closeOldAddresses). A copy
  * that a browser or a network cache already holds cannot be taken back; nothing new is ever served from the old address.
  */
-async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | undefined, ctx: Context): Promise<void> {
+async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | undefined, ctx: Context, record?: (tx: Prisma.TransactionClient) => Promise<void>): Promise<void> {
   // Asked first: without Orbit's own address its owner could not be shown it afterwards
   orbitAddress();
-  await moveFiles(artifact, ctx, { openScope: 'me', followsLatest: false, ...(changeScope ? { changeScope } : {}) });
+  await moveFiles(artifact, ctx, { openScope: 'me', followsLatest: false, ...(changeScope ? { changeScope } : {}) }, undefined, record);
 }
 
 /**
@@ -1196,7 +1262,14 @@ async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | und
  * to an address nobody was given, and `data` is written to the artifact in the same step that points every version at its copy.
  * Unpublishing uses it too (Publish round 2), so a link or a saved address from before stops opening the page.
  */
-async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.ArtifactUpdateManyMutationInput, inStep?: (tx: Prisma.TransactionClient) => Promise<void>): Promise<void> {
+async function moveFiles(
+  artifact: ArtifactRow,
+  ctx: Context,
+  data: Prisma.ArtifactUpdateManyMutationInput,
+  inStep?: (tx: Prisma.TransactionClient) => Promise<void>,
+  /** The daily record of it. After the listing: that takes its hold rows, and every path takes them before the publisher's row. */
+  record?: (tx: Prisma.TransactionClient) => Promise<void>,
+): Promise<void> {
   const { files } = ctx;
   const kind = artifact.kind as ArtifactKind;
   const versions = await prisma.artifactVersion.findMany({ where: { artifactId: artifact.id } });
@@ -1235,6 +1308,7 @@ async function moveFiles(artifact: ArtifactRow, ctx: Context, data: Prisma.Artif
       if (inStep) await inStep(tx);
       // Whatever `data` changed (unpublishing, "Just you", sharing another way, publishing over an older link) moves its Discover listing in the same step
       await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now: ctx.now });
+      if (record) await record(tx);
       for (const move of moves) {
         // Only a version whose file is still where it was copied from. The same version number and the same sharing can
         // come round again with the files somewhere else (made "Just you" and opened to the chat again from another
@@ -1376,6 +1450,8 @@ export async function restoreVersion(id: string, number: number, viewer: Viewer,
   requireOwner(artifact, who);
   const { maxBytes, maxVersions, maxMediaBytes } = await limitsOf(ctx);
   checkVersionRoom(artifact.latestVersion, maxVersions);
+  // Before the version is read: a restore carries the identity of what it was restored from
+  if (who.userId !== null) await reconcileWork(who.userId, files, artifact.id);
   const source = await findVersion(artifact, number);
   if (source.number === artifact.latestVersion) throw new ArtifactError('already_latest', 409, 'That is the latest version already.');
   const kind = artifact.kind as ArtifactKind;
@@ -1391,12 +1467,13 @@ export async function restoreVersion(id: string, number: number, viewer: Viewer,
     prisma.$transaction(async (tx) => {
       const moved = await tx.artifact.updateMany({ where: { id: artifact.id, latestVersion: artifact.latestVersion }, data: { latestVersion: next, title } });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
-      return tx.artifactVersion.create({
+      const made = await tx.artifactVersion.create({
         data: {
           artifactId: artifact.id,
           number: next,
           title,
           summary: `Restored version ${source.number}`,
+          workId: source.workId ?? source.id,
           askedById: who.userId,
           askedByName: who.name,
           fileKey,
@@ -1404,6 +1481,13 @@ export async function restoreVersion(id: string, number: number, viewer: Viewer,
           media: media.files as unknown as Prisma.InputJsonValue,
         },
       });
+      // After the version is written: the record names the work it holds. How it is shared is read with the row held, so
+      // sharing changed a moment ago is what is recorded
+      const current = (await tx.artifact.findUnique({ where: { id: artifact.id } })) ?? artifact;
+      if (isOpenByLink(current)) {
+        await recordOwnerAction(tx, who.userId, { artifactId: artifact.id, version: next, action: 'restore', destination: destinationOf(current), previouslyPublished: true, succeededAt: now });
+      }
+      return made;
     }),
   );
   const fresh = await loadArtifact(artifact.id, now);
@@ -1425,13 +1509,26 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
   const who = await whoIsLooking(artifact, viewer);
   requireOpen(artifact, who, ctx.now);
   requireOwner(artifact, who);
+  // While this page is still there to compare with: a copy of it is not new work because it is gone
+  if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id, true);
   const keys = await prisma.$transaction(async (tx) => {
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
     const versions = await tx.artifactVersion.findMany({ where: { artifactId: artifact.id } });
     // Its Discover listings go with it: the last line of their story is written first, since the rows and their events' links go
     await retireDiscoverOf(tx, { kind: 'artifact', id: artifact.id }, ctx.now);
+    // Deleting what was public takes it back; no pin of it, with the owner's words on it, stays behind. Read with the row
+    // held, so a publish that landed a moment ago is seen
+    const current = await tx.artifact.findUnique({ where: { id: artifact.id } });
+    if (current && isOpenByLink(current) && (current.publishedVersion !== null || linkFollowsLatest(current))) {
+      await recordOwnerAction(tx, who.userId, {
+        artifactId: current.id, version: current.publishedVersion ?? current.latestVersion, action: 'unpublish', destination: destinationOf(current), previouslyPublished: true, succeededAt: ctx.now,
+      });
+    }
+    await tx.dailyProfilePin.deleteMany({ where: { artifactId: artifact.id } });
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
+    // Last, after every other lock this takes: the publisher's row is only read by the key
+    if (who.userId !== null) await keepTies(tx, who.userId, versions);
     return keysOf(versions);
   });
   await removeFiles(ctx, keys);
@@ -1448,12 +1545,18 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
   requireOpen(source, who, now);
   // A copy of what the owner published is what a visitor may copy, under the title it had then (game #2115)
   const shown = shownTo(source, who, version);
+  const own = who.userId !== null && source.ownerId === who.userId;
+  // Before the version is read: a copy of one's own page carries its identity
+  if (own) await reconcileWork(who.userId!, files, source.id);
   const row = await findShown(source, shown);
   const kind = source.kind as ArtifactKind;
   const content = await files.get(row.fileKey);
   const { maxBytes, maxMediaBytes } = await limitsOf(ctx);
   checkContent(content, maxBytes);
 
+  // A copy of one's own page is the same work: publishing it is not new work once either has been public. What was public is
+  // also kept on the copy, since the page it came from can be deleted
+  const shownBefore = own && (linkFollowsLatest(source) || (await wasShown(prisma, who.userId!, source.id, row.number)).shown);
   const copyId = randomUUID();
   const fileKey = newFileKey(copyId, 1, kind);
   const media = placeMedia(fileKey, mergeMedia(mediaOf(row), [], [], kind, maxMediaBytes));
@@ -1479,6 +1582,8 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
             number: 1,
             title: shown.title,
             summary: `Copy of version ${row.number}`,
+            ...(own ? { workId: row.workId ?? row.id } : {}),
+            shownBefore,
             askedById: who.userId,
             askedByName: who.name,
             fileKey,

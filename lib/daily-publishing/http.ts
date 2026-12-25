@@ -2,6 +2,8 @@ import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { artifactRoute, personSchema } from '@/lib/artifact-http';
+import { artifactFiles } from '@/lib/artifact-storage';
+import { reconcileWork } from './reconcile';
 import { localDay, validZone } from './record';
 import { notFound, personalView, publicPins, saveNote, savePin, teamView } from './read';
 
@@ -57,8 +59,28 @@ function withViewer({ person, timeZone }: Viewer, read: (tx: Prisma.TransactionC
   });
 }
 
+const SETTLE_WAIT_MS = 2000;
+
+/** Credit left waiting on a file that could not be read is also looked at when its owner opens their calendar. */
+async function settleWaiting({ person }: Viewer): Promise<void> {
+  if (!person.signedIn || !person.identifier) return;
+  const identifier = person.identifier;
+  const matches = await prisma.user.findMany({ where: { isGuest: false, OR: [{ uuid: identifier }, { email: identifier }] }, select: { id: true } });
+  if (matches.length !== 1) return;
+  const userId = matches[0].id;
+  const waiting = await prisma.dailyPublication.findFirst({ where: { userId, OR: [{ personalWaits: { isEmpty: false } }, { teamWaits: { isEmpty: false } }] }, select: { artifactId: true } });
+  if (!waiting) return;
+  // The calendar does not wait long for slow storage: the look goes on by itself, and the next visit shows what it found
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([reconcileWork(userId, artifactFiles, waiting.artifactId), new Promise<void>((resolve) => { timer = setTimeout(resolve, SETTLE_WAIT_MS); })]);
+  clearTimeout(timer);
+}
+
 export const me = artifactRoute('daily-publishing/me', 'game', who,
-  input => withViewer(input, personalView), { bodyBytes: BODY_BYTES });
+  async input => {
+    await settleWaiting(input);
+    return withViewer(input, personalView);
+  }, { bodyBytes: BODY_BYTES });
 export const team = artifactRoute('daily-publishing/team', 'game', who.extend({ teamId: z.string().min(1) }),
   input => withViewer(input, (tx, id, today) => teamView(tx, id, input.teamId, today)), { bodyBytes: BODY_BYTES });
 export const note = artifactRoute('daily-publishing/note', 'game', who.extend({ date: z.iso.date(), note: z.string().max(NOTE_MAX).transform(cleanNote) }),

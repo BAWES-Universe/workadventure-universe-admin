@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { optedOut } from '@/lib/artifact-analytics/record';
+import { optedOut, serverOptedOut } from '@/lib/artifact-analytics/record';
 import { receiveRender } from '@/lib/artifact-analytics/render';
 import { viewerSchema } from '@/lib/artifact-http';
 import { getSessionId } from '@/lib/auth-token';
@@ -43,7 +43,7 @@ async function report(request: NextRequest, id: string): Promise<void> {
     const provided = Buffer.from(auth.replace(/^Bearer\s+/i, '').trim());
     if (expected.length === provided.length && timingSafeEqual(expected, provided)) {
       const parsed = gameReceipt.safeParse(await bodyOf(request));
-      if (parsed.success) await receiveRender(id, parsed.data.renderToken, { surface: 'game', person: parsed.data.viewer.person }, optedOut(request.headers));
+      if (parsed.success) await receiveRender(id, parsed.data.renderToken, { surface: 'game', person: parsed.data.viewer.person }, serverOptedOut(request.headers));
       return;
     }
   }

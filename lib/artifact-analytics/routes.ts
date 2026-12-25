@@ -9,7 +9,7 @@ import { prisma } from '@/lib/db';
 import type { ArtifactEvent } from './events';
 import { checks, type Observation } from './observation';
 import { issueGameRender } from './render';
-import { afterAction, optedOut, recordArtifact } from './record';
+import { afterAction, recordArtifact, serverOptedOut } from './record';
 
 type Action = 'make' | 'change' | 'read' | 'open' | 'share' | 'publish' | 'unpublish' | 'copy' | 'restore';
 type Answer = { renderToken?: string; artifact: ArtifactView; version?: { number: number }; you?: { owner: boolean } };
@@ -87,18 +87,19 @@ export function measuredRoute<B extends z.ZodType>(
   name: string,
   caller: ArtifactCaller,
   schema: B,
-  run: (input: z.infer<B>, params: Record<string, string>, media: MediaUpload[]) => Promise<Answer>,
+  run: (input: z.infer<B>, params: Record<string, string>, media: MediaUpload[], headers: Headers) => Promise<Answer>,
   options: { media?: boolean } = {},
 ) {
   return (request: NextRequest, context?: { params?: Promise<Record<string, string>> }) => {
     const intent = request.headers.get('x-artifact-intent');
-    return artifactRoute(name, caller, schema, async (input, params, media) => {
+    return artifactRoute(name, caller, schema, async (input, params, media, headers) => {
       // Polling, list lookups, renewals and retries are not openings.
-      if (action === 'open' && intent !== 'window') return run(input, params, media);
-      const observation: Observation = { id: params.id, optedOut: optedOut(request.headers) };
+      if (action === 'open' && intent !== 'window') return run(input, params, media, headers);
+      // These routes are called by servers only, so the browser's choice is what the server says it saw.
+      const observation: Observation = { id: params.id, optedOut: serverOptedOut(request.headers) };
       let result: Answer;
       try {
-        result = await checks.run(observation, () => run(input, params, media));
+        result = await checks.run(observation, () => run(input, params, media, headers));
       } catch (error) {
         if (action === 'open' || action === 'read') refused(error, observation.optedOut === true);
         throw error;

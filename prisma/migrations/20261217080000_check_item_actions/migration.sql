@@ -1,5 +1,7 @@
 -- Existing rows start open, with the original first-seen timestamp as the display fallback.
 -- Follow the existing release lock window. No text from a message is copied here.
+-- The index on remind_at is built without blocking writes, alone, in 20261217113000: the columns added here take
+-- ACCESS EXCLUSIVE locks, which must not be held while existing rows are read.
 SET lock_timeout = '5s';
 
 ALTER TABLE "brick_items" ADD COLUMN "records_cleared_at" TIMESTAMP(3);
@@ -11,8 +13,6 @@ ALTER TABLE "brick_check_records"
     ADD COLUMN "told_index" INTEGER,
     ADD COLUMN "last_action_id" TEXT,
     ADD COLUMN "undo_id" TEXT;
-
-CREATE INDEX "brick_check_records_remind_at_item_id_idx" ON "brick_check_records"("remind_at", "item_id");
 
 CREATE TABLE "brick_check_actions" (
     "id" TEXT NOT NULL,

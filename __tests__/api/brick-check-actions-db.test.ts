@@ -1,5 +1,8 @@
 /** Run only against disposable, migrated PostgreSQL with ROLES_DB_TEST=yes. No mail or live senders. */
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { Client } from 'pg';
 import { NextRequest } from 'next/server';
 
 const mockUser: { current: { id: string } | null } = { current: null };
@@ -379,5 +382,57 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect(await prisma.brickCheckRecord.count({ where: { itemId } })).toBe(2);
     await forgetMyEverything(owner.botId, { userId: owner.id, refs: [owner.uuid] });
     expect(await prisma.brickCheckRecord.count({ where: { itemId } })).toBe(0);
+  });
+
+  it('keeps every choice through the documented rollback, and puts back only what nothing has changed since', async () => {
+    const doc = readFileSync(join(process.cwd(), 'docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
+    const sqlOf = (name: string) => doc.split(`<!-- ${name}:start -->`)[1].split(`<!-- ${name}:end -->`)[0].replace(/```(sql)?/g, '');
+    const { id: itemId } = await item(owner);
+    const past = new Date(Date.now() - 3_600_000);
+    const future = new Date(Date.now() + 86_400_000);
+    const make = (ref: string, data: object) =>
+      prisma.brickCheckRecord.create({ data: { itemId, ownerId: owner.id, botId: owner.botId, source: 'mail', ref, ...data } });
+    const gotIt = await make('keep-1', { settlement: 'got_it', settledAt: past, lastActionId: 'action-1', undoId: 'undo-1' });
+    const reminder = await make('keep-2', { settlement: 'remind', settledAt: past, remindAt: future, lastActionId: 'action-2' });
+    const changed = await make('skip-changed', { settlement: 'done', settledAt: past });
+    const told = await make('skip-told', { settlement: 'remind', settledAt: past, remindAt: past });
+    const chosen = await make('skip-chosen', { settlement: 'got_it', settledAt: past });
+    const { id: runId } = await prisma.brickItemRun.create({ data: { ...occurrence(itemId, past), itemReminder: true } });
+    // A reminder whose message went out but whose run was not reported yet: the earlier Orbit must not take it for a check
+    const before = new Date(past.getTime() - 60_000);
+    const sentOnly = await make('skip-sent', { settlement: 'remind', settledAt: before, remindAt: before });
+    const { id: sentRun } = await prisma.brickItemRun.create({
+      data: { ...occurrence(itemId, new Date(past.getTime() - 30_000)), itemReminder: true, deliveredEventId: '$sent', deliveredAt: past },
+    });
+
+    const client = new Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query(sqlOf('check-choices-backup'));
+      expect(await prisma.brickCheckRecord.count({ where: { itemId, OR: [{ settlement: { not: 'open' } }, { remindAt: { not: null } }, { lastActionId: { not: null } }] } })).toBe(0);
+      expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: runId } })).state).toBe('dropped');
+      expect(await prisma.brickItemRun.findUniqueOrThrow({ where: { id: sentRun } })).toMatchObject({ state: 'done', deliveredEventId: '$sent' });
+      // Run twice, the copy is not overwritten
+      await expect(client.query(sqlOf('check-choices-backup'))).rejects.toThrow(/already exists/);
+      await client.query('ROLLBACK');
+
+      // What can happen before the roll-forward: a new version, the person told after the picked time, a new choice
+      await prisma.brickCheckRecord.update({ where: { id: changed.id }, data: { version: { increment: 1 } } });
+      await prisma.brickCheckRecord.update({ where: { id: told.id }, data: { toldState: 'seen', toldAt: new Date() } });
+      await prisma.brickCheckRecord.update({ where: { id: chosen.id }, data: { settlement: 'done', lastActionId: 'action-3' } });
+      await client.query(sqlOf('check-choices-restore'));
+
+      const now = async (id: string) => prisma.brickCheckRecord.findUniqueOrThrow({ where: { id } });
+      expect(await now(gotIt.id)).toMatchObject({ settlement: 'got_it', settledAt: past, lastActionId: 'action-1', undoId: 'undo-1' });
+      expect(await now(reminder.id)).toMatchObject({ settlement: 'remind', remindAt: future, lastActionId: 'action-2' });
+      expect(await now(changed.id)).toMatchObject({ settlement: 'open' });
+      expect(await now(told.id)).toMatchObject({ settlement: 'open', remindAt: null });
+      expect(await now(chosen.id)).toMatchObject({ settlement: 'done', lastActionId: 'action-3' });
+      expect(await now(sentOnly.id)).toMatchObject({ settlement: 'open', remindAt: null });
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined);
+      await client.query('DROP TABLE IF EXISTS "brick_check_choices_backup_yyyymmdd"');
+      await client.end();
+    }
   });
 });

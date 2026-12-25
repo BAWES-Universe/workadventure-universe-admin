@@ -1,8 +1,14 @@
 # Daily publishing · Orbit handoff
 
-This PR supplies the record and the reads. Existing publishing and Library actions do not write the record yet. Coordinate D with the owners of Orbit #1099, #1133 and #1134 after all three merge.
+## What writes the record
 
-## Calling recordPublish in D
+Each of these writes it in its own transaction, so neither lands without the other: publish, unpublish, restoring a version of a page open by link, taking a page off link sharing or putting a published one back, deleting a public page (`lib/artifact-service.ts`), and adding or updating a team copy (`lib/library-service.ts`). Only a publish can earn a day. The Game may send the person's zone in the `X-Time-Zone` header on publish, add and update; one that cannot be used is ignored. A new action that publishes or withdraws a page has to record it the same way.
+
+Old work does not earn again. A restored version and a copy of one's own page are the same work as what they copied (`artifact_versions.work_id`, kept on the record and on team revisions too, so deleting a page changes nothing), and what a link that showed every change had shown stays shown (`shown_before`). A copy of someone else's page is a project of the copier's own.
+
+When a restore or a copy cannot be compared (a file or the database did not answer), publishing still goes ahead. If the credit depends on the answer, the record keeps it waiting (`personal_waits`, `team_waits`); the next action, or the owner opening their calendar, compares again and gives it or not, once. When a page that such a comparison needs is deleted, it can never be made: the two are recorded as the same work just before the delete (also if the delete then fails). `daily_work_ties` keeps which work each deleted version was, so whatever still names it finds that work.
+
+## Calling recordPublish
 
 - In the same transaction as a successful, authorized publication, call `recordPublish(tx, event)` from `./record`. No browser route can award days. The caller must validate the source version and team target under its normal ownership and access rules. Use the signed-in requester's Orbit user ID. Set `trigger` to `person`. Reserve `brick_request` for an explicit human instruction. Never call from a scheduled task, draft, check completion or failed attempt.
 - Give the logical action one stable request ID across concurrent submissions and retries. Replaying the same request returns the original receipt. Use the server's success instant and send the Game's IANA zone on the first action, including direct publishing outside Yours. Without an explicit zone the last saved Game zone applies. UTC is the fallback only when neither is known. Past dates never move.

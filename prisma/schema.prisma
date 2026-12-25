@@ -286,6 +286,10 @@ model ArtifactVersion {
   title        String?  @db.VarChar(120)
   // The last time this version was published (Publish round 2): "Was published <time>" in Version history. Null for one that never was.
   publishedAt  DateTime? @map("published_at")
+  // The version row this work first appeared in, on a restore or a copy of one's own page; null: this row (lib/daily-publishing)
+  workId       String?   @map("work_id")
+  // People could already see this work before this row: publishing it is not new work
+  shownBefore  Boolean   @default(false) @map("shown_before")
   // Who asked for this version: the person (null for a guest) and the name they had then
   askedById    String?  @map("asked_by_id")
   askedByName  String?  @map("asked_by_name") @db.VarChar(100)
@@ -302,6 +306,7 @@ model ArtifactVersion {
 
   @@unique([artifactId, number])
   @@index([askedById])
+  @@index([workId])
   @@map("artifact_versions")
 }
 
@@ -397,6 +402,8 @@ model LibraryItemVersion {
   summary       String?  @db.VarChar(300)
   // Which version of the personal artifact this was copied from
   sourceVersion Int?     @map("source_version")
+  // The work that version holds, kept here so it outlives the personal page (lib/daily-publishing)
+  workId        String?  @map("work_id")
   addedById     String?  @map("added_by_id")
   addedByName   String   @map("added_by_name") @db.VarChar(100)
   fileKey       String   @map("file_key") @db.VarChar(255)
@@ -5281,8 +5288,21 @@ model DailyPublisher {
   history  DailyPublication[]
   notes    DailyLearningNote[]
   pins     DailyProfilePin[]
+  ties     DailyWorkTie[]
 
   @@map("daily_publishers")
+}
+
+// Which work a deleted version was, so what was recorded or left waiting under its id still finds it (lib/daily-publishing)
+model DailyWorkTie {
+  userId    String         @map("user_id")
+  name      String
+  workId    String         @map("work_id")
+  publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, name])
+  @@index([userId, workId])
+  @@map("daily_work_ties")
 }
 
 // Receipt of a successful action. Deliberately no cascading FK to an artifact:
@@ -5292,6 +5312,8 @@ model DailyPublication {
   requestId   String @map("request_id")
   artifactId  String @map("artifact_id")
   version     Int
+  // The work that version holds (ArtifactVersion.workId or its own id), kept here so it outlives the page
+  workId      String? @map("work_id")
   trigger     String
   action      String
   destination String
@@ -5305,10 +5327,14 @@ model DailyPublication {
   team        Boolean
   dayEarned   Boolean @map("day_earned")
   teamDayEarned Boolean @map("team_day_earned")
+  // Credit not yet given or refused: earlier work this may repeat, while that cannot be told (lib/daily-publishing)
+  personalWaits String[] @default([]) @map("personal_waits")
+  teamWaits     String[] @default([]) @map("team_waits")
   publisher   DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@id([userId, requestId])
   @@index([userId, artifactId, version])
+  @@index([userId, workId])
   @@index([userId, localDate])
   @@index([teamId, localDate, userId])
   @@map("daily_publications")
