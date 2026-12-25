@@ -88,8 +88,17 @@ describe('buildLiveView', () => {
 
   it('carries each person\'s account id, so their row can open their profile card', async () => {
     const view = await buildLiveView(snapshot(), viewer);
-    // You first, so the list adds up to the room's count.
+    // You are listed too, first. (The room's count also has its guests, who aren't listed.)
     expect(view.people.map((person) => [person.userId, person.you])).toEqual([['u-me', true], ['u-sara', false]]);
+  });
+
+  it('lists you in the room marked Here when you are in two, whichever you went to last', async () => {
+    const twice = snapshot();
+    twice.users[0].sessions.push({ playUri: BOTS_ONLY, since: 50 });
+    const view = await buildLiveView(twice, viewer);
+    // Both rooms have you; the view takes the first, the fuller one.
+    expect(view.places.map((place) => [place.name, place.here])).toEqual([['Lobby', true], ['Workshop', true]]);
+    expect(view.people.filter((person) => person.you).map((person) => person.place.name)).toEqual(['Lobby']);
   });
 
   it('counts people and guests, the bots apart, but not someone who hides where they are', async () => {
