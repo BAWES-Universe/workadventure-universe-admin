@@ -3,17 +3,20 @@
  * an ordinary link to a website would be stopped there. This small script, added to the file as it is served, opens such a
  * link (and a mail, phone or message link) in a new tab instead. A link to a part of the same page stays in the page, and a link that already names another
  * tab is left as it is. The script also tells the window holding the page that it has loaded (`universe-artifact-drawn`),
- * and again when asked (`universe-artifact-drawn?`): the window cannot see that for itself on a file of another origin.
+ * and again when asked (`universe-artifact-drawn?`), with the
+ * question's `ask` so the window can tell which of its questions is answered: the window cannot see that for itself on a file of another origin.
  *
  * It is part of what is served, never of what was written: it goes on when a page is stored and comes off when the page is
  * read back (Code view, downloads, edits).
  */
-const OPENER = `<script data-universe-links>function universeDrawn() {
-  if (parent !== window) parent.postMessage({ universe: "universe-artifact-drawn" }, "*");
+const OPENER = `<script data-universe-links>function universeDrawn(ask) {
+  if (parent !== window) parent.postMessage({ universe: "universe-artifact-drawn", ask: ask }, "*");
 }
-addEventListener("load", universeDrawn);
+addEventListener("load", function () {
+  universeDrawn();
+});
 addEventListener("message", function (event) {
-  if (event.source === parent && event.data && event.data.universe === "universe-artifact-drawn?" && document.readyState === "complete") universeDrawn();
+  if (event.source === parent && event.data && event.data.universe === "universe-artifact-drawn?" && document.readyState === "complete") universeDrawn(event.data.ask);
 });
 addEventListener("click", function (event) {
   var link = (event.composedPath ? event.composedPath() : [event.target]).find(function (node) {

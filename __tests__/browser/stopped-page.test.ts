@@ -110,7 +110,11 @@ inBrowser('a page that tries to go to another website', () => {
     await context.addInitScript(() => {
       addEventListener('message', (event) => {
         const frame = document.querySelector('iframe[data-artifact-frame]') as HTMLIFrameElement | null;
-        if (event.data?.universe === 'universe-artifact-drawn' && event.source === frame?.contentWindow) (window as unknown as { drawn: boolean }).drawn = true;
+        if (event.data?.universe === 'universe-artifact-drawn' && event.source === frame?.contentWindow) {
+          const heard = window as unknown as { drawn: boolean; answered: unknown };
+          heard.drawn = true;
+          heard.answered = event.data.ask;
+        }
       });
     });
     const tab = await context.newPage();
@@ -119,9 +123,11 @@ inBrowser('a page that tries to go to another website', () => {
     // A window that started listening late asks, and is answered again
     await tab.evaluate(() => {
       (window as unknown as { drawn: boolean }).drawn = false;
-      document.querySelector<HTMLIFrameElement>('iframe[data-artifact-frame]')?.contentWindow?.postMessage({ universe: 'universe-artifact-drawn?' }, '*');
+      document.querySelector<HTMLIFrameElement>('iframe[data-artifact-frame]')?.contentWindow?.postMessage({ universe: 'universe-artifact-drawn?', ask: 7 }, '*');
     });
     await tab.waitForFunction(() => (window as unknown as { drawn?: boolean }).drawn, undefined, { timeout: 10_000 });
+    // The answer names the question, so an earlier one's answer cannot be taken for it
+    expect(await tab.evaluate(() => (window as unknown as { answered?: unknown }).answered)).toBe(7);
     await context.close();
   }, 30_000);
 
