@@ -15,6 +15,7 @@ import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { openByLink, resetPruneClock, setSharing, unpublishArtifact } from '@/lib/artifact-service';
 import { checks, type Observation } from '@/lib/artifact-analytics/observation';
 import { POST as unpublish } from '@/app/api/artifacts/[id]/unpublish/route';
+import { POST as takenBackRoute } from '@/app/api/artifacts/[id]/taken-back/route';
 import { POST as restore } from '@/app/api/artifacts/[id]/restore/route';
 import { addBot, addUser, db, fakeFiles, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
 
@@ -987,6 +988,92 @@ describe('artifact Publish', () => {
     it('is not offered for the version that is current already', async () => {
       const id = await makePage();
       expect(await restoreAs(id, 1)).toMatchObject({ status: 409, body: { error: 'already_latest' } });
+    });
+  });
+
+  describe('a page its owner took back, for someone who had opened it', () => {
+    const key = process.env.ENCRYPTION_KEY;
+    beforeAll(() => {
+      process.env.ENCRYPTION_KEY = 'ab'.repeat(32);
+    });
+    afterAll(() => {
+      if (key === undefined) delete process.env.ENCRYPTION_KEY;
+      else process.env.ENCRYPTION_KEY = key;
+    });
+
+    const openWith = (who: Who, id: string, inChat: boolean, seen?: string) => call(open, { viewer: viewer(who, inChat), ...(seen ? { seen } : {}) }, { id });
+    const unpublishIt = (id: string) => call(unpublish, { viewer: viewer(person('owner'), true) }, { id });
+    const takenBack = (id: string, body: unknown) => call(takenBackRoute, body, { id, token: null });
+
+    async function published() {
+      const id = await makePage();
+      await shareAs(id, 'link');
+      await publishAs(person('owner'), id, true);
+      return id;
+    }
+
+    it('gives a proof to someone who opens it by its link, and to nobody who opens it as its owner or from its chat', async () => {
+      const id = await published();
+      expect((await openWith(person('stranger'), id, false)).body.seen).toEqual(expect.any(String));
+      expect((await openWith(guest, id, false)).body.seen).toEqual(expect.any(String));
+      expect((await openWith(person('owner'), id, true)).body.seen).toBeUndefined();
+      expect((await openWith(person('friend'), id, true)).body.seen).toBeUndefined();
+    });
+
+    it('says it was taken back only with that proof, and the usual not found without it or with another page’s', async () => {
+      const id = await published();
+      const other = await published();
+      const seen = (await openWith(person('stranger'), id, false)).body.seen as string;
+      const theirs = (await openWith(person('stranger'), other, false)).body.seen as string;
+      await unpublishIt(id);
+
+      expect(await openWith(person('stranger'), id, false, seen)).toMatchObject({ status: 404, body: { error: 'unpublished' } });
+      for (const wrong of [undefined, theirs, `${seen.slice(0, -1)}${seen.endsWith('A') ? 'B' : 'A'}`, 'x']) {
+        expect(await openWith(person('stranger'), id, false, wrong)).toMatchObject({ status: 404, body: { error: 'not_found' } });
+      }
+      // The owner still opens it, and publishing again opens it as before
+      expect((await openWith(person('owner'), id, true, seen)).status).toBe(200);
+      await publishAs(person('owner'), id, true);
+      expect((await openWith(person('stranger'), id, false, seen)).status).toBe(200);
+    });
+
+    it('says nothing new once it is no longer shared by link, proof or not', async () => {
+      const id = await published();
+      const seen = (await openWith(person('stranger'), id, false)).body.seen as string;
+      expect(await shareAs(id, 'chat')).toMatchObject({ status: 200 });
+      expect(await openWith(person('stranger'), id, false, seen)).toMatchObject({ status: 404, body: { error: 'not_found' } });
+      expect((await takenBack(id, { seen })).body).toEqual({ takenBack: false });
+    });
+
+    it('answers the shared page yes only with the proof, and only while it is taken back', async () => {
+      const id = await published();
+      const seen = (await openWith(guest, id, false)).body.seen as string;
+      expect((await takenBack(id, { seen })).body).toEqual({ takenBack: false });
+      await unpublishIt(id);
+      expect((await takenBack(id, { seen })).body).toEqual({ takenBack: true });
+      for (const body of [{}, { seen: 'x' }, { seen: 7 }, null, { seen, padding: 'y'.repeat(600) }]) {
+        expect((await takenBack(id, body)).body).toEqual({ takenBack: false });
+      }
+      expect((await takenBack('00000000-0000-4000-8000-000000000000', { seen })).body).toEqual({ takenBack: false });
+    });
+
+    it('stops reading a body that is too long even when it states no length', async () => {
+      const id = await published();
+      const seen = (await openWith(guest, id, false)).body.seen as string;
+      await unpublishIt(id);
+      let pulled = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += 1;
+          controller.enqueue(new TextEncoder().encode(pulled === 1 ? JSON.stringify({ seen }) : ' '.repeat(400)));
+          if (pulled > 50) controller.close();
+        },
+      });
+      const request = new NextRequest(`https://orbit.test/api/artifacts/${id}/taken-back`, { method: 'POST', body, duplex: 'half' } as never);
+      expect(request.headers.get('content-length')).toBeNull();
+      const response = await takenBackRoute(request, { params: Promise.resolve({ id }) });
+      expect(await response.json()).toEqual({ takenBack: false });
+      expect(pulled).toBeLessThan(10);
     });
   });
 });

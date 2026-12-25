@@ -72,9 +72,15 @@ export function scrubPrivateAddress<E extends object>(event: E): E {
  */
 const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup/;
 
+/**
+ * Opening a shared page, and asking whether it was taken back, send the proof that this browser was shown it
+ * (lib/artifact-seen) in the body.
+ */
+const SEEN_PROOF_ROUTE = /\/api\/artifacts\/[^/?#]+\/(?:open|taken-back)(?:[/?#]|$)/;
+
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;
-  const sensitiveRoute = (value: unknown) => isDiscoverRequest(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
+  const sensitiveRoute = (value: unknown) => isDiscoverRequest(value) || (typeof value === 'string' && (KEY_ROUTE.test(value) || SEEN_PROOF_ROUTE.test(value)));
   const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown } } }).contexts;
   if (request && (sensitiveRoute(request.url) || sensitiveRoute(contexts?.nextjs?.request_path))) {
     delete request.data;

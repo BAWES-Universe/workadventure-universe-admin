@@ -4,6 +4,7 @@ import type { PublicView } from '@/lib/artifact-service';
 import { PublicArtifactRender, type PublicOpening } from '@/components/public-artifact-render';
 import { PagePaymentsBridge } from '@/components/page-payments-bridge';
 import { DocumentFrame } from '@/components/document-frame';
+import { RememberSeenPage, TakenBackOr } from '@/components/public-artifact-gone';
 import { DownloadPill } from '@/components/artifact-download';
 import { hasTable } from '@/lib/artifact-download';
 
@@ -90,10 +91,12 @@ export function ArtifactBox({ view }: { view: PublicView }) {
  * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with only the small "Made with Universe"
  * badge floating in the bottom right corner. The name, maker and version header stays in the game's window.
  */
-export function PublicArtifact({ view, universeUrl, artifactId, opening }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening }) {
+export function PublicArtifact({ view, universeUrl, artifactId, opening, seenProof }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening; seenProof?: string }) {
   return (
     <main data-shared-page className="fixed inset-0 bg-[#0A0814] print:relative print:inset-auto" data-testid="publicArtifact">
       <ArtifactFrame view={view} className="block size-full border-0" />
+      {/* So this browser can be told later if the owner takes the page back */}
+      {artifactId && seenProof ? <RememberSeenPage artifactId={artifactId} proof={seenProof} /> : null}
       {artifactId && opening ? <PublicArtifactRender artifactId={artifactId} opening={opening} markdown={view.content !== null} /> : null}
       {artifactId && view.url !== null ? <PagePaymentsBridge artifactId={artifactId} version={view.version} /> : null}
       {/* Never on paper: the pills sit over the page only on screen */}
@@ -105,18 +108,24 @@ export function PublicArtifact({ view, universeUrl, artifactId, opening }: { vie
   );
 }
 
-/** Not there, switched off, run out or deleted: one answer for all of them. */
-export function LinkNotAvailable({ universeUrl, tryAgain = false }: { universeUrl: string; tryAgain?: boolean }) {
+/**
+ * Not there, switched off, run out or deleted: one answer for all of them. The one exception is a page this browser opened
+ * before and its owner has taken back (`artifactId` lets it check that).
+ */
+export function LinkNotAvailable({ universeUrl, tryAgain = false, artifactId }: { universeUrl: string; tryAgain?: boolean; artifactId?: string }) {
+  const usual = (
+    <div className="grid flex-1 place-content-center gap-2 text-center" role="alert">
+      <h1 className="text-[22px] font-bold [font-family:var(--font-space-grotesk),system-ui,sans-serif]">
+        {tryAgain ? 'This could not be loaded' : 'This link is not available'}
+      </h1>
+      <p className="text-[15px] text-[#b3acc7]">
+        {tryAgain ? 'Try again in a moment.' : 'It was turned off or the artifact was deleted.'}
+      </p>
+    </div>
+  );
   return (
     <Frame footer={<MadeWithUniverse href={universeUrl} />}>
-      <div className="grid flex-1 place-content-center gap-2 text-center" role="alert">
-        <h1 className="text-[22px] font-bold [font-family:var(--font-space-grotesk),system-ui,sans-serif]">
-          {tryAgain ? 'This could not be loaded' : 'This link is not available'}
-        </h1>
-        <p className="text-[15px] text-[#b3acc7]">
-          {tryAgain ? 'Try again in a moment.' : 'It was turned off or the artifact was deleted.'}
-        </p>
-      </div>
+      {artifactId && !tryAgain ? <TakenBackOr artifactId={artifactId}>{usual}</TakenBackOr> : usual}
     </Frame>
   );
 }

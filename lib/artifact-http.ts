@@ -206,7 +206,8 @@ export const readSchema = z.object({ ...botCall, version: versionNumber.nullish(
 
 export const inChatSchema = z.object({ ...botCall, everyoneHere }).strict();
 
-export const openSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
+/** `seen`: the proof an earlier opening by link answered with, so a page taken back since can say so. */
+export const openSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish(), seen: z.string().max(100).nullish() }).strict();
 
 export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
