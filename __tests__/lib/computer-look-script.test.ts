@@ -209,3 +209,59 @@ describe('passwords and keys are taken out on the computer, before anything is c
     expect(matches('plain looking')).toEqual([]);
   });
 });
+
+describe('secrets a page or a line break could let through', () => {
+  const read = (content: string, offset?: number) => {
+    writeFileSync(join(home, 'Outputs/secret.txt'), content);
+    return run({ verb: 'read', path: 'Outputs/secret.txt', offset }).text;
+  };
+  afterAll(() => rmSync(join(home, 'Outputs/secret.txt'), { force: true }));
+
+  it('hides a short Basic login wherever a page starts', () => {
+    const content = 'Basic dTpw\nBasic information\n';
+    for (const offset of [0, 3, 6, 8]) expect(read(content, offset)).not.toContain('dTpw');
+    expect(read(content)).toContain('Basic information');
+    expect(redactFileText(content)).not.toContain('dTpw');
+  });
+
+  it.each([
+    ['a YAML value on the next line', 'password:\n  hunter22\nname: chef\n'],
+    ['a YAML block', 'api_key: |\n  hunter22\n\n  hunter33\nname: chef\n'],
+    ['a JSON value on the next line', '{\n"token":\n"hunter22",\n"a": 1}\nname: chef\n'],
+    ['an assignment carried on', 'PASSWORD=\\\nhunter22\nname: chef\n'],
+    ['a long quoted value', 'secret = """\nhunter22\nhunter33\n"""\nname: chef\n'],
+    ['a list', 'tokens_secret = [\n  "hunter22",\n]\nname: chef\n'],
+    ['a value that runs on', 'password: first\n  hunter22\nname: chef\n'],
+    ['a note', 'Enter this password:\nhunter22\nname: chef\n'],
+    ['a flag carried on', 'login --password \\\n  hunter22\nname: chef\n'],
+    ['a long quoted value that starts beside its name', 'secret = """hunter11\nhunter22\n"""\nname: chef\n'],
+    ['a quoted setting over two lines', 'password: "first\nhunter22"\nname: chef\n'],
+    ['a list that is not indented', '{"tokens_secret": [\n"hunter22",\n"hunter33"\n]}\nname: chef\n'],
+    ['a list of items at the depth of its name', 'passwords:\n- hunter22\n- hunter33\nname: chef\n'],
+    ['a nested block of logins', 'credentials:\n  user: a\n  key: hunter22\nname: chef\n'],
+  ])('hides %s, in the file, a later page and a search', (_, content) => {
+    for (const shown of [read(content), read(content, 12), redactFileText(content)]) expect(shown).not.toMatch(/hunter/);
+    expect(read(content)).toContain('name: chef');
+    expect(redactFileText(content)).toContain('name: chef');
+    expect(JSON.stringify(run({ verb: 'search', query: 'hunter', path: 'Outputs' }))).not.toMatch(/"text": ?"[^"]*hunter/);
+  });
+
+  it('leaves ordinary code and settings readable', () => {
+    const code = "if not token:\n    ask()\ndef login(user, password):\n    return user\nmax_tokens: 500\n  width: 2\nsize: 4\n";
+    expect(read(code)).toBe(code);
+    expect(redactFileText(code)).toBe(code);
+  });
+
+  it.each([
+    ['a typed signature', 'function f(token: string): void {\n  go();\n}\n'],
+    ['a comparison', 'if (token == other) {\n  go();\n}\n'],
+    ['an apostrophe after the name', "Note on the secret: don't tell\nnext\n  go();\n"],
+  ])('hides nothing after %s', (_, content) => {
+    for (const shown of [read(content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));
+  });
+
+  it('keeps how long a file plays with the time it was last changed', () => {
+    const inventory = inventoryFrom(run({ verb: 'system' }), new Date());
+    for (const one of inventory?.media ?? []) expect(one.modifiedAt).toBeGreaterThan(0);
+  });
+});

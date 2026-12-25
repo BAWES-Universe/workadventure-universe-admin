@@ -7,7 +7,7 @@
 /** @jest-environment node */
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -137,6 +137,30 @@ run('a Brick looks at its own computer, in a real database', () => {
     expect(file.file).toMatchObject({ path: 'My Song.mp3', bytes: 6 });
     expect(file.file.text).toBeUndefined();
     expect(provider.commands.length).toBe(sent);
+  });
+
+  it('says how long a file plays only while it is the file that was measured', async () => {
+    const khalid = await person('lengths');
+    const wav = (rate: number) => {
+      const data = Buffer.alloc(32000);
+      const head = Buffer.alloc(44);
+      head.write('RIFF', 0); head.writeUInt32LE(36 + data.length, 4); head.write('WAVEfmt ', 8); head.writeUInt32LE(16, 16);
+      head.writeUInt16LE(1, 20); head.writeUInt16LE(1, 22); head.writeUInt32LE(rate, 24); head.writeUInt32LE(rate * 2, 28);
+      head.writeUInt16LE(2, 32); head.writeUInt16LE(16, 34); head.write('data', 36); head.writeUInt32LE(data.length, 40);
+      return Buffer.concat([head, data]);
+    };
+    const path = join(home, 'Outputs/beat.wav');
+    writeFileSync(path, wav(8000));
+    utimesSync(path, 1_700_000_000, 1_700_000_000);
+    await finishJob((await working(khalid)).id, 'done', minutes(1));
+    await untilScreenWritten(khalid.brickId);
+    await working(khalid, 'Change the beat');
+    const beat = async () => (await look(khalid, '&view=files&query=beat')).files.items[0];
+    expect(await beat()).toMatchObject({ seconds: 2 });
+    // The same name and size, another sound
+    writeFileSync(path, wav(16000));
+    utimesSync(path, 1_700_000_100, 1_700_000_100);
+    expect((await beat()).seconds).toBeUndefined();
   });
 
   it('a computer the provider says is asleep is not sent a command (a command would wake it)', async () => {

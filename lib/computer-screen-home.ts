@@ -189,10 +189,12 @@ export async function untilLooked(botId: string, maxMs: number = WRITE_TIMEOUT_M
 
 /** Waits until a status write that is running on this computer has ended, and any look at it (at most `maxMs`: a command that hangs is not waited for for ever). */
 export async function untilScreenWritten(botId: string, maxMs: number = WRITE_TIMEOUT_MS + 5_000): Promise<void> {
+  // One limit for both waits
+  const until = Date.now() + maxMs;
   await untilLooked(botId, maxMs);
   if (!inFlight.has(botId)) return;
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, maxMs);
+    const timer = setTimeout(resolve, Math.max(0, until - Date.now()));
     timer.unref?.();
     const list = waiters.get(botId) ?? [];
     list.push(() => {

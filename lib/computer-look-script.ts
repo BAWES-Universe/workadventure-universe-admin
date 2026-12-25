@@ -53,12 +53,107 @@ SECRETS = [re.compile(shape) for shape in (
     r'\b[Bb][Aa][Ss][Ii][Cc]\s+(?=[A-Za-z0-9._~+/=-]*(\d|[+=_~])|(?=[A-Za-z0-9._~+/=-]{8})[A-Za-z0-9._~+/=-]*[a-z][A-Z])[A-Za-z0-9._~+/=-]{6,}',
     r'(?i)(?<![a-z0-9_])--?(password|passwd|token|secret|api-key|apikey|auth)\b[=\s]+\S',
     r'(?i)(--user|-u)\s+\S+:\S',
-    r'(?i)[a-z][a-z0-9+.-]*://[^\s/@:]+(:[^\s/@]*)?@',
+    # Looked for from the "://", so a very long line is not read again from every letter of it
+    r'(?i)(?<=[a-z0-9+.-])://[^\s/@:]+(:[^\s/@]*)?@',
 )]
 
+# "Basic x" where x is Base64 of "name:password", however short (lib/computer-redact says the same): judged on the whole line, before a page can cut the word off it
+BASIC_RUN = re.compile(r'(?i)\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])')
+
+def basic_credential(text):
+    for found in BASIC_RUN.finditer(text):
+        run = found.group(1).replace('-', '+').replace('_', '/')
+        bare = run.rstrip('=')
+        if not re.fullmatch(r'[A-Za-z0-9+/]+', bare) or len(run) % 4 or len(run) - len(bare) > 2:
+            continue
+        try:
+            data = base64.b64decode(run, validate=True)
+            decoded = data.decode('utf-8')
+        except ValueError:
+            continue
+        if base64.b64encode(data).decode() == run and ':' in decoded and not re.search(r'[\x00-\x08\x0b-\x1f\x7f]', decoded):
+            return True
+    return False
+
+# A secret written over several lines: after a line that names one, what its value leaves open is hidden to its end (lib/computer-redact says the same)
+NAMES = r'(?:(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential|authorization|x-auth-token|passwords|secrets|credentials)(?![a-z0-9])[\w-]*|(?<![a-z])(?:pass|pwd|pin)(?![a-z0-9]))'
+NAMED_AT = (
+    re.compile(r'(?i)' + NAMES + r'["\']?\]?\s*(?::=|=>|=(?!=))(?P<value>.*)$'),
+    re.compile(r'(?i)^(?!\s*(?:if|elif|while|for|with|else|def|class|return|except|match|case)\b)[^=]*?' + NAMES + r'["\']?\s*:(?!=)(?P<value>.*)$'),
+    re.compile(r'(?i)(?<![a-z0-9_])--?(?:password|passwd|token|secret|api-key|apikey|auth)\b(?:\s*=|\s)(?P<value>.*)$'),
+)
+# A value that starts on a later line: nothing, or only what opens one
+NO_VALUE = re.compile(r'^\s*(?:[|>][0-9+-]*|"""|\'\'\'|["\'\x60(\[{]|\\)?\s*(?:(?:#|//).*)?$')
+# A setting written at the start of its line can run on to deeper lines
+SETTING = re.compile(r'(?i)^\s*(?:-\s+)?["\']?[\w.-]*' + NAMES + r'["\']?\s*[:=]')
+STRING_PREFIX = re.compile(r'(?i)(?<!\w)(?:[rbfu]|rb|br|fr|rf)$')
+
+def left_open(text, quote, depth):
+    """Reads on through a value: (the quote still open, how many brackets are). It ends at a comma or a closing bracket that is not its own."""
+    at = 0
+    while at < len(text):
+        mark = text[at]
+        if quote:
+            if mark == '\\':
+                at += 2
+            elif text.startswith(quote, at):
+                at += len(quote)
+                quote = None
+            else:
+                at += 1
+            continue
+        # A quote inside a word is an apostrophe, unless the word is a string's prefix
+        if mark in '"\'\x60' and (at == 0 or not text[at - 1].isalnum() or STRING_PREFIX.search(text[max(0, at - 3):at])):
+            quote = mark * 3 if text.startswith(mark * 3, at) else mark
+            at += len(quote)
+            continue
+        if (mark == '#' or text.startswith('//', at)) and (at == 0 or text[at - 1].isspace()):
+            break
+        if mark in '([{':
+            depth += 1
+        elif mark in ')]}':
+            if not depth:
+                break
+            depth -= 1
+        elif mark == ',' and not depth:
+            break
+        at += 1
+    return quote, depth
+
+def indent_of(line):
+    return len(line) - len(line.lstrip())
+
+def carried_on(held, raw):
+    """What one more line does to a secret being held: (whether it is part of the secret, what is held after it)."""
+    if held['quote'] or held['depth']:
+        quote, depth = left_open(raw, held['quote'], held['depth'])
+        return True, dict(held, quote=quote, depth=depth, next=raw.rstrip().endswith('\\'))
+    if not raw.strip():
+        return False, held
+    indent = indent_of(raw)
+    item = raw.lstrip().startswith('-') and indent == held['indent']
+    if held['next'] or (held['deeper'] and indent > held['indent']) or (held['items'] and item):
+        quote, depth = left_open(raw.strip(), None, 0)
+        return True, dict(held, quote=quote, depth=depth, next=raw.rstrip().endswith('\\'), items=held['items'] or (held['next'] and item))
+    return False, None
+
+def opened(raw):
+    """A line that names a secret: (whether it already holds part of a value that runs on, what is left to hide after it)."""
+    for shape in NAMED_AT:
+        found = shape.search(raw)
+        if not found:
+            continue
+        value = found.group('value')
+        empty = bool(NO_VALUE.match(value))
+        quote, depth = left_open(value, None, 0)
+        slash = value.rstrip().endswith('\\')
+        return (bool(quote or depth or slash) and not empty), {'indent': indent_of(raw), 'quote': quote, 'depth': depth, 'next': slash or (empty and not quote and not depth), 'deeper': empty or bool(SETTING.search(raw)), 'items': False}
+    return False, None
+
 def judged(handle):
-    """Each line of a file as it may be shown, with the line as it is: (shown, raw). A private key block is hidden from its first line to its last."""
+    """Each line of a file as it may be shown, with the line as it is: (shown, raw). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""
     in_key = False
+    held = None
     while True:
         data = handle.readline(LINE_BYTES)
         if not data:
@@ -79,10 +174,16 @@ def judged(handle):
         end = '\n' if line.endswith('\n') else ''
         raw = line[:len(line) - len(end)]
         begins = KEY_BEGIN.search(raw)
+        carried = False
+        if held:
+            carried, held = carried_on(held, raw)
+        if not held:
+            runs_on, held = opened(raw)
+            carried = carried or runs_on
         if begins or in_key:
             in_key = not KEY_END.search(raw, begins.end() if begins else 0)
             yield HIDDEN + end, raw
-        elif any(shape.search(raw) for shape in SECRETS):
+        elif carried or basic_credential(raw) or any(shape.search(raw) for shape in SECRETS):
             yield HIDDEN + end, raw
         else:
             yield raw + end, raw
@@ -356,10 +457,10 @@ def system():
             media.append((info.st_mtime, info.st_size, full, clean(relative)))
     media.sort(reverse=True)
     lengths = []
-    for _, size, full, relative in media[:30]:
+    for changed, size, full, relative in media[:30]:
         length = seconds_of(full, size)
         if length is not None:
-            lengths.append({'path': relative, 'bytes': size, 'seconds': length})
+            lengths.append({'path': relative, 'bytes': size, 'seconds': length, 'modifiedAt': int(changed)})
     tools = {name: version_of(name) for name in ('chromium', 'python3', 'node', 'git', 'ffmpeg')}
     return {
         'os': release.get('PRETTY_NAME') or 'Linux',
@@ -429,8 +530,8 @@ export interface Inventory {
   tools: Record<string, string>;
   /** Software added since the computer was made. `system` is null when it could not be told. */
   added: { system: string[] | null; python: string[]; node: string[] };
-  /** How long the newest sound and video files play, in seconds. */
-  media: { path: string; bytes: number; seconds: number }[];
+  /** How long the newest sound and video files play, in seconds. `modifiedAt` (seconds) is when the measured file was last changed. */
+  media: { path: string; bytes: number; seconds: number; modifiedAt: number }[];
   takenAt: string;
 }
 
@@ -458,8 +559,8 @@ export function inventoryFrom(value: unknown, takenAt?: Date): Inventory | null 
     tools,
     added: { system: words(added.system), python: words(added.python) ?? [], node: words(added.node) ?? [] },
     media: (Array.isArray(one.media) ? one.media : []).slice(0, 30).flatMap((entry) => {
-      const { path, bytes, seconds } = record(entry);
-      return typeof path === 'string' && path.length <= 300 && typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? [{ path, bytes: count(bytes), seconds }] : [];
+      const { path, bytes, seconds, modifiedAt } = record(entry);
+      return typeof path === 'string' && path.length <= 300 && typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? [{ path, bytes: count(bytes), seconds, modifiedAt: count(modifiedAt) }] : [];
     }),
     takenAt: at,
   };

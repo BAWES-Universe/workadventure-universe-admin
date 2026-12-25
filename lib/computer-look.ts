@@ -210,11 +210,17 @@ function filesKept(value: unknown, path: string | undefined, query: string | und
   return { source: 'last_job', listedAt: list.listedAt, items: found.slice(0, limit), count: found.length, more: list.more || found.length > limit };
 }
 
-/** Puts how long it plays on each sound or video file the inventory measured (the same path and size). */
+/** Puts how long it plays on each sound or video file the inventory measured, only while it is the file that was measured (the same path, size and time of change). */
 function timed(files: LookedFiles, inventory: Inventory | null): LookedFiles {
   if (!inventory) return files;
-  const lengths = new Map(inventory.media.map((one) => [`${one.path}\n${one.bytes}`, one.seconds]));
-  return { ...files, items: files.items.map((item) => ({ ...item, ...(lengths.has(`${item.path}\n${item.bytes}`) ? { seconds: lengths.get(`${item.path}\n${item.bytes}`) } : {}) })) };
+  const lengths = new Map(inventory.media.map((one) => [`${one.path}\n${one.bytes}\n${iso(one.modifiedAt)}`, one.seconds]));
+  return {
+    ...files,
+    items: files.items.map((item) => {
+      const seconds = lengths.get(`${item.path}\n${item.bytes}\n${item.modifiedAt}`);
+      return seconds === undefined ? item : { ...item, seconds };
+    }),
+  };
 }
 
 const clip = (text: string, max: number): string => (Array.from(text).length > max ? `${Array.from(text).slice(0, max - 1).join('')}…` : text);
