@@ -149,6 +149,15 @@ describe('loadModels', () => {
   });
 });
 
+describe('probeModels, an empty list', () => {
+  it('says the list was empty, so a key check can still ask the models in use', async () => {
+    get.mockResolvedValue(answer(200, { data: [] }));
+    expect(await probeModels({ kind: 'gemini', apiKey: 'k-1234' })).toMatchObject({ ok: false, empty: true, reason: 'other' });
+    get.mockResolvedValue(answer(200, { nope: true }));
+    expect(await probeModels({ kind: 'gemini', apiKey: 'k-1234' })).not.toHaveProperty('empty');
+  });
+});
+
 describe('probeModels, a busy provider', () => {
   it('says "busy" for a 429, so a health check can tell it from a key that stopped working', async () => {
     get.mockResolvedValue(answer(429, {}));

@@ -4,7 +4,10 @@ import { probeChat, type ModelFactsById, type ProbeFailure } from '@/lib/ai-key-
 export const ANSWER_TRIES = 4;
 
 type ChatResult = Awaited<ReturnType<typeof probeChat>>;
-export type Answering = { ok: true; model: string } | { ok: false; message: string; reason: ProbeFailure };
+export type Answering =
+  | { ok: true; model: string }
+  /** `momentary`: one model's route was busy or failing just now, so nothing may be decided about the key from the others */
+  | { ok: false; message: string; reason: ProbeFailure; status?: number; momentary?: true };
 
 /**
  * The first of a key's listed models that answers one tiny reply, the provider's suggested model first (#575). A list can
@@ -20,11 +23,13 @@ export type Answering = { ok: true; model: string } | { ok: false; message: stri
  * same model is never asked twice.
  */
 export async function firstAnswering(
-  target: { kind: string; address?: string; apiKey?: string; withTool?: boolean },
+  target: { kind: string; address?: string; apiKey?: string; withTool?: boolean; maxTokens?: number },
   models: string[],
   suggested: string | undefined,
   asked: Map<string, Promise<ChatResult>> = new Map(),
   facts: ModelFactsById = {},
+  /** How one model is asked, when it isn't the plain probe of `target`. */
+  ask: (model: string) => Promise<ChatResult> = (model) => probeChat({ ...target, model }),
 ): Promise<Answering> {
   const first = suggested && models.includes(suggested) ? [suggested] : [];
   const rest = models.filter((id) => !first.includes(id));
@@ -38,7 +43,7 @@ export async function firstAnswering(
   for (const model of ordered.slice(0, ANSWER_TRIES)) {
     let answer = asked.get(model);
     if (!answer) {
-      answer = probeChat({ ...target, model });
+      answer = ask(model);
       asked.set(model, answer);
     }
     const chat = await answer;
@@ -66,6 +71,58 @@ export async function firstAnswering(
     if (chat.reason !== 'gone' && chat.reason !== 'other' && chat.reason !== 'credit' && chat.reason !== 'request') return { ok: false, message: chat.message, reason: chat.reason };
   }
   if (refusedRequest && !credit) return { ok: true, model: refusedRequest };
-  const why = credit ?? momentary ?? perModel ?? last ?? { message: 'No model answered.', reason: 'other' as const };
-  return { ok: false, message: why.message, reason: why.reason };
+  const why = momentary ?? credit ?? perModel ?? last ?? { message: 'No model answered.', reason: 'other' as const };
+  const status = 'status' in why ? (why as { status?: number }).status : undefined;
+  return { ok: false, message: why.message, reason: why.reason, ...(status === undefined ? {} : { status }), ...(why === momentary ? { momentary: true as const } : {}) };
+}
+
+/** A failure that is one model's, so the next may still answer. A rejected key, a busy provider or no answer says the same for all. */
+export const oneModels = (answer: { reason: ProbeFailure; status?: number }) =>
+  answer.reason === 'credit' || answer.reason === 'gone' || answer.reason === 'other' || answer.reason === 'request' ||
+  (answer.reason === 'rejected' && answer.status === 403) || (answer.reason === 'unreachable' && answer.status !== undefined);
+
+/**
+ * `firstAnswering`, then every model a bot uses that it did not get to: a key is judged only once each of those has been
+ * asked, so one that works is never missed for being further down. A busy or failing answer, early or late, leaves the key
+ * undecided: the earlier refusals are not the last word then.
+ */
+export async function answeringBeforeDown(
+  target: { kind: string; address?: string; apiKey?: string; withTool?: boolean; maxTokens?: number },
+  candidates: string[],
+  inUse: string[],
+  suggested: string | undefined,
+  facts: ModelFactsById = {},
+  ask?: (model: string) => Promise<ChatResult>,
+  /** Already marked Not working: a busy or failing answer from it holds nothing up. */
+  marked: (model: string) => boolean = () => false,
+): Promise<Answering> {
+  const asked = new Map<string, Promise<ChatResult>>();
+  let first: Answering | null = null;
+  let unsure: Answering | null = null;
+  // Refusals are not the last word while a model that may well work only gave a server error, was busy or did not answer
+  const settled = async (verdict: Answering): Promise<Answering> => {
+    if (verdict.ok) return verdict;
+    let unanswered: string | null = null;
+    let refused = false;
+    for (const [model, answer] of asked) {
+      const chat = await answer;
+      if (chat.ok) continue;
+      if (chat.reason !== 'busy' && chat.reason !== 'unreachable') refused = true;
+      else if (!marked(model)) unanswered ??= chat.message;
+    }
+    return refused && unanswered !== null ? { ok: false, message: unanswered, reason: 'busy', momentary: true } : verdict;
+  };
+  let hint = candidates.length > 0 ? suggested : undefined;
+  let round = candidates.length > 0 ? candidates : inUse.slice(0, ANSWER_TRIES);
+  while (round.length > 0) {
+    const next = await firstAnswering(target, round, hint, asked, facts, ask);
+    if (next.ok) return next;
+    if (next.momentary) unsure ??= next;
+    // A refused key speaks for itself; busy or no answer ends the search without undoing what is unsure
+    else if (!oneModels(next)) return next.reason === 'rejected' ? next : settled(next);
+    else first ??= next;
+    hint = undefined;
+    round = inUse.filter((model) => !asked.has(model)).slice(0, ANSWER_TRIES);
+  }
+  return settled(unsure ?? first ?? { ok: false, message: 'No model answered.', reason: 'other' });
 }
