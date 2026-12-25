@@ -15,6 +15,8 @@ import styles from '../../you.module.css';
 export default function YourArtifactPage() {
   const { id } = useParams<{ id: string }>();
   const [view, setView] = useState<PublicView | 'gone' | 'failed' | null>(null);
+  // Asked for again: a "Just you" page's address is made for one drawing
+  const [asked, setAsked] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -29,7 +31,12 @@ export default function YourArtifactPage() {
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, asked]);
+
+  const again = () => {
+    setView(null);
+    setAsked((count) => count + 1);
+  };
 
   return (
     <div className={styles.page} data-testid="your-artifact">
@@ -37,7 +44,7 @@ export default function YourArtifactPage() {
       {view === 'failed' && <p className={passport.empty}>This artifact could not be loaded. Try again in a moment.</p>}
       {view !== null && typeof view === 'object' && (
         <div className="flex min-h-[70dvh] flex-col gap-4">
-          <ArtifactBox view={view} />
+          <ArtifactBox view={view} again={again} />
         </div>
       )}
     </div>

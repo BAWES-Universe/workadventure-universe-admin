@@ -1,0 +1,29 @@
+name: Browser tests
+
+# Tests that need a real browser (they are skipped unless BROWSER_TEST=yes).
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  browser-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: postgresql://unused:unused@localhost:5432/unused
+      BROWSER_TEST: 'yes'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: 'npm'
+      - run: npm ci --ignore-scripts
+      - run: npx prisma generate --schema=prisma/schema.prisma
+      - run: npx playwright install --with-deps chromium
+      - run: npx jest __tests__/browser
