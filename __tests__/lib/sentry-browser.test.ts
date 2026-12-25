@@ -73,6 +73,15 @@ it.each([
   expect(withoutCredentialText(text)).toBe(expected);
 });
 
+describe('an encoded & inside a secret', () => {
+  it('goes with the rest of it, and only ends it before another pair written the same way', () => {
+    const clean = withoutCredentialText(
+      '/x?password=ONE%26TWOSECRET&next=1 /x?access%5Ftoken=ONE%26TWOSECRET /x?token=ONE%26a%3DTWOSECRET n=%2Fx%3Ftoken%3DONE%26TWOSECRET n=%2Fx%3Fpass%77ord%3DONE%26TWOSECRET%26page%3D2',
+    );
+    expect(clean).toBe('/x?password=[Filtered]&next=1 /x?access%5Ftoken=[Filtered] /x?token=[Filtered] n=%2Fx%3Ftoken%3D[Filtered] n=%2Fx%3Fpass%77ord%3D[Filtered]%26page%3D2');
+  });
+});
+
 describe('the browser', () => {
   it('keeps no console line', () => {
     expect(withoutConsoleBreadcrumbs({ category: 'console', message: 'hello Mona' })).toBeNull();

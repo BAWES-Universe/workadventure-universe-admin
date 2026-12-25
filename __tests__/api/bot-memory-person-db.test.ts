@@ -1334,14 +1334,27 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.botMemoryForget.deleteMany({ where: { botId: melodyId } });
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: true } });
     let running: ReturnType<typeof managerForget> | undefined;
+    // Told once the Forget has made its first look at the row, which still names nobody
+    let looked!: () => void;
+    const firstLook = new Promise<void>((resolve) => (looked = resolve));
+    const real = prisma.botsMemory.findFirst.bind(prisma.botsMemory);
+    const lookup = jest.spyOn(prisma.botsMemory, 'findFirst').mockImplementation(((args: Parameters<typeof real>[0]) => {
+      const after = async () => {
+        const found = await real(args);
+        looked();
+        return found;
+      };
+      return after();
+    }) as never);
     await prisma.$transaction(async (tx) => {
       // A save of theirs that is running: the Forget has looked, and waits for this lock
       await lockPeople(tx, melodyId, [saved]);
       running = managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: picked.id }), params(melodyId));
-      await settle();
+      await firstLook;
       await tx.botsMemory.update({ where: { id: picked.id }, data: { userId: account.id, isGuest: false } });
     }, { timeout: 20_000 });
     const answer = await running!;
+    lookup.mockRestore();
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
     expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
     expect((await prisma.botsMemory.findMany({ where: { id: { in: [picked.id, other.id] } }, select: { id: true } })).map((row) => row.id)).toEqual([other.id]);
