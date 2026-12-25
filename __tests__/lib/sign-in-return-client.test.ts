@@ -21,8 +21,8 @@ class Channel {
 
 /** What one browser keeps, shared by its pages. */
 const kept = new Map<string, string>();
-const storage = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) };
-const begunHere = (...states: string[]) => kept.set('universe-sign-ins-begun', JSON.stringify(states.map((state) => ({ at: Date.now(), state }))));
+const storage = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key), get length() { return kept.size; }, key: (index: number) => [...kept.keys()][index] ?? null };
+const begunHere = (...states: string[]) => states.forEach((state) => kept.set(`universe-sign-in-begun:${state}`, JSON.stringify({ at: Date.now(), state })));
 
 const listeners = new Set<(event: MessageEvent) => void>();
 const realChannel = global.BroadcastChannel;
@@ -167,7 +167,7 @@ describe('finishing a sign-in through an open page', () => {
     answerSignInReturns(send, () => true);
     for (const [state, setUp] of [
       ['someone-elses', () => begunHere('mine')],
-      ['old', () => kept.set('universe-sign-ins-begun', JSON.stringify([{ at: Date.now() - 11 * 60_000, state: 'old' }]))],
+      ['old', () => kept.set('universe-sign-in-begun:old', JSON.stringify({ at: Date.now() - 11 * 60_000, state: 'old' }))],
     ] as const) {
       setUp();
       const window_ = run(await page(state));
@@ -175,6 +175,25 @@ describe('finishing a sign-in through an open page', () => {
       expect(window_.location.replace).toHaveBeenCalledWith(expect.stringContaining('oauth=error'));
     }
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('asks the next page when the chosen one never says it got it, and that one then takes nothing late', async () => {
+    const send = jest.fn(async () => new Response('{}'));
+    const window_ = run(await page('s'));
+    // A page that answers and is gone before the code reaches it
+    const gone = new Channel(SIGN_IN_CHANNEL);
+    gone.onmessage = (event) => {
+      const message = event.data as { type: string; id: string };
+      if (message.type === 'universe-sign-in-waiting') gone.postMessage({ type: 'universe-sign-in-here', id: message.id, page: 'gone' });
+    };
+    window_.after(2000);
+    await turns(window_);
+    gone.close();
+    answerSignInReturns(send, () => true);
+    window_.after(10000);
+    await turns(window_);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(window_.location.replace).toHaveBeenCalledWith('/oauth-popup-callback.html?oauth=success');
   });
 
   it('never sends a return again once a page that took it went silent', async () => {
