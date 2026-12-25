@@ -4,6 +4,7 @@ import { createEngine } from '@/lib/decisions/engine';
 import { FakeRoutes } from '@/lib/decisions/fake-provider';
 import type { CommittedVerdict, GateCurrent, GateLoad, GatePurpose, SubjectGate } from '@/lib/decisions/subject-gate';
 import type { DecisionSlotId, DecisionSubject, Modality } from '@/lib/decisions/types';
+import type { Samples } from '@/lib/decisions/validation';
 import { MemoryDecisionStore } from './decisions-memory-store';
 
 export const SHELVES = ['games', 'learning', 'tools', 'stories', 'music'];
@@ -68,6 +69,15 @@ export interface World {
   goLive(slot: DecisionSlotId, providerId: string, model: string, options?: { protocol?: 'decision' | 'structured-chat'; fallback?: { providerId: string; protocol: 'decision' | 'structured-chat'; model: string } }): Promise<string>;
 }
 
+/** The two harmless probes the settings tests use in place of the real test sets, so they count and cost exactly two calls a route. */
+export const PROBE_SAMPLES: Samples = {
+  check: () => [{ name: 'ordinary', text: 'A word search game about animals. Find the hidden words before the timer ends.' }, { name: 'minimal', text: 'Hi' }],
+  voice: [
+    { line: 'Pip, can you tell me the time?', brickName: 'Pip', people: 2, askedQuestion: false, secondsSinceReply: null, addressed: true },
+    { line: 'Tess, did you see Pip over there?', brickName: 'Pip', people: 2, askedQuestion: false, secondsSinceReply: null, addressed: false },
+  ],
+};
+
 export function makeWorld(options: { maxOpenJobs?: number; maxAttempts?: number; gateTimeoutMs?: number } = {}): World {
   clearAdapters();
   const store = new MemoryDecisionStore();
@@ -79,7 +89,7 @@ export function makeWorld(options: { maxOpenJobs?: number; maxAttempts?: number;
   const clock = { now: new Date('2026-12-10T12:00:00Z') };
   const warnings: World['warnings'] = [];
   const engine = createEngine({ store, gate, now: () => clock.now, timeoutMs: 200, logger: { warn: (code, meta) => void warnings.push({ code, meta }) }, ...options });
-  const config = createConfigService({ store, engine, routeTimeoutMs: 200 });
+  const config = createConfigService({ store, engine, routeTimeoutMs: 200, samples: PROBE_SAMPLES });
   const goLive: World['goLive'] = async (slot, providerId, model, opts = {}) => {
     const revision = await config.save(slot, { providerId, protocol: opts.protocol ?? 'decision', model, policyVersion: 'p1', fallback: opts.fallback ?? null }, 'admin-1');
     const validated = await config.validate(slot, revision.id, 'admin-1');

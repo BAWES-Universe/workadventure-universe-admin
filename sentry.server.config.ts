@@ -1,5 +1,5 @@
 import * as Sentry from "@sentry/nextjs";
-import { scrubKeyRequest, scrubPrivateAddress, tracesSamplerAt } from "./lib/sentry-private";
+import { isVoiceEvent, scrubKeyRequest, scrubPrivateAddress, tracesSamplerAt } from "./lib/sentry-private";
 import { withoutCredentials } from "./lib/sentry-credentials";
 import { cleanSentryRequest, withoutConsoleLines } from "./lib/sentry-request";
 
@@ -10,8 +10,9 @@ Sentry.init({
   // while serving one is sent without it
   tracesSampler: tracesSamplerAt(parseFloat(process.env.SENTRY_TRACES_SAMPLE_RATE || "0.1")),
   beforeBreadcrumb: withoutConsoleLines,
-  // Errors and traces alike: a request goes out with its method, path and a few harmless headers, nothing more
-  beforeSend: (event) => withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event)))),
-  beforeSendTransaction: (event) => withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event)))),
+  // Nothing about a voice check leaves at all. Errors and traces alike: a request goes out with its method, path and a few harmless
+  // headers, nothing more
+  beforeSend: (event) => isVoiceEvent(event) ? null : withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event)))),
+  beforeSendTransaction: (event) => isVoiceEvent(event) ? null : withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event)))),
   debug: false,
 });

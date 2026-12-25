@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type {
+  Calibration,
   Coverage,
   DecisionAdapter,
   DecisionInput,
@@ -11,6 +12,7 @@ import type {
   Protocol,
   RawAnswer,
   Usage,
+  ValidationReport,
 } from '@/lib/decisions/types';
 
 /**
@@ -26,6 +28,7 @@ export class AdapterError extends Error {
   constructor(
     code: string,
     public readonly retryable: boolean,
+    public readonly observed?: Pick<RawAnswer, 'provider' | 'model' | 'usage'>,
   ) {
     // A code is a short word (the log columns are 60 characters, and a provider's own message could echo what it was given): anything else is a plain adapter_error
     const safe = safeReason(code, 'adapter_error');
@@ -39,15 +42,16 @@ export interface AdapterContext {
   provider: ProviderRef;
   model: string;
   protocol: Protocol;
+  /** A live or watching job carries its saved validation. Only the validation service calls with undefined. */
+  validation?: ValidationReport | null;
+  fallback?: boolean;
+  /** The live or watching setting's thresholds. Absent while a model is being tried: its raw answers set them. */
+  calibration?: Calibration | null;
 }
 
 export type AdapterFactory = (context: AdapterContext) => DecisionAdapter;
 
-/**
- * The protocols this server can speak. EMPTY in production today: the real adapters (the first is TypeSafe's Jev, once
- * its route and data handling are verified) arrive in later pieces, so "Choose provider" is what a super admin sees and
- * nothing is approved automatically. Tests register the fake routes (fake-provider.ts); nothing registers them here.
- */
+/** Production registers its two factories at the server composition root. Tests can install fixtures instead. */
 const registry = new Map<Protocol, AdapterFactory>();
 
 export function registerAdapter(protocol: Protocol, factory: AdapterFactory): void {
@@ -187,7 +191,8 @@ export function deriveCoverage(
 
 export function failureResult(error: unknown, route: { provider: string; model: string }, latencyMs: number): NormalizedResult {
   const known = error instanceof AdapterError ? error : null;
-  const cut = { provider: route.provider.slice(0, PROVIDER_MAX), model: route.model.slice(0, MODEL_MAX) };
+  const answer = known?.observed ?? route;
+  const cut = { provider: answer.provider.slice(0, PROVIDER_MAX), model: answer.model.slice(0, MODEL_MAX) };
   const aborted = error instanceof Error && error.name === 'AbortError';
   const code = known ? known.code : aborted ? 'timeout' : 'adapter_error';
   const retryable = known ? known.retryable : true;
@@ -200,7 +205,7 @@ export function failureResult(error: unknown, route: { provider: string; model: 
     reasonCode: code,
     provider: cut.provider,
     model: cut.model,
-    usage: normalizeUsage(undefined),
+    usage: normalizeUsage(known?.observed?.usage),
     latencyMs,
     error: { code, retryable },
   };
@@ -214,7 +219,7 @@ export function failureResult(error: unknown, route: { provider: string; model: 
 export function normalizeAnswer(adapter: DecisionAdapter, input: DecisionInput, raw: RawAnswer, latencyMs: number): NormalizedResult {
   const route = { provider: typeof raw.provider === 'string' ? raw.provider.slice(0, PROVIDER_MAX) : 'unknown', model: typeof raw.model === 'string' ? raw.model.slice(0, MODEL_MAX) : 'unknown' };
   const parsed = parseBody(adapter.protocol, raw.body);
-  if (!parsed) return failureResult(new AdapterError('bad_schema', false), route, latencyMs);
+  if (!parsed) return { ...failureResult(new AdapterError('bad_schema', false), route, latencyMs), usage: normalizeUsage(raw.usage) };
   const coverage = deriveCoverage(adapter.capabilities, input, parsed.stated);
   const covered = input.required.every((modality) => coverage[modality] === 'full');
   const shelfKnown = parsed.shelf.id !== null && input.shelves.includes(parsed.shelf.id);
@@ -250,7 +255,7 @@ export function normalizeAnswer(adapter: DecisionAdapter, input: DecisionInput, 
 export const CHECK_TIMEOUT_MS = 20_000;
 
 /** Calls an adapter with a deadline. Every failure, a timeout included, comes back as a failed result with a code only. */
-export async function runAdapter(adapter: DecisionAdapter, input: DecisionInput, route: { provider: string; model: string }, timeoutMs = CHECK_TIMEOUT_MS): Promise<NormalizedResult> {
+export async function runAdapter(adapter: DecisionAdapter, input: DecisionInput, route: { provider: string; model: string }, timeoutMs = CHECK_TIMEOUT_MS, maxCostMicros?: number): Promise<NormalizedResult> {
   const started = Date.now();
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -261,7 +266,8 @@ export async function runAdapter(adapter: DecisionAdapter, input: DecisionInput,
     }, timeoutMs);
   });
   try {
-    const raw = await Promise.race([adapter.decide(input, { signal: controller.signal }), deadline]);
+    const options = { signal: controller.signal, maxCostMicros };
+    const raw = await Promise.race([adapter.decide(input, options), deadline]);
     return normalizeAnswer(adapter, input, raw, Date.now() - started);
   } catch (error) {
     return failureResult(error, route, Date.now() - started);

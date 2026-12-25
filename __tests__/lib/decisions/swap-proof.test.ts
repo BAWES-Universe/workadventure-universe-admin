@@ -29,6 +29,7 @@ describe('swapping the route by settings alone', () => {
     // 2. Route B (another provider, another protocol, a second model of its own) is saved and validated: it only watches
     const routeB = await world.config.save('discover-check', { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2', fallback: { providerId: 'prov-a', protocol: 'decision', model: 'model-second' } }, 'admin-1');
     expect((await world.config.validate('discover-check', routeB.id, 'admin-1')).state).toBe('candidate');
+    await world.config.watch('discover-check', routeB.id, 'admin-1'); // the second yes: it may now see real items
     const watched = ordinary[4];
     await world.engine.enqueue('discover-check', watched.id, `fp-${watched.id}-1`, 'shadow');
     const before = world.gate.commits.length;

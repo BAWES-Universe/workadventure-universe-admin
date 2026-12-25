@@ -12,6 +12,7 @@ import { claimVoiceKeyTry, healthOf, tryIsDue } from '@/lib/voice-key-health';
 import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits, servedVoiceLimits } from '@/lib/voice-limits';
 import { isBrick } from '@/lib/brick';
+import { companyOf } from '@/lib/decisions/companies';
 import { LISTENING_KEY_LIMITS, SPEAKING_KEY_LIMITS, readVoiceKeyLimits, savedVoiceKeyLimits } from '@/lib/voice-limit-values';
 
 /**
@@ -275,6 +276,25 @@ const revisionView = (row: { number: number; profile: Prisma.JsonValue; note: st
   publishedAt: row.publishedAt,
 });
 
+/**
+ * The name of the company whose model checks who a spoken line is for, null when no voice check is in use, or undefined when that could not
+ * be read. Not knowing is not "no check": the game then asks Orbit about the line, and a check that cannot be made asks the speaker.
+ */
+async function voiceCheckCompany(): Promise<string | null | undefined> {
+  try {
+    const slot = await prisma.decisionSlot.findUnique({ where: { slot: 'voice-check' }, select: { liveRevisionId: true } });
+    if (!slot?.liveRevisionId) return null;
+    const revision = await prisma.decisionRevision.findUnique({ where: { id: slot.liveRevisionId }, select: { providerId: true } });
+    const connection = revision && (await prisma.decisionConnection.findUnique({ where: { id: revision.providerId }, select: { company: true, url: true } }));
+    if (!connection) return null;
+    // Your own server has no brand name: its host is what the words go to
+    return companyOf(connection.company)?.name || new URL(connection.url).host;
+  } catch {
+    console.warn('[BotVoice] voice_check_lookup_failed');
+    return undefined;
+  }
+}
+
 /** Everything a person managing the bot sees of its voice. */
 export async function readBotVoice(botId: string) {
   const bot = await prisma.bot.findUnique({
@@ -309,6 +329,9 @@ export async function readBotVoice(botId: string) {
   const parsed = speaking ? voiceProfileSchema.safeParse(speaking.profile) : null;
   return {
     enabled: bot.voiceEnabled,
+    // Who a group's spoken lines go to, to be checked for being meant for this Brick (null: no check is in use). It is not a setting:
+    // while a check is in use, every Brick in a group is checked
+    sideTalk: { company: (await voiceCheckCompany()) ?? null },
     universeAllows: room ? room.world.universe.allowVoiceBots : true,
     ...(await payersOf(parsed?.success ? parsed.data : null)),
     serverProviderIds: await serverProvidersIn(parsed?.success ? parsed.data : null),
@@ -465,6 +488,9 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
   ) => ({
     speaks: reason === null,
     reason,
+    // Whether the bot server asks Orbit (POST /api/voice/addressed) before sending a line spoken in a group
+    // With no check to use (no model, or no monthly amount), voice works as it does today
+    sideTalkCheck: (await voiceCheckCompany()) !== null,
     ...(await payersOf(profile)),
     revision,
     profile,

@@ -4957,11 +4957,51 @@ model DecisionSlot {
   candidateRevisionId String?  @map("candidate_revision_id")
   // The last live revision before the current one that passed its checks: where Roll back goes
   previousLiveRevisionId String? @map("previous_live_revision_id")
+  // The Candidate a super admin said yes to watching real items (a second yes, after its test). Any other Candidate reads nothing real
+  watchRevisionId     String?  @map("watch_revision_id")
   // Counts up on every change of the three pointers: a settings read compares it, so a change and its undoing between two reads cannot pass as no change
   generation          Int      @default(0)
   updatedAt           DateTime @updatedAt @map("updated_at")
 
   @@map("decision_slots")
+}
+
+// A decision model a super admin added: one company, one model, one key. Only the Decisions jobs use it (a Brick can never pick it)
+// What all decision checks together have cost in a calendar month (UTC): a single row, a count and never a stop
+model DecisionMonth {
+  id              String   @id @db.VarChar(10)
+  // The month ("2026-12") the committed amount belongs to; another month starts from nothing
+  period          String?  @db.VarChar(7)
+  committedMicros BigInt   @default(0) @map("committed_micros")
+  updatedAt       DateTime @default(now()) @map("updated_at")
+
+  @@map("decision_month")
+}
+
+model DecisionConnection {
+  id              String   @id @default(uuid())
+  company         String   @db.VarChar(20)
+  model           String   @db.VarChar(200)
+  // The model's name as people read it
+  name            String   @db.VarChar(200)
+  // The one address the key is sent to
+  url             String   @db.Text
+  apiKeyEncrypted String   @map("api_key_encrypted") @db.Text
+  keyLast4        String   @map("key_last4") @db.VarChar(4)
+  // US dollars per million tokens when it was added, to enforce a typed spending limit
+  priceIn         Float    @map("price_in")
+  priceOut        Float    @map("price_out")
+  // Said to read pictures. A picture job still proves it in its test
+  image           Boolean  @default(false)
+  // The date of the company's terms the super admin saw before adding
+  termsSeen       String   @map("terms_seen") @db.VarChar(10)
+  // Set when a call was charged more than the price allows: not asked again until it is added anew
+  overchargedAt   DateTime? @map("overcharged_at")
+  createdById     String?  @map("created_by_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@unique([company, model, url])
+  @@map("decision_connections")
 }
 
 model DecisionRevision {
@@ -4978,6 +5018,8 @@ model DecisionRevision {
   policyVersion String    @map("policy_version") @db.VarChar(40)
   // Optional "when unsure, ask a second model": { providerId, protocol, model }
   fallback      Json?
+  // What a test of made-up lines measured: how sure the answer must be (and, for voice, how long to wait)
+  calibration   Json?
   // What the route was proven to read (per modality), from its validation
   capabilities  Json?
   // The route tests: when, per test result. No content
@@ -4991,6 +5033,28 @@ model DecisionRevision {
   @@unique([slot, number])
   @@index([slot, state])
   @@map("decision_revisions")
+}
+
+// Synchronous voice decisions have no job, subject, person or content.
+model VoiceDecisionLog {
+  id         String  @id @default(uuid())
+  revisionId String? @map("revision_id")
+  outcome    String  @db.VarChar(10)
+  reason     String  @db.VarChar(30)
+  score      Float?
+  latencyMs  Int     @map("latency_ms")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@map("voice_decision_logs")
+}
+
+// How many paid calls the voice check made in each UTC minute: what its per-minute and per-day ceilings count (lib/voice-spend.ts). Two days are kept.
+model VoiceCallCount {
+  windowStart DateTime @id @map("window_start")
+  count       Int      @map("n")
+
+  @@map("voice_call_counts")
 }
 
 // Every change a super admin made to a slot, with who and when, and the evidence a promotion rested on. Never content.
@@ -5026,6 +5090,8 @@ model DecisionJob {
   claim       Int       @default(0)
   // The verdict once it is settled and waits only to be handed on (a failed hand-over is retried without asking the route again). Codes only, never content
   verdict     Json?
+  // The first model's unsure answer while a second one is still to be asked, so it is never paid for twice
+  firstAnswer Json? @map("first_answer")
   runAfter    DateTime  @default(now()) @map("run_after")
   createdAt   DateTime  @default(now()) @map("created_at")
   updatedAt   DateTime  @updatedAt @map("updated_at")
@@ -5056,6 +5122,7 @@ model DecisionLog {
 
   @@index([jobId])
   @@index([slot, createdAt])
+  @@index([slot, subjectRef])
   @@map("decision_logs")
 }
 
@@ -5440,4 +5507,88 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// Discover galleries. A maker handle survives opting out. No avatar or personal
+// details are copied. The migration removes a person's rows on account deletion.
+model DiscoverMaker {
+  userId   String  @id @map("user_id")
+  handle   String  @unique @db.VarChar(39)
+  name     String  @db.VarChar(100)
+  bio      String  @default("") @db.VarChar(280)
+  enabled  Boolean @default(false)
+
+  @@map("discover_makers")
+}
+
+// A handle an account gave up (changed, or deleted with the account). Only that account can claim it again. No foreign key on purpose.
+model DiscoverHandleReservation {
+  handle    String   @id @db.VarChar(39)
+  userId    String   @map("user_id")
+  retiredAt DateTime @default(now()) @map("retired_at")
+
+  @@index([userId, retiredAt])
+  @@map("discover_handle_reservations")
+}
+
+model DiscoverCollection {
+  id        String   @id @default(uuid())
+  ownerId   String   @map("owner_id")
+  title     String   @db.VarChar(120)
+  intro     String   @default("") @db.VarChar(280)
+  state     String   @default("private") @db.VarChar(20)
+  curated   Boolean  @default(false)
+  pinned    Boolean  @default(false)
+  // Check subject = id + revision. Every edit, withdrawal and replacement
+  // invalidates the previous decision, even if the same text comes back.
+  revision  Int      @default(1)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  entries   DiscoverCollectionEntry[]
+
+  @@index([ownerId, curated])
+  @@index([state, pinned, updatedAt])
+  @@map("discover_collections")
+}
+
+// Save opaque references only. Never keep a copy of someone else's content.
+// The listing and its epoch identify the exact selection across D13 rollback.
+model DiscoverCollectionEntry {
+  collectionId String  @map("collection_id")
+  kind         String  @db.VarChar(20)
+  subjectId    String  @map("subject_id")
+  position     Int
+  version      Int
+  listingId    String? @map("listing_id")
+  epoch        Int?
+  collection   DiscoverCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@id([collectionId, kind, subjectId])
+  @@unique([collectionId, position])
+  @@map("discover_collection_entries")
+}
+
+// What Live and watching checks may spend, per slot, and how often a paid answer that was rejected may be asked for again. Both are typed by a super
+// admin and empty until then (no row, or null: no paid check is made and a rejected paid answer is never asked for again). No code holds a number.
+model DecisionSpend {
+  slot              String   @id @db.VarChar(30)
+  committedMicros   BigInt   @default(0) @map("committed_micros")
+  paidRejectRetries Int?     @map("paid_reject_retries")
+  updatedAt         DateTime @default(now()) @map("updated_at")
+
+  @@map("decision_spend")
+}
+
+// One live handover per slot and exact question. No content, titles or credentials.
+// The last claim survives worker retries, job repinning and lost acknowledgments.
+model DecisionReceipt {
+  jobId       String  @id @map("job_id")
+  slot        String  @db.VarChar(30)
+  subjectRef  String  @map("subject_ref") @db.VarChar(120)
+  fingerprint String  @db.VarChar(120)
+  claim       Int
+  verdict     Json
+  applied     Boolean @default(false)
+
+  @@unique([subjectRef, fingerprint, slot])
+  @@map("decision_receipts")
 }

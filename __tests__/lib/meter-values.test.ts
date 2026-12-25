@@ -116,7 +116,7 @@ describe('the month', () => {
 describe('the meter’s settings', () => {
   it('start empty: no number is made up, and only the renew time has a recommended value', () => {
     const settings = readMeterSettings(null);
-    expect(settings).toEqual({ memberAllowanceMicros: null, poolCeilingMicros: null, reserveMicros: null, storageMicrosPerGbMonth: null, atOnceMember: null, atOnceAll: null, appUseMicros: null, appUseCeilingMicros: null, appUseMemberCeilingMicros: null, speechCeilingSeconds: null, speechMemberCeilingSeconds: null, rolloutBudgetMicros: null, renewMinutes: 10 });
+    expect(settings).toEqual({ memberAllowanceMicros: null, poolCeilingMicros: null, reserveMicros: null, storageMicrosPerGbMonth: null, atOnceMember: null, atOnceAll: null, appUseMicros: null, appUseCeilingMicros: null, appUseMemberCeilingMicros: null, speechCeilingSeconds: null, speechMemberCeilingSeconds: null, voiceCallsPerMinute: null, voiceLogKeepDays: null, rolloutBudgetMicros: null, renewMinutes: 10 });
     expect(missingSettings(settings)).toEqual(['memberAllowanceMicros', 'poolCeilingMicros', 'reserveMicros', 'storageMicrosPerGbMonth', 'atOnceMember', 'atOnceAll']);
   });
 
@@ -292,5 +292,16 @@ describe('an event that cannot be read is refused, never thrown at the caller', 
     loop.self = loop;
     expect(readMeterEvent({ ...base, detail: loop })).toMatchObject({ ok: false });
     expect(readMeterEvent({ ...base, detail: { a: 1 } })).toMatchObject({ ok: true });
+  });
+});
+
+describe('the voice check ceiling and log window (Opus read of #1158)', () => {
+  it('start empty, can be set and emptied again, and refuse what does not fit', () => {
+    expect(readMeterSettings(null)).toMatchObject({ voiceCallsPerMinute: null, voiceLogKeepDays: null });
+    expect(checkMeterSettings({ voiceCallsPerMinute: 0, voiceLogKeepDays: 30 })).toEqual({ ok: true, value: { voiceCallsPerMinute: 0, voiceLogKeepDays: 30 } });
+    expect(checkMeterSettings({ voiceCallsPerMinute: null, voiceLogKeepDays: null })).toEqual({ ok: true, value: { voiceCallsPerMinute: null, voiceLogKeepDays: null } });
+    expect(checkMeterSettings({ voiceCallsPerMinute: -1 }).ok).toBe(false);
+    expect(checkMeterSettings({ voiceCallsPerMinute: 1.5 }).ok).toBe(false);
+    expect(checkMeterSettings({ voiceLogKeepDays: 0 }).ok).toBe(false);
   });
 });

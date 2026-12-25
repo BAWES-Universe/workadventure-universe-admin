@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 
 /**
  * GET /api/bots/:id/voice/active
- * Whether the bot speaks right now and with what (#740): { speaks, reason, paidBy, parts, revision, profile, down, limits }. `reason`
+ * Whether the bot speaks right now and with what (#740): { speaks, reason, sideTalkCheck, paidBy, parts, revision, profile, down, limits }. `reason`
  * is null when it speaks, and otherwise one of "off" (voice is off for the bot), "universe" (its universe doesn't allow voice
  * bots), "no-profile" (nothing published), "provider" (a provider in the profile is off, has no key, doesn't do that job or
  * lists no model for the job) or "key-down" (a person's key in the profile failed at its provider: the bot replies in text, and
@@ -27,7 +27,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   try {
     requireServiceToken(request);
     const { id } = await params;
-    return NextResponse.json(await effectiveBotVoice(id, { recheck: true }), { headers: { 'Cache-Control': 'no-store' } });
+    // `?recheck=0` asks about the settings only (no turn will speak on this answer), so it does not use up a Down key's try
+    return NextResponse.json(await effectiveBotVoice(id, { recheck: request.nextUrl.searchParams.get('recheck') !== '0' }), { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

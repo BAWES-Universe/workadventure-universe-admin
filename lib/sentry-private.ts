@@ -5,6 +5,16 @@
 // Not the route's own name ("/af/[token]/..."): that is no pass, and an error's file names and its group keep it as it is
 const PRIVATE_FILE = /\/af\/(?!\[)[^/?#\s]+/g;
 
+function holdsVoiceRoute(value: unknown) {
+  return typeof value === 'string' && /\/api\/voice\/addressed(?:[/?#\s]|$)/.test(value);
+}
+
+/** The body, outgoing request and provider errors for a voice decision are private. Drop the complete event. */
+export function isVoiceEvent(event: object): boolean {
+  const e = event as { request?: { url?: unknown }; transaction?: unknown; contexts?: { nextjs?: { request_path?: unknown } } };
+  return [e.request?.url, e.transaction, e.contexts?.nextjs?.request_path].some(holdsVoiceRoute);
+}
+
 function holdsPrivateAddress(value: unknown): boolean {
   return typeof value === 'string' && /\/af\//.test(value);
 }
@@ -17,6 +27,10 @@ export function isPrivateFileTrace(context: { name?: string; attributes?: Record
 
 // Searches, private collections, profiles and reports arrive in request bodies.
 // Never take a trace of those requests or keep their data in fetch breadcrumbs.
+// A company key is typed into a decision model's Add sheet and posted to these
+const DECISION_ROUTE = /\/api\/admin\/decisions(?:[/?#\s]|$)/;
+const isDecisionRequest = (value: unknown) => typeof value === 'string' && DECISION_ROUTE.test(value);
+
 const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(?:cases|collections))(?:[/?#]|$)/;
 const isDiscoverRequest = (value: unknown) => typeof value === 'string' && DISCOVER_ROUTE.test(value);
 
@@ -24,6 +38,8 @@ const isDiscoverRequest = (value: unknown) => typeof value === 'string' && DISCO
 export function tracesSamplerAt(rate: number) {
   return (context: { name?: string; attributes?: Record<string, unknown>; normalizedRequest?: { url?: string }; inheritOrSampleWith: (fallback: number) => number }): number =>
     isPrivateFileTrace(context) || isDiscoverRequest(context.name) || isDiscoverRequest(context.normalizedRequest?.url)
+      || [context.name, context.normalizedRequest?.url, ...Object.values(context.attributes ?? {})].some(holdsVoiceRoute)
+      || [context.name, context.normalizedRequest?.url, ...Object.values(context.attributes ?? {})].some(isDecisionRequest)
       || Object.values(context.attributes ?? {}).some(isDiscoverRequest) ? 0 : context.inheritOrSampleWith(rate);
 }
 
@@ -74,7 +90,7 @@ const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/rea
 
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;
-  const sensitiveRoute = (value: unknown) => isDiscoverRequest(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
+  const sensitiveRoute = (value: unknown) => isDiscoverRequest(value) || isDecisionRequest(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
   const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown } } }).contexts;
   if (request && (sensitiveRoute(request.url) || sensitiveRoute(contexts?.nextjs?.request_path))) {
     delete request.data;

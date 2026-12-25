@@ -54,6 +54,21 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Decisions have their own clock. A delayed or unavailable check cannot delay publishing or the repair sweep.
+    try {
+      const { startDecisionRunner } = await import("./lib/decisions/runner");
+      startDecisionRunner();
+    } catch {
+      console.warn("[Decisions] runner_start_failed");
+    }
+    // The voice check's decision log rows older than the window a super admin chose are taken by this timer (an empty window keeps every row).
+    // A failure here never takes the server down.
+    try {
+      const { startVoiceSweep } = await import("./lib/voice-sweep");
+      startVoiceSweep();
+    } catch (error) {
+      console.error("[Voice] Could not start the log sweep:", error instanceof Error ? error.message : "unknown");
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");
