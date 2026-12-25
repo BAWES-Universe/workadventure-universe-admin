@@ -27,6 +27,7 @@ import { FILES_LIST_COMMAND, parseFilesList } from '@/lib/computer-files';
 import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK } from '@/lib/computer-job-files';
 import { POST } from '@/app/api/bots/[id]/computer-jobs/route';
 import { POST as BRING } from '@/app/api/computer/jobs/[jobId]/bring/route';
+import { POST as CONTROL } from '@/app/api/bots/[id]/computer-jobs/control/route';
 
 /** A throwaway home and a short PATH for a real shell run. */
 const envOf = (home: string, path = '/usr/bin:/bin'): NodeJS.ProcessEnv => ({ ...process.env, PATH: path, HOME: home });
@@ -244,6 +245,60 @@ run('a chat file on the computer for one job, in a real database', () => {
         { params: Promise.resolve({ id: sara.brickId }) },
       );
       expect(res.status).toBe(400);
+    });
+  });
+
+  describe('a file given to a job that is already going (with what they told it)', () => {
+    const tell = async (sara: Owner, jobId: string, files: Array<{ ref: string | number }>) =>
+      (await CONTROL(
+        new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/computer-jobs/control`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'note', personId: sara.uuid, jobId, text: 'Use this song instead.', files }),
+          headers: { 'content-type': 'application/json', 'x-computer-command': randomUUID() },
+        }),
+        { params: Promise.resolve({ id: sara.brickId }) },
+      )).json();
+
+    async function going(name: string) {
+      const sara = await owner(name);
+      const started = await post(sara, {});
+      if (!started.ok) throw new Error(`the job did not start: ${JSON.stringify(started)}`);
+      return { sara, jobId: started.job.id as string };
+    }
+
+    it('goes on the job’s own list with the words, and is copied like any other', async () => {
+      const { sara, jobId } = await going('added');
+      const file = await fileOf(sara, { name: 'song.mp3' });
+      expect(await tell(sara, jobId, [{ ref: `f${file.number}` }])).toMatchObject({ ok: true });
+      const asked = await bringJobFiles(jobId, {});
+      expect(asked).toMatchObject({ ok: true, pending: [{ name: 'song.mp3', added: true }] });
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true, ready: [{ name: 'song.mp3', path: `Inputs/${jobId}/song.mp3` }] });
+      expect(await prisma.computerJobNote.count({ where: { jobId } })).toBe(1);
+    });
+
+    it('that is not theirs to send keeps neither the file nor the words', async () => {
+      const { sara, jobId } = await going('refused');
+      const other = await owner('other');
+      const theirs = await fileOf(other);
+      const inGroup = await fileOf(sara, { chatKind: 'bubble' });
+      expect(await tell(sara, jobId, [{ ref: 999_000_000 }])).toEqual({ ok: false, reason: 'file_gone' });
+      expect(await tell(sara, jobId, [{ ref: inGroup.number }])).toEqual({ ok: false, reason: 'file_not_dm' });
+      expect(theirs.botId).not.toBe(sara.brickId);
+      expect(await prisma.computerJobInput.count({ where: { jobId } })).toBe(0);
+      expect(await prisma.computerJobNote.count({ where: { jobId } })).toBe(0);
+    });
+
+    it('whose copy fails is told once, as added, and never again: the job goes on without it', async () => {
+      const { sara, jobId } = await going('failed-added');
+      const file = await fileOf(sara, { name: 'song.mp3' });
+      await tell(sara, jobId, [{ ref: file.number }]);
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      expect(await bringJobFiles(jobId, { links: { [row.id]: 'http://not-https.example.test/x' } })).toEqual({ ok: false, reason: 'file_failed', file: 'song.mp3', why: 'link', added: true });
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: true, ready: [], pending: [], copying: [] });
+      // Given again, it is tried again
+      expect(await tell(sara, jobId, [{ ref: file.number }])).toMatchObject({ ok: true });
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, pending: [{ name: 'song.mp3' }] });
     });
   });
 

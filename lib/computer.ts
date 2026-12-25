@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
+import { Agent37Error } from '@/lib/agent37/client';
 import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
@@ -800,11 +801,20 @@ export async function earlierUnconfirmedStart(botId: string, personId: string, s
       return keptAnswerOf(botId, personId, startKey);
     }
   }
-  const earlier = await prisma.computerJob.findFirst({ where: { botId, personId, startAckedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
+  const earlier = await prisma.computerJob.findFirst({ where: unconfirmedStarts(botId, personId), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
   if (!earlier) return null;
   // Finding 1: kept before it is answered (it acknowledges nothing: the earlier job stays unconfirmed until ITS key is acknowledged)
   if (await answerAttemptIn(prisma, { botId, personId, startKey }, { jobId: earlier.id })) return { id: earlier.id, status: earlier.status, state: startStateOf(earlier.status), attempt: earlier.startKey };
   return keptAnswerOf(botId, personId, startKey);
+}
+
+/**
+ * The unconfirmed jobs of a person on a Brick that hold back their next start. A job that is over and never ran (no time on the machine, nothing ever sent to the agent: a start that broke) is not one of them: it spent
+ * nothing, so there is no second spend to guard against, and the person was answered that it did not start. Holding it back answered their next order with that dead job and started nothing.
+ */
+function unconfirmedStarts(botId: string, personId: string): Prisma.ComputerJobWhereInput {
+  // Said as what DOES hold back: still on or finished, or anything that shows it ran
+  return { botId, personId, startAckedAt: null, OR: [{ status: { notIn: ['failed', 'stopped'] } }, { secondsRun: { gt: 0 } }, { stepDone: { gt: 0 } }, { firstTurnSentAt: { not: null } }] };
 }
 
 /**
@@ -1457,9 +1467,13 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
     }
     return null;
   };
+  // "Try again" carries the files of the job it carries on: they gave them for this work, and the computer's copies went when that job ended. Each is copied as a file added to the job, so one that
+  // was removed or is no longer theirs is left out and Brick is told, never a reason to refuse the retry. A file named for this start is not doubled
+  const earlierFiles = link ? (await prisma.computerJobInput.findMany({ where: { jobId: link.continuesJobId }, select: { botFileId: true, name: true, bytes: true }, orderBy: { createdAt: 'asc' } })).filter((one) => !files?.some((file) => file.id === one.botFileId)) : [];
+  const inputs = [...(files ?? []).map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })), ...earlierFiles.map((one) => ({ botFileId: one.botFileId, name: one.name, bytes: one.bytes, added: true }))];
   let created;
   try {
-    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(files?.length ? { inputs: { create: files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
+    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(inputs.length ? { inputs: { create: inputs } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
     if (input.acks && input.startKey) {
       // A start that acks: decided under the person's lock in the SAME transaction that makes the job, so two starts at once cannot both pass. An earlier start of this person on this Brick that the game has not confirmed
       // (the oldest is named) makes this one make nothing; a job this very key made (a start of it at the same moment) is the answer instead
@@ -1517,7 +1531,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
               return { earlier: { id: null, status: null, state: 'starting' as const, attempt: older.startKey } };
             }
           }
-          const earlier = await tx.computerJob.findFirst({ where: { botId: input.botId, personId: input.personId, startAckedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
+          const earlier = await tx.computerJob.findFirst({ where: unconfirmedStarts(input.botId, input.personId), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
           if (earlier) {
             // Finding 1: kept before it is answered; it acknowledges nothing (the earlier job stays unconfirmed until its own key is acknowledged)
             if (!(await answerAttemptIn(tx, ownKey, { jobId: earlier.id })) && (await storedAnswerIn(tx, ownKey))) return { reanswer: true as const };
@@ -2109,6 +2123,8 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
       return 'queued';
     }
     console.error('[Computer] A machine did not start:', error instanceof Error ? error.message : 'unknown');
+    // Told to Sentry too: the container's log is all that had it, so why a start broke could not be read afterwards
+    Sentry.captureMessage('A computer did not start', { level: 'error', tags: { area: 'computer', step: 'machine-start', ...(error instanceof Agent37Error ? { status: String(error.status), code: error.code ?? 'none' } : {}) }, extra: { jobId: job.id, error: error instanceof Error ? error.message.slice(0, 200) : 'unknown' } });
     // Another job holds this machine (it is waking it, or working on it): its state is theirs, and this failure does not rewrite it.
     // Only when this job was the only one asking is the machine marked, so a failed second start never breaks a machine that works
     // and never resets one that is still being made.
@@ -2470,12 +2486,13 @@ async function bringUpMachine(botId: string, provider: Provider, now: Date, kept
       clearInterval(beat);
     }
     // Back from cold storage on the older copy: the person is told which day their files are from (restoredFrom); the newest copy is no event to tell
-    let from: Date | null = restoring ? (row.filesSavedAt ?? now) : cameBack?.olderCopyUsed ? cameBack.from : null;
+    // A wake from `broken` restores nothing (the computer keeps its own disk, it is only started again), so it never says its files are from an earlier day
+    let from: Date | null = cameBack?.olderCopyUsed ? cameBack.from : null;
     let older = cameBack?.olderCopyUsed ?? false;
     if (!replaced && cameBack === null) {
       // This call restored nothing from cold storage: a second job that came in while the machine was waking after a return keeps what that return said, as the files on the machine are still those.
       // It is cleared only when the files were saved after the return finished: the saved-copy date that stood when the return began (the newest copy's, which an older-copy
-      // return leaves in place) is not a save made since. A wake from `broken` (the files come back from the last saved copy) writes its own date and clears the flag whatever the dates say.
+      // return leaves in place) is not a save made since. A wake from `broken` clears the flag whatever the dates say.
       const kept = await prisma.brickComputer.findUniqueOrThrow({ where: { botId }, select: { restoredFrom: true, olderCopyUsed: true, filesSavedAt: true, returnedAt: true } });
       const outOfDate = !!kept.returnedAt && !!kept.filesSavedAt && kept.filesSavedAt.getTime() > kept.returnedAt.getTime();
       const clears = restoring || outOfDate;
