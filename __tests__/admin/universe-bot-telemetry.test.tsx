@@ -102,14 +102,16 @@ test('turning it back on asks once, with the exact words, and only Turn on chang
   expect(patches[0].hideBotConversations).toBe(false);
 });
 
-test('saving other changes with the setting left alone sends it unchanged and asks nothing', async () => {
+test('saving other changes leaves the setting out and asks nothing', async () => {
   stored = true;
   render(<UniverseDetailPage />);
   fireEvent.click(await screen.findByRole('button', { name: /Edit/ }));
+  fireEvent.change(await screen.findByDisplayValue('Test universe'), { target: { value: 'New name' } });
   fireEvent.click(await screen.findByRole('button', { name: /Save/ }));
   await waitFor(() => expect(patches).toHaveLength(1));
   expect(screen.queryByText('Turn Brick chat telemetry on?')).not.toBeInTheDocument();
-  expect(patches[0].hideBotConversations).toBe(true);
+  expect(patches[0]).not.toHaveProperty('hideBotConversations');
+  expect(patches[0].loaded).toMatchObject({ hideBotConversations: true });
 });
 
 test('"What\'s sent" opens the popup with the approved words and Close', async () => {

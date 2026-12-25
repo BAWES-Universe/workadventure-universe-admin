@@ -112,8 +112,9 @@ it('never returns an obsolete address if the room identity guard fails', async (
   jest.mocked(fetch).mockResolvedValueOnce(Response.json({ maps: {} })).mockResolvedValueOnce(new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 }));
   (prisma.room.update as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('Gone'), { code: 'P2025' }));
   const result = await openRoom();
-  expect(result.status).toBe(409);
-  expect((await result.json()).wamUrl).toBeUndefined();
+  const data = await result.json();
+  expect(data.code).toBe('ROOM_CHANGED');
+  expect(data.wamUrl).toBeUndefined();
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 

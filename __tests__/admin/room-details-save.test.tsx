@@ -46,13 +46,18 @@ const room = {
 
 describe('room details page save', () => {
   let patches: unknown[];
+  /** What each save said the page had loaded (lib/stale-save.ts). */
+  let loads: unknown[];
   let loadedRoom: object;
   beforeEach(() => {
     patches = [];
+    loads = [];
     loadedRoom = room;
     (authenticatedFetch as jest.Mock).mockReset().mockImplementation((url: string, init?: { method?: string; body?: string }) => {
       if (init?.method === 'PATCH') {
-        patches.push(JSON.parse(init.body ?? '{}'));
+        const { loaded, ...sent } = JSON.parse(init.body ?? '{}');
+        patches.push(sent);
+        loads.push(loaded);
         return json({ ...room, description: 'New words' });
       }
       if (url === '/api/auth/me') return json({ user: { id: 'me', isSuperAdmin: true } });
@@ -129,6 +134,7 @@ describe('room details page save', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(patches[0]).toEqual({ description: 'New words' }); // not the name, not the slug, not the map
+    expect(loads[0]).toEqual({ slug: 'lounge', isPublic: true, mapUrl: room.mapUrl, templateMapId: null });
   });
 
   it('sends nothing when nothing was changed', async () => {

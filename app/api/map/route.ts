@@ -239,21 +239,29 @@ export async function GET(request: NextRequest) {
             });
           }
         } catch (error) {
+          // These two answer 200: the game shows the message only from a successful answer, and on any other
+          // status it shows its own "Connection error" instead.
           if (error instanceof WamAddressChanged || (error instanceof Error && 'code' in error && error.code === 'P2025')) {
             return NextResponse.json({
               status: 'error', type: 'error', code: 'ROOM_CHANGED',
               title: 'Room changed', subtitle: 'Please reload the room.',
               details: 'This address changed while opening the room.',
-            }, { status: 409 });
+            });
           }
           // A refused creation needs a confirmed file before advertising it as ready.
           if (error instanceof WamCreationRejected) {
+            // The answer is a successful one (below), so the game reports nothing: say it here.
+            reportRoomStorage(
+              'Could not create a room map in map-storage. Check the token and the service.',
+              `${universeSlug}/${worldSlug}/${roomSlug}`,
+              { error: String(error) }
+            );
             const unavailable: ErrorApiData = {
               status: 'error', type: 'error', code: 'WAM_NOT_READY',
               title: 'Room not ready', subtitle: 'Please try again.',
               details: 'The room map could not be created.',
             };
-            return NextResponse.json(unavailable, { status: 503 });
+            return NextResponse.json(unavailable);
           }
           // Orbit's own settings and the storage behind them are checked here, on real visits.
           reportRoomStorage(

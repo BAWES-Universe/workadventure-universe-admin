@@ -8,6 +8,7 @@ import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
+import { isStaleSave, STALE_PAGE } from '@/lib/stale-save';
 
 const updateWorldSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -16,6 +17,8 @@ const updateWorldSchema = z.object({
   isPublic: z.boolean().optional(),
   featured: z.boolean().optional(),
   thumbnailUrl: z.string().url().optional().nullable().or(z.literal('')),
+  // What the page loaded, for the settings a stale page must not put back (lib/stale-save.ts).
+  loaded: z.object({ slug: z.string(), isPublic: z.boolean() }).partial().optional(),
 });
 
 // GET /api/admin/worlds/[id]
@@ -202,10 +205,14 @@ export async function PATCH(
       );
     }
 
+    if (!isAdminToken && isStaleSave(data.loaded, existing, { slug: data.slug, isPublic: data.isPublic })) {
+      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
+    }
+    
     if (refusesFeaturedChange(canFeature, data.featured, existing.featured)) {
       return NextResponse.json({ error: FEATURED_FORBIDDEN }, { status: 403 });
     }
-    
+
     // Check if slug is being changed and already exists
     if (data.slug && data.slug !== existing.slug) {
       if (!validWamSegment(data.slug)) {
@@ -229,10 +236,12 @@ export async function PATCH(
     }
     
     const updateData: Prisma.WorldUpdateInput = {};
-    if (data.slug !== undefined) updateData.slug = data.slug;
+    // Address and visibility are written only when they differ, so a page that did not mean to change them cannot
+    // undo a change that lands between the read above and this write.
+    if (data.slug !== undefined && data.slug !== existing.slug) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
-    if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
+    if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
     if (data.featured !== undefined) updateData.featured = data.featured;
     if (data.thumbnailUrl !== undefined) {
       updateData.thumbnailUrl = data.thumbnailUrl || null;
