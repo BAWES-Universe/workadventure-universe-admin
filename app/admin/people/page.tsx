@@ -141,6 +141,7 @@ function Panel({
   const { addToast } = useToast();
   const [saying, setSaying] = useState(false);
   const [showGiven, setShowGiven] = useState(false);
+  const [ending, setEnding] = useState(false);
   const [exception, setException] = useState<{
     editing: ExceptionView | null;
   } | null>(null);
@@ -159,6 +160,19 @@ function Panel({
         description: result.error ?? "That didn’t save.",
         variant: "error",
       });
+    onChanged();
+  }
+
+  async function endExtra(key: string) {
+    setEnding(true);
+    const result = await sendJson(`/api/admin/people/${encodeURIComponent(person.id)}/extra`, "DELETE", { key });
+    setEnding(false);
+    if (!result.ok)
+      return addToast({
+        description: result.error ?? "That didn’t save.",
+        variant: "error",
+      });
+    addToast({ description: "Ended. What was already used stays used.", variant: "success", duration: 3000 });
     onChanged();
   }
 
@@ -271,9 +285,16 @@ function Panel({
         {showGiven && (
           <ul className="grid gap-1 pb-3 text-sm text-muted-foreground">
             {person.given.map((extra, index) => (
-              <li key={index}>
-                {extra.words}
-                {extra.until && `, until ${dayWords(extra.until)}`}
+              <li key={extra.endKey ?? index} className="flex items-center justify-between gap-3">
+                <span>
+                  {extra.words}
+                  {extra.until && `, until ${dayWords(extra.until)}`}
+                </span>
+                {extra.endKey && (
+                  <Button variant="outline" className="h-9 shrink-0 px-3" disabled={ending} onClick={() => endExtra(extra.endKey as string)}>
+                    End it now
+                  </Button>
+                )}
               </li>
             ))}
           </ul>

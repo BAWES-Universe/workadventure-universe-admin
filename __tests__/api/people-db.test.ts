@@ -8,10 +8,13 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { appUseHasRoom } from '@/lib/app-use-cap';
 import { checkSpeechCap } from '@/lib/speech-cap';
-import { extraFor, ExtraKeyUsed } from '@/lib/limit-extras';
+import { endExtra, ExtraAlreadyRunning, extraFor, ExtraKeyUsed } from '@/lib/limit-extras';
 import { recordLimitStop } from '@/lib/limit-stops';
 import { listPeople, personDetail, sayNo } from '@/lib/people-overview';
 import { GiveRefused, givePersonExtra } from '@/lib/people-extra';
+import { ensureIssued } from '@/lib/credit-issue';
+import { getFundingAccount, platformAccount, PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
+import { saveMeterSettings } from '@/lib/meter';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -99,6 +102,52 @@ run('the People page', () => {
     await expect(give('1000001', soon)).rejects.toBeInstanceOf(GiveRefused);
     await expect(give('5', new Date(now.getTime() - 1000).toISOString())).rejects.toBeInstanceOf(GiveRefused);
     expect(await prisma.limitExtra.count()).toBe(0);
+  });
+
+  it('the same extra is not added twice under another key, and "End it now" takes it back', async () => {
+    const give = (grantKey: string, amount = '50') => givePersonExtra({ grantKey, personId: lina, what: 'replies', amount, endsAt: soon }, admin, new Date());
+    const both = await Promise.allSettled([give('a1'), give('a2')]);
+    expect(both.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+    await expect(give('a3')).rejects.toBeInstanceOf(ExtraAlreadyRunning);
+    expect(await extraFor(lina, 'replies', new Date())).toBe(50);
+
+    const [row] = (await personDetail(lina, admin.id, new Date()))!.given.filter((extra) => extra.endKey);
+    expect(await endExtra(noor, row.endKey!)).toBe(false);
+    expect(await endExtra(lina, row.endKey!)).toBe(true);
+    expect(await endExtra(lina, row.endKey!)).toBe(false);
+    expect(await extraFor(lina, 'replies', new Date())).toBe(0);
+    expect((await personDetail(lina, admin.id, new Date()))!.given.some((extra) => extra.endKey)).toBe(false);
+    // Ended, so the right figure can be given
+    await give('a4', '5');
+    expect(await extraFor(lina, 'replies', new Date())).toBe(5);
+  });
+
+  it('money that cannot be put in their name is not given, keeps their ask open, and never arrives later', async () => {
+    const meter = (rolloutBudgetMicros?: number) => ({ appUseCeilingMicros: 1_000_000, ...(rolloutBudgetMicros !== undefined && { rolloutBudgetMicros }) });
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: meter() } });
+    await prisma.meterRequest.create({ data: { personId: lina, what: 'computer' } });
+    const give = { grantKey: randomUUID(), personId: lina, what: 'computer' as const, amount: '7', endsAt: soon };
+    await expect(givePersonExtra(give, admin, new Date())).rejects.toThrow('Set “Gifts and extra” on the Limits page first');
+    expect(await prisma.meterRequest.count({ where: { personId: lina, answeredAt: null } })).toBe(1);
+
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: meter(100_000_000) } });
+    await ensureIssued(lina, new Date());
+    expect(await prisma.creditLot.count({ where: { personId: lina, amountMicros: BigInt(7_000_000) } })).toBe(0);
+    // The same form tried again stays refused; a new one gives it
+    await expect(givePersonExtra(give, admin, new Date())).rejects.toBeInstanceOf(GiveRefused);
+    await givePersonExtra({ ...give, grantKey: randomUUID() }, admin, new Date());
+    await expect(givePersonExtra({ ...give, grantKey: randomUUID() }, admin, new Date())).rejects.toBeInstanceOf(ExtraAlreadyRunning);
+    expect(await prisma.creditLot.count({ where: { personId: lina, amountMicros: BigInt(7_000_000) } })).toBe(1);
+    expect(await prisma.meterRequest.count({ where: { personId: lina, answeredAt: null } })).toBe(0);
+  });
+
+  it('saving “Gifts and extra” takes the place of a budget kept on the platform’s funding account', async () => {
+    await platformAccount();
+    await prisma.fundingAccount.update({ where: { id: PLATFORM_ACCOUNT_ID }, data: { budgetMicros: BigInt(5_000_000) } });
+    await saveMeterSettings({ speechCeilingSeconds: 9_000 }, admin.id);
+    expect((await getFundingAccount(PLATFORM_ACCOUNT_ID))?.budgetMicros).toBe(5_000_000);
+    await saveMeterSettings({ rolloutBudgetMicros: 9_000_000 }, admin.id);
+    expect((await getFundingAccount(PLATFORM_ACCOUNT_ID))?.budgetMicros).toBeNull();
   });
 
   it('computer money is a gift to that person, and answers their ask', async () => {

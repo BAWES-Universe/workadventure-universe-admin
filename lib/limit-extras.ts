@@ -47,11 +47,34 @@ export class ExtraKeyUsed extends Error {
   }
 }
 
-/** Gives the extra once: the same key again answers false and gives nothing, and the same key with other figures is refused. */
+export class ExtraAlreadyRunning extends Error {
+  constructor() {
+    super('They already have this extra until that day. Nothing was added.');
+  }
+}
+
+/**
+ * Gives the extra once: the same key again answers false and gives nothing, and the same key with other figures is refused. The same
+ * figures under another key while that extra still runs is refused too: the answer to the first try was lost and the form opened
+ * again, or a second admin gave the same thing.
+ */
 export async function giveExtra(input: { grantKey: string; personId: string; what: ExtraKind; amount: number; endsAt: Date; givenById: string }, now: Date = new Date()): Promise<boolean> {
-  const { count } = await prisma.limitExtra.createMany({ data: [{ ...input, amount: BigInt(input.amount), startsAt: now }], skipDuplicates: true });
-  if (count === 1) return true;
-  const saved = await prisma.limitExtra.findUnique({ where: { grantKey: input.grantKey } });
-  if (!saved || saved.personId !== input.personId || saved.what !== input.what || Number(saved.amount) !== input.amount || saved.endsAt.getTime() !== input.endsAt.getTime()) throw new ExtraKeyUsed();
-  return false;
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`limit_extra:${input.personId}`}))`;
+    const saved = await tx.limitExtra.findUnique({ where: { grantKey: input.grantKey } });
+    if (saved) {
+      if (saved.personId !== input.personId || saved.what !== input.what || Number(saved.amount) !== input.amount || saved.endsAt.getTime() !== input.endsAt.getTime()) throw new ExtraKeyUsed();
+      return false;
+    }
+    const same = await tx.limitExtra.findFirst({ where: { personId: input.personId, what: input.what, amount: BigInt(input.amount), endsAt: input.endsAt }, select: { grantKey: true } });
+    if (same) throw new ExtraAlreadyRunning();
+    await tx.limitExtra.create({ data: { ...input, amount: BigInt(input.amount), startsAt: now } });
+    return true;
+  });
+}
+
+/** "End it now": the extra stops counting from this moment. What was used stays used. Answers false when there is nothing running under that key. */
+export async function endExtra(personId: string, grantKey: string, now: Date = new Date()): Promise<boolean> {
+  const { count } = await prisma.limitExtra.updateMany({ where: { grantKey, personId, endsAt: { gt: now } }, data: { endsAt: now } });
+  return count === 1;
 }

@@ -31,8 +31,8 @@ export interface PersonDetail {
   askedAt: string | null;
   /** How much of each limit is used, 0 to 1; null when there is no limit on it. */
   used: { replies: number | null; computer: number | null; files: number | null; apps: number | null };
-  /** Every extra they were given: what, and until when (null for one that doesn't end). */
-  given: { words: string; until: string | null }[];
+  /** Every extra they were given: what, and until when (null for one that doesn't end). `endKey` is there while it can be ended. */
+  given: { words: string; until: string | null; endKey?: string }[];
   /** The hours in one window of AI replies. */
   windowHours: number;
 }

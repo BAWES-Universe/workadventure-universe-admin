@@ -113,19 +113,21 @@ export async function listPeople(tab: PeopleTab, search: string, now: Date = new
 const share = (used: number, limit: number | null | undefined) => (limit === null || limit === undefined || limit <= 0 ? null : Math.min(1, used / limit));
 
 /** Every extra a person was ever given, newest end first: extra usage, extras on a counted limit and gifts of money. */
-async function extrasGiven(personId: string): Promise<PersonDetail['given']> {
+async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['given']> {
   const [grants, counted, lots] = await Promise.all([
     prisma.meterGrant.findMany({ where: { personId, cancelledAt: null }, select: { multiplier: true, noLimit: true, endsAt: true } }),
-    prisma.limitExtra.findMany({ where: { personId }, select: { what: true, amount: true, endsAt: true } }),
+    prisma.limitExtra.findMany({ where: { personId }, select: { grantKey: true, what: true, amount: true, endsAt: true } }),
     prisma.creditLot.findMany({ where: { personId, source: 'gift' }, select: { amountMicros: true, covers: true, expiresAt: true } }),
   ]);
-  return [
+  const rows: { words: string; until: Date | null; endKey?: string }[] = [
     ...grants.map((grant) => ({ words: grant.noLimit ? 'No limit on usage' : `${grant.multiplier}× usage`, until: grant.endsAt })),
-    ...counted.map((extra) => ({ words: extraWords(extra.what as ExtraKind, Number(extra.amount)), until: extra.endsAt })),
+    // A counted extra that still runs can be ended here
+    ...counted.map((extra) => ({ words: extraWords(extra.what as ExtraKind, Number(extra.amount)), until: extra.endsAt, ...(extra.endsAt > now && { endKey: extra.grantKey }) })),
     ...lots.map((lot) => ({ words: `${usd(Number(lot.amountMicros))} for ${lot.covers.includes('computers') ? (lot.covers.includes('instant_apps') ? 'computers or Instant Apps' : 'computers') : 'Instant Apps'}`, until: lot.expiresAt })),
-  ]
+  ];
+  return rows
     .sort((a, b) => (b.until?.getTime() ?? Infinity) - (a.until?.getTime() ?? Infinity))
-    .map((row) => ({ words: row.words, until: row.until?.toISOString() ?? null }));
+    .map((row) => ({ ...row, until: row.until?.toISOString() ?? null }));
 }
 
 const extraWords = (what: ExtraKind, amount: number) =>
@@ -146,7 +148,7 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
       WHERE "pool" = 'chat' AND "kind" = 'app_use' AND "route" = 'app' AND "payer_kind" = 'universe' AND "person_id" = ${id}
         AND "occurred_at" >= ${month.start} AND "occurred_at" < ${month.end} AND COALESCE("detail"->>'capExempt', 'false') <> 'true'`),
     prisma.bot.count({ where: { ownerId: id, deletedAt: null } }),
-    extrasGiven(id),
+    extrasGiven(id, now),
     recentStops(now),
     runningExtra(id, now),
     openRequests(),

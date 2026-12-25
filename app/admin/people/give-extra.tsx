@@ -43,10 +43,13 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
     setSaving(true);
     const result = await sendJson(`/api/admin/people/${encodeURIComponent(person.id)}/extra`, 'POST', { grantKey: pending.current.key, what, amount: amount.trim(), endsAt });
     setSaving(false);
-    if (!result.ok) return addToast({ description: result.error ?? 'That didn’t save.', variant: 'error' });
+    if (!result.ok) {
+      // A plain "no" gave nothing, so the next try is a new one. No answer, or a server fault, keeps the key: it may have been given
+      if (result.status === 400 || result.status === 409) pending.current = null;
+      return addToast({ description: result.error ?? 'That didn’t save.', variant: 'error' });
+    }
     pending.current = null;
-    const held = (result.data as { held?: boolean } | null)?.held === true;
-    addToast(held ? { description: 'Saved, but this month’s budget for extra is used up, so it isn’t theirs yet.', variant: 'error' } : { description: 'Given', variant: 'success', duration: 2000 });
+    addToast({ description: 'Given', variant: 'success', duration: 2000 });
     onGiven();
   }
 

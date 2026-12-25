@@ -405,3 +405,6 @@ export function usageWords(left: number): UsageWords {
 export function nextMonthStart(now: Date): Date {
   return monthOf(now).end;
 }
+
+/** The one funding account that is Universe's own. */
+export const PLATFORM_ACCOUNT_ID = 'funding-platform';

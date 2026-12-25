@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { readBody, refuseUnauthorized, refusal, serverError, superAdminOf } from '@/lib/grants-route';
 import { GiveRefused, givePersonExtra, isGiveKind } from '@/lib/people-extra';
-import { ExtraKeyUsed } from '@/lib/limit-extras';
+import { endExtra, ExtraAlreadyRunning, ExtraKeyUsed } from '@/lib/limit-extras';
 
 export const runtime = 'nodejs';
 
@@ -21,11 +21,27 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (typeof amount !== 'string' || typeof endsAt !== 'string') return NextResponse.json({ error: 'amount and endsAt are required' }, { status: 400 });
   const { id } = await params;
   try {
-    const { held } = await givePersonExtra({ grantKey, personId: id, what, amount, endsAt }, admin);
-    return NextResponse.json({ ok: true, held }, { status: 201 });
+    await givePersonExtra({ grantKey, personId: id, what, amount, endsAt }, admin);
+    return NextResponse.json({ ok: true }, { status: 201 });
   } catch (error) {
     if (error instanceof GiveRefused) return NextResponse.json({ error: error.message }, { status: 400 });
-    if (error instanceof ExtraKeyUsed) return NextResponse.json({ error: error.message }, { status: 409 });
+    if (error instanceof ExtraKeyUsed || error instanceof ExtraAlreadyRunning) return NextResponse.json({ error: error.message }, { status: 409 });
     return refusal(error) ?? serverError('give the extra', error);
+  }
+}
+
+/** DELETE /api/admin/people/:id/extra { key } - "End it now": an extra on a counted limit stops counting at once (super admin). */
+export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const admin = await superAdminOf(request);
+  if (!admin) return refuseUnauthorized();
+  const body = await readBody(request);
+  if (!body || typeof body.key !== 'string' || !body.key) return NextResponse.json({ error: 'key is required' }, { status: 400 });
+  const { id } = await params;
+  try {
+    if (!(await endExtra(id, body.key))) return NextResponse.json({ error: 'That extra has already ended.' }, { status: 404 });
+    console.info(`[LimitExtra] Ended by ${admin.id} for ${id}`);
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    return serverError('end the extra', error);
   }
 }

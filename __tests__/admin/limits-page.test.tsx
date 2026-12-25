@@ -79,6 +79,15 @@ describe('Limits page', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/meter-settings', expect.objectContaining({ body: JSON.stringify({ speechCeilingSeconds: 5400 }) })));
   });
 
+  it('saving a box nobody changed writes nothing, so a rounded figure never moves the limit', async () => {
+    render(<LimitsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change Files: 1 GB' }));
+    const sheet = await screen.findByRole('dialog');
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/admin/workbench', expect.anything());
+  });
+
   it('sends someone who may not see it away', async () => {
     fetchMock.mockImplementation(() => Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: 'Unauthorized' }) }));
     render(<LimitsPage />);
