@@ -1,6 +1,6 @@
 import { NOT_AN_MCP_SERVER, testMcpConnection } from '@/lib/mcp/test-connection';
 import { keyHeaderFor, withoutHeader } from '@/lib/mcp/key-header';
-import { readsAsRefusal, refusedAtTheDoor } from '@/lib/mcp/refusal';
+import { refusedAtTheDoor, turnsCallerAway } from '@/lib/mcp/refusal';
 
 /**
  * What the Test found about the key or sign-in this App sends, not only about its address.
@@ -29,7 +29,7 @@ const DOWN = new Set([429, 502, 503, 504, 520, 521, 522, 523, 524]);
  */
 export function didNotAnswer(result: CheckedResult): boolean {
   if (result.success) return false;
-  if (result.status) return DOWN.has(result.status) && !readsAsRefusal(result.error ?? '') && !readsAsRefusal(result.errorBody ?? '');
+  if (result.status) return DOWN.has(result.status) && !turnsCallerAway(result.error ?? '') && !turnsCallerAway(result.errorBody ?? '');
   return result.error === 'Connection timed out after 10 seconds' || result.error === NOT_AN_MCP_SERVER.notReached;
 }
 

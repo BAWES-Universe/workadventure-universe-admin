@@ -123,3 +123,9 @@ it.each([502, 503, 504])('keeps the saved key when a %s says the caller was turn
   expect(db.updateMany).not.toHaveBeenCalled();
 });
 
+it.each(['Forbidden', 'Access denied', 'Token not valid', 'Not authorized'])('keeps the saved key when a busy answer says "%s"', async (words) => {
+  check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error: 'Initialize failed: HTTP 429', status: 429, errorBody: words });
+  expect((await call({ key: 'new' })).body).toMatchObject({ saved: false });
+  expect(db.updateMany).not.toHaveBeenCalled();
+});
+
