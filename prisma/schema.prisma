@@ -86,6 +86,7 @@ model User {
   notices          UserNotice[]
   pushDevices      PushDevice[]
   pushActivity     PushActivity?
+  pushSends        PushSend[]
   artifacts        Artifact[]        @relation("ArtifactOwner")
   computerResults  ComputerJobFile[] @relation("ComputerResultOwner")
   artifactAsks     ArtifactVersion[] @relation("ArtifactAsker")
@@ -219,6 +220,18 @@ model PushActivity {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("push_activity")
+}
+
+// When a notification that goes out at most once in a while ("A friend in your room") last reached someone (#863).
+model PushSend {
+  userId String   @map("user_id")
+  tag    String   @db.VarChar(255)
+  sentAt DateTime @map("sent_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, tag])
+  @@map("push_sends")
 }
 
 // A live artifact a bot made for a person (game #1422, Orbit #622): a mini app, a page, a Markdown document or an SVG

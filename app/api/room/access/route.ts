@@ -20,6 +20,7 @@ import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
 import { roleLabelsForViewer, type RoleLabel } from '@/lib/room-role-labels';
 import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
+import { friendCameIn, inBackground } from '@/lib/push-friends';
 
 export async function GET(request: NextRequest) {
   try {
@@ -605,6 +606,9 @@ export async function GET(request: NextRequest) {
       // else is answered as a guest, with no tags and no permissions of the account it names.
       const verifiedUserId = isAuthenticated && user ? user.id : null;
       const verifiedTags = verifiedUserId ? membershipTags : [];
+      // "A friend in your room", to the universe's owner (game #863). Never holds up entering. Somebody sent to pick
+      // a Woka or companion first is not in yet: the game asks again once they have.
+      if (verifiedUserId && isTexturesValid && isCompanionValid && !isBotIdentifier(finalUuid)) inBackground(friendCameIn(verifiedUserId, roomData.id));
       let permissions: bigint;
       try {
         permissions = await permissionsForWorld({

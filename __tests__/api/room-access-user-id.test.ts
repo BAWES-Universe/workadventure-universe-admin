@@ -31,7 +31,11 @@ jest.mock('@/lib/avatar-catalog-validator', () => ({
   resolveCompanionTexture: jest.fn().mockResolvedValue({ valid: true, texture: null }),
 }));
 
+jest.mock('@/lib/push-friends', () => ({ friendCameIn: jest.fn(async () => undefined), inBackground: jest.fn() }));
+
 import { prisma } from '@/lib/db';
+import { friendCameIn } from '@/lib/push-friends';
+import { currentOutfit } from '@/lib/user-outfits';
 import { authenticateRequest } from '@/lib/oidc';
 import { GET as roomAccess } from '@/app/api/room/access/route';
 
@@ -64,6 +68,17 @@ describe('GET /api/room/access, userId', () => {
     db.worldMember.findUnique.mockResolvedValue({ id: 'm', tags: [] });
     db.universeMember.findUnique.mockResolvedValue(null);
     db.role.findUnique.mockResolvedValue({ key: 'everyone', permissions: BigInt(512) });
+  });
+
+  it('tells "a friend in your room" only once the person is really in', async () => {
+    (authenticateRequest as jest.Mock).mockResolvedValue({ isAuthenticated: true, identifier: PERSON.uuid, email: PERSON.email });
+    // No Woka picked yet: the game is asked to show the picker.
+    expect((await enter(true)).isCharacterTexturesValid).toBe(false);
+    expect(friendCameIn).not.toHaveBeenCalled();
+
+    (currentOutfit as jest.Mock).mockResolvedValueOnce({ textureIds: ['woka-1'] });
+    expect((await enter(true)).isCharacterTexturesValid).toBe(true);
+    expect(friendCameIn).toHaveBeenCalledWith('u-sara', 'r');
   });
 
   it("sends the account's own id, which is neither its uuid nor its email", async () => {
