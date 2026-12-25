@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { Cpu, ExternalLink, Search } from 'lucide-react';
+import { ChevronRight, Cpu, ExternalLink, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PickCard, PickChip, Radio } from '@/components/ui/choice';
@@ -11,10 +11,9 @@ import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, StatLine } from '../../components/ds';
 import styles from '../../components/ds/ds.module.css';
 import { dollars } from '@/lib/costs-words';
-import { GITHUB_APP_KEY, askedLine, byRouteLine, costLine, costTotalLabel, costTotalNote, dayWords, findWords, githubAppWords, runsOnWords, sheetLine, signInWords, usesLine } from '@/lib/app-demand-words';
+import { GITHUB_APP_KEY, askedLine, byRouteLine, costLine, costTotalLabel, costTotalNote, dayWords, findWords, githubAppWords, runsOnWords, sheetLine, signInWords, connectWords, usesLine } from '@/lib/app-demand-words';
 import type { AppRow, DemandReport } from '@/lib/app-demand';
 import type { AppRouteName } from '@/lib/app-routes';
-import { OwnSignInFields, useOwnSignIn } from './own-sign-in';
 
 const RANGES = [7, 30, 90];
 
@@ -237,8 +236,6 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const split = byRouteLine(app);
-  const signIn = useOwnSignIn(app.key);
-  const ownName = signIn.view?.name ?? app.name;
   const shown = error ?? note;
   const universeOff = !app.own.ready && app.route !== 'universe';
   // GitHub once Universe's own GitHub App is made: words only, the choice itself works as it always did
@@ -262,19 +259,6 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
     setError(null);
     onNote(null);
     try {
-      // The sign-in first: its address is checked, and nothing else moves when it is refused
-      if (signIn.changed) {
-        const said = await signIn.save();
-        if (said) {
-          setError(said);
-          return;
-        }
-        if (route === app.route) {
-          await onSaved();
-          onClose();
-          return;
-        }
-      }
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/admin/app-routes/${encodeURIComponent(app.key)}`, {
         method: 'PUT',
@@ -328,9 +312,9 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
             {githubAppWords.runsOnOnly}
           </p>
         )}
-        {signIn.view && signIn.own && (
+        {app.ownSignIn && (
           <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-sign-in-runs-on-note">
-            {signInWords.runsOnOnly(ownName)}
+            {signInWords.runsOnOnly(app.name)}
           </p>
         )}
         <PickCard role="radio" tabIndex={route === 'composio' ? 0 : -1} picked={route === 'composio'} indicator={<Radio checked={route === 'composio'} />} title="Composio" onClick={() => setRoute('composio')} data-testid="apps-route-composio" />
@@ -347,13 +331,18 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
         />
       </div>
 
-      <OwnSignInFields choice={signIn} />
+      {app.signsIn && (
+        <Link href={`/admin/ai-providers/apps/${encodeURIComponent(app.key)}`} className="flex min-h-11 items-center justify-between gap-3 rounded-2xl border bg-card p-3 text-sm font-semibold" data-testid="apps-connect-link">
+          {connectWords.open}
+          <ChevronRight size={18} aria-hidden="true" className="shrink-0 rtl:rotate-180" />
+        </Link>
+      )}
 
       <p className="rounded-2xl border bg-card p-3 text-sm leading-relaxed text-muted-foreground" data-testid="apps-sheet-note">
-        {signIn.view && signIn.own ? (
-          signInWords.note(ownName)
-        ) : signIn.view?.on ? (
-          signInWords.backNote(ownName)
+        {app.ownSignIn ? (
+          signInWords.note(app.name)
+        ) : app.ownSignIn === false ? (
+          signInWords.backNote(app.name)
         ) : (
           <>
             People see no change: same name, same price, same credit. New runs go to the one you pick, so what people pay stays with us.
@@ -371,8 +360,8 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
         <Button variant="outline" className="h-11" onClick={onClose} disabled={saving}>
           Cancel
         </Button>
-        <Button className="h-11" onClick={save} disabled={saving || (route === app.route && !signIn.changed) || signIn.incomplete} data-testid="apps-route-save">
-          {signIn.insecure ? signInWords.saveAnyway : 'Save'}
+        <Button className="h-11" onClick={save} disabled={saving || route === app.route} data-testid="apps-route-save">
+          Save
         </Button>
       </div>
     </div>

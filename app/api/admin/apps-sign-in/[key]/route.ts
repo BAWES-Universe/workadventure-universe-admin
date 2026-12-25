@@ -2,8 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { readOwnSignIn, saveOwnSignIn } from '@/lib/app-own-sign-in';
+import { saveOwnSignIn } from '@/lib/app-own-sign-in';
+import { checkConnectAddress, readConnectPage } from '@/lib/app-connect-page';
 import { isAppKey } from '@/lib/provider-apps/key';
+import { listBricks } from '@/lib/brick-default';
+import { getPlayOrigin } from '@/lib/origin-policy';
 
 export const runtime = 'nodejs';
 
@@ -19,10 +22,11 @@ const bodySchema = z
 
 type Params = { params: Promise<{ key: string }> };
 
-const superAdmin = async (request: NextRequest): Promise<boolean> => {
+const superAdminOf = async (request: NextRequest): Promise<{ id: string } | null> => {
   const user = await getSessionUser(request);
-  return !!user && isSuperAdmin(user.email);
+  return user && isSuperAdmin(user.email) ? { id: user.id } : null;
 };
+const superAdmin = async (request: NextRequest): Promise<boolean> => !!(await superAdminOf(request));
 const refusal = () => NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
 const notFound = () => NextResponse.json({ error: 'Not found' }, { status: 404 });
 const failed = (doing: string, error: unknown) => {
@@ -31,13 +35,17 @@ const failed = (doing: string, error: unknown) => {
   return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
 };
 
-/** GET /api/admin/apps-sign-in/:key - what new sign-ins of an App use. Never the client or its secret. Super admins only. */
+/** GET /api/admin/apps-sign-in/:key - the page of how one App's accounts connect. Never the client or its secret. Super admins only. */
 export async function GET(request: NextRequest, { params }: Params) {
-  if (!(await superAdmin(request))) return refusal();
+  const admin = await superAdminOf(request);
+  if (!admin) return refusal();
   const { key } = await params;
   try {
-    const view = isAppKey(key) ? await readOwnSignIn(key) : null;
-    return view ? NextResponse.json(view) : notFound();
+    const view = isAppKey(key) ? await readConnectPage(key) : null;
+    if (!view) return notFound();
+    // Their own Brick can help with an App that wants Universe registered first: it opens in the game with the request ready to send
+    const brick = (await listBricks(admin.id))[0];
+    return NextResponse.json({ ...view, brick: brick ? { name: brick.name, startUrl: `${getPlayOrigin()}/#connectHelp=${encodeURIComponent(key)}` } : null });
   } catch (error) {
     return failed('read how an App signs in', error);
   }
@@ -58,9 +66,26 @@ export async function PUT(request: NextRequest, { params }: Params) {
     const outcome = await saveOwnSignIn({ key, ...parsed.data });
     if (outcome.status === 'unknown_app') return notFound();
     if (outcome.status === 'insecure') return NextResponse.json({ code: 'insecure' }, { status: 409 });
+    if (outcome.status === 'register') return NextResponse.json({ code: 'register', developerUrl: outcome.developerUrl, message: outcome.message }, { status: 422 });
     if (outcome.status === 'refused') return NextResponse.json({ message: outcome.message }, { status: 422 });
     return NextResponse.json(outcome.view);
   } catch (error) {
     return failed('save how an App signs in', error);
+  }
+}
+
+const checkSchema = z.object({ address: z.string().trim().min(1).max(2000) }).strict();
+
+/** POST /api/admin/apps-sign-in/:key { address } - checks a website or MCP link for the App. Saves and registers nothing. Super admins only. */
+export async function POST(request: NextRequest, { params }: Params) {
+  if (!(await superAdmin(request))) return refusal();
+  const { key } = await params;
+  const parsed = checkSchema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
+  try {
+    const result = isAppKey(key) ? await checkConnectAddress(key, parsed.data.address) : null;
+    return result ? NextResponse.json(result) : notFound();
+  } catch (error) {
+    return failed('check an App’s address', error);
   }
 }

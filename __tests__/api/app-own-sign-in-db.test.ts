@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server';
 
 const mockUser: { current: { id: string; email?: string | null; isGuest?: boolean } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
-jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
+jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test', superAdminEmails: () => ['boss@example.test'] }));
 const mockApp = jest.fn();
 jest.mock('@/lib/mcp/outbound-guard', () => ({ ...jest.requireActual('@/lib/mcp/outbound-guard'), pinnedFetch: (...args: unknown[]) => mockApp(...args) }));
 
@@ -16,13 +16,14 @@ import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { forgetOverrides } from '@/lib/app-adapter/settings';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { GET as readSignIn, PUT as saveSignIn } from '@/app/api/admin/apps-sign-in/[key]/route';
+import { GET as readSignIn, PUT as saveSignIn, POST as checkAddress } from '@/app/api/admin/apps-sign-in/[key]/route';
 import { GET as findApps } from '@/app/api/admin/apps-find/route';
 import { POST as connectReadyMadeApp } from '@/app/api/me/apps/ready-made/route';
 import { GET as appPage } from '@/app/api/me/apps/directory/[key]/route';
 import { GET as catalog } from '@/app/api/me/apps/catalog/route';
 import { offerableForBrick } from '@/lib/app-offerable';
 import { demandReport } from '@/lib/app-demand';
+import { tellCodesEnded } from '@/lib/app-codes-ended';
 import { checkAppUse, createConnection, grantToBrick, listConnections } from '@/lib/app-connections';
 import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
 import { pauseCapability, resumeCapability } from '@/lib/capability-pause';
@@ -138,6 +139,39 @@ run('an App with its own sign-in, in a real database', () => {
     expect(await entry()).toBeNull();
   });
 
+  it('gives the App’s page how many have it, what the ready-made way does, and what to hand an App that wants registering', async () => {
+    setAdapterForTests(adapter());
+    await prisma.appAction.create({ data: { toolkit: KEY, slug: `create_${tag}`, title: 'Create', heading: 'makesNew', source: 'name', position: 0 } });
+    await turnOn();
+    const id = (await connect()).body.id!;
+    await signedIn(id);
+    asBoss();
+    const view = await (await readSignIn(request(`/api/admin/apps-sign-in/${KEY}`), params({ key: KEY }))).json();
+    expect(view).toEqual(expect.objectContaining({ on: true, address: ADDRESS, connected: 1, uses: 0, actions: 'changes', brick: null }));
+    expect(view.register).toEqual({ name: 'Universe', logo: 'https://orbit.example.test/assets/icon-512x512.png', returnAddress: expect.stringMatching(/^https:\/\//) });
+    expect(JSON.stringify(view)).not.toContain('registered-client');
+    await prisma.appAction.deleteMany({ where: { toolkit: KEY } });
+  });
+
+  it('checks a link without registering or saving anything', async () => {
+    const check = async (address: string) => {
+      asBoss();
+      const response = await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address } }), params({ key: KEY }));
+      return response.json();
+    };
+    expect(await check(ADDRESS)).toEqual({ status: 'works', serverUrl: ADDRESS, checkedAt: expect.any(String) });
+    expect(mockApp.mock.calls.map(([url]) => url).filter((url: string) => url.endsWith('/register'))).toEqual([]);
+    appAnswers({ register: false });
+    expect(await check(ADDRESS)).toEqual({ status: 'register', serverUrl: ADDRESS, developerUrl: null, checkedAt: expect.any(String) });
+    mockApp.mockImplementation(async () => new Response('', { status: 404 }));
+    expect(await check(ADDRESS)).toEqual({ status: 'none', reason: 'no_sign_in' });
+    expect(await check('https://10.0.0.1/mcp')).toEqual({ status: 'none', reason: 'not_public' });
+    expect(await entry()).toBeNull();
+
+    asSara();
+    expect((await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address: ADDRESS } }), params({ key: KEY }))).status).toBe(403);
+  });
+
   it('finds an App nobody has used, and keeps it on the page once it signs in on its own', async () => {
     setAdapterForTests(adapter());
     asBoss();
@@ -150,7 +184,9 @@ run('an App with its own sign-in, in a real database', () => {
 
   it('checks the address, registers once, and never answers with the client', async () => {
     const saved = await turnOn();
-    expect(saved).toEqual({ status: 200, body: { available: true, name: `Attio ${tag}`, on: true, address: ADDRESS, hasClient: true } });
+    expect(saved.status).toBe(200);
+    expect(saved.body).toEqual(expect.objectContaining({ available: true, name: `Attio ${tag}`, on: true, address: ADDRESS, hasClient: true }));
+    expect(JSON.stringify(saved.body)).not.toContain('registered-client');
     const made = await entry();
     expect(made).toMatchObject({ ownSignIn: true, enabled: true, authType: 'oauth', serverUrl: ADDRESS });
     expect(JSON.parse(decryptApiKey(made!.authConfig!))).toMatchObject({ clientId: 'registered-client', tokenUrl: `https://auth.${tag}.example/token` });
@@ -171,16 +207,44 @@ run('an App with its own sign-in, in a real database', () => {
     expect((await page()).ownSignIn).toEqual({ host: `mcp.${tag}.example`, secure: false });
   });
 
-  it('asks for a Client ID when the app registers nobody, and takes the one given', async () => {
+  it('asks to register first when the app registers nobody, and takes the Client ID brought back', async () => {
     appAnswers({ register: false });
     const refused = await turnOn();
-    expect(refused.status).toBe(422);
-    expect(refused.body.message).toContain('needs a Client ID');
+    expect(refused).toEqual({ status: 422, body: { code: 'register', developerUrl: null, message: `Attio ${tag} wants Universe to register first.` } });
     expect(await entry()).toBeNull();
     const saved = await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'very-secret' });
     expect(saved.status).toBe(200);
     expect(JSON.stringify(saved.body)).not.toContain('very-secret');
     expect(JSON.parse(decryptApiKey((await entry())!.authConfig!))).toMatchObject({ clientId: 'mine', clientSecret: 'very-secret' });
+  });
+
+  it('tells the super admins once when the App stops accepting codes typed in, and asks for new ones on its page', async () => {
+    appAnswers({ register: false });
+    await save({ on: true, serverUrl: ADDRESS, clientId: `mine-${tag}`, clientSecret: 'very-secret' });
+    const told = () => prisma.userNotice.findMany({ where: { userId: boss, kind: 'app-codes-ended' } });
+    const read = async () => {
+      asBoss();
+      return (await readSignIn(request(`/api/admin/apps-sign-in/${KEY}`), params({ key: KEY }))).json();
+    };
+    await tellCodesEnded('some-other-client');
+    expect(await told()).toEqual([]);
+    expect((await read()).codesEnded).toBeNull();
+
+    await tellCodesEnded(`mine-${tag}`);
+    await tellCodesEnded(`mine-${tag}`);
+    expect(await told()).toEqual([expect.objectContaining({ title: `Attio ${tag} stopped accepting Universe’s codes`, href: `/admin/ai-providers/apps/${KEY}` })]);
+    expect((await read()).codesEnded).toEqual({ developerUrl: null });
+
+    // New codes: what was said about the old ones is over
+    await save({ on: true, serverUrl: ADDRESS, clientId: `new-${tag}`, clientSecret: 'another' });
+    expect(await told()).toEqual([]);
+    expect((await read()).codesEnded).toBeNull();
+  });
+
+  it('says nothing about codes Orbit registered itself', async () => {
+    await turnOn();
+    await tellCodesEnded('registered-client');
+    expect(await prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } })).toBe(0);
   });
 
   it('refuses a private address and an address with no sign-in, and saves nothing', async () => {

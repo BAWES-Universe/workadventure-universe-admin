@@ -9,6 +9,8 @@ import { findSignIn, registerClient, type DiscoveryFetch } from '@/lib/mcp/oauth
 import { startOAuth } from '@/lib/mcp/oauth-start';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
+import { forgetCodesEnded } from '@/lib/app-codes-ended';
+import { canSignInItsOwnWay } from '@/lib/app-own-sign-in-read';
 import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/resolve';
 
 /**
@@ -20,10 +22,7 @@ import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/
  * - a person reaches it from the App's own page, never as a second App under "Connect another".
  */
 
-/** GitHub signs in through Universe's own GitHub App, which has its own panel. */
-const NOT_OFFERED = new Set(['github']);
-
-const offered = (app: ResolvedApp | null): app is ResolvedApp => !!app && !NOT_OFFERED.has(app.key) && app.baseConnect !== 'none';
+const offered = (app: ResolvedApp | null): app is ResolvedApp => !!app && canSignInItsOwnWay(app);
 
 export interface OwnSignInView {
   /** False for an App that needs no sign-in, and for GitHub. */
@@ -59,6 +58,8 @@ export type SaveOutcome =
   | { status: 'unknown_app' }
   /** Not https: nothing is saved until the super admin chooses. */
   | { status: 'insecure' }
+  /** The App wants Universe registered there first: a super admin does that once and brings back its Client ID. */
+  | { status: 'register'; developerUrl: string | null; message: string }
   | { status: 'refused'; message: string };
 
 const isSecure = (address: string): boolean => new URL(address).protocol === 'https:';
@@ -115,7 +116,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     if (!callbackUrl || validateOAuthCallbackUrl(callbackUrl)) return refused('Orbit’s own address isn’t set up for sign-ins, so nothing can be connected yet.');
     client = await registerClient(serverUrl, found, callbackUrl, fetcher);
   }
-  if (!client) return refused(`${app.name} needs a Client ID. Add it under Advanced.`);
+  if (!client) return { status: 'register', developerUrl: found.documentationUrl, message: `${app.name} wants Universe to register first.` };
 
   const scopes = found.scopesSupported ?? [];
   const authConfig = JSON.stringify({
@@ -126,6 +127,8 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     scopes: scopes.join(' '),
     scopesSupported: found.scopesSupported,
     ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
+    // Typed in by a super admin: told when the App stops accepting it, with where new ones are made (lib/app-codes-ended.ts)
+    ...(clientId ? { byHand: true, developerUrl: found.documentationUrl } : {}),
   });
   const setup = createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig });
   if (!setup.success) return refused(`The sign-in ${app.name} described can’t be used. Check the address.`);
@@ -136,6 +139,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     create: { ...data, key: input.key, blurb: (app.blurb || app.name).slice(0, 200) },
     update: data,
   });
+  if (clientId) await forgetCodesEnded(input.key);
   return saved();
 }
 
