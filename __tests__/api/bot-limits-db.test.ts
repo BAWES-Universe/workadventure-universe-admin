@@ -6,7 +6,7 @@
 jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), captureException: jest.fn(), addBreadcrumb: jest.fn() }));
 
 import { prisma } from '@/lib/db';
-import { getServerLimits } from '@/lib/bot-limits';
+import { getServerLimits, saveServerLimits } from '@/lib/bot-limits';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -37,6 +37,24 @@ run('the saved limits read inside a transaction', () => {
       expect(after).toEqual([{ one: 1 }]);
     } finally {
       quiet.mockRestore();
+    }
+  });
+
+  it('keeps the steps one check may take when an older Orbit saves the limits without them', async () => {
+    const keys = { key: { in: ['bot-limits', 'bot-limits.check-rounds'] } };
+    const before = await prisma.appSetting.findMany({ where: keys });
+    try {
+      await saveServerLimits({ bricks: { checkRounds: 20 } }, 'admin');
+      // What an Orbit that does not know the value writes back
+      const row = await prisma.appSetting.findUniqueOrThrow({ where: { key: 'bot-limits' } });
+      const value = row.value as { bricks: Record<string, number> };
+      delete value.bricks.checkRounds;
+      await prisma.appSetting.update({ where: { key: 'bot-limits' }, data: { value } });
+      expect((await getServerLimits()).bricks.checkRounds).toBe(20);
+      expect((await saveServerLimits({ bricks: { undoDays: 8 } }, 'admin')).bricks.checkRounds).toBe(20);
+    } finally {
+      await prisma.appSetting.deleteMany({ where: keys });
+      for (const row of before) await prisma.appSetting.create({ data: { key: row.key, value: row.value as object, updatedById: row.updatedById } });
     }
   });
 

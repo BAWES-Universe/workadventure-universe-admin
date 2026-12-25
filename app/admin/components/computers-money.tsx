@@ -1,13 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { LoadError, LoadingRows } from './ds';
 import type { ComputerMoney } from '@/lib/computer-money';
 
 /**
  * "Computers and money", read only (design v5.1, stage 1). It shows; it saves nothing, reserves nothing and starts nothing. Where the
- * server does not have it switched on, the route answers 404 and this renders nothing, so the Limits page is exactly as it was.
+ * server answers that there is nothing for this person (403 or 404), this renders nothing.
  */
 
 export const money = (micros: number): string => `$${(micros / 1_000_000).toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -100,30 +100,37 @@ const isView = (body: unknown): body is ComputerMoney => {
   return typeof view.checkedAt === 'string' && !!view.budget && !!view.work && !!view.jobs && !!view.settings && !!view.crossCheck && !!view.month;
 };
 
-export function ComputersAndMoney() {
+/** `saves` changes when a limit is saved on the page, so what is shown here is read again. */
+export function ComputersAndMoney({ saves = 0 }: { saves?: number } = {}) {
   const [view, setView] = useState<ComputerMoney | null>(null);
   const [state, setState] = useState<'loading' | 'off' | 'failed' | 'ready'>('loading');
 
+  // Only the newest read is shown: one that began before a save may answer after the one that followed it
+  const reads = useRef(0);
+
   const load = useCallback(async () => {
+    const read = ++reads.current;
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch('/api/admin/computer-money', { cache: 'no-store' });
-      // Not switched on here: nothing is shown and nothing about the page changes
+      if (read !== reads.current) return;
+      // Nothing for this person: nothing is shown and nothing about the page changes
       if (response.status === 404 || response.status === 403) return setState('off');
       if (!response.ok) throw new Error('load');
       const body: unknown = await response.json();
+      if (read !== reads.current) return;
       // An answer that is not this view's shape (another service answering the address) is not shown: the page stays as it was
       if (!isView(body)) return setState('off');
       setView(body);
       setState('ready');
     } catch {
-      setState('failed');
+      if (read === reads.current) setState('failed');
     }
   }, []);
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, saves]);
 
   if (state === 'off') return null;
   if (state === 'loading') return <LoadingRows label="computers and money" rows={3} />;
@@ -306,13 +313,13 @@ export function ComputersAndMoney() {
         label="Monthly computer budget"
         testId="money-budget-setting"
         value={settings.budgetMicros === null ? 'Not set' : money(settings.budgetMicros)}
-        hint="In force now. Read only in this step: it is still changed by an admin outside this page until the saving step is reviewed."
+        hint="In force now. Change it under “Computers, shared limits” below."
       />
       <Value
         label="Jobs running at once"
         testId="money-slots"
         value={`${settings.atOnceMember ?? '—'} per member · ${settings.atOnceAll ?? '—'} everyone`}
-        hint="Shown, not changed here."
+        hint="Change them under “Computers, shared limits” below."
       />
       <Value label="Safety reserve and disk price" testId="money-reserve" value={`${settings.reserveMicros === null ? '—' : money(settings.reserveMicros)} reserve`} hint={settings.storageMicrosPerGbMonth === null ? 'Disk price not set.' : `Kept disks cost ${money(settings.storageMicrosPerGbMonth)} per GB a month.`} />
 

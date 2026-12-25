@@ -5,8 +5,10 @@ import { servedVoiceLimits } from '@/lib/voice-limits';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { textReserve, voiceReplies } from '@/lib/voice-limit-values';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
-import { checkSpeechCap } from '@/lib/speech-cap';
+import { checkSpeechCap, type SpeechStop } from '@/lib/speech-cap';
+import { recordLimitStop } from '@/lib/limit-stops';
 import { lockSpeech, speechReserved, SPEECH_LOCK } from '@/lib/speech-reserved';
+import { extraFor as givenExtraFor } from '@/lib/limit-extras';
 
 /**
  * Voice replies inside the Universe AI allowance (game #1669), decided by Khalid 29 Oct 2026: a spoken reply comes out of the
@@ -39,8 +41,8 @@ type Served = Awaited<ReturnType<typeof servedVoiceLimits>>;
  * and never more than what is left of the window once the replies kept for text are put aside, so replies they typed count too.
  * `null` when extra usage with no limit is running: nothing stops them, so there is no number.
  */
-function repliesLeft(served: Served, guest: boolean, spoken: number, used: number, extra: RunningExtra | null): number | null {
-  const { byVoice, byText } = places(served, guest, spoken, used, extra);
+function repliesLeft(served: Served, guest: boolean, spoken: number, used: number, extra: RunningExtra | null, more: number): number | null {
+  const { byVoice, byText } = places(served, guest, spoken, used, extra, more);
   const left = Math.min(byVoice, byText);
   return Number.isFinite(left) ? Math.max(0, Math.floor(left)) : null;
 }
@@ -49,14 +51,15 @@ function repliesLeft(served: Served, guest: boolean, spoken: number, used: numbe
  * The places the voice limits leave (`byVoice`), and the places the window leaves once the replies kept for text are put aside (`byText`).
  * Extra usage a super admin gave (game #1999) is applied the way the text limit applies it (lib/reply-limits.ts): a multiple of the
  * usual window, the replies kept for text and the voice replies with it, or no limit at all (both Infinity). A guest never has it.
+ * `more` is the extra replies given on the People page, added to the window as the text limit adds them.
  */
-function places(served: Served, guest: boolean, spoken: number, used: number, extra: RunningExtra | null): { byVoice: number; byText: number } {
+function places(served: Served, guest: boolean, spoken: number, used: number, extra: RunningExtra | null, more: number): { byVoice: number; byText: number } {
   const window = guest ? served.window.guest : served.window.signedIn;
   if (!guest && extra?.noLimit) return { byVoice: Infinity, byText: Infinity };
   const times = guest ? 1 : (extra?.multiplier ?? 1);
   // The replies kept for text, and the voice replies, are worked out from the window the person really has, after its multiple, the way the
   // text limit does (lib/reply-limits.ts): scaling the usual window's own figures would leave a one-reply window with a 2x grant no place at all
-  const total = window.replies * times;
+  const total = window.replies * times + (guest ? 0 : more);
   return { byVoice: voiceReplies(total, served.limits, guest) - spoken, byText: total - used - textReserve(total, served.limits.textReserveShare) };
 }
 
@@ -74,6 +77,9 @@ async function servedFor(served: Served, person: { personId: string | null }, no
 
 /** The extra usage running for a signed-in person now, if any; a guest has none. */
 const extraFor = (person: { personId: string | null }, now: Date) => (person.personId ? runningExtra(person.personId, now) : Promise.resolve(null));
+
+/** The extra replies given to a signed-in person that are running now. */
+const moreFor = (person: { personId: string | null }, now: Date) => (person.personId ? givenExtraFor(person.personId, 'replies', now) : Promise.resolve(0));
 
 /** An allowed answer; no `left` when there is no limit to count down from. */
 const withLeft = (left: number | null, resetsAt: string): VoiceAllowance => (left === null ? { allowed: true, resetsAt } : { allowed: true, left, resetsAt });
@@ -112,14 +118,20 @@ export async function checkVoiceAllowance(
     // Nobody to count, but the month's speech for everyone together still has its stop (lib/speech-cap.ts), and the reply holds its seconds
     // like any other (under `anon:<bot>`, so asking again for the same reply is the same reply, and releasing it frees them)
     const replySeconds = (await servedVoiceLimits()).limits.replySeconds;
-    return prisma.$transaction(async (tx): Promise<VoiceAllowance> => {
+    let capped = null as SpeechStop | null;
+    const answer = await prisma.$transaction(async (tx): Promise<VoiceAllowance> => {
       await lockSpeech(tx);
       if (await tx.voiceReplyUse.findUnique({ where: { botId_turnId: { botId, turnId } }, select: { id: true } })) return { allowed: true };
       const stop = await checkSpeechCap({ personId: null, seconds: replySeconds, inFlight: await speechReserved(tx, { personKey: null, replySeconds, now }) }, now, tx);
-      if (stop) return { allowed: false, resetsAt: stop.resetsAt };
+      if (stop) {
+        capped = stop;
+        return { allowed: false, resetsAt: stop.resetsAt };
+      }
       await tx.voiceReplyUse.create({ data: { botId, turnId, personKey: `anon:${botId}`, seconds: replySeconds, createdAt: now } });
       return { allowed: true };
     }, SPEECH_LOCK);
+    if (capped) await recordLimitStop({ product: 'speech', personId: null, botId, reason: capped.stopped }, now);
+    return answer;
   }
 
   const person = await resolveUsagePerson(userId, input.isGuest);
@@ -127,7 +139,7 @@ export async function checkVoiceAllowance(
   // The same words the Universe AI reply window is kept under (lib/reply-limits.ts), so a spoken reply is in the same window
   const personKey = person.personId ? `person:${person.personId}` : `guest:${userId}`;
 
-  const [usual, extra] = await Promise.all([servedVoiceLimits(), extraFor(person, now)]);
+  const [usual, extra, more] = await Promise.all([servedVoiceLimits(), extraFor(person, now), moreFor(person, now)]);
   const served = await servedFor(usual, person, now);
   const { window } = served;
   const since = await windowStart(`ua:${personKey}`, window.hours, now);
@@ -135,18 +147,19 @@ export async function checkVoiceAllowance(
 
   // One person's replies are settled one at a time (a lock held to the end of the transaction), so two replies asked for at once
   // can't both take the last place, nothing is written for a reply that is turned down, and nothing has to be taken back
-  return prisma.$transaction(async (tx): Promise<VoiceAllowance> => {
+  let capped = null as SpeechStop | null;
+  const answer = await prisma.$transaction(async (tx): Promise<VoiceAllowance> => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${personKey}))`;
     const already = await tx.voiceReplyUse.findUnique({ where: { botId_turnId: { botId, turnId } }, select: { id: true } });
     const spoken = await tx.voiceReplyUse.count({ where: { personKey, createdAt: { gte: since } } });
     const used = await usedReplies(tx, person, userId, since);
     // A reply asked for again was counted already, so what is left now is what is left
-    if (already) return withLeft(repliesLeft(served, guest, spoken, used, extra), resetsAt);
+    if (already) return withLeft(repliesLeft(served, guest, spoken, used, extra, more), resetsAt);
     // A place is only for a reply when the replies kept for text stay kept: typed replies take places from the same window. The text of
     // this reply is counted as ever, and the bot server may have sent it before this is asked or not yet, so it is not counted twice:
     // `used` may already hold it, which is why the window only has to leave 0 places, not 1, and why what is left after this reply
     // is taken from `used` as it stands
-    const { byVoice, byText } = places(served, guest, spoken, used, extra);
+    const { byVoice, byText } = places(served, guest, spoken, used, extra, more);
     if (byVoice < 1 || byText < 0) return { allowed: false, resetsAt };
     // The month's spending stop on the speech Universe AI pays for, asked with the longest a reply may be, before it is spoken (lib/speech-cap.ts).
     // Under the lock every speech reservation is made under, with what notes and replies already admitted hold and the books do not show yet,
@@ -154,11 +167,17 @@ export async function checkVoiceAllowance(
     await lockSpeech(tx);
     const inFlight = await speechReserved(tx, { personKey, replySeconds: served.limits.replySeconds, now });
     const stop = await checkSpeechCap({ personId: person.personId, seconds: served.limits.replySeconds, inFlight }, now, tx);
-    if (stop) return { allowed: false, resetsAt: stop.resetsAt };
+    if (stop) {
+      capped = stop;
+      return { allowed: false, resetsAt: stop.resetsAt };
+    }
     await tx.voiceReplyUse.create({ data: { botId, turnId, personKey, seconds: served.limits.replySeconds, createdAt: now } });
     const left = Math.min(byVoice - 1, byText);
     return withLeft(Number.isFinite(left) ? Math.max(0, Math.floor(left)) : null, resetsAt);
   }, SPEECH_LOCK);
+  // Written once the speech lock is let go
+  if (capped) await recordLimitStop({ product: 'speech', personId: person.personId, botId, reason: capped.stopped }, now);
+  return answer;
 }
 
 /**
@@ -175,18 +194,18 @@ export async function voiceRepliesLeft(botId: string, input: { userId?: unknown;
   const person = await resolveUsagePerson(userId, input.isGuest);
   const guest = !person.personId;
   const personKey = person.personId ? `person:${person.personId}` : `guest:${userId}`;
-  const [usual, extra] = await Promise.all([servedVoiceLimits(), extraFor(person, now)]);
+  const [usual, extra, more] = await Promise.all([servedVoiceLimits(), extraFor(person, now), moreFor(person, now)]);
   const served = await servedFor(usual, person, now);
   const { window } = served;
 
   const row = await prisma.replyWindow.findUnique({ where: { key: `ua:${personKey}` }, select: { startedAt: true } });
   const endsAt = row ? new Date(row.startedAt.getTime() + window.hours * HOUR) : null;
-  if (!row || !endsAt || endsAt <= now) return withUnlimited({ left: repliesLeft(served, guest, 0, 0, extra), resetsAt: null });
+  if (!row || !endsAt || endsAt <= now) return withUnlimited({ left: repliesLeft(served, guest, 0, 0, extra, more), resetsAt: null });
   const [spoken, used] = await Promise.all([
     prisma.voiceReplyUse.count({ where: { personKey, createdAt: { gte: row.startedAt } } }),
     usedReplies(prisma, person, userId, row.startedAt),
   ]);
-  return withUnlimited({ left: repliesLeft(served, guest, spoken, used, extra), resetsAt: endsAt.toISOString() });
+  return withUnlimited({ left: repliesLeft(served, guest, spoken, used, extra, more), resetsAt: endsAt.toISOString() });
 }
 
 /** A person with no limit has no number, and says so: null alone also means "nobody the bot could name". */

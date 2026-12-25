@@ -1482,6 +1482,45 @@ run('the bounded Instant executor, in a real database', () => {
         await prisma.user.deleteMany({ where: { id: { in: people } } });
       });
 
+      it('a charge that reaches the books after the day is over takes nothing, however late the asker was', async () => {
+        await setLimits();
+        const { createInstantFunds } = await import('@/lib/funding/instant-funds');
+        const books = createInstantFunds();
+        setInstantFunds(books);
+        const p = fakeProvider();
+        liveTools(p);
+        setAdapterForTests(p.adapter);
+        await setBudget(1_000_000_000_000);
+        const { person, bot } = await newOwner('dalal-late');
+        const { availableCredit } = await import('@/lib/credit-spend');
+        await listFor(bot);
+        const before = (await availableCredit(person, 'instant_apps')).availableMicros;
+        // The asker stops between its own look at the age and the ask: by the time the books decide, the day is over
+        let stall: jest.SpyInstance | undefined;
+        const asked: number[] = [];
+        const late: InstantFunds = {
+          ...books,
+          settle: async (input) => {
+            asked.push(input.chargeMicros);
+            stall = jest.spyOn(Date, 'now').mockReturnValue(input.notAfter!.getTime());
+            try {
+              return await books.settle(input);
+            } finally {
+              stall.mockRestore();
+            }
+          },
+        };
+        const out = await runInstant({ botId: bot, personId: person, tool: 'EXA_SEARCH', arguments: { query: 'weather' }, callId: callId() }, { adapter: p.adapter, funds: late });
+        // The caller is told it is settled at nothing, never that the charge is still to come
+        expect(out).toMatchObject({ status: 'done', chargedMicros: 0, pending: false });
+        expect(asked[0]).toBeGreaterThan(0);
+        const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: person } });
+        expect(row).toMatchObject({ customerState: 'released', customerMicros: BigInt(0), detail: { old: true } });
+        expect((await availableCredit(person, 'instant_apps')).availableMicros).toBe(before);
+        const { forgetToolSchemas } = await import('@/lib/instant/tools');
+        forgetToolSchemas();
+      });
+
       it('with the month’s budget gone: no research tools, "not given" said once, a run refused as not given (no carry-on), and nothing ready to use', async () => {
         await setLimits();
         const { createInstantFunds } = await import('@/lib/funding/instant-funds');
@@ -3746,6 +3785,154 @@ run('the bounded Instant executor, in a real database', () => {
       const afterGood = p.instant.tool.mock.calls.length;
       await sweepInstant({ funds: f.funds, adapter: p.adapter });
       expect(p.instant.tool.mock.calls.length).toBe(afterGood);
+    });
+  });
+
+  describe('a run the clean-up only reaches a day later is never charged, and is not one of today’s failures', () => {
+    const DAY = 24 * 60 * MIN;
+    const started = (days: number) => new Date(Date.now() - days * DAY);
+    const age = (id: string, at: Date) => prisma.instantRun.update({ where: { id }, data: { sentAt: at, createdAt: at } });
+    const eventOf = (runId: string) => prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${runId}` } });
+
+    it('a run that worked, with its hold still open, gets the whole hold back; what the provider is owed stays on our books', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      f.state.settleOk = false;
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      expect(row).toMatchObject({ state: 'succeeded', customerState: 'held' });
+      await age(row.id, started(3));
+      f.state.settleOk = true;
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'succeeded', customerState: 'released', customerMicros: BigInt(0), providerState: 'settled' });
+      expect(Number((await runOf(row.id)).providerMicros)).toBeGreaterThan(0);
+      expect(f.left()).toBe(1_000_000);
+    });
+
+    it('a day-old run the books had already charged is recorded at what they took, not at zero', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      f.state.settleOk = false;
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const hold = f.holds.get(`instant:${row.id}`)!;
+      hold.state = 'charged';
+      hold.charged = 7_600;
+      await age(row.id, started(3));
+      f.state.settleOk = true;
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ customerState: 'charged', customerMicros: BigInt(7_600) });
+    });
+
+    it('runs that were never answered for days are let go, dated when they ran, and do not pause Instant, however long the pause looks back', async () => {
+      await setLimits({ pauseFailureRateBps: 1, pauseMinRuns: 1, pauseWindowMinutes: 7 * 24 * 60 });
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = started(3);
+      await age(row.id, at);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'failed', reason: 'unclear', customerState: 'released', providerState: 'settled', finishedAt: at });
+      expect((await eventOf(row.id)).occurredAt).toEqual(at);
+      expect(f.left()).toBe(1_000_000);
+      expect(await evaluatePause()).toBe(false);
+    });
+
+    it('a sweep that began before the day was over sends no charge after it', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      f.state.settleOk = false;
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = started(2);
+      await age(row.id, at);
+      f.state.settleOk = true;
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: new Date(at.getTime() + 60 * MIN) });
+      expect(await runOf(row.id)).toMatchObject({ customerState: 'released', customerMicros: BigInt(0) });
+      expect(f.left()).toBe(1_000_000);
+    });
+
+    it('a day-old line with a charge and no answer is booked as the estimate, corrected when the answer comes, and never pauses Instant', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 25 * 60 * MIN);
+      await age(row.id, at);
+      const over = Number(row.topMicros) * 2;
+      p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', over), status: 'unknown' as const, atMs: at.getTime() }]);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'failed', reason: 'unclear', providerBasis: 'estimated', customerState: 'released' });
+      // The answer turns up: it is still looked for, and corrects the vendor side only
+      p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', over), atMs: at.getTime() }]);
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + 60 * MIN) });
+      expect(await runOf(row.id)).toMatchObject({ providerBasis: 'measured', customerState: 'released', customerMicros: BigInt(0) });
+      expect((await getInstantPause()).paused).toBe(false);
+    });
+
+    it.each([['the charge posts in time', true], ['it never posts', false]])('a day-old outcome with no charge yet frees the person at once and waits for the charge: %s', async (_name, posts) => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 25 * 60 * MIN);
+      await age(row.id, at);
+      const line = p.line(row.providerUserId, 'success', null);
+      p.script.byUser.set(row.providerUserId, [{ ...line, atMs: at.getTime() }]);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'succeeded', providerState: 'pending', customerState: 'released', customerMicros: BigInt(0) });
+      expect(f.left()).toBe(1_000_000);
+      const over = Number(row.topMicros) * 2;
+      if (posts) p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', over), atMs: at.getTime() }]);
+      const later = new Date(Date.now() + (posts ? 1 : 30 * 24 * 60) * MIN);
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: later });
+      expect(await runOf(row.id)).toMatchObject({ providerState: 'settled', providerBasis: posts ? 'measured' : 'estimated', customerState: 'released', customerMicros: BigInt(0) });
+      // Its cost was over the top price, but an old run never pauses Instant
+      expect((await getInstantPause()).paused).toBe(false);
+    });
+
+    it('a run too old to be looked for again books the charge its line already shows', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 40 * 24 * 60 * MIN);
+      await age(row.id, at);
+      const under = Math.floor(Number(row.topMicros) / 2);
+      p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', under), status: 'unknown' as const, atMs: at.getTime() }]);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      const done = await runOf(row.id);
+      expect(done).toMatchObject({ providerBasis: 'measured', customerState: 'released', customerMicros: BigInt(0) });
+      expect(Number(done.providerMicros)).toBeLessThan(Number(row.topMicros));
+      expect(f.left()).toBe(1_000_000);
+    });
+
+    it('a longer wait for the log never lets a day-old run be charged, and its receipt says what the log says', async () => {
+      await setLimits({ unreachableWaitMinutes: 72 * 60 });
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 25 * 60 * MIN);
+      await age(row.id, at);
+      p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', Number(row.topMicros) * 2), atMs: at.getTime() }]);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'succeeded', customerState: 'released', customerMicros: BigInt(0), providerBasis: 'measured' });
+      expect(f.left()).toBe(1_000_000);
+      // Its cost was over the top price, but an old run never pauses Instant
+      expect((await getInstantPause()).paused).toBe(false);
     });
   });
 

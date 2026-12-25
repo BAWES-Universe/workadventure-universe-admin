@@ -836,6 +836,8 @@ export interface ClaimedRun {
   history: CheckHistory | null;
   /** An extra delivery at the time picked for an item. No App reads or model work. */
   itemReminder: boolean;
+  /** Steps this check may take (the super admin's limit); a bot server from before it takes its own 8. */
+  maxRounds?: number;
 }
 
 const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } }>): ClaimedRun => {
@@ -1302,7 +1304,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       }
     }
   }
-  return { runs: out, held, failed };
+  return { runs: out.map((run) => ({ ...run, maxRounds: limits.checkRounds })), held, failed };
 }
 
 export const runReportSchema = z

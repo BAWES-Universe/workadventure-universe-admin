@@ -214,12 +214,17 @@ run('voice notes for every bot, in a real database', () => {
         const first = await reserve(`sam-${randomUUID()}`);
         expect(first).toMatchObject({ ok: true });
         await speech(randomUUID(), 60, null);
+        const turnedAway = async (reason: string) => Number((await prisma.limitStop.aggregate({ where: { product: 'speech', reason }, _sum: { times: true } }))._sum.times ?? 0);
+        const before = { month: await turnedAway('month'), notSet: await turnedAway('not_set') };
         const held = await reserve(`sam-${randomUUID()}`);
         expect(held).toMatchObject({ ok: false, reason: 'note-minutes', limit: 'universe' });
+        // Kept, so the Limits page can say speech was turned away
+        expect(await turnedAway('month')).toBe(before.month + 1);
         expect(new Date((held as { resetsAt: string }).resetsAt).getTime()).toBe(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 1));
         // Empty stops it, 0 pauses it
         await saveMeterSettings({ speechCeilingSeconds: null }, makerId);
         expect(await reserve(`sam-${randomUUID()}`)).toMatchObject({ ok: false, reason: 'note-minutes' });
+        expect(await turnedAway('not_set')).toBe(before.notSet + 1);
         await saveMeterSettings({ speechCeilingSeconds: 0 }, makerId);
         expect(await reserve(`sam-${randomUUID()}`)).toMatchObject({ ok: false, reason: 'note-minutes' });
       } finally {

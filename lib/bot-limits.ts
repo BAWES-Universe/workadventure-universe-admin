@@ -20,6 +20,19 @@ import {
  */
 
 const SETTING_KEY = 'bot-limits';
+/**
+ * "Steps one check may take" is also kept on its own: an Orbit from before it (during a release, or after a rollback) saves the
+ * value above with only the Brick limits it knows, and would drop it.
+ */
+const CHECK_STEPS_KEY = 'bot-limits.check-rounds';
+
+/** The saved value, with the check's steps put back when an older Orbit's save left them out. */
+async function withCheckSteps(db: Pick<Prisma.TransactionClient, 'appSetting'>, value: unknown): Promise<unknown> {
+  const bricks = (value as { bricks?: Record<string, unknown> } | null | undefined)?.bricks;
+  if (!bricks || typeof bricks !== 'object' || bricks.checkRounds !== undefined) return value;
+  const kept = await db.appSetting.findUnique({ where: { key: CHECK_STEPS_KEY } });
+  return typeof kept?.value === 'number' ? { ...(value as object), bricks: { ...bricks, checkRounds: kept.value } } : value;
+}
 
 /**
  * The super admin's limits as saved, the recommended value for anything never changed. A read that fails is logged and
@@ -32,8 +45,9 @@ export async function getServerLimits(db: Pick<Prisma.TransactionClient, 'appSet
   if (savepoint) await savepoint`SAVEPOINT bot_limits_read`;
   try {
     const row = await db.appSetting.findUnique({ where: { key: SETTING_KEY } });
+    const value = await withCheckSteps(db, row?.value);
     if (savepoint) await savepoint`RELEASE SAVEPOINT bot_limits_read`;
-    return readServerLimits(row?.value);
+    return readServerLimits(value);
   } catch (error) {
     if (savepoint) await savepoint`ROLLBACK TO SAVEPOINT bot_limits_read`.catch(() => undefined);
     console.error('[BotLimits] Could not read the saved limits:', error instanceof Error ? error.message : 'unknown');
@@ -44,7 +58,7 @@ export async function getServerLimits(db: Pick<Prisma.TransactionClient, 'appSet
 /** The same limits, but a read that fails throws: for a decision that must not be made on the recommended values when the saved ones could not be read (a hand-over's window, which decides what is deleted). */
 export async function getServerLimitsOrThrow(db: Pick<Prisma.TransactionClient, 'appSetting'> = prisma): Promise<ServerLimits> {
   const row = await db.appSetting.findUnique({ where: { key: SETTING_KEY } });
-  return readServerLimits(row?.value);
+  return readServerLimits(await withCheckSteps(db, row?.value));
 }
 
 type ServerChange = Partial<{ [K in keyof ServerLimits]: ServerLimits[K] extends object ? Partial<ServerLimits[K]> : ServerLimits[K] }>;
@@ -59,7 +73,7 @@ export class LimitsRefused extends Error {}
 export async function saveServerLimits(change: ServerChange, userId: string): Promise<ServerLimits> {
   return prisma.$transaction(async (tx) => {
     const row = await tx.appSetting.findUnique({ where: { key: SETTING_KEY } });
-    const now = readServerLimits(row?.value);
+    const now = readServerLimits(await withCheckSteps(tx, row?.value));
     // Universe AI's: only what a super admin changed is kept, as on a key, so one never set follows the recommended
     // value (an earlier file's reads keep following a page's) and is never checked as if it had been set
     const saved = row?.value && typeof row.value === 'object' && !Array.isArray(row.value) ? (row.value as Record<string, unknown>) : {};
@@ -82,6 +96,10 @@ export async function saveServerLimits(change: ServerChange, userId: string): Pr
       create: { key: SETTING_KEY, value, updatedById: userId },
       update: { value, updatedById: userId },
     });
+    if (change.bricks?.checkRounds !== undefined) {
+      const steps = next.bricks.checkRounds;
+      await tx.appSetting.upsert({ where: { key: CHECK_STEPS_KEY }, create: { key: CHECK_STEPS_KEY, value: steps, updatedById: userId }, update: { value: steps, updatedById: userId } });
+    }
     return next;
   });
 }

@@ -458,7 +458,8 @@ async function finishCall(runId: string, call: InstantCall, ctx: Ctx): Promise<I
   await evaluatePause(ctx.now).catch((error) => console.error('[Instant] The pause check failed:', error instanceof Error ? error.message : 'unknown'));
   if (outcome && outcome.status === 'done' && outcome.ok && settled) {
     // What the books confirmed is what is answered; until they do, the answer says the charge is still pending
-    return settled.customerState === 'charged' ? { ...outcome, chargedMicros: asNumber(settled.customerMicros), pending: false } : { ...outcome, pending: true };
+    // Released is as final as charged: the books took nothing, because the run was too old by the time the ask got there
+    return settled.customerState === 'held' ? { ...outcome, pending: true } : { ...outcome, chargedMicros: asNumber(settled.customerMicros ?? 0), pending: false };
   }
   return outcome ?? refuse('unclear', { runId });
 }
@@ -485,15 +486,21 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
   const run = await prisma.instantRun.findUnique({ where: { id: runId } });
   if (!run || run.customerState !== 'held') return run;
   if (run.state === 'succeeded') {
-    if (run.providerState !== 'settled' || run.providerMicros === null) return run;
+    const costKnown = run.providerState === 'settled' && run.providerMicros !== null;
+    // A run let go for its age does not keep the person waiting for Composio's charge: nothing is taken, so nothing needs it
+    if (!costKnown && !isLetGoForAge(run.detail)) return run;
     const limits = await getInstantLimits();
-    const providerMicros = asNumber(run.providerMicros);
+    const providerMicros = costKnown ? asNumber(run.providerMicros) : null;
     // The markup the hold was made with, never today's: a settlement said again after a markup change asks the books for the same amount
-    const charge = customerChargeFor(providerMicros, asNumber(run.holdMicros), run.markupBps ?? limits.markupBps);
+    // Zero rather than a release: a settlement the books already took answers with what was really charged, and an open hold goes back whole.
+    // The age is looked at again here: a sweep's `now` is from when it began. The books are told when the day is over too, and judge it under
+    // their own lock, so an ask that gets to them late takes nothing
+    const letGo = isLetGoForAge(run.detail) || isOld(run, new Date(Math.max(ctx.now?.getTime() ?? 0, Date.now())));
+    const charge = letGo || providerMicros === null ? 0 : customerChargeFor(providerMicros, asNumber(run.holdMicros), run.markupBps ?? limits.markupBps);
     let confirmed: number | null = null;
     try {
       // Read as what a books adapter may actually send: the amount is checked at run time, whatever the type promises
-      const answer: { ok: boolean; chargedMicros?: unknown } = await ctx.funds.settle({ key: fundsKey(run.id), chargeMicros: charge, providerCostMicros: providerMicros });
+      const answer: { ok: boolean; chargedMicros?: unknown } = await ctx.funds.settle({ key: fundsKey(run.id), chargeMicros: charge, providerCostMicros: providerMicros, notAfter: new Date(startedAt(run).getTime() + OLD_RUN_MINUTES * MINUTE) });
       // A settlement the books took before (and this side never recorded) answers with its FIRST amount: that is what the person was
       // charged, so that is what is recorded, whatever today's figures work out to. A yes without a readable amount is not taken as done.
       const amount = answer.chargedMicros;
@@ -510,7 +517,13 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
       // Under the run's own lock, like every other writer of the run (late evidence, a lookup, the repair of an event): a repair that read the run
       // before this step cannot write the event with "not known" after this step has looked for it and found nothing to update
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`instant:run:${run.id}`}, 0))`;
-      await tx.instantRun.updateMany({ where: { id: runId, customerState: 'held' }, data: { customerState: 'charged', customerMicros: BigInt(confirmed) } });
+      // Read again under the lock: the clean-up may have marked it old meanwhile, and its zero may be the amount the books took. A zero for
+      // an amount that was asked is the books' own: the day was over when the ask got there, or they had already let the run go
+      const marked = await tx.instantRun.findUnique({ where: { id: runId }, select: { detail: true } });
+      const freed = confirmed === 0 && (letGo || charge > 0 || isLetGoForAge(marked?.detail));
+      // A run freed for its age says so, as one the clean-up closed does: it is not one of today's runs (the pause)
+      const aged = freed && !isLetGoForAge(marked?.detail) ? { detail: { ...(isObject(marked?.detail) ? (marked.detail as Prisma.JsonObject) : {}), old: true } } : {};
+      await tx.instantRun.updateMany({ where: { id: runId, customerState: 'held' }, data: { customerState: freed ? 'released' : 'charged', customerMicros: BigInt(confirmed), ...aged } });
       // The meter event of the run says what the person was charged only from here, at the amount the books confirmed: the one writer of the event
       await reportInstantRunIn(tx, runId, ctx.now ?? new Date(), { insertIsBestEffort: true });
     });
@@ -557,7 +570,8 @@ async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: nu
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT instant_meter_event`;
     console.error('[Instant] Could not write the meter event:', error instanceof Error ? error.message : 'unknown');
   }
-  if (owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx);
+  // An old cost over the top price says nothing about today's prices, so it never pauses Instant now
+  if (!isLetGoForAge(run.detail) && owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx);
 }
 
 /** A measured `micros` is Composio's charge for the tool (`instant_charge`), billed apart from the call fee; an estimate is the top price, fee included. */
@@ -755,7 +769,8 @@ export async function applyLateEvidence(run: Row, line: InstantLog, tx: Prisma.T
   // The event says the figure that was found: the one writer of the event corrects it (once; a second look finds nothing to change), and keeps what it said before
   if (verified !== null) await reportInstantRunIn(tx, run.id, now, { insertIsBestEffort: true });
   // A figure found late that is above the top price means the table is too low, as for one found on time: Instant stops (the person's side is not touched)
-  if (owed !== null && owed > asNumber(run.topMicros)) await pauseInstant('price_over_top', null, tx);
+  // Not for a run that was let go for its age: an old cost says nothing about today's prices
+  if (owed !== null && owed > asNumber(run.topMicros) && !isLetGoForAge(detail)) await pauseInstant('price_over_top', null, tx);
 }
 
 /**
@@ -791,6 +806,57 @@ export async function markLateTold(jobId: string, personId: string, botId: strin
  *    our own exposure to Composio is closed at the top price as an estimate until the monthly check says otherwise.
  * Safe to run twice at once and any number of times.
  */
+/**
+ * A run whose person's side is still open a day after it started is old: the clean-up did not reach it in time, and a charge turning
+ * up now would be for something long forgotten. Its hold goes back and the person is never charged, whatever the log says. A fixed day,
+ * not a Limit: no saved setting may let an old run be charged. What the provider may be owed is still booked, dated when the run was,
+ * so an old failure is never counted as one of today's (the pause).
+ */
+const OLD_RUN_MINUTES = 24 * 60;
+const startedAt = (run: Row): Date => run.sentAt ?? run.createdAt;
+const isOld = (run: Row, now: Date): boolean => run.customerState === 'held' && now.getTime() - startedAt(run).getTime() >= OLD_RUN_MINUTES * MINUTE;
+const isLetGoForAge = (detail: unknown): boolean => isObject(detail) && detail.old === true;
+
+async function closeOld(run: Row, line: InstantLog | null, limits: InstantLimits, tx: Prisma.TransactionClient, now: Date): Promise<void> {
+  const unsent = run.state === 'reserving' || run.state === 'held';
+  const unanswered = run.state === 'sent' || run.state === 'ambiguous';
+  // What the log says of an unanswered run is what its receipt says; with no readable answer it is let go unconfirmed, like any other
+  const answer = unanswered && (line?.status === 'success' || line?.status === 'failed') ? line.status : null;
+  const outcome = unsent
+    ? { state: 'refused', reason: 'unclear', providerState: 'none' }
+    : answer === 'success'
+      ? { state: 'succeeded', reason: null, providerLogId: line!.id }
+      : answer === 'failed'
+        ? { state: 'failed', reason: 'provider_failed', providerLogId: line!.id }
+        : unanswered
+          ? { state: 'failed', reason: 'unclear' }
+          : {};
+  const saved = await tx.instantRun.update({
+    where: { id: run.id },
+    data: {
+      detail: { ...(isObject(run.detail) ? (run.detail as Prisma.JsonObject) : {}), old: true, ...(unanswered && !answer ? { releasedUnconfirmed: true } : {}) },
+      finishedAt: run.finishedAt ?? startedAt(run),
+      ...outcome,
+    },
+  });
+  if (unsent || saved.providerState !== 'pending') return;
+  // A line with no answer on it is no answer, as on time: the estimate stands, so the run is still looked for and corrected later. Past the
+  // days it is looked for no later look comes, so a charge the line already shows is booked now
+  const lookedAgain = now.getTime() - (run.finishedAt ?? startedAt(run)).getTime() <= LATE_EVIDENCE_DAYS * 24 * 60 * MINUTE;
+  const measured = unanswered && !answer && lookedAgain ? null : (line?.chargeMicros ?? null);
+  // An outcome that is known whose charge has not posted is waited for as on time: only the person's side is closed now
+  const known = saved.state === 'succeeded' || (saved.state === 'failed' && saved.reason !== 'unclear');
+  if (measured === null && known) {
+    const until = !unanswered && run.checkAfter ? run.checkAfter : new Date(now.getTime() + limits.chargeWaitMinutes * MINUTE);
+    if (now < until) {
+      await tx.instantRun.update({ where: { id: run.id }, data: { checkAfter: until } });
+      return;
+    }
+  }
+  if (measured !== null) await settleProvider(saved, tx, measured, 'measured', now, { nothingRan: saved.reason === 'invalid_request' });
+  else await settleProvider(saved, tx, asNumber(saved.topMicros), 'estimated', now);
+}
+
 export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
   const limits = await getInstantLimits();
   const instant = instantAdapter(ctx.adapter);
@@ -804,6 +870,11 @@ export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
   await withRun(runId, async (run, tx) => {
     const now = ctx.now;
     const waitedPast = (from: Date | null, minutes: number) => !from || now.getTime() - from.getTime() >= minutes * MINUTE;
+
+    if (isOld(run, now)) {
+      await closeOld(run, looked?.line ?? null, limits, tx, now);
+      return;
+    }
 
     // Crashed between its steps: it never went out, so it never cost anything
     if ((run.state === 'reserving' || run.state === 'held') && waitedPast(run.createdAt, limits.sentWaitMinutes)) {
@@ -902,16 +973,21 @@ export async function evaluatePause(now: Date = new Date()): Promise<boolean> {
   const since = new Date(Math.max(windowStart, resumedAt ? Date.parse(resumedAt) || 0 : 0));
   // Details Composio would not take are the caller's, not the provider's: they are not runs the failure rate is about
   const notInvalid = { OR: [{ reason: null }, { reason: { not: 'invalid_request' } }] };
+  // Runs the clean-up closed for their age are not today's runs: they are taken back out of every count (their finish time may be
+  // inside a window that is longer than a day)
+  const old = { detail: { path: ['old'], equals: true } };
   // All the counts are read from one snapshot: a run that finishes, or a give-back the books confirm, while they are being read is in all of them or in none,
   // so a rate is never made of a count from before it and another from after
   const { done, failed, givenBack } = await prisma.$transaction(
     async (tx) => {
-      const done = await tx.instantRun.count({ where: { state: { in: ['succeeded', 'failed'] }, finishedAt: { gte: since }, ...notInvalid } });
-      const failed = await tx.instantRun.count({ where: { state: 'failed', finishedAt: { gte: since }, ...notInvalid } });
+      const count = async (where: Prisma.InstantRunWhereInput) =>
+        (await tx.instantRun.count({ where: { ...where, ...notInvalid } })) - (await tx.instantRun.count({ where: { AND: [where, old, notInvalid] } }));
+      const done = await count({ state: { in: ['succeeded', 'failed'] }, finishedAt: { gte: since } });
+      const failed = await count({ state: 'failed', finishedAt: { gte: since } });
       // Only a give-back the books confirmed with credit actually given (a confirmed zero gave nothing), and only for a run that is itself in this
       // window: a give-back for an older run, or one the books never made, is not a failure of the runs being counted
       const refunded = await tx.instantRefund.findMany({ where: { kind: 'goodwill', amountMicros: { gt: 0 }, confirmedAt: { not: null, gte: since } }, select: { runId: true } });
-      const givenBack = refunded.length === 0 ? 0 : await tx.instantRun.count({ where: { id: { in: refunded.map((one) => one.runId) }, state: 'succeeded', finishedAt: { gte: since }, ...notInvalid } });
+      const givenBack = refunded.length === 0 ? 0 : await count({ id: { in: refunded.map((one) => one.runId) }, state: 'succeeded', finishedAt: { gte: since } });
       return { done, failed, givenBack };
     },
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },

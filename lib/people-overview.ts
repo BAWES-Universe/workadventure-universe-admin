@@ -1,0 +1,198 @@
+import { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { personUsage } from '@/lib/meter-person';
+import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
+import { getCodeJobLimits } from '@/lib/workbench/state';
+import { getMeterSettingsStrict } from '@/lib/meter';
+import { openRequests } from '@/lib/meter-requests';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { runningExtra } from '@/lib/meter-grants';
+import { extraFor, peopleWithExtras, type ExtraKind } from '@/lib/limit-extras';
+import { usd } from '@/lib/grants-view';
+import { monthOf } from '@/lib/meter-values';
+import { wokaLayersForMany } from '@/lib/woka-avatar';
+import { LOT_KEY, type PeopleList, type PeopleTab, type PersonDetail, type PersonRow, type StopKind } from '@/lib/people-overview-view';
+
+/**
+ * The People page: who a limit stopped lately, who is waiting for an answer, who has extra, and one person's limits. Reads only,
+ * apart from `sayNo`. A stop comes from the records each limit already keeps (limit_stops, computer jobs, asks for more).
+ */
+
+const DAY = 24 * 60 * 60 * 1000;
+export const STOPPED_DAYS = 7;
+const PAGE = 100;
+
+interface Stop {
+  personId: string;
+  kind: StopKind;
+  at: Date;
+}
+
+const KIND_OF_PRODUCT: Record<string, StopKind> = { replies: 'replies', computer: 'computer', apps: 'apps', speech: 'voice' };
+
+/** The newest stop of each person, over the last week. */
+async function recentStops(now: Date): Promise<Map<string, Stop>> {
+  const since = new Date(now.getTime() - STOPPED_DAYS * DAY);
+  const [records, jobs] = await Promise.all([
+    prisma.$queryRaw<{ person_id: string; product: string; reason: string; at: Date }[]>(Prisma.sql`
+      SELECT "person_id", "product", "reason", MAX("last_at") AS at FROM "limit_stops"
+      WHERE "person_id" <> '' AND "last_at" >= ${since} GROUP BY "person_id", "product", "reason"`),
+    prisma.computerJob.findMany({ where: { endedBy: 'allowance', endedAt: { gte: since } }, select: { personId: true, endedAt: true } }),
+  ]);
+  const stops: Stop[] = [
+    ...records.map((row) => ({ personId: row.person_id, at: row.at, kind: row.product === 'apps' && row.reason !== 'person' ? ('apps_shared' as const) : (KIND_OF_PRODUCT[row.product] ?? 'apps') })),
+    ...jobs.map((job) => ({ personId: job.personId, at: job.endedAt as Date, kind: 'computer' as const })),
+  ];
+  const newest = new Map<string, Stop>();
+  for (const stop of stops) {
+    const held = newest.get(stop.personId);
+    if (!held || held.at < stop.at) newest.set(stop.personId, stop);
+  }
+  return newest;
+}
+
+/** Everyone with extra running now, and until when: extra usage a super admin gave, or gift credit not used up. */
+async function withExtra(now: Date): Promise<Map<string, Date>> {
+  const [grants, lots, counted, gifts] = await Promise.all([
+    prisma.meterGrant.findMany({ where: { startsAt: { lte: now }, endsAt: { gt: now }, cancelledAt: null }, select: { personId: true, endsAt: true } }),
+    prisma.creditLot.findMany({ where: { source: 'gift', personId: { not: null }, startsAt: { lte: now }, expiresAt: { gt: now } }, select: { personId: true, expiresAt: true } }),
+    peopleWithExtras(now),
+    // A gift of money to picked people that isn't in their name yet (they haven't used anything since) is theirs all the same
+    prisma.grantRule.findMany({ where: { state: 'current', recipientType: 'people', claimStartsAt: { lte: now }, lotExpiresAt: { gt: now }, program: { kind: 'gift', status: 'active' } }, select: { lotExpiresAt: true, recipients: { select: { userId: true } } } }),
+  ]);
+  const until = new Map<string, Date>();
+  const add = (personId: string, end: Date) => {
+    const held = until.get(personId);
+    if (!held || held < end) until.set(personId, end);
+  };
+  for (const grant of [...grants, ...counted]) add(grant.personId, grant.endsAt);
+  for (const lot of lots) add(lot.personId as string, lot.expiresAt as Date);
+  for (const gift of gifts) for (const recipient of gift.recipients) add(recipient.userId, gift.lotExpiresAt as Date);
+  return until;
+}
+
+export async function listPeople(tab: PeopleTab, search: string, now: Date = new Date()): Promise<PeopleList> {
+  const [stops, extra, asks] = await Promise.all([recentStops(now), withExtra(now), openRequests()]);
+  // Someone still waiting for an answer is listed however old the stop that made them ask
+  const waiting = new Map<string, { at: Date; what: string }>();
+  for (const ask of asks) if (!waiting.has(ask.personId)) waiting.set(ask.personId, { at: ask.createdAt, what: ask.what });
+  const stopped = new Set<string>([...stops.keys(), ...waiting.keys()]);
+
+  const term = search.trim().slice(0, 100);
+  const matches: Prisma.UserWhereInput = term ? { OR: [{ name: { contains: term, mode: 'insensitive' } }, { email: { contains: term, mode: 'insensitive' } }] } : {};
+  const ids = tab === 'stopped' ? [...stopped] : tab === 'extra' ? [...extra.keys()] : null;
+  const where: Prisma.UserWhereInput = { isGuest: false, ...matches, ...(ids ? { id: { in: ids } } : {}) };
+  const users = await prisma.user.findMany({ where, select: { id: true, name: true, email: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...(ids ? {} : { take: PAGE }) });
+  // Waiting people first, then the newest stop; the whole list is in order of name otherwise
+  const rank = (id: string) => (waiting.has(id) ? 0 : 1);
+  const when = (id: string) => stops.get(id)?.at.getTime() ?? waiting.get(id)?.at.getTime() ?? 0;
+  if (tab === 'stopped') users.sort((a, b) => rank(a.id) - rank(b.id) || when(b.id) - when(a.id));
+  const shown = users.slice(0, PAGE);
+  const wokas = await wokaLayersForMany(shown.map((user) => user.id)).catch(() => new Map<string, string[]>());
+
+  const people = shown.map((user): PersonRow => {
+    const ask = waiting.get(user.id);
+    const stop = stops.get(user.id);
+    return {
+      id: user.id,
+      name: user.name?.trim() || user.email || 'Someone',
+      woka: wokas.get(user.id) ?? [],
+      stop: stop ? { kind: stop.kind, at: stop.at.toISOString() } : ask ? { kind: ask.what === 'apps' ? 'instant' : 'computer', at: ask.at.toISOString() } : null,
+      askedAt: ask?.at.toISOString() ?? null,
+      extraUntil: extra.get(user.id)?.toISOString() ?? null,
+    };
+  });
+  const [stoppedCount, extraCount] = await Promise.all([
+    prisma.user.count({ where: { isGuest: false, id: { in: [...stopped] } } }),
+    prisma.user.count({ where: { isGuest: false, id: { in: [...extra.keys()] } } }),
+  ]);
+  return { people, counts: { stopped: stoppedCount, extra: extraCount }, more: users.length > shown.length || (!ids && shown.length === PAGE) };
+}
+
+/** A part of a limit used, 0 to 1; null when there is no limit to measure against. */
+const share = (used: number, limit: number | null | undefined) => (limit === null || limit === undefined || limit <= 0 ? null : Math.min(1, used / limit));
+
+/** Every extra a person was ever given, newest end first: extra usage, extras on a counted limit and gifts of money. */
+async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['given']> {
+  const [grants, counted, lots, mine] = await Promise.all([
+    prisma.meterGrant.findMany({ where: { personId, cancelledAt: null }, select: { multiplier: true, noLimit: true, endsAt: true } }),
+    prisma.limitExtra.findMany({ where: { personId }, select: { grantKey: true, what: true, amount: true, endsAt: true, endedAt: true } }),
+    prisma.creditLot.findMany({ where: { personId, source: 'gift' }, select: { id: true, programId: true, amountMicros: true, covers: true, expiresAt: true } }),
+    // The gifts made from this page, which can be ended here
+    prisma.grantProgram.findMany({ where: { kind: 'gift', requestKey: { startsWith: `${personId}:` } }, select: { id: true } }),
+  ]);
+  const fromHere = new Set(mine.map((program) => program.id));
+  const rows: { words: string; until: Date | null; endKey?: string }[] = [
+    ...grants.map((grant) => ({ words: grant.noLimit ? 'No limit on usage' : `${grant.multiplier}× usage`, until: grant.endsAt })),
+    // What still runs can be ended here
+    ...counted.map((extra) => ({ words: extraWords(extra.what as ExtraKind, Number(extra.amount)), until: extra.endedAt ?? extra.endsAt, ...(!extra.endedAt && extra.endsAt > now && { endKey: extra.grantKey }) })),
+    ...lots.map((lot) => ({
+      words: `${usd(Number(lot.amountMicros))} for ${lot.covers.includes('computers') ? (lot.covers.includes('instant_apps') ? 'computers or Instant Apps' : 'computers') : 'Instant Apps'}`,
+      until: lot.expiresAt,
+      ...(lot.programId && fromHere.has(lot.programId) && (!lot.expiresAt || lot.expiresAt > now) && { endKey: `${LOT_KEY}${lot.id}` }),
+    })),
+  ];
+  return rows
+    .sort((a, b) => (b.until?.getTime() ?? Infinity) - (a.until?.getTime() ?? Infinity))
+    .map((row) => ({ ...row, until: row.until?.toISOString() ?? null }));
+}
+
+const extraWords = (what: ExtraKind, amount: number) =>
+  what === 'replies' ? `${amount} more AI replies each window` : what === 'apps' ? `${usd(amount)} more for App uses` : `${Math.round(amount / 60)} more voice minutes`;
+
+export async function personDetail(id: string, viewerId: string, now: Date = new Date()): Promise<PersonDetail | null> {
+  const person = await prisma.user.findFirst({ where: { id, isGuest: false }, select: { id: true, name: true, email: true, createdAt: true } });
+  if (!person) return null;
+  const month = monthOf(now);
+  const [usage, limits, code, settings, kept, apps, bricks, given, stops, extra, asks, wokas] = await Promise.all([
+    personUsage(id, now, viewerId),
+    getUniverseAiReplyLimits(),
+    getCodeJobLimits(),
+    getMeterSettingsStrict(prisma),
+    prisma.ownedResult.aggregate({ where: { ownerId: id }, _sum: { sizeBytes: true } }),
+    prisma.$queryRaw<{ total: bigint }[]>(Prisma.sql`
+      SELECT COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
+      WHERE "pool" = 'chat' AND "kind" = 'app_use' AND "route" = 'app' AND "payer_kind" = 'universe' AND "person_id" = ${id}
+        AND "occurred_at" >= ${month.start} AND "occurred_at" < ${month.end} AND COALESCE("detail"->>'capExempt', 'false') <> 'true'`),
+    prisma.bot.count({ where: { ownerId: id, deletedAt: null } }),
+    extrasGiven(id, now),
+    recentStops(now),
+    runningExtra(id, now),
+    openRequests(),
+    wokaLayersForMany([id]).catch(() => new Map<string, string[]>()),
+  ]);
+
+  // Replies count in the window the person's first one opened; a window that has ended has nothing in it
+  const key = `ua:person:${id}`;
+  const [window] = await prisma.$queryRaw<{ started_at: Date }[]>(Prisma.sql`SELECT "started_at" FROM "reply_windows" WHERE "key" = ${key}`);
+  const open = window && window.started_at.getTime() + limits.windowHours * 60 * 60 * 1000 > now.getTime();
+  const replies = open ? await prisma.botsAiUsage.count({ where: { talkedPersonId: id, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: window.started_at } } }) : 0;
+  const [moreReplies, moreApps] = await Promise.all([extraFor(id, 'replies', now), extraFor(id, 'apps', now)]);
+  const perWindow = (await repliesPerWindowFor(id, limits.signedIn, now)) * (extra?.multiplier ?? 1) + moreReplies;
+
+  const ask = asks.find((request) => request.personId === id);
+  const stop = stops.get(id);
+  return {
+    id,
+    name: person.name?.trim() || person.email || 'Someone',
+    woka: wokas.get(id) ?? [],
+    joined: person.createdAt.toISOString(),
+    bricks,
+    stop: stop ? { kind: stop.kind, at: stop.at.toISOString() } : ask ? { kind: ask.what === 'apps' ? 'instant' : 'computer', at: ask.createdAt.toISOString() } : null,
+    askedAt: ask?.createdAt.toISOString() ?? null,
+    used: {
+      replies: extra?.noLimit ? null : share(replies, perWindow),
+      computer: usage.noLimit ? null : share(usage.computerMonthMicros, usage.allowanceMicros ?? settings.memberAllowanceMicros),
+      files: share(kept._sum.sizeBytes ?? 0, code.maxKeptBytesPerPerson),
+      apps: share(Number(apps[0]?.total ?? 0), settings.appUseMemberCeilingMicros === null ? null : settings.appUseMemberCeilingMicros + moreApps),
+    },
+    given,
+    windowHours: limits.windowHours,
+  };
+}
+
+/** "Say no": closes what the person asked for, giving nothing. Answers how many asks it closed. */
+export async function sayNo(personId: string, now: Date = new Date()): Promise<number> {
+  const { count } = await prisma.meterRequest.updateMany({ where: { personId, answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } });
+  return count;
+}

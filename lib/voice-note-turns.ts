@@ -2,7 +2,8 @@ import crypto from 'crypto';
 import { Prisma, type VoiceNoteTurn } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { recordSpeechHeard } from '@/lib/meter-speech';
-import { checkSpeechCap } from '@/lib/speech-cap';
+import { checkSpeechCap, type SpeechStop } from '@/lib/speech-cap';
+import { recordLimitStop } from '@/lib/limit-stops';
 import { lockSpeech, speechReserved, SPEECH_LOCK, NOTE_START_MS } from '@/lib/speech-reserved';
 import { getVoiceLimits } from '@/lib/voice-limits';
 import { VOICE_RANGES, savedVoiceKeyLimits } from '@/lib/voice-limit-values';
@@ -324,6 +325,7 @@ export async function reserveVoiceNote(
   const tomorrow = new Date(day.getTime() + DAY).toISOString();
   const universeAi = hearing.payer === 'universe-ai';
 
+  let capped = null as SpeechStop | null;
   const reserved = await prisma.$transaction(async (tx): Promise<Reservation | typeof AGAIN> => {
     // One lock for every reservation: they are short and few, and nothing can take the last minute twice
     await lockSpeech(tx);
@@ -366,7 +368,10 @@ export async function reserveVoiceNote(
       // under this lock, where a note's event is written too, so each use is counted once and the last minutes of a Limit are never given twice
       const inFlight = await speechReserved(tx, { personKey, replySeconds: limits.replySeconds, now });
       const stop = await checkSpeechCap({ personId: personKey.startsWith('person:') ? personKey.slice('person:'.length) : null, seconds, inFlight }, now, tx);
-      if (stop) return { ok: false, reason: 'note-minutes', limit: stop.stopped === 'person' ? 'person' : 'universe', resetsAt: stop.resetsAt };
+      if (stop) {
+        capped = stop;
+        return { ok: false, reason: 'note-minutes', limit: stop.stopped === 'person' ? 'person' : 'universe', resetsAt: stop.resetsAt };
+      }
       if (scope === 'bot') {
         if (!fits(await sum({ scope: 'bot', personKey, payer: 'universe-ai', createdAt: { gte: day } }), limits.noteMinutesPerPerson)) return { ok: false, reason: 'note-minutes', limit: 'person', resetsAt: tomorrow };
       } else {
@@ -405,6 +410,8 @@ export async function reserveVoiceNote(
     });
     return { ok: true, turn: view(turn), replay: false };
   }, SPEECH_LOCK);
+  // Written once the speech lock is let go
+  if (capped) await recordLimitStop({ product: 'speech', personId: personKey.startsWith('person:') ? personKey.slice('person:'.length) : null, botId, reason: capped.stopped }, now);
   return reserved === AGAIN ? reserveVoiceNote(input, now, true) : reserved;
 }
 

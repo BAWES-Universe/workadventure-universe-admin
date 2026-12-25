@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { computerMoneyScreenOn, readComputerMoney } from '@/lib/computer-money';
+import { readComputerMoney } from '@/lib/computer-money';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -12,7 +12,6 @@ export const dynamic = 'force-dynamic';
  * reserves, notifies or starts anything, and no admission rule reads it.
  */
 export async function GET(request: NextRequest) {
-  if (!computerMoneyScreenOn()) return NextResponse.json({ error: 'Not found' }, { status: 404 });
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
   try {

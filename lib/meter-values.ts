@@ -235,7 +235,8 @@ export const METER_RANGES: Record<keyof MeterSettings, MeterRange> = {
   storageMicrosPerGbMonth: { min: 0, max: 1_000_000_000_000 },
   atOnceMember: { min: 1, max: 100_000 },
   atOnceAll: { min: 1, max: 1_000_000 },
-  appUseMicros: { min: 0, max: 1_000_000_000 },
+  // Never 0: a step counted at nothing is never stopped by the App limits. Empty uses the provider's price list; a limit of 0 pauses.
+  appUseMicros: { min: 1, max: 1_000_000_000 },
   appUseCeilingMicros: { min: 0, max: 1_000_000_000_000_000 },
   appUseMemberCeilingMicros: { min: 0, max: 1_000_000_000_000 },
   speechCeilingSeconds: { min: 0, max: 1_000_000_000 },
@@ -404,3 +405,6 @@ export function usageWords(left: number): UsageWords {
 export function nextMonthStart(now: Date): Date {
   return monthOf(now).end;
 }
+
+/** The one funding account that is Universe's own. */
+export const PLATFORM_ACCOUNT_ID = 'funding-platform';

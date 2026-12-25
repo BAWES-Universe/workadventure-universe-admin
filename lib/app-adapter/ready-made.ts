@@ -9,7 +9,7 @@ import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { getMeterSettings } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
-import { personKeyOf } from '@/lib/meter-values';
+import { monthOf, personKeyOf } from '@/lib/meter-values';
 import { priceCall } from '@/lib/composio-rates';
 import { readComposioBilling } from '@/lib/composio-billing';
 import { truncateDetail, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
@@ -371,14 +371,27 @@ async function appIsOn(toolkit: string): Promise<boolean> {
   return (await resolveOnApp(toolkit)) !== null;
 }
 
-/** What a person is told when the month's spending stop holds a use back: plain words, and nothing was asked of the App. */
-export const APP_STOPPED_WORDS = 'Apps are resting right now: the month’s limit for using them has been reached. Nothing was done. Try again later.';
+/** Why the month's spending stop held a use back (lib/app-use-cap.ts). */
+export type AppStop = 'person' | 'month' | 'not_set';
+
+/**
+ * What a person is told when the month's spending stop holds a use back: which limit it was (their own share, the one everyone shares,
+ * or one nobody has set), when it comes back, that nothing was asked of the App, and what still works.
+ */
+export function appStoppedWords(why: AppStop, now: Date = new Date()): string {
+  const still = 'Still working: Apps you connected with your own key, and chat with me.';
+  if (why === 'not_set') return `Apps that Universe pays for aren’t set up yet, so nothing was done. ${still}`;
+  const name = (date: Date, options: Intl.DateTimeFormatOptions) => date.toLocaleDateString('en-GB', { ...options, timeZone: 'UTC' });
+  const month = name(now, { month: 'long' });
+  const used = why === 'person' ? `Your App allowance for ${month} is used up.` : `The App allowance everyone shares is used up for ${month}.`;
+  return `${used} It comes back on ${name(monthOf(now).end, { day: 'numeric', month: 'long' })}. Nothing was done. ${still}`;
+}
 
 /** What a person is told when the check of the limits could not be made (the books did not answer): not the limit's words, since no limit was reached. Nothing was done; asking again works. */
 export const APP_BUSY_WORDS = 'Apps are busy right now. Nothing was done. Try again in a moment.';
 
 /** The words for a use that was held back, by why: the limit's own, or "busy" when the check itself failed. */
-const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : APP_STOPPED_WORDS);
+const heldWords = (stopped: AppStop | 'busy'): string => (stopped === 'busy' ? APP_BUSY_WORDS : appStoppedWords(stopped));
 
 export type ReadyMadeLinkOutcome =
   | { status: 'done'; answer: LinkAnswer }
@@ -489,7 +502,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
 }
 
 /** The answer of a link to a call that was held back: a tool result that says so (an error the Brick reads and tells the person), as the link itself would send one. */
-function stoppedAnswer(id: unknown, why: string): LinkAnswer {
+function stoppedAnswer(id: unknown, why: AppStop | 'busy'): LinkAnswer {
   const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: heldWords(why) }], isError: true } };
   return { status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify(body) };
 }
@@ -632,7 +645,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   }
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
-  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
+  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: appStoppedWords(written.stopped), stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {
