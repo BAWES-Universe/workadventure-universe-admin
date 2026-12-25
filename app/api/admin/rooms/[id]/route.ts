@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
+import { deleteWithBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
 import {
@@ -608,7 +608,7 @@ export async function DELETE(
     }
     
     // The row as deleted: a rename during this request must not move the file another room now has at the old address.
-    const deleted = await deleteWithHiddenBotData({ roomId: id }, () => prisma.room.delete({
+    const deleted = await deleteWithBotData({ roomId: id }, (tx) => tx.room.delete({
       where: { id }, include: { world: { select: { slug: true, universe: { select: { slug: true } } } } },
     }));
     // Only after the room is gone: a delete that failed must leave its map where it is.

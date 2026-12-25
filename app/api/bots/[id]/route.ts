@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { deleteWithHiddenBotData, mustStayPrivateAfterMove } from '@/lib/bot-privacy';
+import { deleteWithBotData, mustStayPrivateAfterMove } from '@/lib/bot-privacy';
 import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { mayReadRoomBots } from '@/lib/bot-room-access';
 import { maySeeBotPrivateParts, toPublicBotCard } from '@/lib/bot-public-card';
@@ -739,7 +739,7 @@ export async function DELETE(
 
     // Delete bot. deleteMany, not delete: when two deletes of the same bot overlap (a double tap), the second finds
     // nothing left to delete; that is "not found", not a server error.
-    const { count } = await deleteWithHiddenBotData({ id }, () => prisma.bot.deleteMany({ where: { id } }));
+    const { count } = await deleteWithBotData({ id }, (tx) => tx.bot.deleteMany({ where: { id } }));
     // Its tools' sign-in cards on Orbit home go with it (game #1819)
     if (count > 0) await syncToolSignInNotices(id);
     if (count === 0) {
