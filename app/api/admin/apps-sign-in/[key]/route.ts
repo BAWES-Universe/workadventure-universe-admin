@@ -45,7 +45,7 @@ export async function GET(request: NextRequest, { params }: Params) {
     if (!view) return notFound();
     // Their own Brick can help with an App that wants Universe registered first: it opens in the game with the request ready to send
     const brick = (await listBricks(admin.id))[0];
-    return NextResponse.json({ ...view, brick: brick ? { name: brick.name, startUrl: `${getPlayOrigin()}/#connectHelp=${encodeURIComponent(key)}` } : null });
+    return NextResponse.json({ ...view, brick: brick ? { name: brick.name, playUrl: getPlayOrigin() } : null });
   } catch (error) {
     return failed('read how an App signs in', error);
   }

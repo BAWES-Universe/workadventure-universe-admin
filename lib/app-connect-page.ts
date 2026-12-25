@@ -4,7 +4,7 @@ import { connectedState } from '@/lib/app-connections';
 import { codesEnded } from '@/lib/app-codes-ended';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { readOwnSignIn, type OwnSignInView } from '@/lib/app-own-sign-in';
-import { getOAuthCallbackUrl, getOAuthCallbackBase } from '@/lib/oauth-callback';
+import { sealRegisterHelp, universeToRegister } from '@/lib/app-register-help';
 import { findSignIn, type DiscoveryFetch } from '@/lib/mcp/oauth-discovery';
 import { findMcpLink } from '@/lib/mcp/find-link';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
@@ -28,7 +28,7 @@ export interface ConnectPageView extends OwnSignInView {
   /** The ready-made way can be picked and is up. */
   readyMadeOn: boolean;
   /** The App stopped accepting the codes a super admin gave it: new ones are asked for here. */
-  codesEnded: { developerUrl: string | null } | null;
+  codesEnded: { developerUrl: string | null; help: string } | null;
   /** What an App that wants Universe to register first is given. */
   register: { name: string; logo: string | null; returnAddress: string | null };
 }
@@ -59,7 +59,7 @@ export async function readConnectPage(key: string, now: Date = new Date()): Prom
   const [view, app] = await Promise.all([readOwnSignIn(key), resolveApp(key)]);
   if (!view || !app || !view.available) return null;
   const [connected, uses, actions, kept] = await Promise.all([connectedPeople(key), usesThisMonth(key, now), readyMadeActions(key), prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, enabled: true }, select: { authConfig: true } })]);
-  const base = getOAuthCallbackBase();
+  const ended = await codesEnded(key, kept?.authConfig ?? null);
   return {
     ...view,
     logo: app.logoUrl ? logoPath(key) : null,
@@ -67,8 +67,8 @@ export async function readConnectPage(key: string, now: Date = new Date()): Prom
     uses,
     actions,
     readyMadeOn: adapterIsOn() && app.enabled,
-    codesEnded: await codesEnded(key, kept?.authConfig ?? null),
-    register: { name: 'Universe', logo: base ? `${base}/assets/icon-512x512.png` : null, returnAddress: getOAuthCallbackUrl() },
+    codesEnded: ended ? { ...ended, help: sealRegisterHelp(key, ended.developerUrl) } : null,
+    register: universeToRegister(),
   };
 }
 
@@ -76,7 +76,7 @@ export type ConnectCheck =
   /** The address has a sign-in and takes Universe by itself (or a client is already kept for it). */
   | { status: 'works'; serverUrl: string; checkedAt: string }
   /** It has a sign-in, and wants Universe registered at the App first. */
-  | { status: 'register'; serverUrl: string; developerUrl: string | null; checkedAt: string }
+  | { status: 'register'; serverUrl: string; developerUrl: string | null; help: string; checkedAt: string }
   | { status: 'none'; reason: 'no_link' | 'no_sign_in' | 'takes_key' | 'not_public' };
 
 /** Every request is made to the address that was checked, and no redirect is followed. */
@@ -112,5 +112,5 @@ export async function checkConnectAddress(key: string, typed: string, now: Date 
   const checkedAt = now.toISOString();
   const kept = await prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, serverUrl, authConfig: { not: null } } });
   if (kept || found.registrationEndpoint) return { status: 'works', serverUrl, checkedAt };
-  return { status: 'register', serverUrl, developerUrl: found.documentationUrl, checkedAt };
+  return { status: 'register', serverUrl, developerUrl: found.documentationUrl, help: sealRegisterHelp(key, found.documentationUrl, now.getTime()), checkedAt };
 }

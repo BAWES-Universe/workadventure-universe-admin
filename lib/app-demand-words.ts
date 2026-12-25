@@ -153,6 +153,20 @@ export const connectWords = {
   brickTitle: (brick: string) => `${brick} can do this with you`,
   brickLine: (app: string) => `It opens ${app}’s page and fills in the form. You sign in and press Create.`,
   brickStart: (brick: string) => `Start with ${brick}`,
+  /** Put in the chat with their Brick, unsent. The codes stay on the screen: they are never written into a chat. */
+  askBrick: (given: { app: string; developerUrl: string | null; name: string; logo: string | null; returnAddress: string | null; page: string | null }) =>
+    [
+      `Help me register Universe with ${given.app}, so people can connect their ${given.app} accounts.`,
+      given.developerUrl ? `Open ${given.developerUrl} on your computer and start a new sign-in (OAuth) app.` : `Find ${given.app}’s page for developers, open it on your computer and start a new sign-in (OAuth) app.`,
+      'Fill in the form:',
+      `Name: ${given.name}`,
+      given.logo && `Logo: ${given.logo}`,
+      given.returnAddress && `Return address: ${given.returnAddress}`,
+      'Stop before Create. I’ll sign in and press it myself.',
+      `Don’t write the Client ID or secret in this chat: leave them on the screen and I’ll paste them into Orbit${given.page ? `: ${given.page}` : '.'}`,
+    ]
+      .filter(Boolean)
+      .join('\n'),
   yourself: 'Or do it yourself',
   openPage: (app: string) => `Open ${app}’s page for developers`,
   findPage: (app: string) => `It is usually linked from ${app}’s help pages.`,

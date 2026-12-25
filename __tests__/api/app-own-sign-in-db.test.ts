@@ -24,6 +24,8 @@ import { GET as catalog } from '@/app/api/me/apps/catalog/route';
 import { offerableForBrick } from '@/lib/app-offerable';
 import { demandReport } from '@/lib/app-demand';
 import { tellCodesEnded } from '@/lib/app-codes-ended';
+import { sealRegisterHelp } from '@/lib/app-register-help';
+import { POST as registerHelp } from '@/app/api/me/apps/register-help/route';
 import { checkAppUse, createConnection, grantToBrick, listConnections } from '@/lib/app-connections';
 import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
 import { pauseCapability, resumeCapability } from '@/lib/capability-pause';
@@ -162,7 +164,22 @@ run('an App with its own sign-in, in a real database', () => {
     expect(await check(ADDRESS)).toEqual({ status: 'works', serverUrl: ADDRESS, checkedAt: expect.any(String) });
     expect(mockApp.mock.calls.map(([url]) => url).filter((url: string) => url.endsWith('/register'))).toEqual([]);
     appAnswers({ register: false });
-    expect(await check(ADDRESS)).toEqual({ status: 'register', serverUrl: ADDRESS, developerUrl: null, checkedAt: expect.any(String) });
+    const register = await check(ADDRESS);
+    expect(register).toEqual({ status: 'register', serverUrl: ADDRESS, developerUrl: null, help: expect.stringMatching(/^[A-Za-z0-9_-]+$/), checkedAt: expect.any(String) });
+    // The words for their Brick are Orbit's own, for a super admin with a token Orbit made
+    const ask = async (token: string) => {
+      const response = await registerHelp(request('/api/me/apps/register-help', { method: 'POST', body: { token } }));
+      return { status: response.status, body: await response.json() };
+    };
+    const said = await ask(register.help);
+    expect(said.status).toBe(200);
+    expect(said.body.words).toContain(`Help me register Universe with Attio ${tag}`);
+    expect(said.body.words).toContain('Stop before Create');
+    expect(said.body.words).toContain(`/admin/ai-providers/apps/${KEY}`);
+    expect((await ask('made-up')).status).toBe(404);
+    expect((await ask(sealRegisterHelp(KEY, null, Date.now() - 8 * 86_400_000))).status).toBe(404);
+    asSara();
+    expect((await ask(register.help)).status).toBe(403);
     mockApp.mockImplementation(async () => new Response('', { status: 404 }));
     expect(await check(ADDRESS)).toEqual({ status: 'none', reason: 'no_sign_in' });
     expect(await check('https://10.0.0.1/mcp')).toEqual({ status: 'none', reason: 'not_public' });
@@ -233,7 +250,7 @@ run('an App with its own sign-in, in a real database', () => {
     await tellCodesEnded(`mine-${tag}`);
     await tellCodesEnded(`mine-${tag}`);
     expect(await told()).toEqual([expect.objectContaining({ title: `Attio ${tag} stopped accepting Universe’s codes`, href: `/admin/ai-providers/apps/${KEY}` })]);
-    expect((await read()).codesEnded).toEqual({ developerUrl: null });
+    expect((await read()).codesEnded).toEqual({ developerUrl: null, help: expect.any(String) });
 
     // New codes: what was said about the old ones is over
     await save({ on: true, serverUrl: ADDRESS, clientId: `new-${tag}`, clientSecret: 'another' });

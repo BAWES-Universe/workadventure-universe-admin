@@ -12,9 +12,9 @@ import styles from '../../../components/ds/ds.module.css';
 import { connectWords as words } from '@/lib/app-demand-words';
 import type { ConnectCheck, ConnectPageView } from '@/lib/app-connect-page';
 
-type View = ConnectPageView & { brick: { name: string; startUrl: string } | null };
+type View = ConnectPageView & { brick: { name: string; playUrl: string } | null };
 /** Registering at the App: the address the codes are for, where its page for developers is, and whether the codes it had stopped working. */
-type Register = { serverUrl: string; developerUrl: string | null; ended?: boolean };
+type Register = { serverUrl: string; developerUrl: string | null; help: string; ended?: boolean };
 
 const shown = (address: string) => address.replace(/^https:\/\//i, '').replace(/\/$/, '');
 const hostOf = (address: string) => shown(address).split('/')[0];
@@ -76,7 +76,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
       setView(next);
       setTyped(next.address);
       // Codes the App stopped accepting: the page opens at the steps that bring new ones
-      if (next.on && next.codesEnded) setRegister({ serverUrl: next.address, developerUrl: next.codesEnded.developerUrl, ended: true });
+      if (next.on && next.codesEnded) setRegister({ serverUrl: next.address, developerUrl: next.codesEnded.developerUrl, help: next.codesEnded.help, ended: true });
       if (next.address) void runCheck(next.address);
     } catch {
       setFailed('load');
@@ -101,8 +101,12 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
       }
       if (response.status === 422) {
         const said = (await response.json().catch(() => null)) as { code?: string; developerUrl?: string | null; message?: string } | null;
-        if (said?.code === 'register') setRegister({ serverUrl: String(body.serverUrl), developerUrl: said.developerUrl ?? null });
-        else setError(said?.message ?? words.failed);
+        if (said?.code !== 'register') setError(said?.message ?? words.failed);
+        else {
+          const checked = await runCheck(String(body.serverUrl));
+          if (checked?.status === 'register') setRegister({ serverUrl: checked.serverUrl, developerUrl: checked.developerUrl, help: checked.help });
+          else setError(said.message ?? words.failed);
+        }
         return false;
       }
       if (!response.ok) throw new Error('save');
@@ -125,7 +129,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
     setError(null);
     const result = await runCheck(address);
     if (!result) return setError(words.failed);
-    if (result.status === 'register') return setRegister({ serverUrl: result.serverUrl, developerUrl: result.developerUrl });
+    if (result.status === 'register') return setRegister({ serverUrl: result.serverUrl, developerUrl: result.developerUrl, help: result.help });
     if (result.status === 'works') await save({ on: true, serverUrl: result.serverUrl });
   };
 
@@ -370,7 +374,7 @@ function RegisterFirst({ view, register, saving, error, onSave, onKeep }: {
             <p className="text-sm text-muted-foreground">{words.brickLine(app)}</p>
           </div>
           <Button asChild className="h-11">
-            <a href={view.brick.startUrl} target="_blank" rel="noreferrer" data-testid="connect-start">{words.brickStart(view.brick.name)}</a>
+            <a href={`${view.brick.playUrl}/#connectHelp=${register.help}`} target="_blank" rel="noreferrer" data-testid="connect-start">{words.brickStart(view.brick.name)}</a>
           </Button>
         </div>
       )}

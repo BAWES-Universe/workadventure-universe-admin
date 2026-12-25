@@ -28,7 +28,7 @@ const view = (over: Record<string, unknown> = {}) => ({
   readyMadeOn: true,
   codesEnded: null,
   register: { name: 'Universe', logo: 'https://orbit.example/assets/icon-512x512.png', returnAddress: 'https://orbit.example/api/mcp/oauth/callback' },
-  brick: { name: 'Scout', startUrl: 'https://play.example/#connectHelp=linear' },
+  brick: { name: 'Scout', playUrl: 'https://play.example' },
   ...over,
 });
 
@@ -140,7 +140,7 @@ describe('How an App’s accounts connect', () => {
   });
 
   it('shows how to register first only for an App that wants it, with the Brick or by hand', async () => {
-    serve({ page: view({ name: 'Pearl CRM', connected: 0 }), check: { status: 'register', serverUrl: 'https://mcp.pearlcrm.example/mcp', developerUrl: 'https://developers.pearlcrm.example/apps', checkedAt: works.checkedAt } });
+    serve({ page: view({ name: 'Pearl CRM', connected: 0 }), check: { status: 'register', serverUrl: 'https://mcp.pearlcrm.example/mcp', developerUrl: 'https://developers.pearlcrm.example/apps', help: 'sealed-token', checkedAt: works.checkedAt } });
     await open();
     expect(screen.queryByTestId('connect-register')).not.toBeInTheDocument();
     fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'pearlcrm.example' } });
@@ -148,7 +148,7 @@ describe('How an App’s accounts connect', () => {
     expect(screen.getByText('Pearl CRM wants Universe to register first')).toBeInTheDocument();
     expect(screen.getByTestId('connect-people')).toHaveTextContent('New App, not connected yet');
     expect(screen.getByTestId('connect-start')).toHaveTextContent('Start with Scout');
-    expect(screen.getByTestId('connect-start')).toHaveAttribute('href', 'https://play.example/#connectHelp=linear');
+    expect(screen.getByTestId('connect-start')).toHaveAttribute('href', 'https://play.example/#connectHelp=sealed-token');
     expect(screen.getByTestId('connect-open')).toHaveAttribute('href', 'https://developers.pearlcrm.example/apps');
     expect(screen.getByText('developers.pearlcrm.example')).toBeInTheDocument();
     expect(screen.getByTestId('connect-ends')).toHaveTextContent('Orbit tells you and links back here');
@@ -168,7 +168,7 @@ describe('How an App’s accounts connect', () => {
   });
 
   it('opens at the steps for new codes when the App stopped accepting the ones it had', async () => {
-    serve({ page: view({ on: true, address: 'https://mcp.linear.app/mcp', codesEnded: { developerUrl: null } }) });
+    serve({ page: view({ on: true, address: 'https://mcp.linear.app/mcp', codesEnded: { developerUrl: null, help: 'sealed-token' } }) });
     await open();
     expect(screen.getByText('Linear stopped accepting Universe’s codes')).toBeInTheDocument();
     expect(screen.getByTestId('connect-people')).toHaveTextContent('38 people use it');
