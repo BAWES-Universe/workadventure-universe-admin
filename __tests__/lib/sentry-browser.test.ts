@@ -64,6 +64,15 @@ describe('a parameter after an encoded #', () => {
   });
 });
 
+it.each([
+  ['/x?user[access%5Ftoken]=ENCSECRET', '/x?user[access%5Ftoken]=[Filtered]'],
+  ['/x?user[access_token]=ENCSECRET', '/x?user[access_token]=[Filtered]'],
+  [String.raw`{"password":"a?x%5Ftoken=b\"ENCSECRET"}`, '{"password":"[Filtered]"}'],
+  [String.raw`{"password":"a?token=b\"ENCSECRET"}`, '{"password":"[Filtered]"}'],
+])('leaves nothing of the secret in %s', (text, expected) => {
+  expect(withoutCredentialText(text)).toBe(expected);
+});
+
 describe('the browser', () => {
   it('keeps no console line', () => {
     expect(withoutConsoleBreadcrumbs({ category: 'console', message: 'hello Mona' })).toBeNull();
