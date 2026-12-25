@@ -577,4 +577,17 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await prisma.userNotice.count({ where: { userId: sara.id, dedupeKey: { startsWith: `model:${providerId}:` }, dismissedAt: null } })).toBe(0);
   });
 
+  it('a refusal on a model the provider refuses is taken back from the Brick’s run, though the key stays Working', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    const brick = await createBrick({ ownerId: sara.id, name: 'Mine' });
+    await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: providerId, aiModel: 'gpt-y' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x', 'gpt-y'], facts: {} });
+    (probeChat as jest.Mock).mockImplementation(async ({ model }: { model: string }) => (model === 'gpt-y' ? { ok: false, reason: 'rejected', status: 403, message: 'no' } : { ok: true }));
+    await recordReply(providerId, { ok: false, status: 403 }, brick.id, 'gpt-y');
+    expect(await runOf(providerId)).toEqual({});
+    expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ downSince: null, settings: { refusedModels: { 'gpt-y': expect.any(String) } } });
+  });
+
 });

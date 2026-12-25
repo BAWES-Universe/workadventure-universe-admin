@@ -368,14 +368,16 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent }: { askCha
       return { ok: true, checkModel: found.model, facts: (models.ok ? models.facts[found.model] : undefined) ?? {} };
     }
     // A 403 is one model's too (an organization not verified for it): the key is judged on the others
-    if (!chat.ok && refusesModel(chat) && others.length > 0) {
+    // No credit for it can be its alone too (a paid model beside a free one): it gives way only when another really replies
+    if (!chat.ok && (refusesModel(chat) || chat.reason === 'credit') && others.length > 0) {
       // Ones already known to be refused are asked only when nothing else is left
       const untried = others.filter((model) => model !== seen.refused && !isRefusedModel(key.settings, model));
       const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true, ...size }, untried.length > 0 ? untried : others, info.suggestedModel, undefined, models.ok ? models.facts : {});
       // The check model is marked whichever way it was refused: a lend may not include the one taking its place, and must not fall back to it
       const dropped = { refused: [asked] };
       // None answering says why; a refused call with a tool in it says less than the check model being gone
-      if (!found.ok) return { ...failed(found.reason === 'request' ? chat : found), ...dropped };
+      // ...and with none, no credit is the account's, not this model's
+      if (!found.ok) return chat.reason === 'credit' ? failed(chat) : { ...failed(found.reason === 'request' ? chat : found), ...dropped };
       return { ok: true, checkModel: found.model, facts: (models.ok ? models.facts[found.model] : undefined) ?? {}, ...dropped, ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}) };
     }
     if (!chat.ok && chat.reason !== 'request') return failed(chat);
@@ -639,7 +641,7 @@ export async function recordReply(
     if (!run || (botId && !(await mayRunOn(key, botId)))) return;
     const check = await checkAfterReply(key, run, sent);
     // The key had its check for now, so a second model that is refused is asked on its own turn
-    if (!check && outcome.status === 403 && sent) await askSentModelIfDue(key, sent);
+    if (!check && outcome.status === 403 && sent && (await askSentModelIfDue(key, sent)) && noted && botId) await takeBackRefusal(providerId, botId, noted, true);
     // Only a check that says the key itself is Down, or the model refused: one that could not tell leaves the Brick's run as it is
     const keyDown = check && !check.ok && !('busy' in check) && check.reason !== 'stopped';
     const modelRefused = !!sent && !!check?.refused?.includes(sent);

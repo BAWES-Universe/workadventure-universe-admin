@@ -110,22 +110,32 @@ export async function askModelNow(key: MarkedKey, model: string): Promise<void> 
 const askedOnReport = new Map<string, number>();
 
 /** A refused reply on a model while the key's one check is already taken: that model is asked by itself, and marked if refused. */
-export async function askSentModelIfDue(key: MarkedKey, model: string, now = new Date()): Promise<void> {
+export async function askSentModelIfDue(key: MarkedKey & { model?: string | null }, model: string, now = new Date()): Promise<boolean> {
+  // The check model is left to the key's check, which saves a tested model in its place when it marks it
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  if (kind && key.model && cleanModelId(model, kind) === cleanModelId(key.model, kind)) return false;
   const id = `${key.providerId}|${model}`;
-  if (now.getTime() - (askedOnReport.get(id) ?? 0) < RECHECK_MS) return;
+  if (now.getTime() - (askedOnReport.get(id) ?? 0) < RECHECK_MS) return false;
   askedOnReport.set(id, now.getTime());
   const chat = await ask(key, model);
-  if (chat && !chat.ok && (chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403))) await markModels(key, { refused: [model] });
+  if (!chat || chat.ok || !(chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403))) return false;
+  await markModels(key, { refused: [model] });
+  return true;
 }
 
-/** The models a live Brick on the key, or a lend of it, could be served: the check model, their picks and what lends name. */
+/** The models a live Brick on the key, or a lend of it, could be served: the check model, their picks, what lends name and the ones that see. */
 async function neededModels(key: MarkedKey & { model?: string | null }): Promise<Set<string>> {
-  const [bricks, lends] = await Promise.all([
+  const [bricks, lends, seeing] = await Promise.all([
     prisma.bot.findMany({ where: { aiProviderRef: key.providerId, deletedAt: null }, select: { aiModel: true } }),
     prisma.aiKeyLend.findMany({ where: { providerId: key.providerId }, select: { models: true } }),
+    // Bricks on any key that picked a model of this one to look at pictures
+    prisma.bot.findMany({ where: { deletedAt: null, behaviorConfig: { path: ['vision', 'keyId'], equals: key.providerId } }, select: { behaviorConfig: true } }),
   ]);
-  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
-  const named = [key.model, ...bricks.map((brick) => brick.aiModel), ...lends.flatMap((lend) => (Array.isArray(lend.models) ? lend.models : []))];
+  const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
+  const kind = info?.kind;
+  const picked = seeing.map((brick) => (brick.behaviorConfig as { vision?: { model?: unknown } } | null)?.vision?.model);
+  const documented = Object.entries(info?.knownFacts ?? {}).flatMap(([model, fact]) => (fact.vision === true ? [model] : []));
+  const named = [key.model, ...bricks.map((brick) => brick.aiModel), ...lends.flatMap((lend) => (Array.isArray(lend.models) ? lend.models : [])), ...picked, ...documented];
   return new Set(named.filter((model): model is string => typeof model === 'string').map((model) => (kind ? cleanModelId(model, kind) : model)));
 }
 

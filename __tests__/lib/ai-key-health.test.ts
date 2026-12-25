@@ -1414,6 +1414,17 @@ describe('health is kept for each model', () => {
     expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true, sent: 'deepseek-v4-pro' })).toEqual({ ok: true, refused: ['deepseek-v4-pro'] });
   });
 
+  it('no credit for the check model alone hands the check to a model that replies; none replying takes the key Down for credit', async () => {
+    probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
+    const broke = { ok: false, reason: 'credit', status: 402, message: 'no credit' };
+    chat.mockResolvedValueOnce(broke).mockResolvedValue({ ok: true });
+    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true })).toMatchObject({ ok: true, checkModel: 'deepseek-v4-pro', refused: ['deepseek-v4-flash'] });
+    chat.mockReset().mockResolvedValue(broke);
+    const none = await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true });
+    expect(none).toMatchObject({ ok: false, reason: 'credit' });
+    expect(none.refused).toBeUndefined();
+  });
+
   it('a Down key whose check model turns the test down moves to another that replies', async () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
     chat.mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' }).mockResolvedValue({ ok: true });
