@@ -746,16 +746,17 @@ export async function goalsStanding(ownerId: string, now: Date = new Date(), db:
     settings ?? getBrickLimits(),
     runningExtra(ownerId, now, db),
   ]);
-  const idle = { windowStart: null, resumesAt: null, chat: 0, tasks: 0, inFlight: 0, hold: null };
   // Extra usage a super admin gave (game #1999) raises the person's window while it runs, a multiple of the usual or no limit, so goals and
-  // tasks and their share rise with it, exactly as chat does: a person with room on their usage bar is never held
-  if (extra?.noLimit) return { noLimit: true, total: 0, percent: goalsShare, share: 0, ...idle };
-  const total = signedIn * (extra?.multiplier ?? 1);
-  const share = Math.max(1, Math.floor((total * goalsShare) / 100));
+  // tasks and their share rise with it, exactly as chat does: a person with room on their usage bar is never held. With no limit there
+  // is no total or share, and what was used is still counted, as it is shown beside the runs
+  const noLimit = !!extra?.noLimit;
+  const total = noLimit ? 0 : signedIn * (extra?.multiplier ?? 1);
+  const share = noLimit ? 0 : Math.max(1, Math.floor((total * goalsShare) / 100));
+  const idle = { noLimit, windowStart: null, resumesAt: null, chat: 0, tasks: 0, inFlight: 0, hold: null };
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
   const ends = window ? new Date(window.startedAt.getTime() + windowHours * 60 * MINUTE) : null;
   // No window, or one that has ended, has nothing counted in it
-  if (!window || !ends || ends <= now) return { noLimit: false, total, percent: goalsShare, share, ...idle };
+  if (!window || !ends || ends <= now) return { total, percent: goalsShare, share, ...idle };
   // What was used and what runs still hold are read in ONE statement, so both come from the same snapshot: a call recorded while this reads is
   // either counted as usage or still holds its run's place, never neither. A run still holds its place until a call of its own that is counted
   // here (the same rows the task count takes: a task call, not an error, not a greeting, not on a personal key, inside the window) has been written, so a failed call
@@ -773,8 +774,8 @@ export async function goalsStanding(ownerId: string, now: Date = new Date(), db:
   const counted = Number(rows[0]?.counted ?? 0);
   const tasks = Number(rows[0]?.counted_tasks ?? 0);
   const inFlight = Number(rows[0]?.in_flight ?? 0);
-  const hold: GoalsHold | null = counted + inFlight >= total ? 'window_full' : tasks + inFlight >= share ? 'share_full' : null;
-  return { noLimit: false, total, percent: goalsShare, share, windowStart: window.startedAt, resumesAt: ends, chat: counted - tasks, tasks, inFlight, hold };
+  const hold: GoalsHold | null = noLimit ? null : counted + inFlight >= total ? 'window_full' : tasks + inFlight >= share ? 'share_full' : null;
+  return { noLimit, total, percent: goalsShare, share, windowStart: window.startedAt, resumesAt: ends, chat: counted - tasks, tasks, inFlight, hold };
 }
 
 /**

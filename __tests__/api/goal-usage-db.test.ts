@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
+import { recordGrant } from '@/lib/meter-grants';
 import { goalUsage } from '@/lib/goal-usage';
 import { claimWork, goalsRoom } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
@@ -85,6 +86,18 @@ run('goals and tasks on the Usage page', () => {
     expect(now.runs.reduce((sum, one) => sum + one.steps, 0) + now.split.chat).toBe(now.split.chat + now.split.tasks);
     // The same answer the run check gives
     expect((await goalsRoom(omar.id)).ok).toBe(false);
+  });
+
+  it('still counts what the window used under a grant with no limit, so the figures add up with the runs', async () => {
+    const huda = await person('huda');
+    await openWindow(huda);
+    const finished = await ran((await item(huda, {})).id);
+    await replies(huda, 1, { channel: 'task', brickRunId: finished.id });
+    await replies(huda, 2);
+    await recordGrant({ personId: huda.id, settlement: 'gift', startsAt: new Date(Date.now() - 1000), endsAt: new Date(Date.now() + 3_600_000), givenById: huda.id, grantKey: `goalusage-none-${randomUUID()}`, noLimit: true });
+    const now = await goalUsage(huda.id);
+    expect(now).toMatchObject({ state: 'no_limit', total: 0, share: 0, split: { chat: 2, tasks: 1, inFlight: 0 }, waiting: [] });
+    expect(now.runs.map((run) => run.steps)).toEqual([1]);
   });
 
   it('says the window is full when chat used it all', async () => {
