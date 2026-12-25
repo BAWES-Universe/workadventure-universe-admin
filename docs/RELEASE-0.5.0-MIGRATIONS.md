@@ -422,7 +422,7 @@ the statements it sends keep working against the new columns, which are all null
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 
-The release before looks Brick memory, Forgets and files up by email, so once this migration has run it no longer finds them and may write them again under the email. Deploy Orbit first and the game right after, and do not restart the old bot server in between: a bot server that restarts before the game deploy cannot bring back what it remembered about people who have no account and are known by email. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving. After the deploy, check that no old Orbit instance is still running.
+The release before looks Brick memory, Forgets and files up by email, so once this migration has run it no longer finds them and may write them again under the email. Deploy Orbit first and the game right after, and do not restart the old bot server in between: a bot server that restarts before the game deploy cannot bring back what it remembered about people who have no account and are known by email. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving. After the deploy, check that no old Orbit instance is still running. Until then, do not use a Brick's Forget.
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
 
