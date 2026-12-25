@@ -393,7 +393,7 @@ describe('files in bot chats (game #1508)', () => {
     });
 
     it('for the days the super admin sets, and older ones are removed', async () => {
-      const limits = { text: 2_000_000, findable: 30, guestDays: 1 };
+      const limits = { text: 2_000_000, findable: 30, guestDays: 1, zipTotalMb: 50, zipFileMb: 5 };
       const made = await addFile(song() as Parameters<typeof addFile>[0], { now: new Date('2026-09-01T00:00:00Z'), limits });
       const ref = { botId: 'bot1', person: person('owner'), chat: DM as never, ref: made.file.ref };
       await expect(getFile(ref, { now: new Date('2026-09-30T00:00:00Z'), limits })).resolves.toBeTruthy();
@@ -434,7 +434,7 @@ describe('files in bot chats (game #1508)', () => {
     it('refuses more than the super admin\'s limit, so nothing is cut without the bot server knowing, and never keeps the null character', async () => {
       const made = await addFile(song() as Parameters<typeof addFile>[0], { now: new Date() });
       const { keepFileText } = await import('@/lib/bot-files');
-      const ctx = { now: new Date(), limits: { text: 50, findable: 0, guestDays: 1 } };
+      const ctx = { now: new Date(), limits: { text: 50, findable: 0, guestDays: 1, zipTotalMb: 50, zipFileMb: 5 } };
       const input = { botId: 'bot1', person: person('owner'), chat: BUBBLE as never, ref: made.file.ref };
       await expect(keepFileText({ ...input, text: 'x'.repeat(51) }, ctx)).rejects.toMatchObject({ code: 'too_much_text', status: 413 });
       expect(db.parts).toHaveLength(0);
@@ -465,7 +465,7 @@ describe('files in bot chats (game #1508)', () => {
       it('keeps a 3,000,000 character text sent in 3 pieces whole, numbered on from each piece', async () => {
         const made = await addFile(song() as Parameters<typeof addFile>[0], { now: new Date() });
         const { keepFileText } = await import('@/lib/bot-files');
-        const ctx = { now: new Date(), limits: { text: 5_000_000, findable: 0, guestDays: 1 } };
+        const ctx = { now: new Date(), limits: { text: 5_000_000, findable: 0, guestDays: 1, zipTotalMb: 50, zipFileMb: 5 } };
         const input = { botId: 'bot1', person: person('owner'), chat: BUBBLE as never, ref: made.file.ref };
         const pieces = ['a', 'b', 'c'].map((letter) => letter.repeat(TEXT_PIECE_CHARS));
         const first = await keepFileText({ ...input, text: pieces[0], from: 0, last: false }, ctx);

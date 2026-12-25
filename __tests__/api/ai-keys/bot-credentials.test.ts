@@ -124,7 +124,16 @@ describe('GET /api/bots/:id/ai-credentials', () => {
       replyTokens: 32000, steps: 30, continuations: 2, messages: 20, readChars: 50000, waitSeconds: 60,
       artifactBytes: 2 * 1024 * 1024, artifactVersions: 0, artifactSaveSeconds: 30, artifactMediaBytes: 50 * 1024 * 1024, artifactMediaFiles: 50, guard: true,
       recentFiles: 5, findResults: 10, partChars: 8000, roomChars: 80000, fileTextChars: 2_000_000,
+      zipTotalBytes: 50 * 1024 * 1024, zipFileBytes: 5 * 1024 * 1024,
     });
+  });
+
+  it('serves the ZIP sizes a super admin saved on the Limits page, in bytes', async () => {
+    settings.findUnique.mockResolvedValue({ key: 'bot-limits', value: { files: { zipTotalMb: 200, zipFileMb: 10 } } });
+    bot.findUnique.mockResolvedValue(botOn('universe-ai'));
+    provider.findFirst.mockResolvedValue(deepseek);
+    const body = await (await ask()).json();
+    expect(body.limits).toMatchObject({ zipTotalBytes: 200 * 1024 * 1024, zipFileBytes: 10 * 1024 * 1024 });
   });
 
   it('serves Universe AI’s saved limits, lowered (never raised) by the bot’s own', async () => {
