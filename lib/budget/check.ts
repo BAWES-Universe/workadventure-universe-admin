@@ -18,7 +18,7 @@ const CHECK_SETTING = 'budget-check';
 export const CHECK_EVERY_MS = 15 * 60 * 1000;
 export const BUDGET_PATH = '/admin/ai-providers/costs';
 /** Where a shared limit is changed. */
-export const LIMITS_PATH = '/admin/ai-providers';
+export const LIMITS_PATH = '/admin/limits';
 const NOTICE_KIND = 'budget';
 
 export async function getWarnSettings(): Promise<WarnSettings> {

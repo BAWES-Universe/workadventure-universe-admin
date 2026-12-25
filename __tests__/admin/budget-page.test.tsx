@@ -77,7 +77,7 @@ it('shows what runs out first with the one fix for each, never both', async () =
   expect(within(speaking).getByRole('link', { name: /Top up/ }).getAttribute('href')).toBe('https://elevenlabs.io/app/subscription');
   expect(within(speaking).queryByRole('link', { name: 'Change this limit' })).toBeNull();
   const computers = screen.getByTestId('budget-running-limit_computers');
-  expect(within(computers).getByRole('link', { name: 'Change this limit' }).getAttribute('href')).toBe('/admin/ai-providers#limit-poolCeilingMicros');
+  expect(within(computers).getByRole('link', { name: 'Change this limit' }).getAttribute('href')).toBe('/admin/limits/safety#limit-poolCeilingMicros');
   expect(within(computers).queryByRole('link', { name: /Top up/ })).toBeNull();
 });
 
@@ -88,7 +88,7 @@ it('adds the month up, marks what was worked out, and opens the matching limit f
   const computers = screen.getByTestId('budget-area-computers');
   expect(computers.textContent).toContain('$22.10of $30.00');
   expect(computers.textContent).toContain('$1.20 more is held for running jobs');
-  expect(computers.getAttribute('href')).toBe('/admin/ai-providers#limit-poolCeilingMicros');
+  expect(computers.getAttribute('href')).toBe('/admin/limits/safety#limit-poolCeilingMicros');
   expect(screen.getByTestId('budget-area-speech').textContent).toContain('31 of 80 hours used');
   expect(screen.getByTestId('budget-area-apps').textContent).toContain('On pace to last the month');
   // Nothing priced is unknown, never zero

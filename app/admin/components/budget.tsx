@@ -23,7 +23,7 @@ import styles from './ds/ds.module.css';
  * is left at each paid service, when to warn, and who changed a limit. It changes no limit: rows lead to the Limits that do.
  */
 
-const limitHref = (id: string) => `/admin/ai-providers#limit-${id}`;
+const limitHref = (id: string) => `/admin/limits/safety#limit-${id}`;
 
 /** The limit each thing opens. */
 const LIMIT_OF: Record<'limit_computers' | 'limit_apps' | 'limit_speech', string> = { limit_computers: 'poolCeilingMicros', limit_apps: 'appUseCeilingMicros', limit_speech: 'speechCeilingSeconds' };

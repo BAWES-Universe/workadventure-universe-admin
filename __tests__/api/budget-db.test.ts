@@ -59,10 +59,9 @@ run('the Budget page and its warnings', () => {
     await prisma.budgetReading.deleteMany();
     await prisma.meterEvent.deleteMany();
     await prisma.meterReservation.deleteMany();
-    await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'instant-limits', 'budget-check', 'budget-soniox-key'] } } });
+    await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'budget-check', 'budget-soniox-key'] } } });
     await prisma.creditIssueSkip.deleteMany();
     await prisma.creditLot.deleteMany({ where: { slotKey: { startsWith: 'gift:budget-test' } } });
-    await prisma.instantRun.deleteMany({ where: { runKey: { startsWith: 'budget-test' } } });
     await prisma.appSetting.upsert({ where: { key: 'budget-warnings' }, create: { key: 'budget-warnings', value: { warnDays: 7, urgentDays: 2 } }, update: { value: { warnDays: 7, urgentDays: 2 } } });
     await prisma.budgetChange.deleteMany();
   };
@@ -599,14 +598,14 @@ run('the Budget page and its warnings', () => {
     expect(await homeTitles()).toEqual(['Computers: 50% of the monthly budget used']);
     const [notice] = await openNotices(people.boss.id);
     expect(notice.body).toBe('$21.00 of $40.00 used this month. Tap to change the limit.');
-    expect(notice.href).toBe('/admin/ai-providers');
+    expect(notice.href).toBe('/admin/limits');
     expect(await openNotices(people.other.id)).toHaveLength(0);
     const first = await claimMessages(at(0.02));
     expect(first).toHaveLength(1);
     expect(first[0]).toMatchObject({ botId: bossBrick, address: people.boss.matrix });
     expect(first[0].text).toContain('**Computers: 50% of the monthly budget used.**');
     expect(first[0].text).toContain('أجهزة الكمبيوتر: استُخدم 50% من ميزانية الشهر');
-    expect(first[0].text).toContain('[Open Limits · افتح الحدود](https://orbit.example.test/admin/ai-providers)');
+    expect(first[0].text).toContain('[Open Limits · افتح الحدود](https://orbit.example.test/admin/limits)');
     await messageSent(first[0].key, at(0.02));
 
     await spend(10);
@@ -665,41 +664,37 @@ run('the Budget page and its warnings', () => {
       await tellOnHome();
       return sayAll(when);
     };
-    expect(await step(80, now)).toEqual(['Connected Apps: 75% of the monthly limit used.']);
+    expect(await step(80, now)).toEqual(['Apps: 75% of the monthly limit used.']);
     expect(await step(70, at(0.01))).toEqual([]);
     expect(await step(40, at(0.02))).toEqual([]);
     // The notice still says the figure it was told with
     expect((await openNotices(people.boss.id))[0].body).toContain('$80.00 of $100.00 used this month.');
     expect(await step(80, at(0.03))).toEqual([]);
-    expect(await step(60, new Date('2031-04-02T00:00:00.000Z'))).toEqual(['Connected Apps: 50% of the monthly limit used.']);
+    expect(await step(60, new Date('2031-04-02T00:00:00.000Z'))).toEqual(['Apps: 50% of the monthly limit used.']);
     // A limit that was emptied leaves nothing to say
     await settleShares([], new Date('2031-04-02T01:00:00.000Z'));
     expect(await openShares()).toEqual([]);
     expect(await homeTitles()).toEqual([]);
   });
 
-  it('reads every shared limit: computers, connected Apps, speech, gifts and extra, Instant Apps', async () => {
+  it('reads every shared limit the Limits page lists: Apps, computers, voice, gifts and extra', async () => {
     await meter({ poolCeilingMicros: 40_000_000, appUseCeilingMicros: 20_000_000, appUseMemberCeilingMicros: 20_000_000, speechCeilingSeconds: 600, rolloutBudgetMicros: 10_000_000 });
-    await prisma.appSetting.create({ data: { key: 'instant-limits', value: { exposureCeilingMicros: 8_000_000 } } });
     await spend(10);
     await used('app_use', 'chat', 'app', 11_000_000, at(-0.05));
     await used('speech', 'chat', 'universe-ai', 100_000, at(-0.05), { quantity: 480 });
     await prisma.creditLot.create({ data: { slotKey: `gift:budget-test-${tag}`, subjectKey: `person:${people.other.id}`, periodKey: 'gift', fundingAccountId: 'funding-platform', personId: people.other.id, source: 'gift', amountMicros: BigInt(5_000_000), covers: ['computer'], startsAt: now, issuedAt: at(-0.05) } });
-    await prisma.instantRun.create({ data: { runKey: `budget-test-${tag}`, botId: 'brick-1', personId: people.other.id, toolSlug: 'search', toolkit: 'search', argsHash: 'a'.repeat(64), priceVersion: '1', topMicros: BigInt(8_000_000), holdMicros: BigInt(0), state: 'sent', providerUserId: 'x' } });
     const rows = await sharedLimits(now);
-    expect(rows.map((row) => `${row.item} ${row.percent} ${row.reached}`)).toEqual(['share_computers 25 0', 'share_apps 55 50', 'share_speech 80 75', 'share_gifts 50 50', 'share_instant 100 100']);
+    expect(rows.map((row) => `${row.item} ${row.percent} ${row.reached}`)).toEqual(['share_computers 25 0', 'share_apps 55 50', 'share_speech 80 75', 'share_gifts 50 50']);
     await look(now);
     expect(await sayAll(now)).toEqual([
-      'Connected Apps: 50% of the monthly limit used.',
+      'Apps: 50% of the monthly limit used.',
       'Gifts and extra: 50% of the monthly limit used.',
-      'Instant Apps: monthly limit used up.',
-      'Speech: 75% of the monthly limit used.',
+      'Voice: 75% of the monthly limit used.',
     ]);
     const bodies = (await openNotices(people.boss.id)).map((notice) => notice.body).sort();
     expect(bodies).toEqual([
       '$11.00 of $20.00 used this month. Tap to change the limit.',
       '$5.00 of $10.00 given this month. Tap to change the limit.',
-      '$8.00 of $8.00 used this month. New Instant App runs stop until you raise it, or until 1 April. Tap to change the limit.',
       '8 of 10 minutes used this month. Tap to change the limit.',
     ]);
   });

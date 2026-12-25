@@ -6,8 +6,6 @@ import { monthOf, type MeterSettings } from '@/lib/meter-values';
 import { getAppLimitPace, getAppUseReport } from '@/lib/app-use-report';
 import { USUAL_CALL_ROOM_MICROS, envelopeIn } from '@/lib/meter-allowance';
 import { rolloutThisMonth } from '@/lib/credit-funding';
-import { exposureIn } from '@/lib/instant/executor';
-import { getInstantLimitsStrict } from '@/lib/instant/state';
 import { servedVoiceLimits } from '@/lib/voice-limits';
 import { TOP_UP_URLS, accountOf, readBalance, servicesInUse, type FetchLike, type Service, type Source } from './providers';
 import { DAY_MS, MIN_FORECAST_DAYS, PACE_DAYS, noOutlook, outlookOf, paceOfReadings, paceOfUse, shareReached, type ItemId, type Outlook, type ShareItem, type ShareStep, type Unit, type WarningFacts } from './values';
@@ -123,14 +121,7 @@ function shareRow(item: ShareItem, measure: ShareRow['measure'], used: number, c
  */
 export async function sharedLimits(now: Date = new Date()): Promise<ShareRow[]> {
   const settings = await getMeterSettingsStrict();
-  const [envelope, apps, voice, rollout, instant, instantUsed] = await Promise.all([
-    envelopeIn(prisma, now, settings),
-    getAppUseReport(now),
-    servedVoiceLimits(),
-    rolloutThisMonth(now),
-    getInstantLimitsStrict(),
-    exposureIn(prisma, now),
-  ]);
+  const [envelope, apps, voice, rollout] = await Promise.all([envelopeIn(prisma, now, settings), getAppUseReport(now), servedVoiceLimits(), rolloutThisMonth(now)]);
   const computers = settings.poolCeilingMicros;
   const speech = settings.speechCeilingSeconds;
   // The platform account's own budget, when it has one, is the one giving goes by
@@ -141,7 +132,6 @@ export async function sharedLimits(now: Date = new Date()): Promise<ShareRow[]> 
     ...shareRow('share_apps', 'usd', apps.everyone.usedMicros, apps.everyone.limitMicros, apps.everyone.atLimit),
     ...shareRow('share_speech', 'seconds', apps.speech.usedSeconds, speech, speech !== null && speechOut(apps.speech.usedSeconds, voice.limits.replySeconds, speech)),
     ...shareRow('share_gifts', 'usd', rollout.issuedMicros, gifts, giftsOut),
-    ...shareRow('share_instant', 'usd', instantUsed, instant.exposureCeilingMicros, false),
   ];
 }
 

@@ -171,11 +171,11 @@ export function atMostWords(days: number, lang: Lang = 'en'): string {
 
 /**
  * The shares of a shared monthly limit that are told, as the Limits page says: "You're told at 50%, 75% and 100%." Each is told once a
- * month, beside the days-left warnings above. A warning never stops anything.
+ * month, beside the days-left warnings above, under the name the Limits page gives it. A warning never stops anything.
  */
 export const SHARE_STEPS = [50, 75, 100] as const;
 export type ShareStep = (typeof SHARE_STEPS)[number];
-export type ShareItem = 'share_computers' | 'share_apps' | 'share_speech' | 'share_gifts' | 'share_instant';
+export type ShareItem = 'share_computers' | 'share_apps' | 'share_speech' | 'share_gifts';
 
 /** The highest step reached, or 0 below the first one. `out` says there is no room for one more use, whatever the sum says. */
 export function shareReached(used: number, ceiling: number, out: boolean): ShareStep | 0 {
@@ -236,10 +236,9 @@ export const ITEM_NAMES: Record<Job, [string, string]> = {
   limit_apps: ['Connected Apps', 'التطبيقات المتصلة'],
   limit_speech: ['Speech', 'الكلام'],
   share_computers: ['Computers', 'أجهزة الكمبيوتر'],
-  share_apps: ['Connected Apps', 'التطبيقات المتصلة'],
-  share_speech: ['Speech', 'الكلام'],
+  share_apps: ['Apps', 'التطبيقات'],
+  share_speech: ['Voice', 'الصوت'],
   share_gifts: ['Gifts and extra', 'الهدايا والإضافي'],
-  share_instant: ['Instant Apps', 'التطبيقات الفورية'],
 };
 
 /** The row's job in words; a second row of the same job is numbered. */
@@ -265,12 +264,11 @@ export function warningTitle(facts: WarningFacts, lang: Lang = 'en'): string {
 const AT_LIMIT: Record<ShareItem, [string, string]> = {
   share_computers: ['New computer work waits', 'لا يبدأ عمل جديد على أجهزة الكمبيوتر'],
   share_apps: ['Steps in connected Apps wait', 'تتوقف خطوات التطبيقات المتصلة'],
-  share_speech: ['Speech on Universe AI stops', 'يتوقف الكلام على ذكاء Universe'],
+  share_speech: ['Voice on Universe AI stops', 'يتوقف الصوت على ذكاء Universe'],
   share_gifts: ['No more credit is given out', 'لا يُمنح رصيد جديد'],
-  share_instant: ['New Instant App runs stop', 'تتوقف التشغيلات الجديدة للتطبيقات الفورية'],
 };
 
-/** "$50.00 of $100.00 used this month.", or the same in minutes of speech; at 100% also what waits, and until when. */
+/** "$50.00 of $100.00 used this month.", or the same in minutes of voice; at 100% also what waits, and until when. */
 function shareBody(facts: WarningFacts, lang: Lang, timeZone?: string): string {
   const ar = lang === 'ar';
   const seconds = facts.measure === 'seconds';
