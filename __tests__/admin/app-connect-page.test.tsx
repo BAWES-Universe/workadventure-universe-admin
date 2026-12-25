@@ -9,11 +9,11 @@ const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
 const replace = jest.fn();
 jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
-jest.mock('next/link', () => ({ __esModule: true, default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => <a href={href} {...rest}>{children}</a> }));
 // The address comes to the page as a promise it reads with `use`: here the key is read at once
 jest.mock('react', () => ({ ...jest.requireActual('react'), use: (value: unknown) => value }));
 
 import AppConnectPage from '@/app/admin/ai-providers/apps/[key]/page';
+import { resolveRoute } from '@/app/admin/config/routes';
 
 const view = (over: Record<string, unknown> = {}) => ({
   available: true,
@@ -58,7 +58,6 @@ const open = async () => {
       <AppConnectPage params={{ key: 'linear' } as unknown as Promise<{ key: string }>} />
     </Suspense>,
   );
-  await screen.findByTestId('connect-back');
   await screen.findByTestId('connect-people');
 };
 const click = async (testId: string) => {
@@ -73,10 +72,14 @@ beforeEach(() => {
 });
 
 describe('How an App’s accounts connect', () => {
+  it('goes back to the Apps, from the bar at the top of Orbit', () => {
+    expect(resolveRoute('/admin/ai-providers/apps/linear')).toEqual(expect.objectContaining({ parent: '/admin/ai-providers/apps', parentTitle: 'Apps' }));
+    expect(resolveRoute('/admin/ai-providers/apps')).toEqual(expect.objectContaining({ title: 'Apps', parent: '/admin/ai-providers' }));
+  });
+
   it('shows both ways, what each costs Universe, how many have it, and that they keep what they have', async () => {
     serve({ page: view({ on: true, address: 'https://mcp.linear.app/mcp' }) });
     await open();
-    expect(screen.getByTestId('connect-back')).toHaveAttribute('href', '/admin/ai-providers/apps');
     expect(screen.getByTestId('connect-people')).toHaveTextContent('38 people use it');
     expect(screen.getByText('How should people’s Linear accounts connect?')).toBeInTheDocument();
     expect(screen.getByTestId('connect-straight')).toHaveAttribute('aria-checked', 'true');

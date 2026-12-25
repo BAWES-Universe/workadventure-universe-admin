@@ -108,7 +108,6 @@ export const signInWords = {
 
 /** The page of one App: "How should people's accounts connect?" */
 export const connectWords = {
-  back: 'Apps',
   open: 'How people’s accounts connect',
   people: (n: number) => (n === 0 ? 'Nobody has connected it yet' : n === 1 ? '1 person uses it' : `${n.toLocaleString('en')} people use it`),
   newApp: 'New App, not connected yet',

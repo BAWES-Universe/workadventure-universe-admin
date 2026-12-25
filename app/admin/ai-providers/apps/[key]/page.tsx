@@ -1,8 +1,7 @@
 'use client';
 
 import React, { use, useCallback, useEffect, useRef, useState } from 'react';
-import Link from 'next/link';
-import { Bell, Check, ChevronLeft, CircleDollarSign, Users } from 'lucide-react';
+import { Bell, Check, CircleDollarSign, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -130,21 +129,9 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
     if (result.status === 'works') await save({ on: true, serverUrl: result.serverUrl });
   };
 
-  const back = (
-    <div>
-      <Button asChild variant="outline" className="h-11 rounded-full">
-        <Link href="/admin/ai-providers/apps" data-testid="connect-back">
-          <ChevronLeft size={18} aria-hidden="true" className="rtl:rotate-180" />
-          {words.back}
-        </Link>
-      </Button>
-    </div>
-  );
-
   if (failed || !view) {
     return (
       <div className="grid gap-6" data-testid="app-connect-page">
-        {back}
         {failed === 'missing' ? <p className="text-sm text-muted-foreground" data-testid="connect-missing">{words.notFound}</p> : failed ? <LoadError label="the App" retry={load} /> : <LoadingRows label="the App" rows={3} />}
       </div>
     );
@@ -173,8 +160,6 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
 
   return (
     <div className="grid min-w-0 gap-5" data-testid="app-connect-page">
-      {back}
-
       <header className="flex flex-wrap items-center gap-4">
         <AppPicture name={app} logo={view.logo} />
         <div className="grid min-w-0 flex-1 gap-0.5">
