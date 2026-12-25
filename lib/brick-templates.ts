@@ -63,6 +63,9 @@ export interface RoutineChoice extends Routine {
   id: string;
 }
 
+/** The longest an example link may be, as sent in and as kept, so what is kept can be sent back. */
+const EXAMPLE_MAX = 2000;
+
 /** What the maker chooses in the look. Everything else is read from the Brick itself, never from the request. */
 export const shareChoicesSchema = z
   .object({
@@ -74,7 +77,7 @@ export const shareChoicesSchema = z
     optionalNeeds: z.array(z.string().trim().min(1).max(120)).max(50).default([]),
     /** Example links, by the need's key. Empty: none. Only read for an app added by hand. */
     examples: z
-      .record(z.string().min(1).max(120), z.string().trim().max(500, 'an example link must be at most 500 characters'))
+      .record(z.string().min(1).max(120), z.string().trim().max(EXAMPLE_MAX, `an example link must be at most ${EXAMPLE_MAX} characters`))
       .refine((examples) => Object.keys(examples).length <= 50, 'too many example links')
       .default({}),
     /** Which of the maker's own routines go along on purpose. They arrive switched off. */
@@ -177,7 +180,7 @@ export async function usedNeeds(botId: string, db: Prisma.TransactionClient | ty
  */
 async function ownAddresses(botId: string, ownerId: string, db: Prisma.TransactionClient | typeof prisma): Promise<string[]> {
   const [servers, connections] = await Promise.all([
-    db.botMcpServer.findMany({ where: { botId }, select: { serverUrl: true, connection: { select: { serverUrl: true } } } }),
+    db.botMcpServer.findMany({ where: { bot: { ownerId } }, select: { serverUrl: true, connection: { select: { serverUrl: true } } } }),
     db.appConnection.findMany({ where: { ownerId }, select: { serverUrl: true } }),
   ]);
   const links = [...servers.flatMap((server) => [server.serverUrl, server.connection?.serverUrl]), ...connections.map((connection) => connection.serverUrl)];
@@ -222,9 +225,12 @@ export async function lookAtTemplate(botId: string, ownerId: string, choices: Sh
     const entry: Need = { ...need, required: !optional.has(need.key) };
     const link = need.key.startsWith('link:') && Object.hasOwn(choices.examples, need.key) ? choices.examples[need.key] : '';
     if (!link) return entry;
-    const what = exampleRefusal(link) ?? (addresses.some((own) => sameWayIn(addressOf(link)!, own)) ? 'the address of the app itself' : null);
+    let what = exampleRefusal(link) ?? (addresses.some((own) => sameWayIn(addressOf(link)!, own)) ? 'the address of the app itself' : null);
+    // What is kept is the encoded spelling, which can be much longer than what was pasted
+    const href = what ? '' : new URL(link).href;
+    if (href.length > EXAMPLE_MAX) what = 'a link that is too long';
     if (what) refused.push({ kind: 'secret', where: `example ${need.key}`, what, sample: '' });
-    return what ? entry : { ...entry, example: new URL(link).href };
+    return what ? entry : { ...entry, example: href };
   });
 
   const available = new Map((await routineChoices(botId, ownerId, db)).map((choice) => [choice.id, choice]));

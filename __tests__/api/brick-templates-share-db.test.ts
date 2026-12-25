@@ -168,6 +168,18 @@ run('sharing a Brick as a template, in a real database', () => {
       expect(await templateRow(brickId)).toBeNull();
     });
 
+    it('takes back the encoded spelling it kept, and refuses one that grows past the limit', async () => {
+      await prisma.botMcpServer.create({ data: { botId: brickId, name: 'ACE-Step', serverUrl: 'https://songs.example.test/mcp' } });
+      const long = `https://example.com/${'é'.repeat(100)}`;
+      expect((await share(brickId, { examples: { 'link:ace-step': long } })).status).toBe(200);
+      const { choices } = await group(brickId);
+      expect(choices.examples).toEqual({ 'link:ace-step': new URL(long).href });
+      expect((await look(brickId, choices)).status).toBe(200);
+      const tooLong = `https://example.com/${'é'.repeat(400)}`;
+      const { look: read } = await (await look(brickId, { examples: { 'link:ace-step': tooLong } })).json();
+      expect(read.findings).toEqual([{ kind: 'secret', where: 'example link:ace-step', what: 'a link that is too long', sample: '' }]);
+    });
+
     it('refuses the address of an app itself as an example, its own or another of the maker’s', async () => {
       await prisma.botMcpServer.create({ data: { botId: brickId, name: 'ACE-Step', serverUrl: 'https://songs.example.test/mcp?k=1' } });
       await prisma.appConnection.create({ data: { ownerId: sara.id, name: 'Notes', serverUrl: 'https://notes.example.test/private', authType: 'none', source: 'link' } });
@@ -178,6 +190,12 @@ run('sharing a Brick as a template, in a real database', () => {
       }
       expect((await share(brickId, { examples: { 'link:ace-step': 'https://songs.example.test/mcp' } })).status).toBe(422);
       expect(await templateRow(brickId)).toBeNull();
+      // A server added by hand to another Brick of the maker, with no saved connection
+      const other = await prisma.bot.create({ data: { ownerId: sara.id, name: 'Drums', createdById: sara.id, behaviorConfig: {} } });
+      await prisma.botMcpServer.create({ data: { botId: other.id, name: 'Drums', serverUrl: 'https://drums.example.test/mcp' } });
+      const elsewhere = (await (await look(brickId, { examples: { 'link:ace-step': 'https://drums.example.test/mcp' } })).json()).look;
+      await prisma.bot.delete({ where: { id: other.id } });
+      expect(elsewhere.findings).toEqual([{ kind: 'secret', where: 'example link:ace-step', what: 'the address of the app itself', sample: '' }]);
       // Another page of the same site is an ordinary example
       const { look: read } = await (await look(brickId, { examples: { 'link:ace-step': 'https://songs.example.test/how-to' } })).json();
       expect(read.blocked).toBe(false);
