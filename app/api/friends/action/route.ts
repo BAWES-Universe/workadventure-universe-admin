@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { FRIEND_ACTIONS, FriendsError, applyFriendAction, findAccount, findAccountByChatId, requireAccount, type FriendAction } from '@/lib/friends';
+import { FRIEND_ACTIONS, FriendsError, applyFriendAction, findAccount, findAccountsByChatId, requireAccount, type Account, type FriendAction, type Relationship } from '@/lib/friends';
 import { friendsRoute, readJsonObject, stringField } from '@/lib/friends-http';
 
 // POST /api/friends/action { userUuid, targetUuid, action } - request, accept, ignore, cancel, remove, block, unblock.
@@ -14,7 +14,17 @@ export const POST = friendsRoute('/api/friends/action', async (request: NextRequ
   const targetUuid = stringField(body.targetUuid);
   if (!targetUuid) throw new FriendsError('targetUuid is required', 400);
   const everyday = action === 'block_requests' || action === 'unblock_requests';
-  const target = everyday && targetUuid.startsWith('@') ? await findAccountByChatId(targetUuid) : await findAccount(targetUuid);
-  if (!target) throw new FriendsError('player_not_found', 404);
-  return { relationship: await applyFriendAction(me, target, action as FriendAction) };
+  let targets: Account[];
+  if (everyday && targetUuid.startsWith('@')) targets = await findAccountsByChatId(targetUuid);
+  else targets = [await findAccount(targetUuid)].filter((one): one is Account => !!one);
+  // Your own account can hold the address too: it is not one to block
+  const others = targets.filter((one) => one.id !== me.id);
+  if (others.length > 0) targets = others;
+  if (targets.length === 0) throw new FriendsError('player_not_found', 404);
+  let relationship: Relationship | undefined;
+  for (const target of targets) {
+    const after = await applyFriendAction(me, target, action as FriendAction);
+    relationship ??= after;
+  }
+  return { relationship };
 });

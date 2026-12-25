@@ -272,6 +272,25 @@ describe('/api/friends', () => {
       expect(await byChat('request')).toBe(404);
     });
 
+    it('lifting a People list Block leaves the everyday Block', async () => {
+      await action('a', 'b', 'block_requests');
+      await action('a', 'b', 'block');
+      await action('a', 'b', 'unblock');
+      expect((await friendsOf('a')).requestBlocked).toEqual(['uuid-b']);
+      expect((await action('b', 'a', 'request')).body).toEqual({ relationship: 'request_sent' });
+      expect((await friendsOf('a')).incoming).toEqual([]);
+    });
+
+    it('stops everyone holding a chat address that two accounts hold', async () => {
+      db.users.find((user) => user.uuid === 'uuid-b')!.matrixChatId = '@twice:chat';
+      addUser('t', 'Twin', { matrixChatId: '@twice:chat' });
+      const byChat = (kind: string) => send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@twice:chat', action: kind });
+      expect((await byChat('block_requests')).status).toBe(200);
+      expect((await friendsOf('a')).requestBlocked).toEqual(expect.arrayContaining(['uuid-b', 'uuid-t']));
+      expect((await byChat('unblock_requests')).status).toBe(200);
+      expect((await friendsOf('a')).requestBlocked).toEqual([]);
+    });
+
     it('can block back without learning they blocked first', async () => {
       await action('a', 'b', 'block');
       expect((await action('b', 'a', 'block')).body).toEqual({ relationship: 'blocked_by_me' });

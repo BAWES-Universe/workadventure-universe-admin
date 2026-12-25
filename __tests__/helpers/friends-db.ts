@@ -216,7 +216,9 @@ export const fakePrisma = {
     }),
     deleteMany: jest.fn(async ({ where }: { where: Where }) => remove(db.held, where)),
   },
-  $transaction: jest.fn(async (writes: Promise<unknown>[]) => Promise.all(writes)),
+  $executeRaw: jest.fn(async () => 0),
+  $transaction: jest.fn(async (writes: Promise<unknown>[] | ((db: unknown) => Promise<unknown>)): Promise<unknown> =>
+    typeof writes === 'function' ? writes(fakePrisma) : Promise.all(writes)),
 };
 
 function remove<T extends object>(rows: T[], where: Where) {

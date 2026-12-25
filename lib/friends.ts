@@ -99,6 +99,9 @@ function otherId(meId: string, row: FriendshipRow): string {
   return row.user1Id === meId ? row.user2Id : row.user1Id;
 }
 
+/** The database, or the transaction one pair's change runs in. */
+type Db = Prisma.TransactionClient;
+
 /** Thrown for a refused action; routes turn it into `{ error: code }` with `status`. */
 export class FriendsError extends Error {
   constructor(public readonly code: string, public readonly status: number) {
@@ -125,14 +128,15 @@ export async function findAccount(uuid: string): Promise<Account | null> {
 
 /**
  * The same, by chat address. For the everyday Block made in a chat: the game knows the person by it even while they are
- * away. A person's account id never starts with "@".
+ * away. A person's account id never starts with "@". Nothing keeps two accounts from holding one address (older claims
+ * were not checked), so it answers every holder: a Block then stops them all, never the wrong one only.
  */
-export async function findAccountByChatId(chatId: string): Promise<Account | null> {
-  const user = await prisma.user.findFirst({
+export async function findAccountsByChatId(chatId: string): Promise<Account[]> {
+  const users = await prisma.user.findMany({
     where: { matrixChatId: chatId, isGuest: false },
     select: { id: true, uuid: true, name: true, matrixChatId: true },
   });
-  return user ? { id: user.id, uuid: user.uuid, name: user.name, matrixChatId: user.matrixChatId } : null;
+  return users.map((user) => ({ id: user.id, uuid: user.uuid, name: user.name, matrixChatId: user.matrixChatId }));
 }
 
 /** The acting player. Friends are for signed-in players only. */
@@ -148,8 +152,8 @@ export async function loadPeopleSettings(userId: string): Promise<PeopleSettings
 }
 
 /** Settings for several users in one query. Every id gets an entry, with defaults where nothing is stored. */
-export async function loadPeopleSettingsFor(userIds: string[]): Promise<Map<string, PeopleSettings>> {
-  const rows = userIds.length === 0 ? [] : await prisma.userPreference.findMany({
+export async function loadPeopleSettingsFor(userIds: string[], db: Db = prisma): Promise<Map<string, PeopleSettings>> {
+  const rows = userIds.length === 0 ? [] : await db.userPreference.findMany({
     where: { userId: { in: userIds }, key: { in: [...Object.values(PEOPLE_PREFERENCE_KEYS), ...SHARING_KEYS] } },
     select: { userId: true, key: true, value: true },
   });
@@ -191,12 +195,12 @@ export async function savePeopleSettings(userId: string, changes: Partial<People
  * For each of `otherIds`, the name of a world it shares with `meId`: both members of it, or both visited it
  * in the last SHARED_WORLD_VISIT_DAYS days. Ids with nothing in common are missing from the map.
  */
-export async function sharedWorldNames(meId: string, otherIds: string[]): Promise<Map<string, string>> {
+export async function sharedWorldNames(meId: string, otherIds: string[], db: Db = prisma): Promise<Map<string, string>> {
   const result = new Map<string, string>();
   if (otherIds.length === 0) return result;
   const ids = [meId, ...otherIds];
 
-  const memberships = await prisma.worldMember.findMany({
+  const memberships = await db.worldMember.findMany({
     where: { userId: { in: ids } },
     select: { userId: true, worldId: true, world: { select: { name: true } } },
   });
@@ -204,7 +208,7 @@ export async function sharedWorldNames(meId: string, otherIds: string[]): Promis
   if (result.size === otherIds.length) return result;
 
   const since = new Date(Date.now() - SHARED_WORLD_VISIT_DAYS * 24 * 60 * 60 * 1000);
-  const visits = await prisma.roomAccess.findMany({
+  const visits = await db.roomAccess.findMany({
     where: { userId: { in: ids }, accessedAt: { gte: since } },
     select: { userId: true, worldId: true, world: { select: { name: true } } },
     distinct: ['userId', 'worldId'],
@@ -237,8 +241,8 @@ function matchWorlds(
   }
 }
 
-async function findPair(aId: string, bId: string) {
-  return prisma.friendship.findUnique({
+async function findPair(aId: string, bId: string, db: Db = prisma) {
+  return db.friendship.findUnique({
     where: { user1Id_user2Id: orderedPair(aId, bId) },
     select: { id: true, user1Id: true, user2Id: true, status: true, requestedById: true },
   });
@@ -406,30 +410,41 @@ export async function placeNames(playUris: string[]): Promise<Record<string, Pla
 /** Applies `action` from `me` towards `target` and returns how the pair looks afterwards. */
 export async function applyFriendAction(me: Account, target: Account, action: FriendAction): Promise<Relationship> {
   if (me.id === target.id) throw new FriendsError('cannot_friend_yourself', 400);
+  // Sent only once the change is kept
+  const notices: (() => void)[] = [];
+  // One change at a time for a pair: what one reads, a cancel, an accept or a Block of the other side cannot change under it
+  const change = () =>
+    prisma.$transaction(async (db) => {
+      notices.length = 0;
+      const { user1Id, user2Id } = orderedPair(me.id, target.id);
+      await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`friends:${user1Id}:${user2Id}`}, 0))`;
+      return runAction(db, me, target, action, notices);
+    });
   let result: Relationship;
   try {
-    result = await runAction(me, target, action);
+    result = await change();
   } catch (error) {
-    // Both sides sent a request at the same moment: the other row won, so act on it instead.
+    // The pair's row appeared from elsewhere: act on it instead.
     if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) throw error;
-    result = await runAction(me, target, action);
+    result = await change();
   }
+  for (const notify of notices) notify();
   if (result !== 'none' && result !== 'blocked_by_them') return result;
   return (await heldRequest(me.id, target.id)) ? 'request_sent' : 'none';
 }
 
-function heldRequest(fromId: string, toId: string) {
-  return prisma.heldFriendRequest.findUnique({ where: { fromId_toId: { fromId, toId } }, select: { createdAt: true } });
+function heldRequest(fromId: string, toId: string, db: Db = prisma) {
+  return db.heldFriendRequest.findUnique({ where: { fromId_toId: { fromId, toId } }, select: { createdAt: true } });
 }
 
 /** Keeps `fromId`'s waiting request on their own screen, as they sent it, where `toId` no longer sees it. */
-async function hold(fromId: string, toId: string): Promise<void> {
-  const row = await prisma.friendship.findUnique({
+async function hold(db: Db, fromId: string, toId: string): Promise<void> {
+  const row = await db.friendship.findUnique({
     where: { user1Id_user2Id: orderedPair(fromId, toId) },
     select: { status: true, requestedById: true, createdAt: true },
   });
   if (!row || row.requestedById !== fromId || !OPEN_REQUEST.includes(row.status as FriendshipStatus)) return;
-  await prisma.heldFriendRequest.upsert({
+  await db.heldFriendRequest.upsert({
     where: { fromId_toId: { fromId, toId } },
     create: { fromId, toId, createdAt: row.createdAt },
     update: {},
@@ -439,75 +454,69 @@ async function hold(fromId: string, toId: string): Promise<void> {
 /** `requests`: the everyday Block. `person`: a People list Block of someone who blocked you first (the pair's row is theirs). */
 type BlockKind = 'requests' | 'person';
 
-async function keepBlock(me: Account, target: Account, kind: BlockKind): Promise<void> {
+async function keepBlock(db: Db, me: Account, target: Account, kind: BlockKind): Promise<void> {
   const key = { blockerId: me.id, blockedId: target.id, kind };
-  await prisma.playerBlock.upsert({ where: { blockerId_blockedId_kind: key }, create: key, update: {} });
+  await db.playerBlock.upsert({ where: { blockerId_blockedId_kind: key }, create: key, update: {} });
 }
 
-async function hasBlock(blockerId: string, blockedId: string, kind?: BlockKind): Promise<boolean> {
-  return !!(await prisma.playerBlock.findFirst({ where: { blockerId, blockedId, ...(kind ? { kind } : {}) }, select: { kind: true } }));
+async function hasBlock(blockerId: string, blockedId: string, kind?: BlockKind, db: Db = prisma): Promise<boolean> {
+  return !!(await db.playerBlock.findFirst({ where: { blockerId, blockedId, ...(kind ? { kind } : {}) }, select: { kind: true } }));
 }
 
-async function runAction(me: Account, target: Account, action: FriendAction): Promise<Relationship> {
+async function runAction(db: Db, me: Account, target: Account, action: FriendAction, notices: (() => void)[]): Promise<Relationship> {
   const pair = orderedPair(me.id, target.id);
-  const row = await findPair(me.id, target.id);
-  const current = (await hasBlock(me.id, target.id, 'person')) ? 'blocked_by_me' : relationshipFor(me.id, row);
+  const row = await findPair(me.id, target.id, db);
+  const current = (await hasBlock(me.id, target.id, 'person', db)) ? 'blocked_by_me' : relationshipFor(me.id, row);
 
   switch (action) {
     case 'request': {
       if (current === 'friends') return current;
       if (current === 'blocked_by_me') throw new FriendsError('blocked', 403);
       // Answers as a waiting request does
-      if (current === 'request_sent' || (await heldRequest(me.id, target.id))) return 'request_sent';
-      if (current === 'request_received') return accept(me, target);
+      if (current === 'request_sent' || (await heldRequest(me.id, target.id, db))) return 'request_sent';
+      if (current === 'request_received') return accept(db, me, target, notices);
 
       const blocked =
-        current === 'blocked_by_them' || (await hasBlock(target.id, me.id));
+        current === 'blocked_by_them' || (await hasBlock(target.id, me.id, undefined, db));
       // They asked while you blocked them and you ask now: that makes you friends
       if (!blocked) {
-        const waiting = await heldRequest(target.id, me.id);
+        const waiting = await heldRequest(target.id, me.id, db);
         if (waiting) {
-          await prisma.friendship.create({
+          await db.friendship.create({
             data: { ...pair, status: 'accepted', requestedById: target.id, acceptedAt: new Date() },
           });
-          await prisma.heldFriendRequest.deleteMany({ where: { fromId: target.id, toId: me.id } });
-          notifyFriendAccepted(target, me);
+          await db.heldFriendRequest.deleteMany({ where: { fromId: target.id, toId: me.id } });
+          notices.push(() => notifyFriendAccepted(target, me));
           return 'friends';
         }
       }
 
       // A blocked sender meets the same rules as anyone, so no answer gives the block away
-      const settings = await loadPeopleSettings(target.id);
+      const settings = (await loadPeopleSettingsFor([target.id], db)).get(target.id)!;
       if (settings.friendRequestsFrom === 'nobody') throw new FriendsError('not_accepting_requests', 403);
-      if (settings.friendRequestsFrom === 'shared_world' && !(await sharedWorldNames(me.id, [target.id])).has(target.id)) {
+      if (settings.friendRequestsFrom === 'shared_world' && !(await sharedWorldNames(me.id, [target.id], db)).has(target.id)) {
         throw new FriendsError('no_shared_world', 403);
       }
       const [open, heldOpen] = await Promise.all([
-        prisma.friendship.count({ where: { requestedById: me.id, status: { in: OPEN_REQUEST } } }),
-        prisma.heldFriendRequest.count({ where: { fromId: me.id } }),
+        db.friendship.count({ where: { requestedById: me.id, status: { in: OPEN_REQUEST } } }),
+        db.heldFriendRequest.count({ where: { fromId: me.id } }),
       ]);
       if (open + heldOpen >= MAX_OPEN_REQUESTS) throw new FriendsError('too_many_open_requests', 429);
 
       if (blocked) {
-        await prisma.heldFriendRequest.create({ data: { fromId: me.id, toId: target.id } });
+        await db.heldFriendRequest.create({ data: { fromId: me.id, toId: target.id } });
         return 'request_sent';
       }
-      await prisma.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id } });
-      // Blocked while this was being sent: the block that found no request yet leaves it to this side to take it back
-      if (await hasBlock(target.id, me.id)) {
-        await hold(me.id, target.id);
-        await prisma.friendship.deleteMany({ where: { ...pair, status: { in: OPEN_REQUEST }, requestedById: me.id } });
-        return 'request_sent';
-      }
-      notifyFriendRequest(target, me);
+      await db.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id } });
+      notices.push(() => notifyFriendRequest(target, me));
       return 'request_sent';
     }
     case 'accept':
       if (current === 'friends') return current;
       if (current !== 'request_received') throw new FriendsError('no_request', 409);
-      return accept(me, target);
+      return accept(db, me, target, notices);
     case 'ignore': {
-      const { count } = await prisma.friendship.updateMany({
+      const { count } = await db.friendship.updateMany({
         where: { ...pair, status: 'pending', requestedById: target.id },
         data: { status: 'ignored' },
       });
@@ -515,60 +524,61 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       return 'request_received';
     }
     case 'cancel':
-      await prisma.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
+      await db.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
       if (current !== 'request_sent') return current;
-      await prisma.friendship.deleteMany({ where: { ...pair, status: { in: OPEN_REQUEST }, requestedById: me.id } });
+      await db.friendship.deleteMany({ where: { ...pair, status: { in: OPEN_REQUEST }, requestedById: me.id } });
       return 'none';
     case 'remove':
       if (current !== 'friends') return current;
-      await prisma.friendship.deleteMany({ where: { ...pair, status: 'accepted' } });
+      await db.friendship.deleteMany({ where: { ...pair, status: 'accepted' } });
       return 'none';
     case 'block':
       if (current === 'blocked_by_me') return current;
-      await prisma.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
+      await db.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
       // The pair's one row is theirs when they blocked first: yours is kept beside it
       if (current === 'blocked_by_them') {
-        await keepBlock(me, target, 'person');
+        await keepBlock(db, me, target, 'person');
         return 'blocked_by_me';
       }
-      await hold(target.id, me.id);
+      await hold(db, target.id, me.id);
       if (row) {
-        await prisma.friendship.update({
+        await db.friendship.update({
           where: { id: row.id },
           data: { status: 'blocked', requestedById: me.id, acceptedAt: null },
         });
       } else {
-        await prisma.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
+        await db.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
       }
       return 'blocked_by_me';
     case 'unblock':
-      await prisma.playerBlock.deleteMany({ where: { blockerId: me.id, blockedId: target.id } });
+      // Only the People list's own: the everyday Block is lifted where it was made
+      await db.playerBlock.deleteMany({ where: { blockerId: me.id, blockedId: target.id, kind: 'person' } });
       if (current !== 'blocked_by_me') return current;
-      await prisma.friendship.deleteMany({ where: { ...pair, status: 'blocked', requestedById: me.id } });
+      await db.friendship.deleteMany({ where: { ...pair, status: 'blocked', requestedById: me.id } });
       return 'none';
     case 'block_requests':
-      await keepBlock(me, target, 'requests');
+      await keepBlock(db, me, target, 'requests');
       // Waiting requests end: theirs stays on their screen only, yours is taken back
-      await hold(target.id, me.id);
-      await prisma.friendship.deleteMany({ where: { ...pair, status: { in: OPEN_REQUEST } } });
-      await prisma.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
+      await hold(db, target.id, me.id);
+      await db.friendship.deleteMany({ where: { ...pair, status: { in: OPEN_REQUEST } } });
+      await db.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
       return current === 'friends' || current === 'blocked_by_me' ? current : 'none';
     case 'unblock_requests':
-      await prisma.playerBlock.deleteMany({ where: { blockerId: me.id, blockedId: target.id, kind: 'requests' } });
+      await db.playerBlock.deleteMany({ where: { blockerId: me.id, blockedId: target.id, kind: 'requests' } });
       return current;
   }
 }
 
-async function accept(me: Account, target: Account): Promise<Relationship> {
-  const { count } = await prisma.friendship.updateMany({
+async function accept(db: Db, me: Account, target: Account, notices: (() => void)[]): Promise<Relationship> {
+  const { count } = await db.friendship.updateMany({
     where: { ...orderedPair(me.id, target.id), status: { in: OPEN_REQUEST }, requestedById: target.id },
     data: { status: 'accepted', acceptedAt: new Date() },
   });
   if (count === 0) {
-    const now = relationshipFor(me.id, await findPair(me.id, target.id));
+    const now = relationshipFor(me.id, await findPair(me.id, target.id, db));
     if (now !== 'friends') throw new FriendsError('no_request', 409);
   } else {
-    notifyFriendAccepted(target, me);
+    notices.push(() => notifyFriendAccepted(target, me));
   }
   return 'friends';
 }
