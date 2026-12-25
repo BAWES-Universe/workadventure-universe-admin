@@ -21,9 +21,11 @@ const OWN_SITE = new Set(['script.google.com']);
 function siteOf(address: string): string | null {
   try {
     const { hostname, pathname } = new URL(address);
-    const host = hostname.toLowerCase();
+    // A name written with a dot at its end is the same name
+    const host = hostname.toLowerCase().replace(/\.+$/, '');
     if (OWN_SITE.has(host)) return host;
-    const second = SECOND_DOMAINS.find((one) => one.host === host && pathname.startsWith(one.path));
+    // An encoded slash could be read by the server as a step to somewhere else, so such a path is not a listed one
+    const second = SECOND_DOMAINS.find((one) => one.host === host && pathname.startsWith(one.path) && !/%2f|%5c/i.test(pathname));
     return second?.site ?? getDomain(host, { allowPrivateDomains: true }) ?? (host || null);
   } catch {
     return null;
