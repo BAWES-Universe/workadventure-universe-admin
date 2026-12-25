@@ -21,7 +21,7 @@ export async function OPTIONS(request: NextRequest) {
  * 
  * Query params:
  * - deleteAll: Delete all memory (true/false)
- * - olderThanDays: Delete memory older than X days
+ * - olderThanDays: Delete memory not written for X days
  */
 export async function DELETE(request: NextRequest) {
   try {
@@ -46,45 +46,41 @@ export async function DELETE(request: NextRequest) {
       );
     }
 
-    let deletedCount = 0;
-    const botsAffected = new Set<string>();
-
-    if (deleteAll) {
-      const totalCount = await prisma.botsMemory.count();
-      const botIds = await prisma.botsMemory.findMany({
-        select: { botId: true },
-        distinct: ['botId'],
-      });
-      
-      botIds.forEach(b => botsAffected.add(b.botId));
-      deletedCount = totalCount;
-
-      await prisma.botsMemory.deleteMany({});
-    } else if (olderThanDays) {
-      const cutoffDate = new Date();
-      cutoffDate.setDate(cutoffDate.getDate() - parseInt(olderThanDays, 10));
-
-      const toDelete = await prisma.botsMemory.findMany({
-        where: {
-          createdAt: { lt: cutoffDate },
-        },
-        select: { botId: true },
-      });
-
-      toDelete.forEach(m => botsAffected.add(m.botId));
-      deletedCount = toDelete.length;
-
-      await prisma.botsMemory.deleteMany({
-        where: {
-          createdAt: { lt: cutoffDate },
-        },
-      });
+    // By when a row was last written, not when it was made: a person the bot talked to yesterday is not old (#511)
+    let cutoff: string | null = null;
+    if (!deleteAll) {
+      const date = new Date();
+      date.setDate(date.getDate() - parseInt(olderThanDays!, 10));
+      cutoff = date.toISOString();
     }
+
+    // The bot server holds these people in memory and would save them back, so each delete leaves a Forget for it (#511), as a
+    // manager's Forget does: saves skip them until it reports it dropped them. Deleting and saying which rows went is one step, so
+    // no row is deleted without its Forget. "Delete all" leaves one for every bot, also one with nothing saved yet (the bot server
+    // may hold someone it has not saved), and holds back every write to the table until it is done: a save that arrives
+    // meanwhile lands afterwards, sees the Forget and takes its row out again.
+    const { deletedCount, botsAffected } = await prisma.$transaction(
+      async (tx) => {
+        if (!cutoff) await tx.$executeRaw`LOCK TABLE "bots_memory" IN EXCLUSIVE MODE`;
+        const gone = cutoff
+          ? await tx.$queryRaw<{ bot_id: string; user_uuid: string }[]>`DELETE FROM "bots_memory" WHERE "updated_at" < (${cutoff}::timestamptz AT TIME ZONE 'UTC') RETURNING "bot_id", "user_uuid"`
+          : await tx.$queryRaw<{ bot_id: string; user_uuid: string }[]>`DELETE FROM "bots_memory" RETURNING "bot_id", "user_uuid"`;
+        const botIds = [...new Set(gone.map((row) => row.bot_id))];
+        // A row left over from a deleted bot needs no Forget: nothing holds it
+        const standing = new Set((await tx.bot.findMany({ where: deleteAll ? {} : { id: { in: botIds } }, select: { id: true } })).map((bot) => bot.id));
+        const forgets = deleteAll
+          ? [...standing].map((botId) => ({ botId, userUuid: null }))
+          : gone.filter((row) => standing.has(row.bot_id)).map((row) => ({ botId: row.bot_id, userUuid: row.user_uuid }));
+        if (forgets.length > 0) await tx.botMemoryForget.createMany({ data: forgets });
+        return { deletedCount: gone.length, botsAffected: botIds.length };
+      },
+      { timeout: 60_000 },
+    );
 
     return NextResponse.json(
       {
         deletedCount,
-        botsAffected: botsAffected.size,
+        botsAffected,
       },
       { headers: corsHeaders(request) }
     );

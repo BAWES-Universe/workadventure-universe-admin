@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { isPurged } from '@/lib/brick-purge';
-import { whileNotPurged } from '@/lib/brick-purge-lock';
+import { whileBotStands } from '@/lib/brick-purge-lock';
 import { botContentReadDenied, getViewer, isPrivileged } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
 import { visibleUserUuid } from '@/lib/visible-identity';
@@ -133,7 +133,7 @@ export async function POST(
       // Try to create new active conversation (ended_at = started_at for active conversations)
       // Written under the lock a purge takes, after looking again for the purge marker: a purge that began after the check above cannot leave
       // this row behind, because either it waits for this write and deletes it, or this waits for the purge and finds the marker
-      const made = await whileNotPurged(botId, (tx) =>
+      const made = await whileBotStands(botId, (tx) =>
         tx.botsConversation.create({
           data: {
             botId,
@@ -193,7 +193,7 @@ export async function POST(
           if (existingConversation && isActiveConversation) {
             // Update existing active conversation. Under the lock a purge takes, after looking again for the marker, like the create: a purge that
             // deleted the row since it was found means the Brick is gone (not an error), and nothing is written for it
-            const updated = await whileNotPurged(botId, (tx) =>
+            const updated = await whileBotStands(botId, (tx) =>
               tx.botsConversation.updateMany({
                 where: { id: existingConversation.id },
                 data: {
