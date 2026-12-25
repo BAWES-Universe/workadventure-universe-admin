@@ -228,7 +228,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           if (existing.providerAccountId && existing.providerAccountId !== made.providerAccountId) replacedAccount = existing.providerAccountId;
           await tx.appConnection.update({
             where: { id: existing.id },
-            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
+            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: new Date(), connectKind: 'key' },
           });
           return { status: 'done' as const, id: existing.id, created: false };
         }
@@ -271,7 +271,7 @@ async function restartIfNotSignedIn(
     const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
     await db.appConnection.update({
       where: { id: existing.id },
-      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: new Date(), connectKind },
     });
     return { id: existing.id, redirectUrl: null, created: false };
   }
@@ -287,7 +287,7 @@ async function restartIfNotSignedIn(
   const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
   await db.appConnection.update({
     where: { id: existing.id },
-    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: new Date(), connectKind },
   });
   return { id: existing.id, redirectUrl: start.redirectUrl, created: false };
 }

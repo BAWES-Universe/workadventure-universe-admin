@@ -69,7 +69,7 @@ const inFlight = new Map<string, Promise<RefreshOutcome>>();
  * Where a token is kept: on a bot's own server row as before, or on a person's connection (#2001), which every Brick that was
  * let use it shares. A connection is refreshed once for all of them.
  */
-export type TokenHolder = { kind: 'server' | 'connection'; id: string };
+export type TokenHolder = { kind: 'server' | 'connection'; id: string; serverUrl?: string };
 const holderKey = (holder: TokenHolder) => `${holder.kind}:${holder.id}`;
 
 /** How long one request may hold a connection's refresh before another may take it over (the token endpoint times out sooner). */
@@ -140,7 +140,7 @@ async function persistIfUnchanged(
   config: McpOAuthConfig
 ): Promise<{ won: boolean; authConfig: string }> {
   const authConfig = encryptApiKey(JSON.stringify(config));
-  const where = { id: holder.id, authConfig: expectedEncrypted };
+  const where = { id: holder.id, authConfig: expectedEncrypted, ...(holder.serverUrl ? { serverUrl: holder.serverUrl } : {}) };
   const result =
     holder.kind === 'connection'
       ? await prisma.appConnection.updateMany({ where, data: { authConfig } })
@@ -182,9 +182,11 @@ async function readStoredConfig(
 ): Promise<{ encrypted: string; config: McpOAuthConfig } | null> {
   const row =
     holder.kind === 'connection'
-      ? await prisma.appConnection.findUnique({ where: { id: holder.id }, select: { authConfig: true } })
-      : await prisma.botMcpServer.findUnique({ where: { id: holder.id }, select: { authConfig: true } });
+      ? await prisma.appConnection.findUnique({ where: { id: holder.id }, select: { authConfig: true, serverUrl: true } })
+      : await prisma.botMcpServer.findUnique({ where: { id: holder.id }, select: { authConfig: true, serverUrl: true } });
   if (!row?.authConfig) return null;
+  // A row that moved to another address holds nothing for this renewal: its tokens are never adopted or added to
+  if (holder.serverUrl && row.serverUrl && row.serverUrl !== holder.serverUrl) return null;
   const config = parseOAuthConfig(safeDecrypt(row.authConfig));
   if (!config) return null;
   return { encrypted: row.authConfig, config };
@@ -203,7 +205,9 @@ export async function ensureFreshOAuthConfig(params: {
   nowMs?: number;
 }): Promise<RefreshOutcome> {
   const { serverId, connectionId = null, authConfig, serverUrl = null, nowMs = Date.now() } = params;
-  const holder: TokenHolder = connectionId ? { kind: 'connection', id: connectionId } : { kind: 'server', id: serverId };
+  // The address travels with the holder: what is renewed here is only ever read and stored while the row still has it
+  const address = serverUrl ? { serverUrl } : {};
+  const holder: TokenHolder = connectionId ? { kind: 'connection', id: connectionId, ...address } : { kind: 'server', id: serverId, ...address };
 
   if (!authConfig) {
     return {
