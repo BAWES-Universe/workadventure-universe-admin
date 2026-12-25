@@ -125,6 +125,8 @@ const NO_VALUE = /^(?:[|>][0-9+-]{0,4}|"""|'''|["'`([{]|\\)?\s*(?:(?:#|\/\/).*)?
 /** A setting written at the start of its line can run on to deeper lines. */
 const SETTING = new RegExp(String.raw`^\s*(?:-\s+)?["']?[A-Za-z0-9_.-]{0,200}` + NAMES_SOURCE + String.raw`["']?\s*[:=]`, 'i');
 const STRING_PREFIX = /(?<![A-Za-z0-9_])(?:[rbfu]|rb|br|fr|rf)$/i;
+/** What may follow a quote that only ends the text a name stands in, as in input("Password: "). */
+const CLEAN_END = /^(?:$|[\s)\],;}+.%:|&<>\\])/;
 
 /** What is still open of a secret's value, and which later lines belong to it. */
 interface Held {
@@ -210,7 +212,10 @@ function opened(line: string): { part: boolean; held: Held | null } {
   for (const end of ends) {
     if (end < readTo) continue;
     ({ quote: around, at: followed } = leftOpen(line, around, 0, followed, end));
-    const value = leftOpen(line, around, 0, end);
+    let value = leftOpen(line, around, 0, end);
+    // A quote that does not end cleanly may as well open the value: read it both ways
+    const closer: number = around ? line.indexOf(around, end) : -1;
+    if (!(value.quote || value.depth) && around && closer >= 0 && !CLEAN_END.test(line.slice(closer + around.length, closer + around.length + 1))) value = leftOpen(line, null, 0, end);
     open = { quote: value.quote, depth: value.depth };
     readTo = value.at;
     if (value.quote || value.depth) {

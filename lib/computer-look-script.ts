@@ -47,7 +47,7 @@ SECRETS = [re.compile(shape) for shape in (
     r'\bnpm_[A-Za-z0-9]{20,}',
     r'\bxox[abprs]-[A-Za-z0-9-]{8,}',
     r'\bAKIA[0-9A-Z]{12,}',
-    r'\beyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{6,}',
+    r'\beyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{6,}|\beyJ[A-Za-z0-9_-]{4000}',
     r'(?i)\b(authorization|proxy-authorization|x-api-key|x-auth-token)["\']?\s*[:=]',
     r'(?i)\b(cookie|set-cookie)\s*[:=]\s*\S',
     r'\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+(?!([a-z]+|[A-Z][a-z]+)(?![A-Za-z0-9_~+=]|[./-][A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/=-]+',
@@ -86,6 +86,9 @@ NO_VALUE = re.compile(r'(?:[|>][0-9+-]{0,4}|"""|\'\'\'|["\'\x60(\[{]|\\)?\s*(?:(
 # A setting written at the start of its line can run on to deeper lines
 SETTING = re.compile(r'(?i)^\s*(?:-\s+)?["\']?[\w.-]{0,200}' + NAMES + r'["\']?\s*[:=]')
 STRING_PREFIX = re.compile(r'(?i)(?<!\w)(?:[rbfu]|rb|br|fr|rf)$')
+KEYWORD = re.compile(r'(?i)password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key|token|authorization|pass|pwd|pin|pw')
+# What may follow a quote that only ends the text a name stands in, as in input("Password: ")
+CLEAN_END = re.compile(r'$|[\s)\],;}+.%:|&<>\\]')
 
 def left_open(text, quote, depth, at=0, until=None):
     """Reads on through a value: (the quote still open, how many brackets are, where it stopped). It ends at a comma or a closing bracket that is not its own. With "until", only the quotes are followed, up to there."""
@@ -157,6 +160,10 @@ def opened(raw):
             continue
         around, _, followed = left_open(raw, around, 0, followed, end)
         quote, depth, read_to = left_open(raw, around, 0, end)
+        # A quote that does not end cleanly may as well open the value: read it both ways
+        closer = raw.find(around, end) if around else -1
+        if not (quote or depth) and closer >= 0 and not CLEAN_END.match(raw, closer + len(around)):
+            quote, depth, read_to = left_open(raw, None, 0, end)
         if quote or depth:
             begun = end
             break
@@ -166,12 +173,9 @@ def opened(raw):
     return runs_on, {'indent': indent_of(raw), 'quote': quote, 'depth': depth, 'next': slash or (empty and not quote and not depth), 'deeper': empty or bool(SETTING.search(raw)), 'items': False}
 
 def name_on(raw):
-    """All of a hidden line that a search may match: the secret's name, never its value, so that asking again and again cannot spell one out."""
+    """All of a hidden line that a search may match: which of the fixed words for a secret stand before its value. Nothing joined to them, so that asking again and again cannot spell a value out."""
     ends = named_ends(raw)
-    if not ends:
-        return ''
-    found = re.search(r'(?i)[\w-]{0,200}' + NAMES, raw[:ends[0]])
-    return found.group(0) if found else ''
+    return '\n'.join(found.group(0) for found in KEYWORD.finditer(raw, 0, ends[0])) if ends else ''
 
 def judged(handle):
     """Each line of a file as it may be shown, with what a search may match in it: (shown, findable). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""

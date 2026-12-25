@@ -276,7 +276,11 @@ describe('hidden lines, long lines and swapped files', () => {
   it('does not let a search confirm a guess at what a hidden line holds', () => {
     write('export DB_PASSWORD=hunter22\ntoken: "abc123def"\nhunter\n');
     for (const guess of ['=h', 'd=hunter', 'abc123', ': "a']) expect(found(guess)).toEqual([]);
-    expect(found('db_password')).toEqual([expect.objectContaining({ line: 1, text: HIDDEN_LINE })]);
+    expect(found('password')).toEqual([expect.objectContaining({ line: 1, text: HIDDEN_LINE })]);
+    // Nothing joined to the word for a secret can be matched either
+    write('secret-hunter22 token=1\nQUJD22pw=x\n');
+    for (const guess of ['secret-h', 'hunter22', 'QUJD', '22pw']) expect(found(guess)).toEqual([]);
+    write('export DB_PASSWORD=hunter22\ntoken: "abc123def"\nhunter\n');
     expect(found('hunter')).toEqual([expect.objectContaining({ line: 3, text: 'hunter' })]);
   });
 
@@ -303,6 +307,16 @@ describe('hidden lines, long lines and swapped files', () => {
     for (const shown of [read(), redactFileText(content)]) expect(shown.endsWith('done\n')).toBe(true);
   });
 
+  it('hides a very large sign-in token', () => {
+    write(`eyJ${'a'.repeat(5_000)}.eyJ${'b'.repeat(5_000)}.signature\nnext\n`);
+    expect(read()).toBe(`${HIDDEN_LINE}\nnext\n`);
+  });
+
+  it('hides a value opened by three quotes after a quote before its name', () => {
+    write('"password:"""hunter11\nhunter22\n"""\nname: chef\n');
+    for (const shown of [read(), redactFileText('"password:"""hunter11\nhunter22\n"""\nname: chef\n')]) expect(shown).not.toContain('hunter');
+  });
+
   it('keeps a key hidden that begins inside a very long line', () => {
     write(`-----BEGIN PRIVATE KEY-----${' '.repeat(1_100_000)}\nQUJDREVGR0g\n-----END PRIVATE KEY-----\nafter\n`);
     expect(read()).toBe(`[a very long line is not shown]\n${HIDDEN_LINE}\nafter\n`);
@@ -324,6 +338,8 @@ describe('hidden lines, long lines and swapped files', () => {
     ['names in quotes', 'password: " " '.repeat(14_000)],
     ['names with no value', 'token='.repeat(33_000)],
     ['a key that never names itself', `-----BEGIN ${'PRIVATE KEY '.repeat(16_000)}`],
+    ['a long run before a setting', `{"img":"${'a'.repeat(900_000)}","token":"x"}`],
+    ['a long dashed run before a setting', `${'a-'.repeat(450_000)}password=x`],
   ])('reads a very long line in good time: %s', (_, line) => {
     write(`${line}\n`);
     const began = Date.now();
