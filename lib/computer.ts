@@ -6,6 +6,7 @@ import { ownsBrick } from '@/lib/brick';
 import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
+import { cutHandSteps, sweepHandSteps, tidyHandSteps } from '@/lib/computer-hands-cut';
 import { drawComputerCredit } from '@/lib/computer-credit';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
@@ -281,6 +282,13 @@ export function providerFor(row: { provider: string } | null): Provider | null {
   const provider = getComputerProvider();
   if (!provider) return null;
   return row && row.provider !== provider.kind ? null : provider;
+}
+
+/** A Brick's machine only when it is working now, for ending the Brick's own steps on it (lib/computer-hands-cut): ending never wakes one. */
+export async function handsReach(botId: string): Promise<{ ref: string; provider: Provider } | null> {
+  const row = await prisma.brickComputer.findUnique({ where: { botId } });
+  const provider = providerFor(row);
+  return row?.providerRef && provider && row.machine === 'working' ? { ref: row.providerRef, provider } : null;
 }
 
 /** A person's month as the owner is shown it: a share, never a count or a price. */
@@ -1232,7 +1240,7 @@ export interface JobOrigin {
   ref: string;
 }
 
-type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number }>; /** The look at that chat file, made only when this start would MAKE a job (after the job its run or key made, or the one it carries on, was found): a start that is answered by an existing job never meets a file that was removed since. */ fileCheck?: () => Promise<{ ok: true; files: Array<{ id: string; name: string; bytes: number }> } | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }> };
+type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number }>; /** The Brick that chats does the job itself, with the computer as its own tools (header `X-Computer-Hands`, lib/computer-hands): decided here, once, so an agent and the Brick never both work one request. */ hands?: boolean; /** The look at that chat file, made only when this start would MAKE a job (after the job its run or key made, or the one it carries on, was found): a start that is answered by an existing job never meets a file that was removed since. */ fileCheck?: () => Promise<{ ok: true; files: Array<{ id: string; name: string; bytes: number }> } | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }> };
 type Begun = { done: Started } | { created: { id: string } };
 
 export async function startJob(input: StartInput, now: Date = new Date()): Promise<Started> {
@@ -1458,7 +1466,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   };
   let created;
   try {
-    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(files?.length ? { inputs: { create: files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
+    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, hands: input.hands === true, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(files?.length ? { inputs: { create: files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
     if (input.acks && input.startKey) {
       // A start that acks: decided under the person's lock in the SAME transaction that makes the job, so two starts at once cannot both pass. An earlier start of this person on this Brick that the game has not confirmed
       // (the oldest is named) makes this one make nothing; a job this very key made (a start of it at the same moment) is the answer instead
@@ -3510,6 +3518,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   await revokeJobTokens(jobId, now).catch((error) => console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'));
   // A turn the agent was still running is cancelled, so it does not go on working (and spending) for a job that is over
   if (outside && held && job.agentResponseId) await cancelAgentTurn(job.botId, job.agentResponseId);
+  // The same for a job the Brick does itself: its commands are ended, with what they started, before its files are handed over
+  if (outside && job.hands) await cutHandSteps(job.botId, handsReach, jobId);
   // A job that was ever paused may have its sign-ins put away: they go with its ending, whatever the ending
   if (outside && job.pauses > 0) await dropProfile(job.botId, jobId, now).catch((error) => console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'));
 
@@ -3520,6 +3530,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   // The chat files copied onto the computer for this job go with its ending, whatever the ending (file reading, step 5). Before the list of files after a job is taken, so a copy is never listed as the person's file
   // A job that was paused and is still in line (not held) keeps its copy while it waits for its turn; ended there (the person stopped it), the copy goes too. `removeJobInputs` leaves a computer that is not working alone, so no sleeping machine is woken for it
   if (outside && (held || job.pauses > 0)) await removeJobInputs(job.id, job.botId);
+  // What its steps printed leaves the computer with it
+  if (outside && job.hands) await tidyHandSteps(job.botId, job.id, handsReach);
 
   try {
     if (job.reservationKey) {
@@ -3862,6 +3874,8 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   let started = 0;
   // What the provider keeps up between jobs (the real one builds its image, a step at a time); a failure here never stops the sweep
   await getComputerProvider()?.maintain().catch((error) => console.error('[Computer] The provider could not be kept up:', error instanceof Error ? error.message : 'unknown'));
+  // A step of a job that stopped, paused or changed hands that could not be proved ended at the time
+  await sweepHandSteps(handsReach, batch).catch((error) => console.error('[Computer] Steps could not be ended:', error instanceof Error ? error.message : 'unknown'));
   // Give-backs that could not be decided yet (Limits, or an outside effect still to be confirmed) are decided again, and an old one is told to Sentry
   await sweepGiveBackDecisions(now).catch((error) => console.error('[Computer] The give-back decisions could not be decided again:', error instanceof Error ? error.message : 'unknown'));
   // Evidence that was stored while a decision was being made is looked at again for every decision it is newer than (the route that stores it does not have to succeed at that)
@@ -4316,6 +4330,8 @@ async function fenceMachineHeld(botId: string, stillLeader: StillLeader | undefi
       if (turn.agentResponseId) await provider.cancelTurn(ref, turn.agentResponseId).catch((error) => console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown'));
       await prisma.computerJob.updateMany({ where: { id: turn.id, agentResponseId: turn.agentResponseId }, data: { agentResponseId: null } });
     }
+    // The steps of a job the Brick does itself are closed too: one still on its way never starts, and what runs is ended (the fence below would stop it as well)
+    await cutHandSteps(botId, handsReach);
     // The mark is Orbit's own (never read back from the computer, where the agent could have rewritten it). A computer row with none (a machine made ready before marks
     // were kept here, or one whose mark was damaged) cannot be proved clear: it goes the way an unproved fence goes, and the next wake takes a mark
     // A restart Orbit is doing right now (a restore, park, clear or the clean-up after a job, all under the clean claim) saves the new browser's parts only once it is done:
@@ -5431,13 +5447,14 @@ function readCursor(cursor: string | null | undefined): { startedAt: Date; id: s
  * time: the runner asks for each page after the one it has, so no running job stays out of its sight however many there are. A cursor
  * that is not understood starts from the beginning.
  */
-export async function runnableJobsPage(limit = 50, cursor?: string | null): Promise<RunnablePage> {
+export async function runnableJobsPage(limit = 50, cursor?: string | null, /** The jobs the Brick does itself (lib/computer-hands), or those an agent turn works: never both in one list. */ hands = false): Promise<RunnablePage> {
   const size = Math.max(1, Math.min(limit, RUNNABLE_PAGE_MAX));
   const after = readCursor(cursor);
   const rows = await prisma.computerJob.findMany({
     where: {
       status: 'running',
       control: 'brick',
+      hands,
       // A job that carries on is listed only once its browser is settled: a runner that took it up earlier would work on a browser that is not its own (GPT round 6, finding 7). A fresh job is listed only once its ready write has landed (`stretch_started`):
       // the ready write is the one signal that its machine is up and its time is booked, so no runner owns a job whose machine is still waking (CodeRabbit on #1025, O44)
       prepState: null,
@@ -5462,11 +5479,11 @@ export async function runnableJobs(limit = 50): Promise<RunnableJob[]> {
   return (await runnableJobsPage(limit)).jobs;
 }
 
-export async function getJob(jobId: string): Promise<(JobView & { botId: string; personId: string; /** The control generation the job is on now (it moves each time the person takes the machine and each time it is handed back): what a runner says it acts under. */ controlGeneration: number; /** Who owns the job: the epoch of the worker that last claimed it (0 = nobody ever did), and that worker's run. A runner claims with the epoch it saw here. */ ownerEpoch: number; ownerRun: string | null; /** Set only while the job is still on and its runner has committed to ending it (the finish still to be completed); null otherwise, an ended job included. */ finishPending: FinishPending | null; /** The job was paused before: its runner carries on in the same agent conversation, starting with the resume words. */ resumed: boolean; /** Its last pause took the screen back from the person in the middle of their step: on resume the runner asks the person for that step again (as a paused waiting job does). */ askAgain: boolean; /** How many times the person chose to restart this job's computer, and (only while that ask is still open: until the person has had the screen and handed back) the ask that was open then: Brick gets its page ready again and asks with the same words. */ restarts: number; restartAsk: { kind: WaitingFor | 'person'; what: string | null; where: string | null } | null }) | null> {
+export async function getJob(jobId: string): Promise<(JobView & { botId: string; personId: string; /** Set when the Brick that chats does the job itself (lib/computer-hands). */ hands?: true; /** The control generation the job is on now (it moves each time the person takes the machine and each time it is handed back): what a runner says it acts under. */ controlGeneration: number; /** Who owns the job: the epoch of the worker that last claimed it (0 = nobody ever did), and that worker's run. A runner claims with the epoch it saw here. */ ownerEpoch: number; ownerRun: string | null; /** Set only while the job is still on and its runner has committed to ending it (the finish still to be completed); null otherwise, an ended job included. */ finishPending: FinishPending | null; /** The job was paused before: its runner carries on in the same agent conversation, starting with the resume words. */ resumed: boolean; /** Its last pause took the screen back from the person in the middle of their step: on resume the runner asks the person for that step again (as a paused waiting job does). */ askAgain: boolean; /** How many times the person chose to restart this job's computer, and (only while that ask is still open: until the person has had the screen and handed back) the ask that was open then: Brick gets its page ready again and asks with the same words. */ restarts: number; restartAsk: { kind: WaitingFor | 'person'; what: string | null; where: string | null } | null }) | null> {
   const row = await prisma.computerJob.findUnique({ where: { id: jobId }, include: { ...JOB_INCLUDE, finishIntent: true } });
   if (!row) return null;
   const pending = row.finishIntent && !isOver(row.status) ? pendingOf(row.finishIntent) : null;
-  return { ...jobView(row), botId: row.botId, personId: row.personId, controlGeneration: row.controlGeneration, ownerEpoch: row.ownerEpoch, ownerRun: row.ownerRun, finishPending: pending, resumed: row.pauses > 0, askAgain: row.pauses > 0 && !!(await prisma.computerJobPause.findUnique({ where: { jobId_n: { jobId: row.id, n: row.pauses } }, select: { heldScreen: true } }))?.heldScreen, restarts: row.restarts, restartAsk: row.restartedAt && row.restartKind ? { kind: row.restartKind as WaitingFor | 'person', what: row.restartWhat, where: row.restartWhere } : null };
+  return { ...jobView(row), botId: row.botId, personId: row.personId, controlGeneration: row.controlGeneration, ownerEpoch: row.ownerEpoch, ownerRun: row.ownerRun, finishPending: pending, ...(row.hands ? { hands: true as const } : {}), resumed: row.pauses > 0, askAgain: row.pauses > 0 && !!(await prisma.computerJobPause.findUnique({ where: { jobId_n: { jobId: row.id, n: row.pauses } }, select: { heldScreen: true } }))?.heldScreen, restarts: row.restarts, restartAsk: row.restartedAt && row.restartKind ? { kind: row.restartKind as WaitingFor | 'person', what: row.restartWhat, where: row.restartWhere } : null };
 }
 
 /**
@@ -5718,6 +5735,7 @@ export const controlInternals = {
   tryStart: (jobId: string, now: Date, options: Parameters<typeof tryStart>[2] = {}) => tryStart(jobId, now, options),
   startNext,
   cancelAgentTurn,
+  cutHandSteps: (botId: string, jobId?: string) => cutHandSteps(botId, handsReach, jobId),
   restIfUnheld,
   recordComputerTime,
   recordJobVisits,

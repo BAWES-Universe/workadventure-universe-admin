@@ -26,6 +26,8 @@ const startKeySchema = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
 // "Try again" of an ended job (piece 8): the job to carry on, as a THIRD header (the body stays strict, so an Orbit without this reads an ordinary fresh start): `X-Computer-Continues: <job id>`.
 // Orbit decides from its own record whether the new job carries on in that job's conversation (lib/computer-continue); a header that is no job id is refused like a bad key
 const CONTINUES_HEADER = 'x-computer-continues';
+// The Brick that chats does this job itself, with the computer as its own tools (lib/computer-hands): `X-Computer-Hands: 1`, a header like the others. Without it an agent turn works the job
+const HANDS_HEADER = 'x-computer-hands';
 const jobIdSchema = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
 
 // The game confirms it has the answer of a start (an `action` of the same URL, so the start's own body stays strict): `{ action: 'start-ack', userId, isGuest?, attempt }`
@@ -144,6 +146,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
  * attempt, and every guard of a start applies. When the named job cannot be carried on, NOTHING is made or reserved (GPT round 6, finding 6): `{ ok: false, reason: 'cannot_continue', why, job? }`, `why` one of
  * not_found, not_theirs, live, not_continuable, no_conversation, and `job` = `{ title, status, endedBy }` of the person's own named job (never for not_found / not_theirs). Brick says why and offers "Start a new job":
  * an ordinary start under a NEW key without this header.
+ *
+ * With the header `X-Computer-Hands: 1` the job is done by the Brick that chats, with the computer as its own tools (`POST /api/computer/jobs/:jobId/step`); it never gets a model key or an agent turn.
  *
  * With the header `X-Computer-Start-Acks: 1` (and a key) the start says the game confirms it got the answer: the job is made unconfirmed, and until the game confirms it (`POST /api/bots/:id/computer-jobs` { action: 'start-ack', userId, isGuest?, attempt } -> 200 { ok: true, acked }, `acked` = that key has a job of this person on this Brick, now confirmed; idempotent; an unknown key, another person's or another Brick's changes nothing; a keyed look never confirms) a start under ANOTHER key for this person on this Brick makes nothing and answers HTTP 200 `{ ok: false, reason: 'earlier', job: { id, status, state, attempt } }` naming the OLDEST such job and the key it was made under (decided under the person's lock in the transaction that makes the job). `earlier` is not in `START_REFUSALS`: it is the job the game asked for earlier, not a refusal of this ask, and it confirms nothing. A start without the header is confirmed when it is made, as before.
  *
@@ -294,6 +298,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       plan: parsed.data.plan,
       origin: parsed.data.origin ?? null,
       continuesJobId: continues?.success ? continues.data : null,
+      hands: request.headers.get(HANDS_HEADER) === '1',
       ...(fileCheck ? { fileCheck } : {}),
       began,
       ...(registration ? { registration } : {}),

@@ -1,0 +1,331 @@
+/**
+ * The door for the Brick's own steps on its computer (lib/computer-hands): one seamless Brick, slice 1. Against a real database, and
+ * with the steps' own shell run for real in a throwaway home folder, so "once", "ended with everything it started" and "never starts
+ * late" are proved on real processes, not on the words of a command. Needs Linux (flock, setsid, /proc) and python3. Runs only with
+ * ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database:
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/computer-hands-db.test.ts --runInBand
+ */
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
+
+import { NextRequest } from 'next/server';
+import { prisma } from '@/lib/db';
+import { createBrick } from '@/lib/brick-create';
+import { saveMeterSettings } from '@/lib/meter';
+import { FakeComputerProvider, setComputerProviderForTests, type ExecResult } from '@/lib/computer-provider';
+import { isFenceCheckCommand } from '@/lib/computer-fence-script';
+import { claimJob, finishJob, giveComputer, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
+import { pauseJob, resumeJob } from '@/lib/computer-job-controls';
+import { prepareJob, startTurn } from '@/lib/computer-broker';
+import { handStep, type HandAction, type HandStep } from '@/lib/computer-hands';
+import { gateCommand, runCommand } from '@/lib/computer-hands-script';
+import { POST as stepRoute } from '@/app/api/computer/jobs/[jobId]/step/route';
+import { machineDoesSignIns } from '../helpers/working-signins';
+
+const run = process.env.ROLES_DB_TEST === 'yes' && process.platform === 'linux' ? describe : describe.skip;
+
+const tag = randomUUID().slice(0, 8);
+const NOW = new Date();
+const minutes = (n: number) => new Date(NOW.getTime() + n * 60_000);
+const people: string[] = [];
+let made = 0;
+const env = process.env.COMPUTER_PROVIDER;
+let fake: FakeComputerProvider;
+let home: string;
+/** Commands of ours the pretend computer is to drop without an answer (a test sets this). */
+let unanswered: (command: string) => boolean;
+
+/** The steps' shell really runs, in the throwaway home; everything else is answered as the pretend computer does. */
+const onRealShell = (command: string): Promise<Partial<ExecResult>> =>
+  new Promise((resolve) => {
+    execFile('bash', ['-c', command], { env: { ...process.env, HOME: home }, maxBuffer: 20 * 1024 * 1024 }, (error, stdout, stderr) =>
+      resolve({ stdout, stderr, exitCode: error ? (typeof error.code === 'number' ? error.code : 1) : 0 }),
+    );
+  });
+
+async function person(name: string) {
+  const unique = `${name}-${tag}-${++made}`;
+  const user = await prisma.user.create({ data: { uuid: unique, email: `${unique}@example.test`, name } });
+  people.push(user.id);
+  const brick = await createBrick({ ownerId: user.id, name: `${name}'s Brick` });
+  return { id: user.id, brickId: brick.id };
+}
+
+const wipe = async () => {
+  await prisma.computerJob.deleteMany({ where: { personId: { in: people } } });
+  await prisma.meterEvent.deleteMany({});
+  await prisma.meterReservation.deleteMany({});
+  await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'bot-limits'] } } });
+};
+
+/** A running job whose Brick does its own steps, claimed as the bot server claims it. */
+async function working(name = 'sara', hands = true) {
+  const sara = await person(name);
+  await giveComputer(sara.brickId, sara.id);
+  const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Job', hands }, NOW);
+  if (!started.ok || started.job.status !== 'running') throw new Error('the job did not start running');
+  const jobId = started.job.id;
+  const claimed = await claimJob(jobId, { run: 'run-1', seen: 0 });
+  if (!claimed.ok) throw new Error('the job was not claimed');
+  const epoch = claimed.epoch;
+  const step = async (action: HandAction, stepId: string = randomUUID(), more: { generation?: number; epoch?: number; purpose?: string } = {}) =>
+    handStep(jobId, { epoch: more.epoch ?? epoch, generation: more.generation ?? (await generationOf(jobId)), stepId, action, ...(more.purpose ? { purpose: more.purpose } : {}) });
+  const done = async (action: HandAction, stepId?: string): Promise<HandStep> => {
+    const result = await step(action, stepId);
+    if (!result.ok) throw new Error(`the step was refused: ${result.reason}`);
+    return result.step;
+  };
+  return { sara, jobId, epoch, step, done };
+}
+
+const generationOf = async (jobId: string) => (await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).controlGeneration;
+const rowOf = (jobId: string, stepId: string) => prisma.computerHandStep.findUniqueOrThrow({ where: { jobId_stepId: { jobId, stepId } } });
+
+/** Whether a process is still doing anything (a dead one not yet collected is not). */
+const alive = (pid: number): boolean => {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return !['Z', 'X'].includes(stat.slice(stat.lastIndexOf(')') + 2)[0]);
+  } catch {
+    return false;
+  }
+};
+
+/** A command that leaves three programs: a child, one in a session of its own, and itself. Their numbers are written down. */
+const tree = (file: string) => `sleep 60 & echo $! >> ${file}; setsid sleep 60 > /dev/null 2>&1 & echo $! >> ${file}; echo $$ >> ${file}; wait`;
+/** The same, left behind by a command that finishes at once. */
+const leftBehind = (file: string) => `nohup sleep 60 > /dev/null 2>&1 & echo $! >> ${file}; setsid sleep 60 > /dev/null 2>&1 & echo $! >> ${file}; echo started`;
+
+async function pidsIn(file: string, count: number): Promise<number[]> {
+  for (let i = 0; i < 100; i++) {
+    const path = join(home, file);
+    const pids = existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean).map(Number) : [];
+    if (pids.length >= count) return pids;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error('the command did not start its programs');
+}
+
+run('the Brick’s own steps on its computer, in a real database and a real shell', () => {
+  jest.setTimeout(60_000);
+
+  beforeAll(() => {
+    process.env.COMPUTER_PROVIDER = 'fake';
+    process.env.BOT_SERVICE_TOKEN = process.env.BOT_SERVICE_TOKEN || 'service-secret-for-tickets';
+  });
+  beforeEach(async () => {
+    await wipe();
+    await prisma.brickComputer.deleteMany({ where: { bot: { ownerId: { in: people } } } });
+    home = mkdtempSync(join(tmpdir(), 'hands-'));
+    unanswered = () => false;
+    fake = new FakeComputerProvider();
+    machineDoesSignIns(fake);
+    const usual = fake.execAnswer;
+    fake.execAnswer = async (command) => {
+      if (unanswered(command)) throw new Error('no answer');
+      if (command.startsWith('# universe-hand')) return onRealShell(command);
+      return isFenceCheckCommand(command) ? { stdout: 'remaining=0\n' } : usual(command);
+    };
+    setComputerProviderForTests(fake);
+    await saveMeterSettings({ memberAllowanceMicros: 1_000_000, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+  });
+  afterEach(async () => {
+    // Nothing a test started is left running: every job's steps are ended as a Stop ends them
+    unanswered = () => false;
+    for (const job of await prisma.computerJob.findMany({ where: { personId: { in: people }, status: { in: ['running', 'waiting', 'queued'] } }, select: { id: true } })) await finishJob(job.id, 'done');
+    rmSync(home, { recursive: true, force: true });
+  });
+  afterAll(async () => {
+    await wipe();
+    setComputerProviderForTests(null);
+    process.env.COMPUTER_PROVIDER = env;
+    await prisma.user.deleteMany({ where: { id: { in: people } } });
+    await prisma.$disconnect();
+  });
+
+  it('runs a command and records who it was for and why, never what it said', async () => {
+    const { sara, jobId, step } = await working();
+    const result = await step({ kind: 'run', command: 'echo private-words; echo oops >&2; exit 3' }, 'one', { purpose: 'check' });
+    expect(result).toEqual({ ok: true, step: { state: 'done', exitCode: 3, stdout: 'private-words\n', stderr: 'oops\n' } });
+    const row = await rowOf(jobId, 'one');
+    expect(row).toMatchObject({ personId: sara.id, purpose: 'check', kind: 'run', state: 'done', outcome: { exitCode: 3 }, seq: 1 });
+    expect(JSON.stringify(row)).not.toContain('private-words');
+  });
+
+  it('runs a step id once: asked again it answers what happened, and another command under it is refused', async () => {
+    const { step } = await working();
+    const action: HandAction = { kind: 'run', command: 'echo x >> count; wc -l < count' };
+    expect(await step(action, 'once')).toMatchObject({ ok: true, step: { state: 'done', stdout: '1\n' } });
+    expect(await step(action, 'once')).toMatchObject({ ok: true, step: { state: 'done', replayed: true, stdout: '1\n' } });
+    expect(readFileSync(join(home, 'count'), 'utf8')).toBe('x\n');
+    expect(await step({ kind: 'run', command: 'echo y >> count' }, 'once')).toEqual({ ok: false, reason: 'reused' });
+  });
+
+  it('never runs again a command whose answer was lost: it looks', async () => {
+    const { step } = await working();
+    const action: HandAction = { kind: 'run', command: 'echo x >> count' };
+    unanswered = (command) => command.startsWith('# universe-hand run');
+    expect(await step(action, 'lost')).toEqual({ ok: true, step: { state: 'unknown' } });
+    unanswered = () => false;
+    // It never reached the computer: still not started again, and told so rather than "done"
+    expect(await step(action, 'lost')).toMatchObject({ ok: true, step: { state: 'running', replayed: true } });
+    expect(existsSync(join(home, 'count'))).toBe(false);
+  });
+
+  it('refuses an older worker, an older generation and a job no agent-free Brick does, and the old path refuses its own side', async () => {
+    const { jobId, epoch, step } = await working();
+    expect(await step({ kind: 'run', command: 'true' }, 'a', { epoch: epoch + 1 })).toEqual({ ok: false, reason: 'superseded' });
+    expect(await step({ kind: 'run', command: 'true' }, 'b', { generation: (await generationOf(jobId)) + 1 })).toEqual({ ok: false, reason: 'control_changed' });
+    const next = await claimJob(jobId, { run: 'run-2', seen: epoch }, minutes(10));
+    expect(next.ok).toBe(true);
+    expect(await step({ kind: 'run', command: 'true' }, 'c')).toEqual({ ok: false, reason: 'superseded' });
+    // no agent turn and no model key for this job
+    const said = next.ok ? next.epoch : 0;
+    expect(await startTurn(jobId, 'hello', undefined, { epoch: said })).toEqual({ ok: false, reason: 'not_running' });
+    expect(await prepareJob(jobId, 'https://bot-server.example.test', NOW, { epoch: said })).toEqual({ ok: false, reason: 'not_running' });
+    expect((await runnableJobsPage(50)).jobs.map((job) => job.jobId)).not.toContain(jobId);
+    expect((await runnableJobsPage(50, null, true)).jobs.map((job) => job.jobId)).toContain(jobId);
+    // and the other way round: a job an agent works has no door
+    const old = await working('omar', false);
+    expect(await old.step({ kind: 'run', command: 'true' })).toEqual({ ok: false, reason: 'not_running' });
+    expect((await runnableJobsPage(50, null, true)).jobs.map((job) => job.jobId)).not.toContain(old.jobId);
+  });
+
+  it('a long command goes on in the background, is looked at, and is ended with everything it started', async () => {
+    const { jobId, done } = await working();
+    expect(await done({ kind: 'run', command: tree('pids'), background: true }, 'long')).toEqual({ state: 'running', stdout: '', stderr: '' });
+    const pids = await pidsIn('pids', 3);
+    expect(pids.every(alive)).toBe(true);
+    expect(await done({ kind: 'check', of: 'long', waitSeconds: 0 })).toMatchObject({ state: 'running' });
+    expect(await done({ kind: 'end', of: 'long' })).toEqual({ state: 'done' });
+    expect(pids.filter(alive)).toEqual([]);
+    expect((await rowOf(jobId, 'long')).state).toBe('cut');
+    expect(await done({ kind: 'check', of: 'long' })).toMatchObject({ state: 'cut' });
+  });
+
+  it('a command past its time is ended', async () => {
+    const { done } = await working();
+    expect(await done({ kind: 'run', command: 'echo begun; sleep 60', timeoutSeconds: 1 })).toMatchObject({ state: 'done', timedOut: true, stdout: 'begun\n' });
+  });
+
+  it.each([
+    ['Stop', async (at: Awaited<ReturnType<typeof working>>) => void (await stopJobFor(at.sara.brickId, at.sara.id, minutes(1)))],
+    ['Pause', async (at: Awaited<ReturnType<typeof working>>) => void (await pauseJob(at.sara.brickId, at.sara.id, at.jobId, minutes(1)))],
+    ['Take over', async (at: Awaited<ReturnType<typeof working>>) => void expect((await takeOver(at.sara.brickId, at.sara.id, minutes(1))).ok).toBe(true)],
+    ['the job ending', async (at: Awaited<ReturnType<typeof working>>) => void (await finishJob(at.jobId, 'done'))],
+  ])('%s ends what is running, and what a finished command left behind', async (_name, decide) => {
+    const at = await working();
+    await at.done({ kind: 'run', command: tree('running'), background: true }, 'long');
+    await at.done({ kind: 'run', command: leftBehind('behind') }, 'short');
+    const pids = [...(await pidsIn('running', 3)), ...(await pidsIn('behind', 2))];
+    expect(pids.every(alive)).toBe(true);
+    await decide(at);
+    expect(pids.filter(alive)).toEqual([]);
+    expect((await rowOf(at.jobId, 'long')).state).toBe('cut');
+    expect((await rowOf(at.jobId, 'short')).state).toBe('done');
+    expect((await at.step({ kind: 'run', command: 'echo after >> after' }, 'late')).ok).toBe(false);
+    expect(existsSync(join(home, 'after'))).toBe(false);
+  });
+
+  it('a command decided before the cut and arriving after it never starts', async () => {
+    const { jobId } = await working();
+    await onRealShell(gateCommand(jobId, 5));
+    const late = await onRealShell(runCommand({ jobId, stepId: 'late', seq: 5, command: 'echo x >> late', timeoutSeconds: 10, waitSeconds: 5 }));
+    expect(late.stdout).toBe('hand=cut\n');
+    expect(existsSync(join(home, 'late'))).toBe(false);
+    const after = await onRealShell(runCommand({ jobId, stepId: 'after', seq: 6, command: 'echo x >> late', timeoutSeconds: 10, waitSeconds: 5 }));
+    expect(after.stdout).toContain('hand=done');
+  });
+
+  it('ending one command also stops it from starting late', async () => {
+    const { jobId } = await working();
+    await onRealShell(gateCommand(jobId, 9, 'one'));
+    const late = await onRealShell(runCommand({ jobId, stepId: 'one', seq: 3, command: 'echo x >> late', timeoutSeconds: 10, waitSeconds: 1 }));
+    expect(late.stdout).toContain('hand=lost');
+    expect(existsSync(join(home, 'late'))).toBe(false);
+  });
+
+  it('a paused job works again when it carries on', async () => {
+    const at = await working();
+    await at.done({ kind: 'run', command: 'echo one >> log' });
+    await pauseJob(at.sara.brickId, at.sara.id, at.jobId, minutes(1));
+    expect(await resumeJob(at.sara.brickId, at.sara.id, at.jobId, minutes(2))).toMatchObject({ ok: true });
+    // The pause moved the ownership on: the step of before is nobody's now, and the job is claimed again as it stands
+    expect(await at.step({ kind: 'run', command: 'echo stale >> log' }, 'stale')).toEqual({ ok: false, reason: 'superseded' });
+    const claimed = await claimJob(at.jobId, { run: 'run-2', seen: (await prisma.computerJob.findUniqueOrThrow({ where: { id: at.jobId } })).ownerEpoch }, minutes(3));
+    if (!claimed.ok) throw new Error(`not claimed: ${JSON.stringify(claimed)}`);
+    expect(await at.step({ kind: 'run', command: 'echo two >> log' }, 'two', { epoch: claimed.epoch })).toMatchObject({ ok: true, step: { state: 'done' } });
+    expect(readFileSync(join(home, 'log'), 'utf8')).toBe('one\ntwo\n');
+  });
+
+  it('what could not be ended at the time is ended by the sweep', async () => {
+    const at = await working();
+    await at.done({ kind: 'run', command: tree('pids'), background: true }, 'long');
+    const pids = await pidsIn('pids', 3);
+    unanswered = (command) => command.startsWith('# universe-hand kill');
+    await stopJobFor(at.sara.brickId, at.sara.id, minutes(1));
+    expect(pids.every(alive)).toBe(true);
+    unanswered = () => false;
+    // the machine rested when the job ended; the sweep ends steps only on one that is working
+    await prisma.brickComputer.updateMany({ where: { botId: at.sara.brickId }, data: { machine: 'working' } });
+    await sweepComputers(minutes(2));
+    expect(pids.filter(alive)).toEqual([]);
+    const job = await prisma.computerJob.findUniqueOrThrow({ where: { id: at.jobId } });
+    expect(job.handCutSeq).toBe(job.handSeq);
+  });
+
+  it('writes a file and reads it back in pieces, saying "saved" only for the very bytes', async () => {
+    const { done } = await working();
+    const bytes = randomBytes(300_000);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    expect(await done({ kind: 'put', path: 'made/a file\'s name.bin', data: bytes.toString('base64') })).toEqual({ state: 'done', sha256, size: bytes.length });
+    const first = await done({ kind: 'get', path: 'made/a file\'s name.bin', length: 200_000 });
+    const rest = await done({ kind: 'get', path: 'made/a file\'s name.bin', offset: 200_000 });
+    expect(first).toMatchObject({ state: 'done', sha256, size: bytes.length });
+    expect(Buffer.concat([Buffer.from(first.data!, 'base64'), Buffer.from(rest.data!, 'base64')]).equals(bytes)).toBe(true);
+    expect(await done({ kind: 'get', path: 'nothing-there' })).toEqual({ state: 'failed', missing: true });
+  });
+
+  it('keeps long output’s start and end', async () => {
+    const { done } = await working();
+    const step = await done({ kind: 'run', command: 'echo first; head -c 200000 /dev/zero | tr "\\0" x; echo; echo last' });
+    expect(step.stdout!.startsWith('first\n')).toBe(true);
+    expect(step.stdout!.endsWith('last\n')).toBe(true);
+    expect(step.stdout!).toContain('bytes left out');
+    expect(step.stdout!.length).toBeLessThan(61_000);
+  });
+
+  it('an ended job leaves no output on the computer', async () => {
+    const at = await working();
+    await at.done({ kind: 'run', command: 'echo private-words' }, 'one');
+    const folder = join(home, '.universe', 'hands', at.jobId);
+    expect(existsSync(join(folder, 'one', 'out'))).toBe(true);
+    await finishJob(at.jobId, 'done');
+    expect(existsSync(join(folder, 'one'))).toBe(false);
+    expect(existsSync(join(folder, 'gate'))).toBe(true);
+  });
+
+  it('the route takes one step, and says nothing of a body it cannot read', async () => {
+    const { jobId, epoch } = await working();
+    const post = async (body: unknown) => stepRoute(new NextRequest(`http://orbit.test/api/computer/jobs/${jobId}/step`, { method: 'POST', body: JSON.stringify(body) }), { params: Promise.resolve({ jobId }) });
+    const generation = await generationOf(jobId);
+    const good = await post({ epoch, generation, stepId: 'r1', action: { kind: 'run', command: 'echo hi' } });
+    expect(good.status).toBe(200);
+    expect(await good.json()).toEqual({ ok: true, step: { state: 'done', exitCode: 0, stdout: 'hi\n', stderr: '' } });
+    for (const bad of [{ epoch, generation, stepId: '../x', action: { kind: 'run', command: 'secret' } }, { epoch: 0, generation, stepId: 'r2', action: { kind: 'run', command: 'secret' } }, { epoch, generation, stepId: 'r3', action: { kind: 'run', command: 'é'.repeat(40_000) } }]) {
+      const response = await post(bad);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: 'Invalid input data' });
+    }
+    const stale = await post({ epoch: epoch + 1, generation, stepId: 'r4', action: { kind: 'run', command: 'true' } });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({ ok: false, reason: 'stale', run: 'superseded' });
+  });
+});

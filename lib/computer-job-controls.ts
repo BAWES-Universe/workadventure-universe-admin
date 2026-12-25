@@ -382,6 +382,8 @@ export async function afterPause(jobId: string, decided: PauseDecision, asked: D
   const now = decided.at;
   // Rule C: only now, and only the turn the commit read
   if (decided.responseId) await controlInternals.cancelAgentTurn(botId, decided.responseId);
+  // A job the Brick does itself has no turn: its commands are ended instead, with what they started
+  await controlInternals.cutHandSteps(botId, jobId);
   await bookPause(jobId, n, now);
   // Where its browser went so far is kept before anything can clear it
   await controlInternals.recordJobVisits({ id: jobId, botId, startedAt: (await prisma.computerJobPause.findUnique({ where: { jobId_n: { jobId, n } }, select: { startedAt: true } }))?.startedAt ?? null }, now);
