@@ -5,7 +5,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { ownsBrick } from '@/lib/brick';
-import { connectedState } from '@/lib/app-connections';
+import { connectedState, logosOf } from '@/lib/app-connections';
 import { AdapterError, getAdapter, type TriggerType } from '@/lib/app-adapter';
 import { appEventsUrl, ensureEventAddress } from '@/lib/app-events/secret';
 import { capExemptConnection, resolveOnApp } from '@/lib/provider-apps/resolve';
@@ -54,6 +54,8 @@ export interface WakeApp {
   delivery: 'direct' | 'scheduled' | 'unavailable';
   event: string | null;
   eventName: string | null;
+  /** Orbit's own address of the App's picture, when the list has one. */
+  logo: string | null;
   /** What the Brick may do in the App while nobody is there; `stricter` when that is more careful than the choice for chat. */
   may: { heading: WakeHeading; setting: WakeSetting; stricter: boolean }[];
 }
@@ -115,9 +117,10 @@ const ownAccount = (grant: Grant, ownerId: string): { toolkit: string; accountId
 
 async function appsOf(ownerId: string, botId: string): Promise<WakeApp[]> {
   const grants = await prisma.botMcpServer.findMany({ where: { botId }, include: WITH_APP, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+  const logos = await logosOf(grants.flatMap((grant) => (grant.connection ? [grant.connection] : [])));
   const rows = await Promise.all(
     grants.map(async (grant): Promise<WakeApp[]> => {
-      const base = { serverId: grant.id, name: grant.connection?.name ?? grant.name, may: mayWhileAway(grant) };
+      const base = { serverId: grant.id, name: grant.connection?.name ?? grant.name, logo: (grant.connection && logos.get(grant.connection.id)) ?? null, may: mayWhileAway(grant) };
       const none = [{ ...base, delivery: 'unavailable' as const, event: null, eventName: null }];
       const account = ownAccount(grant, ownerId);
       if (grant.connection?.providerToolkit && !(await resolveOnApp(grant.connection.providerToolkit))) return none;
@@ -153,6 +156,9 @@ export const newWakeSchema = z
     event: z.string().min(1).max(255).nullable(),
     words: z.string().trim().min(1).max(2000),
     maxPerDay: maxPerDay.nullish(),
+    /** Its short name in the list of what wakes the Brick, and what the Brick then does, in the person's language. */
+    title: z.string().trim().min(1).max(80).optional(),
+    does: z.string().trim().min(1).max(160).optional(),
     cadence: z.unknown().optional(),
     timeZone: z.string().max(64),
   })
@@ -210,7 +216,18 @@ export async function createWake(ownerId: string, botId: string, input: NewWakeI
         timeZone,
         nextDueAt: atOnce ? null : firstDue(cadence!, timeZone, now),
         waitingFor: atOnce ? waitingFor : null,
-        wake: { create: { serverId: app.serverId, appName: app.name.slice(0, 255), event: app.event, eventName: app.eventName?.slice(0, 255) ?? null, maxPerDay: atOnce ? input.maxPerDay! : null } },
+        wake: {
+          create: {
+            serverId: app.serverId,
+            appName: app.name.slice(0, 255),
+            event: app.event,
+            eventName: app.eventName?.slice(0, 255) ?? null,
+            maxPerDay: atOnce ? input.maxPerDay! : null,
+            title: input.title ?? null,
+            does: input.does ?? null,
+            logo: app.logo?.slice(0, 255) ?? null,
+          },
+        },
       },
     });
     return { ok: true as const, id: row.id, fresh: true };

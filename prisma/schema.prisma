@@ -1452,6 +1452,11 @@ model BrickWake {
   event     String? @db.VarChar(255)
   eventName String? @map("event_name") @db.VarChar(255)
   maxPerDay Int?    @map("max_per_day")
+  // Its short name in the list of what wakes the Brick ("Refund emails"), what the Brick then does ("Writes a reply"), and
+  // the App's picture, as they were when it was set up
+  title     String? @db.VarChar(80)
+  does      String? @db.VarChar(160)
+  logo      String? @db.VarChar(255)
   // The provider's id for the subscription (shared by every watch of one account on one event) and the account it was made
   // on; empty while nothing can wake it
   triggerId    String?   @map("trigger_id") @db.VarChar(255)

@@ -11,6 +11,8 @@ const DAY = 24 * 60 * 60 * 1000;
 export interface RunWake {
   app: string;
   eventName: string | null;
+  /** Orbit's own address of the App's picture, when it has one. */
+  logo?: string | null;
   /** When what woke it arrived; null when nothing is known to have arrived, also for a catch-up look. */
   arrivedAt: string | null;
   /** A catch-up look (nothing is known to have arrived): owed since when, so one that fails is owed again. */
@@ -57,6 +59,7 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
     wake: {
       app: wake.appName,
       eventName: wake.eventName,
+      logo: wake.logo,
       arrivedAt: wake.catchUp ? null : owedSince,
       ...(wake.catchUp && owedSince ? { catchUpAt: owedSince } : {}),
       away,

@@ -141,7 +141,7 @@ export interface ItemView {
   asking: GoalAsk | null;
   createdAt: string;
   /** A watch on an App (approved item 44): which App, what wakes it and the owner's most a day. Absent for anything else. */
-  wake?: { app: string; eventName: string | null; atOnce: boolean; maxPerDay: number | null; restingUntil: string | null; cantHear: boolean };
+  wake?: { app: string; eventName: string | null; atOnce: boolean; maxPerDay: number | null; restingUntil: string | null; cantHear: boolean; serverId: string; event: string | null; title: string | null; does: string | null; logo: string | null };
 }
 
 type ItemRow = Prisma.BrickItemGetPayload<object>;
@@ -156,6 +156,11 @@ export const wakeViewOf = (wake: Prisma.BrickWakeGetPayload<object>): NonNullabl
   restingUntil: wake.restingUntil && wake.restingUntil > new Date() ? wake.restingUntil.toISOString() : null,
   // Nothing that arrives in the App reaches it just now: it could not be subscribed, or the sign-in is out
   cantHear: wake.event !== null && (wake.unheard || (wake.awaySince !== null && wake.awayUntil === null)),
+  serverId: wake.serverId,
+  event: wake.event,
+  title: wake.title,
+  does: wake.does,
+  logo: wake.logo,
 });
 
 export function viewOf(row: ItemRow & { wake?: Prisma.BrickWakeGetPayload<object> | null }): ItemView {
