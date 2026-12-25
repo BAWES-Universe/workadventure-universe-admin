@@ -161,6 +161,7 @@ export function resetScreenHomeForTests(): void {
   dirty.clear();
   held.clear();
   waiters.clear();
+  looking.clear();
   pendingFinal.clear();
   finalWaiting.clear();
   handsChanges.clear();
@@ -185,8 +186,36 @@ export function holdScreenWrites(botId: string): () => void {
   };
 }
 
-/** Waits until a status write that is running on this computer has ended (at most `maxMs`: a command that hangs is not waited for for ever). */
+/** The looks the Brick is taking at its computer right now (lib/computer-look.ts), by Brick: each is a command of its own, so the fence waits for them as it waits for a status write. */
+const looking = new Map<string, Set<Promise<unknown>>>();
+
+/** Runs one read-only command beside the job that holds the computer. Null when the take-over fence is running (or about to): nothing is sent then. */
+export async function readBesideJob<T>(botId: string, run: () => Promise<T>): Promise<T | null> {
+  if (held.has(botId)) return null;
+  const reading = run();
+  const set = looking.get(botId) ?? new Set<Promise<unknown>>();
+  set.add(reading);
+  looking.set(botId, set);
+  try {
+    return await reading;
+  } finally {
+    set.delete(reading);
+    if (set.size === 0 && looking.get(botId) === set) looking.delete(botId);
+  }
+}
+
+/** Waits until the looks at this computer that are running now have ended (at most `maxMs`): a rest sent under one could be woken again by it. */
+export async function untilLooked(botId: string, maxMs: number = WRITE_TIMEOUT_MS + 5_000): Promise<void> {
+  const reads = [...(looking.get(botId) ?? [])];
+  if (reads.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([Promise.allSettled(reads), new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); timer.unref?.(); })]);
+  clearTimeout(timer);
+}
+
+/** Waits until a status write that is running on this computer has ended, and any look at it (at most `maxMs`: a command that hangs is not waited for for ever). */
 export async function untilScreenWritten(botId: string, maxMs: number = WRITE_TIMEOUT_MS + 5_000): Promise<void> {
+  await untilLooked(botId, maxMs);
   if (!inFlight.has(botId)) return;
   await new Promise<void>((resolve) => {
     const timer = setTimeout(resolve, maxMs);
