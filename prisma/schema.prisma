@@ -98,6 +98,12 @@ model User {
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
+  // The address the sign-in service gave at their last sign-in, and whether it says it checked it. `email` above can also
+  // be set by other paths, so only these two decide who an invitation by email is for.
+  signInEmail         String?  @map("sign_in_email")
+  signInEmailVerified Boolean  @default(false) @map("sign_in_email_verified")
+  emailInvitationsSent    EmailInvitation[] @relation("EmailInviter")
+  emailInvitationsClaimed EmailInvitation[] @relation("EmailClaimer")
 
   @@map("users")
 }
@@ -508,6 +514,7 @@ model Universe {
   roles      Role[]
   members    UniverseMember[]
   membershipInvitations MembershipInvitation[]
+  emailInvitations EmailInvitation[]
   aiKeyLends AiKeyLend[]
   appConnections AppConnection[]
   appLends AppLend[]
@@ -889,6 +896,63 @@ model VisitCard {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("visit_cards")
+}
+
+// Invitations to a universe sent to an email address (people with or without an account).
+model EmailInvitation {
+  id              String    @id @default(uuid())
+  universeId      String    @map("universe_id")
+  email           String // trimmed, lower case
+  invitedByUserId String    @map("invited_by_user_id")
+  roleIds         String[]  @default([]) @map("role_ids")
+  allWorlds       Boolean   @default(false) @map("all_worlds")
+  worldIds        String[]  @default([]) @map("world_ids")
+  message         String?
+  status          String    @default("pending") // pending, accepted, rejected, cancelled (expired is read from expiresAt)
+  tokenHash       String    @unique @map("token_hash") // sha256 of the link's token; the token itself is never stored
+  createdAt       DateTime  @default(now()) @map("created_at")
+  sentAt          DateTime  @default(now()) @map("sent_at")
+  expiresAt       DateTime  @map("expires_at")
+  claimedByUserId String?   @map("claimed_by_user_id") // who opened it signed in with that address
+  respondedAt     DateTime? @map("responded_at")
+  deliveryFailedAt  DateTime? @map("delivery_failed_at")
+  providerMessageId String?   @map("provider_message_id")
+  reportedAt      DateTime? @map("reported_at")
+  reportReason    String?   @map("report_reason")
+
+  universe  Universe @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  invitedBy User     @relation("EmailInviter", fields: [invitedByUserId], references: [id], onDelete: Cascade)
+  claimedBy User?    @relation("EmailClaimer", fields: [claimedByUserId], references: [id], onDelete: SetNull)
+
+  // One waiting invitation per address and universe: a partial unique index, in the migration only
+  @@index([universeId, status])
+  @@index([email])
+  @@index([claimedByUserId])
+  @@index([providerMessageId])
+  @@map("email_invitations")
+}
+
+// Every invitation email asked for, for the sending limits. No address, only its hash.
+model EmailSend {
+  id         String   @id @default(uuid())
+  inviterId  String   @map("inviter_id")
+  universeId String   @map("universe_id")
+  emailHash  String   @map("email_hash")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([inviterId, createdAt])
+  @@index([universeId, createdAt])
+  @@index([emailHash, createdAt])
+  @@map("email_sends")
+}
+
+// Addresses that asked not to be emailed invitations. Only the hash is kept.
+model EmailOptOut {
+  emailHash String   @id @map("email_hash")
+  source    String // link, report, complaint
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("email_opt_outs")
 }
 
 // Membership Invitations

@@ -1,4 +1,5 @@
 import { prisma } from './db';
+import { claimForVerifiedAddress } from './email-invitations';
 import { validateAccessToken } from './oidc';
 import { sessionStore } from './session-store';
 
@@ -38,6 +39,9 @@ export async function exchangeOidcAccessToken(accessToken: string): Promise<Sess
     ? userInfo.name
     : typeof userInfo.preferred_username === 'string' ? userInfo.preferred_username : null;
 
+  // What the sign-in service says now, kept apart from `email`: it decides who an invitation by email is for
+  const signIn = { signInEmail: email, signInEmailVerified: !!email && userInfo.email_verified === true };
+
   let user = await prisma.user.findUnique({ where: { uuid: subject } });
   if (email) {
     const emailOwner = await prisma.user.findUnique({ where: { email } });
@@ -49,12 +53,16 @@ export async function exchangeOidcAccessToken(accessToken: string): Promise<Sess
   if (user) {
     user = await prisma.user.update({
       where: { id: user.id },
-      data: { email: email ?? user.email, isGuest: false },
+      data: { email: email ?? user.email, isGuest: false, ...signIn },
     });
   } else {
     user = await prisma.user.create({
-      data: { uuid: subject, email, name: suggestedName, isGuest: false },
+      data: { uuid: subject, email, name: suggestedName, isGuest: false, ...signIn },
     });
+  }
+  if (email && signIn.signInEmailVerified) {
+    // Showing an invitation is never worth failing a sign-in over
+    await claimForVerifiedAddress(user.id, email).catch((error) => console.error('Could not attach email invitations:', error));
   }
 
   const created = await sessionStore.createSession({

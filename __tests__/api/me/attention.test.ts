@@ -13,6 +13,7 @@ jest.mock('@/lib/tool-signin', () => ({ dropOrphanedToolSignInNotices: jest.fn()
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
+    emailInvitation: { findMany: jest.fn(async () => []) },
     membershipInvitation: {
       findMany: jest.fn(async ({ where }: { where: { invitedUserId: string; status: string } }) =>
         invitations.filter((row) => row.invitedUserId === where.invitedUserId && row.status === where.status)

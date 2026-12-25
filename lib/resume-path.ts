@@ -47,5 +47,7 @@ export function loginDestination(href: string, resumePath: string | null): strin
   if (!requested) return '/admin';
   const target = new URL(requested, url.origin);
   if (target.origin !== url.origin || (target.pathname !== '/admin' && !target.pathname.startsWith('/admin/'))) return '/admin';
-  return `${target.pathname}${target.search}${target.hash}`;
+  // The game puts what must stay out of server logs after the sign-in address's own #: it goes on to the page asked for
+  const fragment = target.hash || (url.searchParams.has('redirect') ? url.hash : '');
+  return `${target.pathname}${target.search}${fragment}`;
 }
