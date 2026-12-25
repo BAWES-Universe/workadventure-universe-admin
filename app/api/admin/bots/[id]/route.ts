@@ -112,8 +112,10 @@ export async function GET(
     }
 
     // Build where clause for usage history (always fetch usage, even if bot was deleted)
+    // Rows whose key was removed are kept for each person's own counts; this page lists by provider, so it leaves them out as before
     const usageWhere: any = {
       botId: id,
+      providerId: { not: null },
     };
     
     if (startDate || endDate) {
@@ -170,7 +172,7 @@ export async function GET(
         where: { ...usageWhere, costBasis: 'unknown' },
         _sum: { apiCalls: true },
       });
-      unknownByProvider = new Map(unknownRows.map((row) => [row.providerId, Number(row._sum?.apiCalls || 0)]));
+      unknownByProvider = new Map(unknownRows.flatMap((row) => (row.providerId ? [[row.providerId, Number(row._sum?.apiCalls || 0)] as const] : [])));
       unknownTotal = [...unknownByProvider.values()].reduce((sum, calls) => sum + calls, 0);
 
       // Group by provider for breakdown (can fail if no records, so handle separately)

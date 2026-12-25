@@ -495,7 +495,12 @@ export async function takeUpdate(botId: string, ownerId: string, input: z.infer<
       if (change.field === 'routines') continue;
       if (field === 'description') data.description = change.theirs;
       if (field === 'look') data.characterTextureId = change.theirs;
-      if (field === 'instructions') data.chatInstructions = change.theirs;
+      if (field === 'instructions') {
+        // The others in a shared Brick are told its instructions changed
+        data.chatInstructions = change.theirs;
+        data.instructionsChangedAt = new Date();
+        data.instructionsChangedById = ownerId;
+      }
       if (field === 'firstThing') data.hello = change.theirs;
     }
     if (Object.keys(data).length > 1) await tx.bot.update({ where: { id: botId }, data });

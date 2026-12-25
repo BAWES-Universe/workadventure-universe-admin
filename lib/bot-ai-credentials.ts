@@ -4,6 +4,9 @@ import { providerPayload } from '@/lib/ai-provider-payload';
 import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-pay';
 import { whereIsBrick } from '@/lib/brick-visit';
 import { isTakenOff, standingMeeting } from '@/lib/brick-met';
+import { activeMember } from '@/lib/brick-people';
+import { imageKeyLent, lentUniverseFor, visitorUniverse } from '@/lib/brick-lend';
+import { chosenKey, type MemberKey } from '@/lib/brick-own-key';
 import { addNotice } from '@/lib/notices';
 import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
@@ -49,6 +52,11 @@ type ServedProvider = ReturnType<typeof providerPayload> & {
    * the bot server believes about where the Brick stands.
    */
   forOthers?: boolean;
+  /**
+   * Set with `forOthers` when the asker is someone this Brick is shared with (lib/brick-people.ts): the bot server speaks to
+   * them as one of its team, not as a stranger it is visiting with. Their part says whether they run it.
+   */
+  member?: { part: 'runs' | 'uses'; holderName: string | null };
   vision?: VisionPlan;
   limits?: ServedLimits;
   /** Own key only: the number of the bot's choice of key and model this answer is for (`bots.ai_assignment_rev`); a report of the reply names it back. */
@@ -70,6 +78,8 @@ export type BotAiCredentials =
 interface Others {
   /** The universe whose lend counts; null for someone who met the Brick where its room is gone, who is served on what no lend decides. */
   universeId: string | null;
+  /** Someone it is shared with who chose an AI key of their own for their chats with it: nothing of the owner's pays then. */
+  ownKey?: MemberKey;
 }
 
 /** What only a personal key's answer carries: whose it is, what kind it is, where it runs, and how the bot server should treat it. */
@@ -116,7 +126,7 @@ const loadBot = (botId: string) =>
     },
   });
 
-export async function credentialsForBot(botId: string, options: { asker?: string | null; roomUrl?: string | null } = {}): Promise<BotAiCredentials> {
+export async function credentialsForBot(botId: string, options: { asker?: string | null; roomUrl?: string | null; nearby?: boolean } = {}): Promise<BotAiCredentials> {
   const bot = await loadBot(botId);
   if (!bot) return { status: 404, error: 'Brick not found' };
   // A Brick its owner deleted runs on nothing while it waits for Undo (game #1996): no key is served for it, Universe
@@ -128,6 +138,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
   // that names nobody is treated as someone else's (never the owner's key or things): an old bot server that names nobody is
   // answered on Universe AI for that while, not refused, and nothing is served on the owner's key by default.
   let others: Others | null = null;
+  let member: { part: 'runs' | 'uses' } | null = null;
   if (bot.roomId === null) {
     const asker = options.asker
       ? await prisma.user.findFirst({ where: { OR: [{ uuid: options.asker }, { email: options.asker }, { id: options.asker }] }, select: { id: true } })
@@ -138,9 +149,19 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       // Someone who met it and writes to it where it no longer is (lib/brick-met.ts): served as when it was there, on the lend of
       // the universe they met it in, whatever room the caller names (a direct message does not depend on where anyone is, as in
       // lib/bot-access.ts). Never the owner's key unless it was lent there, so naming a room gets them nothing more
-      const met = !here && asker && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
-      if (here) others = { universeId: here.universeId };
-      else if (met) others = { universeId: met.place?.universeId ?? null };
+      // Someone it is shared with writes to it from anywhere. They are served like anyone who is not its holder: on the
+      // holder's key where it is lent for this chat (lib/brick-lend.ts), on their own Universe AI allowance otherwise, and
+      // never with the holder's apps, files or computer
+      member = asker ? await activeMember(bot.id, asker.id) : null;
+      const met = !member && !here && asker && !(await isTakenOff(bot.id, asker.id)) ? await standingMeeting(bot.id, asker.id) : null;
+      const where = { roomUrl: options.roomUrl, nearby: options.nearby };
+      const mine = member ? await chosenKey(bot.id, asker!.id) : null;
+      if (mine) others = { universeId: null, ownKey: mine };
+      else if (member) {
+        const pick = readVisionPick(bot.behaviorConfig);
+        others = { universeId: await lentUniverseFor(bot, asker!.id, where, pick?.choice === 'another' ? pick : null) };
+      // Said nearby, only the room it stands in counts, never the place they once met it
+      } else if (here || met) others = { universeId: await visitorUniverse(asker?.id ?? null, here ? here.place : options.nearby ? null : met!.place, where) };
       // Someone named, and not its owner, while it is not visiting anywhere and they never met it (or were taken off): nobody to serve. Nothing named at all (no person,
       // no room) and not visiting is the Brick's own business, as it always was. A call that names a room is not that: the Brick is not visiting that room, so it is
       // answered for nobody, and the owner's key is never served to a call from a room the Brick is not in. The room is judged by the one lookup above, never looked up
@@ -150,7 +171,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
   }
   const main = await mainCredentials(bot, others);
   if (main.status !== 200 || main.body.source === 'resting') return main;
-  const answer = { status: 200 as const, body: { ...(await withLimits(bot, main.body)), ...(others ? { forOthers: true } : {}) } };
+  const answer = { status: 200 as const, body: { ...(await withLimits(bot, main.body)), ...(others ? { forOthers: true } : {}), ...(member ? { member: { part: member.part, holderName: bot.ownerId ? await ownerName(bot.ownerId) : null } } : {}) } };
   // Only a bot on Universe AI or a person's own key has its images decided here; a pinned server provider stays as it was
   if (answer.body.source === 'provider') return answer;
   const vision = await visionPlan(bot, answer.body, others);
@@ -174,10 +195,14 @@ async function withLimits(bot: BotForCredentials, body: ServedProvider): Promise
  * AI or to the bot's own model on its own: nobody looks at the images until the owner picks again, and `problem: 'key'` says so.
  */
 export async function visionPlan(bot: BotForCredentials, main: ServedProvider, others: Others | null = null): Promise<VisionPlan | undefined> {
-  const picked = readVisionPick(bot.behaviorConfig);
-  // Another of the owner's keys describes images only for the owner (game #2005). For other people the pick can't be used, and an
-  // image never goes to a place the owner did not pick (the model that answers, or Universe AI): nobody looks, as for any pick that can't be used
-  if (others && picked?.choice === 'another') return { choice: 'this', problem: 'key' };
+  // On a member's own key the owner's pick for images does not apply: their images go where their key sends them
+  const picked = others?.ownKey ? null : readVisionPick(bot.behaviorConfig);
+  // Another of the owner's keys describes images for other people only where it too is lent, and they are answered on the lent
+  // key. Otherwise the pick can't be used, and an image never goes to a place the owner did not pick (the model that answers, or
+  // Universe AI): nobody looks, as for any pick that can't be used
+  if (others && picked?.choice === 'another') {
+    if (main.source !== 'own-key' || !others.universeId || !(await imageKeyLent(picked, others.universeId))) return { choice: 'this', problem: 'key' };
+  }
   const own = main.source === 'own-key';
   // Another model on the same key only when the lend there allows it (#575). A Brick stands in no universe: its
   // owner's key runs it with all of its models (lib/ai-key-pay.ts), so there is no lend to narrow them.
@@ -206,7 +231,7 @@ export async function visionPlan(bot: BotForCredentials, main: ServedProvider, o
       : null);
   if (!choice || (!picked && choice.choice === 'this')) return undefined;
   if (choice.choice !== 'another') return choice;
-  const usable = await usableVisionKey(choice, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, { recheck: true, mainKeyOwnerId: own ? main.keyOwnerId ?? null : null });
+  const usable = await usableVisionKey(choice, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, { recheck: true, mainKeyOwnerId: own ? main.keyOwnerId ?? null : null, ...(others?.ownKey ? { memberId: others.ownKey.ownerId } : {}) });
   if (!usable.ok) return { choice: 'this', problem: 'key' };
   const info = kindInfo((usable.key.settings as { kind?: unknown } | null)?.kind);
   return {
@@ -227,7 +252,38 @@ async function lentModelsHere(providerId: string, universeId: string): Promise<s
   return lendModels(lent?.models);
 }
 
+/** Universe AI in place of the key that was meant to answer, on the person's own allowance. */
+async function standIn(ref: string): Promise<BotAiCredentials> {
+  const answer = await universeAi();
+  return answer.status === 200 && answer.body.source === 'universe-ai' ? { status: 200, body: { ...answer.body, standingInFor: ref } } : answer;
+}
+
+/** A member's chats on the AI key they chose. A key that was removed leaves them on their own allowance, never on the holder's key. */
+async function memberKeyCredentials({ keyId, ownerId }: MemberKey): Promise<BotAiCredentials> {
+  const provider = await prisma.botsAiProvider.findUnique({ where: { providerId: keyId } });
+  if (!provider || provider.ownerId !== ownerId) return standIn(keyId);
+  const health = await recheckIfDue(provider);
+  if (health.downSince) {
+    return health.ifDown === 'stop' ? { status: 200, body: { source: 'resting', keyOwnerId: ownerId, restingLine: RESTING_LINE } } : standIn(keyId);
+  }
+  // A recheck that just brought the key back may have moved it to a new check model (#575)
+  const key = health === provider ? provider : ((await prisma.botsAiProvider.findUnique({ where: { providerId: keyId } })) ?? provider);
+  const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
+  return {
+    status: 200,
+    body: {
+      ...providerPayload(key),
+      source: 'own-key',
+      keyOwnerId: ownerId,
+      keyKind: info?.kind ?? null,
+      keyGroup: info?.group ?? null,
+      keyAddressTyped: isTypedEndpoint(info, key.endpoint),
+    },
+  };
+}
+
 async function mainCredentials(bot: BotForCredentials, others: Others | null = null): Promise<BotAiCredentials> {
+  if (others?.ownKey) return memberKeyCredentials(others.ownKey);
   const ref = bot.aiProviderRef;
   if (!ref) return { status: 404, error: 'This Brick has no AI provider' };
 

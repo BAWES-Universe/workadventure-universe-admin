@@ -59,6 +59,9 @@ const routesOf = (key: AnyKey) => (isVoiceKey(key) ? '/api/me/voice-keys' : '/ap
 /** Bots running on a key, across the universes it is lent to. */
 const botsOn = (key: AnyKey) => key.lentTo.reduce((total, lent) => total + lent.bots.length, 0);
 
+/** Shared Bricks of other people whose chats with this person run on the key (text keys only). */
+const chatsOn = (key: AnyKey): string[] => ('yourChats' in key ? (key.yourChats ?? []) : []);
+
 /** What revoking does to the bots on a key, in the mock's words: who moves, who is told, that adding it again won't move them back. */
 function revokeEffect(key: AnyKey): string {
   if (isVoiceKey(key)) {
@@ -74,18 +77,22 @@ function revokeEffect(key: AnyKey): string {
         lent.ownedByYou ? '' : `, and the owner of ${lent.universeName} is told`
       }.`;
     });
-  if (lines.length === 0) return '';
+  const chats = chatsOn(key);
+  const yours = chats.length === 0 ? '' : ` Your chats with ${names(chats)} move to Universe AI, on your own allowance.`;
+  if (lines.length === 0) return yours;
   const all = key.lentTo.flatMap((lent) => lent.bots.map((bot) => bot.name));
-  return ` ${lines.join(' ')} Adding the key again later does not move ${names(all)} back.`;
+  return ` ${lines.join(' ')} Adding the key again later does not move ${names(all)} back.${yours}`;
 }
 
 /** The Danger zone's line under Revoke. */
 function dangerLine(key: AnyKey): string {
   const bots = botsOn(key);
   if (isVoiceKey(key)) return bots === 0 ? 'Deletes it everywhere. No Brick uses it now.' : `Deletes it everywhere. ${bots === 1 ? 'Its Brick replies' : `Its ${bots} Bricks reply`} in text.`;
-  if (bots === 0) return 'Deletes it everywhere. No Brick runs on it now.';
+  const chats = chatsOn(key);
+  const yours = chats.length === 0 ? '' : ` Your chats with ${names(chats)} move to Universe AI.`;
+  if (bots === 0) return chats.length === 0 ? 'Deletes it everywhere. No Brick runs on it now.' : `Deletes it everywhere.${yours}`;
   const told = key.lentTo.some((lent) => lent.bots.length > 0 && !lent.ownedByYou);
-  return `Deletes it everywhere. ${bots === 1 ? 'Its Brick moves' : `Its ${bots} Bricks move`} to Universe AI${told ? ' and each universe owner is told' : ''}.`;
+  return `Deletes it everywhere. ${bots === 1 ? 'Its Brick moves' : `Its ${bots} Bricks move`} to Universe AI${told ? ' and each universe owner is told' : ''}.${yours}`;
 }
 
 /** The sentence under a Down key, in the mock's words: since when, why, what its bots do meanwhile, and the 5-minute recheck. */
@@ -95,12 +102,20 @@ function downText(key: AiKeySummary): string {
   const bots = key.lentTo.flatMap((lent) => lent.bots.map((bot) => bot.name));
   const one = bots.length === 1;
   const own = key.address !== null;
-  const meanwhile =
+  const lentBots =
     bots.length === 0
       ? ''
       : key.ifDown === 'stop'
         ? ` ${names(bots)} ${one ? 'rests' : 'rest'} until it’s back.`
         : ` ${names(bots)} ${one ? 'replies' : 'reply'} on Universe AI until it’s back${own ? `, so ${one ? 'its' : 'their'} conversations leave your computer meanwhile` : ''}.`;
+  const chats = chatsOn(key);
+  const yours =
+    chats.length === 0
+      ? ''
+      : key.ifDown === 'stop'
+        ? ` Your chats with ${names(chats)} rest until it’s back.`
+        : ` Your chats with ${names(chats)} are answered on Universe AI until it’s back${own ? ', so they leave your computer meanwhile' : ''}.`;
+  const meanwhile = `${lentBots}${yours}`;
   return `Down since ${sinceText(key.downSince ?? new Date().toISOString())}: ${subject} ${phrase}.${meanwhile} Universe checks again, at most every 5 minutes, whenever a Brick needs it, and switches back as soon as the key answers.`;
 }
 
@@ -780,6 +795,9 @@ function LendSheet({
             {voice
               ? 'Universes where you can manage Bricks. Lending moves no Brick: in a Brick you made there, pick this key under Voice.'
               : 'Universes where you can manage Bricks. Lending moves no Brick: in a Brick you manage there, pick this key under Runs on.'}
+          </p>
+          <p className="text-sm text-muted-foreground" data-testid="lend-who">
+            {voice ? 'A Brick there on this key uses it for everyone it talks to, guests included.' : 'A Brick there on this key answers everyone it talks to on it, guests included.'}
           </p>
           {universes === null && !loadFailed && <p className="text-sm text-muted-foreground">Loading your universes…</p>}
           {loadFailed && (

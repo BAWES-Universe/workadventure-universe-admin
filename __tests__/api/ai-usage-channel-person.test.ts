@@ -14,6 +14,7 @@ jest.mock('@/lib/db', () => ({
     botsAiUsage: { create: jest.fn(async () => ({})), findUnique: jest.fn(async () => null) },
     user: { findUnique: jest.fn() },
     bot: { findUnique: jest.fn() },
+    brickItemRun: { findFirst: jest.fn() },
     // A reply row is written under the voice reservation lock, in a transaction (the stand-in hands this same object over as the transaction)
     $executeRaw: jest.fn(async () => 0),
     $transaction: jest.fn(async (run: unknown) => (typeof run === 'function' ? run(jest.requireMock('@/lib/db').prisma) : Promise.all(run as unknown[]))),
@@ -26,6 +27,7 @@ const provider = prisma.botsAiProvider as unknown as Record<'findUnique', jest.M
 const usage = prisma.botsAiUsage as unknown as Record<'create' | 'findUnique', jest.Mock>;
 const users = prisma.user as unknown as Record<'findUnique', jest.Mock>;
 const bots = prisma.bot as unknown as Record<'findUnique', jest.Mock>;
+const runs = prisma.brickItemRun as unknown as Record<'findFirst', jest.Mock>;
 
 const track = (body: object) =>
   trackUsage(new NextRequest('http://localhost:3333/api/bots/ai-usage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ botId: 'b1', providerId: 'deepseek-flash', tokensUsed: 900, ...body }) }));
@@ -35,6 +37,7 @@ beforeEach(() => {
   usage.create.mockReset().mockResolvedValue({});
   users.findUnique.mockReset().mockResolvedValue(null);
   bots.findUnique.mockReset().mockResolvedValue({ ownerId: 'user-owner' });
+  runs.findFirst.mockReset().mockResolvedValue(null);
   provider.findUnique.mockResolvedValue({ providerId: 'deepseek-flash', ownerId: null });
 });
 
@@ -67,6 +70,14 @@ describe('a model call a goal or task made', () => {
       expect.objectContaining({ channel: 'task', talkedPersonId: 'user-owner', talkedGuest: false, brickRunId: 'run-1' }),
       expect.objectContaining({ channel: 'task', talkedPersonId: 'user-owner', talkedGuest: false }),
     ]);
+  });
+
+  it('stays with whoever’s goal or task it was when the Brick has been handed on since it began', async () => {
+    runs.findFirst.mockResolvedValue({ item: { ownerId: 'user-before' } });
+    await track({ channel: 'task', runId: 'run-1' });
+    await settle();
+    expect(runs.findFirst).toHaveBeenCalledWith({ where: { id: 'run-1', item: { botId: 'b1' } }, select: { item: { select: { ownerId: true } } } });
+    expect(saved()).toMatchObject({ talkedPersonId: 'user-before' });
   });
 
   it('is still written when the owner cannot be looked up: logged, with the person the bot server named, never dropped', async () => {

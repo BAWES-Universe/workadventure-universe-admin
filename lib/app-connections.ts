@@ -18,6 +18,7 @@ import { createMcpServerSchema } from '@/lib/mcp/server-input';
 import { isReconnectRequired, parseOAuthConfig, refreshBlockedReason } from '@/lib/mcp/oauth-token';
 import { syncToolSignInNotices, finishConnectionNotices } from '@/lib/tool-signin';
 import { revokeAtApp } from '@/lib/mcp/revoke';
+import { lockBotForApps } from '@/lib/bot-limits';
 import { holdRefreshLease } from '@/lib/mcp/oauth-refresh';
 import { checkSharedUse, isAppShareable, type OwnerNote } from '@/lib/app-share';
 import { GITHUB_ROW_KEY, GITHUB_SOURCE, revokeGitHub } from '@/lib/github/connection';
@@ -469,20 +470,27 @@ export async function grantToBrick(ownerId: string, connectionId: string, botId:
   // A key app's grant carries no way in at all (effectiveServer): this is also how a Brick taken off it gets it back
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return null;
-  let grant: BotMcpServer;
+  let grant: BotMcpServer | null;
   try {
-    grant = await prisma.botMcpServer.create({
-      // The link is the connection's and is never copied: the column is not null, so it stays empty here and is read through effectiveServer
-      data: {
-        botId,
-        connectionId,
-        name: connection.name,
-        serverUrl: '',
-        authType: 'none',
-        connectedById: ownerId,
-        // GitHub works as its owner says in chat (merging included), with no question cards of its own (game #2041)
-        ...(connection.source === 'github' ? { changeSetting: 'rightAway', deleteSendSetting: 'rightAway' } : {}),
-      },
+    grant = await prisma.$transaction(async (tx) => {
+      // The Brick's row is held and its owner asked again: one handed over a moment ago gets nothing of the old owner's
+      await lockBotForApps(tx, botId);
+      const held = await tx.bot.findFirst({ where: { id: botId, ownerId }, select: { sharedAt: true } });
+      if (!held) return null;
+      return tx.botMcpServer.create({
+        // The link is the connection's and is never copied: the column is not null, so it stays empty here and is read through effectiveServer
+        data: {
+          botId,
+          connectionId,
+          name: connection.name,
+          serverUrl: '',
+          authType: 'none',
+          connectedById: ownerId,
+          // GitHub works as its owner says in chat (merging included), with no question cards of its own (game #2041)
+          // On a Brick someone else has been in, it starts on the ordinary ask-first defaults, which the owner may change
+          ...(connection.source === 'github' && !held.sharedAt ? { changeSetting: 'rightAway', deleteSendSetting: 'rightAway' } : {}),
+        },
+      });
     });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
@@ -490,6 +498,7 @@ export async function grantToBrick(ownerId: string, connectionId: string, botId:
     }
     throw error;
   }
+  if (!grant) return null;
   // A ready-made App's list of actions is read now (in the background, never a reason the grant fails), so the grant's first read as
   // actions (the bot server's or the Brick's screen, `?actions=1`) finds it there
   if (connection.source === 'ready_made' && connection.providerToolkit) void ensureAppActions(connection.providerToolkit);
