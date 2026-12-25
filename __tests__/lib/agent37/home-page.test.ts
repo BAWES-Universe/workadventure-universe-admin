@@ -23,6 +23,14 @@ describe('what the image holds for the Home page', () => {
     expect(imageFiles().find((entry) => entry.name === 'universe-policy.json')).toMatchObject({ mode: 0o644, text: HOME_POLICY });
   });
 
+  it('has a font for Arabic, which the page names', () => {
+    expect(DOCKERFILE).toMatch(/apt-get install -y --no-install-recommends .*\bfonts-noto-core\b/);
+    expect(HOME_PAGE).toContain('"Noto Sans Arabic"');
+    // English stays off "Noto Sans", which the font package also installs and which is taller: only the Arabic page names it first
+    expect(HOME_PAGE).toContain('font-family: "Inter", "DejaVu Sans", "Liberation Sans", "Noto Sans Arabic", system-ui, sans-serif;');
+    expect(HOME_PAGE).toContain('html[lang="ar"] body { font-family: "Inter", "Noto Sans", "Noto Sans Arabic",');
+  });
+
   it('makes the start page, the Home button and new tabs open the Home page', () => {
     const policy = JSON.parse(HOME_POLICY);
     expect(policy.HomepageLocation).toBe(HOME_PAGE_URL);
@@ -195,6 +203,38 @@ describe('the Home page itself', () => {
     expect(page.dom.window.document.documentElement.dir).toBe('rtl');
     expect(page.dom.window.document.documentElement.lang).toBe('ar');
     expect(page.text('state')).toBe('يعمل');
+    page.dom.window.close();
+  });
+
+  it('turns right to left for the status Orbit writes for someone who plays in Arabic', async () => {
+    const at = Math.floor(Date.now() / 1000);
+    const page = await open(homeStatusFile({ state: 'waiting', name: 'Brick', title: 'حجز موعد', step: 'بانتظار أن تسجّل الدخول', since: null, spec: null, at, lang: 'ar' }));
+    expect(page.dom.window.document.documentElement.dir).toBe('rtl');
+    expect(page.text('name')).toBe('كمبيوتر Brick');
+    expect(page.text('state')).toBe('بانتظارك');
+    expect(page.text('step')).toBe('بانتظار أن تسجّل الدخول');
+    page.dom.window.close();
+  });
+
+  it('says in Arabic how long a job has run, with units, so it cannot be read as a time of day', async () => {
+    const at = Math.floor(Date.now() / 1000);
+    const job = { state: 'working' as const, name: 'Brick', title: 'حجز موعد', step: null, spec: null, at, lang: 'ar' as const };
+    for (const [ago, clock] of [[131, /^2 د 1\d ث$/], [3731, /^1 س 2 د 1\d ث$/], [3600, /^1 س 0 د \d ث$/]] as const) {
+      const page = await open(homeStatusFile({ ...job, since: at - ago }));
+      expect(page.text('what')).toBe('الوقت المنقضي');
+      expect(page.text('clock')).toMatch(clock);
+      page.dom.window.close();
+    }
+    // No start time: no "time passed" with nothing after it
+    const page = await open(homeStatusFile({ ...job, since: null }));
+    expect(page.text('what')).toBe('يعمل');
+    expect(page.text('clock')).toBe('');
+    page.dom.window.close();
+  });
+
+  it('says in Arabic that only the person can watch, and that the Brick types nothing of theirs', async () => {
+    const page = await open(null, '?demo=working&lang=ar');
+    expect(page.text('foot')).toBe('أنت وحدك من يمكنه مشاهدة هذه الشاشة. لا يكتب الـBrick أيًّا من بياناتك.');
     page.dom.window.close();
   });
 

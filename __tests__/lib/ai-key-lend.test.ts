@@ -95,19 +95,19 @@ describe('moveBotsOffKey', () => {
     expect(result.count).toBe(3);
     expect(notice).toHaveBeenCalledTimes(2);
     expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'owner-bawes', kind: 'ai-key-moved', title: 'Sam moved to Universe AI', href: '/admin/universes/bawes' });
-    expect(notice.mock.calls[0][0].body).toBe('Mishari revoked their AI key. The bot now replies on Universe AI.');
+    expect(notice.mock.calls[0][0].body).toBe('Mishari revoked their AI key. The Brick now replies on Universe AI.');
     // A notice naming one bot carries its id (it hides when that bot's Runs on changes, #643); one naming several carries none
     expect(notice.mock.calls[0][0].dedupeKey).toMatch(/^moved:key-1:bawes:b1:/);
     expect(notice.mock.calls[1][0].dedupeKey).toMatch(/^moved:key-1:sandbox:many:/);
-    expect(notice.mock.calls[1][0]).toMatchObject({ userId: 'owner-sandbox', title: '2 bots moved to Universe AI' });
-    expect(notice.mock.calls[1][0].body).toBe('Mishari revoked their AI key. The 2 bots now reply on Universe AI.');
+    expect(notice.mock.calls[1][0]).toMatchObject({ userId: 'owner-sandbox', title: '2 Bricks moved to Universe AI' });
+    expect(notice.mock.calls[1][0].body).toBe('Mishari revoked their AI key. The 2 Bricks now reply on Universe AI.');
   });
 
   it('pulling from one universe touches only that universe’s bots, and says where it was pulled from', async () => {
     db.bot.findMany.mockResolvedValue([bot('b1', 'Sam', bawes)]);
     await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'pulled' });
     expect(db.bot.findMany.mock.calls[0][0].where).toEqual({ aiProviderRef: 'key-1', room: { world: { universeId: 'bawes' } } });
-    expect(notice.mock.calls[0][0].body).toBe('Mishari pulled their AI key from BAWES Universe. The bot now replies on Universe AI.');
+    expect(notice.mock.calls[0][0].body).toBe('Mishari pulled their AI key from BAWES Universe. The Brick now replies on Universe AI.');
   });
 
   it('does not tell someone about their own action', async () => {
@@ -124,7 +124,7 @@ describe('moveBotsOffKey', () => {
     expect(db.bot.updateMany).toHaveBeenCalled();
     expect(notice).toHaveBeenCalledTimes(1);
     expect(notice.mock.calls[0][0].body).toBe(
-      'Mishari revoked their AI key. The bot now replies on Universe AI. Universe AI has no provider switched on yet, so they stay quiet until a super admin enables one.',
+      'Mishari revoked their AI key. The Brick now replies on Universe AI. Universe AI has no provider switched on yet, so they stay quiet until a super admin enables one.',
     );
   });
 
@@ -132,7 +132,7 @@ describe('moveBotsOffKey', () => {
     (resolveUniverseAiProvider as jest.Mock).mockRejectedValue(new Error('db down'));
     db.bot.findMany.mockResolvedValue([bot('b1', 'Sam', bawes)]);
     await moveBotsOffKey('key-1', { actor, why: 'revoked' });
-    expect(notice.mock.calls[0][0].body).toBe('Mishari revoked their AI key. The bot now replies on Universe AI.');
+    expect(notice.mock.calls[0][0].body).toBe('Mishari revoked their AI key. The Brick now replies on Universe AI.');
   });
 
   it('tells nobody when a request that ran at the same time already moved the bots', async () => {
@@ -208,8 +208,8 @@ describe('a lend that allows only some models (#575)', () => {
     expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: 'b1', aiProviderRef: 'key-1', aiModel: 'claude-opus-5-5' }, data: { aiModel: 'claude-haiku-5-5' } });
     expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: 'b3', aiProviderRef: 'key-1', aiModel: null }, data: { aiModel: 'claude-haiku-5-5' } });
     expect(notice).toHaveBeenCalledTimes(1);
-    expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'owner', kind: 'ai-key-moved', title: '2 bots now reply with claude-haiku-5-5', href: '/admin/universes/uni-1' });
-    expect(notice.mock.calls[0][0].body).toBe('Mishari changed which models of their AI key bots in Sandbox Universe may use. The 2 bots were on ones they took out, so they now reply with claude-haiku-5-5.');
+    expect(notice.mock.calls[0][0]).toMatchObject({ userId: 'owner', kind: 'ai-key-moved', title: '2 Bricks now reply with claude-haiku-5-5', href: '/admin/universes/uni-1' });
+    expect(notice.mock.calls[0][0].body).toBe('Mishari changed which models of their AI key Bricks in Sandbox Universe may use. The 2 Bricks were on ones they took out, so they now reply with claude-haiku-5-5.');
     expect(notice.mock.calls[0][0].dedupeKey).toMatch(/^models:key-1:uni-1:many:/);
   });
 

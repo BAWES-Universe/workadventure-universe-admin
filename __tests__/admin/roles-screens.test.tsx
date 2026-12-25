@@ -341,7 +341,7 @@ describe('a role page', () => {
     await screen.findByRole('heading', { name: 'People' });
     expect(screen.getByRole('tab', { name: 'Permissions' }).getAttribute('data-state')).toBe('active');
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Display', 'Permissions', 'Members', 'Used in']);
-    for (const group of ['People', 'Places', 'Broadcast', 'Calls and chat', 'Bots', 'Owner level']) {
+    for (const group of ['People', 'Places', 'Broadcast', 'Calls and chat', 'Bricks', 'Owner level']) {
       expect(screen.getByRole('heading', { name: group })).toBeTruthy();
     }
     expect(screen.getAllByRole('switch')).toHaveLength(20);
@@ -355,23 +355,23 @@ describe('a role page', () => {
     serve((url, init) => (url.endsWith('/roles/editor') && init?.method === 'PATCH' ? json({ role: {} }) : undefined));
     open('member');
     await screen.findByRole('heading', { name: 'People' });
-    for (const label of ['Chat with bots nearby', 'DM bots', 'Summon bots']) {
+    for (const label of ['Chat with Bricks nearby', 'DM Bricks', 'Summon Bricks']) {
       const toggle = screen.getByRole('switch', { name: label }) as HTMLButtonElement;
       expect(toggle.getAttribute('aria-checked')).toBe('true');
       expect(toggle.disabled).toBe(true);
       expect(toggle.getAttribute('aria-describedby')).toMatch(/-hint perm-\w+-from$/);
-      expect(within(screen.getByTestId(`permission-${label === 'DM bots' ? 'DM_BOTS' : label === 'Summon bots' ? 'SUMMON_BOTS' : 'CHAT_BOTS_NEARBY'}`)).getByText('From Everyone')).toBeTruthy();
+      expect(within(screen.getByTestId(`permission-${label === 'DM Bricks' ? 'DM_BOTS' : label === 'Summon Bricks' ? 'SUMMON_BOTS' : 'CHAT_BOTS_NEARBY'}`)).getByText('From Everyone')).toBeTruthy();
     }
     // What the role has to add itself stays a normal switch
-    expect(screen.getByRole('switch', { name: 'Manage bots' }).getAttribute('aria-checked')).toBe('false');
-    expect((screen.getByRole('switch', { name: 'Manage bots' }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.getByRole('switch', { name: 'Manage bots' }).getAttribute('aria-describedby')).toBe('perm-MANAGE_BOTS-hint');
+    expect(screen.getByRole('switch', { name: 'Manage Bricks' }).getAttribute('aria-checked')).toBe('false');
+    expect((screen.getByRole('switch', { name: 'Manage Bricks' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole('switch', { name: 'Manage Bricks' }).getAttribute('aria-describedby')).toBe('perm-MANAGE_BOTS-hint');
     cleanup();
 
     open('editor');
     await screen.findByRole('heading', { name: 'People' });
     expect(screen.getByText('4 of 19 on. 3 come from Everyone.', { exact: false })).toBeTruthy();
-    expect(screen.getByRole('switch', { name: 'Summon bots' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('switch', { name: 'Summon Bricks' }).getAttribute('aria-checked')).toBe('true');
     fireEvent.click(screen.getByRole('switch', { name: 'Go live' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => {
@@ -543,7 +543,7 @@ describe('a role page', () => {
   it('lists the bot permissions under Bots, after Manage bots, with their copy', async () => {
     serve();
     open('acc');
-    const bots = await screen.findByRole('region', { name: 'Bots' });
+    const bots = await screen.findByRole('region', { name: 'Bricks' });
     const rows = within(bots).getAllByRole('switch').map((toggle) => toggle.id);
     expect(rows).toEqual([
       'perm-MANAGE_BOTS',
@@ -553,40 +553,40 @@ describe('a role page', () => {
       'perm-BOTS_CHANGE_THINGS',
       'perm-BOTS_DELETE_OR_SEND',
     ]);
-    expect(within(bots).getByText('Chat with bots nearby')).toBeTruthy();
-    expect(within(bots).getByText('Lets people walk up to a bot on the map and chat in its bubble. Everyone in the bubble sees it.')).toBeTruthy();
-    expect(within(bots).getByText('DM bots')).toBeTruthy();
-    expect(within(bots).getByText("Lets signed-in people who can see the bot's room send it direct messages, one to one, from anywhere. Only they and the bot see them.")).toBeTruthy();
-    expect(within(bots).getByText('Summon bots')).toBeTruthy();
-    expect(within(bots).getByText('Lets people, including guests, summon a bot to them in its own room.')).toBeTruthy();
-    expect(within(bots).getByText('Have bots change things')).toBeTruthy();
+    expect(within(bots).getByText('Chat with Bricks nearby')).toBeTruthy();
+    expect(within(bots).getByText('Lets people walk up to a Brick on the map and chat in its bubble. Everyone in the bubble sees it.')).toBeTruthy();
+    expect(within(bots).getByText('DM Bricks')).toBeTruthy();
+    expect(within(bots).getByText("Lets signed-in people who can see the Brick's room send it direct messages, one to one, from anywhere. Only they and the Brick see them.")).toBeTruthy();
+    expect(within(bots).getByText('Summon Bricks')).toBeTruthy();
+    expect(within(bots).getByText('Lets people, including guests, summon a Brick to them in its own room.')).toBeTruthy();
+    expect(within(bots).getByText('Ask Bricks to create and edit in Apps')).toBeTruthy();
     expect(
-      within(bots).getByText('Lets people have a bot create or edit things with its apps, like a Linear issue or a post. Each bot chooses whether it asks first.'),
+      within(bots).getByText("Ask a Brick to create or edit things in its connected Apps, like a Linear issue or a draft post. The Brick's settings decide whether it asks first."),
     ).toBeTruthy();
-    expect(within(bots).getByText('Have bots delete or send')).toBeTruthy();
-    expect(within(bots).getByText('Lets people have a bot delete things, or send email and messages outside Universe, with its apps.')).toBeTruthy();
+    expect(within(bots).getByText('Ask Bricks to delete and send in Apps')).toBeTruthy();
+    expect(within(bots).getByText('Ask a Brick to delete things in its connected Apps, or send email and messages outside Universe.')).toBeTruthy();
   });
 
   it('shows the three bot switches on for Everyone, so bots work as they always have', async () => {
     serve();
     open('everyone');
-    await screen.findByRole('heading', { name: 'Bots' });
+    await screen.findByRole('heading', { name: 'Bricks' });
     const on = (key: string) => screen.getByRole('switch', { name: new RegExp(key) }).getAttribute('aria-checked');
-    expect(on('Chat with bots nearby')).toBe('true');
-    expect(on('DM bots')).toBe('true');
-    expect(on('Summon bots')).toBe('true');
-    expect(screen.getByRole('switch', { name: 'Manage bots' }).getAttribute('aria-checked')).toBe('false');
+    expect(on('Chat with Bricks nearby')).toBe('true');
+    expect(on('DM Bricks')).toBe('true');
+    expect(on('Summon Bricks')).toBe('true');
+    expect(screen.getByRole('switch', { name: 'Manage Bricks' }).getAttribute('aria-checked')).toBe('false');
     // Everyone, guests included, can't have a bot change or delete things until someone turns it on
-    expect(on('Have bots change things')).toBe('false');
-    expect(on('Have bots delete or send')).toBe('false');
+    expect(on('Ask Bricks to create and edit in Apps')).toBe('false');
+    expect(on('Ask Bricks to delete and send in Apps')).toBe('false');
     expect(screen.getByText('3 of 19 on', { exact: false })).toBeTruthy();
-    expect(screen.getByText(/Chat, DM and Summon bots start on/)).toBeTruthy();
+    expect(screen.getByText(/Chat, DM and Summon Bricks start on/)).toBeTruthy();
   });
 
   it('lets Everyone switch one off and saves just that bit', async () => {
     serve((url, init) => (url.endsWith('/roles/everyone') && init?.method === 'PATCH' ? json({ role: {} }) : undefined));
     open('everyone');
-    fireEvent.click(await screen.findByRole('switch', { name: 'Summon bots' }));
+    fireEvent.click(await screen.findByRole('switch', { name: 'Summon Bricks' }));
     expect(screen.getByText('2 of 19 on', { exact: false })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => {

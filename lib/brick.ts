@@ -38,14 +38,14 @@ export function ownsBrick(bot: BotHome, userId: string | null | undefined): bool
 }
 
 /** What a part of a bot's page that needs a room says for a Brick, with a 404: there is no room to read. */
-export const BRICK_HAS_NO_ROOM = 'This bot is not in a room';
+export const BRICK_HAS_NO_ROOM = 'This Brick is not in a room';
 
 /**
  * What such a part answers for a Brick, always with a 404. Its owner and the bot server are told why. To anyone else the
  * bot is not there at all, a super admin included: the same words as for a bot that does not exist.
  */
 export function brickHasNoRoomText(bot: BotHome, reader: { userId?: string | null; isAdminToken?: boolean }): string {
-  return reader.isAdminToken || ownsBrick(bot, reader.userId) ? BRICK_HAS_NO_ROOM : 'Bot not found';
+  return reader.isAdminToken || ownsBrick(bot, reader.userId) ? BRICK_HAS_NO_ROOM : 'Brick not found';
 }
 
 /** The filter for lists that are about rooms and the people who run them: room bots only, never a Brick. */
