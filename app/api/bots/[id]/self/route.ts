@@ -13,7 +13,10 @@ export const runtime = 'nodejs';
  *
  *   200 { changed: { name?, characterTextureId?, chatInstructions? } }  each as { before, after }; empty when nothing differed
  *
- * Auth: service token only.
+ * Auth: the bot server's token only (BOT_SERVICE_TOKEN), by design as for everything else a Brick does for a person. The bot
+ * server is who sees the chat: it sends the person whose message it is answering, and Orbit checks that they own the Brick.
+ * Orbit doesn't see the chat, so it can't ask again. What the token can do here is held narrow: name, look and personality,
+ * never what the Brick runs on, who pays, who may use it or its Apps.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {

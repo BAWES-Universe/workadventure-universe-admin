@@ -183,8 +183,9 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const changedWords = 'This Brick changed while it was saved. Open it again.';
     if (saved && ('conflict' in saved || 'keyChanged' in saved)) return brickJson(request, { error: changedWords }, 409);
     if (saved && 'again' in saved) saved = await attempt(saved.again ?? null);
-    if (saved && 'keyChanged' in saved) return brickJson(request, { error: changedWords }, 409);
-    if (saved && ('again' in saved || 'conflict' in saved)) throw new Error('The Brick moved again while it was being saved');
+    // The second go can find the same things the first can
+    if (saved && ('conflict' in saved || 'keyChanged' in saved)) return brickJson(request, { error: changedWords }, 409);
+    if (saved && 'again' in saved) throw new Error('The Brick moved again while it was being saved');
     if (!saved) return brickJson(request, { error: 'Brick not found' }, 404);
     // What it runs on changed: the notices that said where it was are out of date
     if (saved.assignmentChanged) await clearBotRunsOnNotices(id);
