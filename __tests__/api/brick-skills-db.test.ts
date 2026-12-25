@@ -8,6 +8,7 @@ import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
 import {
   addSkill,
+  MAX_SKILLS,
   addUniverseSkill,
   cancelDraft,
   claimCheck,
@@ -170,6 +171,19 @@ run('a Brick’s skills', () => {
     expect((await enabledSkills([brick])).get(brick)?.map((skill) => skill.third)).toEqual([undefined, undefined]);
     expect(nameFor('فحص الفواتير')).toMatch(/^skill-[a-z0-9]+$/);
     expect(nameFor('فحص الفواتير')).toBe(nameFor('فحص الفواتير'));
+  });
+
+  it('teaching the same job again replaces it wherever its name went, and a full list is left as it was', async () => {
+    await teachSkill(brick, 'pdf', 'First way.');
+    await prisma.brickSkill.updateMany({ where: { botId: brick }, data: { name: 'pdf-2' } });
+    expect(await teachSkill(brick, 'pdf', 'Second way.')).toBe('added');
+    expect((await skillsOf(brick)).skills.map((skill) => skill.title)).toEqual(['pdf']);
+    expect((await readSkillFile(brick, 'pdf-2'))?.text).toContain('Second way.');
+
+    await prisma.brickSkill.updateMany({ where: { botId: brick }, data: { name: 'make-a-clear-table', source: 'link', title: 'From a link' } });
+    await prisma.brickSkill.createMany({ data: Array.from({ length: MAX_SKILLS - 1 }, (_, at) => ({ botId: brick, name: `other-${at}`, title: `Other ${at}`, description: 'x', source: 'link', files: [], status: 'added' })) });
+    expect(await addUniverseSkill(brick, 'make-a-clear-table')).toBe('full');
+    expect(await prisma.brickSkill.count({ where: { botId: brick, name: 'make-a-clear-table' } })).toBe(1);
   });
 
   it('tells the Brick nothing of one that is off or removed', async () => {

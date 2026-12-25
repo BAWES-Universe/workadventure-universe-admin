@@ -58,7 +58,7 @@ const ONLINE: RegExp[] = [
   // "import os, socket": each stretch ends at its comma, so no two repeats share a character
   /^[ \t]*import[ \t](?:[\w. \t]*,)+[ \t]*(requests|urllib3?|httpx|aiohttp|socket|smtplib|ftplib|poplib|imaplib|paramiko|websockets?|http\.client)\b/m,
   /^[ \t]*from[ \t]+urllib\b/m,
-  /^[ \t]*from[ \t]+http[ \t]+import\b[^\n]*\bclient\b/m,
+  /^[ \t]*from[ \t]+http[ \t]+import\b.*\bclient\b/m,
   /\b(__import__|import_module)\s*\(\s*['"](requests|urllib|socket|httpx|aiohttp|smtplib|ftplib|poplib|imaplib|paramiko|websockets?|http\.client)\b/,
   // A network command handed to something that runs it: subprocess.run(["curl", …]), os.system("curl …")
   /[[(]\s*f?['"](?:\/[\w.-]+)*\/?(curl|wget|nc|ncat|netcat|ssh|scp|sftp|ftp|telnet|rsync)['" \t]/,
@@ -67,7 +67,7 @@ const ONLINE: RegExp[] = [
   /\b(Net::HTTP|LWP::|Invoke-WebRequest|Invoke-RestMethod)\b/,
 ];
 /** A network command: in a program, and in the code a Markdown file shows. */
-const ONLINE_COMMAND = /(^|[;&|(]|\$\(|`|\bthen|\bdo|\bsudo)[ \t]*(?:(?:\/[\w.-]+)*\/)?(curl|wget|nc|ncat|netcat|ssh|scp|sftp|ftp|telnet|rsync)[ \t]/m;
+const ONLINE_COMMAND = /(?:(?:^|[;&|(]|\$\(|`)[ \t]*|\b(?:then|do|sudo)[ \t]+)(?:(?:\/[\w.-]+)*\/)?(curl|wget|nc|ncat|netcat|ssh|scp|sftp|ftp|telnet|rsync)[ \t]/m;
 
 /** The lines a Markdown file gives as code: between fences, and inside backticks. */
 export function codeIn(markdown: string): string {

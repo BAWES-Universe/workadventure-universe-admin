@@ -100,6 +100,11 @@ describe('text made to stall the checks', () => {
     ['paths', ';/a'],
     ['brackets and quotes', '(["/a'],
     ['importers', '__import__( '],
+    ['do with paths', 'do/'],
+    ['paths ending in do', '/do'],
+    ['then with paths', 'then/'],
+    ['paths ending in sudo', '/sudo'],
+    ['from http on bare returns', 'from http import \r'],
   ])('reads 200 KB of %s at once', (_what, piece) => {
     const started = Date.now();
     readSkill(raw({ 'SKILL.md': `${md}\n# ${fill(piece)}x`, 'scripts/run.py': `import sys\n${fill(piece)}x` }));

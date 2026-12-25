@@ -185,12 +185,18 @@ async function freeName(tx: Prisma.TransactionClient, botId: string, name: strin
 
 async function addOwn(botId: string, data: { name: string; title: string; description: string; source: SkillSource; files: SkillFile[] }): Promise<'added' | 'full'> {
   return prisma.$transaction(async (tx) => {
-    // Nothing is replaced unseen. Their own newer steps for the same job, or the same Universe skill again, take its place; a skill
-    // from anywhere else that has the name stays, under the next free one
-    const other = await tx.brickSkill.findFirst({ where: { botId, name: data.name, status: 'added', source: { not: data.source } }, select: { id: true } });
-    if (other) await tx.brickSkill.update({ where: { id: other.id }, data: { name: await freeName(tx, botId, data.name) } });
-    if (!(await keep(tx, botId, data.name, null))) return 'full';
-    await tx.brickSkill.create({ data: { ...data, botId, files: data.files as unknown as Prisma.InputJsonValue, status: 'added' } });
+    // Nothing is replaced unseen. Their own newer steps for the same job (by name or title), or the same Universe skill again, take
+    // its place; a skill from anywhere else that has the name stays, under the next free one
+    const same: Prisma.BrickSkillWhereInput[] = [{ name: data.name }, ...(data.source === 'taught' ? [{ title: data.title }] : [])];
+    const mine = await tx.brickSkill.findFirst({ where: { botId, status: 'added', source: data.source, OR: same }, select: { id: true, name: true } });
+    // Said before anything is changed: a full list is left exactly as it was
+    if (!mine && (await tx.brickSkill.count({ where: { botId, status: 'added' } })) >= MAX_SKILLS) return 'full';
+    if (mine) await tx.brickSkill.delete({ where: { id: mine.id } });
+    else {
+      const other = await tx.brickSkill.findFirst({ where: { botId, name: data.name, status: 'added' }, select: { id: true } });
+      if (other) await tx.brickSkill.update({ where: { id: other.id }, data: { name: await freeName(tx, botId, data.name) } });
+    }
+    await tx.brickSkill.create({ data: { ...data, name: mine?.name ?? data.name, botId, files: data.files as unknown as Prisma.InputJsonValue, status: 'added' } });
     return 'added';
   });
 }
