@@ -2,8 +2,9 @@ import * as Sentry from '@sentry/nextjs';
 import type { Prisma, PrismaClient, Room } from '@prisma/client';
 import {
   checkWamExistsDirect, getWamPath, getWamUrl, isBlankWam, listStoredMaps, lockRoomParents, moveWam,
-  patchWamMapUrl, readStoredWam, stampWamOwner, validWamSegment, wamBelongsTo,
+  patchWamMapUrl, readLiveWam, readStoredWam, stampWamOwner, validWamSegment, wamBelongsTo,
 } from './map-storage';
+import type { Built } from './built-address';
 
 // A switch or another discovery may have selected a different file while this read was in flight.
 type RoomBinding = Pick<Room, 'id' | 'worldId' | 'slug' | 'wamUrl' | 'mapUrl'>;
@@ -145,6 +146,66 @@ export async function findRoomWam(storage: string, token: string, addresses: Roo
     }
   }
   await listStoredMaps(storage, token).then(maps => reportOtherHostCopy(maps, addresses)).catch(() => undefined);
+}
+
+type AddressedRoom = { universe: string; world: string; slug: string; wamUrl?: string | null };
+
+// What a new address would leave behind. A megaphone switched off again, or details left empty, are nothing.
+function builtIn(wam: unknown): Built | undefined {
+  const { areas, entities, settings, metadata, vendor } = (wam ?? {}) as {
+    areas?: unknown; entities?: unknown; settings?: { megaphone?: { enabled?: boolean } } & Record<string, unknown>;
+    metadata?: Record<string, unknown> | null; vendor?: { tags?: unknown[] } | null;
+  };
+  // A room someone emptied has nothing left to lose, although it keeps the id of the last change.
+  if (!isBlankWam({ areas, entities })) return 'content';
+  const { megaphone, ...otherSettings } = settings ?? {};
+  const typed = [metadata?.name, metadata?.description, metadata?.thumbnail, metadata?.copyright, vendor?.tags?.length];
+  if (megaphone?.enabled || Object.keys(otherSettings).length || typed.some(Boolean)) return 'settings';
+}
+
+// The stored file and the editor's copy: a change made seconds ago is only in the second one.
+async function builtAt(storage: string, token: string, { path, url }: RoomWamAddress, deadline: number) {
+  if (!await checkWamExistsDirect(storage, path, token, deadline)) return;
+  const stored = builtIn(await readStoredWam(url, token, deadline));
+  if (stored === 'content') return stored;
+  const live = builtIn(await readLiveWam(url, token, deadline));
+  return live === 'content' ? live : stored ?? live;
+}
+
+/**
+ * What one of these rooms has saved at its current address, which a new address would leave behind. Refuses the save
+ * (503), naming the room, when that cannot be told.
+ */
+export async function hasBuiltRoom(rooms: AddressedRoom[]): Promise<Built | undefined> {
+  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
+  const play = configuredPlayUrl();
+  if (!storage || !token || !play) return;
+  let unread: string | undefined;
+  try {
+    const host = new URL(play).hostname;
+    const addresses = rooms
+      .filter(room => [room.universe, room.world, room.slug].every(validWamSegment))
+      .flatMap(room => roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl)
+        .map(address => ({ ...address, room: `${room.universe}/${room.world}/${room.slug}` })));
+    let found: Built | undefined;
+    for (let from = 0; from < addresses.length; from += 8) {
+      // Each batch has its own time limit: a universe with many rooms takes longer, and is not refused for it.
+      const deadline = Date.now() + 10_000;
+      const built = await Promise.all(addresses.slice(from, from + 8).map(address =>
+        builtAt(storage, token, address, deadline).catch(error => {
+          unread ??= address.room;
+          throw error;
+        })));
+      if (built.includes('content')) return 'content';
+      if (built.includes('settings')) found = 'settings';
+    }
+    return found;
+  } catch (error) {
+    console.warn('Could not check what is built under this address:', unread, error);
+    throw new RoomAddressError(503, unread
+      ? `Could not check the room at ${unread}. Please try again.`
+      : 'Could not check this room address. Please try again.');
+  }
 }
 
 /** A deleted room's address can be used again: its file is renamed aside, never removed. */
