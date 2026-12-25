@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { corsHeaders } from '@/lib/cors';
 import { acknowledgeForgets } from '@/lib/bot-privacy';
-import { ITEM_FORGET_BATCH, acknowledgeItemForgets } from '@/lib/bot-memory-person';
+import { ITEM_FORGET_BATCH, acknowledgeItemForgets, adoptEmailRows } from '@/lib/bot-memory-person';
 
 export const runtime = 'nodejs';
 
@@ -50,6 +50,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues }, { status: 400, headers: corsHeaders(request) });
     }
 
+    // What the release before #505 wrote under an email since goes while its Forget still waits: moved in after the report, it
+    // would be back. Where this fails the bot server reports again
+    if (parsed.data.ids?.length) await adoptEmailRows(botId);
     const acknowledged = await acknowledgeForgets(botId, parsed.data.ids ?? []);
     // The answer stays what it was for a report that names no thing, so an older bot server reads it as before
     if (!parsed.data.itemIds && !parsed.data.items) return NextResponse.json({ acknowledged }, { headers: corsHeaders(request) });

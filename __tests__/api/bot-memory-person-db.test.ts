@@ -655,6 +655,27 @@ run('what a bot remembers about a person (real database)', () => {
     expect(after.map((row) => JSON.stringify((row.memories as { personalInfo: unknown }).personalInfo)).join()).not.toContain(COFFEE);
   });
 
+  it('leaves nothing the release before wrote under an email while a Forget waited, once the bot server reports it', async () => {
+    const wrote = (userUuid: string, like: string, userId?: string) => prisma.botsMemory.create({ data: { botId: melodyId, userUuid, ...(userId && { userId }), memories: { personalInfo: { name: 'X', preferences: [like], facts: [], lastInfoUpdate: 1 } } } });
+    // Their own Forget
+    const address = `omar-${tag}@example.test`;
+    expect((await forgetMine(as('omar', `/api/bots/${melodyId}/my-memory/forget`, { everything: true }), params(melodyId))).status).toBe(200);
+    await wrote(address, 'said during the deploy', people.omar.id);
+    await dropped();
+    expect(await valuesOf('omar', melodyId)).toEqual([]);
+    // A manager's, of somebody with no account
+    const guest = `nobody-${tag}@example.test`;
+    const picked = await wrote(storedPlayerId(guest), 'tea');
+    await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: true } });
+    const answer = await managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: picked.id }), params(melodyId));
+    await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
+    expect(answer.status).toBe(200);
+    await wrote(guest, 'tea');
+    await dropped();
+    await adoptEmailRows(melodyId);
+    expect(await prisma.botsMemory.count({ where: { botId: melodyId, userUuid: { in: [address, storedPlayerId(address), guest, storedPlayerId(guest)] } } })).toBe(0);
+  });
+
   it('a manager’s Forget of a row still under an email takes the person whole', async () => {
     const email = `late-${tag}@example.test`;
     const saved = storedPlayerId(email);
