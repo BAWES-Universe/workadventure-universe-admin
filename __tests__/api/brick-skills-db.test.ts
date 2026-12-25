@@ -186,6 +186,17 @@ run('a Brick’s skills', () => {
     expect(await prisma.brickSkill.count({ where: { botId: brick, name: 'make-a-clear-table' } })).toBe(1);
   });
 
+  it('keeps taught jobs whose names come out alike, and replaces one only by its own title', async () => {
+    const titles = ['ملخص PDF', 'ترجمة PDF', 'تعبئة PDF'];
+    for (const title of titles) expect(await teachSkill(brick, title, `Do: ${title}.`)).toBe('added');
+    expect(new Set(titles.map(nameFor))).toEqual(new Set(['pdf']));
+    expect(await teachSkill(brick, titles[0], 'The new way.')).toBe('added');
+    const skills = (await skillsOf(brick)).skills;
+    expect(skills.map((skill) => skill.title).sort()).toEqual([...titles].sort());
+    const rows = await prisma.brickSkill.findMany({ where: { botId: brick } });
+    expect(new Set(rows.map((row) => row.name)).size).toBe(3);
+  });
+
   it('tells the Brick nothing of one that is off or removed', async () => {
     await teachSkill(brick, 'Write our posts', 'Short and warm.');
     const [{ id }] = (await skillsOf(brick)).skills;
