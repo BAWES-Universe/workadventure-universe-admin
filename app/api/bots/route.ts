@@ -13,6 +13,7 @@ import { maySeeBotPrivateParts, toPublicBotCard } from '@/lib/bot-public-card';
 import { checkConfigVision } from '@/lib/bot-vision';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
 import { corsHeaders } from '@/lib/cors';
+import { accountForToken } from '@/lib/email-owner';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -340,29 +341,9 @@ async function getUserIdFromRequest(request: NextRequest): Promise<{ userId: str
   // This will fail if JWT is expired, but that's OK since we already checked session
   try {
     const userInfo = await validateAccessToken(token);
-    if (userInfo) {
-      // Find or create user from OIDC token
-      const identifier = userInfo.sub || userInfo.email || 'unknown';
-      let user = await prisma.user.findFirst({
-        where: {
-          OR: [
-            { uuid: identifier },
-            { email: userInfo.email || undefined },
-          ],
-        },
-      });
-      
-      if (!user) {
-        user = await prisma.user.create({
-          data: {
-            uuid: identifier,
-            email: userInfo.email || null,
-            name: userInfo.name || userInfo.preferred_username || null,
-            isGuest: false,
-          },
-        });
-      }
-      
+    // Theirs by the token's subject alone (lib/email-owner)
+    const user = userInfo ? await accountForToken(userInfo) : null;
+    if (user) {
       return { userId: user.id, userEmail: user.email, isAdminToken: false };
     }
   } catch (error) {
