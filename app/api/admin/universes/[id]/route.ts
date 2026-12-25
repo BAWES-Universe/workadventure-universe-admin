@@ -12,6 +12,9 @@ import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
+import { isStaleSave, staleMessage } from '@/lib/stale-save';
+import { ADDRESS_BUILT, addressBuiltMessage } from '@/lib/built-address';
+import { hasBuiltRoom, RoomAddressError } from '@/lib/room-wam';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -26,6 +29,13 @@ const updateUniverseSchema = z.object({
   allowVoiceBots: z.boolean().optional(),
   // Visiting Bricks (game #2005): whether people may bring their own Brick along here.
   allowVisitingBricks: z.boolean().optional(),
+  // What the page loaded, for the settings a stale page must not put back (lib/stale-save.ts).
+  loaded: z.object({
+    slug: z.string(),
+    isPublic: z.boolean(),
+    hideBotConversations: z.boolean(),
+    allowVisitingBricks: z.boolean(),
+  }).partial().optional(),
 });
 
 // GET /api/admin/universes/[id] - Get a single universe
@@ -229,6 +239,15 @@ export async function PATCH(
       );
     }
 
+    if (!isAdminToken && isStaleSave(data.loaded, existing, {
+      slug: data.slug,
+      isPublic: data.isPublic,
+      hideBotConversations: data.hideBotConversations,
+      allowVisitingBricks: data.allowVisitingBricks,
+    })) {
+      return NextResponse.json({ error: staleMessage('universe', data.loaded) }, { status: 409 });
+    }
+
     if (refusesFeaturedChange(canFeature, data.featured, existing.featured)) {
       return NextResponse.json({ error: FEATURED_FORBIDDEN }, { status: 403 });
     }
@@ -256,6 +275,15 @@ export async function PATCH(
           { status: 409 }
         );
       }
+      const rooms = await prisma.room.findMany({
+        where: { world: { universeId: id } },
+        select: { slug: true, wamUrl: true, world: { select: { slug: true } } },
+      });
+      const addressed = rooms.map(({ slug, wamUrl, world }) => ({ universe: existing.slug, world: world.slug, slug, wamUrl }));
+      const built = await hasBuiltRoom(addressed);
+      if (built) {
+        return NextResponse.json({ error: addressBuiltMessage('universe', built), code: ADDRESS_BUILT }, { status: 409 });
+      }
     }
     
     // Verify owner exists if being changed
@@ -273,15 +301,17 @@ export async function PATCH(
     }
     
     const updateData: any = {};
-    if (data.slug !== undefined) updateData.slug = data.slug;
+    // Address, visibility and the two switches are written only when they differ, so a page that did not mean to
+    // change them cannot undo a change that lands between the read above and this write.
+    if (data.slug !== undefined && data.slug !== existing.slug) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
     if (data.ownerId !== undefined) updateData.ownerId = data.ownerId;
-    if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
+    if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
     if (data.featured !== undefined) updateData.featured = data.featured;
-    if (data.hideBotConversations !== undefined) updateData.hideBotConversations = data.hideBotConversations;
+    if (data.hideBotConversations !== undefined && data.hideBotConversations !== existing.hideBotConversations) updateData.hideBotConversations = data.hideBotConversations;
     if (data.allowVoiceBots !== undefined) updateData.allowVoiceBots = data.allowVoiceBots;
-    if (data.allowVisitingBricks !== undefined) updateData.allowVisitingBricks = data.allowVisitingBricks;
+    if (data.allowVisitingBricks !== undefined && data.allowVisitingBricks !== existing.allowVisitingBricks) updateData.allowVisitingBricks = data.allowVisitingBricks;
     if (data.thumbnailUrl !== undefined) {
       updateData.thumbnailUrl = data.thumbnailUrl || null;
     }
@@ -304,6 +334,9 @@ export async function PATCH(
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    if (error instanceof RoomAddressError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
     }
     if (error instanceof z.ZodError) {
       const errorMessages = error.issues.map(issue => 
