@@ -1,6 +1,6 @@
 /** What an error report never carries (lib/sentry-browser.ts for the browser, lib/sentry-credentials.ts for both). */
 import { scrubBrowserEvent, withoutConsoleBreadcrumbs } from '@/lib/sentry-browser';
-import { withoutCredentials, withoutCredentialText } from '@/lib/sentry-credentials';
+import { withoutCredentials, withoutCredentialText, withoutQuotedSecrets } from '@/lib/sentry-credentials';
 
 describe('text in an event', () => {
   it('loses tokens, sign-in codes, bearer values and email addresses, and keeps the rest', () => {
@@ -84,6 +84,10 @@ describe('an encoded & inside a secret', () => {
   it('takes a quoted value after a name written in codes', () => {
     expect(withoutCredentialText('/x?pass%77ord="TWO SECRET"&b=2')).toBe('/x?pass%77ord="[Filtered]"&b=2');
     expect(withoutCredentialText("/x?%74oken='TWOSECRET' end")).toBe("/x?%74oken='[Filtered]' end");
+    expect(withoutCredentialText('/x?%74oken=ONE%26pass%77ord="TWO SECRET" end')).toBe('/x?%74oken=[Filtered]"[Filtered]" end');
+    expect(withoutCredentialText('n=%2Fx%3Ftoken%3D"TWO SECRET" end')).toBe('n=%2Fx%3Ftoken%3D"[Filtered]" end');
+    // Before the query is cut off an address (sentry-request): the cut takes the name along
+    expect(withoutQuotedSecrets('/x?pass%77ord="TWO SECRET"')).toBe('/x?pass%77ord="[Filtered]"');
     expect(withoutCredentialText(String.raw`/x?pass%77ord=\"TWOSECRET\"`)).toBe(String.raw`/x?pass%77ord=\"[Filtered]\"`);
   });
 

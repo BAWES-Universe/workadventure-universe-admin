@@ -26,7 +26,7 @@ const SECRET_JSON_FIELD = /("[\w.-]{0,64}(?:token|secret|password|api[-_]?key|au
 
 /** The same written another way: `authorization: 'value'`, `token="value"`, or JSON with its quotes escaped. */
 const SECRET_QUOTED =
-  /((?:authorization|cookie|password|secret|token|api[-_]?key)[\w.-]{0,64}\\{0,3}['"]?\s{0,8}[:=]\s{0,8}\\{0,3}['"])(?:[^'"\\]|\\(?!\\{0,3}['"]))+/gi;
+  /((?:authorization|cookie|password|secret|token|api[-_]?key)[\w.-]{0,64}\\{0,3}['"]?\s{0,8}(?:[:=]|%3D)\s{0,8}\\{0,3}['"])(?:[^'"\\]|\\(?!\\{0,3}['"]))+/gi;
 
 const BEARER = /\b(Bearer\s+)[\w.~+/=-]{8,}/gi;
 
@@ -44,7 +44,28 @@ const NAMES_A_SECRET = /token|secret|password|api[-_]?key|^code$|^key$/i;
 const PARAM_VALUE = /(?:(?!\\{1,8}["'])[^&#;\s"'])+/y;
 const ENCODED_PARAM_VALUE = /(?:(?!%26(?:[\w.[\]-]|%(?!3[DF]|2[36])[0-9a-f]{2}){1,64}%3D|\\{1,8}["'])[^&#;\s"'])+/y;
 /** The same value written in quotes (`pass%77ord="…"`): its opening quote, then what `SECRET_QUOTED` takes. */
-const ENCODED_QUOTED_VALUE = /(\s{0,8}\\{0,3}['"])(?:[^'"\\]|\\(?!\\{0,3}['"]))+/y;
+const OPENING_QUOTE = /\s{0,8}\\{0,3}['"]/y;
+const QUOTED_VALUE = /(?:[^'"\\]|\\(?!\\{0,3}['"]))+/y;
+
+/** A name written in `%` codes, as it reads. */
+const readName = (name: string) =>
+  name.replace(/%([0-9a-f]{2})/gi, (_, code: string) => String.fromCharCode(parseInt(code, 16)));
+
+/** `pass%77ord="…"`: with the other quoted secrets, before a parameter's value can take the name in front of the quote. */
+function withoutEncodedQuoted(text: string): string {
+  if (!text.includes('%')) return text;
+  let out = '';
+  let from = 0;
+  for (const found of text.matchAll(ENCODED_NAME)) {
+    OPENING_QUOTE.lastIndex = (found.index ?? 0) + found[0].length;
+    if (OPENING_QUOTE.lastIndex < from || !NAMES_A_SECRET.test(readName(found[1])) || !OPENING_QUOTE.test(text)) continue;
+    const start = (QUOTED_VALUE.lastIndex = OPENING_QUOTE.lastIndex);
+    if (!QUOTED_VALUE.test(text)) continue;
+    out += text.slice(from, start) + FILTERED;
+    from = QUOTED_VALUE.lastIndex;
+  }
+  return out + text.slice(from);
+}
 
 function withoutEncodedSecrets(text: string): string {
   if (!text.includes('%')) return text;
@@ -52,22 +73,19 @@ function withoutEncodedSecrets(text: string): string {
   let from = 0;
   for (const found of text.matchAll(ENCODED_NAME)) {
     const start = (found.index ?? 0) + found[0].length;
-    const name = found[1].replace(/%([0-9a-f]{2})/gi, (_, code: string) => String.fromCharCode(parseInt(code, 16)));
+    const name = readName(found[1]);
     const value = found[0].endsWith('=') ? PARAM_VALUE : ENCODED_PARAM_VALUE;
-    if (start < from || !NAMES_A_SECRET.test(name)) continue;
-    ENCODED_QUOTED_VALUE.lastIndex = start;
-    const quote = ENCODED_QUOTED_VALUE.exec(text)?.[1];
     value.lastIndex = start;
-    if (quote === undefined && !value.test(text)) continue;
-    out += text.slice(from, start) + (quote ?? '') + FILTERED;
-    from = quote === undefined ? value.lastIndex : ENCODED_QUOTED_VALUE.lastIndex;
+    if (start < from || !NAMES_A_SECRET.test(name) || !value.test(text)) continue;
+    out += text.slice(from, start) + FILTERED;
+    from = value.lastIndex;
   }
   return out + text.slice(from);
 }
 
 /** The secrets that end at a quote or a space. Before anything cuts or replaces the address in front: it holds the name they go by. */
 export function withoutQuotedSecrets(value: string): string {
-  return value
+  return withoutEncodedQuoted(value)
     .replace(SECRET_JSON_FIELD, `$1${FILTERED}`)
     .replace(SECRET_QUOTED, `$1${FILTERED}`)
     .replace(BEARER, `$1${FILTERED}`);
