@@ -13,9 +13,8 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { AlertCircle, Loader2, ArrowLeft } from 'lucide-react';
-import { TemplateLibrary } from '@/components/templates/TemplateLibrary';
-import { TemplateDetail } from '@/components/templates/TemplateDetail';
+import { AlertCircle, Loader2 } from 'lucide-react';
+import { MapGallery, MapPicture, type GalleryMap } from '@/components/templates/MapGallery';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 
 interface World {
@@ -40,7 +39,9 @@ const BASE_ROOM_DRAFT = {
   name: '',
   description: '',
   mapUrl: '',
-  isPublic: true,
+  // A new place starts with only the people you invite. Opening it up is the person's own choice.
+  isPublic: false,
+  privateFirst: true,
   addressEdited: false,
   mapMode: 'template' as MapMode,
   templateMapId: null as string | null,
@@ -57,6 +58,9 @@ function upgradeRoomDraft(saved: unknown, empty: RoomDraft): RoomDraft | null {
     draft.mapMode = typeof old.mapUrl === 'string' && old.mapUrl.trim() !== '' ? 'custom' : 'template';
   }
   if (draft.mapMode !== 'custom') draft.mapMode = 'template';
+  // A draft kept from when new rooms started public never held a choice to open it up.
+  if (old.privateFirst !== true) draft.isPublic = false;
+  draft.privateFirst = true;
   return draft;
 }
 
@@ -75,12 +79,12 @@ function NewRoomPageContent() {
   const [addressOpen, setAddressOpen] = useState(false);
   const slugInput = useRef<HTMLInputElement>(null);
 
-  // Template selection state
-  const [selectedTemplateSlug, setSelectedTemplateSlug] = useState<string | null>(null);
+  // "Pick a map" opens by itself when the world is already settled and there is no map yet; after that, or once a
+  // world has been picked here from several, only when asked for.
+  const [gallery, setGallery] = useState<'auto' | 'open' | 'closed'>('auto');
   const [selectedMapId, setSelectedMapId] = useState<string | null>(templateMapIdParam);
   const [, setSelectedMapUrl] = useState<string | null>(null);
   const [selectedMapPreviewImageUrl, setSelectedMapPreviewImageUrl] = useState<string | null>(null);
-  const [selectedTemplateName, setSelectedTemplateName] = useState<string | null>(null);
   const [selectedMapName, setSelectedMapName] = useState<string | null>(null);
 
   const [formData, setFormData] = useState({
@@ -90,7 +94,7 @@ function NewRoomPageContent() {
     description: '',
     mapUrl: '',
     templateMapId: templateMapIdParam || null as string | null,
-    isPublic: true,
+    isPublic: false,
     addressEdited: false,
     mapMode: 'template' as MapMode,
   });
@@ -113,6 +117,7 @@ function NewRoomPageContent() {
       // A template's map URL comes from the template, so only a custom one is kept.
       mapUrl: formData.mapMode === 'custom' ? formData.mapUrl : '',
       isPublic: formData.isPublic,
+      privateFirst: true,
       addressEdited: formData.addressEdited,
       mapMode: formData.mapMode,
       templateMapId: formData.mapMode === 'template' ? formData.templateMapId : null,
@@ -124,7 +129,7 @@ function NewRoomPageContent() {
     scopedDraftKey('room.new', worldIdParam),
     draftFields,
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    ({ v, worldId, mapMode, templateMapId, mapUrl, ...draft }) =>
+    ({ v, privateFirst, worldId, mapMode, templateMapId, mapUrl, ...draft }) =>
       setFormData((prev) => {
         // A template map in the address wins over the draft's map choice.
         const custom = !templateMapIdParam && mapMode === 'custom';
@@ -232,94 +237,53 @@ function NewRoomPageContent() {
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/admin/templates/maps/${mapId}`);
-      if (response.ok) {
-        const data = await response.json();
-        const map = data.map;
-        if (map && map.template) {
-          // Don't set selectedTemplateSlug - we want to show the selection card, not the full detail view
-          // Only set the map info so it shows "Selected Template Map" card
-          setSelectedMapId(map.id);
-          setSelectedMapUrl(map.mapUrl);
-          setSelectedMapPreviewImageUrl(map.previewImageUrl || null);
-          setSelectedMapName(map.name);
-          setSelectedTemplateName(map.template.name);
-          setFormData(prev => ({
-            ...prev,
-            templateMapId: map.id,
-            mapUrl: map.mapUrl,
-            // Don't pre-fill name and description - let user enter them
-          }));
-        }
-      }
+      const map = response.ok ? (await response.json()).map : null;
+      if (!map) throw new Error('That map is no longer listed');
+      setSelectedMapId(map.id);
+      setSelectedMapUrl(map.mapUrl);
+      setSelectedMapPreviewImageUrl(map.previewImageUrl || null);
+      setSelectedMapName(map.name);
+      setFormData(prev => ({
+        ...prev,
+        templateMapId: map.id,
+        mapUrl: map.mapUrl,
+        // Don't pre-fill name and description - let user enter them
+      }));
     } catch (err) {
       console.error('Failed to load template map:', err);
-      // Don't set error, just continue without pre-selection
+      // Without the map there is nothing to create from: forget it, so "Pick a map" opens.
+      setSelectedMapId(null);
+      setFormData(prev => (prev.templateMapId === mapId ? { ...prev, templateMapId: null, mapUrl: '' } : prev));
     }
   }
 
-  function handleSelectTemplate(templateSlug: string) {
-    setSelectedTemplateSlug(templateSlug);
+  function handleUseMap(map: GalleryMap) {
+    requestedMapId.current = map.id;
+    setGallery('closed');
+    setSelectedMapId(map.id);
+    setSelectedMapUrl(map.mapUrl);
+    setSelectedMapPreviewImageUrl(map.previewImageUrl);
+    setSelectedMapName(map.name);
+    setFormData(prev => ({ ...prev, mapMode: 'template', templateMapId: map.id, mapUrl: map.mapUrl }));
   }
 
-  async function handleSelectMap(mapId: string, mapUrl: string) {
-    setSelectedMapId(mapId);
-    setSelectedMapUrl(mapUrl);
-    setFormData(prev => ({
-      ...prev,
-      templateMapId: mapId,
-      mapUrl: mapUrl,
-    }));
-
-    // Fetch template name and map preview image for display
-    if (selectedTemplateSlug) {
-      try {
-        const response = await fetch(`/api/templates/${selectedTemplateSlug}`);
-        const data = await response.json();
-        if (data.template) {
-          setSelectedTemplateName(data.template.name);
-          const map = data.template.maps.find((m: { id: string }) => m.id === mapId);
-          if (map) {
-            setSelectedMapName(map.name);
-            setSelectedMapPreviewImageUrl(map.previewImageUrl || null);
-          }
-        }
-      } catch (err) {
-        console.error('Failed to fetch template details:', err);
-      }
-    }
-
-    // Close template selection after map is selected
-    setSelectedTemplateSlug(null);
-  }
-
-  function handleBackToTemplates() {
-    setSelectedTemplateSlug(null);
-    // Clear map selection when going back
+  function clearMap() {
     setSelectedMapId(null);
     setSelectedMapUrl(null);
     setSelectedMapPreviewImageUrl(null);
-    setSelectedTemplateName(null);
     setSelectedMapName(null);
-    setFormData(prev => ({
-      ...prev,
-      templateMapId: null,
-      mapUrl: '',
-    }));
+    setFormData(prev => ({ ...prev, templateMapId: null, mapUrl: '' }));
   }
 
-  function handleClearTemplate() {
+  // Looking again keeps the map already chosen until another one is used.
+  function openGallery() {
+    setGallery('open');
+  }
+
+  function useOwnMap() {
+    setGallery('closed');
+    clearMap();
     setUseTemplate(false);
-    setSelectedTemplateSlug(null);
-    setSelectedMapId(null);
-    setSelectedMapUrl(null);
-    setSelectedMapPreviewImageUrl(null);
-    setSelectedTemplateName(null);
-    setSelectedMapName(null);
-    setFormData(prev => ({
-      ...prev,
-      templateMapId: null,
-      mapUrl: '',
-    }));
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -396,6 +360,11 @@ function NewRoomPageContent() {
   const picking = !worldIdParam && worlds.length > 1;
   const showAddressInput = addressOpen || formData.addressEdited || (formData.name.trim() !== '' && formData.slug === '');
 
+  const noMap = useTemplate && !formData.templateMapId && !selectedMapId;
+  if (worldKnown && (gallery === 'open' || (gallery === 'auto' && !picking && formData.worldId && noMap))) {
+    return <MapGallery onBack={() => setGallery('closed')} onUse={handleUseMap} onOwnMap={useOwnMap} />;
+  }
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -448,120 +417,27 @@ function NewRoomPageContent() {
       {worldKnown && (
         <section aria-labelledby="room-map" className="space-y-4">
           <SectionHeader id="room-map" title="Map" />
-          {/* Template/Manual Toggle */}
-          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Map source">
-            <Button
-              type="button"
-              variant={useTemplate ? 'secondary' : 'outline'}
-              aria-pressed={useTemplate}
-              className="h-11"
-              onClick={() => setUseTemplate(true)}
-            >
-              Use a template
-            </Button>
-            <Button
-              type="button"
-              variant={useTemplate ? 'outline' : 'secondary'}
-              aria-pressed={!useTemplate}
-              className="h-11"
-              onClick={() => {
-                // Already custom: keep the map URL typed so far.
-                if (!useTemplate) return;
-                setUseTemplate(false);
-                handleClearTemplate();
-              }}
-            >
-              Custom map (advanced)
-            </Button>
-          </div>
-
-          {/* Template Selection Flow */}
-          {useTemplate && (
-            <Card className="p-4 shadow-none sm:p-5">
-              {selectedTemplateSlug ? (
-                <>
-                  <div className="pb-0">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      onClick={handleBackToTemplates}
-                      className="-ml-2 h-11 gap-2"
-                    >
-                      <ArrowLeft className="h-4 w-4" />
-                      Back
-                    </Button>
-                  </div>
-                  <CardContent className="px-0 pt-4">
-                    <TemplateDetail
-                      templateSlug={selectedTemplateSlug}
-                      onSelectMap={handleSelectMap}
-                      onBack={handleBackToTemplates}
-                      selectedMapId={selectedMapId || undefined}
-                      hideBackButton={true}
-                    />
-                  </CardContent>
-                </>
-              ) : (
-                <CardContent className="p-0">
-                  {selectedMapId && selectedTemplateName && selectedMapName ? (
-                    <div className="rounded-lg bg-muted/50 border border-border/70 overflow-hidden">
-                      {selectedMapPreviewImageUrl ? (
-                        <div className="relative w-full h-48 overflow-hidden bg-muted">
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
-                            src={selectedMapPreviewImageUrl}
-                            alt={selectedMapName}
-                            className="w-full h-full object-cover"
-                            onError={(e) => {
-                              const container = (e.target as HTMLImageElement).parentElement;
-                              if (container) {
-                                container.style.display = 'none';
-                              }
-                            }}
-                          />
-                        </div>
-                      ) : null}
-                      <div className="p-4">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="flex-1 min-w-0">
-                            <div className="text-sm font-medium mb-1">Selected Template Map</div>
-                            <div className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
-                              <div><strong>Template:</strong> {selectedTemplateName}</div>
-                              <div><strong>Map:</strong> {selectedMapName}</div>
-                            </div>
-                          </div>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            className="h-11"
-                            onClick={() => {
-                              // Clear map selection but keep template info for display
-                              setSelectedMapId(null);
-                              setSelectedMapUrl(null);
-                              setSelectedMapPreviewImageUrl(null);
-                              setSelectedMapName(null);
-                              setFormData(prev => ({
-                                ...prev,
-                                templateMapId: null,
-                                mapUrl: '',
-                              }));
-                              // Show template library
-                              setSelectedTemplateSlug(null);
-                            }}
-                          >
-                            Change Template
-                          </Button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <TemplateLibrary
-                      onSelectTemplate={handleSelectTemplate}
-                    />
-                  )}
-                </CardContent>
-              )}
+          {useTemplate && selectedMapId && selectedMapName ? (
+            <Card className="overflow-hidden shadow-none">
+              <MapPicture url={selectedMapPreviewImageUrl} className="h-48 w-full" />
+              <CardContent className="flex flex-wrap items-center justify-between gap-2 p-4">
+                <p className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{selectedMapName}</p>
+                <Button type="button" variant="outline" className="h-11" onClick={openGallery}>
+                  Change map
+                </Button>
+              </CardContent>
             </Card>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" className="h-11" onClick={openGallery}>
+                Pick a map
+              </Button>
+              {useTemplate && (
+                <Button type="button" variant="outline" className="h-11" onClick={useOwnMap}>
+                  Your own map
+                </Button>
+              )}
+            </div>
           )}
         </section>
       )}
