@@ -81,6 +81,12 @@ describe('an encoded & inside a secret', () => {
     expect(clean).toBe('/x?password=[Filtered]&next=1 /x?access%5Ftoken=[Filtered] /x?token=[Filtered] n=%2Fx%3Ftoken%3D[Filtered] n=%2Fx%3Fpass%77ord%3D[Filtered]%26page%3D2');
   });
 
+  it('takes a quoted value after a name written in codes', () => {
+    expect(withoutCredentialText('/x?pass%77ord="TWO SECRET"&b=2')).toBe('/x?pass%77ord="[Filtered]"&b=2');
+    expect(withoutCredentialText("/x?%74oken='TWOSECRET' end")).toBe("/x?%74oken='[Filtered]' end");
+    expect(withoutCredentialText(String.raw`/x?pass%77ord=\"TWOSECRET\"`)).toBe(String.raw`/x?pass%77ord=\"[Filtered]\"`);
+  });
+
   it('never takes the name of a secret that is written with a space or quotes', () => {
     expect(withoutCredentialText('/x?code=ONE%26authorization=Bearer TWOSECRET end')).toBe('/x?code=[Filtered] [Filtered] end');
     expect(withoutCredentialText('/x?code=ONE%26password="TWO SECRET" end')).toBe('/x?code=[Filtered]"[Filtered]" end');

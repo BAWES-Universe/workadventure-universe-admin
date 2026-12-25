@@ -43,6 +43,8 @@ const NAMES_A_SECRET = /token|secret|password|api[-_]?key|^code$|^key$/i;
 /** A value, from where its name ends: the same two ways as above, by how its `=` was written. */
 const PARAM_VALUE = /(?:(?!\\{1,8}["'])[^&#;\s"'])+/y;
 const ENCODED_PARAM_VALUE = /(?:(?!%26(?:[\w.[\]-]|%(?!3[DF]|2[36])[0-9a-f]{2}){1,64}%3D|\\{1,8}["'])[^&#;\s"'])+/y;
+/** The same value written in quotes (`pass%77ord="…"`): its opening quote, then what `SECRET_QUOTED` takes. */
+const ENCODED_QUOTED_VALUE = /(\s{0,8}\\{0,3}['"])(?:[^'"\\]|\\(?!\\{0,3}['"]))+/y;
 
 function withoutEncodedSecrets(text: string): string {
   if (!text.includes('%')) return text;
@@ -52,10 +54,13 @@ function withoutEncodedSecrets(text: string): string {
     const start = (found.index ?? 0) + found[0].length;
     const name = found[1].replace(/%([0-9a-f]{2})/gi, (_, code: string) => String.fromCharCode(parseInt(code, 16)));
     const value = found[0].endsWith('=') ? PARAM_VALUE : ENCODED_PARAM_VALUE;
+    if (start < from || !NAMES_A_SECRET.test(name)) continue;
+    ENCODED_QUOTED_VALUE.lastIndex = start;
+    const quote = ENCODED_QUOTED_VALUE.exec(text)?.[1];
     value.lastIndex = start;
-    if (start < from || !NAMES_A_SECRET.test(name) || !value.test(text)) continue;
-    out += text.slice(from, start) + FILTERED;
-    from = value.lastIndex;
+    if (quote === undefined && !value.test(text)) continue;
+    out += text.slice(from, start) + (quote ?? '') + FILTERED;
+    from = quote === undefined ? value.lastIndex : ENCODED_QUOTED_VALUE.lastIndex;
   }
   return out + text.slice(from);
 }
