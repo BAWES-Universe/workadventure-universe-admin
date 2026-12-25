@@ -3865,6 +3865,8 @@ model BrickComputer {
   signInsForgottenAt DateTime? @map("signins_forgotten_at")
   /// The machine still has to delete what was thrown away (`file`: the kept cookies; `all`: the owner forgot them, so the running and parked browsers too). Null: nothing is left to delete.
   signInsDeleteDue String? @map("signins_delete_due") @db.VarChar(8)
+  /// The browser was asked to show a phone page for its owner (lib/computer-phone): set before the command, cleared once it is off again.
+  phonePageOn   Boolean   @default(false) @map("phone_page_on")
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
 

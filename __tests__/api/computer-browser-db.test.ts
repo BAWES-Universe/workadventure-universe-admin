@@ -21,7 +21,7 @@ import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/compute
 import { cancelJob, pauseJob, resumeJob } from '@/lib/computer-job-controls';
 import { machineDoesSignIns } from '../helpers/working-signins';
 import { jobsNow } from '@/lib/computer-jobs-now';
-import { browserPage, claimJob, computerView, forgetSignIns, giveComputer, handBack, openBrowser, recoverControl, runnableJobs, startJob, stopJobFor, sweepBrowserSessions, sweepComputers } from '@/lib/computer';
+import { browserPage, claimJob, computerView, forgetSignIns, giveComputer, handBack, hidePhonePage, openBrowser, recoverControl, runnableJobs, showPhonePage, startJob, stopJobFor, sweepBrowserSessions, sweepComputers, takeOver } from '@/lib/computer';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -37,6 +37,9 @@ let asked: string[] = [];
 let loadFails = false;
 let keepFails = false;
 let deleteFails = false;
+let phoneFails = false;
+/** Who had the computer's keyboard each time a phone page was switched off. */
+let phoneOffUnder: string[] = [];
 /** Run as a command reaches the machine, before it is answered: a test holds one back, or changes something under it. */
 let during: (command: string) => Promise<void> = async () => undefined;
 let pageUrl = 'https://museum.example/tickets?ref=private';
@@ -92,6 +95,8 @@ run('“Open browser”, in a real database', () => {
     loadFails = false;
     keepFails = false;
     deleteFails = false;
+    phoneFails = false;
+    phoneOffUnder = [];
     during = async () => undefined;
     provider = new FakeComputerProvider();
     const machine = provider.execAnswer;
@@ -102,6 +107,13 @@ run('“Open browser”, in a real database', () => {
         asked.push(action);
         if ((action === 'load' && loadFails) || (action === 'keep' && keepFails) || ((action === 'forget' || action === 'drop') && deleteFails)) return { exitCode: 1, stdout: '' };
         return { stdout: `signins=1 cookies=${cookies}\n` };
+      }
+      const phone = command.includes('phone-layout.py') ? /^ACTION="(on|off)"$/m.exec(command)?.[1] : undefined;
+      if (phone) {
+        asked.push(`phone-${phone}`);
+        if (phoneFails) return { exitCode: 1, stdout: 'phone=0 reason=browser\n' };
+        if (phone === 'off') return { stdout: 'phone=0 off=1\n' };
+        return { stdout: `phone=1 w=${/^WIDE="([0-9]+)"$/m.exec(command)?.[1]} h=${/^HIGH="([0-9]+)"$/m.exec(command)?.[1]} y=0\n` };
       }
       if (command.includes('/json/list')) return { stdout: JSON.stringify([{ type: 'page', url: pageUrl }]) };
       // Everything else (the take-over fence among them) as the pretend machine always answers
@@ -158,6 +170,62 @@ run('“Open browser”, in a real database', () => {
     await handBack(sara.brickId, sara.id);
     await settled(sara.brickId);
     expect(await browserPage(sara.brickId, sara.id)).toBeNull();
+  });
+
+  it('shows a phone page only while the computer is in their hands, and switches it off before Brick has it back', async () => {
+    const sara = await person('sara');
+    const omar = await person('omar');
+    const size = { width: 390, height: 760 };
+    const flag = async () => (await computerOf(sara.brickId)).phonePageOn;
+    expect(await showPhonePage(sara.brickId, omar.id, size)).toBe('not_found');
+    await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+    // Brick is at work: the page it sees is never changed under it
+    expect(await showPhonePage(sara.brickId, sara.id, size)).toBe('not_yours');
+    expect(asked.filter((one) => one.startsWith('phone'))).toEqual([]);
+
+    expect((await takeOver(sara.brickId, sara.id)).ok).toBe(true);
+    // The address is read for a job they took over too, not only for their own browser
+    expect(await browserPage(sara.brickId, sara.id)).toEqual({ host: 'museum.example', secure: true });
+    expect(await showPhonePage(sara.brickId, sara.id, size)).toEqual({ width: 390, height: 760, top: 0 });
+    expect(await flag()).toBe(true);
+
+    during = async (command) => {
+      if (/^ACTION="off"$/m.test(command) && command.includes('phone-layout.py')) phoneOffUnder.push((await computerOf(sara.brickId)).controlState);
+    };
+    expect((await handBack(sara.brickId, sara.id)).ok).toBe(true);
+    // Switched off while the computer was still on its way back, not after Brick had it
+    expect(phoneOffUnder).toEqual(['returning']);
+    expect(await flag()).toBe(false);
+    expect(await showPhonePage(sara.brickId, sara.id, size)).toBe('not_yours');
+
+    // A hand back with no phone page asked for runs no command for one
+    await takeOver(sara.brickId, sara.id);
+    asked = [];
+    await handBack(sara.brickId, sara.id);
+    expect(asked.filter((one) => one.startsWith('phone'))).toEqual([]);
+  });
+
+  it('their own browser: a phone page, Whole screen, and off again at hand back; a command that fails is asked again', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    phoneFails = true;
+    expect(await showPhonePage(sara.brickId, sara.id, { width: 390, height: 760 })).toBe('failed');
+    phoneFails = false;
+    expect(await showPhonePage(sara.brickId, sara.id, { width: 390, height: 760 })).toMatchObject({ width: 390 });
+    expect(await hidePhonePage(sara.brickId, sara.id)).toBe('off');
+    expect((await computerOf(sara.brickId)).phonePageOn).toBe(false);
+
+    await showPhonePage(sara.brickId, sara.id, { width: 390, height: 760 });
+    phoneFails = true;
+    await hidePhonePage(sara.brickId, sara.id);
+    // Not reached: the mark stays, and the hand back asks again
+    expect((await computerOf(sara.brickId)).phonePageOn).toBe(true);
+    phoneFails = false;
+    asked = [];
+    await handBack(sara.brickId, sara.id);
+    await settled(sara.brickId);
+    expect(asked).toContain('phone-off');
+    expect((await computerOf(sara.brickId)).phonePageOn).toBe(false);
   });
 
   it('counts as computer time, new jobs wait, and handing back closes it (nothing is told, nothing is left to resume)', async () => {

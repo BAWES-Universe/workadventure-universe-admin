@@ -34,6 +34,8 @@ import {
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
 import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
+import { endPhonePage, turnPhonePageOn } from '@/lib/computer-phone';
+import type { PhonePageArea, PhoneSize } from '@/lib/computer-phone-script';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
@@ -4893,6 +4895,8 @@ async function restartBankedStretches(botId: string, now: Date): Promise<void> {
 async function finishReturn(botId: string, epoch: number | null, restart = false): Promise<'back' | 'lost' | 'pending'> {
   const mine = async () => epoch === null || (await renewTransition(botId, 'returning', epoch));
   if (epoch !== null) await drainHumanInput(botId);
+  // Brick never gets the computer back as a phone (see lib/computer-phone)
+  await endPhonePage(botId);
   if (!(await mine())) return 'lost';
   // Asked until a pass finds none: a job that joined the person while the others were being handed back is found by the next pass
   for (let round = 0; round < 5; round++) {
@@ -5041,6 +5045,7 @@ export async function handBack(botId: string, ownerId: string): Promise<Control>
     // Answered once the ending is written (the game waits 20 s): listing and clearing the files, the copy, resting the machine and the next job go on after the answer
     let written = (): void => undefined;
     const saved = new Promise<void>((resolve) => (written = resolve));
+    await endPhonePage(botId);
     const ending = endJob(browsing.id, 'stopped', 'person', new Date(), true, undefined, true, null, false, { written });
     await Promise.race([saved, ending]);
     afterAnswer(ending);
@@ -5151,14 +5156,44 @@ export async function openBrowser(botId: string, ownerId: string, title: string,
 }
 
 /**
- * Which site the owner's open browser is on, for the address field of their screen: the host and whether it is a secure page, never the path or anything after it, and never
- * kept or logged. Null when there is no open browser of theirs, the computer is not in their hands, or the page is not a web page.
+ * The phone page (items 26 and 27): while the owner holds their Brick's computer from a phone, its browser lays pages out for one. Only while it is in their hands.
+ * Answers with the part of the screen the page is drawn in. A hand back that runs beside this wins: what was switched on is switched off again.
+ */
+export async function showPhonePage(botId: string, ownerId: string, size: PhoneSize): Promise<PhonePageArea | 'not_found' | 'not_yours' | 'failed'> {
+  if (!(await brickOf(botId, ownerId))) return 'not_found';
+  const holds = async () => {
+    const [row, held] = await Promise.all([
+      prisma.brickComputer.findUnique({ where: { botId }, select: { controlState: true, controlEpoch: true } }),
+      prisma.computerJob.count({ where: { botId, status: 'waiting', control: 'person' } }),
+    ]);
+    return row?.controlState === 'human_ready' && held > 0 ? row.controlEpoch : null;
+  };
+  const epoch = await holds();
+  if (epoch === null) return 'not_yours';
+  const area = await turnPhonePageOn(botId, size);
+  if ((await holds()) !== epoch) {
+    await endPhonePage(botId);
+    return 'not_yours';
+  }
+  return area ?? 'failed';
+}
+
+/** The owner asked for the computer's own layout again ("Whole screen"). */
+export async function hidePhonePage(botId: string, ownerId: string): Promise<'off' | 'not_found'> {
+  if (!(await brickOf(botId, ownerId))) return 'not_found';
+  await endPhonePage(botId);
+  return 'off';
+}
+
+/**
+ * Which site the browser in the owner's hands is on, for the address field of their screen: the host and whether it is a secure page, never the path or anything after it, and never
+ * kept or logged. Null when the computer is not in their hands, or the page is not a web page.
  */
 export async function browserPage(botId: string, ownerId: string): Promise<{ host: string; secure: boolean } | null | 'not_found'> {
   if (!(await brickOf(botId, ownerId))) return 'not_found';
   const [row, open] = await Promise.all([
     prisma.brickComputer.findUnique({ where: { botId } }),
-    prisma.computerJob.count({ where: { botId, personId: ownerId, route: 'browser', status: 'waiting', control: 'person' } }),
+    prisma.computerJob.count({ where: { botId, status: 'waiting', control: 'person' } }),
   ]);
   const provider = providerFor(row);
   if (open === 0 || !row?.providerRef || !provider || row.machine !== 'working' || row.controlState !== 'human_ready') return null;
