@@ -86,9 +86,11 @@ async function json(url: string, overall: AbortSignal): Promise<unknown> {
 
 /**
  * How an address answers the first message of the protocol, sent with no sign-in: `open` answered it, `auth` asks for a sign-in or a key the
- * way the protocol says, `denied` refused without saying how, `no` is something else.
+ * way the protocol says, `unauthorized` asks for one without saying how, `denied` only forbids, `no` is something else.
  */
-type Answer = 'open' | 'auth' | 'denied' | 'no';
+type Answer = 'open' | 'auth' | 'unauthorized' | 'denied' | 'no';
+
+const refused = (answer: Answer): boolean => answer === 'unauthorized' || answer === 'denied';
 
 async function knock(url: string, overall: AbortSignal): Promise<Answer> {
   try {
@@ -104,7 +106,8 @@ async function knock(url: string, overall: AbortSignal): Promise<Answer> {
     );
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel().catch(() => undefined);
-      return /bearer/i.test(response.headers.get('www-authenticate') ?? '') ? 'auth' : 'denied';
+      if (/bearer/i.test(response.headers.get('www-authenticate') ?? '')) return 'auth';
+      return response.status === 401 ? 'unauthorized' : 'denied';
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
@@ -259,7 +262,8 @@ export async function findMcpLink(typed: string): Promise<FindLinkResult> {
 
   const answer = await knock(text, overall);
   const specific = url.pathname !== '/';
-  if (answer === 'open' || answer === 'auth' || (answer === 'denied' && looksLikeLink(url))) return foundAs({ serverUrl: text, name: null, foundBy: 'given' }, answer, overall);
+  // A full link is used as given: one that asks who is calling at its own path is a link, whatever the path is named
+  if (answer === 'open' || answer === 'auth' || (refused(answer) && looksLikeLink(url)) || (answer === 'unauthorized' && specific)) return foundAs({ serverUrl: text, name: null, foundBy: 'given' }, answer, overall);
   if (specific && looksLikeLink(url)) return { status: 'unknown', serverUrl: text, name: nameFromAddress(text) ?? url.host };
 
   const sites = sitesOf(url);
@@ -270,7 +274,9 @@ export async function findMcpLink(typed: string): Promise<FindLinkResult> {
   const candidates = [...listed, ...cards, ...registry, ...usualPlaces(sites)].filter((one) => !seen.has(one.serverUrl) && !!seen.add(one.serverUrl)).slice(0, 10);
   const answers = await Promise.all(candidates.map((one) => knock(one.serverUrl, overall)));
   // A guessed place has to speak the protocol; one that somebody named for this site may also just refuse
-  const at = candidates.findIndex((one, i) => answers[i] === 'open' || answers[i] === 'auth' || (answers[i] === 'denied' && one.foundBy !== 'guess'));
+  const at = candidates.findIndex((one, i) => answers[i] === 'open' || answers[i] === 'auth' || (refused(answers[i]) && one.foundBy !== 'guess'));
+  // Nothing for the site, and the address typed only forbade: it may still be the link, so the person is asked how it works
+  if (at < 0 && specific && answer === 'denied') return { status: 'unknown', serverUrl: text, name: nameFromAddress(text) ?? url.host };
   if (at < 0) return { status: 'not_found', website: url.host.replace(/^www\./, '') };
   return foundAs(candidates[at], answers[at], overall);
 }
