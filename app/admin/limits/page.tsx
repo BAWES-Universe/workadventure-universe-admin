@@ -210,7 +210,7 @@ export default function LimitsPage() {
 
   return (
     <div className="grid min-w-0 gap-5" data-testid="limits-page">
-      <PageHeader kind="provider" title="Limits" context={<span className="text-sm text-muted-foreground">What everyone gets each month.</span>} />
+      <PageHeader kind="provider" title="Limits" context={<span className="text-sm text-muted-foreground">What everyone gets each month. To change one person, open them in <Link className="underline" href="/admin/people">People</Link>.</span>} />
       {failed ? (
         <LoadError label="the limits" retry={load} />
       ) : !data ? (

@@ -9,7 +9,7 @@ import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from '../../components/form-sheet';
-import {
+import { type PersonView,
   CATEGORY_NAME,
   MONEY_CATEGORIES,
   aiPreviewRows,
@@ -229,7 +229,7 @@ const settingOf = (draft: SettingDraft): ExceptionSetting | null => {
   return micros === null ? null : { mode: 'own', amountMicros: micros, interval: draft.interval };
 };
 
-export function ExceptionSheet({ open, editing, onClose, onSaved }: { open: boolean; editing: ExceptionView | null; onClose: Done; onSaved: Done }) {
+export function ExceptionSheet({ open, editing, forPerson, onClose, onSaved }: { open: boolean; editing: ExceptionView | null; /** A new one starts with this person already picked. */ forPerson?: PersonView; onClose: Done; onSaved: Done }) {
   const { addToast } = useToast();
   const [audience, setAudience] = useState<RecipientDraft>(emptyDraft('people'));
   const [settings, setSettings] = useState<Record<MoneyCategory, SettingDraft>>({ instant_apps: sameDraft(), computers: sameDraft() });
@@ -241,7 +241,7 @@ export function ExceptionSheet({ open, editing, onClose, onSaved }: { open: bool
       setAudience(draftOfAudience(editing.audience));
       setSettings({ instant_apps: draftOfSetting(editing.instant_apps), computers: draftOfSetting(editing.computers) });
     } else {
-      setAudience(emptyDraft('people'));
+      setAudience({ ...emptyDraft('people'), ...(forPerson ? { people: [forPerson] } : {}) });
       setSettings({ instant_apps: sameDraft(), computers: sameDraft() });
     }
   });
