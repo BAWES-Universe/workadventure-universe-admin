@@ -8,7 +8,7 @@ import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-publishing/record';
-import { reconcileWork } from '@/lib/daily-publishing/reconcile';
+import { closeComparisons, reconcileWork } from '@/lib/daily-publishing/reconcile';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -1510,7 +1510,7 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
   requireOpen(artifact, who, ctx.now);
   requireOwner(artifact, who);
   // While this page is still there to compare with: a copy of it is not new work because it is gone
-  if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id);
+  if (who.userId !== null) await reconcileWork(who.userId, ctx.files, true);
   const keys = await prisma.$transaction(async (tx) => {
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
@@ -1525,6 +1525,8 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
         artifactId: current.id, version: current.publishedVersion ?? current.latestVersion, action: 'unpublish', destination: destinationOf(current), previouslyPublished: true, succeededAt: ctx.now,
       });
     }
+    // After the row is held, the order publishing takes the two locks in
+    if (who.userId !== null) await closeComparisons(tx, who.userId, artifact.id);
     await tx.dailyProfilePin.deleteMany({ where: { artifactId: artifact.id } });
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
     return keysOf(versions);

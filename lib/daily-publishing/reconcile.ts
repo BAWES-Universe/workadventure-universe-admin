@@ -48,17 +48,23 @@ const AT_A_TIME = 8;
  * request running at the same moment as the one that gave it its identity. Those are the earlier work too, and are moved
  * onto it. Only a row written that way names a version whose work is another one, so this changes nothing else.
  */
-async function follow(userId: string): Promise<void> {
-  await prisma.$executeRaw`
+async function follow(db: Prisma.TransactionClient, userId: string): Promise<void> {
+  await db.$executeRaw`
     UPDATE artifact_versions v SET work_id = s.work_id
     FROM artifacts a, artifact_versions s
     WHERE a.id = v.artifact_id AND a.owner_id = ${userId} AND s.id = v.work_id AND s.work_id <> s.id`;
-  await prisma.$executeRaw`
+  await db.$executeRaw`
     UPDATE library_item_versions l SET work_id = s.work_id
     FROM artifact_versions s WHERE l.added_by_id = ${userId} AND s.id = l.work_id AND s.work_id <> s.id`;
-  await prisma.$executeRaw`
+  await db.$executeRaw`
     UPDATE daily_publications p SET work_id = s.work_id
     FROM artifact_versions s WHERE p.user_id = ${userId} AND s.id = p.work_id AND s.work_id <> s.id`;
+  // What a credit waits on is named by the work too: the row that ties an old name to it may be deleted later
+  await db.$executeRaw`
+    UPDATE daily_publications p SET
+      personal_waits = ARRAY(SELECT COALESCE(s.work_id, w.id) FROM unnest(p.personal_waits) AS w(id) LEFT JOIN artifact_versions s ON s.id = w.id),
+      team_waits = ARRAY(SELECT COALESCE(s.work_id, w.id) FROM unnest(p.team_waits) AS w(id) LEFT JOIN artifact_versions s ON s.id = w.id)
+    WHERE p.user_id = ${userId} AND (cardinality(p.personal_waits) > 0 OR cardinality(p.team_waits) > 0)`;
 }
 
 /**
@@ -101,16 +107,9 @@ async function written(db: Prisma.TransactionClient, works: Set<string>): Promis
  * what it reads as a repeat of, both ways, so that neither earns again before that can be told.
  */
 export async function lineage(db: Prisma.TransactionClient, userId: string, ...starts: string[]): Promise<{ sure: string[]; all: string[] }> {
-  return related(db, userId, starts);
-}
-
-/** `lineage`, as it will be once `leaving` is gone: what needs one of its versions to be compared is no longer tied. */
-async function related(db: Prisma.TransactionClient, userId: string, starts: string[], leaving?: string): Promise<{ sure: string[]; all: string[] }> {
   const sure = new Set(starts);
   await written(db, sure);
-  const links = (await candidatesOf(db, userId))
-    .filter((row) => alike(row) && (leaving === undefined || (row.artifactId !== leaving && row.sourceArtifactId !== leaving)))
-    .map((row) => [row.id, row.sourceWorkId ?? row.sourceId]);
+  const links = (await candidatesOf(db, userId)).filter(alike).map((row) => [row.id, row.sourceWorkId ?? row.sourceId]);
   const all = new Set(sure);
   for (let size = 0; size < all.size; ) {
     size = all.size;
@@ -194,8 +193,8 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
  * What people can already see, or could, stays seen on every row holding the same work, so deleting one page does not make a
  * copy new.
  */
-async function keepSeen(userId: string): Promise<void> {
-  await prisma.$executeRaw`
+async function keepSeen(db: Prisma.TransactionClient, userId: string): Promise<void> {
+  await db.$executeRaw`
     UPDATE artifact_versions v SET shown_before = true
     FROM artifacts a
     WHERE a.id = v.artifact_id AND a.owner_id = ${userId} AND NOT v.shown_before AND COALESCE(v.work_id, v.id) IN (
@@ -207,12 +206,21 @@ async function keepSeen(userId: string): Promise<void> {
       SELECT work_id FROM library_item_versions WHERE added_by_id = ${userId} AND work_id IS NOT NULL)`;
 }
 
+/** A team Library revision names the page and version it was taken from. Rows that are still blank are left for later. */
+async function nameRevisions(db: Prisma.TransactionClient, userId: string, blank: string[]): Promise<void> {
+  await db.$executeRaw`
+    UPDATE library_item_versions l SET work_id = COALESCE(s.work_id, s.id)
+    FROM library_items i, artifact_versions s, artifacts a
+    WHERE l.work_id IS NULL AND i.id = l.item_id AND s.artifact_id = i.source_artifact_id AND s.number = l.source_version
+      AND a.id = s.artifact_id AND (a.owner_id = ${userId} OR l.added_by_id = ${userId})
+      AND NOT (s.id = ANY(${blank}::text[]))`;
+}
+
 /**
  * Gives the credit a publication was left waiting for, or settles that there is none, once it can be told whether the work had
  * been seen before. Each is looked at under the lock recordPublish takes and answered once: an answered one waits for nothing.
- * `leaving` is a page about to be deleted: what can only be told by comparing with it never can be, so it counts as seen.
  */
-async function settleCredit(userId: string, leaving?: string): Promise<void> {
+async function settleCredit(userId: string): Promise<void> {
   const waiting = await prisma.dailyPublication.findMany({
     where: { userId, OR: [{ personalWaits: { isEmpty: false } }, { teamWaits: { isEmpty: false } }] },
     orderBy: [{ succeededAt: 'asc' }, { requestId: 'asc' }],
@@ -224,29 +232,27 @@ async function settleCredit(userId: string, leaving?: string): Promise<void> {
       const row = await tx.dailyPublication.findUnique({ where: { userId_requestId: { userId, requestId } } });
       if (!row?.workId) return;
       const own = await lineage(tx, userId, row.workId);
-      const kept = leaving === undefined ? null : (await related(tx, userId, [row.workId], leaving)).all;
-      // true: it was new work. false: it had been seen. A list: still not told. null: nothing was waiting
-      const answer = async (waits: string[]): Promise<boolean | string[] | null> => {
+      // true: it was new work. false: it had been seen. null: nothing was waiting, or it still cannot be told
+      const answer = async (waits: string[]): Promise<boolean | null> => {
         if (!waits.length) return null;
         const theirs = (await lineage(tx, userId, ...waits)).sure;
         const among = (works: string[]) => theirs.some((work) => works.includes(work));
         if (among(own.sure)) return false;
-        if (!among(own.all)) return true;
-        // Kept with every identity it now has, so that it is still known when the row that ties them is deleted
-        return kept === null || among(kept) ? theirs : false;
+        return among(own.all) ? null : true;
       };
       const personal = await answer(row.personalWaits);
       const team = await answer(row.teamWaits);
+      if (personal === null && team === null) return;
       // A day is given once, also when it is given late
       const free = async (where: Prisma.DailyPublicationWhereInput) =>
         !(await tx.dailyPublication.findFirst({ where: { userId, localDate: row.localDate, ...where }, select: { userId: true } }));
       await tx.dailyPublication.update({
         where: { userId_requestId: { userId, requestId } },
         data: {
-          ...(personal === null ? {} : { personalWaits: Array.isArray(personal) ? personal : [] }),
-          ...(personal === true ? { personal: true, dayEarned: await free({ dayEarned: true }) } : {}),
-          ...(team === null ? {} : { teamWaits: Array.isArray(team) ? team : [] }),
-          ...(team === true ? { team: true, teamDayEarned: await free({ teamId: row.teamId, teamDayEarned: true }) } : {}),
+          ...(personal === null ? {} : { personalWaits: [] }),
+          ...(personal ? { personal: true, dayEarned: await free({ dayEarned: true }) } : {}),
+          ...(team === null ? {} : { teamWaits: [] }),
+          ...(team ? { team: true, teamDayEarned: await free({ teamId: row.teamId, teamDayEarned: true }) } : {}),
         },
       });
     });
@@ -254,59 +260,58 @@ async function settleCredit(userId: string, leaving?: string): Promise<void> {
 }
 
 /**
- * A publish, restore or copy is never refused because this bookkeeping could not be done. `leaving` names a page that is about
- * to be deleted: what could not be compared with it now never can be. A file that cannot be read is marked as below, but if the
- * database step itself fails this throws, so the page stays and the delete can be asked for again.
+ * The last look at a page that is going, inside the transaction that deletes it, so it happens only if the page really goes.
+ * A restore or a copy that could not be compared, along a chain that passes through this page, never can be after this: it is
+ * recorded as the work it reads as a repeat of, so whatever was seen of either counts for both, a team's Library included.
  */
-export async function reconcileWork(userId: string, files: Files, leaving?: string): Promise<void> {
+export async function closeComparisons(tx: Prisma.TransactionClient, userId: string, leaving: string): Promise<void> {
+  const open = async () => {
+    const rows = (await candidatesOf(tx, userId)).filter(alike);
+    const blank = new Map(rows.map((row) => [row.id, row]));
+    // How far up its chain of blank versions each one is, and whether the chain needs the page that is going. A restore of a
+    // restore of a copy: each step names an earlier version, so this ends
+    const chains = rows.map((row) => {
+      let steps = 0;
+      let needs = row.artifactId === leaving;
+      for (let at: Candidate | undefined = row; at; at = blank.get(at.sourceId)) {
+        steps += 1;
+        needs ||= at.sourceArtifactId === leaving;
+      }
+      return { row, steps, needs };
+    });
+    return { rows, closing: chains.filter((chain) => chain.needs).sort((a, b) => a.steps - b.steps).map((chain) => chain.row) };
+  };
+  if (!(await open()).closing.length) return;
+  // The lock recordPublish takes: a publication of the same person is recorded wholly before this or wholly after it
+  await tx.$queryRaw`
+    INSERT INTO daily_publishers(user_id,time_zone) VALUES (${userId},'UTC')
+    ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id
+    RETURNING user_id`;
+  const { rows, closing } = await open();
+  // What it came from first, so that the whole chain lands on one identity
+  for (const row of closing) {
+    await tx.$executeRaw`
+      UPDATE artifact_versions v SET work_id = COALESCE(s.work_id, s.id)
+      FROM artifact_versions s WHERE v.id = ${row.id} AND v.work_id IS NULL AND s.id = ${row.sourceId}`;
+  }
+  await follow(tx, userId);
+  await nameRevisions(tx, userId, rows.filter((row) => !closing.includes(row)).map((row) => row.id));
+  await keepSeen(tx, userId);
+}
+
+/**
+ * A publish, restore or copy is never refused because this bookkeeping could not be done. A delete asks with `required`: if
+ * the database step fails this throws, so the page stays and the delete can be asked for again.
+ */
+export async function reconcileWork(userId: string, files: Files, required = false): Promise<void> {
   try {
     const unsettled = await settleRestoresAndCopies(userId, files);
-    await follow(userId);
-    const blank = unsettled.map((row) => row.id);
-    // A team Library revision names the page and version it was taken from
-    await prisma.$executeRaw`
-      UPDATE library_item_versions l SET work_id = COALESCE(s.work_id, s.id)
-      FROM library_items i, artifact_versions s, artifacts a
-      WHERE l.work_id IS NULL AND i.id = l.item_id AND s.artifact_id = i.source_artifact_id AND s.number = l.source_version
-        AND a.id = s.artifact_id AND (a.owner_id = ${userId} OR l.added_by_id = ${userId})
-        AND NOT (s.id = ANY(${blank}::text[]))`;
-    await keepSeen(userId);
-    // The last look at a page that is going: along a chain that could not be read and passes through it, what was seen at one
-    // end counts as seen at the other
-    const blankById = new Map(unsettled.map((row) => [row.id, row]));
-    const last: { own: string; source: string }[] = [];
-    for (const row of unsettled) {
-      const back: string[] = [];
-      let through = row.artifactId === leaving;
-      // A restore of a restore of a copy: each step names an earlier version, so this ends
-      for (let at: Candidate | undefined = row; at; at = blankById.get(at.sourceId)) {
-        back.push(at.sourceId);
-        through ||= at.sourceArtifactId === leaving;
-      }
-      if (through) last.push(...back.map((source) => ({ own: row.id, source })));
-    }
-    if (last.length) {
-      const own = last.map((pair) => pair.own);
-      const source = last.map((pair) => pair.source);
-      // The later version was seen: so was what it came from
-      await prisma.$executeRaw`
-        UPDATE artifact_versions s SET shown_before = true
-        FROM unnest(${own}::text[], ${source}::text[]) AS pair(own_id, source_id), artifact_versions v, artifacts a
-        WHERE s.id = pair.source_id AND v.id = pair.own_id AND a.id = v.artifact_id AND (v.shown_before OR v.published_at IS NOT NULL
-          OR (a.open_scope = 'link' AND a.follows_latest AND a.published_version IS NULL))`;
-      // What it came from was seen: so is the later version, and what has named it as its work since
-      await prisma.$executeRaw`
-        UPDATE artifact_versions v SET shown_before = true
-        FROM unnest(${own}::text[], ${source}::text[]) AS pair(own_id, source_id), artifact_versions s, artifacts b
-        WHERE (v.id = pair.own_id OR v.work_id = pair.own_id) AND s.id = pair.source_id AND b.id = s.artifact_id
-          AND (s.shown_before OR s.published_at IS NOT NULL
-            OR (b.open_scope = 'link' AND b.follows_latest AND b.published_version IS NULL))`;
-      // A mark just put on the page that is going is carried to every other row holding that work before it goes
-      await keepSeen(userId);
-    }
-    await settleCredit(userId, leaving);
+    await follow(prisma, userId);
+    await nameRevisions(prisma, userId, unsettled.map((row) => row.id));
+    await keepSeen(prisma, userId);
+    await settleCredit(userId);
   } catch (error) {
     console.error('[DailyPublishing] Could not look at earlier versions:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error instanceof Error ? error.name : 'unknown');
-    if (leaving !== undefined) throw error;
+    if (required) throw error;
   }
 }

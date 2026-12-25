@@ -59,6 +59,8 @@ function withViewer({ person, timeZone }: Viewer, read: (tx: Prisma.TransactionC
   });
 }
 
+const SETTLE_WAIT_MS = 2000;
+
 /** Credit left waiting on a file that could not be read is also looked at when its owner opens their calendar. */
 async function settleWaiting({ person }: Viewer): Promise<void> {
   if (!person.signedIn || !person.identifier) return;
@@ -67,7 +69,11 @@ async function settleWaiting({ person }: Viewer): Promise<void> {
   if (matches.length !== 1) return;
   const userId = matches[0].id;
   const waiting = await prisma.dailyPublication.findFirst({ where: { userId, OR: [{ personalWaits: { isEmpty: false } }, { teamWaits: { isEmpty: false } }] }, select: { userId: true } });
-  if (waiting) await reconcileWork(userId, artifactFiles);
+  if (!waiting) return;
+  // The calendar does not wait long for slow storage: the look goes on by itself, and the next visit shows what it found
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([reconcileWork(userId, artifactFiles), new Promise<void>((resolve) => { timer = setTimeout(resolve, SETTLE_WAIT_MS); })]);
+  clearTimeout(timer);
 }
 
 export const me = artifactRoute('daily-publishing/me', 'game', who,
