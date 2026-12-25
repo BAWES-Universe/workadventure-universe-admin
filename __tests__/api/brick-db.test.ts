@@ -127,7 +127,7 @@ run('a Brick in a real database', () => {
   });
 
   it('deletes a room’s bots with the room, as today, and no Brick', async () => {
-    await deleteWithBotData({ roomId: closedRoomId }, () => prisma.room.delete({ where: { id: closedRoomId } }));
+    await deleteWithBotData({ roomId: closedRoomId }, (tx) => tx.room.delete({ where: { id: closedRoomId } }));
     expect(await prisma.bot.findUnique({ where: { id: closedRoomBotId } })).toBeNull();
     expect(await prisma.bot.findUnique({ where: { id: roomBotId } })).not.toBeNull();
     expect(await prisma.bot.findUnique({ where: { id: brickId } })).not.toBeNull();

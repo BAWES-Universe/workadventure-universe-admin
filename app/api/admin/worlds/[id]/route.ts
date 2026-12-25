@@ -333,7 +333,7 @@ export async function DELETE(
       );
     }
     
-    await deleteWithBotData({ room: { worldId: id } }, () => prisma.world.delete({ where: { id } }));
+    await deleteWithBotData({ worldId: id }, (tx) => tx.world.delete({ where: { id } }));
     
     return NextResponse.json({ success: true });
   } catch (error) {

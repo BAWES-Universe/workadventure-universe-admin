@@ -381,7 +381,7 @@ export async function DELETE(
     // version in it). Super admins and the admin token may delete any.
     const mustStillOwn = userId !== null && !isAdminToken && !isSuperAdminSession;
     try {
-      await deleteWithBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }));
+      await deleteWithBotData({ universeId: id }, (tx) => tx.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }));
     } catch (error) {
       if (mustStillOwn && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
         return NextResponse.json({ error: 'Forbidden' }, { status: 403 });

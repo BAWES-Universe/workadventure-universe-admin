@@ -637,30 +637,24 @@ describe('the bot server really forgets (it saves a person again whenever they t
   });
 });
 
+// Which bots go, and that none slips in or out meanwhile, is checked against a real database (bot-data-delete-db.test)
 describe('deleting a bot, room, world or universe', () => {
   const remove = jest.fn();
+  const botsLocked = (...ids: string[]) => (db.$queryRaw as unknown as jest.Mock).mockResolvedValue(ids.map((id) => ({ id })));
 
-  beforeEach(() => remove.mockReset().mockReturnValue('removed'));
+  beforeEach(() => remove.mockReset().mockResolvedValue('removed'));
 
   it('is just the delete, with nothing else touched, when there is no bot in it', async () => {
-    db.bot.findMany.mockResolvedValue([]);
-    expect(await deleteWithBotData({ roomId: 'r1' }, remove as never)).toBe('removed');
+    botsLocked();
+    expect(await deleteWithBotData({ roomId: 'r1' }, remove)).toBe('removed');
     expect(remove).toHaveBeenCalledTimes(1);
-    expect(db.$transaction).not.toHaveBeenCalled();
     expect(db.botsConversation.deleteMany).not.toHaveBeenCalled();
     expect(db.botsMemory.deleteMany).not.toHaveBeenCalled();
   });
 
-  it('looks at every bot that goes with it, hiding or not (#512)', async () => {
-    db.bot.findMany.mockResolvedValue([]);
-    await deleteWithBotData({ roomId: 'r1' }, remove as never);
-    expect(db.bot.findMany).toHaveBeenCalledWith({ where: { roomId: 'r1' }, select: { id: true } });
-  });
-
   it('removes what is kept by their ids in the same transaction as the delete', async () => {
-    db.bot.findMany.mockResolvedValue([{ id: 'bot-1' }, { id: 'bot-2' }]);
-    db.$transaction.mockImplementation(async (steps: unknown[]) => steps.map((_, index) => (index === 3 ? 'removed' : { count: 1 })));
-    expect(await deleteWithBotData({ room: { worldId: 'w1' } }, remove as never)).toBe('removed');
+    botsLocked('bot-1', 'bot-2');
+    expect(await deleteWithBotData({ worldId: 'w1' }, remove)).toBe('removed');
     const where = { where: { botId: { in: ['bot-1', 'bot-2'] } } };
     expect(db.botsConversation.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith(where);
@@ -668,15 +662,14 @@ describe('deleting a bot, room, world or universe', () => {
     expect(db.botMemoryItemForget.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMetric.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsTestResult.deleteMany).toHaveBeenCalledWith(where);
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(10);
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
   });
 
   it('takes nothing if the delete cannot happen', async () => {
-    db.bot.findMany.mockResolvedValue([{ id: 'bot-1' }]);
-    db.$transaction.mockRejectedValue(new Error('constraint'));
-    await expect(deleteWithBotData({ id: 'bot-1' }, remove as never)).rejects.toThrow('constraint');
-    // the data is deleted inside the transaction, so a rolled back delete rolls it back too
-    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    botsLocked('bot-1');
+    remove.mockRejectedValue(new Error('constraint'));
+    await expect(deleteWithBotData({ id: 'bot-1' }, remove)).rejects.toThrow('constraint');
+    expect(db.botsMemory.deleteMany).not.toHaveBeenCalled();
   });
 });
 

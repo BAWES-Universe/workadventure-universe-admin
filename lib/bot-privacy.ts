@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { fileIdsInRows, fileRowsWithCopy, listedFileIds } from '@/lib/brick-files';
 
 /**
  * Bot chat telemetry (#435, stored as hide-conversations). A universe can switch its bots' chat telemetry off: Orbit
@@ -102,17 +103,50 @@ export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(has
 /**
  * The stored files people sent these bots that nobody else still has, so they can leave the uploader with the bots:
  * sent in a direct message, named by nobody's list of what was shared in a nearby chat (game #1424), and in no row that
- * stays. A file sent in a nearby chat was seen by the others there, so it stays. For room bots only, whose files stayed
- * in storage before: deleting a Brick, or one file sent to it, asks for every copy (lib/brick-purge.ts, lib/brick-files.ts), and a copy
- * asked for waits while any bot's list still names it (pendingFileRemovals).
+ * stays. A stored file is known by the uploader's id, in its own column or at the end of a kept link, as the removal list
+ * reads it (pendingFileRemovals). A file sent in a nearby chat was seen by the others there, so it stays. For room bots
+ * only, whose files stayed in storage before: deleting a Brick, or one file sent to it, asks for every copy
+ * (lib/brick-purge.ts, lib/brick-files.ts), and a copy asked for waits while any bot's list still names it.
  */
 export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
   const ids = Prisma.join(botIds);
-  return Prisma.sql`FROM "bot_files" f
-    WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM "nearby_shared_items" n WHERE n."file_id" = f."bucket" || '/' || f."file_id")
-      AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id"
-        AND (o."bot_id" NOT IN (${ids}) OR o."chat_kind" <> 'dm'))`;
+  const stays = Prisma.sql`NOT ("bot_id" IN (${ids}) AND "chat_kind" = 'dm')`;
+  return Prisma.sql`FROM ${fileRowsWithCopy()} f
+    WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."file_id" IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM (${listedFileIds()} UNION ALL ${fileIdsInRows(stays)}) AS "named" WHERE "named"."id" = f."file_id")`;
+}
+
+/** What is deleted: one bot, or a room, world or universe with the bots in it. */
+export type DeletedWithBots = { id: string } | { roomId: string } | { worldId: string } | { universeId: string };
+
+/**
+ * Locks what is being deleted and says which bots go with it. These are the bots the delete really takes: until the
+ * transaction ends none of them can be moved away, and none can be moved in or added.
+ */
+async function lockBotsToDelete(tx: Prisma.TransactionClient, what: DeletedWithBots): Promise<string[]> {
+  const idsOf = (rows: { id: string }[]) => rows.map((row) => row.id);
+  if ('id' in what) return idsOf(await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "bots" WHERE "id" = ${what.id} FOR UPDATE`);
+
+  const rooms =
+    'roomId' in what
+      ? Prisma.sql`SELECT "id" FROM "rooms" WHERE "id" = ${what.roomId}`
+      : 'worldId' in what
+        ? Prisma.sql`SELECT "id" FROM "rooms" WHERE "world_id" = ${what.worldId}`
+        : Prisma.sql`SELECT r."id" FROM "rooms" r JOIN "worlds" w ON w."id" = r."world_id" WHERE w."universe_id" = ${what.universeId}`;
+  const botsInThem = Prisma.sql`SELECT "id" FROM "bots" WHERE "room_id" IN (${rooms}) FOR UPDATE`;
+  // The bots there now come first: a move holds its bot and then asks for the new room, so taking the rooms first would
+  // deadlock with a move from one of these rooms to another
+  await tx.$queryRaw(botsInThem);
+  // Then the rooms and what holds them, from the top, so nothing is moved or added into them
+  if ('universeId' in what) {
+    await tx.$queryRaw`SELECT 1 FROM "universes" WHERE "id" = ${what.universeId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT 1 FROM "worlds" WHERE "universe_id" = ${what.universeId} FOR UPDATE`;
+  } else if ('worldId' in what) {
+    await tx.$queryRaw`SELECT 1 FROM "worlds" WHERE "id" = ${what.worldId} FOR UPDATE`;
+  }
+  await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "rooms" WHERE "id" IN (${rooms}) FOR UPDATE`);
+  // Read again: now also with a bot that was moved in while the locks were being taken
+  return idsOf(await tx.$queryRaw<{ id: string }[]>(botsInThem));
 }
 
 /**
@@ -122,7 +156,7 @@ export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
  * so the files people sent it that nobody else still has (see filesOnlyTheseBotsHold) are first written to the list the bot
  * server takes out of the uploader from. All of it goes in the same transaction as the delete.
  *
- * `botsWhere` picks the bots that go with it, `remove` is the delete itself.
+ * `what` says what is deleted, `remove` is the delete itself, run in that transaction.
  *
  * Nothing in Orbit deletes an account today. When something does, it goes through here too: the database takes the
  * account's universes (with their room bots) and its Bricks (game #1992, `{ ownerId }`) with it, and their chats
@@ -130,28 +164,30 @@ export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
  * It must also call forgetReportWordsOf (lib/brick-reports.ts) with the account's User.uuid (the game's id for the person, never User.id):
  * the words that person sent with notes to the Universe team.
  */
-export async function deleteWithBotData<T>(botsWhere: Prisma.BotWhereInput, remove: () => Prisma.PrismaPromise<T>): Promise<T> {
-  const bots = await prisma.bot.findMany({ where: botsWhere, select: { id: true } });
-  if (bots.length === 0) return remove();
-  const ids = bots.map((bot) => bot.id);
-  const botIdIn = { botId: { in: ids } };
-  const results = await prisma.$transaction([
-    prisma.$executeRaw(BOT_FILES_DELETE_LOCK),
-    // Then the bots: this waits for any save that holds a bot's row (botStands), so what that save wrote is there to delete
-    prisma.$queryRaw`SELECT 1 FROM "bots" WHERE "id" IN (${Prisma.join(ids)}) FOR UPDATE`,
-    prisma.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
-      SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" ${filesOnlyTheseBotsHold(ids)}
-      ORDER BY f."bucket", f."file_id"
-      ON CONFLICT DO NOTHING`,
-    remove(),
-    prisma.botsConversation.deleteMany({ where: botIdIn }),
-    prisma.botsMemory.deleteMany({ where: botIdIn }),
-    prisma.botMemoryForget.deleteMany({ where: botIdIn }),
-    prisma.botMemoryItemForget.deleteMany({ where: botIdIn }),
-    prisma.botsMetric.deleteMany({ where: botIdIn }),
-    prisma.botsTestResult.deleteMany({ where: botIdIn }),
-  ]);
-  return results[3] as T;
+export async function deleteWithBotData<T>(what: DeletedWithBots, remove: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(BOT_FILES_DELETE_LOCK);
+      // The bots' rows are locked: this also waits for any save that holds one (botStands), so what that save wrote is there to delete
+      const ids = await lockBotsToDelete(tx, what);
+      if (ids.length === 0) return remove(tx);
+      await tx.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
+        SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" ${filesOnlyTheseBotsHold(ids)}
+        ORDER BY f."bucket", f."file_id"
+        ON CONFLICT DO NOTHING`;
+      const removed = await remove(tx);
+      const botIdIn = { botId: { in: ids } };
+      await tx.botsConversation.deleteMany({ where: botIdIn });
+      await tx.botsMemory.deleteMany({ where: botIdIn });
+      await tx.botMemoryForget.deleteMany({ where: botIdIn });
+      await tx.botMemoryItemForget.deleteMany({ where: botIdIn });
+      await tx.botsMetric.deleteMany({ where: botIdIn });
+      await tx.botsTestResult.deleteMany({ where: botIdIn });
+      return removed;
+    },
+    // A large universe has many rows to go, and a save that holds a bot's row is waited for
+    { timeout: 120_000, maxWait: 10_000 },
+  );
 }
 
 /** What a hidden bot may still tell a human: how many people it remembers and when that last changed. No text, no names. */

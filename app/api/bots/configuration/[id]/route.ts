@@ -301,7 +301,7 @@ export async function DELETE(
     }
 
     // Delete bot
-    await deleteWithBotData({ id: botId }, () => prisma.bot.delete({ where: { id: botId } }));
+    await deleteWithBotData({ id: botId }, (tx) => tx.bot.delete({ where: { id: botId } }));
 
     // Its tools' sign-in cards on Orbit home go with it (game #1819)
     await syncToolSignInNotices(botId);
