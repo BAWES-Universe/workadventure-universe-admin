@@ -1099,8 +1099,7 @@ model Bot {
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
   // Brick schools: whether this Brick asks before taking a lesson ('ask', the start) or takes lessons by itself ('itself')
-  lessonsBy           String   @default("ask") @map("lessons_by") @db.VarChar(8)
-  brickLessons        BrickLesson[]
+  brickSkills         BrickSkill[]
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
   madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
@@ -3790,6 +3789,8 @@ model BrickComputer {
   id            String    @id @default(uuid())
   botId         String    @unique @map("bot_id")
   enabled       Boolean   @default(true)
+  // Whether any skill was ever written onto the machine, so it is kept up to date there
+  skillsOnComputer Boolean @default(false) @map("skills_on_computer")
   // none (not made yet), waking, resting, working, cold (resting a long while), broken, restoring, stopped (stopped by us)
   machine       String    @default("none") @db.VarChar(10)
   // Which provider holds the machine: "fake" (the pretend one, for tests and the dev server) or "real" (Agent37, on wherever the Agent37 key is set)
@@ -5447,23 +5448,27 @@ model DiscoverCase {
 
 // A free lesson of one Brick (approved item 43): offered, being tested, kept or not. The test's questions and marker are in
 // lib/brick-lessons/catalogue.ts; `results` holds what was answered to them, before and after.
-model BrickLesson {
+model BrickSkill {
+  id           String    @id @default(uuid())
   botId        String    @map("bot_id")
-  lessonId     String    @map("lesson_id") @db.VarChar(40)
-  status       String    @db.VarChar(12)
-  before       Int?
-  after        Int?
-  results      Json      @default("[]")
-  attempts     Int       @default(0)
-  askedBy      String?   @map("asked_by") @db.VarChar(8)
+  name         String    @db.VarChar(64)
+  title        String    @db.VarChar(80)
+  description  String    @db.VarChar(1024)
+  source       String    @db.VarChar(8)
+  origin       String?   @db.VarChar(300)
+  files        Json      @default("[]")
+  programs     Int       @default(0)
+  status       String    @db.VarChar(8)
+  on           Boolean   @default(true) @map("is_on")
+  reason       String?   @db.VarChar(300)
   lease        String?   @db.VarChar(36)
   claimedUntil DateTime? @map("claimed_until")
-  toldAt       DateTime? @map("told_at")
+  attempts     Int       @default(0)
   createdAt    DateTime  @default(now()) @map("created_at")
   updatedAt    DateTime  @updatedAt @map("updated_at")
   bot          Bot       @relation(fields: [botId], references: [id], onDelete: Cascade)
 
-  @@id([botId, lessonId])
+  @@index([botId, status])
   @@index([status, claimedUntil])
-  @@map("brick_lessons")
+  @@map("brick_skills")
 }

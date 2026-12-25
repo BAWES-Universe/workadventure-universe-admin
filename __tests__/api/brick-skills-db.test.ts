@@ -1,0 +1,190 @@
+/**
+ * A Brick's skills against a real database: one from a file is added only after the check, on its owner's own AI; a harmful one never;
+ * one taught in chat or taken from Universe is added at once; what is off is not told to the Brick or put on its computer.
+ * Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database.
+ */
+import { randomUUID } from 'node:crypto';
+import { prisma } from '@/lib/db';
+import { createBrick } from '@/lib/brick-create';
+import {
+  addSkill,
+  addUniverseSkill,
+  cancelDraft,
+  claimCheck,
+  enabledSkills,
+  lookAt,
+  nameFor,
+  putBackCheck,
+  readSkillFile,
+  removeSkill,
+  setSkillOn,
+  skillOf,
+  skillsOf,
+  takeVerdict,
+  teachSkill,
+} from '@/lib/brick-skills';
+import { skillMd } from '@/lib/brick-skills/format';
+import { skillsOnMachine } from '@/lib/brick-skills/computer';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const tag = randomUUID().slice(0, 8);
+const ownerUuid = `skill-owner-${tag}`;
+const ownKey = `key-skill-${tag}`;
+let ownerId = '';
+let brick = '';
+
+const pdf = { files: [{ path: 'SKILL.md', text: skillMd('pdf', 'Fill in PDF forms.', '# PDF forms\n\nFill it.') }] };
+const later = (minutes: number) => new Date(Date.now() + minutes * 60_000);
+
+async function look(from: Parameters<typeof lookAt>[1] = pdf): Promise<string> {
+  const looked = await lookAt(brick, from);
+  if (!looked.ok) throw new Error(looked.problem);
+  return looked.value.id;
+}
+
+async function claim() {
+  const check = await claimCheck();
+  if (!check) throw new Error('nothing to check');
+  return check;
+}
+
+run('a Brick’s skills', () => {
+  beforeAll(async () => {
+    ownerId = (await prisma.user.create({ data: { uuid: ownerUuid, email: `${ownerUuid}@example.test`, name: ownerUuid } })).id;
+    brick = (await createBrick({ ownerId, name: 'Moss' })).id;
+    await prisma.botsAiProvider.create({ data: { providerId: ownKey, name: 'My key', type: 'openai', enabled: true, ownerId, model: 'model-a', settings: { kind: 'openai' } } });
+    await prisma.bot.update({ where: { id: brick }, data: { aiProviderRef: ownKey } });
+  });
+  afterAll(async () => {
+    await prisma.user.deleteMany({ where: { id: ownerId } });
+    await prisma.botsAiProvider.deleteMany({ where: { providerId: ownKey } });
+    await prisma.$disconnect();
+  });
+  beforeEach(async () => {
+    await prisma.brickSkill.deleteMany({ where: { botId: brick } });
+  });
+
+  it('adds one from a file only after the check passed, and hands the check to one server', async () => {
+    const id = await look();
+    expect(await skillOf(brick, id)).toMatchObject({ status: 'checking', source: 'file', title: 'PDF forms', programs: 0, files: [{ path: 'SKILL.md' }] });
+    expect(await addSkill(brick, id)).toBe('not_checked');
+    expect((await skillsOf(brick)).skills).toEqual([]);
+
+    const check = await claim();
+    expect(check).toMatchObject({ id, botId: brick, userId: ownerUuid, title: 'PDF forms' });
+    expect(await claimCheck()).toBeNull();
+    expect(await takeVerdict(id, randomUUID(), true, '')).toBe(false);
+    expect(await takeVerdict(id, check.lease, true, '')).toBe(true);
+    expect(await skillOf(brick, id)).toMatchObject({ status: 'checked' });
+    expect((await enabledSkills([brick])).get(brick)).toBeUndefined();
+
+    expect(await addSkill(brick, id)).toBe('added');
+    expect((await skillsOf(brick)).skills).toMatchObject([{ id, title: 'PDF forms', on: true, source: 'file' }]);
+    expect((await enabledSkills([brick])).get(brick)).toEqual([{ name: 'pdf', title: 'PDF forms', description: 'Fill in PDF forms.', third: true }]);
+    expect(await readSkillFile(brick, 'pdf')).toMatchObject({ files: ['SKILL.md'] });
+    expect(await readSkillFile(brick, 'pdf', 'other.md')).toBeNull();
+  });
+
+  it('never adds a harmful one, and drops its files', async () => {
+    const id = await look();
+    const check = await claim();
+    await takeVerdict(id, check.lease, false, 'It tells the Brick to send your files away.');
+    expect(await skillOf(brick, id)).toMatchObject({ status: 'refused', reason: 'It tells the Brick to send your files away.', files: [] });
+    expect(await addSkill(brick, id)).toBe('not_checked');
+  });
+
+  it('keeps one draft at a time, lets it be cancelled, and refuses a bad link at once', async () => {
+    const first = await look();
+    const second = await look();
+    expect(await skillOf(brick, first)).toBeNull();
+    await cancelDraft(brick, second);
+    expect(await claimCheck()).toBeNull();
+    expect(await lookAt(brick, { link: 'https://example.com/x/y' })).toEqual({ ok: false, problem: 'bad_link' });
+  });
+
+  it('waits for an AI that is not there, and gives up after the usual tries', async () => {
+    await prisma.bot.update({ where: { id: brick }, data: { aiProviderRef: null } });
+    try {
+      const id = await look();
+      expect(await skillOf(brick, id)).toMatchObject({ status: 'checking', waiting: 'ai' });
+      for (let tries = 1; tries <= 3; tries += 1) expect(await claimCheck(later(tries * 2))).toBeNull();
+      expect(await claimCheck(later(20))).toBeNull();
+      expect(await skillOf(brick, id)).toMatchObject({ status: 'refused', reason: 'check_failed' });
+    } finally {
+      await prisma.bot.update({ where: { id: brick }, data: { aiProviderRef: ownKey } });
+    }
+  });
+
+  it('tries a check that broke again, and does not count one that only waited', async () => {
+    const id = await look();
+    const one = await claim();
+    await putBackCheck(id, one.lease, true);
+    const two = await claim();
+    await putBackCheck(id, two.lease, false);
+    expect(await claimCheck()).toBeNull();
+    expect(await claimCheck(later(2))).toMatchObject({ id });
+    expect((await prisma.brickSkill.findUniqueOrThrow({ where: { id } })).attempts).toBe(2);
+  });
+
+  it('saves a taught one as shown and takes a Universe one at once; a same name takes its place', async () => {
+    expect(await teachSkill(brick, 'Check supplier invoices', 'Add up the lines. List anything odd.')).toBe('added');
+    expect(await teachSkill(brick, 'Check supplier invoices', 'Add up the lines again.')).toBe('added');
+    expect(await addUniverseSkill(brick, 'make-a-clear-table', 'ar')).toBe('added');
+    expect(await addUniverseSkill(brick, 'nope')).toBe('unknown');
+    const { skills, universe } = await skillsOf(brick);
+    expect(skills.map((skill) => [skill.title, skill.source])).toEqual([
+      ['إعداد جدول واضح', 'universe'],
+      ['Check supplier invoices', 'taught'],
+    ]);
+    expect(universe.find((skill) => skill.name === 'make-a-clear-table')?.added).toBe(true);
+    expect((await readSkillFile(brick, 'check-supplier-invoices'))?.text).toContain('Add up the lines again.');
+    // Neither is someone else's writing
+    expect((await enabledSkills([brick])).get(brick)?.map((skill) => skill.third)).toEqual([undefined, undefined]);
+    expect(nameFor('فحص الفواتير')).toMatch(/^skill-[a-z0-9]+$/);
+    expect(nameFor('فحص الفواتير')).toBe(nameFor('فحص الفواتير'));
+  });
+
+  it('tells the Brick nothing of one that is off or removed', async () => {
+    await teachSkill(brick, 'Write our posts', 'Short and warm.');
+    const [{ id }] = (await skillsOf(brick)).skills;
+    expect(await setSkillOn(brick, id, false)).toBe(true);
+    expect((await enabledSkills([brick])).get(brick)).toBeUndefined();
+    expect(await readSkillFile(brick, 'write-our-posts')).toBeNull();
+    expect(await setSkillOn('someone-elses', id, true)).toBe(false);
+    expect(await removeSkill(brick, id)).toBe(true);
+    expect((await skillsOf(brick)).skills).toEqual([]);
+  });
+
+  it('puts what is on onto the computer once, and takes off what no longer is', async () => {
+    await prisma.brickComputer.upsert({ where: { botId: brick }, create: { botId: brick }, update: { skillsOnComputer: false } });
+    const machine = new Map<string, string>();
+    const commands: string[] = [];
+    const provider = {
+      exec: async (_ref: string, command: string) => {
+        commands.push(command);
+        const hash = /printf %s '([a-f0-9]{64})' > '\.universe\/skills\/([^/]+)\//.exec(command);
+        if (hash) machine.set(hash[2], hash[1]);
+        if (command.includes('for d in')) return { exitCode: 0, stdout: [...machine].map(([name, mark]) => `${name} ${mark}\n`).join(''), stderr: '' };
+        for (const removed of command.matchAll(/rm -rf -- '\.universe\/skills\/([^'/]+)'$/gm)) if (!command.includes('mkdir')) machine.delete(removed[1]);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+    };
+    expect(await skillsOnMachine(brick, provider, 'm1')).toBe('');
+    expect(commands).toEqual([]);
+
+    await teachSkill(brick, 'Write our posts', 'Short and warm.');
+    const note = await skillsOnMachine(brick, provider, 'm1');
+    expect(note).toContain('~/.universe/skills/write-our-posts/SKILL.md');
+    expect([...machine.keys()]).toEqual(['write-our-posts']);
+    commands.length = 0;
+    await skillsOnMachine(brick, provider, 'm1');
+    expect(commands).toHaveLength(1);
+
+    await removeSkill(brick, (await skillsOf(brick)).skills[0].id);
+    expect(await skillsOnMachine(brick, provider, 'm1')).toBe('');
+    expect([...machine.keys()]).toEqual([]);
+    // A machine that does not answer holds nothing up
+    await teachSkill(brick, 'Write our posts', 'Short and warm.');
+    expect(await skillsOnMachine(brick, { exec: async () => Promise.reject(new Error('asleep')) }, 'm1')).toBe('');
+  });
+});

@@ -158,7 +158,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
 }
 
 /**
- * Whether the AI and model the Brick is set to answer its owner now, for a test that is the owner's own (a lesson's). The bot server names
+ * Whether the AI and model the Brick is set to answer its owner now, for work that is the owner's own (a skill's check). The bot server names
  * the owner when it asks for it (`asker`), so where the Brick walks or lives changes nothing: the lend of a key is about other people.
  * `waits`: not now (the key is down, say) and it can come back; a Down key is checked again here, as for a reply. `gone`: waiting mends
  * nothing (Orbit answers 400 or 404: no AI, a server provider switched off or removed).

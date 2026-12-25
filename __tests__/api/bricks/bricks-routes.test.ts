@@ -30,7 +30,7 @@ jest.mock('@/lib/db', () => ({
     bot: { findUnique: jest.fn(), update: jest.fn() },
     user: { findUnique: jest.fn(), findFirst: jest.fn(), create: jest.fn() },
     userPreference: { findUnique: jest.fn() },
-    brickLesson: { findMany: jest.fn(async () => []) },
+    brickSkill: { findMany: jest.fn(async () => []) },
     $queryRaw: jest.fn(),
     $transaction: jest.fn(),
   },

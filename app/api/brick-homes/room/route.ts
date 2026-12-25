@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { homedBricksForRoom } from '@/lib/brick-home';
 import { transformHomedBrickToServerFormat } from '@/lib/bot-config-helpers';
-import { keptLessons } from '@/lib/brick-lessons';
+import { enabledSkills } from '@/lib/brick-skills';
 
 export const runtime = 'nodejs';
 
@@ -28,9 +28,9 @@ export async function POST(request: NextRequest) {
     const homes = await homedBricksForRoom(roomUrl);
     const defaults = homes.length > 0 ? await prisma.defaultBrick.findMany({ where: { botId: { in: homes.map((home) => home.bot.id) } }, select: { botId: true } }) : [];
     const defaultIds = new Set(defaults.map((row) => row.botId));
-    const lessons = await keptLessons(homes.map((home) => home.bot.id));
+    const skills = await enabledSkills(homes.map((home) => home.bot.id));
     return NextResponse.json(
-      homes.map((home) => transformHomedBrickToServerFormat(home.bot, defaultIds.has(home.bot.id), { roomUrl, behaviorType: home.behaviorType, behaviorConfig: home.behaviorConfig }, home.placedBy, lessons.get(home.bot.id))),
+      homes.map((home) => transformHomedBrickToServerFormat(home.bot, defaultIds.has(home.bot.id), { roomUrl, behaviorType: home.behaviorType, behaviorConfig: home.behaviorConfig }, home.placedBy, skills.get(home.bot.id))),
     );
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') {
