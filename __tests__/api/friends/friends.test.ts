@@ -250,6 +250,18 @@ describe('/api/friends', () => {
       expect((await friendsOf('b')).outgoing).toEqual([]);
     });
 
+    it('makes friends when both had asked while blocked, once both lifted their blocks', async () => {
+      await action('a', 'b', 'block_requests');
+      await action('b', 'a', 'block_requests');
+      await action('a', 'b', 'request');
+      await action('b', 'a', 'request');
+      await action('a', 'b', 'unblock_requests');
+      await action('b', 'a', 'unblock_requests');
+      expect(db.held).toHaveLength(2);
+      expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'friends' });
+      expect(db.held).toEqual([]);
+    });
+
     it('an everyday block leaves a friendship as it is, and is listed for whoever made it', async () => {
       await action('a', 'b', 'request');
       await action('b', 'a', 'accept');

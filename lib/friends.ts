@@ -474,8 +474,7 @@ async function runAction(db: Db, me: Account, target: Account, action: FriendAct
     case 'request': {
       if (current === 'friends') return current;
       if (current === 'blocked_by_me') throw new FriendsError('blocked', 403);
-      // Answers as a waiting request does
-      if (current === 'request_sent' || (await heldRequest(me.id, target.id, db))) return 'request_sent';
+      if (current === 'request_sent') return current;
       if (current === 'request_received') return accept(db, me, target, notices);
 
       const blocked =
@@ -487,11 +486,14 @@ async function runAction(db: Db, me: Account, target: Account, action: FriendAct
           await db.friendship.create({
             data: { ...pair, status: 'accepted', requestedById: target.id, acceptedAt: new Date() },
           });
-          await db.heldFriendRequest.deleteMany({ where: { fromId: target.id, toId: me.id } });
+          // Yours too, where you had both asked while blocked
+          await db.heldFriendRequest.deleteMany({ where: { OR: [{ fromId: target.id, toId: me.id }, { fromId: me.id, toId: target.id }] } });
           notices.push(() => notifyFriendAccepted(target, me));
           return 'friends';
         }
       }
+      // Your own held request answers as a waiting one does
+      if (await heldRequest(me.id, target.id, db)) return 'request_sent';
 
       // A blocked sender meets the same rules as anyone, so no answer gives the block away
       const settings = (await loadPeopleSettingsFor([target.id], db)).get(target.id)!;
