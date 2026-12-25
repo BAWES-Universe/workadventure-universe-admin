@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { deleteWithBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
@@ -586,31 +587,45 @@ export async function DELETE(
     }
     
     // If using session auth (not admin token), check permissions
-    if (userId && !isAdminToken && !isSuperAdminSession) {
+    const mustStillMay = userId && !isAdminToken && !isSuperAdminSession ? userId : null;
+    const refused = () => NextResponse.json(
+      { error: 'You can only delete rooms in worlds where you are an editor/admin or own the universe' },
+      { status: 403 }
+    );
+    if (mustStillMay) {
       // Check if user owns the universe or has editor/admin tags in the world
-      const isUniverseOwner = room.world.universe.ownerId === userId;
+      const isUniverseOwner = room.world.universe.ownerId === mustStillMay;
       const hasEditPermission = await prisma.worldMember.findFirst({
         where: {
           worldId: room.worldId,
-          userId: userId,
+          userId: mustStillMay,
           tags: {
             hasSome: ['admin', 'editor'],
           },
         },
       });
       
-      if (!isUniverseOwner && !hasEditPermission) {
-        return NextResponse.json(
-          { error: 'You can only delete rooms in worlds where you are an editor/admin or own the universe' },
-          { status: 403 }
-        );
-      }
+      if (!isUniverseOwner && !hasEditPermission) return refused();
     }
     
-    // The row as deleted: a rename during this request must not move the file another room now has at the old address.
-    const deleted = await deleteWithBotData({ roomId: id }, (tx) => tx.room.delete({
-      where: { id }, include: { world: { select: { slug: true, universe: { select: { slug: true } } } } },
+    // The delete asks again in its own statement: the role or the universe may have changed hands since the check above
+    const where: Prisma.RoomWhereUniqueInput = mustStillMay
+      ? { id, world: { OR: [
+          { universe: { ownerId: mustStillMay } },
+          { members: { some: { userId: mustStillMay, tags: { hasSome: ['admin', 'editor'] } } } },
+        ] } }
+      : { id };
+    const removeRoom = () => deleteWithBotData({ roomId: id }, (tx) => tx.room.delete({
+      where, include: { world: { select: { slug: true, universe: { select: { slug: true } } } } },
     }));
+    let deleted: Awaited<ReturnType<typeof removeRoom>>;
+    try {
+      deleted = await removeRoom();
+    } catch (error) {
+      if (mustStillMay && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') return refused();
+      throw error;
+    }
+    // The row as deleted: a rename during this request must not move the file another room now has at the old address.
     // Only after the room is gone: a delete that failed must leave its map where it is.
     await retireRoomWams(prisma, deleted.world.universe.slug, deleted.world.slug, deleted);
     

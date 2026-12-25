@@ -11,6 +11,7 @@ import { NextRequest } from 'next/server';
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 
+import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { BOT_FILES_DELETE_LOCK, deleteWithBotData, FORGET_BATCH, forgetNotice, takeForgets } from '@/lib/bot-privacy';
 import { createBrick } from '@/lib/brick-create';
@@ -25,6 +26,13 @@ import { POST as saveTestResult } from '@/app/api/bots/test/results/route';
 import { POST as reportDropped } from '@/app/api/bots/memory/[id]/forgotten/route';
 import { DELETE as cleanUp } from '@/app/api/bots/memory/cleanup/route';
 import { GET as preview } from '@/app/api/bots/memory/cleanup/preview/route';
+import { DELETE as deleteBotRoute } from '@/app/api/bots/[id]/route';
+import { DELETE as deleteConfigurationRoute } from '@/app/api/bots/configuration/[id]/route';
+import { DELETE as deleteRoomRoute } from '@/app/api/admin/rooms/[id]/route';
+import { DELETE as deleteWorldRoute } from '@/app/api/admin/worlds/[id]/route';
+
+// Nobody is signed in unless a test says who
+jest.mock('@/lib/auth-session', () => ({ ...jest.requireActual('@/lib/auth-session'), getSessionUser: jest.fn(async () => null) }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -327,6 +335,79 @@ run('bot data goes for good (real database)', () => {
     await Promise.all([moving, deleting]);
 
     expect(await rowsOf(botId)).toEqual(NOTHING);
+  });
+
+  describe('for someone whose right to delete ends while the delete waits', () => {
+    let managerId = '';
+    const gone = () => (getSessionUser as jest.Mock).mockResolvedValue(null);
+
+    beforeAll(async () => {
+      managerId = (await prisma.user.create({ data: { uuid: `man-${tag}`, email: `man-${tag}@example.test`, name: 'Manager' } })).id;
+    });
+    afterAll(async () => {
+      await prisma.user.deleteMany({ where: { id: managerId } });
+    });
+    afterEach(gone);
+
+    const signIn = (id: string) => (getSessionUser as jest.Mock).mockResolvedValue({ id, email: `man-${tag}@example.test`, isSuperAdmin: false });
+    const asManager = async () => {
+      await prisma.worldMember.create({ data: { worldId, userId: managerId, tags: ['admin'] } });
+      signIn(managerId);
+    };
+    const revoke = () => prisma.worldMember.deleteMany({ where: { worldId, userId: managerId } });
+
+    const routes = {
+      bot: (botId: string) => deleteBotRoute(request('session', `/api/bots/${botId}`, 'DELETE'), params(botId)),
+      configuration: (botId: string) => deleteConfigurationRoute(request('session', `/api/bots/configuration/${botId}`, 'DELETE'), params(botId)),
+      room: () => deleteRoomRoute(request('session', `/api/admin/rooms/${roomId}`, 'DELETE'), params(roomId)),
+    };
+
+    async function refused(botId: string, deleting: () => Promise<Response>, meanwhile: () => Promise<unknown>) {
+      await everythingFor(botId);
+      const only = `only-${randomUUID()}`;
+      await file(botId, only);
+      let answer!: Response;
+
+      await whileDeleteWaits(async () => (answer = await deleting()), meanwhile);
+
+      expect(answer.status).toBe(403);
+      expect(await prisma.bot.count({ where: { id: botId } })).toBe(1);
+      expect(await rowsOf(botId)).toEqual([1, 1, 1, 1, 1, 1]);
+      expect(await queuedFor([botId])).toEqual([]);
+    }
+
+    it.each(['bot', 'configuration', 'room'] as const)('deletes nothing through the %s delete once the role is taken away', async (what) => {
+      const botId = await newBot();
+      await asManager();
+      await refused(botId, () => routes[what](botId), revoke);
+    });
+
+    it.each(['bot', 'configuration'] as const)('deletes nothing through the %s delete once the bot was moved to a world they do not manage', async (what) => {
+      const elsewhere = (await prisma.world.create({ data: { universeId, slug: 'other', name: 'Other' } })).id;
+      const there = await newRoom('there', elsewhere);
+      const botId = await newBot();
+      await asManager();
+      await refused(botId, () => routes[what](botId), () => move(botId, there));
+    });
+
+    it('deletes nothing through the world delete once the universe has another owner', async () => {
+      const botId = await newBot();
+      signIn(ownerId);
+      await refused(
+        botId,
+        () => deleteWorldRoute(request('session', `/api/admin/worlds/${worldId}`, 'DELETE'), params(worldId)),
+        () => prisma.universe.update({ where: { id: universeId }, data: { ownerId: managerId } }),
+      );
+    });
+
+    it('still deletes for someone whose role stays', async () => {
+      const botId = await newBot();
+      await everythingFor(botId);
+      await asManager();
+
+      expect((await routes.bot(botId)).status).toBe(204);
+      expect(await rowsOf(botId)).toEqual(NOTHING);
+    });
   });
 
   it('keeps everything when the delete fails', async () => {
