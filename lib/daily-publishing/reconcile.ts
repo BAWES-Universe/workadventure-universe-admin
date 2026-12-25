@@ -9,9 +9,35 @@ import { prisma } from '@/lib/db';
  */
 
 interface Files {
-  get(key: string): Promise<string>;
+  get(key: string, signal?: AbortSignal): Promise<string>;
   /** What tells one file's bytes from another's without reading them; a copy keeps it. */
-  etag(key: string): Promise<string>;
+  etag(key: string, signal?: AbortSignal): Promise<string>;
+}
+
+/** How long one file, and all the files of one look, are waited for before the rest is left for later. */
+export const readLimits = { oneMs: 5_000, allMs: 15_000 };
+
+/** The same files, none waited for longer than that: an action never hangs on storage that stopped answering. */
+function bounded(files: Files): Files {
+  const until = Date.now() + readLimits.allMs;
+  const within = async <T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    const left = Math.min(readLimits.oneMs, until - Date.now());
+    if (left <= 0) throw new Error('out of time');
+    const stop = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        stop.abort();
+        reject(new Error('out of time'));
+      }, left);
+    });
+    try {
+      return await Promise.race([read(stop.signal), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  return { get: (key) => within((signal) => files.get(key, signal)), etag: (key) => within((signal) => files.etag(key, signal)) };
 }
 
 interface Candidate {
@@ -184,11 +210,6 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
     }
     for (const row of batch) {
       let same = alike(row);
-      // What it may be a repeat of is not settled: its identity is not known either
-      if (same && unsettled.has(row.sourceId)) {
-        unsettled.set(row.id, row);
-        continue;
-      }
       if (same) {
         const [own, from] = await Promise.all([read.get(row.fileKey)!, read.get(row.sourceFileKey)!]);
         if (own === null || from === null) {
@@ -204,6 +225,11 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
           continue;
         }
         same = media;
+      }
+      // It does repeat something that is itself not settled: its identity is not known either
+      if (same && unsettled.has(row.sourceId)) {
+        unsettled.set(row.id, row);
+        continue;
       }
       const source = same ? await prisma.artifactVersion.findUnique({ where: { id: row.sourceId }, select: { workId: true } }) : null;
       await prisma.artifactVersion.updateMany({ where: { id: row.id, workId: null }, data: { workId: same ? (source?.workId ?? row.sourceId) : row.id } });
@@ -317,7 +343,7 @@ async function closeComparisons(tx: Prisma.TransactionClient, userId: string, le
  */
 export async function reconcileWork(userId: string, files: Files, leaving?: string): Promise<void> {
   try {
-    const unsettled = await settleRestoresAndCopies(userId, files);
+    const unsettled = await settleRestoresAndCopies(userId, bounded(files));
     await follow(prisma, userId);
     await nameRevisions(prisma, userId, unsettled.map((row) => row.id));
     await keepSeen(prisma, userId);

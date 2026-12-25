@@ -5,7 +5,7 @@ import { me } from '@/lib/daily-publishing/http';
 import { prisma } from '@/lib/db';
 import { deleteArtifact, publishArtifact, setSharing } from '@/lib/artifact-service';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
-import { reconcileWork } from '@/lib/daily-publishing/reconcile';
+import { readLimits, reconcileWork } from '@/lib/daily-publishing/reconcile';
 import { recordPublish, wasShown } from '@/lib/daily-publishing/record';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -239,7 +239,7 @@ run('the work identity of versions made before it was kept', () => {
 
     await lastLook(owner, failing, source.id);
 
-    expect(get).toHaveBeenCalledWith(`t/${source.id}/1`);
+    expect(get).toHaveBeenCalledWith(`t/${source.id}/1`, expect.anything());
     expect(await works(other.rows)).toEqual([source.rows[0]]);
     expect(await shown(other.rows)).toEqual([true]);
   });
@@ -471,6 +471,43 @@ run('the work identity of versions made before it was kept', () => {
     await remove(owner, copy.id, down());
 
     expect((await wasShown(prisma, owner, source.id, 1)).shown).toBe(true);
+  });
+
+  it('leaves a file that never answers for later, and holds nothing up', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
+    const before = { ...readLimits };
+    Object.assign(readLimits, { oneMs: 50, allMs: 80 });
+    let stopped = 0;
+    const silent = { ...files, get: (_: string, signal?: AbortSignal) => new Promise<string>(() => { signal?.addEventListener('abort', () => { stopped += 1; }); }) };
+    try {
+      await reconcileWork(owner, silent);
+    } finally {
+      Object.assign(readLimits, before);
+    }
+
+    expect(await works([source.rows[1]])).toEqual([null]);
+    expect(stopped).toBeGreaterThan(0);
+  });
+
+  it('knows a restore of an unreadable one for other work when the two files differ', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }, { summary: 'Restored version 2', content: 'other' }]);
+    const firstOnly = { ...files, get: async (key: string) => { if (key.endsWith('/0')) throw new Error('bucket down'); return files.get(key); } };
+
+    await reconcileWork(owner, firstOnly);
+
+    expect(await works(source.rows.slice(1))).toEqual([null, source.rows[2]]);
+  });
+
+  it('sees a link that shows every change as it is now, before its mark is written down', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }]);
+    await prisma.artifact.update({ where: { id: source.id }, data: { openScope: 'link', followsLatest: true } });
+    const copy = await page(owner, source.id, [{ summary: 'Copy of version 1', content: 'first' }]);
+    await prisma.artifactVersion.update({ where: { id: copy.rows[0] }, data: { workId: source.rows[0] } });
+
+    expect((await wasShown(prisma, owner, copy.id, 1)).shown).toBe(true);
   });
 
   it('keeps what was seen on a copy made while the page it was made from was being deleted', async () => {

@@ -1,4 +1,5 @@
 import type { Prisma } from '@prisma/client';
+import { linkFollowsLatest } from '@/lib/artifacts';
 import { lineage } from '@/lib/daily-publishing/reconcile';
 
 // A Library action names the team copy and the exact revision of it that the action committed (library_item_versions.number):
@@ -48,7 +49,7 @@ export async function workOf(db: Db, artifactId: string, version: number): Promi
 
 /** The version rows that hold one of these identities, and what was seen of each. */
 const versionsOf = (db: Db, works: string[]) =>
-  db.artifactVersion.findMany({ where: { OR: [{ id: { in: works } }, { workId: { in: works } }] }, select: { id: true, workId: true, artifactId: true, number: true, publishedAt: true, shownBefore: true } });
+  db.artifactVersion.findMany({ where: { OR: [{ id: { in: works } }, { workId: { in: works } }] }, select: { id: true, workId: true, artifactId: true, number: true, publishedAt: true, shownBefore: true, artifact: { select: { openScope: true, followsLatest: true, publishedVersion: true } } } });
 
 /**
  * The team revisions that hold this work. One written while the upgrade was rolling out carries no identity, so it is still
@@ -76,7 +77,8 @@ async function seenAs(db: Db, userId: string, works: string[], also: { artifactI
   const published = await db.dailyPublication.findMany({ where: { userId, workId: { in: works }, action: 'publish' }, select: { workId: true } });
   const given = await db.libraryItemVersion.findMany({ where: { addedById: userId, OR: holding(works, [...also, ...rows]) }, select: identified });
   return [...new Set([
-    ...rows.filter((row) => Boolean(row.publishedAt) || row.shownBefore === true).map((row) => row.workId ?? row.id),
+    // A link that shows every change is read as it is now too: its mark may not have been written down yet (reconcile.ts)
+    ...rows.filter((row) => Boolean(row.publishedAt) || row.shownBefore === true || (row.artifact && linkFollowsLatest(row.artifact))).map((row) => row.workId ?? row.id),
     ...published.map((row) => row.workId!),
     ...(await identitiesOf(db, given)),
   ])];
