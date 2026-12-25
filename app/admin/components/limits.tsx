@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
+import { AppPriceReview } from './app-price-review';
 import { AppLimits } from './app-limits';
 import { ComputersAndMoney } from './computers-money';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
@@ -1904,6 +1905,7 @@ export function UniverseAiLimits() {
           {instant && <LimitGroup title="Instant Apps" note="Apps that work without connecting anything. Universe pays for each run, so each limit is yours to set. Instant Apps do not run until the required ones have a number." limits={instantLimits(instant, instantUsed, instantCollisions)} onChange={saveInstant} />}
           {codeJobs && <LimitGroup title="Apps: code jobs" note="Short pieces of code an App's Brick may run in a separate, temporary workspace with no access to anyone's accounts. They are on by default, with these starting values; change any of them here. A job stops at its time and size limits, whatever it was doing." limits={codeJobLimits(codeJobs)} onChange={saveCodeJobs} />}
           <AppLimits onSaved={loadAllowance} />
+          <AppPriceReview />
           {allowance && rollout && <p className="text-sm">{rolloutStatus(money.rolloutBudgetMicros ?? null, rollout)}</p>}
           {voiceFailed ? (
             <LoadError label="the voice limits" retry={loadVoice} />
