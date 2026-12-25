@@ -21,10 +21,11 @@ import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests, type ExecResult } from '@/lib/computer-provider';
 import { isFenceCheckCommand } from '@/lib/computer-fence-script';
-import { beatJob, claimJob, finishJob, giveComputer, requestHandoverAs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
+import { beatJob, claimJob, computerView, finishJob, giveComputer, requestHandoverAs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
 import { HANDS_TELL_GRACE_MS, keepReportTold, reportsToTell } from '@/lib/computer-report';
 import { pauseJob, resumeJob } from '@/lib/computer-job-controls';
 import { authorizeHandsCall, releaseModelCall, settleModelCall } from '@/lib/computer-calls';
+import { tellingsToTell } from '@/lib/computer-tellings';
 import { answerWait } from '@/lib/computer-hands-wait';
 import { prepareJob, startTurn } from '@/lib/computer-broker';
 import { handStep, type HandAction, type HandStep } from '@/lib/computer-hands';
@@ -311,19 +312,29 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
   it('does not count the time it waits for its person’s answer', async () => {
     const at = await working();
     const began = await ranFor(at.jobId, 420);
-    expect(await answerWait(at.jobId, at.epoch, true, after(began, 60))).toEqual({ ok: true });
+    expect(await answerWait(at.jobId, at.epoch, true, after(began, 60), true)).toEqual({ ok: true });
     // Said again, the wait is still from its first moment
-    await answerWait(at.jobId, at.epoch, true, after(began, 200));
+    await answerWait(at.jobId, at.epoch, true, after(began, 200), true);
     await answerWait(at.jobId, at.epoch, false, after(began, 360));
     await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
     // What was waited is kept, for Usage to say it was not counted
     expect(await jobRow(at.jobId)).toMatchObject({ secondsBilled: 120, waitedSeconds: 300 });
   });
 
-  it('counts only up to the question when the job stops while it still waits', async () => {
+  it('counts neither the rest after work nor the minutes the model is down, and says neither as waiting for them', async () => {
     const at = await working();
     const began = await ranFor(at.jobId, 600);
     await answerWait(at.jobId, at.epoch, true, after(began, 90));
+    await answerWait(at.jobId, at.epoch, false, after(began, 150));
+    await answerWait(at.jobId, at.epoch, true, after(began, 200));
+    await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
+    expect(await jobRow(at.jobId)).toMatchObject({ secondsBilled: 140, waitedSeconds: 0 });
+  });
+
+  it('counts only up to the question when the job stops while it still waits', async () => {
+    const at = await working();
+    const began = await ranFor(at.jobId, 600);
+    await answerWait(at.jobId, at.epoch, true, after(began, 90), true);
     await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
     expect((await jobRow(at.jobId)).secondsBilled).toBe(90);
     expect((await jobRow(at.jobId)).waitedSeconds).toBeGreaterThan(0);
@@ -374,6 +385,37 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     const at = await working();
     expect(await call(at.jobId, at.epoch, 'big', { estimateMicros: 50_000_000 })).toEqual({ ok: false, reason: 'allowance' });
     expect(await jobRow(at.jobId)).toMatchObject({ status: 'queued', queuedFor: 'paused', pausedWhy: 'allowance' });
+  });
+
+  it('warns once a month, after finished work, when nine tenths of the month are used and some is left', async () => {
+    const told = (personId: string) => prisma.computerJobTelling.findMany({ where: { kind: 'month_low', job: { personId } } });
+    // Half used: nothing to say
+    const half = await working();
+    await call(half.jobId, half.epoch, 'c1');
+    await settleModelCall(half.jobId, 'c1', { ...facts(null), costMicros: 500_000 });
+    await finishJob(half.jobId, 'done');
+    expect(await told(half.sara.id)).toEqual([]);
+    const again = async (title: string) => {
+      const started = await startJob({ botId: half.sara.brickId, personId: half.sara.id, title, hands: true }, NOW);
+      if (!started.ok) throw new Error('the job did not start');
+      const claimed = await claimJob(started.job.id, { run: 'run-2', seen: 0 });
+      if (!claimed.ok) throw new Error('the job was not claimed');
+      return { jobId: started.job.id, epoch: claimed.epoch };
+    };
+    // Nine tenths used: said once, whatever finishes after it
+    const low = await again('Second');
+    await call(low.jobId, low.epoch, 'c2');
+    await settleModelCall(low.jobId, 'c2', { ...facts(null), costMicros: 420_000 });
+    await finishJob(low.jobId, 'done');
+    const third = await again('Third');
+    await finishJob(third.jobId, 'done');
+    expect(await told(half.sara.id)).toMatchObject([{ jobId: low.jobId }]);
+    // Offered to a reader that asks for it, though its job has ended
+    expect((await tellingsToTell(20, new Date(), ['month_low'])).filter((one) => one.jobId === low.jobId)).toHaveLength(1);
+    // With some left a start fits; with nothing left the card is told the month is used up
+    expect((await computerView(half.sara.brickId, half.sara.id))?.month?.out).toBe(false);
+    await saveMeterSettings({ memberAllowanceMicros: 1, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+    expect((await computerView(half.sara.brickId, half.sara.id))?.month?.out).toBe(true);
   });
 
   it('books a call on the person’s own key with no room taken, and one that was ours against nobody', async () => {

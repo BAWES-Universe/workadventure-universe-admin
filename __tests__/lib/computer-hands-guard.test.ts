@@ -168,10 +168,20 @@ describe('the amounts a pay card names', () => {
     expect(on(above)?.total).toEqual(['$499.00']);
   });
 
-  it('names both where two amounts of one box stand as near', () => {
+  it('names every amount of a box that is about this button alone, the nearest first', () => {
     expect(on('<div><p>$5.00</p><button type="button" id="x">Buy now</button><p>$7.00</p></div>')?.total).toEqual(['$5.00', '$7.00']);
-    // Where one is clearly nearer it is the one
-    expect(on('<div><p>$5.00</p><button type="button" id="x">Buy now</button><p>Then every month after that $7.00</p></div>')?.total).toEqual(['$5.00']);
+    expect(on('<div><p>$5.00</p><button type="button" id="x">Buy now</button><p>Then every month after that $7.00</p></div>')?.total).toEqual(['$5.00', '$7.00']);
+    expect(on('<div><p>Now $499.00, was $599.00</p><button type="button" id="x">Buy now</button></div>')?.total).toEqual(['$599.00', '$499.00']);
+  });
+
+  it('names only the nearest where several buttons that ask share the box, and both where two stand as near', () => {
+    expect(on('<div><p>$5.00</p><button type="button" id="x">Buy now</button><p>Then every month after that $7.00</p><button type="button">Buy now</button></div>')?.total).toEqual(['$5.00']);
+    expect(on('<div><p>$5.00</p><button type="button" id="x">Buy now</button><p>$7.00</p><button type="button">Buy now</button></div>')?.total).toEqual(['$5.00', '$7.00']);
+  });
+
+  it('names the pressed product’s price in one form around many products', () => {
+    const products = Array.from({ length: 14 }, (_, i) => `<div><p>Item ${i} $${i + 1}00.00</p><button type="button"${i === 12 ? ' id="x"' : ''}>Buy now</button></div>`).join('');
+    expect(on(`<form>${products}</form>`)?.total).toEqual(['$1300.00']);
   });
 
   it('names the price beside the button that is pressed, not beside another with the same words', () => {

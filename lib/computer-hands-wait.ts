@@ -7,8 +7,8 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { SUPERSEDED, ownerWhere } from '@/lib/computer-owner';
 
-/** The seconds of the wait that is ending: none for one that began before the current stretch, which was never being counted. */
-const waited = (now: Date) => Prisma.sql`CASE WHEN "answer_wait_since" >= "stretch_started" AND "answer_wait_since" < ${now} THEN ROUND(EXTRACT(EPOCH FROM (${now}::timestamp(3) - "answer_wait_since")))::int ELSE 0 END`;
+/** The seconds of the wait for the person that is ending: none for a wait that was not theirs to end, or one that began before the current stretch, which was never being counted. */
+const waited = (now: Date) => Prisma.sql`CASE WHEN "answer_wait_asked" AND "answer_wait_since" >= "stretch_started" AND "answer_wait_since" < ${now} THEN ROUND(EXTRACT(EPOCH FROM (${now}::timestamp(3) - "answer_wait_since")))::int ELSE 0 END`;
 
 /**
  * A job the Brick does itself that waits for its person to step in (handover) counts nothing while nobody has the screen for it: what ran
@@ -19,7 +19,7 @@ export function leaveHandoverWait(db: Prisma.TransactionClient, of: { jobId: str
   return db.$executeRaw`UPDATE "computer_jobs" SET "stretch_started" = CASE WHEN "stretch_started" IS NULL THEN NULL ELSE ${now}::timestamp(3) END, "waited_seconds" = "waited_seconds" + ${waited(now)}, "answer_wait_since" = NULL WHERE ${which} AND "status" = 'waiting' AND "control" = 'brick' AND "hands" AND "answer_wait_since" IS NOT NULL`;
 }
 
-export async function answerWait(jobId: string, epoch: number, waiting: boolean, now: Date = new Date()): Promise<{ ok: true } | typeof SUPERSEDED> {
+export async function answerWait(jobId: string, epoch: number, waiting: boolean, now: Date = new Date(), /** The wait is theirs to end (a yes card): Usage says it as time waiting for them */ asked = false): Promise<{ ok: true } | typeof SUPERSEDED> {
   const mine = await prisma.computerJob.count({ where: { id: jobId, hands: true, ...ownerWhere(epoch) } });
   if (mine === 0) return SUPERSEDED;
   // Asked in, the person answered in words instead of taking the screen: the computer is the Brick's again
@@ -35,7 +35,9 @@ export async function answerWait(jobId: string, epoch: number, waiting: boolean,
   }
   if (waiting) {
     // Said again it keeps the first moment; only a leftover from before the current stretch is written over
-    await prisma.$executeRaw`UPDATE "computer_jobs" SET "answer_wait_since" = ${now} WHERE "id" = ${jobId} AND "owner_epoch" = ${epoch} AND "status" = 'running' AND "control" = 'brick' AND ("answer_wait_since" IS NULL OR "stretch_started" IS NULL OR "answer_wait_since" < "stretch_started")`;
+    await prisma.$executeRaw`UPDATE "computer_jobs" SET "answer_wait_since" = ${now}, "answer_wait_asked" = ${asked} WHERE "id" = ${jobId} AND "owner_epoch" = ${epoch} AND "status" = 'running' AND "control" = 'brick' AND ("answer_wait_since" IS NULL OR "stretch_started" IS NULL OR "answer_wait_since" < "stretch_started")`;
+    // A wait already open becomes theirs when they are asked in it
+    if (asked) await prisma.$executeRaw`UPDATE "computer_jobs" SET "answer_wait_asked" = true WHERE "id" = ${jobId} AND "owner_epoch" = ${epoch} AND "answer_wait_since" IS NOT NULL`;
     return { ok: true };
   }
   await endAnswerWait(prisma, jobId, epoch, now);

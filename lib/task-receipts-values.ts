@@ -241,7 +241,8 @@ export function receiptLines(events: readonly LineEvent[], botName: string, work
   let replies = 0;
   for (const event of events) {
     if (replyOfWork(event)) {
-      replies += 1;
+      // A reply on the person's own key takes nothing from their chat replies, so none is said (usage screens, picture 5)
+      if (event.payerKind !== 'person') replies += 1;
     } else if (event.kind === 'app_use' && event.route === 'instant') {
       const name = appName(event.detail);
       const label = name ? `Instant ${name}` : 'Instant Apps';

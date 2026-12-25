@@ -4048,6 +4048,7 @@ model ComputerJob {
   /// A job the Brick does itself that waits for its person's answer (a yes, a question): since when. That time is not counted
   /// (lib/computer-values `countedTo`). One older than the current stretch is a finished wait's leftover and means nothing.
   answerWaitSince DateTime? @map("answer_wait_since")
+  answerWaitAsked Boolean @default(false) @map("answer_wait_asked")
   /// Seconds of the finished waits for the person's answer, which were not counted (Usage says them).
   waitedSeconds  Int       @default(0) @map("waited_seconds")
   /// Only the seconds a machine was proved awake were priced (found asleep at an ending): the moment of that proof. The time is priced over a window that ends here, not where it was found; null = priced to `ended_at`.

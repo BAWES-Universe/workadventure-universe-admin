@@ -50,7 +50,8 @@ describe('what a task’s receipt says it used', () => {
   });
 
   it('on their own key the thinking is named as theirs with no amount, and nothing waited says nothing of waiting', () => {
-    const lines = receiptLines([event({ kind: 'computer_time', route: 'computer', quantity: 360, costMicros: 50_000 }), event({ kind: 'model_call', route: 'own-key', pool: 'computer', payerKind: 'person', costMicros: 30_000 })], 'Teal Brick', { waitedSeconds: 0 });
+    const ownReply = event({ kind: 'model_call', route: 'own-key', pool: 'chat', payerKind: 'person', quantity: 0, costMicros: 0, detail: { replyFor: 'job-1' } });
+    const lines = receiptLines([event({ kind: 'computer_time', route: 'computer', quantity: 360, costMicros: 50_000 }), event({ kind: 'model_call', route: 'own-key', pool: 'computer', payerKind: 'person', costMicros: 30_000 }), ownReply], 'Teal Brick', { waitedSeconds: 0 });
     expect(lines).toEqual([
       { label: 'Computer, 6 minutes', amountMicros: 50_000 },
       { label: "Teal Brick's own thinking", note: 'Your own key' },

@@ -285,7 +285,7 @@ export async function decidePauseIn(tx: Prisma.TransactionClient, jobId: string,
   if (options.clock) now = options.clock();
   const job = await tx.computerJob.findUniqueOrThrow({
     where: { id: jobId },
-    select: { botId: true, secondsRun: true, secondsBilled: true, stretchStarted: true, reservationKey: true, startedAt: true, pauses: true, firstTurnSentAt: true, agentResponseId: true, awakeProvedAt: true, answerWaitSince: true },
+    select: { botId: true, secondsRun: true, secondsBilled: true, stretchStarted: true, reservationKey: true, startedAt: true, pauses: true, firstTurnSentAt: true, agentResponseId: true, awakeProvedAt: true, answerWaitSince: true, answerWaitAsked: true },
   });
   const stretch = job.stretchStarted ? Math.max(0, Math.round((countedTo(job, now).getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
   const counted = job.secondsRun + stretch;

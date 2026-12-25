@@ -121,9 +121,10 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     if (i < prices.length && prices[i][1] - m.index <= 80) after.add(prices[i][1]);
   }
   // What the card names is what a yes holds to, no more and no less. First what the button names and what a word for total
-  // stands before, wherever that is. Where there is neither, the form's own prices. Where there is no form or it has none,
-  // the smallest box around the button that holds an amount: a price beside this button, never the next thing's. Other prices
-  // (other things on offer, a ticker) are neither shown nor held
+  // stands before, wherever that is. Where there is neither, the prices of a form or a box that are this button's: where no
+  // other button in it asks for a yes, everything in it is about this one, so all its amounts are named, the nearest first;
+  // where it is shared by several such buttons, only the nearest. The box is the smallest around the button that holds an
+  // amount. Other prices (other things on offer, a ticker) are neither shown nor held
   // Where the button stands in a box: by how much of the box's writing comes before it, never by its words, which other
   // buttons may share. Counted without spaces, so it is the same however the page breaks its lines
   const spot = (box) => {
@@ -153,15 +154,20 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     return far;
   };
   const nearest = (list, far) => list.slice().sort((a, b) => far.get(a[1]) - far.get(b[1]));
+  // Whether another button the person can see in this box would ask for a yes too
+  const asking = new RegExp(${JSON.stringify(PAY_WORDS)} + "|" + ${JSON.stringify(SEND_WORDS)}, "i");
+  const shared = (box) => Array.from(box.querySelectorAll("button, [role=button], input[type=submit], input[type=button], input[type=image]"))
+    .some((other) => other !== el && !el.contains(other) && !other.contains(el) && (!other.checkVisibility || other.checkVisibility({ visibilityProperty: true })) && names(other).map(tidy).some((name) => asking.test(name)));
   const onPage = prices.length ? farOf(read, prices, spot(doc.body || doc.documentElement)) : new Map();
   let stated = (latin(words).match(money()) || []).concat(nearest(prices.filter((one) => after.has(one[1])), onPage).map((one) => one[0]));
-  if (!stated.length && form) stated = amounts(shown).found.map((one) => one[0]);
+  if (!stated.length && form && !shared(form)) stated = amounts(shown).found.map((one) => one[0]);
   if (!stated.length && prices.length) {
     for (let box = up(el); box; box = up(box)) {
       const inside = amounts(tidy(box.innerText || box.textContent));
       if (!inside.found.length) continue;
       // What a question in a window of its own names is all of it
       if (inside.found.length === 1 || box.matches("dialog, [role=dialog]")) stated = inside.found.map((one) => one[0]);
+      else if (!shared(box)) stated = nearest(inside.found, farOf(inside.read, inside.found, spot(box))).map((one) => one[0]);
       else {
         const far = farOf(inside.read, inside.found, spot(box));
         const close = nearest(inside.found, far);
@@ -171,7 +177,8 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
       break;
     }
   }
-  const held = Array.from(new Set(stated));
+  // An amount is named without the comma or stop of the sentence around it
+  const held = Array.from(new Set(stated.map((one) => one.replace(/[.,\s]+$/, ""))));
   const total = held.slice(0, 10);
   const entry = fields.length ? fields : Array.from(scope.querySelectorAll("input, select, textarea"));
   const named = (f) => tidy((f.labels && f.labels[0] && f.labels[0].textContent) || f.getAttribute("aria-label") || f.getAttribute("placeholder") || f.name || f.id).slice(0, 60);

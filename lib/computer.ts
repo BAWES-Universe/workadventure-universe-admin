@@ -8,7 +8,7 @@ import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { closeHandSteps, cutHandSteps, sweepHandSteps, tidyHandSteps } from '@/lib/computer-hands-cut';
 import { drawComputerCredit } from '@/lib/computer-credit';
-import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
+import { DISK_ROOM_PREFIX, diskRoomKey, heldRoom, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
 import { checkSpend } from '@/lib/spend-rules';
 import { priceChanges, pinnedMicrosPerMinute } from '@/lib/spend-rules-values';
@@ -35,7 +35,7 @@ import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
 import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
-import { tellIn } from '@/lib/computer-tellings';
+import { tellIn, warnMonthLow } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
 import { recordKeptBytes } from '@/lib/computer-disk';
 import { reconcileComputers } from '@/lib/computer-reconcile';
@@ -176,7 +176,7 @@ export interface ComputerView {
    */
   queued: ViewedJob[];
   /** The person's month for computers: the share left (0 to 1), or null when no allowance is set up yet. Never a count or a price. */
-  month: { leftFraction: number; unlimited: boolean; endsAt: Date } | null;
+  month: { leftFraction: number; unlimited: boolean; endsAt: Date; /** Too little is left to start or carry on a job: a job paused for it offers Ask for more. */ out: boolean } | null;
   files: { bytes: number; savedAt: Date | null; /** What was on the computer when its last job ended; null until one has. */ list: FilesList | null };
   /** The day its files came from, after a restore from a backup. */
   restoredFrom: Date | null;
@@ -294,15 +294,17 @@ export async function handsReach(botId: string): Promise<{ ref: string; provider
 }
 
 /** A person's month as the owner is shown it: a share, never a count or a price. */
-async function monthOfPerson(personId: string, now: Date): Promise<ComputerView['month']> {
+async function monthOfPerson(personId: string, now: Date, microsPerMinute: number | null): Promise<ComputerView['month']> {
   const settings = await getMeterSettings();
   const state = await memberAllowance(personId, now, settings);
   if (!state || settings.memberAllowanceMicros === null) return null;
   const endsAt = monthOf(now).end;
-  if (state.unlimited || state.leftMicros === null) return { leftFraction: 1, unlimited: true, endsAt };
+  if (state.unlimited || state.leftMicros === null) return { leftFraction: 1, unlimited: true, endsAt, out: false };
   // Against what they have now: their month (the default, or what an exception says for them) and credit given to them for computers
   const total = state.baseMicros + state.creditTotalMicros;
-  return { leftFraction: total > 0 ? Math.max(0, Math.min(1, state.leftMicros / total)) : 0, unlimited: false, endsAt };
+  // The same room a start asks for, after what is already held: less than that and nothing starts or carries on
+  const out = state.leftMicros - (await heldRoom(personId, now)) < roomFor(settings.renewMinutes, microsPerMinute);
+  return { leftFraction: total > 0 ? Math.max(0, Math.min(1, state.leftMicros / total)) : 0, unlimited: false, endsAt, out };
 }
 
 /** What the owner sees about a Brick's computer. Null when the Brick is not theirs. Reads only: it never makes or wakes anything. */
@@ -334,7 +336,7 @@ export async function computerView(botId: string, ownerId: string, now: Date = n
     machine: (row?.machine ?? 'none') as MachineState,
     job: holding ? viewed(holding) : null,
     queued: jobs.filter((job) => job.status === 'queued').map(viewed),
-    month: row?.enabled ? await monthOfPerson(ownerId, now) : null,
+    month: row?.enabled ? await monthOfPerson(ownerId, now, providerFor(row)?.microsPerMinute() ?? null) : null,
     files: { bytes: toNumber(row?.filesBytes), savedAt: row?.filesSavedAt ?? null, list: readFilesList(row?.filesList) },
     restoredFrom: row?.restoredFrom ?? null,
     olderCopyUsed: !!row && row.olderCopyUsed,
@@ -2885,6 +2887,18 @@ const saidByIntent = (intent: { outcome: string; why: string | null; cause: stri
   run: intent.run,
 });
 
+/** After finished work, the month's one warning when it is due (lib/computer-tellings). Never holds up or fails the finish. */
+async function warnWhenMonthLow(jobId: string, now: Date): Promise<void> {
+  try {
+    const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { bot: { select: { computer: true } } } });
+    const settings = await getMeterSettings();
+    const microsPerMinute = providerFor(job?.bot.computer ?? null)?.microsPerMinute() ?? null;
+    await warnMonthLow(jobId, roomFor(settings.renewMinutes, microsPerMinute), now);
+  } catch (error) {
+    console.error('[Computer] Could not look whether the month is nearly used:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 /**
  * The one way a runner's finish ends a job. `guard` is what the very write that lands the ending must still find true (the control generation the runner acts under, Brick's control, the owner epoch of the worker that ends it), `intentFirst` that no finish intent was kept
  * before it (read under the cutoff lock in that write: when one was, the job ends as the intent said, never as this finish says). Answers whether the generation had moved (`stale`), whether THIS call wrote the ending (`ended`), whether
@@ -2918,6 +2932,7 @@ async function finishWith(
     }
     if (!report.intent) break;
   }
+  if (report.ended && said.outcome === 'done') await warnWhenMonthLow(jobId, said.now);
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, include: JOB_INCLUDE });
   return { stale: report.stale === true, superseded: report.superseded === true, ended: report.ended === true, notBrick: report.notBrick === true, job: job ? jobView(job) : null };
 }
@@ -4262,7 +4277,7 @@ export async function requestHandoverAs(
         where: { id: jobId, status: 'running', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts },
         // A new wait is one more thing to tell the person, once (the report back); asked again while it waits it is the same wait
         // A job the Brick does itself counts nothing from here until the person takes the screen or answers (lib/computer-hands-wait)
-        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, waitedSeconds: { increment: waitedIn(job, now) }, stretchStarted: job.stretchStarted ? now : null, ...(job.hands ? { answerWaitSince: now } : {}), handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
+        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, waitedSeconds: { increment: waitedIn(job, now) }, stretchStarted: job.stretchStarted ? now : null, ...(job.hands ? { answerWaitSince: now, answerWaitAsked: true } : {}), handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
       });
       landed = done.count;
     } else if (job.status === 'waiting') {
@@ -4828,7 +4843,7 @@ async function wakeForReturn(botId: string): Promise<'up' | 'pending'> {
  * version moves, as every change of a job's billed basis does.
  */
 async function bankStretches(botId: string, now: Date, held: 'brick' | 'person', ref: string): Promise<void> {
-  const running = await prisma.computerJob.findMany({ where: { botId, status: 'running', NOT: { stretchStarted: null } }, select: { id: true, secondsRun: true, stretchStarted: true, awakeProvedAt: true, answerWaitSince: true } });
+  const running = await prisma.computerJob.findMany({ where: { botId, status: 'running', NOT: { stretchStarted: null } }, select: { id: true, secondsRun: true, stretchStarted: true, awakeProvedAt: true, answerWaitSince: true, answerWaitAsked: true } });
   for (const job of running) {
     if (!job.stretchStarted) continue;
     const proof = provedAtOf(job, now)?.getTime() ?? job.stretchStarted.getTime();
