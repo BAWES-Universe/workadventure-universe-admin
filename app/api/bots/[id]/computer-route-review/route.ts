@@ -22,7 +22,7 @@ const bodySchema = z
  * The bot server counts the steps a Brick takes with a connected app in one answer and asks here at 20 whether they have already cost as much as
  * the whole job would on the computer. `{ review: true }` means the Brick should look at moving the rest to the computer (advice only: nothing is
  * started, woken, reserved or written here). `{ review: false }` for everything else, including someone else's Brick, a guest, a computer that is
- * off. Auth: service token only.
+ * off, and a wind-down. Auth: service token only.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {

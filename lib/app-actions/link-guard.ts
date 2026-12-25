@@ -5,7 +5,7 @@ import type { ActionJudge, ActionVerdict } from '@/lib/app-actions/grant';
 
 /**
  * The second guard on a ready-made App's link (the bot server's gate is the first): an action that is Off for this Brick never runs, and
- * the App's own lookups (its search and its schemas) never show one to the Brick. Uses a day, lends, the month's
+ * the App's own lookups (its search and its schemas) never show one to the Brick. Uses a day, lends, a team's pause and the month's
  * spending stop are checked as before, on every use; this adds to them and replaces none.
  */
 

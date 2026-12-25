@@ -84,6 +84,7 @@ model User {
   preferences      UserPreference[]
   universeMemberships UniverseMember[]
   notices          UserNotice[]
+  brickTellings    BrickTelling[]
   pushDevices      PushDevice[]
   pushActivity     PushActivity?
   artifacts        Artifact[]        @relation("ArtifactOwner")
@@ -5458,4 +5459,38 @@ model LimitStop {
 
   @@id([day, personId, botId, product, item, reason])
   @@map("limit_stops")
+}
+
+// Who has met something that stopped by itself (lib/stops): one row for each thing and person, with when they last met it
+model StopSeen {
+  stopKey  String   @map("stop_key") @db.VarChar(20)
+  personId String   @map("person_id")
+  lastAt   DateTime @map("last_at")
+
+  @@id([stopKey, personId])
+  @@map("stop_seen")
+}
+
+// Something a person's own Brick is to tell them (lib/brick-tell): Orbit never speaks in a chat, so the bot server reads these and
+// says each one once in the person's chat with their Brick
+model BrickTelling {
+  id        String    @id @default(uuid())
+  userId    String    @map("user_id")
+  // What makes it "once": the same key for the same person is kept, and said, one time
+  key       String    @db.VarChar(200)
+  text      String    @db.VarChar(1000)
+  // An optional card under the words: { title?, line?, buttons: [{ label, href }] }
+  card      Json?
+  createdAt DateTime  @default(now()) @map("created_at")
+  // Not said after this; null never goes stale
+  expiresAt DateTime? @map("expires_at")
+  saidAt    DateTime? @map("said_at")
+  // Why it can never be said (no chat, not allowed, refused, stale)
+  failedWhy String?   @map("failed_why") @db.VarChar(20)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, key])
+  @@index([saidAt, failedWhy, createdAt])
+  @@map("brick_tellings")
 }

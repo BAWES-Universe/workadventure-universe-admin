@@ -982,7 +982,7 @@ let stepRunning = false;
  * What a sweep does for cold storage, a little at a time: removes throwaway computers a stopped run left, finishes or puts back what stopped half
  * way, packs the next idle computers away, runs the weekly drill, and cleans old copies. Never throws and takes a bounded number of steps.
  */
-export async function coldStep(provider: ComputerProvider | null, now: Date = new Date()): Promise<ColdSweep> {
+export async function coldStep(provider: ComputerProvider | null, now: Date = new Date(), windingDown = false): Promise<ColdSweep> {
   const out: ColdSweep = { packed: 0, failed: 0, resumed: 0, recovered: 0, drilled: null };
   const cold = coldProvider(provider);
   // One step at a time in this process: a sweep that comes while the last one is still packing leaves it alone (claims keep two servers apart)
@@ -1027,6 +1027,7 @@ export async function coldStep(provider: ComputerProvider | null, now: Date = ne
         extra: { waiting: waiting.count, since: waiting.oldestSince?.toISOString(), strayCopiesSince: waiting.strayCopiesSince?.toISOString() ?? null },
       });
     }
+    if (windingDown) return out;
     const { coldStorageDays } = await getBrickLimits();
     // The first proof: cold storage removes a computer for good only once a computer has come back from it (a return that used the newest copy), here, for real.
     // Until then it packs one computer at a time and only a deleted Brick's (nobody is using it, and an Undo brings it back through the same return); after that idle ones

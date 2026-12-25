@@ -1,0 +1,95 @@
+import type { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+
+/**
+ * One way for Orbit to have a person's own Brick tell them something. Orbit never speaks in a chat: it keeps what is to be said, the
+ * bot server reads it (`/api/brick-tellings`), says it in the person's chat with their Brick and confirms. A phone that is away is
+ * notified by the chat itself, like any message from a Brick. The same key for the same person is said once.
+ */
+
+/** A button on the card: a place in Universe ("#status", "#usage") or an https address. */
+export interface TellButton {
+  label: string;
+  href: string;
+}
+
+export interface TellCard {
+  title?: string;
+  line?: string;
+  /** At most two. */
+  buttons: TellButton[];
+}
+
+export interface TellInput {
+  userId: string;
+  key: string;
+  text: string;
+  card?: TellCard;
+  /** Not said after this: for news that stops being true. */
+  expiresAt?: Date;
+}
+
+export type TellingState = 'waiting' | 'said' | 'could-not';
+
+/** How many of a person's Bricks are offered to say it, most recently changed first. */
+const BRICKS_TRIED = 10;
+
+export async function tellPerson(input: TellInput): Promise<void> {
+  const card = input.card ? { ...input.card, buttons: input.card.buttons.slice(0, 2) } : undefined;
+  await prisma.brickTelling.createMany({
+    data: [{ userId: input.userId, key: input.key.slice(0, 200), text: input.text.slice(0, 1000), card: card as Prisma.InputJsonValue | undefined, expiresAt: input.expiresAt }],
+    skipDuplicates: true,
+  });
+}
+
+/** Whether it reached them; null when nothing was kept under this key. */
+export async function tellingState(userId: string, key: string): Promise<TellingState | null> {
+  const row = await prisma.brickTelling.findUnique({ where: { userId_key: { userId, key: key.slice(0, 200) } }, select: { saidAt: true, failedWhy: true } });
+  if (!row) return null;
+  return row.saidAt ? 'said' : row.failedWhy ? 'could-not' : 'waiting';
+}
+
+/** Takes back what was not said yet, when it is no longer true. */
+export async function withdrawTellings(keys: string[]): Promise<void> {
+  if (keys.length === 0) return;
+  await prisma.brickTelling.updateMany({ where: { key: { in: keys }, saidAt: null, failedWhy: null }, data: { failedWhy: 'stale' } });
+}
+
+export interface Telling {
+  id: string;
+  matrixUserId: string;
+  /** The person's own Bricks: the first one they have a chat with says it. */
+  botIds: string[];
+  text: string;
+  card: TellCard | null;
+}
+
+/** What is to be said now, oldest first. One with nobody to say it to yet (no chat address, no Brick) waits. */
+export async function tellingsToSay(now: Date = new Date(), limit = 50): Promise<Telling[]> {
+  await prisma.brickTelling.updateMany({ where: { saidAt: null, failedWhy: null, expiresAt: { lte: now } }, data: { failedWhy: 'stale' } });
+  const rows = await prisma.brickTelling.findMany({
+    where: { saidAt: null, failedWhy: null, user: { matrixChatId: { not: null } } },
+    orderBy: { createdAt: 'asc' },
+    take: limit,
+    select: { id: true, userId: true, text: true, card: true, user: { select: { matrixChatId: true } } },
+  });
+  if (rows.length === 0) return [];
+  const bricks = await prisma.bot.findMany({
+    where: { ownerId: { in: Array.from(new Set(rows.map((row) => row.userId))) }, roomId: null, deletedAt: null, enabled: true },
+    orderBy: { updatedAt: 'desc' },
+    select: { id: true, ownerId: true },
+  });
+  return rows.flatMap((row) => {
+    const botIds = bricks.filter((brick) => brick.ownerId === row.userId).slice(0, BRICKS_TRIED).map((brick) => brick.id);
+    if (botIds.length === 0 || !row.user.matrixChatId) return [];
+    return [{ id: row.id, matrixUserId: row.user.matrixChatId, botIds, text: row.text, card: (row.card ?? null) as TellCard | null }];
+  });
+}
+
+/** What became of one: it reached the chat, or it never can (and why). Safe to say twice. */
+export async function keepTelling(id: string, outcome: { said: true } | { said: false; why: string }, now: Date = new Date()): Promise<boolean> {
+  const row = await prisma.brickTelling.findUnique({ where: { id }, select: { id: true } });
+  if (!row) return false;
+  await prisma.brickTelling.updateMany({ where: { id, saidAt: null }, data: outcome.said ? { saidAt: now, failedWhy: null } : { failedWhy: outcome.why.slice(0, 20) } });
+  return true;
+}

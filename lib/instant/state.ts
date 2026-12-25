@@ -4,8 +4,9 @@ import { readInstantLimits, type InstantLimits } from '@/lib/instant/values';
 
 /**
  * What a super admin set for Instant, and whether it has stopped itself. Both live in the app's own settings table, never in code,
- * so nothing about how much may be spent is hardcoded and a stop is one row that every run reads first. Nobody stops or starts
- * Instant by hand: it stops on a fault and comes back by itself (`lib/instant/recover`).
+ * so nothing about how much may be spent is hardcoded and a stop is one row that every run reads first. Nobody stops Instant by hand:
+ * it stops on a fault and comes back by itself (`lib/instant/recover`). A stop made by hand before the buttons were removed (`manual`)
+ * stays until a super admin starts it again.
  */
 
 const LIMITS_KEY = 'instant-limits';
@@ -54,7 +55,7 @@ export async function saveInstantLimits(change: Partial<Record<keyof InstantLimi
 
 export interface InstantPause {
   paused: boolean;
-  /** A fixed word for why: failure_rate, price_over_top, price_drift or provider_empty. */
+  /** A fixed word for why: failure_rate, price_over_top, price_drift, provider_empty, or `manual` (made by hand, before the buttons went). */
   reason: string | null;
   at: string | null;
   /** Set when a try to come back did not work out: the next one is not made before this. */
@@ -79,8 +80,7 @@ export async function getInstantPause(db: SettingsDb = prisma): Promise<InstantP
   try {
     const row = await db.appSetting.findUnique({ where: { key: STATE_KEY } });
     const value = isRecord(row?.value) ? row.value : {};
-    // A stop made by hand (`manual`, from before the switch was removed) holds nothing: there is no switch, and nothing would ever lift it
-    if (value.paused !== true || value.reason === 'manual') return { paused: false, reason: null, at: null, resumedAt: typeof value.resumedAt === 'string' ? value.resumedAt : null, ...struck(value) };
+    if (value.paused !== true) return { paused: false, reason: null, at: null, resumedAt: typeof value.resumedAt === 'string' ? value.resumedAt : null, ...struck(value) };
     return { paused: true, reason: typeof value.reason === 'string' ? value.reason : 'unknown', at: typeof value.at === 'string' ? value.at : null, retryAt: typeof value.retryAt === 'string' ? value.retryAt : null, ...struck(value) };
   } catch (error) {
     // A pause that cannot be read is a pause: nothing runs on a guess
@@ -98,7 +98,8 @@ export async function pauseInstant(reason: string, userId: string | null = null,
   const pause = async (tx: Prisma.TransactionClient): Promise<InstantPause> => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('instant:state'))`;
     const current = await getInstantPause(tx);
-    if (current.paused && !isPriceFault(reason)) return current;
+    // One made by hand stays as it is until a super admin starts it again: no fault takes it over and lets it lift by itself
+    if (current.paused && (current.reason === 'manual' || !isPriceFault(reason))) return current;
     // Decided from what was read before a resume: the resume came later and wins (see evaluatePause)
     if (ifResumedAt !== undefined && (current.resumedAt ?? null) !== ifResumedAt) return current;
     const at = new Date();
@@ -133,6 +134,23 @@ export async function claimInstantRetry(pause: InstantPause, now: Date, waitMinu
     const value = { paused: true, reason: current.reason, at: current.at, retryAt: new Date(now.getTime() + waitMinutes * 60_000).toISOString(), ...struck(current) } as Prisma.InputJsonValue;
     await tx.appSetting.update({ where: { key: STATE_KEY }, data: { value } });
     return true;
+  });
+}
+
+/**
+ * Start was pressed on a stop made by hand, but a price does not check out: it becomes a price stop, which comes back by itself
+ * once a price read is clean. A fault found while it was held by hand was never written down, so this is where it is caught.
+ */
+export async function handStopToPriceFault(userId: string, seen: InstantPause): Promise<InstantPause> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('instant:state'))`;
+    const current = await getInstantPause(tx);
+    if (!current.paused || current.at !== seen.at || current.reason !== seen.reason) return current;
+    const state = { paused: true, reason: 'price_drift', at: new Date().toISOString(), ...struck(current) };
+    const value = state as Prisma.InputJsonValue;
+    await tx.appSetting.update({ where: { key: STATE_KEY }, data: { value, updatedById: userId } });
+    console.error('[Instant] Paused: price_drift');
+    return state;
   });
 }
 

@@ -3,6 +3,7 @@ import { getAdapter } from '@/lib/app-adapter';
 import { appKeyOf, brickOwnResearch, personOwnResearch } from '@/lib/instant/asker';
 import { instantFundsAreWired } from '@/lib/instant/funds';
 import { instantPauseNow } from '@/lib/instant/recover';
+import { noteStopped } from '@/lib/stops/noticed';
 import { SCHEMA_TTL_MS, toolSchemas as schemas } from '@/lib/instant/schema-cache';
 import { getInstantLimits } from '@/lib/instant/state';
 import { holdFor, instantAllowedArguments, instantAppOf, instantCatalog, missingInstantLimits, type InstantAppInfo } from '@/lib/instant/values';
@@ -145,6 +146,8 @@ export async function offeredInstantTools(botId: string | null): Promise<Instant
   // A Brick's owner's own App of the same service is on for it: the Universe-paid one is not offered beside it
   const own = botId && ownerId ? await brickOwnResearch(botId) : new Set<string>();
   const offered = await instantToolsWhere((toolkit) => !!ownerId && !own.has(appKeyOf(toolkit)));
+  // Counted so the Status page can say how many people a stop reaches
+  if (ownerId && offered.reason === 'paused') await noteStopped('instant', ownerId);
   if (offered.tools.length === 0 || !ownerId) return offered;
   // No credit that pays for even the cheapest run: nothing is offered (every search would be refused), and the Brick is told why, once
   const research = await researchStanding(ownerId, offered.tools);

@@ -5,14 +5,18 @@ import { computerReadiness } from '@/lib/computer-readiness';
 import { getSessionUser } from '@/lib/auth-session';
 import { getComputerProvider, type ComputerProvider } from '@/lib/computer-provider';
 import { getMeterSettings } from '@/lib/meter';
+import { isWindingDown } from '@/lib/computer';
 import { reconcileCheck } from '@/lib/computer-reconcile';
+import { computersArePaused } from '@/lib/capability-pause';
 import { giveBackReadiness } from '@/lib/computer-fault-ops';
 import { poolStatusNow } from '@/lib/meter-allowance';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/computer-provider', () => ({ getComputerProvider: jest.fn() }));
 jest.mock('@/lib/meter', () => ({ getMeterSettings: jest.fn() }));
+jest.mock('@/lib/computer', () => ({ isWindingDown: jest.fn() }));
 jest.mock('@/lib/computer-reconcile', () => ({ reconcileCheck: jest.fn() }));
+jest.mock('@/lib/capability-pause', () => ({ computersArePaused: jest.fn() }));
 jest.mock('@/lib/computer-fault-ops', () => ({ giveBackReadiness: jest.fn() }));
 jest.mock('@/lib/meter-allowance', () => ({ poolStatusNow: jest.fn(), USUAL_CALL_ROOM_MICROS: 20_000 }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
@@ -20,7 +24,9 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 const session = getSessionUser as jest.Mock;
 const provider = getComputerProvider as jest.Mock;
 const settings = getMeterSettings as jest.Mock;
+const winding = isWindingDown as jest.Mock;
 const books = reconcileCheck as jest.Mock;
+const paused = computersArePaused as jest.Mock;
 const giveBacks = giveBackReadiness as jest.Mock;
 const poolNow = poolStatusNow as jest.Mock;
 const POOL = { ceilingMicros: 2_000_000, totalMicros: 1_000_000, committedMicros: 100_000, reservedMicros: 200_000, unsettledMicros: 50_000, keptStorageMicros: 150_000, reserveMicros: 500_000, chatMicros: 0, lapsed: { count: 0, micros: 0, oldestLapsedAt: null }, leftMicros: 1_000_000, refusing: false };
@@ -33,7 +39,9 @@ beforeEach(() => {
   process.env.SUPER_ADMINS = 'team@example.test';
   session.mockResolvedValue({ id: 'u1', email: 'team@example.test' });
   settings.mockResolvedValue(FULL);
+  winding.mockResolvedValue(false);
   books.mockResolvedValue({ name: 'books and bill', ok: true, detail: 'On 2026-11-15 our books and the provider’s bill matched' });
+  paused.mockResolvedValue(false);
   giveBacks.mockResolvedValue({ ok: true, detail: 'Computer give-backs are bounded' });
   poolNow.mockResolvedValue(POOL);
 });
@@ -99,7 +107,7 @@ describe('the readiness check', () => {
     provider.mockReturnValue(real([{ name: 'agent37 key', ok: true, detail: 'The Agent37 key works' }]));
     const answer = await computerReadiness();
     expect(answer.ready).toBe(true);
-    expect(answer.checks.map((check) => check.name)).toEqual(['provider', 'agent37 key', 'usage controls', 'books and bill', 'give-backs', 'pool']);
+    expect(answer.checks.map((check) => check.name)).toEqual(['provider', 'agent37 key', 'usage controls', 'books and bill', 'give-backs', 'pool', 'wind-down', 'pause']);
   });
 
   it('says when the books did not match the provider’s bill, and when that check could not be read', async () => {
@@ -112,7 +120,7 @@ describe('the readiness check', () => {
     expect((await computerReadiness()).checks.find((check) => check.name === 'books and bill')).toMatchObject({ ok: false, detail: expect.stringContaining('could not be read') });
   });
 
-  it('is not ready, and says why, without a provider, with a check that failed, or with controls not set', async () => {
+  it('is not ready, and says why, without a provider, with a check that failed, with controls not set, or during a wind-down', async () => {
     provider.mockReturnValue(null);
     expect((await computerReadiness()).checks[0]).toMatchObject({ name: 'provider', ok: false });
     provider.mockReturnValue(real([{ name: 'computer image', ok: false, detail: 'The computer image is being built' }]));
@@ -120,6 +128,9 @@ describe('the readiness check', () => {
     provider.mockReturnValue(real([]));
     settings.mockResolvedValue({ ...FULL, reserveMicros: null });
     expect((await computerReadiness()).checks.find((check) => check.name === 'usage controls')).toMatchObject({ ok: false });
+    settings.mockResolvedValue(FULL);
+    winding.mockResolvedValue(true);
+    expect((await computerReadiness()).checks.find((check) => check.name === 'wind-down')).toMatchObject({ ok: false });
   });
 
   it('answers a failed provider check as a failed check, not an error', async () => {

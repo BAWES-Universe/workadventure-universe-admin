@@ -41,9 +41,13 @@ jest.mock('@/lib/meter-allowance', () => ({
   USUAL_CALL_ROOM_MICROS: 20_000,
   envelopeIn: jest.fn(),
 }));
+jest.mock('@/lib/capability-pause', () => ({ computersArePaused: jest.fn().mockResolvedValue(false) }));
+jest.mock('@/lib/computer', () => ({ isWindingDown: jest.fn().mockResolvedValue(false) }));
 jest.mock('@/lib/computer-provider', () => ({ getComputerProvider: jest.fn(() => ({ microsPerMinute: () => 6_000 })) }));
 
 import { envelopeIn } from '@/lib/meter-allowance';
+import { computersArePaused } from '@/lib/capability-pause';
+import { isWindingDown } from '@/lib/computer';
 import { getComputerProvider } from '@/lib/computer-provider';
 
 const envelope = (over: Partial<Envelope> = {}): Envelope => ({
@@ -102,9 +106,10 @@ describe('the budget in its parts', () => {
 });
 
 describe('what blocks new work', () => {
-  const base = (over: Partial<Parameters<typeof workLineOf>[0]> = {}, parts?: BudgetParts) => workLineOf({ missing: [], parts: parts ?? budgetPartsOf(envelope(), 10_000_000, 60_000), running: 0, slotsAll: 3, ...over });
+  const base = (over: Partial<Parameters<typeof workLineOf>[0]> = {}, parts?: BudgetParts) => workLineOf({ paused: false, winding: false, missing: [], parts: parts ?? budgetPartsOf(envelope(), 10_000_000, 60_000), running: 0, slotsAll: 3, ...over });
 
   it('is open when there is room and a slot', () => expect(base().state).toBe('open'));
+  it('says paused first, whatever else is true', () => expect(base({ paused: true, winding: true, missing: ['poolCeilingMicros'] }).state).toBe('paused'));
   it('says a setting is empty rather than showing zeros', () => expect(base({ missing: ['poolCeilingMicros'] }).state).toBe('not_set'));
   it('names our budget as the blocker, and says topping up does not clear it', () => {
     const line = base({}, budgetPartsOf(envelope(), 2_000_000, 60_000));
@@ -210,6 +215,15 @@ describe('the read-only look', () => {
     expect(view.crossCheck.rows[0].same).toBe(false);
   });
 
+  it('reads the team blockers inside the same snapshot, and a failed read fails the look instead of showing open', async () => {
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect((computersArePaused as jest.Mock).mock.calls[0][0]).toHaveProperty('appSetting');
+    expect((isWindingDown as jest.Mock).mock.calls[0][0]).toHaveProperty('appSetting');
+    expect(view.work.state).toBe('open');
+    (isWindingDown as jest.Mock).mockRejectedValueOnce(new Error('db down'));
+    await expect(readComputerMoney(new Date('2026-12-04T18:00:00Z'))).rejects.toThrow('db down');
+  });
+
   it('shows no provider as such, not as a start that can go ahead', async () => {
     (getComputerProvider as jest.Mock).mockReturnValueOnce(null);
     const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
@@ -221,5 +235,11 @@ describe('the read-only look', () => {
     const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
     expect(view.jobs.running).toBe(1);
     expect(view.work.state).toBe('slots_busy');
+  });
+
+  it('puts the pause above everything on the work line', async () => {
+    (computersArePaused as jest.Mock).mockResolvedValueOnce(true);
+    const view = await readComputerMoney(new Date('2026-12-04T18:00:00Z'));
+    expect(view.work.state).toBe('paused');
   });
 });

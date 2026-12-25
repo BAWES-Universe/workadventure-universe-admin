@@ -180,9 +180,19 @@ run('Instant comes back by itself', () => {
     expect(await resumeInstant(null, first)).toMatchObject({ paused: true, reason: 'price_drift' });
   });
 
-  it('holds nothing for a stop made by hand before the switch was removed', async () => {
+  it('keeps a stop made by hand, before the buttons were removed, until it is started again: no wait and no fault lifts it', async () => {
     await prisma.appSetting.create({ data: { key: 'instant-state', value: { paused: true, reason: 'manual', at: new Date().toISOString() } } });
+    await pauseInstant('price_drift');
+    expect(await instantPauseNow(later(100_000), null, true)).toMatchObject({ paused: true, reason: 'manual' });
+    expect((await resumeInstant('boss')).paused).toBe(false);
     expect((await getInstantPause()).paused).toBe(false);
-    expect((await instantPauseNow(new Date(), null)).paused).toBe(false);
+  });
+
+  it('when asked to try now it does not sit out the wait, and a price stop is still checked first', async () => {
+    await pauseInstant('provider_empty');
+    expect((await instantPauseNow(new Date(), null, true)).paused).toBe(false);
+    await pauseInstant('price_drift');
+    expect((await instantPauseNow(new Date(), prices(() => 'higher').adapter, true)).paused).toBe(true);
+    expect((await instantPauseNow(new Date(), prices(() => 'as_listed').adapter, true)).paused).toBe(false);
   });
 });

@@ -1,0 +1,218 @@
+import { prisma } from '@/lib/db';
+import { getAdapter } from '@/lib/app-adapter';
+import { getCapabilityPause } from '@/lib/capability-pause';
+import { isWindingDown } from '@/lib/computer';
+import { getComputerProvider } from '@/lib/computer-provider';
+import { giveBackOverview } from '@/lib/computer-fault-ops';
+import { instantPauseNow, instantRetryAt } from '@/lib/instant/recover';
+import { getInstantLimits, type InstantPause } from '@/lib/instant/state';
+import { instantAppOf } from '@/lib/instant/values';
+import { peopleStopped, type StopKey } from '@/lib/stops/noticed';
+import { codeJobPauseNow, codeJobRetryAt } from '@/lib/workbench/state';
+
+export type { StopKey };
+
+/**
+ * Everything that has stopped, in one shape: what broke, who it reaches, what fixes it and what happens next (the Status page and
+ * what an admin's Brick tells them). A new kind of stop is one more function in `SOURCES`.
+ */
+
+export interface StopLink {
+  label: string;
+  /** An https address, or an Orbit page ("/admin/..."). */
+  href: string;
+}
+
+export interface Stop {
+  key: StopKey;
+  title: string;
+  cause: string;
+  since: string | null;
+  /** How many people have met it since it began. */
+  people: number;
+  fix: string;
+  after: string;
+  /** When Universe next tries by itself, when there is such a time. */
+  retryAt: string | null;
+  link: StopLink | null;
+  /** `try-again`: it stopped itself. `start-again`: a person stopped it, before the buttons were removed. */
+  action: 'try-again' | 'start-again' | null;
+  /** Jobs on computers that are not finished, for a stop made by hand. */
+  jobsWaiting?: number;
+  /** The stop's own reason: when it changes while still stopped, the admins are told again. */
+  why: string;
+}
+
+export interface Working {
+  key: string;
+  name: string;
+  detail: string;
+}
+
+/** The account page of the service Instant Apps and Apps run on, where credit is added. */
+const SERVICE_ACCOUNT: StopLink = { label: 'Open the service’s account page', href: 'https://dashboard.composio.dev' };
+
+const BY_HAND = {
+  fix: 'Nothing is broken. Start it when you want it back.',
+  after: 'It stays stopped until you do.',
+  retryAt: null,
+  link: null,
+  action: 'start-again' as const,
+};
+
+/** After "every": "5 minutes", "hour", "2 hours". */
+const minutesWords = (minutes: number): string => (minutes === 1 ? 'minute' : minutes === 60 ? 'hour' : minutes > 60 && minutes % 60 === 0 ? `${minutes / 60} hours` : `${minutes} minutes`);
+
+/** What the runs before a "too many failures" stop show. */
+async function failureWords(pause: InstantPause, windowMinutes: number): Promise<string> {
+  const at = pause.at ? new Date(pause.at) : new Date();
+  const finishedAt = { gte: new Date(at.getTime() - windowMinutes * 60_000), lte: at };
+  const [done, failed] = await Promise.all([
+    prisma.instantRun.count({ where: { state: { in: ['succeeded', 'failed'] }, finishedAt } }),
+    prisma.instantRun.groupBy({ by: ['toolkit'], where: { state: 'failed', finishedAt, OR: [{ reason: null }, { reason: { not: 'invalid_request' } }] }, _count: { _all: true } }),
+  ]);
+  const count = failed.reduce((sum, row) => sum + row._count._all, 0);
+  if (count === 0) return 'Too many runs failed, so Universe stopped sending work.';
+  const most = [...failed].sort((a, b) => b._count._all - a._count._all)[0];
+  const app = instantAppOf(most.toolkit)?.name ?? most.toolkit;
+  return `${count} of ${Math.max(done, count)} runs failed${count > 1 ? ', most of them ' : ': '}${app}. Universe stopped sending work.`;
+}
+
+async function instantStop(now: Date): Promise<Stop | null> {
+  const pause = await instantPauseNow(now);
+  if (!pause.paused) return null;
+  const base = { key: 'instant' as const, why: pause.reason ?? 'unknown', since: pause.at, people: await peopleStopped('instant', pause.at) };
+  if (pause.reason === 'manual') return { ...base, ...BY_HAND, title: 'Instant Apps are stopped', cause: 'Someone stopped them by hand, before the Pause buttons were removed.' };
+  if (pause.reason === 'unreadable') {
+    return { ...base, title: 'Instant Apps are resting', cause: 'Universe could not read whether they are stopped, so nothing runs.', fix: 'Nothing for you to do.', after: 'It clears when the database answers again.', retryAt: null, link: null, action: null };
+  }
+  const window = (await getInstantLimits()).pauseWindowMinutes;
+  const stop = { ...base, title: 'Instant Apps are resting', retryAt: instantRetryAt(pause, window), action: 'try-again' as const };
+  switch (pause.reason) {
+    case 'provider_empty':
+      return {
+        ...stop,
+        cause: 'The service they run on says its account is out of credit.',
+        fix: 'Add credit at that service.',
+        after: `It tries again every ${minutesWords(window)} and starts by itself.`,
+        link: SERVICE_ACCOUNT,
+      };
+    case 'price_over_top':
+    case 'price_drift':
+      return {
+        ...stop,
+        cause: pause.reason === 'price_over_top' ? 'A run cost more than the most Universe allows for it.' : 'The service’s prices went above what Universe charges.',
+        fix: 'Universe needs the new price, or the service has to bring it down.',
+        after: 'It reads the prices again by itself and starts only when none is higher.',
+        link: null,
+      };
+    default:
+      return { ...stop, cause: await failureWords(pause, window), fix: 'Usually nothing: the service has to start answering again.', after: 'It tries again by itself, waiting longer each time it fails again.', link: null };
+  }
+}
+
+async function codeJobStop(now: Date): Promise<Stop | null> {
+  const pause = await codeJobPauseNow(now);
+  if (!pause.paused) return null;
+  const base = { key: 'code-jobs' as const, why: pause.reason ?? 'unknown', since: pause.at, people: await peopleStopped('code-jobs', pause.at) };
+  if (pause.reason === 'manual') return { ...base, ...BY_HAND, title: 'Code jobs are stopped', cause: 'Someone stopped them by hand.' };
+  if (pause.reason === 'unreadable') {
+    return { ...base, title: 'Code jobs are resting', cause: 'Universe could not read whether they are stopped, so nothing starts.', fix: 'Nothing for you to do.', after: 'It clears when the database answers again.', retryAt: null, link: null, action: null };
+  }
+  return {
+    ...base,
+    title: 'Code jobs are resting',
+    cause: 'The AI service ran tools of its own during a job, which Universe does not allow, so no new job starts.',
+    fix: 'The service has to stop doing that. Ask your Brick if it happens again.',
+    after: 'Universe tries one job again by itself, waiting twice as long each time it happens again.',
+    retryAt: await codeJobRetryAt(pause, (await getInstantLimits()).pauseWindowMinutes),
+    link: null,
+    action: 'try-again',
+  };
+}
+
+async function computerRouteStop(): Promise<Stop | null> {
+  if (!getComputerProvider()) return null;
+  const overview = await giveBackOverview();
+  const stopped = overview.routes.filter((route) => route.paused);
+  if (stopped.length === 0) return null;
+  const window = (await getInstantLimits()).pauseWindowMinutes;
+  return {
+    key: 'computer-route',
+    why: 'failing',
+    title: 'Computer work is resting',
+    cause: `The AI that computer jobs run on failed for ${Math.max(...stopped.map((route) => route.failedPeople))} people in the last ${minutesWords(window)}, so Universe stopped sending it work.`,
+    since: null,
+    people: Math.max(...stopped.map((route) => route.failedPeople)),
+    fix: 'Usually nothing. If it goes on, check the AI service’s key and balance.',
+    after: `It starts by itself after ${window === 60 ? 'an hour' : window === 1 ? 'a minute' : minutesWords(window)} without failures.`,
+    retryAt: null,
+    link: { label: 'Open Universe AI', href: '/admin/ai-providers' },
+    action: null,
+  };
+}
+
+async function appsStop(): Promise<Stop | null> {
+  const pause = await getCapabilityPause('apps');
+  if (!pause.paused) return null;
+  return {
+    key: 'apps',
+    why: pause.reason ?? 'manual',
+    since: pause.at,
+    people: await peopleStopped('apps', pause.at),
+    ...(pause.reason === 'unreadable'
+      ? { title: 'Apps are resting', cause: 'Universe could not read whether they are stopped, so nothing runs.', fix: 'Nothing for you to do.', after: 'It clears when the database answers again.', retryAt: null, link: null, action: null }
+      : { ...BY_HAND, title: 'Apps are stopped', cause: 'Someone stopped them by hand, before the Pause buttons were removed.' }),
+  };
+}
+
+async function computersStop(): Promise<Stop | null> {
+  const [pause, winding] = await Promise.all([getCapabilityPause('computers'), isWindingDown()]);
+  if (!pause.paused && !winding) return null;
+  // Jobs in line start by themselves once computers are back; one the person or their month paused does not
+  const jobsWaiting = await prisma.computerJob.count({ where: { status: 'queued', OR: [{ queuedFor: null }, { queuedFor: { not: 'paused' } }] } });
+  return {
+    key: 'computers',
+    why: pause.reason ?? 'manual',
+    since: pause.at,
+    people: await peopleStopped('computers', pause.at),
+    ...(pause.reason === 'unreadable'
+      ? { title: 'Brick computers are resting', cause: 'Universe could not read whether they are stopped, so no job starts.', fix: 'Nothing for you to do.', after: 'It clears when the database answers again.', retryAt: null, link: null, action: null }
+      : { ...BY_HAND, title: 'Brick computers are stopped', cause: 'Someone stopped them by hand, before the Pause buttons were removed.', jobsWaiting }),
+  };
+}
+
+const SOURCES: ((now: Date) => Promise<Stop | null>)[] = [instantStop, codeJobStop, () => computerRouteStop(), () => appsStop(), () => computersStop()];
+
+/** What has stopped now. A source that cannot be read fails the whole read: the page never says "working" on a guess. */
+export async function readStops(now: Date = new Date()): Promise<Stop[]> {
+  const stops = await Promise.all(SOURCES.map((source) => source(now)));
+  return stops.filter((stop): stop is Stop => stop !== null);
+}
+
+const count = (n: number, one: string, many = `${one}s`): string => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
+
+/** The rest, each with one true fact about the last day. A thing that is not set up on this server has no line. */
+export async function readWorking(stops: Stop[], now: Date = new Date(), today: Date | null = null): Promise<Working[]> {
+  // The viewer's own "today" when it is one, else the last 24 hours
+  const sinceTheirs = today !== null && today.getTime() <= now.getTime() && now.getTime() - today.getTime() <= 26 * 60 * 60_000;
+  const day = { gte: sinceTheirs ? today : new Date(now.getTime() - 24 * 60 * 60_000) };
+  const period = sinceTheirs ? 'today' : 'in the last 24 hours';
+  const stopped = new Set(stops.map((stop) => stop.key));
+  const rows: Working[] = [];
+  const answers = await prisma.meterEvent.count({ where: { kind: 'model_call', pool: 'chat', occurredAt: day } });
+  rows.push({ key: 'ai', name: 'AI replies', detail: `${count(answers, 'answer')} ${period}` });
+  if (getComputerProvider() && !stopped.has('computers') && !stopped.has('computer-route')) {
+    const on = await prisma.brickComputer.count({ where: { machine: { in: ['waking', 'working', 'restoring'] } } });
+    rows.push({ key: 'computers', name: 'Brick computers', detail: `${on} ${on === 1 ? 'is' : 'are'} on` });
+  }
+  if (getAdapter() && !stopped.has('apps')) {
+    const uses = await prisma.meterEvent.count({ where: { kind: 'app_use', occurredAt: day } });
+    rows.push({ key: 'apps', name: 'Connected Apps', detail: `${count(uses, 'use')} ${period}` });
+  }
+  if (getAdapter()?.instant && !stopped.has('instant')) {
+    const runs = await prisma.instantRun.count({ where: { state: 'succeeded', finishedAt: day } });
+    rows.push({ key: 'instant', name: 'Instant Apps', detail: `${count(runs, 'run')} ${period}` });
+  }
+  return rows;
+}

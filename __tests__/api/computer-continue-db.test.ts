@@ -32,6 +32,7 @@ import { prepareJob, startTurn } from '@/lib/computer-broker';
 import { carriedOnFrom, carryOnFrom, retryCandidate } from '@/lib/computer-continue';
 import { continuableEnding, CONTINUES_AFTER } from '@/lib/computer-values';
 import { GET, POST } from '@/app/api/bots/[id]/computer-jobs/route';
+import { resumeCapability } from '@/lib/capability-pause';
 import { cancelJob } from '@/lib/computer-job-controls';
 import { ownerSpendAllowed } from '@/lib/spend-rules';
 
@@ -425,6 +426,18 @@ run('"try again" carries on in the same conversation (piece 8), in a real databa
       const third = await tryAgain(sara, old, minutes(8), { startKey: key(), acks: true });
       expect(third).toMatchObject({ ok: true, continued: true, job: { id: first.job.id } });
       expect(await prisma.computerJob.count({ where: { continuesJobId: old } })).toBe(1);
+    });
+
+    it('computers paused by the team: no continuation starts, like any start', async () => {
+      const { sara, jobId: old } = await failedAsOurs('c-paused');
+      // As the Pause button left it, before the buttons were removed
+      await prisma.appSetting.upsert({ where: { key: 'computer-pause' }, create: { key: 'computer-pause', value: { paused: true, at: new Date().toISOString() } }, update: { value: { paused: true, at: new Date().toISOString() } } });
+      try {
+        expect(await tryAgain(sara, old)).toEqual({ ok: false, reason: 'paused' });
+        expect(await prisma.computerJob.count({ where: { continuesJobId: old } })).toBe(0);
+      } finally {
+        await resumeCapability('computers', sara.id);
+      }
     });
 
     it('the month used up: the continuation waits in line with its work saved, like any start, and is still the one continuation', async () => {

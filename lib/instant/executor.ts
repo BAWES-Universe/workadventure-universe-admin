@@ -8,6 +8,7 @@ import { monthOf } from '@/lib/meter-values';
 import { brickHasApp } from '@/lib/instant/asker';
 import { getInstantFunds, type InstantFunds } from '@/lib/instant/funds';
 import { instantPauseNow } from '@/lib/instant/recover';
+import { noteStopped } from '@/lib/stops/noticed';
 import { toolSchemas } from '@/lib/instant/schema-cache';
 import { getInstantLimits, getInstantPause, pauseInstant } from '@/lib/instant/state';
 import {
@@ -146,7 +147,10 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
   if (!instant) return refuse('not_set');
   const limits = await getInstantLimits();
   if (missingInstantLimits(limits).length > 0) return refuse('not_set');
-  if ((await instantPauseNow(now, adapter)).paused) return refuse('paused');
+  if ((await instantPauseNow(now, adapter)).paused) {
+    await noteStopped('instant', input.personId);
+    return refuse('paused');
+  }
 
   const admitted = admitInstantTool(input.tool, input.arguments);
   if (!admitted.ok) return refuse(admitted.reason);

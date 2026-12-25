@@ -1118,8 +1118,10 @@ run('cold storage for a Brick’s computer, in a real database', () => {
       expect(bucket.objects.size).toBe(2);
     });
 
-    it('does nothing for a provider that keeps its computers where they are', async () => {
+    it('does nothing for a provider that keeps its computers where they are, and nothing while a wind-down is on', async () => {
       const brick = await idleBrick();
+      expect((await coldStep(provider, NOW, true)).packed).toBe(0);
+      expect((await row(brick.botId)).machine).toBe('resting');
       const bare = { ...provider, prepack: undefined } as unknown as FakeComputerProvider;
       expect(await packAway(brick.botId, bare, NOW)).toBe('skipped');
     });

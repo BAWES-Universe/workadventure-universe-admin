@@ -48,12 +48,15 @@ import { setPowerTimingForTests } from '@/lib/computer-power';
 import { FILES_LIST_COMMAND } from '@/lib/computer-files';
 import {
   computerView,
+  continueWindDown,
   fillInDetails,
   detailsKey,
   dismissComputerNotice,
   finishJob,
   giveComputer,
   handBack,
+  isWindingDown,
+  liftWindDown,
   planEffect,
   renewJob,
   getJob,
@@ -65,8 +68,10 @@ import {
   startFenceOf,
   START_MARK_MS,
   startMarkTiming,
+  startWindDown,
   stopJobFor,
   sweepComputers,
+  windDownStatus,
   takeOver,
   turnOffComputer,
 } from '@/lib/computer';
@@ -2117,7 +2122,8 @@ run('a Brick’s computer, in a real database', () => {
       await giveComputer(sara.brickId, sara.id);
       const startKey = keyOf();
       const ask = () => startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form', startKey, origin: { kind: 'dm', ref: ref('sig') } }, NOW);
-      // The first start is held after it found no job of this key and before it saves its own (at the door of the transaction that makes the job)
+      // The first start is held after it found no job of this key and before it saves its own (its read of whether computers are paused is the second read of that setting)
+      let reads = 0;
       let reached: () => void = () => undefined;
       const at = new Promise<void>((resolve) => {
         reached = resolve;
@@ -2126,13 +2132,12 @@ run('a Brick’s computer, in a real database', () => {
       const goOn = new Promise<void>((resolve) => {
         go = resolve;
       });
-      const real = prisma.$transaction.bind(prisma);
-      let held = false;
-      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: Parameters<typeof real>) => {
-        if (held) return real(...args);
-        held = true;
+      const real = prisma.appSetting.findUnique.bind(prisma.appSetting);
+      const spy = jest.spyOn(prisma.appSetting, 'findUnique').mockImplementation(((args: never) => {
+        reads += 1;
+        if (reads !== 2) return real(args);
         reached();
-        return goOn.then(() => real(...args));
+        return goOn.then(() => real(args));
       }) as never);
       let first: Promise<unknown> = Promise.resolve();
       try {
@@ -2840,7 +2845,104 @@ run('a Brick’s computer, in a real database', () => {
       expect(await prisma.brickPurge.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ machinePending: false, copyPending: false, doneAt: expect.any(Date) });
     });
   });
-  describe('a machine that did not come up', () => {
+  describe('the team’s wind-down', () => {
+    it('closes the door first: no new job starts and no computer is given, and every job and machine is ended and proven stopped', async () => {
+      const sara = await person('sara');
+      const omar = await person('omar');
+      await giveComputer(sara.brickId, sara.id);
+      await giveComputer(omar.brickId, omar.id);
+      const running = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      const waiting = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, NOW);
+      const other = await startJob({ botId: omar.brickId, personId: omar.id, title: 'C' }, NOW);
+      if (!running.ok || !waiting.ok || !other.ok) throw new Error('did not start');
+      const status = await startWindDown('team@example.test', minutes(3));
+      expect(status).toMatchObject({ on: true, by: 'team@example.test', jobsLeft: 0, machinesLeft: 0 });
+      for (const id of [running.job.id, waiting.job.id, other.job.id]) expect(await prisma.computerJob.findUniqueOrThrow({ where: { id } })).toMatchObject({ status: 'stopped', endedBy: 'off', agentResponseId: null });
+      // The time that ran is counted, and the room is settled
+      expect(await prisma.meterEvent.count({ where: { eventId: `computer:${running.job.id}:time` } })).toBe(1);
+      expect(await prisma.meterReservation.count({ where: { state: 'held', reservationKey: { startsWith: 'computer:' } } })).toBe(0);
+      // Both machines are not running any more, and the files stay
+      expect(await provider.awake(`fake-${sara.brickId}`)).toBe(false);
+      expect(await provider.awake(`fake-${omar.brickId}`)).toBe(false);
+      expect((await computerView(sara.brickId, sara.id))?.files.savedAt).not.toBeNull();
+      // Nothing new starts, nothing is given, and a machine that was never made is never made
+      expect(await startJob({ botId: sara.brickId, personId: sara.id, title: 'D' }, minutes(4))).toEqual({ ok: false, reason: 'not_open' });
+      const lena = await person('lena');
+      expect(await giveComputer(lena.brickId, lena.id)).toEqual({ ok: false, reason: 'not_open' });
+      expect(provider.calls.filter((call) => call.name === 'create')).toHaveLength(2);
+    });
+
+    it('is proven machine by machine: a stop that did not take leaves the machine for the next sweep, which finishes it', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      const ref = `fake-${sara.brickId}`;
+      provider.stuckAwake.add(ref);
+      // The rest after the job also leaves it up, so the machine is still billed
+      const status = await startWindDown('team@example.test', minutes(1));
+      expect(status.machinesLeft).toBe(1);
+      // Not proved asleep: nothing may use it, and it is still counted and tried again
+      expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('stopping');
+      provider.stuckAwake.delete(ref);
+      await sweepComputers(minutes(2));
+      expect(await windDownStatus()).toMatchObject({ on: true, jobsLeft: 0, machinesLeft: 0 });
+      expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('stopped');
+    });
+
+    it('a stop that is refused leaves the machine to be stopped again, never left resting or recorded as stopped', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      const ref = `fake-${sara.brickId}`;
+      // Ending the last job rests the machine; the stop that follows is refused and the machine stays up
+      provider.failNext.stop = true;
+      provider.stuckAwake.add(ref);
+      await startWindDown('team@example.test', minutes(1));
+      expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('stopping');
+      expect((await windDownStatus()).machinesLeft).toBe(1);
+      provider.stuckAwake.delete(ref);
+      await continueWindDown(minutes(2));
+      expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('stopped');
+      expect((await windDownStatus()).machinesLeft).toBe(0);
+    });
+
+    it('a look that cannot say whether the machine runs (an undocumented status) does not stop the wind-down: the machine is still stopped', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      const ref = `fake-${sara.brickId}`;
+      const look = provider.awake.bind(provider);
+      provider.awake = async () => {
+        throw new Error('status hibernating');
+      };
+      try {
+        provider.calls.length = 0;
+        await startWindDown('team@example.test', minutes(1));
+        expect(provider.calls.filter((call) => call.name === 'stop' && call.ref === ref).length).toBeGreaterThan(0);
+      } finally {
+        provider.awake = look;
+      }
+    });
+
+    it('a Brick whose return from cold storage holds the claim is left to the return: its machine is not saved or stopped under it', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const ref = `fake-${sara.brickId}`;
+      // The return made its computer and wrote it down; it is now filling it from the copy
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { machine: 'restoring', packStage: 'returning', packClaimId: 'claim-1', packClaimedAt: new Date(), providerRef: ref } });
+      await startWindDown('team@example.test', minutes(1));
+      await continueWindDown(minutes(2));
+      expect(provider.calls.filter((call) => call.name === 'stop' || call.name === 'saveFiles')).toEqual([]);
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ machine: 'restoring', packStage: 'returning', providerRef: ref });
+      // Once the return is over and the machine is awake, the wind-down stops it
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { machine: 'waking', packStage: null, packClaimId: null, packClaimedAt: null } });
+      await continueWindDown(minutes(3));
+      expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('stopped');
+    });
+
     it('a machine that is awake and not ready is stopped, and stopped again by the sweep when that did not take', async () => {
       const sara = await person('sara');
       await giveComputer(sara.brickId, sara.id);
@@ -2863,6 +2965,37 @@ run('a Brick’s computer, in a real database', () => {
       expect(await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW)).toEqual({ ok: false, reason: 'broken_start' });
       expect(provider.calls.filter((call) => call.name === 'stop')).toHaveLength(1);
       expect(await provider.awake(`fake-${sara.brickId}`)).toBe(false);
+    });
+
+    it('a job that was in line when it started does not start in a sweep, and the keys of a job it ended are refused', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      const second = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, NOW);
+      if (!first.ok || !second.ok) throw new Error('no');
+      const minted = await mintJobToken(first.job.id, 'model', minutes(0));
+      if (!minted.ok) throw new Error('no key');
+      await startWindDown('team@example.test', minutes(1));
+      expect(await verifyJobToken(minted.token, 'model', minutes(2))).toMatchObject({ ok: false });
+      await sweepComputers(minutes(2));
+      expect(await prisma.computerJob.count({ where: { botId: sara.brickId, status: { in: ['queued', 'running', 'waiting'] } } })).toBe(0);
+      expect(await prisma.computerJobToken.count({ where: { jobId: { in: [first.job.id, second.job.id] }, revokedAt: null } })).toBe(0);
+    });
+
+    it('asked twice is the same, and lifting it opens the door again: a stopped machine wakes for the next job', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      const first = await startWindDown('team@example.test', minutes(1));
+      const second = await startWindDown('someone-else@example.test', minutes(2));
+      expect(second.since).toBe(first.since);
+      expect(second.by).toBe('team@example.test');
+      expect(await isWindingDown()).toBe(true);
+      expect((await liftWindDown('team@example.test')).on).toBe(false);
+      const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(3));
+      expect(again.ok && again.job.status).toBe('running');
+      expect(await provider.awake(`fake-${sara.brickId}`)).toBe(true);
     });
   });
   describe('the screen, through the bot server', () => {
