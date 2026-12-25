@@ -47,7 +47,7 @@ run('the work identity of versions made before it was kept', () => {
     return { id, rows };
   };
   // What a delete does first: it looks, and closes what cannot be compared once the page is gone
-  const lastLook = (userId: string, with_: unknown, leaving: string) => reconcileWork(userId, with_ as ArtifactFiles, leaving);
+  const lastLook = (userId: string, with_: unknown, leaving: string) => reconcileWork(userId, with_ as ArtifactFiles, leaving, true);
   const remove = async (userId: string, artifactId: string, with_: unknown = files) => {
     const identifier = (await prisma.user.findUniqueOrThrow({ where: { id: userId } })).uuid;
     await deleteArtifact(artifactId, { person: { identifier, signedIn: true }, inChat: false }, { files: { ...(with_ as typeof files), remove: async () => {} } as unknown as ArtifactFiles, now: new Date() });
@@ -490,6 +490,23 @@ run('the work identity of versions made before it was kept', () => {
     expect(stopped).toBeGreaterThan(0);
   });
 
+  it('reads the page being acted on first, so silent files elsewhere do not use up its time', async () => {
+    const owner = await person();
+    const old = await page(owner, null, [{ content: 'first' }, ...Array.from({ length: 16 }, () => ({ summary: 'Restored version 1', content: 'first' }))]);
+    const acted = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'other' }]);
+    const before = { ...readLimits };
+    Object.assign(readLimits, { oneMs: 100, allMs: 150 });
+    const silent = { ...files, get: (key: string) => (key.startsWith(`t/${old.id}/`) ? new Promise<string>(() => {}) : files.get(key)) };
+    try {
+      await lastLook(owner, silent, acted.id);
+    } finally {
+      Object.assign(readLimits, before);
+    }
+
+    expect(await works([acted.rows[1]])).toEqual([acted.rows[1]]);
+    expect(await works([old.rows[1]])).toEqual([null]);
+  });
+
   it('knows a restore of an unreadable one for other work when the two files differ', async () => {
     const owner = await person();
     const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }, { summary: 'Restored version 2', content: 'other' }]);
@@ -697,7 +714,7 @@ run('the work identity of versions made before it was kept', () => {
     const failing = jest.spyOn(prisma, '$executeRaw').mockRejectedValue(new Error('database gone'));
     try {
       await expect(reconcileWork(owner, files)).resolves.toBeUndefined();
-      await expect(reconcileWork(owner, files, source.id)).rejects.toThrow('database gone');
+      await expect(reconcileWork(owner, files, source.id, true)).rejects.toThrow('database gone');
     } finally {
       failing.mockRestore();
       said.mockRestore();

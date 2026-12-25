@@ -1085,7 +1085,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
     if (!isOpenByLink(artifact)) throw new ArtifactError('not_shared', 409, 'Share it with anyone with the link, or make it Public, before publishing.');
     const row = await findVersion(artifact, input.version ?? artifact.latestVersion);
     // Asked before the write. A link that showed every change has already shown this version
-    if (who.userId !== null) await reconcileWork(who.userId, ctx.files);
+    if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id);
     const seen = who.userId === null ? { shown: false, unsureOf: [] } : await wasShown(prisma, who.userId, artifact.id, row.number);
     const previouslyPublished = linkFollowsLatest(artifact) || seen.shown;
     const destination = destinationOf(artifact);
@@ -1451,7 +1451,7 @@ export async function restoreVersion(id: string, number: number, viewer: Viewer,
   const { maxBytes, maxVersions, maxMediaBytes } = await limitsOf(ctx);
   checkVersionRoom(artifact.latestVersion, maxVersions);
   // Before the version is read: a restore carries the identity of what it was restored from
-  if (who.userId !== null) await reconcileWork(who.userId, files);
+  if (who.userId !== null) await reconcileWork(who.userId, files, artifact.id);
   const source = await findVersion(artifact, number);
   if (source.number === artifact.latestVersion) throw new ArtifactError('already_latest', 409, 'That is the latest version already.');
   const kind = artifact.kind as ArtifactKind;
@@ -1510,7 +1510,7 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
   requireOpen(artifact, who, ctx.now);
   requireOwner(artifact, who);
   // While this page is still there to compare with: a copy of it is not new work because it is gone
-  if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id);
+  if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id, true);
   const keys = await prisma.$transaction(async (tx) => {
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
@@ -1547,7 +1547,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
   const shown = shownTo(source, who, version);
   const own = who.userId !== null && source.ownerId === who.userId;
   // Before the version is read: a copy of one's own page carries its identity
-  if (own) await reconcileWork(who.userId!, files);
+  if (own) await reconcileWork(who.userId!, files, source.id);
   const row = await findShown(source, shown);
   const kind = source.kind as ArtifactKind;
   const content = await files.get(row.fileKey);

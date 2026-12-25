@@ -192,15 +192,18 @@ async function sameCarried(row: Candidate, files: Files): Promise<boolean | null
 /**
  * A summary that reads "Restored version 2" or "Copy of version 2" is free text, so it only says where to look: the version is
  * that work again when its file and what it carries are the same. Otherwise it is work of its own, and is marked so. Answers
- * with the versions that could not be told apart yet, which stay blank and are looked at again the next time.
+ * with the versions that could not be told apart yet, which stay blank and are looked at again the next time. Those that
+ * touch the page being acted on are read first, so slow files elsewhere do not use up the time they need.
  */
-async function settleRestoresAndCopies(userId: string, files: Files): Promise<Candidate[]> {
+async function settleRestoresAndCopies(userId: string, files: Files, page?: string): Promise<Candidate[]> {
   const candidates = await candidatesOf(prisma, userId);
   if (!candidates.length) return [];
   // Oldest first, so what a restore was restored from is settled before it
   const order = await prisma.artifactVersion.findMany({ where: { id: { in: candidates.map((row) => row.id) } }, select: { id: true }, orderBy: [{ createdAt: 'asc' }, { number: 'asc' }] });
   const byId = new Map(candidates.map((row) => [row.id, row]));
-  const rows = order.map(({ id }) => byId.get(id)!);
+  const elsewhere = (row: Candidate) => Number(row.artifactId !== page && row.sourceArtifactId !== page);
+  // Oldest first within each, and `follow` moves a row that was settled before what it came from
+  const rows = order.map(({ id }) => byId.get(id)!).sort((a, b) => elsewhere(a) - elsewhere(b));
   const unsettled = new Map<string, Candidate>();
   for (let start = 0; start < rows.length; start += AT_A_TIME) {
     const batch = rows.slice(start, start + AT_A_TIME);
@@ -338,19 +341,20 @@ async function closeComparisons(tx: Prisma.TransactionClient, userId: string, le
 }
 
 /**
- * A publish, restore or copy is never refused because this bookkeeping could not be done. `leaving` names a page that is about
- * to be deleted: if a database step fails then, this throws, so the page stays and the delete can be asked for again.
+ * A publish, restore or copy is never refused because this bookkeeping could not be done. `page` is the one being acted on.
+ * `leaving` says it is about to be deleted: if a database step fails then, this throws, so the page stays and the delete can
+ * be asked for again.
  */
-export async function reconcileWork(userId: string, files: Files, leaving?: string): Promise<void> {
+export async function reconcileWork(userId: string, files: Files, page?: string, leaving = false): Promise<void> {
   try {
-    const unsettled = await settleRestoresAndCopies(userId, bounded(files));
+    const unsettled = await settleRestoresAndCopies(userId, bounded(files), page);
     await follow(prisma, userId);
     await nameRevisions(prisma, userId, unsettled.map((row) => row.id));
     await keepSeen(prisma, userId);
     await settleCredit(userId);
-    if (leaving !== undefined) await prisma.$transaction((tx) => closeComparisons(tx, userId, leaving));
+    if (leaving && page !== undefined) await prisma.$transaction((tx) => closeComparisons(tx, userId, page));
   } catch (error) {
     console.error('[DailyPublishing] Could not look at earlier versions:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error instanceof Error ? error.name : 'unknown');
-    if (leaving !== undefined) throw error;
+    if (leaving) throw error;
   }
 }
