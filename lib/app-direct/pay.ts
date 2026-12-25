@@ -273,7 +273,9 @@ export async function readPageJob(input: { botId: string; serverId: string; arti
 /** Stops a page taking payments: the owner's, and at once. A checkout already open can still finish, and is still checked. */
 export async function stopPageJob(ownerId: string, jobId: string): Promise<boolean> {
   const result = await prisma.appPageJob.updateMany({ where: { id: jobId, ownerId, status: 'active' }, data: { status: 'stopped', stoppedAt: new Date() } });
-  return result.count > 0;
+  if (result.count > 0) return true;
+  // Already stopped (an answer that got lost, another tab) is what was asked for, so it is not an error
+  return (await prisma.appPageJob.count({ where: { id: jobId, ownerId } })) > 0;
 }
 
 export interface JobSummary extends JobView {
@@ -281,20 +283,65 @@ export interface JobSummary extends JobView {
   /** Orders paid, and orders still open, for this page. */
   paid: number;
   open: number;
+  /**
+   * Orders confirmed paid since the time asked about (the owner's start of day): real ones, and test ones apart. 0 when no time was asked about.
+   * The time is when Orbit learned of the payment (`paidAt`), since a payment service is not asked for its own: a late confirmation counts then.
+   */
+  paidSince: number;
+  testPaidSince: number;
+  /** False when a checkout would refuse whoever tried: stopped, the page gone, the app set up again since the terms were made, or its key unreadable. */
+  takesPayments: boolean;
+  /** The terms are on a version the page's link does not show yet: its visitors can pay only after the owner publishes. */
+  waitsForPublish: boolean;
+}
+
+/** A key that cannot be read (damaged, or sealed with a key we no longer have) starts no payment. */
+function keyReadable(connection: Parameters<typeof readKey>[0]): boolean {
+  try {
+    readKey(connection);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The pages of this person's that take payments through an app of theirs, for the Apps screen. Only theirs. */
-export async function listPageJobs(ownerId: string, connectionId?: string): Promise<JobSummary[]> {
-  const jobs = await prisma.appPageJob.findMany({
-    where: { ownerId, ...(connectionId ? { connectionId } : {}) },
-    include: { artifact: { select: { title: true } }, connection: { select: { name: true } } },
-    orderBy: { updatedAt: 'desc' },
-    take: 100,
-  });
+export async function listPageJobs(ownerId: string, connectionId?: string, since?: Date): Promise<JobSummary[]> {
+  const where = { ownerId, ...(connectionId ? { connectionId } : {}) };
+  const include = { connection: true, artifact: { select: { ...CHECKOUT_JOB.artifact.select, title: true } } } as const;
+  const orderBy = { updatedAt: 'desc' } as const;
+  // Every page that is taking payments is listed, so each can be stopped; only the stopped ones are cut off at the latest hundred.
+  // Both are read from one snapshot: a page stopped or started in between is never listed twice, or missed
+  const [active, stopped] = await prisma.$transaction(
+    [
+      prisma.appPageJob.findMany({ where: { ...where, status: 'active' }, include, orderBy }),
+      prisma.appPageJob.findMany({ where: { ...where, status: { not: 'active' } }, include, orderBy, take: 100 }),
+    ],
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }
+  );
+  const jobs = [...active, ...stopped].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
   const ids = jobs.map((job) => job.id);
-  const grouped = ids.length === 0 ? [] : await prisma.appPageOrder.groupBy({ by: ['jobId', 'status'], where: { jobId: { in: ids }, status: { in: ['paid', 'pending'] } }, _count: { _all: true } });
-  const count = (jobId: string, status: string) => grouped.find((entry) => entry.jobId === jobId && entry.status === status)?._count._all ?? 0;
-  return jobs.map((job) => ({ ...jobView(job, job.connection.name), title: job.artifact.title, paid: count(job.id, 'paid'), open: count(job.id, 'pending') }));
+  // Counted by app as well as by page: a page moved to another app keeps its job, and what the old one took is not the new one's
+  const grouped = ids.length === 0 ? [] : await prisma.appPageOrder.groupBy({ by: ['jobId', 'connectionId', 'status'], where: { jobId: { in: ids }, status: { in: ['paid', 'pending'] } }, _count: { _all: true } });
+  // `mode` is what the owner's key said when the order was made: a test payment is never counted as money taken
+  const recent = ids.length === 0 || !since ? [] : await prisma.appPageOrder.groupBy({ by: ['jobId', 'connectionId', 'mode'], where: { jobId: { in: ids }, status: 'paid', paidAt: { gte: since } }, _count: { _all: true } });
+  return jobs.map((job) => {
+    const own = (entry: { jobId: string | null; connectionId: string | null }) => entry.jobId === job.id && entry.connectionId === job.connectionId;
+    const count = (status: string) => grouped.find((entry) => own(entry) && entry.status === status)?._count._all ?? 0;
+    const taken = (test: boolean) => recent.filter((entry) => own(entry) && (entry.mode === 'test') === test).reduce((sum, entry) => sum + entry._count._all, 0);
+    // Asked as the owner, who is shown the latest version: what is left to refuse is the same for everyone
+    const terms = checkoutTerms(job, true, 'order_made');
+    return {
+      ...jobView(job, job.connection.name),
+      title: job.artifact.title,
+      paid: count('paid'),
+      open: count('pending'),
+      paidSince: taken(false),
+      testPaidSince: taken(true),
+      takesPayments: typeof terms === 'object' && terms !== null && keyReadable(job.connection),
+      waitsForPublish: waitsForPublish(job.artifactVersion, job.artifact.publishedVersion),
+    };
+  });
 }
 
 // ---- The visitor's side: one checkout ---------------------------------------------------------------------------

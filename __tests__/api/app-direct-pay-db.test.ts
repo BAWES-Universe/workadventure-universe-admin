@@ -34,7 +34,7 @@ jest.mock('@/lib/app-direct/guard', () => {
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
-import { disconnect } from '@/lib/app-connections';
+import { disconnect, readConnection } from '@/lib/app-connections';
 import { definitionSchema, hashDefinition } from '@/lib/app-direct/definition';
 import { openKeyForm, submitKey } from '@/lib/app-direct/connect';
 import { getBrickLimits, saveServerLimits } from '@/lib/bot-limits';
@@ -455,6 +455,58 @@ run('payments for pages, in a real database', () => {
       mockUser.current = { id: omar };
       expect((await stopPage(request(`/api/me/apps/pages/${made.job.id}`, { method: 'DELETE' }), params({ jobId: made.job.id }))).status).toBe(404);
       expect((await prisma.appPageJob.findUniqueOrThrow({ where: { id: made.job.id } })).status).toBe('active');
+    });
+
+    it('tells the owner what each page took since a time, real and test apart, and how many pages an app has', async () => {
+      const { id, serverId } = await connectGateway();
+      const first = await makeArtifact();
+      const second = await makeArtifact();
+      const one = await (await job(serverId, first)).json();
+      await job(serverId, second);
+      gateway();
+      const early = await checkout(first, '203.0.113.21');
+      const recent = await checkout(first, '203.0.113.22');
+      const test = await checkout(first, '203.0.113.23');
+      const since = new Date(Date.now() - 60 * 60_000);
+      await prisma.appPageOrder.update({ where: { id: early.orderId }, data: { status: 'paid', mode: 'live', paidAt: new Date(since.getTime() - 60_000) } });
+      await prisma.appPageOrder.update({ where: { id: recent.orderId }, data: { status: 'paid', mode: 'live', paidAt: new Date() } });
+      await prisma.appPageOrder.update({ where: { id: test.orderId }, data: { status: 'paid', mode: 'test', paidAt: new Date() } });
+      mockUser.current = { id: sara };
+      const read = async (query: string) => (await (await listPages(request(`/api/me/apps/pages?connectionId=${id}${query}`))).json()).pages as { artifactId: string; paid: number; paidSince: number; testPaidSince: number }[];
+      const counted = (await read(`&since=${since.toISOString()}`)).find((page) => page.artifactId === first);
+      expect(counted).toMatchObject({ paid: 3, paidSince: 1, testPaidSince: 1 });
+      // No time, or one that cannot be read, counts nothing rather than everything
+      for (const query of ['', '&since=yesterday']) expect((await read(query)).find((page) => page.artifactId === first)).toMatchObject({ paidSince: 0, testPaidSince: 0 });
+      expect((await readConnection(id, sara))?.pages).toBe(2);
+      await stopPage(request(`/api/me/apps/pages/${one.job.id}`, { method: 'DELETE' }), params({ jobId: one.job.id }));
+      expect((await readConnection(id, sara))?.pages).toBe(1);
+      expect((await read('')).map((page) => page.artifactId).sort()).toEqual([first, second].sort());
+      // Stopped already is what was asked for: a second Stop (a lost answer, another tab) is not an error
+      expect((await stopPage(request(`/api/me/apps/pages/${one.job.id}`, { method: 'DELETE' }), params({ jobId: one.job.id }))).status).toBe(200);
+    });
+
+    it('says when a page would refuse a checkout, and counts only what was taken through the app it is on now', async () => {
+      const { id, serverId } = await connectGateway();
+      const artifactId = await makeArtifact();
+      await job(serverId, artifactId);
+      gateway();
+      const paid = await checkout(artifactId, '203.0.113.31');
+      await prisma.appPageOrder.update({ where: { id: paid.orderId }, data: { status: 'paid', mode: 'live', paidAt: new Date() } });
+      mockUser.current = { id: sara };
+      const since = new Date(Date.now() - 60 * 60_000).toISOString();
+      const read = async () => (await (await listPages(request(`/api/me/apps/pages?connectionId=${id}&since=${since}`))).json()).pages[0];
+      expect(await read()).toMatchObject({ takesPayments: true, waitsForPublish: false, paid: 1, paidSince: 1 });
+      // The order was made on another app: it is that app's money, whatever page it came from
+      await prisma.appPageOrder.update({ where: { id: paid.orderId }, data: { connectionId: null } });
+      expect(await read()).toMatchObject({ paid: 0, paidSince: 0 });
+      // A key that cannot be read starts no payment, whatever the terms say
+      const { keyCipher } = await prisma.appConnection.findUniqueOrThrow({ where: { id }, select: { keyCipher: true } });
+      await prisma.appConnection.update({ where: { id }, data: { keyCipher: 'damaged' } });
+      expect(await read()).toMatchObject({ takesPayments: false });
+      await prisma.appConnection.update({ where: { id }, data: { keyCipher } });
+      expect(await read()).toMatchObject({ takesPayments: true });
+      await prisma.appPageJob.update({ where: { artifactId }, data: { definitionHash: 'f'.repeat(64) } });
+      expect(await read()).toMatchObject({ takesPayments: false });
     });
 
     it('does not use a definition that changed since the owner asked', async () => {
