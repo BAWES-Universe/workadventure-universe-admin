@@ -197,9 +197,6 @@ export interface SpendRecord {
 /** The standard number of times a rejected paid answer is asked for again: the default of OpenAI's client libraries (`max_retries` 2). */
 export const PAID_RETRIES = 2;
 
-/** The name the other AI's calls and answers are logged under. They are never counted against a page's own model. */
-export const STAND_IN_PROVIDER = 'Universe AI';
-
 /** Why a paid call was refused before it was made. The job waits; it is never a pass. */
 export type SpendRefusal = 'unknown_ceiling' | 'spending_unavailable' | 'overcharged';
 

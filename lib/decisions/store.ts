@@ -127,8 +127,6 @@ export interface DecisionStore {
   /** Jobs of a slot still pinned to a revision that just stopped being the one they should run on. */
   listPinned(slot: DecisionSlotId, revisionId: string, statuses: JobStatus[]): Promise<JobRecord[]>;
   addLog(entry: DecisionLogEntry): Promise<void>;
-  /** How many times the other AI was asked about this subject since then, and since it last settled it. */
-  countStandInCalls(slot: DecisionSlotId, subjectRef: string, since: Date): Promise<number>;
   /**
    * The daily test of a setting on the made-up set (null: never run). `passed` is what the last finished run said (null: none finished),
    * `finished` is whether the latest one did, `at` is when the latest one was tried, and `doubt` is true when a run since the last finished

@@ -1,6 +1,6 @@
 import { clearAdapters } from '@/lib/decisions/adapters';
 import { createConfigService } from '@/lib/decisions/config';
-import { createEngine, type EngineDeps } from '@/lib/decisions/engine';
+import { createEngine } from '@/lib/decisions/engine';
 import { FakeRoutes } from '@/lib/decisions/fake-provider';
 import type { CommittedVerdict, GateCurrent, GateLoad, GatePurpose, SubjectGate } from '@/lib/decisions/subject-gate';
 import type { DecisionSlotId, DecisionSubject, Modality } from '@/lib/decisions/types';
@@ -78,7 +78,7 @@ export const PROBE_SAMPLES: Samples = {
   ],
 };
 
-export function makeWorld(options: { maxOpenJobs?: number; maxAttempts?: number; gateTimeoutMs?: number; stronger?: EngineDeps['stronger'] } = {}): World {
+export function makeWorld(options: { maxOpenJobs?: number; maxAttempts?: number; gateTimeoutMs?: number } = {}): World {
   clearAdapters();
   const store = new MemoryDecisionStore();
   store.addProvider('prov-a', 'fake-a');

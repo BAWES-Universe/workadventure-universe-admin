@@ -295,24 +295,6 @@ run('Universe AI Decisions on the Prisma store', () => {
     await add('selftest', { passed: true });
     await add('selftest', { passed: null, doubt: true });
     expect(await store.lastSelfTest('voice-check', revisionId)).toMatchObject({ passed: true, finished: false, doubt: true });
-    const hourAgo = new Date(Date.now() - 60 * 60_000);
-    expect(await store.countStandInCalls('discover-check', `l:${tag}`, hourAgo)).toBe(0);
-    const entry = { jobId: 'j', slot: 'discover-check' as const, revisionId, mode: 'live' as const, subjectRef: `l:${tag}`, verdict: 'wait' as const, provider: 'Universe AI', model: null, usage: null, latencyMs: null, usedFallback: false };
-    await store.addLog({ ...entry, reasonCode: 'stand_in_call', errorCode: null });
-    await store.addLog({ ...entry, reasonCode: 'fallback_failed', errorCode: 'provider_http_503' });
-    expect(await store.countStandInCalls('discover-check', `l:${tag}`, hourAgo)).toBe(1);
-    expect(await store.countStandInCalls('discover-check', `l:${tag}`, new Date(Date.now() + 60_000))).toBe(0);
-    // Once it settles the page, the count starts again
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    await store.addLog({ ...entry, verdict: 'eligible', reasonCode: 'clean', errorCode: null });
-    expect(await store.countStandInCalls('discover-check', `l:${tag}`, hourAgo)).toBe(0);
-    // Its errors never count against the page
-    expect(await store.countPaidRejects('discover-check', `l:${tag}`)).toBe(0);
-    await store.addLog({ ...entry, provider: null, reasonCode: 'bad_schema', errorCode: 'bad_schema' });
-    expect(await store.countPaidRejects('discover-check', `l:${tag}`)).toBe(1);
-    await add('stood_in', { why: 'slow' });
-    const listed = await store.listEvents('voice-check', 50);
-    expect(listed.filter((event) => event.revisionId === revisionId)).toEqual([]);
   });
 
   describe('H1: the spending ledger', () => {

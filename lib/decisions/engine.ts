@@ -4,9 +4,8 @@ import { decideVerdict, heldVerdict, StaleHandover } from '@/lib/decisions/outco
 import type { CommittedVerdict, SubjectGate } from '@/lib/decisions/subject-gate';
 import { isPaidReject, type DecisionStore } from '@/lib/decisions/store';
 import { isBound, isFixture } from '@/lib/decisions/spending';
-import type { AskStronger } from '@/lib/decisions/stronger';
-import type { CheckCalibration, DecisionInput, DecisionSlotId, DecisionSubject, JobMode, JobRecord, Modality, NormalizedResult, ProviderRef, RevisionRecord, SpendRefusal, Usage, Verdict } from '@/lib/decisions/types';
-import { PAID_RETRIES, STAND_IN_PROVIDER, watchedRevisionId } from '@/lib/decisions/types';
+import type { DecisionInput, DecisionSlotId, DecisionSubject, JobMode, JobRecord, Modality, NormalizedResult, ProviderRef, RevisionRecord, SpendRefusal, Usage, Verdict } from '@/lib/decisions/types';
+import { PAID_RETRIES, watchedRevisionId } from '@/lib/decisions/types';
 
 /**
  * The automatic check engine. A version waits as "Checking" until a verdict is committed; an outage never changes what is
@@ -32,13 +31,6 @@ export const GATE_TIMEOUT_MS = 30_000;
 export const MAX_TEXT_CHARS = 100_000;
 export const MAX_MEDIA_ITEMS = 10;
 export const MAX_REF_CHARS = 120;
-
-/** The log's word for one call to the other AI, written before it is made. */
-export const STAND_IN_CALL = 'stand_in_call';
-const STAND_IN_WINDOW_MS = 24 * 60 * 60_000;
-
-/** Why the stronger AI decided in the model's place. */
-export type StandInWhy = 'slow' | 'down' | 'wrong';
 
 /** Why a paid call was not made. Such a job only waits: it is never failed, never counted as an attempt and never a pass. */
 const SPEND_REFUSALS: ReadonlySet<string> = new Set<SpendRefusal>(['unknown_ceiling', 'spending_unavailable', 'overcharged']);
@@ -72,8 +64,6 @@ export interface EngineDeps {
   maxOpenJobs?: number;
   maxAttempts?: number;
   logger?: EngineLogger;
-  /** Universe AI, for community pages: asked when the model is unsure, and in its place when it cannot answer. */
-  stronger?: AskStronger;
 }
 
 export type EnqueueResult =
@@ -273,26 +263,6 @@ export function createEngine(deps: EngineDeps) {
     }
   }
 
-  /**
-   * The other AI is paid for too, on either path (an unsure answer, or in the model's place). Each call is written down BEFORE it is made,
-   * and one page gets only so many in a day (the first and the retries) that do not settle it: an error, no clear answer, or no answer at
-   * all. A call that cannot be counted or written down is not made. The day passing is what lets it be asked again after an outage.
-   */
-  async function bookStandIn(job: JobRecord, revisionId: string): Promise<boolean> {
-    try {
-      const { paidRejectRetries } = await store.getSpend(job.slot);
-      const since = new Date(now().getTime() - STAND_IN_WINDOW_MS);
-      if ((await store.countStandInCalls(job.slot, job.subjectRef, since)) > (paidRejectRetries ?? PAID_RETRIES)) return false;
-      await store.addLog({
-        jobId: job.id, slot: job.slot, revisionId, mode: job.mode, subjectRef: job.subjectRef, verdict: 'wait', reasonCode: STAND_IN_CALL,
-        provider: STAND_IN_PROVIDER, model: null, usage: null, latencyMs: null, errorCode: null, usedFallback: false,
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   /** A rejected answer was paid for. Another is asked for only while fewer were paid for and rejected than the number of retries (typed, or the standard one). */
   async function mayAskAgain(job: Pick<JobRecord, 'slot' | 'subjectRef'>): Promise<boolean> {
     try {
@@ -452,48 +422,21 @@ export function createEngine(deps: EngineDeps) {
       const saved = job.firstAnswer?.revisionId === revision.id ? job.firstAnswer.result : null;
       const before = await stillAllowed(null);
       if ('kind' in before) return before;
-      // A community page with no second model of its own has Universe AI: for an answer the model is unsure of, and in its place
-      // when the model cannot answer, or got its made-up test pages wrong. A model only being watched never has it: its answers change
-      // nothing, and the page was not sent to Universe AI for that
-      const stronger = job.slot === 'discover-check' && job.mode === 'live' && !second ? deps.stronger : undefined;
-      const askStronger = () => stronger!(input, (revision.calibration && 'passAt' in revision.calibration ? revision.calibration : null) as CheckCalibration | null,
-        () => bookStandIn(job, revision.id));
-      const wrong = !!stronger && (await store.lastSelfTest(job.slot, revision.id))?.passed === false;
-      let stoodIn = false;
-      const standIn = async (why: StandInWhy): Promise<boolean> => {
-        const answer = await askStronger();
-        // Only a clear answer decides in the model's place: anything else leaves the check to be tried again
-        if (!answer || (answer.status !== 'answered' && answer.status !== 'rejected')) {
-          if (answer?.error) logger.warn('stand_in_missed', { jobId: job.id, slot: job.slot, reason: answer.error.code });
-          return false;
-        }
-        primary = answer;
-        stoodIn = true;
-        await store.addEvent({ slot: job.slot, revisionId: revision.id, action: 'stood_in', actorId: null, evidence: { why } });
-        return true;
-      };
-      // A model that got its made-up test pages wrong decides nothing until it passes again: with no clear answer from the other AI, the page waits
-      if (wrong && !before.held && !subject.held && !(await standIn('wrong'))) return retryLater(revision.id, 'model_stopped', true, null, null, false);
-      if (!stoodIn) {
-        primary = saved ?? (await callRoute(job.slot, revision, input, false, revision.id));
-        if (stronger && primary.status === 'failed' && primary.error?.code !== 'spending_unavailable' && !subject.held) {
-          const allowed = await stillAllowed(primary);
-          if ('kind' in allowed) return allowed;
-          if (!allowed.held) await standIn(primary.error?.code === 'timeout' ? 'slow' : 'down');
-        }
+      // A community model that got its made-up test pages wrong decides nothing until it passes again: the page waits
+      if (job.slot === 'discover-check' && job.mode === 'live' && !before.held && !subject.held && (await store.lastSelfTest(job.slot, revision.id))?.passed === false) {
+        return retryLater(revision.id, 'model_stopped', true, null, null, false);
       }
-      primary = primary as NormalizedResult;
-      if (refusedForSpend(primary)) return waitForBudget(primary.error?.code ?? 'spending_unavailable');
-      const unsureGoesOn = !stoodIn && primary.status === 'unsure' && (!!second || !!stronger);
-      if (!saved && unsureGoesOn) {
+      primary = saved ?? (await callRoute(job.slot, revision, input, false, revision.id));
+      if (refusedForSpend(primary)) return waitForBudget(primary?.error?.code ?? 'spending_unavailable');
+      if (!saved && second && primary.status === 'unsure') {
         // Its cost is counted now, so it is zero when the answer is used again
         if (!(await move({ firstAnswer: { revisionId: revision.id, result: { ...primary, usage: { inputTokens: 0, outputTokens: 0, images: 0, costMicros: 0 } } } }))) return { kind: 'dropped', jobId: job.id };
       }
-      const beforeFallback = unsureGoesOn ? await stillAllowed(primary) : null;
+      const beforeFallback = primary.status === 'unsure' && second ? await stillAllowed(primary) : null;
       if (beforeFallback && 'kind' in beforeFallback) return beforeFallback;
-      if (unsureGoesOn && !subject.held && !before.held && !beforeFallback?.held) {
-        fallback = second ? await callRoute(job.slot, second, input, true, revision.id) : await askStronger();
-        if (fallback && refusedForSpend(fallback)) {
+      if (primary.status === 'unsure' && second && !subject.held && !before.held && !beforeFallback?.held) {
+        fallback = await callRoute(job.slot, second, input, true, revision.id);
+        if (refusedForSpend(fallback)) {
           // The first model was paid on this pass and its kept answer carries no cost: put it on record before waiting
           if (!saved) await record(job, revision.id, { verdict: 'wait', reasonCode: fallback?.error?.code ?? 'spending_unavailable', result: primary });
           return waitForBudget(fallback?.error?.code ?? 'spending_unavailable');

@@ -23,6 +23,7 @@ function CheckRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
   const on = isOn(screen, job);
   const count = (value: number) => value.toLocaleString(locale);
   const unsure = screen.unsureToday[slot] ?? 0;
+  const said = job === 'community' && screen.slots.find((view) => view.slot === slot)?.live?.fallback ? w.unsureSecond : w.unsure[job];
   const Icon = job === 'voice' ? Mic : ShieldCheck;
   return (
     <li>
@@ -33,7 +34,7 @@ function CheckRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
         <span className="grid min-w-0 flex-1 gap-0.5">
           <strong className="text-[15px] font-semibold">{words.question}</strong>
           <span className="text-sm text-muted-foreground">
-            {on ? `${w.today(count(screen.today[slot] ?? 0))} ${unsure ? w.unsure[job](unsure, count(unsure)) : w.noneUnsure}` : words.none}
+            {on ? `${w.today(count(screen.today[slot] ?? 0))} ${unsure ? said(unsure, count(unsure)) : w.noneUnsure}` : words.none}
           </span>
         </span>
         <span className={'shrink-0 rounded-full px-3 py-1 text-xs font-semibold ' + (on ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-foreground/10 text-muted-foreground')}>
@@ -60,7 +61,7 @@ function Fixed({ item }: { item: DecisionScreen['fixed'][number] }) {
       </span>
       <div className="grid min-w-0 gap-1">
         <h2 className="text-[15px] font-semibold">{back ? day : w.fixing}</h2>
-        <p className="text-sm text-muted-foreground">{w.fixedText(item.job, item.why, time(from), back ? time(back) : null, item.moved)}</p>
+        <p className="text-sm text-muted-foreground">{w.fixedText(item.job, item.why, time(from), back ? time(back) : null)}</p>
       </div>
     </section>
   );

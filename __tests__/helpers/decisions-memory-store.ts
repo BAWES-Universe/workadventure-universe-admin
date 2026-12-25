@@ -94,7 +94,7 @@ export class MemoryDecisionStore implements DecisionStore {
   }
 
   async listEvents(slot: DecisionSlotId, limit: number) {
-    return this.events.filter((event) => event.slot === slot && event.action !== 'selftest' && event.action !== 'stood_in').slice(-limit).reverse();
+    return this.events.filter((event) => event.slot === slot && event.action !== 'selftest').slice(-limit).reverse();
   }
   async getConnection(providerId: string) {
     return this.providers.get(providerId) ?? null;
@@ -155,9 +155,7 @@ export class MemoryDecisionStore implements DecisionStore {
   }
   async addLog(entry: DecisionLogEntry) {
     this.logs.push(entry);
-    this.logTimes.set(entry, this.now());
   }
-  private logTimes = new WeakMap<DecisionLogEntry, Date>();
   spend = new Map<DecisionSlotId, SpendRecord>();
   /** Test seam: make the budget unreadable. */
   spendBroken = false;
@@ -168,11 +166,6 @@ export class MemoryDecisionStore implements DecisionStore {
     const verdict = evidence.findIndex((found) => typeof found?.passed === 'boolean');
     const doubt = evidence.findIndex((found) => found?.doubt === true);
     return { passed: verdict < 0 ? null : (evidence[verdict]?.passed as boolean), finished: typeof evidence[0]?.passed === 'boolean', doubt: doubt >= 0 && (verdict < 0 || doubt < verdict), at: rows[0].createdAt };
-  }
-  async countStandInCalls(slot: DecisionSlotId, subjectRef: string, since: Date) {
-    const own = this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && this.logTimes.get(log)! >= since);
-    const settled = own.map((log) => log.provider === 'Universe AI' && log.verdict !== 'wait').lastIndexOf(true);
-    return own.slice(settled + 1).filter((log) => log.reasonCode === 'stand_in_call').length;
   }
   async getSpend(slot: DecisionSlotId): Promise<SpendRecord> {
     if (this.spendBroken) throw new Error('ledger down');
@@ -200,6 +193,6 @@ export class MemoryDecisionStore implements DecisionStore {
     this.spend.set(slot, { ...row, paidRejectRetries: patch.paidRejectRetries });
   }
   async countPaidRejects(slot: DecisionSlotId, subjectRef: string) {
-    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && log.provider !== 'Universe AI' && (log.errorCode === 'bad_schema' || log.errorCode === 'route_mismatch' || (log.errorCode?.startsWith('provider_http_') ?? false))).length;
+    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && (log.errorCode === 'bad_schema' || log.errorCode === 'route_mismatch' || (log.errorCode?.startsWith('provider_http_') ?? false))).length;
   }
 }

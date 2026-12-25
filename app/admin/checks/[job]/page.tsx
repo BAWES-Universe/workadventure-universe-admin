@@ -285,7 +285,6 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
               </li>
             ))}
           </ul>
-          {job === 'community' && !second && screen.standIn && <p className="text-xs text-muted-foreground">{w.alsoSent(screen.standIn)}</p>}
         </div>
       </section>
 

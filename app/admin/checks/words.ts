@@ -29,21 +29,22 @@ const en = {
   today: (count: string) => `${count} today.`,
   noneUnsure: 'None unsure',
   unsure: {
-    community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so a stronger AI decided`,
+    community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so ${n === 1 ? 'it was' : 'they were'} not listed`,
     voice: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so the speaker was asked`,
   } satisfies Record<JobId, unknown>,
+  unsureSecond: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so your second model was asked`,
   oneStep: 'One step, once',
   oneStepText: 'Add a decision model. After that these run by themselves.',
   fixedToday: 'Fixed by itself today',
   fixedYesterday: 'Fixed by itself yesterday',
   fixedOn: (date: string) => `Fixed by itself on ${date}`,
   fixing: 'Being fixed by itself',
-  fixedText: (job: JobId, why: 'slow' | 'down' | 'wrong', from: string, back: string | null, moved: boolean) => {
+  fixedText: (job: JobId, why: 'slow' | 'down' | 'wrong', from: string, back: string | null) => {
     const what = { slow: 'became slow', down: 'stopped answering', wrong: 'started getting test cases wrong' }[why];
     const check = job === 'voice' ? 'The Brick check' : 'The page check';
-    const did = job === 'voice' ? 'Bricks asked people instead' : moved ? 'Universe moved it to another AI within a minute' : 'New pages waited';
+    const did = job === 'voice' ? 'Bricks asked people instead' : 'New pages waited';
     const after = job === 'voice' ? 'Nothing was sent without asking.' : 'No page was let through unchecked.';
-    return `${check} ${what} at ${from}. ${did}${back ? ` and moved back at ${back}` : ''}. ${after}`;
+    return `${check} ${what} at ${from}. ${did}${back ? ` until ${back}` : ''}. ${after}`;
   },
   jobs: {
     community: { name: 'Community pages', question: 'Is this page fine to show everyone?', asks: 'Is this page fine to show everyone, and on which shelf?', none: 'Not started. New pages wait until it is' },
@@ -155,7 +156,6 @@ const en = {
     other: 'The test stopped.',
   } as Record<string, string>,
   sees: 'What it may see',
-  alsoSent: (company: string) => `When the model is unsure or down, the same also goes to ${company}, behind your Universe AI.`,
   sent: (company: string) => `Sent to ${company}`,
   sentGeneric: 'Sent to the company',
   voiceSent: [
@@ -192,21 +192,22 @@ const ar: Words = {
   today: (count) => `${count} اليوم.`,
   noneUnsure: 'لا شيء منها غير مؤكد',
   unsure: {
-    community: (_n, count) => `${count} غير مؤكدة، فقرّر ذكاء اصطناعي أقوى`,
+    community: (_n, count) => `${count} غير مؤكدة، فلم تُدرَج`,
     voice: (_n, count) => `${count} غير مؤكدة، فسُئل المتحدّث`,
   },
+  unsureSecond: (_n, count) => `${count} غير مؤكدة، فسُئل نموذجك الثاني`,
   oneStep: 'خطوة واحدة، مرة واحدة',
   oneStepText: 'أضف نموذج قرارات. بعدها تعمل الفحوص وحدها.',
   fixedToday: 'أُصلح من تلقاء نفسه اليوم',
   fixedYesterday: 'أُصلح من تلقاء نفسه أمس',
   fixedOn: (date) => `أُصلح من تلقاء نفسه في ${date}`,
   fixing: 'يجري إصلاحه من تلقاء نفسه',
-  fixedText: (job, why, from, back, moved) => {
+  fixedText: (job, why, from, back) => {
     const what = { slow: 'صار بطيئًا', down: 'توقف عن الإجابة', wrong: 'بدأ يخطئ في أمثلة الاختبار' }[why];
     const check = job === 'voice' ? 'فحص الكلام الموجّه إلى الـ Brick' : 'فحص الصفحات';
-    const did = job === 'voice' ? 'سألت الـ Bricks الناس بدلًا منه' : moved ? 'نقلته Universe إلى ذكاء اصطناعي آخر خلال دقيقة' : 'انتظرت الصفحات الجديدة';
+    const did = job === 'voice' ? 'سألت الـ Bricks الناس بدلًا منه' : 'انتظرت الصفحات الجديدة';
     const after = job === 'voice' ? 'لم يُرسَل شيء دون سؤال.' : 'لم تمرّ أي صفحة دون فحص.';
-    return `${check} ${what} في ${from}. ${did}${back ? `، وعاد في ${back}` : ''}. ${after}`;
+    return `${check} ${what} في ${from}. ${did}${back ? ` حتى ${back}` : ''}. ${after}`;
   },
   jobs: {
     community: { name: 'صفحات المجتمع', question: 'هل هذه الصفحة مناسبة للعرض للجميع؟', asks: 'هل هذه الصفحة مناسبة لعرضها على الجميع، وفي أي رف؟', none: 'لم يبدأ. تنتظر الصفحات الجديدة حتى يبدأ' },
@@ -318,7 +319,6 @@ const ar: Words = {
     other: 'توقف الاختبار.',
   },
   sees: 'ما يمكنه رؤيته',
-  alsoSent: (company) => `عندما يكون النموذج غير متأكد أو متوقفًا، يُرسَل الشيء نفسه أيضًا إلى ${company} الذي يقوم عليه Universe AI.`,
   sent: (company) => `ما يُرسَل إلى ${company}`,
   sentGeneric: 'ما يُرسَل إلى الشركة',
   voiceSent: [

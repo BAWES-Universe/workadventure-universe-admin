@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { STAND_IN_PROVIDER, isDecisionSlot, isProtocol } from '@/lib/decisions/types';
+import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
 import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict, FirstAnswer } from '@/lib/decisions/types';
 import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
 import { isCompanyId } from './companies';
@@ -128,8 +128,8 @@ function build(db: Db): DecisionStore {
     },
 
     async listEvents(slot, limit) {
-      // The daily test and a stand-in are told on the screen itself; here they would push what a person did off the list
-      const rows = await db.decisionEvent.findMany({ where: { slot, action: { notIn: ['selftest', 'stood_in'] } }, orderBy: { createdAt: 'desc' }, take: limit });
+      // The daily test is told on the screen itself; here it would push what a person did off the list
+      const rows = await db.decisionEvent.findMany({ where: { slot, action: { not: 'selftest' } }, orderBy: { createdAt: 'desc' }, take: limit });
       return rows.map((row) => ({ id: row.id, slot: row.slot as DecisionSlotId, revisionId: row.revisionId, action: row.action, actorId: row.actorId, evidence: row.evidence, createdAt: row.createdAt }) satisfies ChangeEvent & { id: string; createdAt: Date });
     },
     async getConnection(connectionId) {
@@ -270,18 +270,10 @@ function build(db: Db): DecisionStore {
     async getMonth() {
       return readMonth(db);
     },
-    async countStandInCalls(slot, subjectRef, since) {
-      // A page it settled starts again: its next version is not held up by the calls that answered this one
-      const settled = await db.decisionLog.findFirst({
-        where: { slot, subjectRef, provider: STAND_IN_PROVIDER, verdict: { not: 'wait' }, createdAt: { gte: since } },
-        orderBy: { createdAt: 'desc' }, select: { createdAt: true },
-      });
-      return db.decisionLog.count({ where: { slot, subjectRef, reasonCode: 'stand_in_call', createdAt: settled ? { gt: settled.createdAt } : { gte: since } } });
-    },
     async countPaidRejects(slot, subjectRef) {
       const [row] = await db.$queryRaw<Array<{ count: bigint }>>`
         SELECT count(*) AS count FROM "decision_logs"
-        WHERE "slot" = ${slot} AND "subject_ref" = ${subjectRef} AND "provider" IS DISTINCT FROM ${STAND_IN_PROVIDER}
+        WHERE "slot" = ${slot} AND "subject_ref" = ${subjectRef}
           AND ("error_code" IN ('bad_schema', 'route_mismatch') OR left("error_code", 14) = 'provider_http_')`;
       return Number(row?.count ?? 0);
     },

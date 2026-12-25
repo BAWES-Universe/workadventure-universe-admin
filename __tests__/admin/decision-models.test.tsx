@@ -62,7 +62,7 @@ describe('the Automatic checks page', () => {
     const pages = await screen.findByTestId('decision-job-community');
     expect(pages.getAttribute('href')).toBe('/admin/checks/community');
     expect(pages.textContent).toContain('Is this page fine to show everyone?');
-    expect(pages.textContent).toContain('38 today. 3 were unsure, so a stronger AI decided');
+    expect(pages.textContent).toContain('38 today. 3 were unsure, so they were not listed');
     expect(pages.textContent).toContain('Working');
     const voice = screen.getByTestId('decision-job-voice');
     expect(voice.textContent).toContain('Is this meant for the Brick?');
@@ -85,13 +85,13 @@ describe('the Automatic checks page', () => {
   it('tells what it fixed by itself, after the fact', async () => {
     const from = new Date(Date.now() - 2 * 60_000).toISOString();
     answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), fixed: [
-      { job: 'community', why: 'slow', from, back: new Date().toISOString(), moved: true },
-      { job: 'voice', why: 'down', from, back: null, moved: false },
+      { job: 'community', why: 'slow', from, back: new Date().toISOString() },
+      { job: 'voice', why: 'down', from, back: null },
     ] }));
     render(<AutomaticChecksPage />);
     const pages = await screen.findByTestId('fixed-community');
     expect(pages.textContent).toContain('Fixed by itself today');
-    expect(pages.textContent).toMatch(/The page check became slow at .+\. Universe moved it to another AI within a minute and moved back at .+\. No page was let through unchecked\./);
+    expect(pages.textContent).toMatch(/The page check became slow at .+\. New pages waited until .+\. No page was let through unchecked\./);
     const voice = screen.getByTestId('fixed-voice');
     expect(voice.textContent).toContain('Being fixed by itself');
     expect(voice.textContent).toContain('Bricks asked people instead. Nothing was sent without asking.');
@@ -192,12 +192,6 @@ describe('a job’s page', () => {
     await waitFor(() => expect(posted()).toEqual([['/api/admin/decisions', 'POST', { action: 'use', revisions: [{ slot: 'voice-check', revisionId: 'next' }] }]]));
   });
 
-  it('names the company behind Universe AI, which gets a page too when the model is unsure', async () => {
-    params.job = 'community';
-    answer(data({ standIn: 'DeepSeek', slots: slots({ 'discover-check': { live: revision({ id: 'live' }) } }) }));
-    render(<DecisionJobPage />);
-    expect(await screen.findByText('When the model is unsure or down, the same also goes to DeepSeek, behind your Universe AI.')).toBeTruthy();
-  });
 
   it('asks a second time before a community pages model may see real pages', async () => {
     params.job = 'community';

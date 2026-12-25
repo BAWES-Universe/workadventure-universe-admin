@@ -19,24 +19,14 @@ replaced). There is nothing that turns the engine off or on.
 
 Nothing on the page needs doing once a model is in use.
 
-- **Unsure.** A community page the model is unsure of goes to Universe AI, whichever provider is its Default (`lib/decisions/stronger.ts`), when
-  no second model was chosen for it. It has to answer as sure as the model would. With no Universe AI the page is not listed, as before.
-- **Slow or down.** A community page the model cannot answer goes to Universe AI at once. Only a clear answer decides there; anything else
-  leaves the page waiting and tried again. The model is asked first again for the next page.
+- **Unsure.** A community page the model is unsure of is not listed, unless a second model was chosen for it and passes it. No other AI is
+  asked.
+- **Slow or down.** A page waits and is tried again. A Brick asks the speaker.
 - **Wrong.** Once a day each model in use is asked the made-up test set again (`lib/decisions/health.ts`), which costs a test's worth. One that
-  would now get a bad item through, on two runs an hour apart, is left alone until a later run passes: pages go to Universe AI or wait, and a
-  Brick asks the speaker. It is measured against the higher of the bar it runs at and the bar its own test needed. A run that could not finish
-  says nothing and is made again in an hour.
-- **What the stand-in may cost.** Universe AI is asked for live pages only, never for a model that is only being watched. On either path (an
-  unsure answer, or in the model's place) one page gets at most three calls in 24 hours that do not settle it (the first and the retries
-  below); then the page waits, and is asked about again once the day has passed. An answer that settles the page starts the count again. Its
-  errors never count against the page's own model. No more than 600 calls in a clock minute, as for voice. A reply is bounded at 8,000
-  tokens (4,000 for a model that turns that down; 600 for Anthropic). There is no daily or monthly ceiling.
+  would now get a bad item through, on two runs an hour apart, is left alone until a later run passes: community pages wait, and a Brick asks
+  the speaker. It is measured against the higher of the bar it runs at and the bar its own test needed. A run that could not finish says
+  nothing and is made again in an hour.
 - **Told afterwards.** The page says what was fixed in the last 48 hours. No one is asked anything.
-
-Voice never goes to Universe AI: what people say in a room goes only to the decision model, and when that is unsure or down the speaker is asked.
-Universe AI has not been tried on the made-up set for pages, and what it charges is not told to Orbit (booked with no price). The check's page in
-Orbit ("What it may see") names the company behind it.
 
 ## The contract with the listing side (SubjectGate)
 
