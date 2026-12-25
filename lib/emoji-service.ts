@@ -228,7 +228,15 @@ export async function addEmoji(
     });
     return view(row, files, userId, held);
   } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw nameTaken(name);
+    const taken = error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
+    // Refused for certain, so no row names the file. A stalled upload can have landed after the sweep had already
+    // dropped it from the list: list it again (a row still there is left as it is)
+    if (taken || error instanceof EmojiError) {
+      await prisma.libraryPendingFile
+        .createMany({ data: [{ key, notBefore: new Date() }], skipDuplicates: true })
+        .catch(() => console.error('Could not list a refused emoji file for removal'));
+    }
+    if (taken) throw nameTaken(name);
     throw error;
   }
 }

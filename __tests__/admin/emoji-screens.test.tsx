@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { UniverseEmojiPage, UniverseEmojiRow } from '@/app/admin/components/universe-emoji';
 
 jest.mock('next/link', () => ({
@@ -91,6 +91,43 @@ describe("a universe's emoji screen", () => {
 
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(fetchMock).toHaveBeenCalledWith('/api/admin/universes/u1/emojis/karak', { method: 'DELETE' });
+  });
+
+  it('keeps the list and says so when it cannot be read again', async () => {
+    let gone = false;
+    fetchMock.mockImplementation((_path: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE') {
+        gone = true;
+        return json({ ok: true });
+      }
+      return gone ? json({ error: 'failed' }, 500) : json(list());
+    });
+    render(<UniverseEmojiPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove :karak:' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Remove' }));
+
+    expect((await screen.findByRole('alert')).textContent).toContain('We couldn’t load the latest emojis.');
+    expect(screen.queryByTestId('emoji-list')).not.toBeNull();
+  });
+
+  it('leaves a newly opened sheet alone when an earlier answer comes late', async () => {
+    let answer: (response: unknown) => void = () => undefined;
+    fetchMock.mockImplementation((_path: string, init?: RequestInit) =>
+      init?.method === 'DELETE' ? new Promise((resolve) => (answer = resolve)) : json(list()),
+    );
+    render(<UniverseEmojiPage />);
+    const open = async () => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Remove :karak:' }));
+      return screen.findByRole('dialog');
+    };
+    fireEvent.click(within(await open()).getByRole('button', { name: 'Remove' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await open();
+
+    await act(async () => answer(await json({ ok: true })));
+
+    expect(screen.queryByRole('dialog')).not.toBeNull();
   });
 
   it('saves new limits for super admins', async () => {

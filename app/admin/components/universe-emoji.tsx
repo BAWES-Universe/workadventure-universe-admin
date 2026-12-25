@@ -85,6 +85,18 @@ function useEmojiList(universeId: string) {
   return { shown, failed, reload };
 }
 
+/** False once a sheet has gone: an answer that comes late must not close the one opened since. */
+function useStillOpen() {
+  const open = useRef(true);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
+  return open;
+}
+
 export function UniverseEmojiPage() {
   const { id } = useParams<{ id: string }>();
   const { shown, failed, reload } = useEmojiList(id);
@@ -127,6 +139,9 @@ export function UniverseEmojiPage() {
         }
       />
 
+      {/* What is on screen stays; it may be from before the last change */}
+      {failed && <LoadError label="the latest emojis" retry={reload} />}
+
       {shown.emojis.length === 0 ? (
         <p className="text-sm text-muted-foreground" data-testid="no-emojis">
           No emojis yet.{shown.canAdd ? ' Add one and everyone in this universe can use it.' : ''}
@@ -168,6 +183,7 @@ function AddEmojiSheet({ universeId, universeName, onClose, onAdded }: { univers
   const [problem, setProblem] = useState('');
   const [saving, setSaving] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const stillOpen = useStillOpen();
 
   useEffect(() => {
     if (!file) return;
@@ -195,7 +211,7 @@ function AddEmojiSheet({ universeId, universeName, onClose, onAdded }: { univers
       const response = await authenticatedFetch(listPath(universeId), { method: 'POST', body: form });
       if (!response.ok) return setProblem(await problemOf(response, 'That did not work. Try again.'));
       onAdded();
-      onClose();
+      if (stillOpen.current) onClose();
     } catch {
       setProblem('That did not work. Try again.');
     } finally {
@@ -297,6 +313,7 @@ function AddEmojiSheet({ universeId, universeName, onClose, onAdded }: { univers
 function RemoveEmojiSheet({ universeId, emoji, onClose, onRemoved }: { universeId: string; emoji: Emoji; onClose: () => void; onRemoved: () => void }) {
   const { addToast } = useToast();
   const [removing, setRemoving] = useState(false);
+  const stillOpen = useStillOpen();
   const remove = async () => {
     setRemoving(true);
     const response = await authenticatedFetch(`${listPath(universeId)}/${emoji.id}`, { method: 'DELETE' }).catch(() => null);
@@ -308,7 +325,7 @@ function RemoveEmojiSheet({ universeId, emoji, onClose, onRemoved }: { universeI
       return;
     }
     onRemoved();
-    onClose();
+    if (stillOpen.current) onClose();
   };
   return (
     <FormSheet
@@ -345,6 +362,7 @@ function LimitsSheet({ limits, onClose, onSaved }: { limits: EmojiLimits; onClos
   });
   const [problem, setProblem] = useState('');
   const [saving, setSaving] = useState(false);
+  const stillOpen = useStillOpen();
   const save = async () => {
     setSaving(true);
     setProblem('');
@@ -353,7 +371,7 @@ function LimitsSheet({ limits, onClose, onSaved }: { limits: EmojiLimits; onClos
     setSaving(false);
     if (!response?.ok) return setProblem('Check the numbers and try again.');
     onSaved();
-    onClose();
+    if (stillOpen.current) onClose();
   };
   return (
     <FormSheet open onOpenChange={(open) => !open && onClose()} title="Emoji limits" description="These apply to every universe.">

@@ -38,7 +38,13 @@ export const emojiLimitsSchema = z
 
 /** ":Karak:" as typed or pasted is the name "karak". */
 export function cleanEmojiName(typed: string): string {
-  return typed.trim().replace(/^:+|:+$/g, '').toLowerCase();
+  // Walked by hand: a pattern anchored at the end takes quadratic time on a long run of colons, and a form field can be huge
+  const trimmed = typed.trim();
+  let start = 0;
+  let end = trimmed.length;
+  while (trimmed[start] === ':') start++;
+  while (end > start && trimmed[end - 1] === ':') end--;
+  return trimmed.slice(start, end).toLowerCase();
 }
 
 /** Why a cleaned name can't be used, apart from already being taken; null when it can. */

@@ -183,6 +183,13 @@ run('universe emojis', () => {
       expect(await left(other)).toEqual({ emojis: 0, pendingFiles: 1 });
     });
 
+    it('lists the file again when the sweep was done with it before the upload landed', async () => {
+      const other = await makeUniverse('swept');
+      const swept = () => prisma.libraryPendingFile.deleteMany({ where: { key: { startsWith: `emoji/${other}/` } } });
+      await expect(addDuring(other, 'owner', 'tea_late', swept)).rejects.toMatchObject({ code: 'too_slow' });
+      expect(await left(other)).toEqual({ emojis: 0, pendingFiles: 1 });
+    });
+
     it('keeps to limits lowered in the meantime', async () => {
       const other = await makeUniverse('lowered');
       await add(other, 'owner', 'tea_one', await png());
