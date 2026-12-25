@@ -507,15 +507,17 @@ run('the record of a job the Brick does itself', () => {
     const at = await working();
     const file = { path: 'inbox/m1/song.mp3', sha256: 'a'.repeat(64), from: 'message m1' };
     await writeRecord(at.jobId, at.epoch, [entry(1, 'message', { id: 'm1', text: 'private words' }), entry(2, 'file', file), entry(3, 'measured', { path: file.path, seconds: 12 })]);
+    // Written again later: the next job hears of the file once, as it is now
+    await writeRecord(at.jobId, at.epoch, [entry(4, 'file', { ...file, sha256: 'b'.repeat(64) })]);
     await finishJob(at.jobId, 'done');
-    expect((await prisma.computerHandRecord.findMany({ where: { jobId: at.jobId }, orderBy: { n: 'asc' } })).map((r) => r.kind)).toEqual(['file', 'measured']);
+    expect((await prisma.computerHandRecord.findMany({ where: { jobId: at.jobId }, orderBy: { n: 'asc' } })).map((r) => r.kind)).toEqual(['file', 'measured', 'file']);
     // Its files went to the chat as it worked: none is handed over again
     expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: at.jobId } })).handOverAliveAt).toBeNull();
     const started = await startJob({ botId: at.sara.brickId, personId: at.sara.id, title: 'What is on your computer?', hands: true }, minutes(1));
     if (!started.ok) throw new Error(`no job: ${started.reason}`);
     const claimed = await claimJob(started.job.id, { run: 'r2', seen: 0 }, minutes(1));
     if (!claimed.ok) throw new Error(`not claimed: ${claimed.reason}`);
-    expect(await readRecord(started.job.id, claimed.epoch)).toMatchObject({ ok: true, entries: [], earlier: [{ kind: 'file', data: file }, { kind: 'measured' }] });
+    expect(await readRecord(started.job.id, claimed.epoch)).toMatchObject({ ok: true, entries: [], earlier: [{ kind: 'measured' }, { kind: 'file', data: { ...file, sha256: 'b'.repeat(64) } }] });
   });
 
   it('keeps words Postgres would refuse without the characters it refuses, and reads a long record a page at a time', async () => {

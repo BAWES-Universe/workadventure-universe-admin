@@ -19,6 +19,8 @@ export const RECORD_MOST = 5_000;
 /** One page of a record that is read, and how many file facts of earlier jobs come with the first. */
 export const RECORD_PAGE = 500;
 export const RECORD_EARLIER = 200;
+/** How many of the newest facts are looked through for that many different files. */
+const EARLIER_LOOKED = 2_000;
 /** What is not words, and outlives its job. */
 const FACTS = ['file', 'measured'];
 
@@ -74,6 +76,18 @@ export interface RecordPage {
   earlier: RecordEntry[];
 }
 
+/** Newest first in: one `file` fact a path and one `measured` a checksum, so a page written thirty times counts once. */
+function newestPerFile(facts: Kept[]): Kept[] {
+  const seen = new Set<string>();
+  return facts
+    .filter((row) => {
+      const data = row.data as { path?: unknown; sha256?: unknown };
+      const key = `${row.kind}:${String(row.kind === 'file' ? data.path : data.sha256)}`;
+      return !seen.has(key) && !!seen.add(key);
+    })
+    .slice(0, RECORD_EARLIER);
+}
+
 /** For the job's owner only: its record in order, a page at a time. */
 export async function readRecord(jobId: string, epoch: number, after = 0): Promise<RecordPage | RecordRefusal> {
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { hands: true, status: true, ownerEpoch: true, botId: true, personId: true } });
@@ -86,7 +100,7 @@ export async function readRecord(jobId: string, epoch: number, after = 0): Promi
     ? [[], []]
     : await Promise.all([
         prisma.computerHandStep.findMany({ where: { jobId, state: { in: ['running', 'unknown'] } }, orderBy: { seq: 'asc' }, select: { stepId: true, kind: true, state: true } }),
-        prisma.computerHandRecord.findMany({ where: { kind: { in: FACTS }, job: { botId: job.botId, personId: job.personId, id: { not: jobId } } }, orderBy: [{ at: 'desc' }, { n: 'desc' }], take: RECORD_EARLIER }),
+        prisma.computerHandRecord.findMany({ where: { kind: { in: FACTS }, job: { botId: job.botId, personId: job.personId, id: { not: jobId } } }, orderBy: [{ at: 'desc' }, { n: 'desc' }], take: EARLIER_LOOKED }),
       ]);
-  return { ok: true, entries: page.map(shown), next: rows.length > RECORD_PAGE ? page[page.length - 1].n : null, steps, earlier: earlier.reverse().map(shown) };
+  return { ok: true, entries: page.map(shown), next: rows.length > RECORD_PAGE ? page[page.length - 1].n : null, steps, earlier: newestPerFile(earlier).reverse().map(shown) };
 }
