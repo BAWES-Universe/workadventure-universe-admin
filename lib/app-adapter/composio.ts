@@ -9,6 +9,8 @@ import { INSTANT_ACCOUNT, readInstantCharge } from '@/lib/instant/values';
  *  - API: https://backend.composio.dev/api/v3.1, header `x-api-key`.
  *  - Connect: POST /connected_accounts/link { auth_config_id, user_id, callback_url } -> { redirect_url, connected_account_id, expires_at }.
  *    The auth config is one per app, kept in a super admin setting (never in code) and passed in as the toolkit's config id.
+ *  - Identity check: with the project's callback verifier set (to the game's /oauth-popup-callback.html), the approval comes back
+ *    there as ?session_uri= and the account goes ACTIVE only after completeAuth below, called for the signed-in person.
  *  - Status: GET /connected_accounts/{id} -> { status: ACTIVE | INITIALIZING | INITIATED | FAILED | EXPIRED | INACTIVE }. Only ACTIVE reads as connected.
  *  - Use: POST /tools/execute/{tool_slug} { user_id, connected_account_id, arguments } -> { data, successful, error, log_id }.
  *  - Link: POST /tool_router/session { user_id, toolkits: { enable: [...] }, workbench: { enable: true } } -> { session_id, mcp: { url } }. The link answers 401 without
@@ -670,6 +672,13 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       return { redirectUrl, providerAccountId, expiresAt: str(json.expires_at) };
     },
 
+    // POST /connected_accounts/complete_auth { session_uri, user_id } -> { connected_account_id, toolkit_slug } (docs.composio.dev,
+    // read 23 Dec 2026). 400: not this person's sign-in; 404: used or run out. Until the setting is on, nothing calls it.
+    async completeAuth({ person, sessionUri }) {
+      const json = await call('/connected_accounts/complete_auth', { session_uri: sessionUri, user_id: person });
+      return { providerAccountId: str(json.connected_account_id) };
+    },
+
     async connectionStatus({ providerAccountId }): Promise<'active' | 'pending' | 'failed'> {
       const json = await call(`/connected_accounts/${encodeURIComponent(providerAccountId)}`, null);
       const status = typeof json.status === 'string' ? json.status.toUpperCase() : '';
@@ -686,6 +695,8 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         toolkits: { enable: toolkits },
         // Code never runs on an App link: it runs only as a code job, in a session made for that job alone
         workbench: { enable: false },
+        // Nothing on a link starts a sign-in: an App is connected on its own page (Orbit refuses the tools on older links)
+        manage_connections: { enable: false },
         // Explicit, never left out: a session with no word about Instant allows it once the project switch is on
         instant: false,
         ...(pinned && Object.keys(pinned).length > 0 ? { connected_accounts: pinned } : {}),

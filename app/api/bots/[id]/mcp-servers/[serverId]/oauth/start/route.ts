@@ -32,26 +32,12 @@ export async function GET(
   try {
     const { id: botId, serverId } = await params;
 
-    // Authenticate
+    // Authenticate. A sign-in is always a person's: they are the one who finishes it, so the service token starts none
     const sessionUser = await getSessionUser(request);
-    let userId: string | null = null;
-    let isAdminToken = false;
-
-    if (sessionUser) {
-      userId = sessionUser.id;
-    } else {
-      const authHeader = request.headers.get('authorization');
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        const token = authHeader.replace('Bearer ', '').trim();
-        if (token === process.env.ADMIN_API_TOKEN) {
-          isAdminToken = true;
-        }
-      }
-    }
-
-    if (!userId && !isAdminToken) {
+    if (!sessionUser) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders(request) });
     }
+    const userId = sessionUser.id;
 
     // Load the MCP server config
     const server = await prisma.botMcpServer.findUnique({
@@ -69,23 +55,17 @@ export async function GET(
     // A Brick's grant on a person's connection signs in through the connection: its link and way in are the connection's
     const effective = effectiveServer(server);
 
-    // Gate: admin token, or someone who can manage this bot's MCP servers
-    if (!isAdminToken) {
-      const actorUser = await prisma.user.findUnique({
-        where: { id: userId! },
-        select: { email: true },
-      });
-      if (!(await canManageBotMcpServers(userId!, actorUser?.email ?? null, server.bot))) {
-        return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
-      }
-      // An app lent by someone else, or a universe's own, signs in only through whoever manages the app itself: a bot's manager
-      // starting it would reset the sign-in that person may be in the middle of
-      if (server.connection && !(await managesConnection(userId!, server.connection))) {
-        return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
-      }
-    } else if (server.connection) {
-      // The admin token is no person: the return of a sign-in on a connection is accepted only for the person who manages it (the
-      // callback checks), so this one could never finish, and starting it would replace the sign-in its owner may be in the middle of
+    // Gate: someone who can manage this bot's MCP servers
+    const actorUser = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true },
+    });
+    if (!(await canManageBotMcpServers(userId, actorUser?.email ?? null, server.bot))) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
+    }
+    // An app lent by someone else, or a universe's own, signs in only through whoever manages the app itself: a bot's manager
+    // starting it would reset the sign-in that person may be in the middle of
+    if (server.connection && !(await managesConnection(userId, server.connection))) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
 
@@ -137,8 +117,8 @@ export async function GET(
         botId,
         serverId,
         ...(server.connectionId ? { connectionId: server.connectionId, ...(await beginConnectionSignIn(server.connectionId)) } : { generation: await newSignInGeneration({ serverId }) }),
-        // Who is connecting it, remembered on the connection: the person told if its sign-in expires (game #1819)
-        ...(userId ? { personId: userId } : {}),
+        // Who is connecting it: the only one who may finish the sign-in, and the person told if it expires (game #1819)
+        personId: userId,
       },
     });
     if (!started.ok) return NextResponse.json({ error: started.error }, { status: started.status, headers: corsHeaders(request) });
