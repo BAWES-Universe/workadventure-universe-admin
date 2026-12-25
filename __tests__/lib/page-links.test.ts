@@ -26,8 +26,8 @@ const bucketHolds = (text: string) => send.mockResolvedValue({ Body: { transform
 describe('the script that opens a page’s links in a new tab', () => {
   it('goes on once, however often it is added, and comes off again', () => {
     const served = withLinkOpener(PAGE);
-    expect(served.startsWith(PAGE)).toBe(true);
-    expect(served).toContain('<script data-universe-links>');
+    expect(served.startsWith('<!doctype html><script data-universe-links>')).toBe(true);
+    expect(served.endsWith('</script><a href="https://site.example/">Go</a>')).toBe(true);
     expect(withLinkOpener(served)).toBe(served);
     expect(withoutLinkOpener(served)).toBe(PAGE);
   });
@@ -37,6 +37,30 @@ describe('the script that opens a page’s links in a new tab', () => {
     for (const own of [PAGE, '<script data-universe-links>1</script><p>after</p>', '<script data-universe-links>own()</script>', quoting, '<script>1</script>']) {
       expect(withoutLinkOpener(own)).toBe(own);
     }
+  });
+
+  it('goes right after the doctype, or first where there is none, so nothing left open in the page can swallow it', () => {
+    const opener = withLinkOpener('');
+    for (const [before, after] of [
+      ['<!DOCTYPE html>', '<textarea>Notes'],
+      ['\uFEFF<!-- saved -->\n <?xml version="1.0"?>\n<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN">', '<p>old</p>'],
+      ['<!--> <!---> <!doctype html>', '<title>Trip'],
+      ['', '<textarea>Notes'],
+      ['\uFEFF', '<p>no doctype</p>'],
+      ['', '<!-- unfinished <!doctype html>'],
+      ['', '<p>first</p><!doctype html>'],
+      ['', `${'<!---->'.repeat(5000)}<p>many comments</p>`],
+    ]) {
+      expect(withLinkOpener(before + after)).toBe(before + opener + after);
+      expect(withoutLinkOpener(before + opener + after)).toBe(before + after);
+    }
+  });
+
+  it('still comes off a page where an edit of the stored file put something in front of it', () => {
+    const opener = withLinkOpener('');
+    const edited = `<!doctype html><meta charset="utf-8">${opener}<p>Edited</p>`;
+    expect(withoutLinkOpener(edited)).toBe('<!doctype html><meta charset="utf-8"><p>Edited</p>');
+    expect(withLinkOpener(edited)).toBe(`<!doctype html>${opener}<meta charset="utf-8"><p>Edited</p>`);
   });
 
   it('is on a stored page and not on the page read back', async () => {
@@ -57,7 +81,8 @@ describe('the script that opens a page’s links in a new tab', () => {
       '<script>never closed',
       '<p>Mine</p><script data-universe-links>own()</script>',
       "<script>var s='<script data-universe-links>';run()</script>",
-      withLinkOpener(PAGE).slice(PAGE.length, -1),
+      // All of the script but its last character
+      withLinkOpener('').slice(0, -1),
     ];
     for (const page of pages) {
       send.mockReset().mockResolvedValue({});

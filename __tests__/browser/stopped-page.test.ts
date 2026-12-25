@@ -131,6 +131,14 @@ inBrowser('a page that tries to go to another website', () => {
     await context.close();
   }, 30_000);
 
+  it('changes nothing of what a page shows, whatever it leaves unfinished', async () => {
+    const tab = await open('/shared', '<!doctype html><html lang="ar" dir="rtl"><body><p>Dinner</p><textarea>Notes');
+    const page = artifact(tab, '/shared');
+    await expect(page.locator('textarea').inputValue()).resolves.toBe('Notes');
+    await expect(page.locator('html').evaluate((html) => [document.compatMode, html.getAttribute('dir'), html.getAttribute('lang')])).resolves.toEqual(['CSS1Compat', 'rtl', 'ar']);
+    await tab.context().close();
+  }, 30_000);
+
   describe.each(['/held', '/shared'] as const)('on %s', (where) => {
     it('is stopped, and the screen names the other website until the page is asked for again', async () => {
       const tab = await open(where, `<p>Dinner</p><script>setTimeout(() => (location.href = "${other}/next"), 800)</script>`);

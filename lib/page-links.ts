@@ -41,16 +41,39 @@ addEventListener("click", function (event) {
 }, true);</script>`;
 
 /**
- * Every wording of the script a stored file may end with. When the script changes, the one before it stays in this list:
+ * Every wording of the script a stored file may hold. When the script changes, the one before it stays in this list:
  * only an exact one is ever taken off, so nothing a page wrote itself is cut.
  */
 const WORDINGS: readonly string[] = [OPENER];
 
+/**
+ * Where the script goes: right after the doctype, or at the very start of a page without one. Nothing a page wrote can
+ * be open there (a textarea, a comment, a script at the end of a file would swallow it), and the doctype stays first.
+ */
+function pageStart(html: string): number {
+  const first = html.startsWith('\uFEFF') ? 1 : 0;
+  let at = first;
+  // Past what may stand before a doctype: space, comments and `<?…>`. One step at a time, so a long file costs one pass
+  for (;;) {
+    while ('\t\n\f\r '.includes(html[at] ?? 'x')) at++;
+    const comment = html.startsWith('<!--', at);
+    if (!comment && !html.startsWith('<?', at)) break;
+    const end = html.indexOf(comment ? '-->' : '>', at + 2);
+    if (end < 0) return first;
+    at = end + (comment ? 3 : 1);
+  }
+  const doctype = /<!doctype[^>]*>/iy;
+  doctype.lastIndex = at;
+  return doctype.test(html) ? doctype.lastIndex : first;
+}
+
+/** Taken off wherever it stands: an edit made to the stored file as it is may have put something in front of it. */
 export function withoutLinkOpener(html: string): string {
-  const wording = WORDINGS.find((one) => html.endsWith(one));
-  return wording ? html.slice(0, -wording.length) : html;
+  return WORDINGS.reduce((page, wording) => page.split(wording).join(''), html);
 }
 
 export function withLinkOpener(html: string): string {
-  return withoutLinkOpener(html) + OPENER;
+  const page = withoutLinkOpener(html);
+  const at = pageStart(page);
+  return page.slice(0, at) + OPENER + page.slice(at);
 }
