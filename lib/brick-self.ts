@@ -61,6 +61,7 @@ export async function changeItself(brickId: string, input: z.infer<typeof selfCh
     if (!held) return NOT_THERE;
     const changed: SelfChanged = {};
     if (name !== undefined && name !== held.name) changed.name = { before: held.name, after: name };
+    // `before` null is a look never set. The chat's Undo saves the default look for it, which is what such a Brick wears
     if (characterTextureId !== undefined && characterTextureId !== held.character_texture_id) {
       changed.characterTextureId = { before: held.character_texture_id, after: characterTextureId };
     }
