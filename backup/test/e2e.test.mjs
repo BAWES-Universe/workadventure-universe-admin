@@ -261,7 +261,7 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
           await writeFile(file, `${daysAgo}`);
           await keepFile('host', { kind: 'db', name: 'app', state, count: daysAgo, takenAt: at(daysAgo) }, file);
         }
-        await prune('host', { keepDaily: 1, keepWeekly: 0, keepMonthly: 0, minimumDays: 0 }, [{ kind: 'postgres', name: 'app' }], {});
+        await prune('host', { keepDaily: 1, keepWeekly: 0, keepMonthly: 0, minimumDays: 0, repackGigabytes: 1 }, [{ kind: 'postgres', name: 'app' }], {});
         const left = await snapshots('host', 'db', 'app');
         assert.equal(left.filter((s) => s.state === 'good').length, 1);
         assert.ok(left.some((s) => s.state === 'held'));
@@ -273,7 +273,7 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
         for (const daysAgo of [2, 1]) await keepFolder('host', { kind: 'dir', name: 'app', state: 'good', count: daysAgo, takenAt: at(daysAgo) }, folder);
         const [, partial] = await snapshots('host', 'dir', 'app');
         await setAside('host', 'dir', 'app', new Date(partial.time).toISOString());
-        await prune('host', { keepDaily: 1, keepWeekly: 0, keepMonthly: 0, minimumDays: 0 }, [{ kind: 'dir', name: 'app' }], {});
+        await prune('host', { keepDaily: 1, keepWeekly: 0, keepMonthly: 0, minimumDays: 0, repackGigabytes: 1 }, [{ kind: 'dir', name: 'app' }], {});
         assert.deepEqual((await snapshots('host', 'dir', 'app')).map((s) => [s.count, s.state]), [[2, 'good']]);
       } finally {
         if (previous.repository === undefined) delete process.env.RESTIC_REPOSITORY;

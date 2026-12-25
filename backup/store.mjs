@@ -123,8 +123,9 @@ export async function prune(host, settings, sources, { sealed, whole }, now = ne
     if (source.kind === 'bucket') await ageReplaced(host, source.name, sealed, before(keptDays(settings)));
   }
   await age('check', 'lock');
-  // Nothing unused is left behind: what a copy held goes when the copy does, also where it shared a file with others
-  if (sources.length) await restic(['prune', '--max-unused', '0']);
+  // Nothing unused is left behind: what a copy held goes when the copy does, also where it shared a file with others.
+  // Only so much is rewritten in one night, so that this ends in time and what is left is taken up the next night
+  if (sources.length) await restic(['prune', '--max-unused', '0', '--max-repack-size', `${settings.repackGigabytes}G`]);
   if (failed.length) throw failed[0];
 }
 

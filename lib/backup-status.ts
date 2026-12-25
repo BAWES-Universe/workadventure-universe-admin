@@ -17,6 +17,8 @@ export interface BackupSettings {
   minimumDays: number;
   /** How long a whole copy, the kind a storage lock protects, is kept. The newest of each is never removed. */
   wholeDays: number;
+  /** The most one night rewrites to clear removed data out of shared storage files, in gigabytes. */
+  repackGigabytes: number;
   /** The longest any one step of a run may take. */
   commandMinutes: number;
 }
@@ -24,7 +26,7 @@ export interface BackupSettings {
 /** Up to when an admin has accepted that what was held really is that small now. */
 export type SavedBackupSettings = BackupSettings & { dropsAcceptedAt?: string };
 
-export const BACKUP_DEFAULTS: BackupSettings = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, wholeDays: 31, commandMinutes: 180 };
+export const BACKUP_DEFAULTS: BackupSettings = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, wholeDays: 31, repackGigabytes: 20, commandMinutes: 180 };
 export const BACKUP_RANGES: Record<keyof BackupSettings, [number, number]> = {
   hourUtc: [0, 23],
   keepDaily: [1, 365],
@@ -33,6 +35,7 @@ export const BACKUP_RANGES: Record<keyof BackupSettings, [number, number]> = {
   dropPercent: [10, 99],
   minimumDays: [7, 90],
   wholeDays: [7, 365],
+  repackGigabytes: [1, 1000],
   commandMinutes: [10, 1440],
 };
 

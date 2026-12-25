@@ -21,6 +21,7 @@ The values live in Orbit (`/api/admin/backups`) and the job reads them before ea
 | `dropPercent` | 50 | A source that has this much less than at its last good copy is held |
 | `minimumDays` | 7 | No copy is removed before it is this old (7 or more) |
 | `wholeDays` | 31 | How long a whole copy, the kind a lock protects, is kept. The newest of each is never removed |
+| `repackGigabytes` | 20 | The most one night rewrites to clear removed data out of shared storage files. The rest waits |
 | `commandMinutes` | 180 | The longest one step may take |
 
 The rest is where things are, set on the service. All of the first seven are required:
