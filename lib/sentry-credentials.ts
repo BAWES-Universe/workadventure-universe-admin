@@ -9,6 +9,9 @@ const EMAIL_FILTERED = '[email]';
 /** The name of a header, field or query parameter whose value is a credential. */
 const SECRET_NAME = /authorization|cookie|password|secret|token|api[-_]?key|sec[-_]websocket[-_](key|protocol)/i;
 
+/** A number is kept under such a name only when it counts tokens (`input_tokens`): a password can be all digits. */
+const TOKEN_COUNT = /tokens|token[-_.]?count/i;
+
 /** `token=…` in an address or a query string, encoded or not; `code` is the one-time code of a sign-in. */
 const SECRET_PARAM =
   /((?:^|[?&;#]|%3F|%26)(?:[\w.-]{0,64}(?:token|secret|password|api[-_]?key)[\w.-]{0,64}|code|key)(?:=|%3D))(?:(?!%26)[^&#;\s"'])+/gi;
@@ -44,7 +47,7 @@ function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<obj
     // The SDK's own working notes: it removes them itself and never sends them
     if (depth === 0 && key === 'sdkProcessingMetadata') continue;
     if (value === null || value === undefined) continue;
-    if (SECRET_NAME.test(key) && typeof value !== 'number' && typeof value !== 'boolean') {
+    if (SECRET_NAME.test(key) && typeof value !== 'boolean' && !(typeof value === 'number' && TOKEN_COUNT.test(key))) {
       holder[key] = FILTERED;
     } else if (typeof value === 'string' || value instanceof String) {
       // A String object is text too: its letters cannot be written one by one

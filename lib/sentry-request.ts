@@ -48,8 +48,8 @@ const PLAIN_ESCAPE = /%(?:25){0,3}(2[DE]|3[0-9]|4[1-9A-F]|5[0-9AF]|6[1-9A-F]|7[0
 /** The longest a kept header is sent. */
 const MAX_HEADER = 500;
 
-// Not read: the SDK's own working notes (they hold the live request), and code positions, which are not addresses
-const NOT_READ = new Set(['sdkProcessingMetadata', 'stacktrace', 'debug_meta', 'sdk', 'modules']);
+// Not read: the SDK's own working notes (they hold the live request) and its lists of builds and packages
+const NOT_READ = new Set(['sdkProcessingMetadata', 'debug_meta', 'sdk', 'modules']);
 
 /** How deep a record is read. What is deeper is not sent. */
 const MAX_DEPTH = 12;
@@ -135,24 +135,26 @@ function keptHeaders(headers: object): Record<string, unknown> {
   );
 }
 
-function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<object>): void {
+// In a stack frame a ? is code, not a query: only who a person is, and a name and password in an address, are taken out
+function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<object>, inStack = false): void {
   if (seen.has(holder)) return;
   seen.add(holder);
   for (const [key, value] of Object.entries(holder)) {
     if (depth === 0 && NOT_READ.has(key)) continue;
-    if (key === 'stacktrace') continue;
     if (DROPPED_KEY.test(key)) {
       delete holder[key];
     } else if (typeof value === 'string' || value instanceof String) {
       // A log's message can be a String object. Only a changed text is written back
       const text = String(value);
-      const cleaned = withoutPeople(ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text));
+      const cleaned = withoutPeople(
+        inStack ? text.replace(SIGN_IN, '//') : ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text),
+      );
       if (cleaned !== text) holder[key] = cleaned;
     } else if (value !== null && typeof value === 'object') {
       // A copy: the same headers object can still be in use by the request being served
       const next = key === 'headers' && !Array.isArray(value) ? (holder[key] = keptHeaders(value)) : value;
       if (depth + 1 > MAX_DEPTH) holder[key] = '[too deep to read]';
-      else clean(next as Record<string, unknown>, depth + 1, seen);
+      else clean(next as Record<string, unknown>, depth + 1, seen, inStack || key === 'stacktrace');
     }
   }
 }
@@ -181,7 +183,7 @@ export function cleanSentryRequest<E extends object>(event: E): E {
   const metadata = record.sdkProcessingMetadata;
   const trace = metadata?.dynamicSamplingContext;
   if (trace?.transaction) {
-    const transaction = withoutPeople(withoutQueries(trace.transaction));
+    const transaction = withoutCredentialText(withoutPeople(withoutQueries(trace.transaction)));
     record.sdkProcessingMetadata = { ...metadata, dynamicSamplingContext: { ...trace, transaction } };
   }
   clean(record as Record<string, unknown>, 0, new WeakSet());

@@ -5,6 +5,7 @@ import { fork } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { withoutCredentials } from '@/lib/sentry-credentials';
 import { cleanSentryRequest, withoutConsoleLines, withoutPeople, withoutQueries } from '@/lib/sentry-request';
 
 const HEADERS = {
@@ -158,6 +159,29 @@ describe('addresses and long texts', () => {
     const event = cleanSentryRequest({ sdkProcessingMetadata: metadata });
     expect(event.sdkProcessingMetadata.dynamicSamplingContext.transaction).toBe('GET /x');
     expect(metadata.dynamicSamplingContext.transaction).toBe('GET /x?token=QUERYSECRET');
+  });
+
+  it('takes people and a name and password out of a stack frame, and keeps its code', () => {
+    const frame = {
+      filename: 'https://sara:PASSSECRET@cdn.example.test/node_modules/@sentry/node/x.js',
+      context_line: 'send("sara@example.test", a ? b : c)',
+    };
+    const event = cleanSentryRequest({ exception: { values: [{ stacktrace: { frames: [frame] } }] } });
+    expect(event.exception.values[0].stacktrace.frames[0]).toEqual({
+      filename: 'https://cdn.example.test/node_modules/@sentry/node/x.js',
+      context_line: 'send("[email]", a ? b : c)',
+    });
+  });
+
+  it("takes a token out of the trace's name in the envelope", () => {
+    const metadata = { dynamicSamplingContext: { transaction: 'call Bearer abcdefgh12345678' } };
+    const event = cleanSentryRequest({ sdkProcessingMetadata: metadata });
+    expect(event.sdkProcessingMetadata.dynamicSamplingContext.transaction).toBe('call Bearer [Filtered]');
+  });
+
+  it('filters a number that is a password, and keeps token counts', () => {
+    const event = withoutCredentials({ extra: { password: 12345678, token: 87654321, input_tokens: 5, tokenCount: 7 } });
+    expect(event.extra).toEqual({ password: '[Filtered]', token: '[Filtered]', input_tokens: 5, tokenCount: 7 });
   });
 
   it('sends only the start of a long header', () => {
