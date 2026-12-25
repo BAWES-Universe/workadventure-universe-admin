@@ -1514,6 +1514,8 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
   const keys = await prisma.$transaction(async (tx) => {
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
+    // Before anything here takes the publisher's lock
+    if (who.userId !== null) await closeComparisons(tx, who.userId, artifact.id);
     const versions = await tx.artifactVersion.findMany({ where: { artifactId: artifact.id } });
     // Its Discover listings go with it: the last line of their story is written first, since the rows and their events' links go
     await retireDiscoverOf(tx, { kind: 'artifact', id: artifact.id }, ctx.now);
@@ -1525,8 +1527,6 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
         artifactId: current.id, version: current.publishedVersion ?? current.latestVersion, action: 'unpublish', destination: destinationOf(current), previouslyPublished: true, succeededAt: ctx.now,
       });
     }
-    // After the row is held, the order publishing takes the two locks in
-    if (who.userId !== null) await closeComparisons(tx, who.userId, artifact.id);
     await tx.dailyProfilePin.deleteMany({ where: { artifactId: artifact.id } });
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
     return keysOf(versions);

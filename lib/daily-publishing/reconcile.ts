@@ -261,27 +261,29 @@ async function settleCredit(userId: string): Promise<void> {
 
 /**
  * The last look at a page that is going, inside the transaction that deletes it, so it happens only if the page really goes.
- * A restore or a copy that could not be compared, along a chain that passes through this page, never can be after this: it is
+ * A restore or a copy that could not be compared, where one of the two is on this page, never can be after this: it is
  * recorded as the work it reads as a repeat of, so whatever was seen of either counts for both, a team's Library included.
+ * Call it before anything else in that transaction takes the publisher's lock (see below).
  */
 export async function closeComparisons(tx: Prisma.TransactionClient, userId: string, leaving: string): Promise<void> {
   const open = async () => {
     const rows = (await candidatesOf(tx, userId)).filter(alike);
     const blank = new Map(rows.map((row) => [row.id, row]));
-    // How far up its chain of blank versions each one is, and whether the chain needs the page that is going. A restore of a
-    // restore of a copy: each step names an earlier version, so this ends
-    const chains = rows.map((row) => {
-      let steps = 0;
-      let needs = row.artifactId === leaving;
-      for (let at: Candidate | undefined = row; at; at = blank.get(at.sourceId)) {
-        steps += 1;
-        needs ||= at.sourceArtifactId === leaving;
-      }
-      return { row, steps, needs };
-    });
-    return { rows, closing: chains.filter((chain) => chain.needs).sort((a, b) => a.steps - b.steps).map((chain) => chain.row) };
+    // How far up its chain of blank versions each one is. A restore of a restore of a copy: each step names an earlier
+    // version, so this ends
+    const steps = (row: Candidate) => {
+      let count = 0;
+      for (let at: Candidate | undefined = row; at; at = blank.get(at.sourceId)) count += 1;
+      return count;
+    };
+    const closing = rows.filter((row) => row.artifactId === leaving || row.sourceArtifactId === leaving).sort((a, b) => steps(a) - steps(b));
+    return { rows, closing };
   };
   if (!(await open()).closing.length) return;
+  // Publishing holds a version's row and then takes the publisher's lock, so the rows written below are held first
+  await tx.$queryRaw`
+    SELECT v.id FROM artifact_versions v JOIN artifacts a ON a.id = v.artifact_id
+    WHERE a.owner_id = ${userId} ORDER BY v.id FOR NO KEY UPDATE OF v`;
   // The lock recordPublish takes: a publication of the same person is recorded wholly before this or wholly after it
   await tx.$queryRaw`
     INSERT INTO daily_publishers(user_id,time_zone) VALUES (${userId},'UTC')

@@ -413,6 +413,59 @@ run('the work identity of versions made before it was kept', () => {
     expect(row).toMatchObject({ team: true });
   });
 
+  it.each([['its own page', false], ['the page its source was copied from', true]])('gives nothing to a team copy recorded after %s was deleted', async (_, copied) => {
+    const owner = await person();
+    const first = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
+    await prisma.artifactVersion.update({ where: { id: first.rows[1] }, data: { publishedAt: new Date(Date.UTC(2026, 0, 1)) } });
+    const given = copied ? await page(owner, first.id, [{ summary: 'Copy of version 2', content: 'first' }]) : first;
+    const number = copied ? 1 : 2;
+    const id = given.rows[number - 1];
+    const universe = await prisma.universe.create({ data: { slug: `work-${randomUUID().slice(0, 8)}`, name: 'Team', ownerId: owner } });
+    universes.push(universe.id);
+    // Read before the files are stored; the delete lands while they are
+    const seen = await wasShown(prisma, owner, given.id, number);
+    await lastLook(owner, down(), first.id);
+    await prisma.artifact.delete({ where: { id: first.id } });
+    await prisma.$transaction((tx) => recordPublish(tx, {
+      userId: owner, requestId: 'late', artifactId: given.id, version: number, workId: id, versionId: id, trigger: 'person', action: 'publish',
+      destination: 'library', teamId: universe.id, teamCopyId: 'item', teamCopyVersion: 1, previouslyPublished: seen.shown, unsureOf: seen.unsureOf, succeededAt: new Date(),
+    }));
+    await reconcileWork(owner, files);
+
+    const [row] = await credit(owner);
+    expect(row).toMatchObject({ personal: false, dayEarned: false, team: copied, waits: [] });
+  });
+
+  it('does not deadlock a delete with a publication of a copy of the page', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }]);
+    const copy = await page(owner, source.id, [{ summary: 'Copy of version 1', content: 'first' }]);
+    let held = () => {};
+    const holding = new Promise<void>((resolve) => { held = resolve; });
+    // As publishing does it: the version's row first, then the publisher's lock
+    const publishing = prisma.$transaction(async (tx) => {
+      await tx.artifactVersion.update({ where: { id: copy.rows[0] }, data: { publishedAt: new Date() } });
+      held();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await recordPublish(tx, { userId: owner, requestId: 'copy', artifactId: copy.id, version: 1, trigger: 'person', action: 'publish', destination: 'link', previouslyPublished: false, succeededAt: new Date() });
+    });
+    await holding;
+    const closing = prisma.$transaction((tx) => closeComparisons(tx, owner, source.id));
+
+    await expect(Promise.all([publishing, closing])).resolves.toBeDefined();
+    expect(await works(copy.rows)).toEqual([source.rows[0]]);
+  }, 20000);
+
+  it('closes only the comparisons that need the page being deleted', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }]);
+    const copy = await page(owner, source.id, [{ summary: 'Copy of version 1', content: 'first' }, { summary: 'Restored version 1', content: 'other' }]);
+
+    await lastLook(owner, down(), source.id);
+
+    expect(await works(copy.rows)).toEqual([source.rows[0], null]);
+  });
+
   it('keeps a team’s hold on work whose source page is deleted before it can be compared', async () => {
     const owner = await person();
     const source = await page(owner, null, [{ content: 'first' }]);

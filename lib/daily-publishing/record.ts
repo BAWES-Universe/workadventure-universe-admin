@@ -20,6 +20,8 @@ export type PublishEvent = Target & {
   previouslyPublished: boolean;
   /** From `wasShown`, read at the same moment: earlier work that had been seen and that this version may or may not be. */
   unsureOf?: string[];
+  /** The version row, when the caller read it before work that takes a while (storing a team copy). */
+  versionId?: string;
   succeededAt: Date;
   timeZone?: string;
 };
@@ -64,6 +66,18 @@ async function identitiesOf(db: Db, revisions: { workId: string | null; sourceVe
   const identities = await Promise.all(revisions.map(async (one) =>
     one.workId ?? (one.item.sourceArtifactId !== null && one.sourceVersion !== null ? workOf(db, one.item.sourceArtifactId, one.sourceVersion) : null)));
   return identities.filter((work): work is string => work !== null);
+}
+
+/**
+ * Whether a page was deleted while the action was under way, in a way that leaves nothing to compare this version with: its own
+ * page, or what it may have been a repeat of while it has not been found to be work of its own. That counts as seen.
+ */
+async function deletedMeanwhile(db: Db, event: PublishEvent): Promise<{ page: boolean; earlier: boolean }> {
+  const row = await db.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: event.artifactId, number: event.version } }, select: { id: true, workId: true } });
+  const page = event.versionId !== undefined && row?.id !== event.versionId;
+  if (!event.unsureOf?.length || !row || row.workId === row.id) return { page, earlier: false };
+  const named = new Set((await versionsOf(db, event.unsureOf)).flatMap((one) => [one.id, one.workId]));
+  return { page, earlier: event.unsureOf.some((work) => !named.has(work)) };
 }
 
 const identified = { workId: true, sourceVersion: true, item: { select: { sourceArtifactId: true } } } as const;
@@ -140,17 +154,18 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   // Also what the version holds now: it may have been given its identity while the action was copying its files
   const { sure, all } = creditable ? await lineage(tx, userId, workId, await workOf(tx, artifactId, version)) : { sure: [], all: [] };
   const surely = new Set<string | null>(sure);
+  const deleted = creditable ? await deletedMeanwhile(tx, event) : { page: false, earlier: false };
   const history = creditable ? await tx.dailyPublication.findMany({
     where: { userId, workId: { in: all }, action: 'publish' },
     select: { teamId: true, workId: true },
   }) : [];
   // Seen before for certain: no credit. Seen only if this turns out to repeat something: the credit waits (reconcile.ts)
-  const personalNew = creditable && !event.previouslyPublished && !history.some(row => surely.has(row.workId));
+  const personalNew = creditable && !deleted.page && !deleted.earlier && !event.previouslyPublished && !history.some(row => surely.has(row.workId));
   const personalWaits = personalNew ? [...new Set([...(event.unsureOf ?? []), ...history.map(row => row.workId!)])] : [];
   const personal = personalNew && !personalWaits.length;
   let team = false;
   let teamWaits: string[] = [];
-  if (creditable && teamId !== null && !history.some(row => row.teamId === teamId && surely.has(row.workId))) {
+  if (creditable && !deleted.page && teamId !== null && !history.some(row => row.teamId === teamId && surely.has(row.workId))) {
     // Given to this team before the record existed. The revision being recorded is already written, so it is left out
     const given = async (works: string[], also: { artifactId: string; number: number }[]) => !works.length ? [] : tx.libraryItemVersion.findMany({
       where: { addedById: userId, item: { universeId: teamId }, OR: holding(works, [...also, ...(await versionsOf(tx, works))]), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
