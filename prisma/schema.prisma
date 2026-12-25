@@ -1936,7 +1936,7 @@ model AppPageOrder {
 
   // What was bought from a page with items: [{ id, name, qty, unitMinor }], at the prices of that moment
   items        Json?
-  // The sale's number for its seller: each seller counts from 1001
+  // The sale's number for its seller, given to a paid sale when the seller's sales are read: each seller counts from 1001
   number       Int?
   // The buyer's name, kept only when the host told the buyer before they paid that the seller sees it
   buyerName    String?  @map("buyer_name") @db.VarChar(80)
@@ -1949,6 +1949,8 @@ model AppPageOrder {
   refundCheckedAt DateTime? @map("refund_checked_at")
   // With `refundedAt`: true when only part of the money was given back
   refundPartial   Boolean?  @map("refund_partial")
+  // With `refundPartial`: how much was given back, in the currency's smallest units, where the payment service names it
+  refundedMinor   Int?      @map("refunded_minor")
   note            String?   @db.VarChar(500)
   contact         String?   @db.VarChar(200)
 

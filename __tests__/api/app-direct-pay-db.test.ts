@@ -304,6 +304,24 @@ run('payments for pages, in a real database', () => {
       expect(await found('?filter=sent')).toEqual([untold]);
       expect(await found('?filter=refunded')).toEqual([guest]);
 
+      // A checkout that was never paid uses up no number and names nobody, on the screen or in the search
+      mockUser.current = null;
+      const started = await gamePay(
+        request(`/api/artifacts/${artifactId}/pay`, { method: 'POST', token: ADMIN_TOKEN, body: { viewer: { person: omarBuys, inChat: false }, start: true, intentId: 'wish-open-4', recoveryCode: code, shownVersion: await onLink(artifactId), basket: { items: [{ id: 'i1', qty: 2 }], total: 6000, currency: 'KWD' }, named: true } }),
+        params({ id: artifactId }),
+      );
+      const openCheckout = ((await started.json()) as { orderId: string }).orderId;
+      await prisma.appPageOrder.update({ where: { id: openCheckout }, data: { buyerName: 'Nadia', mode: 'live' } });
+      const listed = (await list(jobId)).body.live.orders as { id: string; number: number | null; buyer: unknown }[];
+      expect(listed.find((sale) => sale.id === openCheckout)).toMatchObject({ number: null, buyer: null });
+      expect(await found('?q=nadia')).toEqual([]);
+
+      // Part of a sale given back is taken off the totals
+      await prisma.appPageOrder.update({ where: { id: told }, data: { refundedAt: new Date(), refundPartial: true, refundedMinor: 1500 } });
+      expect((await list(jobId, `?today=${new Date(Date.now() - 3_600_000).toISOString()}`)).body.stats.today).toEqual({ count: 2, totals: [{ currency: 'KWD', amount: '10.500' }] });
+      await prisma.appPageOrder.update({ where: { id: told }, data: { refundedAt: null, refundPartial: null, refundedMinor: null } });
+      await prisma.appPageOrder.delete({ where: { id: openCheckout } });
+
       // What was given back in full is not counted, and test payments never are
       const { stats } = (await list(jobId, `?today=${new Date(Date.now() - 3_600_000).toISOString()}`)).body;
       expect(stats.today).toEqual({ count: 2, totals: [{ currency: 'KWD', amount: '12.000' }] });

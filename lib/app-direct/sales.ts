@@ -6,7 +6,7 @@ import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from 
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
 import { amountToMinor, definitionOf, listPageJobs, minorToText, valueAt, type JobSummary } from '@/lib/app-direct/pay';
-import { BUYER_NAME_CHARS, cleanWords, CONTACT_CHARS, itemsOf, linesOf, NOTE_CHARS } from '@/lib/app-direct/items';
+import { BUYER_NAME_CHARS, cleanWords, CONTACT_CHARS, itemsOf, linesOf, NOTE_CHARS, FIRST_SALE_NUMBER } from '@/lib/app-direct/items';
 import { defaultWoka, wokaOutfitsFor } from '@/lib/woka-avatar';
 
 /**
@@ -41,6 +41,8 @@ export interface SaleView {
   sent: boolean;
   amount: string;
   currency: string;
+  /** The service the money went through; null when that app is no longer connected. */
+  app: string | null;
   /** When it was paid (when Orbit learned of it), or started when it is not paid. */
   at: string;
   /** What the buyer chose to tell the seller. Shown only once the payment is made. */
@@ -96,7 +98,7 @@ export interface SalesAsk {
   all?: boolean;
 }
 
-type SaleRow = { id: string; status: string; amountMinor: number; currency: string; createdAt: Date; paidAt: Date | null; sentAt: Date | null; refundedAt: Date | null; refundPartial: boolean | null; note: string | null; contact: string | null; items?: Prisma.JsonValue; number?: number | null; providerRef?: string | null; buyerKey?: string | null; buyerName?: string | null };
+type SaleRow = { id: string; status: string; amountMinor: number; currency: string; createdAt: Date; paidAt: Date | null; sentAt: Date | null; refundedAt: Date | null; refundPartial: boolean | null; note: string | null; contact: string | null; items?: Prisma.JsonValue; number?: number | null; providerRef?: string | null; buyerKey?: string | null; buyerName?: string | null; connection?: { name: string } | null };
 
 function stateOfSale(order: SaleRow): SaleState {
   if (order.status === 'pending') return 'checking';
@@ -129,8 +131,9 @@ const saleView = (order: SaleRow, faces: Faces): SaleView => {
     contact: order.status === 'paid' ? order.contact : null,
     lines: linesOf(order.items)?.map(({ name, qty, unitMinor }) => ({ name, qty, amount: minorToText(unitMinor * qty, order.currency) })) ?? null,
     number: order.number ?? null,
+    app: order.connection?.name ?? null,
     ref: order.providerRef ?? null,
-    buyer: order.buyerName ? { name: order.buyerName, chatId: face?.chatId ?? null, woka: face?.woka ?? [] } : null,
+    buyer: order.status === 'paid' && order.buyerName ? { name: order.buyerName, chatId: face?.chatId ?? null, woka: face?.woka ?? [] } : null,
   };
 };
 
@@ -153,7 +156,7 @@ async function idsMatching(ownerId: string, artifactId: string, words: string): 
   const rows = await prisma.$queryRaw<{ id: string }[]>`
     SELECT "id" FROM "app_page_orders"
     WHERE "artifact_id" = ${artifactId} AND "owner_id" = ${ownerId} AND (
-      "buyer_name" ILIKE ${like}
+      ("status" = 'paid' AND "buyer_name" ILIKE ${like})
       OR "number" = ${number}
       OR EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof("items") = 'array' THEN "items" ELSE '[]'::jsonb END) AS line WHERE line->>'name' ILIKE ${like}))`;
   return rows.map((row) => row.id);
@@ -176,6 +179,7 @@ async function rowsOf(ownerId: string, artifactId: string, test: boolean, ask: S
     },
     orderBy: { createdAt: 'desc' },
     take: size + 1,
+    include: { connection: { select: { name: true } } },
   });
   const shown = rows.slice(0, size);
   return { shown, next: rows.length > size ? shown[shown.length - 1].createdAt.toISOString() : null };
@@ -184,10 +188,10 @@ async function rowsOf(ownerId: string, artifactId: string, test: boolean, ask: S
 async function statsOf(ownerId: string, artifactId: string, today: Date, week: Date): Promise<SalesStats> {
   const kept: Prisma.AppPageOrderWhereInput = { artifactId, ownerId, status: 'paid', AND: [LIVE, NOT_ALL_BACK] };
   const since = async (from: Date): Promise<SalesTotal> => {
-    const sums = await prisma.appPageOrder.groupBy({ by: ['currency'], where: { ...kept, paidAt: { gte: from } }, _count: { _all: true }, _sum: { amountMinor: true } });
+    const sums = await prisma.appPageOrder.groupBy({ by: ['currency'], where: { ...kept, paidAt: { gte: from } }, _count: { _all: true }, _sum: { amountMinor: true, refundedMinor: true } });
     return {
       count: sums.reduce((all, one) => all + one._count._all, 0),
-      totals: sums.map((one) => ({ currency: one.currency, amount: minorToText(one._sum.amountMinor ?? 0, one.currency) })),
+      totals: sums.map((one) => ({ currency: one.currency, amount: minorToText((one._sum.amountMinor ?? 0) - (one._sum.refundedMinor ?? 0), one.currency) })),
     };
   };
   const [day, sevenDays, waiting] = await Promise.all([
@@ -198,10 +202,28 @@ async function statsOf(ownerId: string, artifactId: string, today: Date, week: D
   return { today: day, week: sevenDays, toSend: { count: waiting._count._all, oldest: waiting._min.paidAt?.toISOString() ?? null } };
 }
 
+/**
+ * Gives a number to each paid sale of this seller that has none, in the order they were paid: a checkout that was never paid uses
+ * none up, and a sale made while an older version was still answering gets one too. Under the lock every order is written under,
+ * so two readings never take one number.
+ */
+async function numberSales(ownerId: string): Promise<void> {
+  const unnumbered = { ownerId, status: 'paid', number: null };
+  if ((await prisma.appPageOrder.count({ where: unnumbered })) === 0) return;
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`page-orders:${ownerId}`}, 0))`;
+    const last = await tx.appPageOrder.aggregate({ where: { ownerId }, _max: { number: true } });
+    let next = (last._max.number ?? FIRST_SALE_NUMBER - 1) + 1;
+    const rows = await tx.appPageOrder.findMany({ where: unnumbered, orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }], take: SALES_EXPORT, select: { id: true } });
+    for (const row of rows) await tx.appPageOrder.update({ where: { id: row.id }, data: { number: next++ } });
+  });
+}
+
 /** One page's sales, for its owner alone; null when it is not theirs. */
 export async function pageSales(ownerId: string, jobId: string, ask: SalesAsk = {}): Promise<Sales | null> {
   const [page] = await listPageJobs(ownerId, undefined, undefined, jobId);
   if (!page) return null;
+  await numberSales(ownerId);
   const words = ask.q?.trim().slice(0, BUYER_NAME_CHARS);
   const ids = words ? await idsMatching(ownerId, page.artifactId, words) : null;
   const now = Date.now();
@@ -286,12 +308,13 @@ const dueForRefundLook = (now: Date, spacingSeconds: number): Prisma.AppPageOrde
 
 /**
  * Whether what was given back is only part of the payment: the record names an amount below the order's, or, where it names no amount,
- * a state that says "partial". Anything else that shows money given back is the whole of it.
+ * a state that says "partial". Anything else that shows money given back is the whole of it. `back` is that part where the record
+ * names it, for the totals.
  */
-function onlyPart(order: { amountMinor: number; currency: string }, shown: unknown, status: unknown): boolean {
+function givenBack(order: { amountMinor: number; currency: string }, shown: unknown, status: unknown): { partial: boolean; back: number | null } {
   const back = typeof shown === 'number' || typeof shown === 'string' ? amountToMinor(shown, order.currency) : null;
-  if (back !== null) return back < order.amountMinor;
-  return [status, shown].some((word) => typeof word === 'string' && /partial/i.test(word));
+  if (back !== null) return back < order.amountMinor ? { partial: true, back } : { partial: false, back: null };
+  return { partial: [status, shown].some((word) => typeof word === 'string' && /partial/i.test(word)), back: null };
 }
 
 /**
@@ -375,8 +398,8 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
     (typeof shown === 'number' && shown > 0) ||
     (typeof shown === 'string' && (states.includes(shown) || Number(shown) > 0));
   if (!refunded) return false;
-  const partial = onlyPart(order, shown, status);
-  await prisma.appPageOrder.updateMany({ where: { id: order.id, ...NOT_ALL_BACK }, data: { refundedAt: order.refundedAt ?? now, refundPartial: partial } });
+  const { partial, back } = givenBack(order, shown, status);
+  await prisma.appPageOrder.updateMany({ where: { id: order.id, ...NOT_ALL_BACK }, data: { refundedAt: order.refundedAt ?? now, refundPartial: partial, refundedMinor: back } });
   return !order.refundedAt || !partial;
 }
 

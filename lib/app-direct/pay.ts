@@ -10,7 +10,7 @@ import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-dir
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
-import { basketLines, cleanWords, CONTACT_CHARS, itemsOf, LARGEST_MINOR, linesOf, linesStand, newItems, NOTE_CHARS, type OrderLine, type PageItem, type Picked, BUYER_NAME_CHARS, FIRST_SALE_NUMBER } from '@/lib/app-direct/items';
+import { basketLines, cleanWords, CONTACT_CHARS, itemsOf, LARGEST_MINOR, linesOf, linesStand, newItems, NOTE_CHARS, type OrderLine, type PageItem, type Picked, BUYER_NAME_CHARS } from '@/lib/app-direct/items';
 
 /**
  * Payments for pages (game #2044, step 3). A page the owner asked a Brick to make can ask for one fixed amount, or sell a few items at
@@ -590,11 +590,8 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
     } else if (input.basket) return 'price_changed' as const;
     if (amountMinor <= 0 || amountMinor > LARGEST_MINOR) return 'gone' as const;
     if (visitor >= limits.checkoutsPerVisitor || page >= limits.checkoutsPerPage || mine >= limits.checkoutsPerOwner || platform >= limits.keyCallsPlatform) return 'limit' as const;
-    // The seller's own count of sales. Read under the owner's lock above, so two orders never take one number
-    const last = await tx.appPageOrder.aggregate({ where: { ownerId: terms.job.ownerId }, _max: { number: true } });
     const made = await tx.appPageOrder.create({
       data: {
-        number: (last._max.number ?? FIRST_SALE_NUMBER - 1) + 1,
         buyerName: cleanWords(input.buyerName, BUYER_NAME_CHARS),
         jobId: terms.job.id,
         ownerId: terms.job.ownerId,
