@@ -1098,7 +1098,6 @@ model Bot {
   // The Brick of the same owner that made this Brick when its owner asked for it in their chat with it ("made by" in its hello). Written only by makeBrickFromChat, from the Brick that asked, never from a request body. Null for every
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
-  // Brick schools: whether this Brick asks before taking a lesson ('ask', the start) or takes lessons by itself ('itself')
   brickSkills         BrickSkill[]
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
@@ -5446,8 +5445,7 @@ model DiscoverCase {
   @@map("discover_cases")
 }
 
-// A free lesson of one Brick (approved item 43): offered, being tested, kept or not. The test's questions and marker are in
-// lib/brick-lessons/catalogue.ts; `results` holds what was answered to them, before and after.
+// A skill of one Brick (approved item 21): a SKILL.md folder, checked before it is added. Written by lib/brick-skills.ts.
 model BrickSkill {
   id           String    @id @default(uuid())
   botId        String    @map("bot_id")

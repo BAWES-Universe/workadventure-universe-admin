@@ -80,11 +80,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           botId,
           change.action === 'look' ? { link: change.link } : change.action === 'zip' ? { zip: Buffer.from(change.data, 'base64') } : { files: [{ path: 'SKILL.md', text: change.text }] },
         );
-        return looked.ok ? brickJson(request, { id: looked.value.id }) : brickJson(request, { problem: looked.problem }, 422);
+        return looked.ok ? brickJson(request, { id: looked.value.id }) : brickJson(request, { error: looked.problem }, 422);
       }
       case 'add': {
         const added = await addSkill(botId, change.id);
-        if (added === 'full') return brickJson(request, { problem: 'full' }, 409);
+        if (added === 'full') return brickJson(request, { error: 'full' }, 409);
         if (added !== 'added') return gone(request);
         break;
       }
@@ -99,12 +99,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         break;
       case 'universe': {
         const added = await addUniverseSkill(botId, change.name, change.language);
-        if (added === 'full') return brickJson(request, { problem: 'full' }, 409);
+        if (added === 'full') return brickJson(request, { error: 'full' }, 409);
         if (added !== 'added') return gone(request);
         break;
       }
       case 'teach':
-        if ((await teachSkill(botId, change.title, change.steps)) === 'full') return brickJson(request, { problem: 'full' }, 409);
+        if ((await teachSkill(botId, change.title, change.steps)) === 'full') return brickJson(request, { error: 'full' }, 409);
         break;
     }
     return brickJson(request, await skillsOf(botId));
