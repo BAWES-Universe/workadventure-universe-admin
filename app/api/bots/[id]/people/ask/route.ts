@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
-import { requireServiceToken } from '@/lib/service-tokens';
+import { requireAuth } from '@/lib/auth';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { FriendsError, applyFriendAction, cleanReason, findAccount, requireAccount } from '@/lib/friends';
 import { readJsonObject, stringField } from '@/lib/friends-http';
@@ -14,13 +14,17 @@ export const runtime = 'nodejs';
  *   { relationship }  sends `userId`'s friend request to `targetUuid` with their words ("Ask to meet"). The bot server
  *   calls it only after that person tapped Send on the card that showed exactly these words.
  *
+ * It only ever sends a request: if they are friends already (`already_friends`) or the other one asked first
+ * (`they_asked_first`), nothing is changed, so the words are never dropped and nothing is accepted from here.
+ *
  * A block in either direction is `cannot_ask`, the same as anyone who cannot be asked, so nobody learns of it here.
  *
- * Auth: service token only.
+ * Auth: ADMIN_API_TOKEN, the same credential as the game's friend actions (POST /api/friends/action). Sending as a
+ * player is that authority, so the narrower bot service token, which other services also hold, is not enough.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
-    requireServiceToken(request);
+    requireAuth(request);
     const { id } = await params;
     const body = await readJsonObject(request);
     const userId = stringField(body.userId);

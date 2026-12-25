@@ -77,11 +77,12 @@ export const fakePrisma = {
       const { preferences, NOT, name, ...rest } = where as Where & {
         preferences?: { some: { key: string; value: { equals: unknown } } };
         NOT?: { preferences: { some: { key: string; value: { equals: unknown } } } };
-        name?: { contains?: string; equals?: string };
+        name?: { contains?: string; equals?: string; startsWith?: string };
       };
       let users = db.users.filter((u) => matches(u, rest));
       if (name?.contains !== undefined) users = users.filter((u) => (u.name ?? '').toLowerCase().includes(name.contains!.toLowerCase()));
       if (name?.equals !== undefined) users = users.filter((u) => (u.name ?? '').toLowerCase() === name.equals!.toLowerCase());
+      if (name?.startsWith !== undefined) users = users.filter((u) => (u.name ?? '').toLowerCase().startsWith(name.startsWith!.toLowerCase()));
       if (preferences) {
         const { key, value } = preferences.some;
         users = users.filter((u) => db.preferences.some((p) => p.userId === u.id && p.key === key && p.value === value.equals));

@@ -41,7 +41,9 @@ jest.mock('@/lib/woka-avatar', () => ({ wokaTexturesForMany: jest.fn() }));
 jest.mock('@/lib/passport', () => ({ visibleStamps: jest.fn() }));
 jest.mock('@/lib/friends-game', () => ({ tellGameFriendsChanged: jest.fn() }));
 
-const TOKEN = 'test-service-token';
+const TOKEN = 'test-admin-token';
+// Held by other services too: it must not be able to read or send as a player
+const BOT_TOKEN = 'test-service-token';
 
 async function lookUp(q: string, userId = 'uuid-a', botId = 'brick-1', token = TOKEN, uuid?: string) {
   const url = `http://localhost:3333/api/bots/${botId}/people?${new URLSearchParams({ userId, q, ...(uuid ? { uuid } : {}) })}`;
@@ -57,9 +59,9 @@ function row(a: string, b: string, status: string, requestedById: string) {
 }
 
 describe('GET /api/bots/:id/people', () => {
-  const env = process.env.BOT_SERVICE_TOKEN;
-  beforeAll(() => { process.env.BOT_SERVICE_TOKEN = TOKEN; });
-  afterAll(() => { process.env.BOT_SERVICE_TOKEN = env; });
+  const env = { admin: process.env.ADMIN_API_TOKEN, bot: process.env.BOT_SERVICE_TOKEN };
+  beforeAll(() => { process.env.ADMIN_API_TOKEN = TOKEN; process.env.BOT_SERVICE_TOKEN = BOT_TOKEN; });
+  afterAll(() => { process.env.ADMIN_API_TOKEN = env.admin; process.env.BOT_SERVICE_TOKEN = env.bot; });
 
   beforeEach(() => {
     db.reset();
@@ -71,8 +73,9 @@ describe('GET /api/bots/:id/people', () => {
     addUser('g', 'Guest', { isGuest: true });
   });
 
-  it('is for the bot server and signed-in askers only', async () => {
+  it('takes the game credential and signed-in askers only', async () => {
     expect((await lookUp('Lina', 'uuid-a', 'brick-1', 'wrong')).status).toBe(401);
+    expect((await lookUp('Lina', 'uuid-a', 'brick-1', BOT_TOKEN)).status).toBe(401);
     expect(await lookUp('Lina', 'uuid-g')).toEqual({ status: 403, body: { error: 'sign_in_required' } });
     expect((await lookUp('Lina', 'uuid-a', 'other')).status).toBe(404);
     expect(await lookUp('L')).toEqual({ status: 400, body: { error: 'query_length' } });
@@ -134,6 +137,13 @@ describe('GET /api/bots/:id/people', () => {
     expect(body.people[0]).toMatchObject({ uuid: 'uuid-l', name: 'Lina' });
   });
 
+  it('reaches a name that starts with the words past a long list that only contains them', async () => {
+    for (let at = 0; at < 30; at++) addUser(`x${at}`, `Aa Lina ${at}`);
+    addUser('b', 'Lina Brown');
+    const { body } = await lookUp('Lina');
+    expect(body.people.slice(0, 2).map((person: { name: string }) => person.name)).toEqual(['Lina', 'Lina Brown']);
+  });
+
   it('says when words are already waiting with them, after "Not now" too', async () => {
     row('a', 'l', 'pending', 'a');
     expect((await lookUp('Lina')).body.people[0]).toMatchObject({ relationship: 'request_sent', noteSent: false });
@@ -180,9 +190,9 @@ describe('GET /api/bots/:id/people', () => {
 });
 
 describe('POST /api/bots/:id/people/ask', () => {
-  const env = process.env.BOT_SERVICE_TOKEN;
-  beforeAll(() => { process.env.BOT_SERVICE_TOKEN = TOKEN; });
-  afterAll(() => { process.env.BOT_SERVICE_TOKEN = env; });
+  const env = { admin: process.env.ADMIN_API_TOKEN, bot: process.env.BOT_SERVICE_TOKEN };
+  beforeAll(() => { process.env.ADMIN_API_TOKEN = TOKEN; process.env.BOT_SERVICE_TOKEN = BOT_TOKEN; });
+  afterAll(() => { process.env.ADMIN_API_TOKEN = env.admin; process.env.BOT_SERVICE_TOKEN = env.bot; });
 
   beforeEach(() => {
     db.reset();
@@ -233,8 +243,21 @@ describe('POST /api/bots/:id/people/ask', () => {
     expect(await ask({ ...hello, targetUuid: 'uuid-g' })).toEqual({ status: 403, body: { error: 'cannot_ask' } });
   });
 
-  it('needs the service token, a signed-in sender and words', async () => {
+  it('changes nothing when the words could not travel: friends already, or they asked first', async () => {
+    row('a', 'l', 'accepted', 'l');
+    expect(await ask(hello)).toEqual({ status: 409, body: { error: 'already_friends' } });
+    for (const status of ['pending', 'ignored']) {
+      db.friendships.length = 0;
+      row('a', 'l', status, 'l');
+      expect(await ask(hello)).toEqual({ status: 409, body: { error: 'they_asked_first' } });
+      expect(db.friendships).toMatchObject([{ status, requestedById: 'l', reason: null }]);
+    }
+    expect(tellGameFriendsChanged).not.toHaveBeenCalled();
+  });
+
+  it('needs the game credential, a signed-in sender and words', async () => {
     expect((await ask(hello, 'wrong')).status).toBe(401);
+    expect((await ask(hello, BOT_TOKEN)).status).toBe(401);
     expect((await ask({ ...hello, userId: 'uuid-g' })).body).toEqual({ error: 'sign_in_required' });
     expect((await ask({ ...hello, reason: '  ' })).body).toEqual({ error: 'invalid_reason' });
     expect(db.friendships).toHaveLength(0);

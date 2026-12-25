@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
-import { requireServiceToken } from '@/lib/service-tokens';
+import { requireAuth } from '@/lib/auth';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { FriendsError } from '@/lib/friends';
 import { lookUpPeople } from '@/lib/brick-people';
@@ -15,11 +15,12 @@ export const runtime = 'nodejs';
  *   already picked. An empty list is the one answer for someone private,
  *   blocked or not in Universe. Guests get 403 `sign_in_required`.
  *
- * Auth: service token only.
+ * Auth: ADMIN_API_TOKEN, as for the game's friend routes. It names a player and reads as them, so the narrower bot
+ * service token, which other services also hold, is not enough.
  */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
-    requireServiceToken(request);
+    requireAuth(request);
     const { id } = await params;
     const userId = request.nextUrl.searchParams.get('userId')?.trim();
     if (!userId) return NextResponse.json({ error: 'userId is required' }, { status: 400 });

@@ -57,12 +57,17 @@ function rank(name: string, query: string): number {
 
 async function matches(me: Account, query: string, uuid?: string): Promise<Match[]> {
   const wanted = query.toLocaleLowerCase();
-  // The exact name is asked for on its own: a common part of a name can fill the search before it is reached
+  // The exact name and names that start with it are asked for on their own: a common part of a name can fill the
+  // search, which is alphabetical, before they are reached
   const [friends, found] = await Promise.all([
     listFriends(me),
     uuid
       ? searchPeople(me, query, { uuid })
-      : Promise.all([searchPeople(me, query, { exactName: true }), searchPeople(me, query)]).then((lists) => lists.flat()),
+      : Promise.all([
+          searchPeople(me, query, { exactName: true }),
+          searchPeople(me, query, { namePrefix: true }),
+          searchPeople(me, query),
+        ]).then((lists) => lists.flat()),
   ]);
   const all = new Map<string, Match>();
   // Your own friends are found even with Find me by name off.

@@ -450,13 +450,20 @@ async function runAction(me: Account, target: Account, action: FriendAction, rea
 
   switch (action) {
     case 'request': {
-      if (current === 'friends') return current;
+      // Words travel only on a new request (or one of yours still waiting): anything else would drop them
+      if (current === 'friends') {
+        if (reason) throw new FriendsError('already_friends', 409);
+        return current;
+      }
       if (current === 'request_sent') {
         if (reason) await addReason(me, target, reason);
         return current;
       }
       if (current === 'blocked_by_me' || current === 'blocked_by_them') throw new FriendsError('blocked', 403);
-      if (current === 'request_received') return accept(me, target);
+      if (current === 'request_received') {
+        if (reason) throw new FriendsError('they_asked_first', 409);
+        return accept(me, target);
+      }
 
       const settings = await loadPeopleSettings(target.id);
       if (settings.friendRequestsFrom === 'nobody') throw new FriendsError('not_accepting_requests', 403);
@@ -564,8 +571,8 @@ export interface SearchResult {
 export async function searchPeople(
   me: Account,
   rawQuery: string,
-  /** Narrows to one account, or to that exact name, under the same rules. */
-  only: { uuid?: string; exactName?: boolean } = {},
+  /** Narrows to one account, to that exact name, or to names starting with it, under the same rules. */
+  only: { uuid?: string; exactName?: boolean; namePrefix?: boolean } = {},
 ): Promise<SearchResult[]> {
   const query = rawQuery.trim();
   // A picked account is found by its id: the name on the card may since have changed, or be written differently
@@ -578,7 +585,12 @@ export async function searchPeople(
       id: { not: me.id },
       ...(only.uuid
         ? { uuid: only.uuid }
-        : { name: only.exactName ? { equals: query, mode: 'insensitive' } : { contains: query, mode: 'insensitive' } }),
+        : {
+            name: {
+              [only.exactName ? 'equals' : only.namePrefix ? 'startsWith' : 'contains']: query,
+              mode: 'insensitive' as const,
+            },
+          }),
       // Findable unless they switched it off: nothing is stored until someone changes the default.
       NOT: { preferences: { some: { key: PEOPLE_PREFERENCE_KEYS.findableByName, value: { equals: false } } } },
     },
