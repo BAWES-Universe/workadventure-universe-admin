@@ -21,9 +21,8 @@ const PIECE = /[^\s"`<>]+/g;
 
 // The name and password written into an address
 const SIGN_IN = /\/\/[^\s/?#"`<>]*@/g;
-// The same with its slashes escaped, as a line of source or a JSON text writes them: \/\/, /\/, \u002f, \x2f. A backslash
-// ends the name and password here, so a long run of escapes is read once
-const ESCAPED_SIGN_IN = /((?:\\{0,8}\/|\\{1,8}(?:u002f|x2f)){2})[^\s/\\?#"`<>]*@/gi;
+// A line of source or a JSON text writes slashes and letters as escapes: \/ \u002f \x2f p\x41ss, escaped once or more
+const SOURCE_ESCAPE = /\\{1,8}(?:u([0-9a-f]{4})|x([0-9a-f]{2})|([^\s\\]))/gi;
 
 // A query or fragment that names a value (?key=). Linear: one try stops at the next mark
 const NAMED_VALUE = /[?#][^?#=]*=/;
@@ -69,9 +68,21 @@ function withoutTail(piece: string): string {
   return cut === Infinity ? piece : piece.slice(0, cut);
 }
 
-// Takes the name and password out of every address
+// What an escape stands for. A line break or a tab ends an address, as a space does
+function readEscape(_escape: string, four?: string, two?: string, one = ''): string {
+  const code = four ?? two;
+  if (code) return String.fromCharCode(parseInt(code, 16));
+  return 'ntrfv'.includes(one) ? ' ' : one;
+}
+
+// Takes the name and password out of every address, then looks again with the escapes read. A text that shows none
+// either way stays as it was written
 function withoutSignIn(text: string): string {
-  return text.replace(SIGN_IN, '//').replace(ESCAPED_SIGN_IN, '$1');
+  const cut = text.replace(SIGN_IN, '//');
+  if (!cut.includes('\\')) return cut;
+  const plain = cut.replace(SOURCE_ESCAPE, readEscape);
+  const hidden = plain.replace(SIGN_IN, '//');
+  return hidden === plain ? cut : hidden;
 }
 
 /** The same text with the query, fragment and any name and password cut from every address in it. */

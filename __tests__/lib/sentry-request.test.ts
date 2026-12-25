@@ -107,6 +107,10 @@ const LONG = [
   ['marks', 'a/?'.repeat(33_000)],
   ['named marks', 'a?b'.repeat(33_000)],
   ['double slashes', '//a'.repeat(33_000)],
+  ['escaped slashes', '\\/'.repeat(50_000)],
+  ['an escaped name with no end', '\\/\\/' + 'a\\x41'.repeat(20_000)],
+  ['backslashes', '\\'.repeat(100_000)],
+  ['double slashes with escapes', '//\\a'.repeat(25_000)],
 ] as const;
 
 describe('addresses and long texts', () => {
@@ -184,10 +188,26 @@ describe('addresses and long texts', () => {
     expect(modules).toEqual(['@prisma.client.runtime:library', '@sentry.node.build:x', '[email]:index.ts']);
   });
 
-  it.each(['\\/\\/', '\\\\/\\\\/', '\\u002f\\u002F', '\\x2f\\x2f', '\\\\u002f\\\\u002f', '/\\/'])('takes a name and password out of an address written with %s', (slashes) => {
-    const context_line = `const url = "https:${slashes}user:SECRET@host.example.test/a";`;
+  it.each([
+    String.raw`https:\/\/user:SECRET@host.example.test/a`,
+    String.raw`https:\\/\\/user:SECRET@host.example.test/a`,
+    String.raw`https:\u002f\u002Fuser:SECRET@host.example.test/a`,
+    String.raw`https:\\u002f\\u002fuser:SECRET@host.example.test/a`,
+    String.raw`https:\x2f\x2fuser:SECRET@host.example.test/a`,
+    String.raw`https:/\/user:SECRET@host.example.test/a`,
+    String.raw`https:\/\/user:SE\u0043RET@host.example.test/a`,
+    String.raw`https://user:SE\x43RET\u0040host.example.test/a`,
+    String.raw`https:\/\/user:SE\$RET@host.example.test/a`,
+    String.raw`https://user:SE\nRET@host.example.test/a`,
+  ])('takes a name and password out of an address written as %s', (address) => {
+    const event = cleanSentryRequest({ exception: { values: [{ stacktrace: { frames: [{ context_line: `"${address}"` }] } }] } });
+    expect(event.exception.values[0].stacktrace.frames[0].context_line).toBe('"https://host.example.test/a"');
+  });
+
+  it('leaves escapes as they were written where there is no name and password', () => {
+    const context_line = String.raw`split(/\r?\n/) in C:\app\index.js, then "\/health\u0040"`;
     const event = cleanSentryRequest({ exception: { values: [{ stacktrace: { frames: [{ context_line }] } }] } });
-    expect(event.exception.values[0].stacktrace.frames[0].context_line).toBe(`const url = "https:${slashes}host.example.test/a";`);
+    expect(event.exception.values[0].stacktrace.frames[0].context_line).toBe(context_line);
   });
 
   it.each([
