@@ -151,6 +151,7 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | A voice note's files at the provider | `voice_note_cleanups` | `lib/voice-note-cleanups.ts` | unique (provider, kind, object), a lease per row |
 | A usage report | `bots_ai_usage` | `app/api/bots/ai-usage/route.ts` | one `report_key` per report, written once |
 | Extra usage granted; an App use counted | `meter_grants`, `app_uses` | `lib/meter-grants.ts`; `lib/app-uses.ts` | unique grant key; advisory lock per connection and universe |
+| Extra on a counted limit given from People | `limit_extras` | `lib/limit-extras.ts` | unique grant key |
 
 What an older version can still do to these tables is tested in `__tests__/migrations/upgrade-from-populated-db.test.ts` ("lets an OLDER worker go on writing"):
 the statements it sends keep working against the new columns, which are all nullable or defaulted. Known limits, not changed here:

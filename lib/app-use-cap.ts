@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { extraFor } from '@/lib/limit-extras';
 import { getMeterSettings, recordMeterEvent, type RecordedEvent } from '@/lib/meter';
 import { recordLimitStop } from '@/lib/limit-stops';
 import { monthOf, type MeterEventInput } from '@/lib/meter-values';
@@ -63,7 +64,7 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
   };
   const [all, mine] = await Promise.all([sum(null), personId ? sum(`person:${personId}`) : Promise.resolve(null)]);
   if (all + price > settings.appUseCeilingMicros) return 'month';
-  if (mine !== null && mine + price > settings.appUseMemberCeilingMicros) return 'person';
+  if (mine !== null && personId && mine + price > settings.appUseMemberCeilingMicros + (await extraFor(personId, 'apps', now, tx))) return 'person';
   return null;
 }
 

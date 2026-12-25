@@ -63,7 +63,8 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
     },
     together: [
       { key: 'apps', limit: settings.appUseCeilingMicros, used: Number(apps?.total ?? 0) },
-      { key: 'computers', limit: settings.poolCeilingMicros, used: envelope.totalMicros },
+      // Without what is held for jobs still running, as the warnings at 50, 75 and 100% count it: the bar and the message agree
+      { key: 'computers', limit: settings.poolCeilingMicros, used: envelope.totalMicros - envelope.reservedMicros },
       { key: 'voice', limit: settings.speechCeilingSeconds, used: Number(spoken._sum.quantity ?? 0) },
       { key: 'gifts', limit: grants.totals.budgetMicros, used: grants.totals.issuedMonthMicros },
     ],

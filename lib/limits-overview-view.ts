@@ -46,7 +46,8 @@ export function sharedState(row: SharedLimit): { words: string; share: number | 
   if (row.limit === null) return { words: 'Not set', share: null };
   if (row.limit === 0) return { words: 'Set to 0', share: null };
   const share = Math.min(1, Math.max(0, row.used / row.limit));
-  const percent = share >= 1 ? 100 : Math.min(99, Math.round(share * 100));
+  // Rounded down, so it never reads 100% while something is left, and agrees with the warnings
+  const percent = Math.floor(share * 100);
   return { words: `${percent}% used`, share };
 }
 
