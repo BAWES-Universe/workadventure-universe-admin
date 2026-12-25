@@ -122,8 +122,8 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
   }
   // What the card names is what a yes holds to, no more and no less. First what the button names and what a word for total
   // stands before, wherever that is. Where there is neither, the prices of a form or a box that are this button's: where no
-  // other button in it asks for a yes, everything in it is about this one, so all its amounts are named, the nearest first;
-  // where it is shared by several such buttons, only the nearest. The box is the smallest around the button that holds an
+  // other button in it asks for a yes about something else, everything in it is about this one, so all its amounts are named,
+  // the nearest first; where it is shared by buttons with an amount between them, only the nearest. The box is the smallest around the button that holds an
   // amount. Other prices (other things on offer, a ticker) are neither shown nor held
   // Where the button stands in a box: by how much of the box's writing comes before it, never by its words, which other
   // buttons may share. Counted without spaces, so it is the same however the page breaks its lines
@@ -154,10 +154,31 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     return far;
   };
   const nearest = (list, far) => list.slice().sort((a, b) => far.get(a[1]) - far.get(b[1]));
-  // Whether another button the person can see in this box would ask for a yes too
+  // Whether an amount stands in the writing between this button and another. Two ways to pay for one thing stand side by side;
+  // another thing's button has its own price before it
+  const apart = (box, other) => {
+    const anchored = (node) => {
+      while (node.getRootNode() !== box.getRootNode() && node.getRootNode().host) node = node.getRootNode().host;
+      return node;
+    };
+    const mine = anchored(el);
+    const theirs = anchored(other);
+    const [first, second] = mine.compareDocumentPosition(theirs) & 4 ? [mine, theirs] : [theirs, mine];
+    const pieces = [];
+    const walker = doc.createTreeWalker(box, 4);
+    for (let text; (text = walker.nextNode()); ) {
+      if (second.contains(text) || second.compareDocumentPosition(text) & 4) break;
+      if (first.contains(text) || !(first.compareDocumentPosition(text) & 4)) continue;
+      const holder = text.parentElement;
+      if (!holder || holder.closest("script, style, noscript, template") || (holder.checkVisibility && !holder.checkVisibility({ visibilityProperty: true }))) continue;
+      pieces.push(text.nodeValue);
+    }
+    return money().test(latin(pieces.join(""))) || money().test(latin(pieces.join(" ")));
+  };
+  // Whether this box also holds a button the person can see that would ask for a yes about something else
   const asking = new RegExp(${JSON.stringify(PAY_WORDS)} + "|" + ${JSON.stringify(SEND_WORDS)}, "i");
   const shared = (box) => Array.from(box.querySelectorAll("button, [role=button], input[type=submit], input[type=button], input[type=image]"))
-    .some((other) => other !== el && !el.contains(other) && !other.contains(el) && (!other.checkVisibility || other.checkVisibility({ visibilityProperty: true })) && names(other).map(tidy).some((name) => asking.test(name)));
+    .some((other) => other !== el && !el.contains(other) && !other.contains(el) && (!other.checkVisibility || other.checkVisibility({ visibilityProperty: true })) && names(other).map(tidy).some((name) => asking.test(name)) && apart(box, other));
   const onPage = prices.length ? farOf(read, prices, spot(doc.body || doc.documentElement)) : new Map();
   let stated = (latin(words).match(money()) || []).concat(nearest(prices.filter((one) => after.has(one[1])), onPage).map((one) => one[0]));
   if (!stated.length && form && !shared(form)) stated = amounts(shown).found.map((one) => one[0]);

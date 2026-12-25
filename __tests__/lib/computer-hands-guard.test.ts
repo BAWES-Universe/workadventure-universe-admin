@@ -179,6 +179,15 @@ describe('the amounts a pay card names', () => {
     expect(on('<div><p>$5.00</p><button type="button" id="x">Buy now</button><p>$7.00</p><button type="button">Buy now</button></div>')?.total).toEqual(['$5.00', '$7.00']);
   });
 
+  it('names every amount where two ways to pay stand side by side with no amount between them', () => {
+    const two = '<div><p>Now $499.00, was $599.00</p><button type="button" id="x">Buy now</button><button type="button">Buy with PayPal</button></div>';
+    expect(on(two)?.total).toEqual(['$599.00', '$499.00']);
+    const express = '<div><p>$499.00</p><p>Shipping $5.00</p><button type="button">Express checkout, pay now</button><button type="button" id="x">Buy now</button></div>';
+    expect(on(express)?.total).toEqual(['$5.00', '$499.00']);
+    const code = '<form><p>Screen $499.00</p><p>Shipping $5.00</p><button type="button">Send code</button><button id="x">Pay now</button></form>';
+    expect(on(code)?.total).toEqual(['$499.00', '$5.00']);
+  });
+
   it('names the pressed product’s price in one form around many products', () => {
     const products = Array.from({ length: 14 }, (_, i) => `<div><p>Item ${i} $${i + 1}00.00</p><button type="button"${i === 12 ? ' id="x"' : ''}>Buy now</button></div>`).join('');
     expect(on(`<form>${products}</form>`)?.total).toEqual(['$1300.00']);
