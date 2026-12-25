@@ -160,3 +160,15 @@ it.each([
   expect(db.updateMany).not.toHaveBeenCalled();
 });
 
+it.each([
+  '<html><body>Subscription expired</body></html>',
+  '<html><body>Your credentials are wrong</body></html>',
+  'upstream: User is blocked',
+  '{"error":"invalidToken","message":"Service Unavailable"}',
+  '<html><body>Welcome to Acme</body></html>',
+])('keeps the saved key when a gateway answer is not plainly an outage: %s', async (errorBody) => {
+  check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error: 'HTTP 503', status: 503, errorBody });
+  expect((await call({ key: 'new' })).body).toMatchObject({ saved: false });
+  expect(db.updateMany).not.toHaveBeenCalled();
+});
+

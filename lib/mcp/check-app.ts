@@ -24,22 +24,26 @@ const DOWN = new Set([429, 502, 503, 504, 520, 521, 522, 523, 524]);
 
 // What such an answer says when it is only about being down or busy
 const OUTAGE =
-  /(service|server|temporarily|currently)[ _-]+(is )?(temporarily )?unavailable|\bunavailable$|bad gateway|gateway time-?out|tim(e|ed)[ -]?out|too many requests|rate[ _-]?limit|quota|overloaded|maintenance|upstream|try again later|slow down|no available server|error code:? ?(5\d\d|1015)/i;
-// Anything about the caller. With one of these, a web page or words about being down are not the whole of it
-const ABOUT_CALLER = /(?<![a-z])(sign(ed)?[ _-]?in|log(ged)?[ _-]?in|permission|access|key|token|account|suspended|denied|not allowed)(?![a-z])/i;
-const saysOnlyThat = (body: string): boolean => !body.trim() || /^\s*<(!doctype|html|head|body|center)/i.test(body) || OUTAGE.test(body.trim());
+  /(service|server|temporarily|currently)[ _-]+(is )?(temporarily )?unavailable|\bunavailable$|bad gateway|gateway time-?out|tim(e|ed)[ -]?out|too many requests|rate[ _-]?limit|quota|overloaded|maintenance|upstream|try again later|slow down|no available server|error code:? ?(5\d\d|1015)|web server|<title>[^<]*\b5\d\d\b/i;
+// Anything about the caller. With one of these, words about being down are not the whole of it
+const ABOUT_CALLER =
+  /(?<![a-z])(sign(ed)?[ _-]?in|log(ged)?[ _-]?in|permission|access|key|token|credentials?|session|subscription|expired|account|suspended|blocked|banned|denied|not allowed)(?![a-z])/i;
+// Joined words ("invalidToken") are read as the words they are made of
+const aboutCaller = (words: string): boolean =>
+  turnsCallerAway(words) || ABOUT_CALLER.test(words) || ABOUT_CALLER.test(words.replace(/([a-z])([A-Z])/g, '$1 $2'));
+// A web page is read the same way as any other body: it has to say that it is about being down
+const saysOnlyThat = (body: string): boolean => !body.trim() || OUTAGE.test(body.trim());
 
 /**
  * Whether nothing was said about the key: the app timed out, was not reached, or something in front of it says it is down or
- * busy: no words, a web page, or words about being down, with nothing about the caller. Any other failure is an answer with an error, which says nothing good
- * about a key that was just given. So is one of those codes with any other words, or ones that turn the caller away.
+ * busy (no words, or words about being down with nothing about the caller). Any other failure is an answer with an error,
+ * which says nothing good about a key that was just given.
  */
 export function didNotAnswer(result: CheckedResult): boolean {
   if (result.success) return false;
   if (result.status) {
     const body = result.errorBody ?? '';
-    const aboutCaller = [result.error ?? '', body].some((words) => turnsCallerAway(words) || ABOUT_CALLER.test(words));
-    return DOWN.has(result.status) && !aboutCaller && saysOnlyThat(body);
+    return DOWN.has(result.status) && ![result.error ?? '', body].some(aboutCaller) && saysOnlyThat(body);
   }
   return result.error === 'Connection timed out after 10 seconds' || result.error === NOT_AN_MCP_SERVER.notReached;
 }
