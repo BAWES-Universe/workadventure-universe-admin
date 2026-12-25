@@ -45,6 +45,16 @@ describe('findMcpLink', () => {
     expect(asked().some((url) => url.includes('registry'))).toBe(false);
   });
 
+  it('uses a full link at a path of its own as given when it asks who is calling without saying how', async () => {
+    web({ 'https://api.acme.example/connect/v2': () => new Response('', { status: 401 }), 'https://mcp.acme.example/mcp': wantsSignIn });
+    expect(await findMcpLink('https://api.acme.example/connect/v2')).toMatchObject({ status: 'found', serverUrl: 'https://api.acme.example/connect/v2', foundBy: 'given', auth: 'key' });
+  });
+
+  it('asks about a typed link that only forbids, when the site names no other', async () => {
+    web({ 'https://api.acme.example/connect/v2': () => new Response('', { status: 403 }) });
+    expect(await findMcpLink('https://api.acme.example/connect/v2')).toEqual({ status: 'unknown', serverUrl: 'https://api.acme.example/connect/v2', name: 'Acme' });
+  });
+
   it('tells a key from a sign-in, and an open one from both', async () => {
     web({ 'https://tools.bakery.example/mcp': wantsKey });
     expect(await findMcpLink('https://tools.bakery.example/mcp')).toMatchObject({ status: 'found', auth: 'key' });
