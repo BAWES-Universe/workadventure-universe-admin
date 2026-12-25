@@ -237,7 +237,15 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect(Object.keys(await heldInstantTools())).toEqual(['TAVILY_SEARCH']);
     const [stop] = await readStops();
     expect(stop).toMatchObject({ key: 'instant-price', action: null, after: 'Universe offers it again by itself after 7 days, to see what it costs then.' });
-    expect(stop.title).toContain('resting');
+    expect(stop).toMatchObject({ title: 'Tavily is resting', cause: 'A run cost more than Universe charges for it, so this is not offered. Other Instant Apps are not affected.' });
+    // While every Instant App rests too, the others are not called unaffected
+    await pauseInstant('price_over_top');
+    const [, held] = await readStops();
+    expect(held).toMatchObject({ key: 'instant-price', cause: 'A run cost more than Universe charges for it, so this stays off even after the other Instant Apps come back.' });
+    await prisma.appSetting.deleteMany({ where: { key: 'instant-state' } });
+    // One thing an App does is held, the rest of it still runs
+    await prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'EXA_SEARCH', topMicros: 7_600, priceVersion: INSTANT_PRICE_VERSION, units: 1 }, 900_000_000));
+    expect((await readStops())[0].title).toBe('Part of Exa and Tavily are resting');
     expect(await heldInstantTools(later(7 * 24 * 60 + 1))).toEqual({});
     await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
     // A charge our price covers holds nothing

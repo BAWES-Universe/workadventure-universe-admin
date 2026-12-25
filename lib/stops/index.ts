@@ -6,7 +6,7 @@ import { getComputerProvider } from '@/lib/computer-provider';
 import { giveBackOverview } from '@/lib/computer-fault-ops';
 import { instantPauseNow, instantRetryAt } from '@/lib/instant/recover';
 import { heldInstantTools } from '@/lib/instant/held';
-import { getInstantLimits, type InstantPause } from '@/lib/instant/state';
+import { getInstantLimits, getInstantPause, type InstantPause } from '@/lib/instant/state';
 import { instantAppOf, instantCatalog } from '@/lib/instant/values';
 import { peopleStopped, type StopKey } from '@/lib/stops/noticed';
 import { codeJobPauseNow, codeJobRetryAt } from '@/lib/workbench/state';
@@ -141,7 +141,13 @@ async function heldToolStop(now: Date): Promise<Stop | null> {
   const held = await heldInstantTools(now);
   const tools = Object.keys(held).sort();
   if (tools.length === 0) return null;
-  const names = [...new Set(instantCatalog().filter((row) => tools.includes(row.tool)).map((row) => instantAppOf(row.toolkit)?.name ?? row.toolkit))];
+  // One thing an App does can be held while the rest of it still runs, and the title says which of the two it is
+  const catalog = instantCatalog();
+  const toolkits = [...new Set(catalog.filter((row) => tools.includes(row.tool)).map((row) => row.toolkit))];
+  const names = toolkits.map((toolkit) => `${catalog.some((row) => row.toolkit === toolkit && !tools.includes(row.tool)) ? 'part of ' : ''}${instantAppOf(toolkit)?.name ?? toolkit}`);
+  const title = `${names.join(' and ')} ${names.length === 1 ? 'is' : 'are'} resting`;
+  // The run that cost too much also rests every Instant App for a while: then the others are not said to be unaffected
+  const all = (await getInstantPause()).paused;
   const stamps = tools.map((tool) => Date.parse(held[tool].at));
   const since = new Date(Math.min(...stamps)).toISOString();
   const forget = (await getInstantLimits()).forgetStopsMinutes;
@@ -150,8 +156,8 @@ async function heldToolStop(now: Date): Promise<Stop | null> {
     why: tools.join(','),
     since,
     people: await peopleStopped('instant-price', since),
-    title: `${names.join(' and ')} ${names.length === 1 ? 'is' : 'are'} resting`,
-    cause: 'A run cost more than Universe charges for it, so it is not offered. Other Instant Apps are not affected.',
+    title: title.charAt(0).toUpperCase() + title.slice(1),
+    cause: `A run cost more than Universe charges for it, so ${all ? 'this stays off even after the other Instant Apps come back.' : 'this is not offered. Other Instant Apps are not affected.'}`,
     fix: 'Universe needs the new price.',
     after: `Universe offers it again by itself after ${minutesWords(forget)}, to see what it costs then.`,
     retryAt: new Date(Math.min(...stamps) + forget * 60_000).toISOString(),
