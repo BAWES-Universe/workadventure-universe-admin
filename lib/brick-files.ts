@@ -271,6 +271,33 @@ export function linkedFileId(url: string | null): string | null {
   return UPLOADER_FILE_ID.test(last) ? last : null;
 }
 
+/** What a link ends in, as SQL reads it: the uploader's id of a stored file kept as a link. */
+const endOfLink = (column: Prisma.Sql) => Prisma.sql`regexp_replace(split_part(split_part(${column}, '#', 1), '?', 1), '^.*/', '')`;
+
+/** The uploader ids that a list of what was shared in a nearby chat names, whoever's list it is. */
+export const listedFileIds = (): Prisma.Sql => Prisma.sql`
+  SELECT ${endOfLink(Prisma.sql`"link"`)} AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
+  UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL`;
+
+/** The uploader ids named by the file rows that match, as a stored file or at the end of a link. */
+export const fileIdsInRows = (rows: Prisma.Sql): Prisma.Sql => Prisma.sql`
+  SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL AND (${rows})
+  UNION ALL SELECT ${endOfLink(Prisma.sql`"url"`)} FROM "bot_files" WHERE "url" IS NOT NULL AND (${rows})`;
+
+/**
+ * Every file row with its stored copy under the bucket and id `storedOf` would read, both null when it has none: for the
+ * deletes that take many rows in one statement.
+ */
+export const fileRowsWithCopy = (): Prisma.Sql => {
+  const own = Prisma.sql`"bucket" <> '' AND "file_id" <> ''`;
+  const linked = endOfLink(Prisma.sql`"url"`);
+  return Prisma.sql`(
+    SELECT "bot_id", "owner_id", "person_ref", "source", "chat_kind", "upload_proven",
+      CASE WHEN ${own} THEN "bucket" ELSE ${LINK} END AS "bucket",
+      CASE WHEN ${own} THEN "file_id" WHEN "url" ~ '^[A-Za-z][A-Za-z0-9+.-]*:' AND ${linked} ~* ${UPLOADER_FILE_ID.source} THEN ${linked} END AS "file_id"
+    FROM "bot_files")`;
+};
+
 /** The id each file row's kept link ends in. */
 const ROW_LINK_IDS = Prisma.sql`SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') AS "id" FROM "bot_files" WHERE "url" IS NOT NULL`;
 
@@ -345,7 +372,7 @@ function storedOf(row: StoredRow): StoredFile | null {
 }
 
 /** The rows that have a stored file known to be theirs. */
-const STORED = {
+export const STORED = {
   AND: [{ OR: [{ uploadProven: true }, { chatKind: 'dm', source: 'person' }] }, { OR: [{ bucket: { not: null }, fileId: { not: null } }, { url: { not: null } }] }],
 } satisfies Prisma.BotFileWhereInput;
 /** Of those, the ones made for a direct chat: the ones that also go when a row is forgotten or its days are up. */

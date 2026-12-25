@@ -1,7 +1,7 @@
 import { clearOwnerCheckReferences } from '@/lib/brick-check-clear';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { purgedUnderLock } from '@/lib/brick-purge-lock';
+import { botStands, purgedUnderLock } from '@/lib/brick-purge-lock';
 import { apartIdOf, currentIdOf, earlierIdOf, isSetAsideId, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, type BotServerAsker } from '@/lib/player-id';
 import { memoryItemsOf, withoutForgotten, withoutItems, MEMORY_ITEM_KINDS, type ForgottenKey, type MemoryItem, type MemoryItemKind } from '@/lib/bot-memory-items';
 
@@ -145,6 +145,8 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
     // Under the lock a purge takes, after looking for its marker again: nothing is written for a Brick that was purged while this save ran, and a
     // purge that begins now waits for this write and deletes it. null: purged, nothing was written.
     if (await purgedUnderLock(tx, botId)) return null;
+    // Nor for a bot that was deleted
+    if (!(await botStands(tx, botId))) return null;
     await lockPeople(tx, botId, [userUuid]);
     // A whole Forget already waiting, of this person or of everyone, asked for since this save was checked
     const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
@@ -171,6 +173,8 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
   const ids = new Set(keys.keys());
   const people = [...new Set(userUuids)];
   await prisma.$transaction(async (tx) => {
+    // A late report about a deleted bot writes nothing: its Forgets went with it
+    if (!(await botStands(tx, botId))) return;
     await lockPeople(tx, botId, people);
     // Taken once the lock is held: a Forget that waited for another one is not older than it
     const now = at ?? new Date();
