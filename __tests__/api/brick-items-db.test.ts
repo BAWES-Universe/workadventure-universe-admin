@@ -325,6 +325,21 @@ run('goals and tasks, in a real database', () => {
     expect(await look(partly.id, {})).toMatchObject({ item: { state: 'on' } });
   });
 
+  it('ends a watch after three quiet looks when the App never lets one read everything', async () => {
+    const paige = await person('paige');
+    const watch = await set(paige, { kind: 'watch', words: 'My shipments', condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
+    const [first] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === watch.id);
+    await markDelivered(first.runId, '$paged', at(HOUR + 2 * MIN), { outcome: 'spoke', result: 'One arrived', more: true });
+    await finishRun(first.runId, runReportSchema.parse({ state: 'done', attempt: first.attempt, outcome: 'spoke', result: 'One arrived', more: true }), at(HOUR + 2 * MIN));
+    const states: string[] = [];
+    for (const hour of [2, 3, 4]) {
+      const [run] = (await claimDueRuns(at(hour * HOUR + 3 * MIN))).filter((one) => one.itemId === watch.id);
+      const done = await finishRun(run.runId, runReportSchema.parse({ state: 'done', attempt: run.attempt, outcome: 'quiet', result: 'Nothing new' }), at(hour * HOUR + 4 * MIN));
+      states.push(done.ok ? done.item.state : 'refused');
+    }
+    expect(states).toEqual(['on', 'on', 'done']);
+  });
+
   it('keeps a watch on when its delivery said more was left and the report of a bot server from before says nothing of it', async () => {
     const juno = await person('juno');
     const watch = await set(juno, { kind: 'watch', words: 'My shipments', condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
@@ -963,6 +978,12 @@ run('goals and tasks, in a real database', () => {
       expect(await markAsked(found.runId)).toEqual({ ok: true, asked: true });
     });
 
+    it('asks a plain question over a found one that was never said for a day', async () => {
+      const { goal } = await newGoal('askstale');
+      await check(goal, 1, { state: 'done', outcome: 'waiting', result: 'The visa is issued', ask: 'unsure', askAgain: true });
+      expect((await check(goal, 26, unsure)).askPerson).toBe('unsure');
+    });
+
     async function newGoal(name: string) {
       const who = await person(name);
       const goal = await set(who, { kind: 'goal', words: 'Get my visa', outcome: 'The visa is issued', cadence: { type: 'every', minutes: 60 } });
@@ -1593,7 +1614,7 @@ run('goals and tasks, in a real database', () => {
       expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
       await recordGrant({ personId: gssame.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: gssame.id, grantKey: `gssame-${randomUUID()}`, noLimit: true });
       await wakeWaitingItems(gssame.id, at(HOUR + 31 * MIN));
-      expect(mineIn(await claimWork(at(HOUR + 32 * MIN), 1000), watch.id)).toMatchObject([{ runId: first.runId, attempt: 2 }]);
+      expect(mineIn(await claimWork(at(HOUR + 32 * MIN), 1000), watch.id)).toMatchObject([{ runId: first.runId, attempt: 2, fresh: false }]);
     });
 
     it('stops saying there is no usage when more was given past the runs a day, with the check already due', async () => {

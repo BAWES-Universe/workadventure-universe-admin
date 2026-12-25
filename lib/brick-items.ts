@@ -407,6 +407,10 @@ const NOT_ASKING = { askKind: null, askRunId: null, askToldAt: null } as const;
 const keptKinds = (row: { askKept: string | null }): string[] => (row.askKept ?? '').split(',').filter(Boolean);
 /** Kept beside the answered kinds while the open question is one about a found outcome (`askAgain`), so it is put once. */
 const FOUND = 'found';
+/** How many quiet looks in a row end a watch with more to say, when none of them could read everything. */
+const QUIET_LOOKS = 3;
+/** How long a found outcome's unsaid question is kept from a plain one. */
+const FOUND_HOLDS = 24 * 60 * 60_000;
 /** "Once a day", with room for a check that runs at the same time each day and a question confirmed a little after its report. */
 const ASK_AGAIN_MS = 23 * 60 * MINUTE;
 
@@ -1352,8 +1356,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // A try that ran out of time and was then refused for usage may have sent its message without saying so: the check is taken back as that
         // same run, so it carries the same chat transaction and is never said twice. A new try, so the old one can no longer report.
         const lost = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: false, itemReminder: false }, orderBy: { claimedAt: 'desc' } });
-        const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM) && lost.finishedAt && lost.leaseUntil <= lost.finishedAt ? lost : null;
-        if (takeBack) await tx.brickItemRun.update({ where: { id: takeBack.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 }, universeAi: takeBack.universeAi || onUniverse } });
+        const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM) && lost.finishedAt && (lost.attempts > 1 || lost.leaseUntil <= lost.finishedAt) ? lost : null;
+        if (takeBack) await tx.brickItemRun.update({ where: { id: takeBack.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 }, universeAi: takeBack.universeAi || onUniverse, late: overdue && reminderLike, fresh: overdue && !reminderLike } });
         // The run, once per item and due time: the unique pair is the backstop under the row lock
         const made = takeBack ? [{ id: takeBack.id }] : await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
           INSERT INTO "brick_item_runs" ("id", "item_id", "due_at", "revision", "claimed_at", "lease_until", "late", "fresh", "universe_ai")
@@ -1681,18 +1685,22 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     const again = report.askAgain && (!item.askToldAt || now.getTime() - item.askToldAt.getTime() >= ASK_AGAIN_MS);
     const kept = keptKinds(item);
     if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && (again || !kept.includes(report.ask))) {
-      if (!item.askKind || (item.askKind === report.ask && !item.askToldAt && (report.askAgain || !kept.includes(FOUND))) || (again && !kept.includes(FOUND))) {
+      // A found question that is still unsaid after a day (its send failed) no longer keeps a plain one back
+      const holds = !report.askAgain && kept.includes(FOUND) && !!item.askRunId && now.getTime() - ((await tx.brickItemRun.findUnique({ where: { id: item.askRunId }, select: { finishedAt: true } }))?.finishedAt?.getTime() ?? 0) < FOUND_HOLDS;
+      if (!item.askKind || (item.askKind === report.ask && !item.askToldAt && !holds) || (again && !kept.includes(FOUND))) {
         askPerson = report.ask;
         const marks = [...kept.filter((one) => one !== FOUND), ...(report.askAgain ? [FOUND] : [])];
         Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null, askKept: marks.join(',') || null });
       }
     }
-    // A watch kept on for one more look (its last message left something) ends with that look when it finds nothing new, unless it
-    // waits for their OK. Only a message from the watch as it is now counts: reopened or changed, it starts again
+    // A watch kept on for one more look (its last message left something) ends with a complete look that finds nothing new, unless it
+    // waits for their OK. An App that always answers in pages never gives a complete one, so enough quiet looks end it too. Only a message from the watch as it is now counts: reopened or changed, it starts again
     let lookedAgain: string | null = null;
-    if (kind === 'watch' && report.state === 'done' && report.outcome === 'quiet' && report.complete === true && !report.progress?.waitingFor) {
-      const said = await tx.brickItemRun.findFirst({ where: { itemId: item.id, id: { not: runId }, revision: item.revision, deliveredAt: { not: null } }, orderBy: { deliveredAt: 'desc' }, select: { deliveredReport: true, deliveredMore: true } });
-      lookedAgain = said?.deliveredMore ? (readDeliveredReport(said.deliveredReport)?.result ?? null) : null;
+    if (kind === 'watch' && report.state === 'done' && report.outcome === 'quiet' && !report.progress?.waitingFor) {
+      const said = await tx.brickItemRun.findFirst({ where: { itemId: item.id, id: { not: runId }, revision: item.revision, deliveredAt: { not: null } }, orderBy: { deliveredAt: 'desc' }, select: { deliveredReport: true, deliveredMore: true, deliveredAt: true } });
+      // This run is counted: it is already recorded as quiet
+      const over = said?.deliveredMore && (report.complete === true || (await tx.brickItemRun.count({ where: { itemId: item.id, revision: item.revision, state: 'done', outcome: 'quiet', finishedAt: { gt: said.deliveredAt! } } })) >= QUIET_LOOKS);
+      lookedAgain = over ? (readDeliveredReport(said.deliveredReport)?.result ?? null) : null;
     }
     if (oneOffSent || watchSpoke || lookedAgain !== null || goalReached) {
       // A look that found nothing says nothing of its own: what the watch last said stays
