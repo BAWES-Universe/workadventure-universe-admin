@@ -22,6 +22,7 @@ const bodySchema = z
  * With `links` (row id -> https link): Orbit checks every file again against its own records, has the computer download it into the job's own folder and checks its size; a file with no link in the ask stays
  * `pending` (at most four links an ask: more files are brought a few at a time). A file added to the job later carries `added`; `skipped` names the added ones that could not be copied. Answers the same list, or
  * `{ ok: false, reason: 'file_failed', file, why }` (HTTP 200: a copy that did not work is an answer, the runner ends the job and names the file), or the usual refusals (409/404) for a job that is not Brick's to act on.
+ * A `file_failed` with `added: true` is a file given after the job was made: the runner goes on without it and must not end the job for it.
  * The link never comes back, is never kept and is never logged. Auth: service token only.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ jobId: string }> }) {
