@@ -808,6 +808,8 @@ run('moving a job from an agent to the Brick that does its own work', () => {
     expect((await ask([])).filter((report) => theirs.includes(report.jobId))).toEqual([]);
     const told = (await ask(['moved'])).filter((report) => theirs.includes(report.jobId));
     expect(told.map((report) => [report.jobId, report.kind]).sort()).toEqual(theirs.map((id) => [id, 'moved']).sort());
+    // The one still in line made nothing, and is told so
+    expect(told.map((report) => [report.jobId, report.notStarted === true]).sort()).toEqual([[old.jobId, false], [inLine.job.id, true]].sort());
 
     const confirmed = await reportsRoute(new NextRequest('http://orbit.test/api/computer/jobs/reports', { method: 'POST', body: JSON.stringify({ jobId: old.jobId, kind: 'moved' }) }));
     expect(confirmed.status).toBe(200);
@@ -826,6 +828,21 @@ run('moving a job from an agent to the Brick that does its own work', () => {
     expect(await moveOldJobs()).toBe(0);
     expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: old.jobId } })).not.toMatchObject({ status: 'stopped' });
   });
+
+  for (const how of ['updated', 'error'] as const) {
+    it(`makes good a give-back whose first write failed, at the next sweep (ended as ${how})`, async () => {
+      const old = await working('omar', false);
+      await prisma.computerJob.update({ where: { id: old.jobId }, data: { stretchStarted: new Date(Date.now() - 5 * 60_000), startedAt: new Date(Date.now() - 5 * 60_000) } });
+      expect(await moveOldJobs()).toBe(1);
+      await prisma.computerJob.update({ where: { id: old.jobId }, data: { endedBy: how, ...(how === 'error' ? { status: 'failed' } : {}) } });
+      const id = `computer:${old.jobId}:time`;
+      expect((await prisma.meterEvent.findFirstOrThrow({ where: { eventId: id } })).personKey).not.toBe(`person:${old.sara.id}`);
+      // The write that gives it back failed: the time still stands against the person
+      await prisma.meterEvent.updateMany({ where: { eventId: id }, data: { personKey: `person:${old.sara.id}` } });
+      await sweepComputers(new Date(Date.now() + 60 * 60_000));
+      expect((await prisma.meterEvent.findFirstOrThrow({ where: { eventId: id } })).personKey).not.toBe(`person:${old.sara.id}`);
+    });
+  }
 
   it('takes the confirmation of every kind it offers', async () => {
     const at = await working('omar', true);

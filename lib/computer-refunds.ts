@@ -1,5 +1,6 @@
 import * as Sentry from '@sentry/nextjs';
 import { Prisma } from '@prisma/client';
+import { OUR_ENDINGS } from '@/lib/computer-values';
 import { prisma } from '@/lib/db';
 import { refundHold } from '@/lib/credit-spend';
 import { retryWaitMs } from '@/lib/computer-retry';
@@ -49,7 +50,7 @@ export async function recordRefundObligationsForBrick(botId: string, page = 500)
   let after: string | undefined;
   for (;;) {
     const jobs = await prisma.computerJob.findMany({
-      where: { botId, status: { in: ['failed', 'stopped'] }, endedBy: { in: ['error', 'pool'] } },
+      where: { botId, status: { in: ['failed', 'stopped'] }, endedBy: { in: [...OUR_ENDINGS] } },
       select: { id: true },
       orderBy: { id: 'asc' },
       take: page,

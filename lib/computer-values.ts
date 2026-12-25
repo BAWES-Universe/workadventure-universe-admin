@@ -54,7 +54,9 @@ export type FinishCause = (typeof FINISH_CAUSES)[number];
  * A failure the runner reports without that cause (the agent gave up, the turn cap) is `failed` with no ending, and is the person's.
  * The books and Activity both ask this, so the two cannot disagree.
  */
-export const givenBackJob = (status: string, endedBy: string | null | undefined): boolean => (status === 'failed' || status === 'stopped') && (endedBy === 'error' || endedBy === 'pool' || endedBy === 'updated');
+export const OUR_ENDINGS = ['error', 'pool', 'updated'] as const;
+export const ourEnding = (endedBy: string | null | undefined): boolean => (OUR_ENDINGS as readonly string[]).includes(endedBy ?? '');
+export const givenBackJob = (status: string, endedBy: string | null | undefined): boolean => (status === 'failed' || status === 'stopped') && ourEnding(endedBy);
 
 /**
  * "Try again" of an ended job carries on in that job's agent conversation (piece 8) only after an ending that was not the person's own doing: a failure that was ours (`error`), our pool or envelope

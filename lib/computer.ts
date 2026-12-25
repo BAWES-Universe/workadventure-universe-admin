@@ -68,6 +68,8 @@ import {
   costOfSeconds,
   countedTo, waitedIn,
   givenBackJob,
+  ourEnding,
+  OUR_ENDINGS,
   type FinishCause,
   isOver,
   roomFor,
@@ -3399,7 +3401,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     // A failure the runner did not call ours is read against the rows too (the turns it named, or the last turn with a row): a confirmed fault of ours is given back, an unresolved one is bounded goodwill, nothing recorded stays the person's
     const hintJudged = runner !== null && runner.hint !== 'ours' && endedBy === null && status === 'failed' && job.startedAt !== null;
     // An ending Orbit saw itself is always given back; it is kept in the same record
-    const orbitSeen = runner === null && (endedBy === 'error' || endedBy === 'pool') && job.startedAt !== null;
+    const orbitSeen = runner === null && ourEnding(endedBy) && job.startedAt !== null;
     const turnHold = held && !!job.firstTurnSentAt && !job.agentResponseId;
     // `pauses` is part of every end write: a pause and a start between the read and the write restore the other fields to what was read, and the end that follows must be made from the pause count of the row it ends (its copy goes with it)
     const where = { id: jobId, status: job.status, secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, pauses: job.pauses, ...(guard.notStarted ? { queuedFor: job.queuedFor, stepDone: job.stepDone } : {}), ...(guard.reservation ? { reservationKey: guard.reservation } : {}), ...(guard.generation !== undefined && guard.generation !== null ? { controlGeneration: guard.generation } : {}), ...(guard.brick ? { control: 'brick' as const } : {}), ...(guard.owner ? { ownerEpoch: guard.owner.epoch ?? 0 } : {}), ...(guard.observed ? { control: guard.observed.control, controlGeneration: guard.observed.controlGeneration, ownerEpoch: guard.observed.ownerEpoch, leaseVersion: guard.observed.leaseVersion, handoverSeq: guard.observed.handoverSeq } : {}), agentResponseId: job.agentResponseId };
@@ -3833,7 +3835,7 @@ async function giveBackMissingModelCalls(batch: number, botId: string | undefine
       WITH matching AS (
         SELECT j."id", j."person_id" AS "personId", j."ended_at" AS "endedAt"
         FROM "computer_jobs" j
-        WHERE (j."status" IN ('failed', 'stopped') AND j."ended_by" IN ('error', 'pool')) ${only}
+        WHERE (j."status" IN ('failed', 'stopped') AND j."ended_by" IN (${Prisma.join([...OUR_ENDINGS])})) ${only}
           AND (
             EXISTS (SELECT 1 FROM "meter_events" e WHERE e."source_ref" = 'computer_jobs:' || j."id" AND e."job_id" = j."id" AND e."kind" = 'model_call' AND e."pool" = 'computer' AND e."payer_kind" = 'universe' AND e."person_key" = 'person:' || j."person_id" AND ${CALL_IN_LAST_STRETCH})
             -- ...or the job's own time, written against the person by an end that overlapped the decision that gave the job back (the decision found no event to detach)
@@ -5486,7 +5488,13 @@ export async function moveOldJobs(now: Date = new Date(), batch: number = SWEEP_
   let moved = 0;
   for (const { id } of old) {
     const report: EndReport = {};
-    await endJob(id, 'stopped', 'updated', now, false, undefined, true, null, false, { brick: true }, report);
+    // Each by itself: one that cannot be ended is reported and tried again, and never holds up the rest
+    try {
+      await endJob(id, 'stopped', 'updated', now, false, undefined, true, null, false, { brick: true }, report);
+    } catch (error) {
+      Sentry.captureException(error, { tags: { area: 'computer', step: 'move_old_job' }, extra: { jobId: id } });
+      continue;
+    }
     if (report.ended) moved += 1;
   }
   return moved;
@@ -5769,7 +5777,7 @@ export async function computerTimeInBooks(botId: string, now: Date = new Date())
   // a write that failed shows here). Once the jobs are gone nothing can find those calls to give them back, so the Brick waits for the next sweep
   const owed = await prisma.$queryRaw<Array<{ n: bigint }>>(Prisma.sql`
     SELECT COUNT(*)::bigint AS "n" FROM "computer_jobs" j
-    WHERE j."bot_id" = ${botId} AND (j."status" IN ('failed', 'stopped') AND j."ended_by" IN ('error', 'pool'))
+    WHERE j."bot_id" = ${botId} AND (j."status" IN ('failed', 'stopped') AND j."ended_by" IN (${Prisma.join([...OUR_ENDINGS])}))
       AND (
         EXISTS (SELECT 1 FROM "meter_events" e WHERE e."source_ref" = 'computer_jobs:' || j."id" AND e."job_id" = j."id" AND e."kind" = 'model_call' AND e."pool" = 'computer' AND e."payer_kind" = 'universe' AND e."person_key" = 'person:' || j."person_id" AND ${CALL_IN_LAST_STRETCH})
         -- ...or the job's own time, written against the person by an end that overlapped the decision that gave the job back (the same condition the repair sweep looks for): once the job is gone nothing can find it to detach it

@@ -57,6 +57,7 @@ describe('what the image holds for the Home page', () => {
     const script = up();
     expect(script).toContain('--window-position=0,0 --window-size="$WIDTH,$HEIGHT"');
     expect(script).toContain('--start-maximized');
+    expect(script).toContain('--force-dark-mode');
     expect(script).toContain('mkdir -p "$HOME_DIR/Outputs"');
   });
 

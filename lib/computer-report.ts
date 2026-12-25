@@ -85,6 +85,8 @@ export interface Report {
    * Optional for older readers; Activity says the same amount ("$0.03 refund pending").
    */
   refundPendingMicros?: number;
+  /** `moved` only, and only when it is so: the job was still in line and never began, so it made nothing. */
+  notStarted?: true;
   /** `late` only: the display names of the Apps that went out after all (let go unconfirmed, their hold released, confirmed later by the provider's own log), in the order they were confirmed. */
   apps?: string[];
   /** `late` only: the same names under the name the game reads them by (kept equal to `apps`) */
@@ -686,6 +688,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       handed: kind === 'done' ? (cardsOf.get(job.id) ?? []).map((card) => ({ id: card.id, name: card.name, bytes: card.bytes, mime: card.mime })) : [],
       givenBack,
       ...(pendingRefund > 0 ? { refundPendingMicros: pendingRefund } : {}),
+      ...(kind === 'moved' && job.startedAt === null ? { notStarted: true as const } : {}),
     });
   }
   for (const job of waiting) {
