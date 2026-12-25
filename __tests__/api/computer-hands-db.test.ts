@@ -22,6 +22,7 @@ import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests, type ExecResult } from '@/lib/computer-provider';
 import { isFenceCheckCommand } from '@/lib/computer-fence-script';
 import { claimJob, finishJob, giveComputer, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
+import { HANDS_TELL_GRACE_MS, keepReportTold, reportsToTell } from '@/lib/computer-report';
 import { pauseJob, resumeJob } from '@/lib/computer-job-controls';
 import { prepareJob, startTurn } from '@/lib/computer-broker';
 import { handStep, type HandAction, type HandStep } from '@/lib/computer-hands';
@@ -253,6 +254,22 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     const late = await onRealShell(runCommand({ jobId, stepId: 'one', seq: 3, command: 'echo x >> late', timeoutSeconds: 10, waitSeconds: 1 }));
     expect(late.stdout).toContain('hand=never');
     expect(existsSync(join(home, 'late'))).toBe(false);
+  });
+
+  it('says its own ending: a finished job is never reported, another ending only when nothing kept it told in time', async () => {
+    const done = await working();
+    await finishJob(done.jobId, 'done');
+    const failed = await working();
+    await finishJob(failed.jobId, 'failed');
+    const offered = async (at: Date) => (await reportsToTell(200, at)).map((report) => report.jobId);
+    const soon = new Date();
+    expect(await offered(soon)).not.toContain(done.jobId);
+    expect(await offered(soon)).not.toContain(failed.jobId);
+    const later = new Date(Date.now() + HANDS_TELL_GRACE_MS + 10 * 60_000);
+    expect(await offered(later)).not.toContain(done.jobId);
+    expect(await offered(later)).toContain(failed.jobId);
+    expect(await keepReportTold(failed.jobId, 'failed')).toBe(true);
+    expect(await offered(later)).not.toContain(failed.jobId);
   });
 
   it('a paused job works again when it carries on', async () => {
