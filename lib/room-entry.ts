@@ -12,7 +12,7 @@ import { flag, parsePermissions } from '@/lib/permissions';
 import { accessFor } from '@/lib/role-access';
 import { isRestricted } from '@/lib/room-visibility';
 import { ADMIN_KEY, EDITOR_KEY, EVERYONE_KEY, MEMBER_KEY } from '@/lib/roles';
-import { isSuperAdmin } from '@/lib/super-admin';
+import { isSuperAdmin, superAdminEmails } from '@/lib/super-admin';
 import { seesHiddenRoles } from '@/lib/universe-route';
 
 export interface GatedRoom {
@@ -150,8 +150,9 @@ export async function lockedRoomsOfAccount(
 }
 
 /**
- * The keys of the roles that open a restricted room, joined by commas; empty for a room that is not restricted. The
- * game keeps the room's name and address from people in the world list whose tags hold none of them.
+ * The keys of the roles that open a restricted room, joined by commas, followed by the accounts the door lets in
+ * without one (the universe's owner and super admins); empty for a room that is not restricted. The game asks about,
+ * and may name the room to, only the people in the world list who hold one of these. None of it reaches a browser.
  */
 export async function openToKeys(room: {
   isPublic: boolean;
@@ -159,16 +160,29 @@ export async function openToKeys(room: {
   world: { universeId: string };
 }): Promise<string> {
   if (!isRestricted(room)) return '';
-  const roles = await prisma.role.findMany({
-    where: { universeId: room.world.universeId },
-    select: { id: true, key: true, permissions: true },
-  });
+  const [roles, universe] = await Promise.all([
+    prisma.role.findMany({
+      where: { universeId: room.world.universeId },
+      select: { id: true, key: true, permissions: true },
+    }),
+    prisma.universe.findUnique({ where: { id: room.world.universeId }, select: { ownerId: true } }),
+  ]);
   const opens = roles.filter(
     (role) =>
       room.enterRoleIds?.includes(role.id) ||
       ((parsePermissions(role.permissions) ?? BigInt(0)) & flag('ADMINISTRATOR')) !== BigInt(0),
   );
-  return [...new Set([ADMIN_KEY, ...opens.map((role) => role.key)])].join(',');
+  const emails = superAdminEmails();
+  const accounts = await prisma.user.findMany({
+    where: {
+      OR: [
+        { id: universe?.ownerId ?? '' },
+        ...(emails.length > 0 ? [{ email: { in: emails, mode: 'insensitive' as const } }] : []),
+      ],
+    },
+    select: { uuid: true },
+  });
+  return [...new Set([ADMIN_KEY, ...opens.map((role) => role.key), ...accounts.map((account) => account.uuid)])].join(',');
 }
 
 /** Whether their tags there let them edit the world's rooms: the same check the room's own save makes. */

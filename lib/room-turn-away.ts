@@ -316,8 +316,15 @@ async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, insid
   }
   // Asked as the door asks it, by the room's address today, so a Brick that may be here is never sent out
   const address = roomUrlOf(game.playUrl, room);
-  const here = await Promise.all(bricks.map((botId) => brickIsHereFor(botId, address)));
-  const out = bricks.filter((_botId, index) => !here[index]).map((botId) => `bot-${botId}`);
+  const here = await Promise.allSettled(bricks.map((botId) => brickIsHereFor(botId, address)));
+  // One that could not be asked about stays, and the others are still dealt with: the second look asks again
+  for (const answer of here) if (answer.status === 'rejected') Sentry.captureException(answer.reason);
+  const out = bricks
+    .filter((_botId, index) => {
+      const answer = here[index];
+      return answer.status === 'fulfilled' && !answer.value;
+    })
+    .map((botId) => `bot-${botId}`);
   if (out.length > 0) await sendOut(game, roomUrl, out, await closedRoomScreen(room, true, false));
   // Last, so a game that cannot take it still sends people out
   await tellRule(game, room, roomUrl);
@@ -330,15 +337,20 @@ async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, insid
 export async function tellGameRoomRule(roomId: string): Promise<void> {
   const game = gameAddress();
   if (!game) return;
-  try {
-    const room = await prisma.room.findUnique({ where: { id: roomId }, select: CLOSED_ROOM_SELECT });
-    if (!room) return;
-    const addresses = (await addressesOf(game.playUrl, [room])).get(room.id) ?? [];
-    await Promise.all(addresses.map((url) => tellRule(game, room, url)));
-  } catch (error) {
-    console.error('Could not tell the game a room is open again:', error);
-    Sentry.captureException(error);
-  }
+  const tell = async () => {
+    try {
+      const room = await prisma.room.findUnique({ where: { id: roomId }, select: CLOSED_ROOM_SELECT });
+      if (!room) return;
+      const addresses = (await addressesOf(game.playUrl, [room])).get(room.id) ?? [];
+      await Promise.all(addresses.map((url) => tellRule(game, room, url)));
+    } catch (error) {
+      console.error('Could not tell the game a room is open again:', error);
+      Sentry.captureException(error);
+    }
+  };
+  // Told again shortly after, so one call the game missed does not leave people shown as hidden
+  setTimeout(() => void tell(), LOOK_AGAIN_MS).unref?.();
+  await tell();
 }
 
 async function onePass(rooms: ClosedRoom[]): Promise<void> {

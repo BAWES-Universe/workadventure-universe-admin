@@ -5,6 +5,7 @@
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findMany: jest.fn(), findFirst: jest.fn(), findUnique: jest.fn() },
+    universe: { findUnique: jest.fn() },
     roomAccess: { groupBy: jest.fn() },
     user: { findMany: jest.fn() },
     worldMember: { findMany: jest.fn() },
@@ -123,7 +124,9 @@ describe('turning away the people inside', () => {
   ];
 
   beforeEach(() => {
-    db.user.findMany.mockResolvedValue(users);
+    // The accounts listed with a room's rule (its owner, super admins) are asked for by id: none here unless a test says
+    db.user.findMany.mockImplementation(async ({ where }: { where: { OR?: { id?: string }[] } }) =>
+      where.OR?.some((clause) => clause.id !== undefined) ? [] : users);
     db.worldMember.findMany.mockImplementation(async ({ where }: { where: { userId: string | { in: string[] } } }) =>
       memberships.filter((row) => (typeof where.userId === 'string' ? row.userId === where.userId : where.userId.in.includes(row.userId))),
     );
@@ -151,6 +154,22 @@ describe('turning away the people inside', () => {
     expect(brickIsHereFor).toHaveBeenCalledWith('alis', 'https://play.test/@/acme/hq/finance');
   });
 
+  it('keeps a Brick it could not ask about, and still deals with the others and the rule', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    db.brickHome.findMany.mockResolvedValue([
+      { roomId: 'finance', botId: 'broken' },
+      { roomId: 'finance', botId: 'omars' },
+    ]);
+    jest.mocked(brickIsHereFor).mockImplementation(async (botId) => {
+      if (botId === 'broken') throw new Error('database');
+      return false;
+    });
+    gameWith(() => []);
+    await turnAwayThoseInside({ id: 'finance' });
+    expect(sent()).toMatchObject([{ userUuids: ['bot-omars'] }]);
+    expect(fetchMock.mock.calls.filter(([url]) => (url as URL).pathname === '/room/rule')).toHaveLength(1);
+  });
+
   it('tells the game which roles the room is now open to', async () => {
     gameWith(() => ['u-ali']);
     await turnAwayThoseInside({ id: 'finance' });
@@ -169,6 +188,20 @@ describe('turning away the people inside', () => {
       .map(([, init]) => JSON.parse((init as RequestInit).body as string));
     expect(rules).toEqual([{ roomUrl: 'https://play.test/@/acme/hq/finance', openTo: '' }]);
     expect(sent()).toEqual([]);
+    // And once more shortly after, should the first call have been missed
+    fetchMock.mockClear();
+    await jest.advanceTimersByTimeAsync(LOOK_AGAIN_MS);
+    expect(fetchMock.mock.calls.filter(([url]) => (url as URL).pathname === '/room/rule')).toHaveLength(1);
+  });
+
+  it('lists the accounts the door lets in without a role beside the roles', async () => {
+    (prisma.universe.findUnique as jest.Mock).mockResolvedValue({ ownerId: 'owner' });
+    db.user.findMany.mockImplementation(async ({ where }: { where: { OR?: { id?: string; email?: unknown }[] } }) =>
+      where.OR?.some((clause) => clause.id === 'owner') ? [{ uuid: 'u-owner' }] : users);
+    gameWith(() => ['u-ali']);
+    await turnAwayThoseInside({ id: 'finance' });
+    const rule = fetchMock.mock.calls.find(([url]) => (url as URL).pathname === '/room/rule')!;
+    expect(JSON.parse((rule[1] as RequestInit).body as string).openTo).toBe('admin,accountant,u-owner');
   });
 
   it('looks again shortly after, for somebody who arrived just after the first look', async () => {
