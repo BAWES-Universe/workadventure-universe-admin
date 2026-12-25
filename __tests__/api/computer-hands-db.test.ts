@@ -193,6 +193,8 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     expect(await prepareJob(jobId, 'https://bot-server.example.test', NOW, { epoch: said })).toEqual({ ok: false, reason: 'not_running' });
     expect((await runnableJobsPage(50)).jobs.map((job) => job.jobId)).not.toContain(jobId);
     expect((await runnableJobsPage(50, null, true)).jobs.map((job) => job.jobId)).toContain(jobId);
+    // With where to answer, for a bot server that takes the job up
+    expect((await runnableJobsPage(50, null, true)).jobs.find((job) => job.jobId === jobId)).toMatchObject({ asked: { room: null, ownerEpoch: expect.any(Number) } });
     // and the other way round: a job an agent works has no door
     const old = await working('omar', false);
     expect(await old.step({ kind: 'run', command: 'true' })).toEqual({ ok: false, reason: 'not_running' });
