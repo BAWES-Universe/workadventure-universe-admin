@@ -15,6 +15,7 @@ jest.mock('@/lib/db', () => ({
     visitCard: { findUnique: jest.fn().mockResolvedValue(null) },
     bot: { findFirst: jest.fn() },
     roomAccess: { create: jest.fn().mockResolvedValue({}) },
+    roomTemplateMap: { findFirst: jest.fn() },
   },
 }));
 jest.mock('@/lib/oidc', () => ({ authenticateRequest: jest.fn().mockResolvedValue({ isAuthenticated: false }) }));
@@ -38,6 +39,8 @@ import { authenticateRequest } from '@/lib/oidc';
 import { brickIsHereFor as brickIsHereForFn } from '@/lib/brick-visit';
 import { wearableHere as wearableHereFn } from '@/lib/woka-wearable';
 import { GET as roomAccess } from '@/app/api/room/access/route';
+import { notifyRoomAccess } from '@/lib/discord';
+import { tryRoomSlug } from '@/lib/try-map';
 
 const wearableHere = wearableHereFn as jest.Mock;
 const brickIsHereFor = brickIsHereForFn as jest.Mock;
@@ -61,7 +64,7 @@ function place({ room = true, world = true, universe = true }) {
   db.room.findFirst.mockResolvedValue({ id: 'r', isPublic: room });
 }
 
-async function enter(userIdentifier: string, signedIn = true) {
+async function enter(userIdentifier: string, signedIn = true, room = 'room') {
   // A signed-in person is vouched for by their token; anybody else is only a name in the address
   (authenticateRequest as jest.Mock).mockResolvedValue(
     signedIn && USERS[userIdentifier]
@@ -69,7 +72,7 @@ async function enter(userIdentifier: string, signedIn = true) {
       : { isAuthenticated: false },
   );
   const url = `http://localhost/api/room/access?userIdentifier=${userIdentifier}&playUri=${encodeURIComponent(
-    'http://play.test/@/uni/world/room',
+    `http://play.test/@/uni/world/${room}`,
   )}${signedIn && USERS[userIdentifier] ? '&accessToken=signed-in-token' : ''}`;
   const request = new NextRequest(url, { headers: { Authorization: process.env.ADMIN_API_TOKEN as string } });
   const body = await (await roomAccess(request)).json();
@@ -159,5 +162,48 @@ describe('GET /api/room/access, members-only places', () => {
       expect(await enter(BRICK.slice(4), false)).toBe('MEMBERS_ONLY');
       expect(brickIsHereFor).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('"Walk through it first": an address with no room behind it', () => {
+  const mine = tryRoomSlug('try', 'map-1', 'u-owner');
+  beforeAll(() => {
+    process.env.ADMIN_API_TOKEN = 'test-token';
+  });
+  beforeEach(() => {
+    jest.clearAllMocks();
+    db.user.findFirst.mockImplementation(({ where }) => Promise.resolve(USERS[where.OR[0].uuid] ?? null));
+    db.user.update.mockImplementation(({ where, data }) =>
+      Promise.resolve({ ...Object.values(USERS).find((candidate) => candidate.id === where.id), ...data }),
+    );
+    db.worldMember.findUnique.mockResolvedValue(null);
+    place({});
+    db.room.findFirst.mockResolvedValue(null);
+    db.roomTemplateMap.findFirst.mockResolvedValue({ id: 'map-1', name: 'Tea Garden', mapUrl: 'https://x/tea.tmj' });
+  });
+
+  it('lets in only the person it was made for, and writes nothing down', async () => {
+    expect(await enter('uuid-owner', true, mine)).toBe('ok');
+    expect(db.roomAccess.create).not.toHaveBeenCalled();
+    expect(notifyRoomAccess).not.toHaveBeenCalled();
+    expect(await enter('uuid-root', true, mine)).toBe('ROOM_NOT_FOUND');
+    expect(await enter('uuid-owner', false, mine)).toBe('ROOM_NOT_FOUND');
+  });
+
+  it('is nowhere once the map is off the list', async () => {
+    db.roomTemplateMap.findFirst.mockResolvedValue(null);
+    expect(await enter('uuid-owner', true, mine)).toBe('ROOM_NOT_FOUND');
+  });
+
+  it('opens a hidden map for a super admin only', async () => {
+    expect(await enter('uuid-root', true, tryRoomSlug('check', 'map-1', 'u-root'))).toBe('ok');
+    expect(db.roomTemplateMap.findFirst).toHaveBeenLastCalledWith(expect.objectContaining({ where: { id: 'map-1' } }));
+    expect(await enter('uuid-owner', true, tryRoomSlug('check', 'map-1', 'u-owner'))).toBe('ROOM_NOT_FOUND');
+  });
+
+  it('keeps a real room of that address a real room', async () => {
+    db.room.findFirst.mockResolvedValue({ id: 'r', isPublic: true });
+    expect(await enter('uuid-owner', true, mine)).toBe('ok');
+    expect(db.roomAccess.create).toHaveBeenCalled();
   });
 });

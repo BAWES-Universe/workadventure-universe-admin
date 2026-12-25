@@ -24,6 +24,14 @@ export async function register() {
     } catch (error) {
       console.error("[Apps] Could not give older connections their kind:", error instanceof Error ? error.message : "unknown");
     }
+    // The rooms on the old outside map move to our own copy of it, once that copy is published (lib/old-map-move.ts).
+    // In the background: a failure here never holds up or takes down the server.
+    try {
+      const { startOldMapMove } = await import("./lib/old-map-move");
+      startOldMapMove();
+    } catch (error) {
+      console.error("[OldMap] Could not start the move:", error instanceof Error ? error.message : "unknown");
+    }
     // Code jobs look after themselves: one that outlives its deadline or its process is ended and its workspace deleted by this timer,
     // so nothing depends on another service remembering to ask. A failure here never takes the server down.
     try {

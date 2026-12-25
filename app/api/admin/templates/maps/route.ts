@@ -11,6 +11,7 @@ const createMapSchema = z.object({
   templateId: z.string().uuid(),
   slug: z.string().min(1).max(100),
   name: z.string().min(1).max(200),
+  tagline: z.string().max(80).nullable().optional(),
   description: z.string().nullable().optional(),
   mapUrl: z.string().url(),
   previewImageUrl: z.string().url().nullable().optional(),
@@ -67,6 +68,15 @@ export async function GET(request: NextRequest) {
         _count: {
           select: { rooms: hidden ? { where: notSystemRoom(hidden) } : true },
         },
+        // ?rooms=1 names them too, for "See the rooms"
+        ...(searchParams.get('rooms') === '1' && {
+          rooms: {
+            where: hidden ? notSystemRoom(hidden) : undefined,
+            select: { id: true, name: true, world: { select: { name: true, universe: { select: { name: true } } } } },
+            orderBy: { name: 'asc' as const },
+            take: 100,
+          },
+        }),
       },
       orderBy: [
         { template: { category: { order: 'asc' } } },
@@ -130,6 +140,7 @@ export async function POST(request: NextRequest) {
         templateId: data.templateId,
         slug: data.slug,
         name: data.name,
+        tagline: data.tagline || null,
         description: data.description || null,
         mapUrl: data.mapUrl,
         previewImageUrl: data.previewImageUrl || null,

@@ -49,9 +49,8 @@ export async function GET(
               },
             },
           },
-          orderBy: {
-            order: 'asc',
-          },
+          // Two maps can share an order (one a super admin kept beside a new one): the name settles it
+          orderBy: [{ order: 'asc' }, { slug: 'asc' }],
         },
       },
     });

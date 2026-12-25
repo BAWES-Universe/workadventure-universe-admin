@@ -64,6 +64,12 @@ describe('a new room must not inherit another room’s map file', () => {
     expect(prisma.room.create).not.toHaveBeenCalled();
   });
 
+  it.each(['_try-map-0123456789abcdef', '_check-anything'])('keeps %s for walking through a map: no room may take it', async (slug) => {
+    expect((await create(slug)).status).toBe(400);
+    expect(prisma.room.create).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('rejects a changed parent address before contacting storage', async () => {
     jest.mocked(prisma.$queryRaw).mockResolvedValueOnce([]);
     const response = await create();

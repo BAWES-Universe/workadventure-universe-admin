@@ -59,6 +59,8 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/templates/categories/[id]', title: 'Category', parent: '/admin/templates' },
   { pattern: '/admin/templates/templates/new', title: 'New template', parent: '/admin/templates' },
   { pattern: '/admin/templates/templates/[id]', title: 'Template', parent: '/admin/templates' },
+  { pattern: '/admin/templates/maps', title: 'Maps', parent: '/admin/templates' },
+  { pattern: '/admin/templates/maps/guide', title: 'Good maps', parent: '/admin/templates/maps' },
   { pattern: '/admin/templates/maps/new', title: 'New map', parent: '/admin/templates' },
   { pattern: '/admin/templates/maps/[id]', title: 'Map', parent: '/admin/templates' },
 

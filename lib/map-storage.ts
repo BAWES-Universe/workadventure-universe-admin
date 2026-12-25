@@ -87,6 +87,23 @@ function answeredByMapStorage(response: Response) {
   return !!response.headers.get('x-powered-by')?.includes('Express');
 }
 
+/**
+ * Whether map storage keeps what people are building through a map switch (game release 0.5.9, game #2432). Before it,
+ * a switch could drop the edits not yet written. Asked without writing anything: a `_wamCheck` read with a wrong key is
+ * turned away (401) by a storage that has it, and answered like any other read by one that has not. The same read with
+ * no key must get through, so that a door in front of the storage is not taken for it.
+ */
+export async function storageKeepsEdits(publicMapStorageUrl: string): Promise<boolean> {
+  const url = `${publicMapStorageUrl.replace(/\/$/, '')}/orbit/nothing-here.wam?_wamCheck=1`;
+  const status = async (headers?: HeadersInit) =>
+    (await fetch(url, { headers, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5_000) })).status;
+  try {
+    return (await status()) !== 401 && (await status({ Authorization: 'Bearer not-a-key' })) === 401;
+  } catch {
+    return false;
+  }
+}
+
 /** A direct 404 from map-storage is the only negative answer. Any other failure is indeterminate. */
 export async function checkWamExistsDirect(
   publicMapStorageUrl: string,

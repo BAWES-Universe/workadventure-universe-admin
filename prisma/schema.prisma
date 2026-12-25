@@ -989,6 +989,7 @@ model RoomTemplateMap {
   templateId          String   @map("template_id")
   slug                String
   name                String
+  tagline             String? // the short line under the map's picture
   description         String?
   mapUrl              String   @map("map_url")
   previewImageUrl     String?  @map("preview_image_url")
