@@ -53,6 +53,8 @@ describe('the script that opens a page’s links in a new tab', () => {
       ['<!foo></ bar></><!doctype html>', '<p>odd</p>'],
       ['', '<!-- a --!><textarea> --> <!doctype html></textarea>'],
       ['', '<!--!><!doctype html>'],
+      ['', '<!---!><!doctype html>'],
+      ['<!----!><!doctype html>', '<p>empty</p>'],
       ['', `${'<!---->'.repeat(5000)}<p>many comments</p>`],
     ]) {
       expect(withLinkOpener(before + after)).toBe(before + opener + after);

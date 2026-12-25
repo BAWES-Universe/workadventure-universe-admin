@@ -58,12 +58,13 @@ function pageStart(html: string): number {
   for (;;) {
     while ('\t\n\f\r '.includes(html[at] ?? 'x')) at++;
     if (html.startsWith('<!--', at)) {
-      // A browser ends a comment at `-->` or `--!>`. `<!-->` is a whole one; `<!--!>` is not
+      // A browser ends a comment at `-->` or `--!>`. `<!-->` and `<!--->` are whole ones; a `--!>` ends one only when both
+      // its dashes come after the `<!--`, so `<!--!>` and `<!---!>` are still open
       const closer = /--!?>/g;
       closer.lastIndex = at + 2;
       let end = closer.exec(html);
-      if (end?.index === at + 2 && end[0] === '--!>') {
-        closer.lastIndex = at + 4;
+      while (end && end[0] === '--!>' && end.index < at + 4) {
+        closer.lastIndex = end.index + 1;
         end = closer.exec(html);
       }
       if (!end) return first;
