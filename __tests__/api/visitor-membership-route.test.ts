@@ -10,6 +10,7 @@ const db = {
   universeMember: { findUnique: jest.fn() },
   membershipInvitation: { findFirst: jest.fn() },
   role: { findMany: jest.fn() },
+  roomAccess: { findFirst: jest.fn() },
 };
 jest.mock('@/lib/db', () => ({
   get prisma() {
@@ -33,12 +34,17 @@ async function card(scope?: 'universe') {
 }
 
 beforeEach(() => {
-  db.room.findUnique.mockResolvedValue({ world: { id: 'w1', name: 'HQ', universeId: 'u1', universe: { ownerId: 'owner', name: 'BAWES' } } });
+  db.room.findUnique.mockResolvedValue({ world: { id: 'w1', name: 'HQ', universeId: 'u1', universe: { ownerId: 'owner', name: 'BAWES', isPublic: true } } });
   db.user.findUnique.mockResolvedValue({ isGuest: false });
   db.universeMember.findUnique.mockResolvedValue({ id: 'um1' });
   db.membershipInvitation.findFirst.mockResolvedValue(null);
   // In another world of the universe, not in the room's.
-  db.worldMember.findMany.mockImplementation(async ({ where }: { where: { worldId?: string } }) => (where.worldId ? [] : [{ tags: ['member'] }, { tags: ['member', 'editor'] }]));
+  db.worldMember.findMany.mockImplementation(async ({ where }: { where: { userId: string; worldId?: string } }) => {
+    // The viewer's own worlds, asked for when the person is in a private one
+    if (where.userId === 'admin') return [{ worldId: 'w2' }];
+    return where.worldId ? [] : [{ tags: ['member'], worldId: 'w2', world: { isPublic: true } }, { tags: ['member', 'editor'], worldId: 'w3', world: { isPublic: true } }];
+  });
+  db.roomAccess.findFirst.mockReset().mockResolvedValue({ id: 'visit' });
   mockWorlds.mockReturnValue(['w2']);
   db.role.findMany.mockResolvedValue([]);
   mockSeesHidden.mockReturnValue(false);
@@ -49,6 +55,26 @@ it('leaves a hidden-badge role out for someone who does not change or give roles
   expect((await card('universe')).tags).toEqual(['member']);
   mockSeesHidden.mockReturnValue(true);
   expect((await card('universe')).tags).toEqual(['member', 'editor']);
+});
+
+it('names no role held only in a world the viewer cannot see', async () => {
+  db.worldMember.findMany.mockImplementation(async ({ where }: { where: { userId: string } }) =>
+    where.userId === 'admin'
+      ? [{ worldId: 'w2' }]
+      : [{ tags: ['member'], worldId: 'w2', world: { isPublic: false } }, { tags: ['member', 'editor'], worldId: 'w3', world: { isPublic: false } }],
+  );
+  expect(await card('universe')).toMatchObject({ status: 'member', tags: ['member'] });
+});
+
+it('tells nothing about an account that neither belongs to the universe nor has been in it', async () => {
+  db.universeMember.findUnique.mockResolvedValue(null);
+  db.worldMember.findMany.mockResolvedValue([]);
+  db.membershipInvitation.findFirst.mockResolvedValue({ id: 'i1' });
+  db.roomAccess.findFirst.mockResolvedValue(null);
+  expect(await card()).toEqual({ error: 'User not found' });
+  expect(db.roomAccess.findFirst).toHaveBeenCalledWith({ where: { universeId: 'u1', userId: 'omar' }, select: { id: true } });
+  db.roomAccess.findFirst.mockResolvedValue({ id: 'visit' });
+  expect(await card()).toMatchObject({ status: 'invited' });
 });
 
 it('judges a room or world card on that world only', async () => {
