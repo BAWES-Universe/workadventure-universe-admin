@@ -34,3 +34,25 @@ export function refusedAtTheDoor(text: string, status: number | null | undefined
  */
 export const turnsCallerAway = (text: string): boolean => readsAsRefusal(text) || AT_THE_DOOR.test(text) || /\bforbidden\b/i.test(text);
 
+/** Too many requests, or a gateway (Cloudflare's own codes included) saying the app behind it is down. */
+export const DOWN: ReadonlySet<number> = new Set([429, 502, 503, 504, 520, 521, 522, 523, 524]);
+
+// What such an answer says when it is only about being down or busy
+const OUTAGE =
+  /(service|server|temporarily|currently)[ _-]+(is )?(temporarily )?unavailable|\bunavailable$|bad gateway|gateway time-?out|tim(e|ed)[ -]?out|too many requests|rate[ _-]?limit|quota|overloaded|maintenance|upstream|try again later|slow down|no available server|error code:? ?(5\d\d|1015)|web server|<title>[^<]*\b5\d\d\b/i;
+// Anything about the caller. With one of these, words about being down are not the whole of it
+const ABOUT_CALLER =
+  /(?<![a-z])(sign(ed)?[ _-]?in|log(ged)?[ _-]?in|permissions?|access|keys?|tokens?|credentials?|sessions?|subscriptions?|expired|accounts?|users?|payments?|billing|plans?|suspended|blocked|banned|denied|not allowed)(?![a-z])/i;
+// Joined words ("invalidToken", "APIKeyInvalid") are read as the words they are made of
+const unjoined = (words: string): string => words.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2');
+const aboutCaller = (words: string): boolean => turnsCallerAway(words) || ABOUT_CALLER.test(words) || ABOUT_CALLER.test(unjoined(words));
+
+/**
+ * Whether an answer with one of the DOWN codes says nothing but that: no words, or words about being down, and nothing in them
+ * or in its reason about the caller. A web page is read the same way as any other body.
+ */
+export function saysOnlyDown(reason: string, body: string): boolean {
+  if (aboutCaller(reason) || aboutCaller(body)) return false;
+  return !body.trim() || OUTAGE.test(body.trim());
+}
+

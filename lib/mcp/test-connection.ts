@@ -3,7 +3,7 @@ import { extractErrorCode, readBodyWithLimit, truncateDetail, MAX_TOOL_PAGES } f
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { keyHeaderFor } from '@/lib/mcp/key-header';
-import { readsAsRefusal, refusedOnFailure } from '@/lib/mcp/refusal';
+import { DOWN, readsAsRefusal, refusedOnFailure, saysOnlyDown } from '@/lib/mcp/refusal';
 
 interface McpToolDescriptor {
   name?: string;
@@ -247,6 +247,8 @@ interface McpTestFailureDetail {
   errorCode?: string | null;
   wwwAuthenticate?: string | null;
   errorBody?: string | null;
+  /** For a busy or gateway code only: whether the whole answer says nothing but that (see saysOnlyDown). Not stored. */
+  downOnly?: boolean;
 }
 
 /**
@@ -260,6 +262,7 @@ function failureFields(source: McpTestFailureDetail) {
     errorCode: source.errorCode ?? null,
     wwwAuthenticate: source.wwwAuthenticate ?? null,
     errorBody: source.errorBody ?? null,
+    ...(source.downOnly === undefined ? {} : { downOnly: source.downOnly }),
   };
 }
 
@@ -284,6 +287,7 @@ async function describeFailure(
   errorCode: string | null;
   wwwAuthenticate: string | null;
   errorBody: string | null;
+  downOnly?: boolean;
 }> {
   // Read through a byte cap: this is a server the operator configured but does not
   // control, and a failing endpoint that streams megabytes would otherwise be buffered
@@ -298,9 +302,12 @@ async function describeFailure(
   // endpoint can echo credential material there, and it can be arbitrarily long. This
   // also sanitises the value embedded in `error`, which is what the panel displays.
   const statusText = truncateDetail(withoutSecrets(response.statusText, secrets)) || '';
+  const error = `HTTP ${response.status}${statusText ? `: ${statusText}` : ''}${errorCode ? ` \u2014 ${errorCode}` : ''}`;
   return {
     success: false,
-    error: `HTTP ${response.status}${statusText ? `: ${statusText}` : ''}${errorCode ? ` \u2014 ${errorCode}` : ''}`,
+    error,
+    // Judged here, before the body is cut to what is kept
+    ...(DOWN.has(response.status) ? { downOnly: saysOnlyDown(error, rawBody) } : {}),
     status: response.status,
     statusText,
     errorCode,
@@ -412,6 +419,7 @@ export async function testMcpConnection(
   errorCode?: string | null;
   wwwAuthenticate?: string | null;
   errorBody?: string | null;
+  downOnly?: boolean;
 }> {
   // Decrypt authConfig if present
   let authValue: string | null = null;

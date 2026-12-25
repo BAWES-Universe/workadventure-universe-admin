@@ -172,3 +172,12 @@ it.each([
   expect(db.updateMany).not.toHaveBeenCalled();
 });
 
+it.each(['APIKeyInvalid', 'Your permissions are missing', 'No valid tokens', 'Unknown user', 'Payment required'])(
+  'keeps the saved key when a gateway answer names the caller: %s',
+  async (words) => {
+    check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error: 'HTTP 503', status: 503, errorBody: `Service Unavailable. ${words}` });
+    expect((await call({ key: 'new' })).body).toMatchObject({ saved: false });
+    expect(db.updateMany).not.toHaveBeenCalled();
+  }
+);
+

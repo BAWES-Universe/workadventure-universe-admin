@@ -10,7 +10,7 @@ jest.mock('@/lib/mcp/outbound-guard', () => ({
 }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: (value: string) => value.replace(/^enc:/, '') }));
 
-import { checkMcpApp } from '@/lib/mcp/check-app';
+import { checkMcpApp, didNotAnswer } from '@/lib/mcp/check-app';
 
 const fetchBefore = global.fetch;
 afterEach(() => {
@@ -166,6 +166,17 @@ describe('checkMcpApp', () => {
       return new Response('database authentication failed', { status: 500 });
     }) as unknown as typeof fetch;
     expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'unchecked' });
+  });
+
+  it.each([
+    ['<title>acme.com | 521: Web server is down</title>', true],
+    ['<p>Please sign in</p>', false],
+  ])('judges a long gateway page on all of it, not on the part that is kept (%s)', async (late, down) => {
+    const page = `<!DOCTYPE html><head><style>${'.a{color:red}'.repeat(60)}</style>${late}<p>Service Unavailable</p></head>`;
+    global.fetch = (async () => new Response(page, { status: 503, headers: { 'content-type': 'text/html' } })) as unknown as typeof fetch;
+    const result = await checkMcpApp(STITCH);
+    expect(result.errorBody).not.toContain(late);
+    expect(didNotAnswer(result)).toBe(down);
   });
 });
 
