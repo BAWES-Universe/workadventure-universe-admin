@@ -47,6 +47,16 @@ describe('a number under a secret name', () => {
   });
 });
 
+describe('a parameter name written in % codes', () => {
+  it('is read as the plain one, and a long line costs no more than its length', () => {
+    const clean = withoutCredentialText('/x?access%5Ftoken=ENCSECRET&page=2 /x?%6Bey=ENCSECRET a?n=1%26api%2Dkey%3DENCSECRET%26page%3D2 /x?page%5Fsize=20');
+    expect(clean).toBe('/x?access%5Ftoken=[Filtered]&page=2 /x?%6Bey=[Filtered] a?n=1%26api%2Dkey%3D[Filtered]%26page%3D2 /x?page%5Fsize=20');
+    const started = Date.now();
+    withoutCredentialText('?a%41='.repeat(20_000) + '%26'.repeat(30_000) + '?token%5F=x&'.repeat(10_000));
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+});
+
 describe('the browser', () => {
   it('keeps no console line', () => {
     expect(withoutConsoleBreadcrumbs({ category: 'console', message: 'hello Mona' })).toBeNull();

@@ -31,8 +31,29 @@ const EMAIL = /[\w.+%-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})
 /** How deep an event is read. What is deeper is not sent, rather than sent unread. */
 const MAX_DEPTH = 12;
 
+/** A parameter's name may be written in `%` codes (`access%5Ftoken=`): found up to its value, then read as the plain one. */
+const ENCODED_NAME =
+  /(?:^|[?&;#]|%3F|%26)([\w.-]{0,64}%(?!3[DF]|2[36])[0-9a-f]{2}(?:[\w.-]|%(?!3[DF]|2[36])[0-9a-f]{2}){0,64})(?:=|%3D)/gi;
+const NAMES_A_SECRET = /token|secret|password|api[-_]?key|^code$|^key$/i;
+const PARAM_VALUE = /(?:(?!%26)[^&#;\s"'])+/y;
+
+function withoutEncodedSecrets(text: string): string {
+  if (!text.includes('%')) return text;
+  let out = '';
+  let from = 0;
+  for (const found of text.matchAll(ENCODED_NAME)) {
+    const start = (found.index ?? 0) + found[0].length;
+    const name = found[1].replace(/%([0-9a-f]{2})/gi, (_, code: string) => String.fromCharCode(parseInt(code, 16)));
+    PARAM_VALUE.lastIndex = start;
+    if (start < from || !NAMES_A_SECRET.test(name) || !PARAM_VALUE.test(text)) continue;
+    out += text.slice(from, start) + FILTERED;
+    from = PARAM_VALUE.lastIndex;
+  }
+  return out + text.slice(from);
+}
+
 export function withoutCredentialText(value: string): string {
-  return value
+  return withoutEncodedSecrets(value)
     .replace(SECRET_PARAM, `$1${FILTERED}`)
     .replace(SECRET_JSON_FIELD, `$1${FILTERED}`)
     .replace(SECRET_QUOTED, `$1${FILTERED}`)
