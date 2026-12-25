@@ -56,7 +56,7 @@ const BROWSER_SECONDS = 90;
 const LOST_AFTER_MS = 120_000;
 const SHORT_MS = 30_000;
 
-export type BrowserAction = { action: 'open'; url: string } | { action: 'text' } | { action: 'click'; selector: string } | { action: 'type'; selector: string; text: string } | { action: 'look'; phone?: boolean };
+export type BrowserAction = { action: 'open'; url: string } | { action: 'text' } | { action: 'click'; selector: string; approved?: string } | { action: 'type'; selector: string; text: string } | { action: 'look'; phone?: boolean };
 
 export type HandAction =
   /** The computer is made ready: the git login when the job may have one, and nothing left over from jobs that ended. */

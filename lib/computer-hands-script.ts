@@ -19,6 +19,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { HELD_CLICK, HELD_EXIT, SECRET_EXIT, SECRET_FIELD } from '@/lib/computer-hands-guard';
 
 /** A step id: the caller's own, safe as a folder name and in a command. */
 export const STEP_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -527,9 +528,10 @@ export function parseReport(stdout: string): Report | null {
 
 /**
  * Drives the browser that is on the computer's screen, over its DevTools port (loopback, the computer's own). One action, one answer.
- * Arguments: base64 of `{ action, url?, selector?, text?, phone? }`.
+ * Arguments: base64 of `{ action, url?, selector?, text?, phone?, approved? }`.
  */
-export const BROWSER_SCRIPT = `const args = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"));
+export const BROWSER_SCRIPT = `import { createHash } from "node:crypto";
+const args = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"));
 const PORT = Number(process.env.UNIVERSE_DEVTOOLS_PORT || 9222);
 const PICTURE_MOST = ${PICTURE_KEPT};
 const base = "http://127.0.0.1:" + PORT;
@@ -557,6 +559,15 @@ try {
   if (args.action === "open") { await send("Page.navigate", { url: args.url }); await settle(); console.log(await read()); }
   else if (args.action === "text") console.log(await read());
   else if (args.action === "click") {
+    const held = await evaluate("(" + ${JSON.stringify(HELD_CLICK)} + ")(" + element + ")");
+    if (held) {
+      // Not clicked without the mark of exactly this: the person is asked first
+      const mark = createHash("sha256").update(JSON.stringify(held.holds)).digest("hex");
+      if (args.approved !== mark) {
+        process.stdout.write(JSON.stringify({ ask: held.kind, what: held.what, where: held.where, mark }));
+        process.exit(${HELD_EXIT});
+      }
+    }
     const at = await evaluate("(() => { const el = " + element + "; if (!el) return null; el.scrollIntoView({ block: 'center', inline: 'center' }); const r = el.getBoundingClientRect(); return r.width && r.height ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()");
     if (!at) throw new Error("nothing on the page to click matches " + args.selector);
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
@@ -564,6 +575,10 @@ try {
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount: 1 });
     await settle(); console.log(await read());
   } else if (args.action === "type") {
+    if (await evaluate("(" + ${JSON.stringify(SECRET_FIELD)} + ")(" + element + ")")) {
+      console.log("Not typed: a password or card field is typed by the person themselves.");
+      process.exit(${SECRET_EXIT});
+    }
     // Typed as a keyboard does it, so a page that keeps its own copy of the field (React and the like) sees it
     const found = await evaluate("(() => { const el = " + element + "; if (!el) return false; el.scrollIntoView({ block: 'center' }); el.focus(); if (el.select) el.select(); else if (el.isContentEditable) getSelection().selectAllChildren(el); else return false; return true; })()");
     if (!found) throw new Error("no field on the page matches " + args.selector);
