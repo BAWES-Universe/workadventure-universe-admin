@@ -3,10 +3,9 @@ import { getMeterSettings, saveMeterSettings, scheduleMemberAllowance } from '@/
 import { getServerLimits } from '@/lib/bot-limits';
 import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
-import { answerRequests } from '@/lib/meter-requests';
+import { answerRequestsOfMany, reopenRequests } from '@/lib/meter-requests';
 import {
   ClashRefused,
-  endProgram,
   endPrograms,
   endProgramsIn,
   listPrograms,
@@ -530,15 +529,20 @@ export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gi
   // gift's own save, so both are kept or neither. The credit itself is written when first needed, so "End it now" can still take it back
   const asked = request.audience.kind === 'people' && scopeCovers(request.scope).includes('instant_apps') ? [...request.audience.userIds].sort() : [];
   return createGift(await giftInput(request, now), issuer, now, async (tx) => {
-    for (const personId of asked) await answerRequests(personId, `gift:${request.grantKey ?? 'unkeyed'}`, now, now, 'apps', tx);
+    await answerRequestsOfMany(asked, `gift:${request.grantKey ?? 'unkeyed'}`, now, 'apps', tx);
   });
 }
 
 /** "End it now" for a gift: stops it reaching anyone new. Only a gift can be ended here, never a default or an exception. */
 export async function endGift(programId: string, issuer: Issuer, now: Date = new Date()): Promise<'ended' | 'already_ended' | 'not_found'> {
-  const program = await prisma.grantProgram.findUnique({ where: { id: programId }, select: { kind: true } });
+  const program = await prisma.grantProgram.findUnique({ where: { id: programId }, select: { kind: true, requestKey: true } });
   if (!program || program.kind !== 'gift') return 'not_found';
-  return endProgram(programId, issuer, now);
+  // What the gift answered and never paid for is asked for again, in the same commit as the end
+  return prisma.$transaction(async (tx) => {
+    const [result] = await endProgramsIn(tx, [programId], issuer, now);
+    if (result === 'ended' && program.requestKey) await reopenRequests(`gift:${program.requestKey}`, programId, tx);
+    return result;
+  });
 }
 
 /** "Mark as billed": says a gift that was to be billed was, and when. Said once; a gift is never owed, so it cannot be marked. */

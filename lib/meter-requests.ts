@@ -83,6 +83,28 @@ export async function answerRequests(personId: string, grantKey: string, now: Da
   return within ? answer(within) : prisma.$transaction(answer);
 }
 
+/** `answerRequests` for many people at once, inside the caller's transaction: two round trips however long the list is. */
+export async function answerRequestsOfMany(personIds: readonly string[], grantKey: string, now: Date, what: AskedFor, within: Prisma.TransactionClient): Promise<void> {
+  if (personIds.length === 0) return;
+  // The same lock per person as `answerRequests`, taken in the order given
+  await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('meter_request:' || person.id || ${`:${what}`}::text)) FROM unnest(${[...personIds]}::text[]) AS person(id)`);
+  await within.meterRequest.updateMany({ where: { personId: { in: [...personIds] }, what, answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now, grantKey } });
+}
+
+/**
+ * A gift was ended: a request it answered is open again for anyone it has written no credit for. Not one they have asked again since,
+ * nor one a shared amount already holds credit for.
+ */
+export async function reopenRequests(grantKey: string, programId: string, within: Prisma.TransactionClient): Promise<void> {
+  const answered = await within.meterRequest.findMany({ where: { grantKey }, select: { personId: true, what: true }, orderBy: { personId: 'asc' } });
+  for (const { personId, what } of answered) {
+    await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
+    if (await within.creditLot.findFirst({ where: { programId, OR: [{ personId }, { personId: null }] }, select: { id: true } })) continue;
+    if (await within.meterRequest.findFirst({ where: { personId, what, answeredAt: null }, select: { id: true } })) continue;
+    await within.meterRequest.updateMany({ where: { grantKey, personId, what }, data: { answeredAt: null, grantKey: null } });
+  }
+}
+
 /** The two team views name the Brick from its owner’s current list, never from words supplied by the caller. */
 export async function askingBricks(rows: { personId: string; askedByBrickId?: string | null }[], db: Pick<typeof prisma, 'bot'> = prisma) {
   const ids = rows.flatMap((row) => row.askedByBrickId ? [row.askedByBrickId] : []);

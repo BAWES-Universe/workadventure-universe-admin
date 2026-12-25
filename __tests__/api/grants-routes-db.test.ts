@@ -357,6 +357,19 @@ run('the grants routes, on the real books', () => {
     expect(await openRequestFor(omar, 'apps')).not.toBeNull();
   });
 
+  it('opens a request again when the gift that answered it is ended before any credit was written, and not once it was', async () => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    await askForMore(omar, new Date(), 'apps');
+    await askForMore(noor, new Date(), 'apps');
+    const made_ = await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar, noor] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } });
+    const id = (await made_.json()).id;
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+    await ensureIssued(noor);
+    expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }))).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+    expect(await openRequestFor(noor, 'apps')).toBeNull();
+  });
+
   it('saves an exception for people you pick, one rule for each category, and ends it', async () => {
     const [omar, noor] = [await person('Omar'), await person('Noor')];
     const saved = await call(postException, '/x', { method: 'POST', body: { audience: { kind: 'people', userIds: [omar, noor] }, instant_apps: { mode: 'own', amountMicros: 10 * MILLION, interval: 'monthly' }, computers: { mode: 'none' } } });

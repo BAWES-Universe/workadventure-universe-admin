@@ -1017,6 +1017,31 @@ run('goals and tasks, in a real database', () => {
       expect((await check(goal, 4, { ...unsure, askAgain: true })).askPerson).toBe('unsure');
     });
 
+    it('a found outcome replaces an earlier question nobody answered, once, and closing on it keeps its line', async () => {
+      const { who, goal } = await newGoal('askunanswered');
+      await markAsked((await check(goal, 1, unsure)).runId);
+      const found = { ...unsure, result: 'Your visa is issued.', askAgain: true };
+      const askedAt = (when: Date) => prisma.brickItem.update({ where: { id: goal.id }, data: { askToldAt: when } });
+      await askedAt(at(HOUR));
+      expect((await check(goal, 2, found)).askPerson).toBeNull();
+      await askedAt(at(-2 * DAY));
+      const asked = await check(goal, 3, found);
+      expect(asked.askPerson).toBe('unsure');
+      await markAsked(asked.runId);
+      // The found question is open: it is not put again, however long it waits
+      await askedAt(at(-2 * DAY));
+      expect((await check(goal, 4, found)).askPerson).toBeNull();
+      expect(await changeItem(who.brickId, goal.id, { userId: who.uuid, action: 'done' }, at(5 * HOUR))).toMatchObject({ ok: true, item: { state: 'done', result: 'Your visa is issued.' } });
+    });
+
+    it('keep going before the question was confirmed still counts the day from the answer', async () => {
+      const { who, goal } = await newGoal('askearly');
+      await check(goal, 1, unsure);
+      await changeItem(who.brickId, goal.id, { userId: who.uuid, action: 'keep' }, at(HOUR + 5 * MIN));
+      expect((await itemRow(goal.id)).askToldAt).toEqual(at(HOUR + 5 * MIN));
+      expect((await check(goal, 2, { ...unsure, askAgain: true })).askPerson).toBeNull();
+    });
+
     it('closing it or changing it answers it too, and a changed or reopened goal can ask afresh', async () => {
       const closing = await newGoal('askclose');
       await check(closing.goal, 1, unsure);

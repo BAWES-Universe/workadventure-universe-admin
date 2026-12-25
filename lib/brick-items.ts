@@ -405,6 +405,10 @@ const NOT_ASKING = { askKind: null, askRunId: null, askToldAt: null } as const;
 
 /** The kinds of question a person already answered "keep going" to for this goal. */
 const keptKinds = (row: { askKept: string | null }): string[] => (row.askKept ?? '').split(',').filter(Boolean);
+/** Kept beside the answered kinds while the open question is one about a found outcome (`askAgain`), so it is put once. */
+const FOUND = 'found';
+/** "Once a day", with room for a check that runs at the same time each day and a question confirmed a little after its report. */
+const ASK_AGAIN_MS = 23 * 60 * MINUTE;
 
 const wrongState = (state: string): Refused => ({ ok: false, status: 409, code: 'wrong_state', error: `That is not possible while it is ${state}` });
 
@@ -584,7 +588,9 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         await endTaskCards(tx, row.botId, row.id, now);
         // A routine that came with a template and was never turned on stays marked so while done: coming back (Reopen, Snooze) goes through
         // the same gate as Resume, so Done is not a way around it
-        return finish({ state: 'done', pausedBy: row.pausedBy === 'template' ? 'template' : null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: input.result ?? row.result, ...NOT_ASKING, ...bump });
+        // Closed over a question that said the outcome was found: that is the line that shows what closed it
+        const found = input.result === undefined && row.askRunId && row.askKind && keptKinds(row).includes(FOUND) ? (await tx.brickItemRun.findUnique({ where: { id: row.askRunId }, select: { result: true } }))?.result : null;
+        return finish({ state: 'done', pausedBy: row.pausedBy === 'template' ? 'template' : null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: input.result ?? found ?? row.result, ...NOT_ASKING, ...bump });
       }
       case 'reopen': {
         if (row.state === 'on') return { ok: true as const, item: viewOf(row) };
@@ -704,9 +710,9 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         if (row.kind !== 'goal') return { ok: false as const, status: 409 as const, code: 'wrong_state' as const, error: 'Only a goal asks a question' };
         if (row.state !== 'on' && row.state !== 'paused') return wrongState(row.state);
         if (!row.askKind) return { ok: true as const, item: viewOf(row) };
-        const kept = [...new Set([...keptKinds(row), row.askKind])].join(',');
-        // When it was asked stays: it is what "once a day" is counted from
-        return finish({ ...NOT_ASKING, askToldAt: row.askToldAt, askKept: kept });
+        const kept = [...new Set([...keptKinds(row).filter((one) => one !== FOUND), row.askKind])].join(',');
+        // When it was asked stays (or now, when the answer came before the question was confirmed): "once a day" is counted from it
+        return finish({ ...NOT_ASKING, askToldAt: row.askToldAt ?? now, askKept: kept });
       }
     }
   });
@@ -1660,12 +1666,15 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // confirms it (markAsked) and asked again by a later run only while it is unconfirmed; the same question is never asked again once the
     // person answered "keep going", and later checks add none while one is open (one need is one message).
     let askPerson: GoalAsk | null = null;
-    // "Keep going" answers what it was asked about. A check that found the outcome since (`askAgain`) may ask again, once a day at most
-    const again = report.askAgain && (!item.askToldAt || now.getTime() - item.askToldAt.getTime() >= DAY);
-    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && (again || !keptKinds(item).includes(report.ask))) {
-      if (!item.askKind || (item.askKind === report.ask && !item.askToldAt)) {
+    // "Keep going" answers what it was asked about. A check that found the outcome since (`askAgain`) may ask again, once a day at most,
+    // also over an earlier question nobody answered: a found outcome is never left unsaid while the goal goes on checking
+    const again = report.askAgain && (!item.askToldAt || now.getTime() - item.askToldAt.getTime() >= ASK_AGAIN_MS);
+    const kept = keptKinds(item);
+    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && (again || !kept.includes(report.ask))) {
+      if (!item.askKind || (item.askKind === report.ask && !item.askToldAt) || (again && !kept.includes(FOUND))) {
         askPerson = report.ask;
-        Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null });
+        const marks = [...kept.filter((one) => one !== FOUND), ...(report.askAgain ? [FOUND] : [])];
+        Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null, askKept: marks.join(',') || null });
       }
     }
     // A watch kept on for one more look (its last message left something) ends with that look when it finds nothing new, unless it
