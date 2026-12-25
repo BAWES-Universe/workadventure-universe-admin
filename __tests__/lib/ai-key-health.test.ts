@@ -3,10 +3,16 @@ import { prisma } from '@/lib/db';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
+import { checkKeyForBot } from '@/lib/ai-key-pay';
 import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, forgetModelTurns, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
+// The real rule, unless a test says what it answers
+jest.mock('@/lib/ai-key-pay', () => {
+  const actual = jest.requireActual('@/lib/ai-key-pay');
+  return { ...actual, checkKeyForBot: jest.fn(actual.checkKeyForBot) };
+});
 jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeModels: jest.fn(), probeChat: jest.fn() }));
 jest.mock('@/lib/ai-key-model-gone', () => ({ moveBotOffGoneModel: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn((value: string) => value.replace('enc:', '')) }));
@@ -482,8 +488,8 @@ describe('recordReply', () => {
       chat.mockResolvedValue({ ok: true });
       await recordReply('key-1', { ok: false, status: 402 });
       expect(downWrites()).toHaveLength(0);
-      // Counted on the key as it was read, never as a failed reply
-      expect(db.update).toHaveBeenCalledWith({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null }, data: { refusedInARow: { increment: 1 } }, select: { refusedInARow: true } });
+      // Counted on the key as it was read, into the run it was named to, never as a failed reply
+      expect(db.update).toHaveBeenCalledWith({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null, checkClaim: 'run-1' }, data: { refusedInARow: { increment: 1 } }, select: { refusedInARow: true } });
     });
 
     it('marks the key Down as "credit" after several 402s in a row that the short check passed', async () => {
@@ -618,6 +624,35 @@ describe('recordReply', () => {
       (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ id: 'bot-1', createdById: 'owner', roomId: null, ownerId: 'owner', deletedAt: null, aiProviderRef: 'key-9' });
       await recordReply('key-1', forbidden, 'bot-1');
       expect(probe).not.toHaveBeenCalled();
+    });
+
+    it('counts a 402 only into the run it was named to', async () => {
+      db.findFirst.mockResolvedValue(withModel());
+      db.update.mockResolvedValue({ refusedInARow: 1 });
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: true });
+      await recordReply('key-1', { ok: false, status: 402 });
+      expect(db.update.mock.calls[0][0].where).toMatchObject({ checkClaim: 'run-1', downSince: null });
+    });
+
+    it('asks only the models a lend names, on a check for a Brick on such a lend', async () => {
+      const pay = checkKeyForBot as jest.Mock;
+      pay.mockResolvedValueOnce({ ok: true, lendModels: ['lent-model'] });
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
+      await recordReply('key-1', forbidden, 'bot-1');
+      expect(chat.mock.calls.map(([call]) => call.model)).toEqual(['lent-model']);
+      // A lent model that is gone says nothing about the whole key, and its check model is left alone
+      expect(downWrites()).toHaveLength(0);
+    });
+
+    it('still takes the key Down when the lent model’s check says the key is refused or out of credit', async () => {
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: false, reason: 'credit', message: 'no credit' });
+      expect(await checkKey(withModel(), { askChat: true, only: ['lent-model'] })).toEqual({ ok: false, reason: 'credit', message: 'no credit' });
+      chat.mockResolvedValue({ ok: true });
+      expect(await checkKey(withModel(), { askChat: true, only: ['lent-model'] })).toEqual({ ok: true });
     });
 
     it('checks nothing when a reply worked before the name could be read', async () => {

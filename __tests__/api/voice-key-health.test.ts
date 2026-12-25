@@ -254,6 +254,15 @@ describe('what the bot server reports', () => {
       expect(rows[0]).toMatchObject({ downSince: null, healthCheckedAt: null });
     });
 
+    it('lets a late working call end only the outage it read, never one that began since', async () => {
+      const stale = { ...rows[0], downSince: at(0), downPart: null };
+      rows[0] = row({ downSince: at(5), downReason: 'errors', downPart: 'recognition' });
+      const findFirst = prisma.voiceProvider.findFirst.bind(prisma.voiceProvider);
+      jest.spyOn(prisma.voiceProvider, 'findFirst').mockImplementationOnce((async () => stale) as never).mockImplementation(findFirst as never);
+      await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(6));
+      expect(rows[0]).toMatchObject({ downSince: at(5), downPart: 'recognition' });
+    });
+
     it('lets a late working call of a replaced key end no run of the new one', async () => {
       const stale = { ...rows[0], apiKeyEncrypted: 'enc-old' };
       rows[0].refusedSpeech = 4;

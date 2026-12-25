@@ -143,8 +143,9 @@ export async function reportVoiceKeyCall(
     if (key.downSince) {
       // A Down key is Working again when the job that failed works; a key the provider turned away whole, when any job does
       if (!key.downPart || key.downPart === part) {
+        // Only the outage this report read: one that began while it was on its way is not its to end
         await prisma.voiceProvider.updateMany({
-          where: { ...personal(id), ...asRead, downSince: { not: null } },
+          where: { ...personal(id), ...asRead, downSince: key.downSince, downPart: key.downPart },
           data: { downSince: null, downReason: null, downPart: null, ...NO_RUNS, healthCheckedAt: now },
         });
       }
