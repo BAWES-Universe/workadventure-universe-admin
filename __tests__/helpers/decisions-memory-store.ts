@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ChangeEvent, DecisionStore, JobPatch, NewJob, NewRevision, RevisionPatch, SlotPatch } from '@/lib/decisions/store';
+import { PAID_WINDOW_MS, isPaidReject } from '@/lib/decisions/store';
 import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord, SpendRecord } from '@/lib/decisions/types';
 
 /** The same contract as the Prisma store, in memory, for the engine and settings tests (no database needed). */
@@ -155,7 +156,9 @@ export class MemoryDecisionStore implements DecisionStore {
   }
   async addLog(entry: DecisionLogEntry) {
     this.logs.push(entry);
+    this.logTimes.set(entry, this.now());
   }
+  private logTimes = new WeakMap<DecisionLogEntry, Date>();
   spend = new Map<DecisionSlotId, SpendRecord>();
   /** Test seam: make the budget unreadable. */
   spendBroken = false;
@@ -193,6 +196,8 @@ export class MemoryDecisionStore implements DecisionStore {
     this.spend.set(slot, { ...row, paidRejectRetries: patch.paidRejectRetries });
   }
   async countPaidRejects(slot: DecisionSlotId, subjectRef: string) {
-    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && (log.errorCode === 'bad_schema' || log.errorCode === 'route_mismatch' || (log.errorCode?.startsWith('provider_http_') ?? false))).length;
+    const since = this.now().getTime() - PAID_WINDOW_MS;
+    // A row a test put straight into the list has no time of its own: it is new
+    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && isPaidReject(log.errorCode) && (this.logTimes.get(log)?.getTime() ?? Infinity) >= since).length;
   }
 }

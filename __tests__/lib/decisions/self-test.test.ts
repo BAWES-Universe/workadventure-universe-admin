@@ -39,6 +39,32 @@ describe('a community page', () => {
     expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
   });
 
+  it.each(['provider_http_429', 'provider_http_402'])('is checked once the model is back, after errors in a row (%s)', async (failCode) => {
+    const world = await started('A word search game.');
+    world.routes.set('fake-a', 'model-a', { mode: 'fail', failCode });
+    const HOUR = 60 * 60_000;
+    for (let round = 0; round < 4; round += 1) {
+      await world.engine.runNext(SLOT);
+      world.clock.now = new Date(world.clock.now.getTime() + HOUR);
+    }
+    expect(await world.engine.mayAskAgain({ slot: SLOT, subjectRef: 'v1' })).toBe(true);
+    world.routes.set('fake-a', 'model-a', { mode: 'normal' });
+    expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
+  });
+
+  it('that got unreadable answers is asked about again a day later', async () => {
+    const world = await started('A word search game.');
+    world.store.now = () => world.clock.now;
+    world.routes.set('fake-a', 'model-a', { mode: 'fail', failCode: 'bad_schema' });
+    for (let round = 0; round < 3; round += 1) {
+      await world.engine.runNext(SLOT);
+      world.clock.now = new Date(world.clock.now.getTime() + 60 * 60_000);
+    }
+    expect(await world.engine.mayAskAgain({ slot: SLOT, subjectRef: 'v1' })).toBe(false);
+    world.clock.now = new Date(world.clock.now.getTime() + 25 * 60 * 60_000);
+    expect(await world.engine.mayAskAgain({ slot: SLOT, subjectRef: 'v1' })).toBe(true);
+  });
+
   it('that is held is not kept waiting for a stopped model', async () => {
     const world = await started('A word search game.', { held: true });
     await selfTested(world, false);

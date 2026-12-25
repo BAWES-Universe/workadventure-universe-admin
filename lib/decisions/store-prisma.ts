@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
 import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict, FirstAnswer } from '@/lib/decisions/types';
-import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
+import { PAID_WINDOW_MS, UNCHARGED_REFUSALS, type ChangeEvent, type DecisionStore } from '@/lib/decisions/store';
 import { isCompanyId } from './companies';
 import { countMonth, readMonth, settleMonth } from './month-spend';
 import { companyLabel } from './wire';
@@ -271,11 +271,14 @@ function build(db: Db): DecisionStore {
       return readMonth(db);
     },
     async countPaidRejects(slot, subjectRef) {
-      const [row] = await db.$queryRaw<Array<{ count: bigint }>>`
-        SELECT count(*) AS count FROM "decision_logs"
-        WHERE "slot" = ${slot} AND "subject_ref" = ${subjectRef}
-          AND ("error_code" IN ('bad_schema', 'route_mismatch') OR left("error_code", 14) = 'provider_http_')`;
-      return Number(row?.count ?? 0);
+      // The same codes as isPaidReject
+      return db.decisionLog.count({ where: {
+        slot, subjectRef, createdAt: { gte: new Date(Date.now() - PAID_WINDOW_MS) },
+        OR: [
+          { errorCode: { in: ['bad_schema', 'route_mismatch'] } },
+          { AND: [{ errorCode: { startsWith: 'provider_http_' } }, { errorCode: { notIn: UNCHARGED_REFUSALS } }] },
+        ],
+      } });
     },
   };
   return store;

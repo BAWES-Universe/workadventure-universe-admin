@@ -7,7 +7,7 @@ import type { AskVoice } from './voice-routes';
 
 /**
  * Once a day each model in use is asked the made-up test set again (never a person's words). A model that would now decide one of those
- * wrongly, twice an hour apart, is left alone until a later run passes: community pages go to the other AI (engine.ts), and a Brick asks
+ * wrongly, twice an hour apart, is left alone until a later run passes: community pages wait (engine.ts), and a Brick asks
  * the speaker (voice-service.ts). One bad run alone can be a wobble. A run that could not finish says nothing about the model, and is made
  * again in an hour.
  *

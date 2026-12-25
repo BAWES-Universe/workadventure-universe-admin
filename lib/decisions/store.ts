@@ -147,5 +147,11 @@ export interface DecisionStore {
   countPaidRejects(slot: DecisionSlotId, subjectRef: string): Promise<number>;
 }
 
+/** Turned down with nothing to pay for: the key, the balance or a busy service. It passes, so it never counts against a subject. */
+export const UNCHARGED_REFUSALS = ['provider_http_401', 'provider_http_402', 'provider_http_403', 'provider_http_429'];
+/** Only the last day counts against a subject: a page is never left unchecked for good over what went wrong before that. */
+export const PAID_WINDOW_MS = 24 * 60 * 60_000;
+
 /** The error codes of an answer that the provider may have charged for and that gave no usable verdict. */
-export const isPaidReject = (code: string | null | undefined): boolean => code === 'bad_schema' || code === 'route_mismatch' || (code?.startsWith('provider_http_') ?? false);
+export const isPaidReject = (code: string | null | undefined): boolean => code === 'bad_schema' || code === 'route_mismatch'
+  || (!!code?.startsWith('provider_http_') && !UNCHARGED_REFUSALS.includes(code));

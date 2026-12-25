@@ -244,7 +244,7 @@ it('never retries a replaced, withdrawn or previously covered version on a route
 });
 
 describe('H1: a paid answer that was rejected is not asked for again by the retry loops', () => {
-  const paid = (store: ReturnType<typeof fixtures>['store'], subjectRef: string, count: number, errorCode = 'provider_http_502') => {
+  const paid = (store: ReturnType<typeof fixtures>['store'], subjectRef: string, count: number, errorCode = 'bad_schema') => {
     for (let i = 0; i < count; i += 1) {
       store.logs.push({ jobId: 'j' + i, slot: 'discover-check', revisionId: 'r', mode: 'live', subjectRef, verdict: 'wait', reasonCode: errorCode, provider: null, model: null, usage: null, latencyMs: null, errorCode, usedFallback: false });
     }

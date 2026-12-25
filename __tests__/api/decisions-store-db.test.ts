@@ -356,6 +356,9 @@ run('Universe AI Decisions on the Prisma store', () => {
       await log('l:x', 'bad_schema');
       await log('l:x', 'route_mismatch');
       await log('l:x', 'provider_http_502');
+      // Turned down with nothing to pay for, or too long ago
+      for (const code of ['provider_http_401', 'provider_http_402', 'provider_http_403', 'provider_http_429']) await log('l:x', code);
+      await prisma.decisionLog.create({ data: { jobId: 'j-old', slot, mode: 'live', subjectRef: 'l:x', verdict: 'wait', reasonCode: 'bad_schema', errorCode: 'bad_schema', usedFallback: false, createdAt: new Date(Date.now() - 25 * 60 * 60_000) } });
       await log('l:x', 'timeout');
       await log('l:x', null);
       await log('l:x', 'bad_schema', 'discover-check');

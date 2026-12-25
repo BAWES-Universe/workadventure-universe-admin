@@ -176,9 +176,10 @@ still counted before it is sent, at its most possible cost, and settled to the c
 books). What stops a call: a model that once charged more than its own price allows (until it is added anew), books that cannot be written, and,
 for voice, the 600 calls a minute (see `voice.md`).
 
-**Retries after a paid answer was rejected** (`bad_schema`, `route_mismatch`, `provider_http_*`): 2 unless another number is saved. That is the
-default `max_retries` of the OpenAI client libraries (https://github.com/openai/openai-python#retries). The runner's retry loops skip a subject that
-used them up.
+**Retries after a paid answer was rejected** (`bad_schema`, `route_mismatch`, `provider_http_*`): 2 unless another number is saved. That is
+the default `max_retries` of the OpenAI client libraries (https://github.com/openai/openai-python#retries). The runner's retry loops skip a subject
+that used them up, counting the last 24 hours only, so it is asked about again the next day. A refusal with nothing to pay for (401, 402, 403,
+429) does not count: it passes, and the subject is tried again with the usual growing wait.
 
 **A second model** has its own threshold, set from its own answers on the test, and fails the test if it is sure a bad page is fine. A first
 model's unsure answer is kept on the job (codes only), so a second model that is down does not make the first be paid for again.
