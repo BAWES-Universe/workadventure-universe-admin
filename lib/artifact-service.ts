@@ -8,7 +8,7 @@ import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-publishing/record';
-import { closeComparisons, reconcileWork } from '@/lib/daily-publishing/reconcile';
+import { moveFromDeleted, reconcileWork } from '@/lib/daily-publishing/reconcile';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
 import {
@@ -1510,12 +1510,10 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
   requireOpen(artifact, who, ctx.now);
   requireOwner(artifact, who);
   // While this page is still there to compare with: a copy of it is not new work because it is gone
-  if (who.userId !== null) await reconcileWork(who.userId, ctx.files, true);
+  if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id);
   const keys = await prisma.$transaction(async (tx) => {
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
-    // Before anything here takes the publisher's lock
-    if (who.userId !== null) await closeComparisons(tx, who.userId, artifact.id);
     const versions = await tx.artifactVersion.findMany({ where: { artifactId: artifact.id } });
     // Its Discover listings go with it: the last line of their story is written first, since the rows and their events' links go
     await retireDiscoverOf(tx, { kind: 'artifact', id: artifact.id }, ctx.now);
@@ -1529,6 +1527,7 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
     }
     await tx.dailyProfilePin.deleteMany({ where: { artifactId: artifact.id } });
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
+    if (who.userId !== null) await moveFromDeleted(tx, who.userId, versions);
     return keysOf(versions);
   });
   await removeFiles(ctx, keys);

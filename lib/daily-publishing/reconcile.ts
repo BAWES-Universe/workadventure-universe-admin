@@ -240,8 +240,18 @@ async function settleCredit(userId: string): Promise<void> {
         if (among(own.sure)) return false;
         return among(own.all) ? null : true;
       };
-      const personal = await answer(row.personalWaits);
-      const team = await answer(row.teamWaits);
+      let personal = await answer(row.personalWaits);
+      let team = await answer(row.teamWaits);
+      // A page deleted while this was being read leaves names that no row has: the next look reads them as moved. Asked last,
+      // so that it covers everything read above
+      const named = async (waits: string[]) => {
+        const names = [row.workId!, ...waits];
+        const rows = await tx.artifactVersion.findMany({ where: { OR: [{ id: { in: names } }, { workId: { in: names } }] }, select: { id: true, workId: true } });
+        const has = new Set(rows.flatMap((one) => [one.id, one.workId]));
+        return names.every((name) => has.has(name));
+      };
+      if (personal && !(await named(row.personalWaits))) personal = null;
+      if (team && !(await named(row.teamWaits))) team = null;
       if (personal === null && team === null) return;
       // A day is given once, also when it is given late
       const free = async (where: Prisma.DailyPublicationWhereInput) =>
@@ -260,36 +270,23 @@ async function settleCredit(userId: string): Promise<void> {
 }
 
 /**
- * The last look at a page that is going, inside the transaction that deletes it, so it happens only if the page really goes.
- * A restore or a copy that could not be compared, where one of the two is on this page, never can be after this: it is
- * recorded as the work it reads as a repeat of, so whatever was seen of either counts for both, a team's Library included.
- * Call it before anything else in that transaction takes the publisher's lock (see below).
+ * The last look at a page that is going. A restore or a copy that could not be compared, where one of the two is on this page,
+ * never can be once it has gone: it is recorded as the work it reads as a repeat of, so whatever was seen of either counts for
+ * both, a team's Library included. A transaction of its own, just before the delete: it takes only the rows it writes, and not
+ * the publisher's lock, so it cannot lock against publishing, sharing or another delete.
  */
-export async function closeComparisons(tx: Prisma.TransactionClient, userId: string, leaving: string): Promise<void> {
-  const open = async () => {
-    const rows = (await candidatesOf(tx, userId)).filter(alike);
-    const blank = new Map(rows.map((row) => [row.id, row]));
-    // How far up its chain of blank versions each one is. A restore of a restore of a copy: each step names an earlier
-    // version, so this ends
-    const steps = (row: Candidate) => {
-      let count = 0;
-      for (let at: Candidate | undefined = row; at; at = blank.get(at.sourceId)) count += 1;
-      return count;
-    };
-    const closing = rows.filter((row) => row.artifactId === leaving || row.sourceArtifactId === leaving).sort((a, b) => steps(a) - steps(b));
-    return { rows, closing };
+async function closeComparisons(tx: Prisma.TransactionClient, userId: string, leaving: string): Promise<void> {
+  const rows = (await candidatesOf(tx, userId)).filter(alike);
+  const blank = new Map(rows.map((row) => [row.id, row]));
+  // How far up its chain of blank versions each one is. A restore of a restore of a copy: each step names an earlier version,
+  // so this ends
+  const steps = (row: Candidate) => {
+    let count = 0;
+    for (let at: Candidate | undefined = row; at; at = blank.get(at.sourceId)) count += 1;
+    return count;
   };
-  if (!(await open()).closing.length) return;
-  // Publishing holds a version's row and then takes the publisher's lock, so the rows written below are held first
-  await tx.$queryRaw`
-    SELECT v.id FROM artifact_versions v JOIN artifacts a ON a.id = v.artifact_id
-    WHERE a.owner_id = ${userId} ORDER BY v.id FOR NO KEY UPDATE OF v`;
-  // The lock recordPublish takes: a publication of the same person is recorded wholly before this or wholly after it
-  await tx.$queryRaw`
-    INSERT INTO daily_publishers(user_id,time_zone) VALUES (${userId},'UTC')
-    ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id
-    RETURNING user_id`;
-  const { rows, closing } = await open();
+  const closing = rows.filter((row) => row.artifactId === leaving || row.sourceArtifactId === leaving).sort((a, b) => steps(a) - steps(b));
+  if (!closing.length) return;
   // What it came from first, so that the whole chain lands on one identity
   for (const row of closing) {
     await tx.$executeRaw`
@@ -302,18 +299,36 @@ export async function closeComparisons(tx: Prisma.TransactionClient, userId: str
 }
 
 /**
- * A publish, restore or copy is never refused because this bookkeeping could not be done. A delete asks with `required`: if
- * the database step fails this throws, so the page stays and the delete can be asked for again.
+ * Inside the delete, after its rows are gone: a publication or a team revision written while the last look ran may still name
+ * one of them, and is moved to the work that row was.
  */
-export async function reconcileWork(userId: string, files: Files, required = false): Promise<void> {
+export async function moveFromDeleted(tx: Prisma.TransactionClient, userId: string, versions: { id: string; workId: string | null }[]): Promise<void> {
+  const moved = versions.filter((row) => row.workId !== null && row.workId !== row.id);
+  if (!moved.length) return;
+  const from = moved.map((row) => row.id);
+  const to = moved.map((row) => row.workId!);
+  await tx.$executeRaw`
+    UPDATE daily_publications p SET work_id = m.to_id
+    FROM unnest(${from}::text[], ${to}::text[]) AS m(from_id, to_id) WHERE p.user_id = ${userId} AND p.work_id = m.from_id`;
+  await tx.$executeRaw`
+    UPDATE library_item_versions l SET work_id = m.to_id
+    FROM unnest(${from}::text[], ${to}::text[]) AS m(from_id, to_id) WHERE l.added_by_id = ${userId} AND l.work_id = m.from_id`;
+}
+
+/**
+ * A publish, restore or copy is never refused because this bookkeeping could not be done. `leaving` names a page that is about
+ * to be deleted: if a database step fails then, this throws, so the page stays and the delete can be asked for again.
+ */
+export async function reconcileWork(userId: string, files: Files, leaving?: string): Promise<void> {
   try {
     const unsettled = await settleRestoresAndCopies(userId, files);
     await follow(prisma, userId);
     await nameRevisions(prisma, userId, unsettled.map((row) => row.id));
     await keepSeen(prisma, userId);
     await settleCredit(userId);
+    if (leaving !== undefined) await prisma.$transaction((tx) => closeComparisons(tx, userId, leaving));
   } catch (error) {
     console.error('[DailyPublishing] Could not look at earlier versions:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error instanceof Error ? error.name : 'unknown');
-    if (required) throw error;
+    if (leaving !== undefined) throw error;
   }
 }
