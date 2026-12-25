@@ -91,6 +91,10 @@ describe('the same site', () => {
     ['https://accounts.google.com', 'https://www.googleapis.com/upload/drive/v3/files', false],
     ['https://accounts.google.com', 'https://www.googleapis.com/oauth2/../upload/drive/v3/files', false],
     ['https://www.dropbox.com', 'https://api.dropboxapi.com/2/files/create_folder_v2', false],
+    ['https://accounts.google.com', 'https://script.google.com./macros/s/x/exec', false],
+    ['https://accounts.google.com.', 'https://oauth2.googleapis.com./token', true],
+    ['https://accounts.google.com', 'https://www.googleapis.com/oauth2/..%2fupload', false],
+    ['https://accounts.google.com', 'https://www.googleapis.com/oauth2/..%5Cupload', false],
   ])('%s and %s: %s', (a, b, same) => {
     expect(sameSite(a, b)).toBe(same);
   });
