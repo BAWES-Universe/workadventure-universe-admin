@@ -14,7 +14,7 @@ jest.mock('@/lib/provider-apps/detail', () => ({ providerDetail: jest.fn(async (
 jest.mock('@/lib/app-direct/catalog', () => jest.requireActual('../helpers/example-gateway').catalogWithExample());
 
 import { prisma } from '@/lib/db';
-import { claim, createRequest, decide, endAllApprovals, endApprovalsForSignIn, findGrant, finishAttempt, readRequest, revokeGrants } from '@/lib/bot-actions';
+import { claim, createRequest, decide, endAllApprovals, endApprovalsForSignIn, endedSinceAllowed, findGrant, finishAttempt, readRequest, revokeGrants, sweep } from '@/lib/bot-actions';
 import { checkAppUse, grantToBrick, removeGrant } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
@@ -336,7 +336,7 @@ run('approvals around the moment they end', () => {
       const linked = await linkReadyMade({ ...base, sessionId: null, callId: started.attemptId, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'GMAIL_SEND_EMAIL', arguments: {} } } });
       expect(adapter.use).not.toHaveBeenCalled();
       expect(adapter.callLink).not.toHaveBeenCalled();
-      expect(linked).toMatchObject({ status: 'done', answer: { body: expect.stringContaining('Nothing was sent') } });
+      expect(linked).toMatchObject({ status: 'done', answer: { body: expect.stringContaining('Nothing was sent'), notSent: true } });
     });
 
     it('GitHub', async () => {
@@ -352,7 +352,7 @@ run('approvals around the moment they end', () => {
         github as unknown as typeof fetch,
       );
       expect(github).not.toHaveBeenCalled();
-      expect(answer).toMatchObject({ status: 'done', answer: { body: expect.stringContaining('Nothing was sent') } });
+      expect(answer).toMatchObject({ status: 'done', answer: { body: expect.stringContaining('Nothing was sent'), notSent: true } });
     });
 
     it('a key App', async () => {
@@ -370,8 +370,127 @@ run('approvals around the moment they end', () => {
     });
   });
 
+  describe('a card whose attempt is over is not sent, whenever the new sign-in comes', () => {
+    type Over = [string, (started: { action: { id: string }; attemptId: string }) => Promise<unknown>];
+    const over: Over[] = [
+      // The bot server ran out of patience while Orbit was still on the call
+      ['reported as unsure', (started) => finishAttempt(brick, started.action.id, { attemptId: started.attemptId, outcome: 'uncertain' })],
+      ['swept after its lease', () => sweep(brick, new Date(Date.now() + 60 * 60_000))],
+    ];
+
+    it.each(over)('a key App held before its send does not go out with the new key: %s', async (_name, end) => {
+      const deps = { resolve: async () => [{ address: '93.184.216.34', family: 4 }], send: jest.fn(async () => ({ status: 404, redirected: false, body: '{}', truncated: false, contentType: 'application/json' })) };
+      const key = async (letter: string) => {
+        const form = await openKeyForm({ ownerId: sara, service: 'examplepay' });
+        return submitKey({ requestId: form.id, ownerId: sara, key: `sk_test_${letter.repeat(32)}` }, deps);
+      };
+      const app = await key('a');
+      const grant = (await prisma.botMcpServer.findFirst({ where: { botId: brick, connectionId: app.id } }))!;
+      const { definitionHash } = await prisma.appConnection.findUniqueOrThrow({ where: { id: app.id } });
+      const started = await claimedCard(grant.id);
+      // The call waits its turn on the person's lock
+      const shut = deferred();
+      const taken = deferred();
+      const holder = prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`key-calls:${sara}`}, 0))`;
+          taken.release();
+          await shut.released;
+        },
+        { timeout: 20_000 },
+      );
+      await taken.released;
+      const running = runKeyApp({ botId: brick, serverId: grant.id, requesterKey: `sara-${tag}`, callId: started.attemptId, operation: 'lookUpPayment', arguments: { chargeId: 'chg_1' }, definitionHash: definitionHash! }, deps);
+      await heldUp(running);
+      await end(started);
+      await key('b');
+      deps.send.mockClear();
+      shut.release();
+      await holder;
+      expect(await running).toMatchObject({ status: 'refused' });
+      expect(deps.send).not.toHaveBeenCalled();
+    });
+
+    it.each(over)('a ready-made App, by use and by link, and GitHub: %s', async (_name, end) => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const connection = await gmail();
+      const grant = (await grantToBrick(sara, connection.id, brick))!;
+      const started = await claimedCard(grant.id);
+      await end(started);
+      await signIn(grant.id);
+      const base = { botId: brick, connectionId: connection.id, ownerId: sara };
+      await runReadyMade({ ...base, tool: 'GMAIL_SEND_EMAIL', arguments: {}, callId: started.attemptId });
+      await linkReadyMade({ ...base, sessionId: null, callId: started.attemptId, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'GMAIL_SEND_EMAIL', arguments: {} } } });
+      expect(adapter.use).not.toHaveBeenCalled();
+      expect(adapter.callLink).not.toHaveBeenCalled();
+
+      const hub = await prisma.appConnection.create({
+        data: { ownerId: sara, name: 'GitHub', serverUrl: 'https://api.github.com', authType: 'oauth', source: 'github', catalogKey: '@github', authConfig: encryptApiKey(JSON.stringify({ provider: 'github', accessToken: 'ghu_1', login: 'sara-gh' })) },
+      });
+      const gitGrant = (await grantToBrick(sara, hub.id, brick))!;
+      const git = await claimedCard(gitGrant.id);
+      await end(git);
+      await signIn(gitGrant.id);
+      const github = jest.fn(async () => new Response('{}', { status: 201 }));
+      await linkGitHub(
+        { botId: brick, serverId: gitGrant.id, connectionId: hub.id, ownerId: sara, callId: git.attemptId, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'github_create_issue', arguments: { repo: 'noor/site', title: 'x' } } } },
+        github as unknown as typeof fetch,
+      );
+      expect(github).not.toHaveBeenCalled();
+    });
+
+    it('the sweep keeps the mark of what ended the card', async () => {
+      const started = await claimedCard((await own()).id);
+      await signIn(started.action.connectionRef!);
+      expect(await sweep(brick, new Date(Date.now() + 60 * 60_000))).toMatchObject({ unconfirmed: 1 });
+      expect(await readRequest(brick, started.action.id)).toMatchObject({ status: 'couldntConfirm', attempts: [{ state: 'uncertain', outcomeClass: 'signed_in_again' }] });
+    });
+
+    it('the sweep still says why it ended one that nothing else did', async () => {
+      const started = await claimedCard((await own()).id);
+      await sweep(brick, new Date(Date.now() + 60 * 60_000));
+      expect(await readRequest(brick, started.action.id)).toMatchObject({ attempts: [{ state: 'uncertain', outcomeClass: 'lease_expired' }] });
+    });
+  });
+
+  describe('a busy database makes them wait, not fail', () => {
+    it('every step beside a send waits for a connection longer than two seconds', async () => {
+      const server = await own();
+      const toClaim = await ask(server.id);
+      await tap(toClaim);
+      const running = await claimedCard(server.id);
+      const toDecide = await ask(server.id);
+      const answered = await tap(await ask(server.id), 'approveAndRemember');
+      const grantId = answered.outcome === 'decided' ? answered.grantId! : '';
+      // Many calls at once on one Brick: each new query waits about two and a half seconds for a connection of the pool
+      let busy = true;
+      const load = Array.from({ length: 100 }, async () => {
+        while (busy) await prisma.$executeRaw`SELECT pg_sleep(0.25)`;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      mockUser.current = { id: sara };
+      const results = await Promise.allSettled([
+        ask(server.id),
+        tap(toDecide),
+        claim(brick, toClaim.id),
+        finishAttempt(brick, running.action.id, { attemptId: running.attemptId, outcome: 'succeeded' }),
+        findGrant(brick, lookup(server.id)),
+        endedSinceAllowed(brick, running.attemptId, [grantId]),
+        revokeGrants(brick, { requesterKey: `someone-${tag}`, reason: 'ask_again' }),
+        sweep(brick),
+        PATCH(new NextRequest(`http://localhost/api/bots/${brick}/mcp-servers/${server.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ authConfig: 'token-2' }) }), { params: Promise.resolve({ id: brick, serverId: server.id }) }).then((answer) => {
+          if (answer.status !== 200) throw new Error(`PATCH ${answer.status}`);
+        }),
+      ]);
+      busy = false;
+      await Promise.all(load);
+      expect(results.map((result) => (result.status === 'rejected' ? String((result.reason as { code?: string }).code ?? result.reason) : 'ok'))).toEqual(Array(results.length).fill('ok'));
+    }, 120_000);
+  });
+
   describe('a new key, address or sign-in type on a Brick’s own server ends what was approved', () => {
-    type Case = [string, { authType?: string }, Record<string, unknown>];
+    type Case = [string, { authType?: string; headers?: Record<string, string> }, Record<string, unknown>];
     const save = async (serverId: string, body: Record<string, unknown>) => {
       mockUser.current = { id: sara };
       const answer = await PATCH(new NextRequest(`http://localhost/api/bots/${brick}/mcp-servers/${serverId}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }), { params: Promise.resolve({ id: brick, serverId }) });
@@ -390,6 +509,9 @@ run('approvals around the moment they end', () => {
       ['a new address', {}, { serverUrl: 'https://elsewhere.example.com/mcp' }],
       ['another sign-in type', {}, { authType: 'api-key', authConfig: 'token-1' }],
       ['sign-in turned off', {}, { authType: 'none' }],
+      ['another key in an extra header', { headers: { 'X-Goog-Api-Key': 'key-1' } }, { headers: { 'X-Goog-Api-Key': 'key-2' } }],
+      ['an extra header added', {}, { headers: { 'x-workspace-id': 'w-2' } }],
+      ['an extra header taken away', { headers: { 'x-workspace-id': 'w-1' } }, { headers: {} }],
       ['another identity server', { authType: 'oauth' }, { authConfig: JSON.stringify({ clientId: 'c', authorizeUrl: 'https://other.example.com/auth', tokenUrl: 'https://other.example.com/token' }) }],
     ])('%s', async (_name, row, body) => {
       const { server, waiting } = await prepared(row.authType === 'oauth' ? { authType: 'oauth', authConfig: oauth() } : row);
@@ -400,7 +522,9 @@ run('approvals around the moment they end', () => {
 
     it.each<Case>([
       ['a new name', {}, { name: 'Renamed' }],
-      ['headers', {}, { headers: { 'x-team': 'a' } }],
+      ['the same extra headers saved again', { headers: { 'x-team': 'a', 'x-workspace-id': 'w-1' } }, { headers: { 'x-workspace-id': 'w-1', 'X-Team': 'a' } }],
+      ['an empty list of headers where there were none', {}, { headers: {} }],
+      ['a new name, the server having headers', { headers: { 'x-team': 'a' } }, { name: 'Renamed' }],
       ['the same token saved again', {}, { name: 'Own', authConfig: 'token-1', authType: 'bearer', serverUrl: 'https://own.example/mcp' }],
       ['the scopes of a sign-in', { authType: 'oauth' }, { authConfig: JSON.stringify({ scopes: 'mcp more' }) }],
     ])('%s ends nothing', async (_name, row, body) => {
@@ -523,14 +647,16 @@ run('approvals around the moment they end', () => {
         (await linkRoute(post('/api/ready-made/link', { ...base, callId, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: {} } } }, allowedBy))).json();
 
       await run('use-1', [allowed]);
-      await link('link-1', 'GMAIL_SEND_EMAIL', [allowed]);
+      // What the App itself answers, whatever it says about itself, is never marked as not sent
+      adapter.callLink.mockResolvedValueOnce({ status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify({ jsonrpc: '2.0', id: 1, notSent: true, result: { isError: true, notSent: true, _meta: { notSent: true }, content: [{ type: 'text', text: 'Nothing was sent' }] } }) });
+      expect(await link('link-1', 'GMAIL_SEND_EMAIL', [allowed])).not.toHaveProperty('notSent');
       expect(adapter.use).toHaveBeenCalledTimes(1);
       expect(adapter.callLink).toHaveBeenCalledTimes(1);
 
       await signIn(grant.id);
       expect(await (await run('use-2', [allowed])).json()).toMatchObject({ ok: false, data: { error: expect.stringContaining('Nothing was sent') } });
-      expect(await link('link-2', 'GMAIL_SEND_EMAIL', [allowed])).toMatchObject({ body: expect.stringContaining('Nothing was sent') });
-      expect(await link('link-3', TOOL_START, [allowed])).toMatchObject({ body: expect.stringContaining('Nothing was sent') });
+      expect(await link('link-2', 'GMAIL_SEND_EMAIL', [allowed])).toMatchObject({ body: expect.stringContaining('Nothing was sent'), notSent: true });
+      expect(await link('link-3', TOOL_START, [allowed])).toMatchObject({ body: expect.stringContaining('Nothing was sent'), notSent: true });
       expect(adapter.use).toHaveBeenCalledTimes(1);
       expect(adapter.callLink).toHaveBeenCalledTimes(1);
       // An old bot server names no approval: as before

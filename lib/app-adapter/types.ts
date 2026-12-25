@@ -27,6 +27,8 @@ export interface LinkAnswer {
   sessionId: string | null;
   /** The answer as the link sent it (JSON, or an event stream holding it). */
   body: string;
+  /** Set by Orbit alone, on a refusal it made itself: the call was not sent (lib/app-actions/link-guard.ts `notSentAnswer`). */
+  notSent?: true;
 }
 
 export interface UseResult {

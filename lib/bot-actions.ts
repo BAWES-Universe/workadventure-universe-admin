@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { findUserByIdentifier } from '@/lib/user-identifier';
@@ -372,7 +373,7 @@ export async function createRequest(
         },
         include: { attempts: true },
       });
-    });
+    }, BUSY_WAIT);
     return { action: toView(row), created: true };
   } catch (error) {
     // Two saves with the same key at once: the second finds the first
@@ -480,7 +481,7 @@ export async function decide(
       grantId = grant.id;
     }
     return { outcome: 'decided' as const, action: toView(await load(tx, botId, id)), grantId };
-  });
+  }, BUSY_WAIT);
 }
 
 /**
@@ -503,7 +504,7 @@ export async function supersedeWaiting(
       if (ok) closed.push(row.id);
     }
     return { closed };
-  });
+  }, BUSY_WAIT);
 }
 
 /** How many times a person can ask for more time on one card. Each gives another full wait. */
@@ -538,7 +539,7 @@ export async function cancelRequest(
     });
     if (!won) return lost();
     return { outcome: 'changed' as const, action: toView(await load(tx, botId, id)) };
-  });
+  }, BUSY_WAIT);
 }
 
 /**
@@ -571,7 +572,7 @@ export async function extendReview(
     const won = await move(tx, row, ['waiting'], { reviewExpiresAt: until }, 'extend', input.actorKey, { reviewExpiresAt: { gt: now } });
     if (!won) return lost();
     return { outcome: 'changed' as const, action: toView(await load(tx, botId, id)) };
-  });
+  }, BUSY_WAIT);
 }
 
 /** Whether a card that belongs to a goal or task (`task:{itemId}`) may still start something: a card of a chat always may. */
@@ -627,7 +628,7 @@ export async function claim(
       data: { requestId: id, attemptNo, idempotencyKey: id, leaseExpiresAt: new Date(now.getTime() + seconds(input.leaseSeconds ?? DEFAULTS.leaseSeconds)) },
     });
     return { claimed: true as const, action: toView(await load(tx, botId, id)), attemptId: attempt.id, attemptNo, idempotencyKey: id };
-  });
+  }, BUSY_WAIT);
 }
 
 export const finishSchema = z
@@ -686,7 +687,7 @@ export async function finishAttempt(
       throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
     }
     return toView(await load(tx, botId, id));
-  });
+  }, BUSY_WAIT);
 }
 
 /**
@@ -705,7 +706,7 @@ export async function reconcile(
     const ok = await move(tx, row, ['couldntConfirm'], { status: input.outcome === 'succeeded' ? 'done' : 'failed', finishedAt: now }, 'reconcile', null);
     if (!ok) throw new BotActionError(409, 'not_unconfirmed', 'This action is not waiting to be confirmed');
     return toView(await load(tx, botId, id));
-  });
+  }, BUSY_WAIT);
 }
 
 /**
@@ -731,14 +732,15 @@ export async function sweep(botId: string, now: Date = new Date()): Promise<{ ex
     for (const row of running) {
       const attempt = row.attempts.find((a) => a.state === 'claimed');
       if (!attempt) continue;
-      const marked = await tx.botActionAttempt.updateMany({
-        where: { id: attempt.id, state: 'claimed', leaseExpiresAt: { lte: now } },
-        data: { state: 'uncertain', finishedAt: now, outcomeClass: 'lease_expired' },
-      });
+      const over = { id: attempt.id, state: 'claimed', leaseExpiresAt: { lte: now } };
+      const unsure = { state: 'uncertain', finishedAt: now };
+      // What an end of approvals marked it with (`endWhat`) stays; one nothing marked says its lease ran out. Each write reads the row as it is then
+      let marked = await tx.botActionAttempt.updateMany({ where: { ...over, outcomeClass: null }, data: { ...unsure, outcomeClass: 'lease_expired' } });
+      if (marked.count === 0) marked = await tx.botActionAttempt.updateMany({ where: over, data: unsure });
       if (marked.count === 1 && (await move(tx, row, ['running'], { status: 'couldntConfirm' }, 'finish', null))) counts.unconfirmed += 1;
     }
     return counts;
-  });
+  }, BUSY_WAIT);
 }
 
 /* ------------------------------ remembered approvals ------------------------------ */
@@ -786,7 +788,7 @@ export async function findGrant(
       },
       orderBy: { createdAt: 'desc' },
     });
-  });
+  }, BUSY_WAIT);
   for (const grant of candidates) {
     const scope = rememberScopeSchema.safeParse(grant.scope);
     if (scope.success && argumentsFitScope(input.arguments, scope.data)) return { grantId: grant.id, scope: scope.data };
@@ -850,7 +852,7 @@ export async function revokeGrants(
     if (input.reason === 'left' || input.reason === 'signed_out') await closeOpenCards(tx, where, 'revoked', 'revoke', now, input.requesterKey);
     const done = await tx.botActionGrant.updateMany({ where: { ...where, revokedAt: null }, data: { revokedAt: now, revokedReason: input.reason } });
     return { revoked: done.count };
-  });
+  }, BUSY_WAIT);
 }
 
 /** Why a Brick's remembered approvals ended when its owner deleted it (game #1996). Not a reason the bot server sends. */
@@ -942,8 +944,10 @@ export async function endedSinceAllowed(botId: string, callId: string | null | u
       const alive = await tx.botActionGrant.count({ where: { botId, id: { in: grantIds }, revokedAt: null, idleExpiresAt: { gt: now }, absoluteExpiresAt: { gt: now } } });
       if (alive !== grantIds.length) return true;
     }
-    return !!attempt && !!(await tx.botActionAttempt.findFirst({ where: { id, state: 'claimed', outcomeClass: { in: [...ENDED_WHILE_RUNNING] } }, select: { id: true } }));
-  });
+    // A card's call goes only while its attempt is still running and unmarked. One that is over (reported as unsure when the bot's patience
+    // ran out, swept after its lease, reported as not sent) is never marked by an end of approvals, so whatever is still held here does not go
+    return !!attempt && !(await tx.botActionAttempt.findFirst({ where: { id, state: 'claimed', OR: [{ outcomeClass: null }, { outcomeClass: { notIn: [...ENDED_WHILE_RUNNING] } }] }, select: { id: true } }));
+  }, BUSY_WAIT);
 }
 
 /** What the Brick is told when a send is refused for that. */

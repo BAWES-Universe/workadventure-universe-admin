@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { endApprovalsForSignIn } from '@/lib/bot-actions';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
 import { gitHubRequest, type FetchLike, GITHUB_WHO_MAX } from '@/lib/github/api';
 import { getGitHubApp, GITHUB_WEB, installUrl, type GitHubApp } from '@/lib/github/app';
 import { GITHUB_CATALOG_KEY, gitHubToken, gitHubTokenRefused, isGitHubConnection, readGitHubAuth, readWaitingRequests, type TokenOutcome } from '@/lib/github/connection';
@@ -502,7 +503,7 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
     const before = already ? already.login : row ? readGitHubAuth(row)?.login : null;
     if (before?.toLowerCase() !== login.toLowerCase()) await endApprovalsForSignIn(tx, { connectionId });
     return 'saved' as const;
-  });
+  }, BUSY_WAIT);
   if (outcome !== 'saved') return { status: outcome };
   return { status: 'saved', repo: kept, login: me.data.login };
 }
@@ -565,7 +566,7 @@ async function forgetRepoKey(connectionId: string, repo: string, keyCipher?: str
     // An account that is not known is taken as another one
     if (!key?.login || key.login.toLowerCase() !== signIn?.toLowerCase()) await endApprovalsForSignIn(tx, { connectionId });
     return gone.count;
-  });
+  }, BUSY_WAIT);
 }
 
 /**

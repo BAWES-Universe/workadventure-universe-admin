@@ -28,7 +28,7 @@ import { ownActionList } from '@/lib/github/actions';
 import { readAccountAfterSignIn } from '@/lib/app-account';
 import { endApprovalsForSignIn, endedSinceAllowed, ENDED_SINCE_WORDS } from '@/lib/bot-actions';
 import { inOneWrite } from '@/lib/in-one-write';
-import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { actionsOfCall, notSentAnswer, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
 /**
  * Ready-made apps through the adapter (game #2001, step 8). Everything here answers "not there" while the adapter is off (no
@@ -440,7 +440,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     // Neither is counted here: a job is counted once, when it ends, and a refusal runs nothing.
     if (isCodeJobTool(params.name)) {
       // Starting a job sends the person's code and reads out: the same last step as any call (asking after a job or stopping it sends nothing)
-      if (params.name === TOOL_START && (await endedSinceAllowed(input.botId, input.callId, input.allowedBy))) return { status: 'done', answer: refusalAnswer(input.message.id, ENDED_SINCE_WORDS) };
+      if (params.name === TOOL_START && (await endedSinceAllowed(input.botId, input.callId, input.allowedBy))) return { status: 'done', answer: notSentAnswer(input.message.id, ENDED_SINCE_WORDS) };
       const answer = await answerCodeJobCall({
         botId: input.botId,
         personId: input.ownerId,
@@ -479,7 +479,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       }
     }
     // The last step before anything is counted or sent, after the account was read: a card or an "allow more" ended since sends nothing
-    if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', answer: refusalAnswer(input.message.id, ENDED_SINCE_WORDS) };
+    if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', answer: notSentAnswer(input.message.id, ENDED_SINCE_WORDS) };
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };

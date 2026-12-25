@@ -8,6 +8,7 @@ import { takeRefreshLease } from '@/lib/mcp/oauth-refresh';
 import { gitHubRequest, type FetchLike, GITHUB_WHO_MAX } from '@/lib/github/api';
 import { cleanAccount } from '@/lib/app-account-address';
 import { endApprovalsForSignIn } from '@/lib/bot-actions';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
 import {
   appJwt,
   getGitHubApp,
@@ -280,7 +281,7 @@ export async function finishGitHubSignIn(state: SignInState, code: string, fetch
     await prisma.$transaction(async (tx) => {
       await tx.appConnection.update({ where: { id: connection.id }, data: { authConfig: sealAuth(auth), accountAddress: cleanAccount(auth.login), accountCheckedAt: null } });
       await endApprovalsForSignIn(tx, { connectionId: connection.id });
-    });
+    }, BUSY_WAIT);
   } finally {
     await letGo();
   }
@@ -428,7 +429,7 @@ export async function saveOwnKey(connectionId: string, key: string, fetchImpl: F
     await prisma.$transaction(async (tx) => {
       await tx.appConnection.update({ where: { id: connectionId }, data: { authConfig: sealAuth(auth), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), signInNonce: null, accountAddress: cleanAccount(me.data.login), accountCheckedAt: null } });
       await endApprovalsForSignIn(tx, { connectionId });
-    });
+    }, BUSY_WAIT);
   } finally {
     await letGo();
   }

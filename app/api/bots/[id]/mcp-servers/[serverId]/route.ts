@@ -10,6 +10,7 @@ import { corsHeaders } from '@/lib/cors';
 import { isAllowedServerUrl } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { endApprovalsForServers, endApprovalsForSignIn } from '@/lib/bot-actions';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
 import type { Prisma } from '@prisma/client';
 
 export const runtime = 'nodejs';
@@ -153,7 +154,13 @@ function mergeOAuthConfig(storedEncrypted: string, incomingRaw: string): string 
   return encryptApiKey(JSON.stringify(merged));
 }
 
-type SignInParts = { serverUrl: string; authType: string; authConfig: string | null };
+type SignInParts = { serverUrl: string; authType: string; authConfig: string | null; headers: unknown };
+
+/** The extra headers as they are sent: names in any case, in any order; none and an empty list are the same. */
+function headersOf(stored: unknown): string {
+  const entries = stored && typeof stored === 'object' ? Object.entries(stored).map(([name, value]) => [name.toLowerCase(), String(value)]) : [];
+  return JSON.stringify(entries.sort(([a, x], [b, y]) => (a === b ? x.localeCompare(y) : a.localeCompare(b))));
+}
 
 /** What of a stored sign-in says who is signed in: the key or token itself; for a sign-in on a page, its tokens and where they come from. */
 function credentialOf(authType: string, stored: string | null): string {
@@ -168,12 +175,16 @@ function credentialOf(authType: string, stored: string | null): string {
   }
 }
 
-/** Whether a save gives the server another key or token, another address or another way of signing in: it may then act as another account. */
+/**
+ * Whether a save gives the server another key or token, another address, another way of signing in or another extra header (some carry a
+ * key or name a workspace): it may then act as another account.
+ */
 function anotherSignIn(before: SignInParts, data: Record<string, unknown>): boolean {
   const serverUrl = (data.serverUrl as string | undefined) ?? before.serverUrl;
   const authType = (data.authType as string | undefined) ?? before.authType;
   const authConfig = data.authConfig === undefined ? before.authConfig : (data.authConfig as string | null);
-  return serverUrl !== before.serverUrl || authType !== before.authType || credentialOf(authType, authConfig) !== credentialOf(before.authType, before.authConfig);
+  const headers = data.headers === undefined ? before.headers : data.headers;
+  return serverUrl !== before.serverUrl || authType !== before.authType || credentialOf(authType, authConfig) !== credentialOf(before.authType, before.authConfig) || headersOf(headers) !== headersOf(before.headers);
 }
 
 /**
@@ -441,16 +452,16 @@ export async function PATCH(
       }
     }
 
-    // Another key or token, another address or another way of signing in may be another account than the one a card named: what was approved
-    // for this App ends in the step that saves it (lib/bot-actions.ts). A name, the scopes or the headers end nothing.
+    // Another key or token, another address, another way of signing in or a changed extra header may be another account than the one a card
+    // named: what was approved for this App ends in the step that saves it (lib/bot-actions.ts). A name or the scopes end nothing.
     const save = <T,>(write: (tx: Prisma.TransactionClient) => Promise<T>, landed: (written: T) => boolean) =>
       prisma.$transaction(async (tx) => {
         // Held and read as it is now, so two saves at once are each compared with what they really replace
-        const [before = existing] = await tx.$queryRaw<SignInParts[]>`SELECT "server_url" AS "serverUrl", "auth_type" AS "authType", "auth_config" AS "authConfig" FROM "bot_mcp_servers" WHERE "id" = ${serverId} FOR NO KEY UPDATE`;
+        const [before = existing] = await tx.$queryRaw<SignInParts[]>`SELECT "server_url" AS "serverUrl", "auth_type" AS "authType", "auth_config" AS "authConfig", "headers" FROM "bot_mcp_servers" WHERE "id" = ${serverId} FOR NO KEY UPDATE`;
         const written = await write(tx);
         if (landed(written) && anotherSignIn(before, updateData)) await endApprovalsForSignIn(tx, { serverId });
         return written;
-      });
+      }, BUSY_WAIT);
 
     let updated;
     if (mergedFrom !== null) {

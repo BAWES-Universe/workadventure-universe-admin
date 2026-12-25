@@ -8,6 +8,7 @@ import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
 import { endApprovalsForSignIn } from '@/lib/bot-actions';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
 
 export const runtime = 'nodejs';
 
@@ -346,7 +347,7 @@ async function storeAuthorizedTokens(
       const written = onConnection ? await tx.appConnection.updateMany({ where, data }) : await tx.botMcpServer.updateMany({ where, data });
       if (written.count === 1) await endApprovalsForSignIn(tx, onConnection ? { connectionId: serverId } : { serverId });
       return written;
-    });
+    }, BUSY_WAIT);
     if (result.count === 1) return 'stored';
 
     const select = { authType: true, authConfig: true, serverUrl: true, signInGeneration: true } as const;
