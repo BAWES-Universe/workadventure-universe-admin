@@ -372,9 +372,15 @@ export interface InstantLimits {
   pauseWindowMinutes: number;
   /** How long after the service’s balance ran out before Instant is tried again, in minutes. */
   emptyRetryMinutes: number;
+  /** The longest a stop that keeps coming back waits before the next try, in minutes. */
+  longestWaitMinutes: number;
+  /** A stop this long after the last one is the first again, in minutes. */
+  forgetStopsMinutes: number;
+  /** A stop that lifted and has had nothing to prove it since is called working after this long, in minutes. */
+  quietMinutes: number;
 }
 
-export const INSTANT_LIMITS_RECOMMENDED = { sentWaitMinutes: 5, unclearWaitMinutes: 30, unreachableWaitMinutes: 1_440, chargeWaitMinutes: 60, pauseWindowMinutes: 60, emptyRetryMinutes: 5 };
+export const INSTANT_LIMITS_RECOMMENDED = { sentWaitMinutes: 5, unclearWaitMinutes: 30, unreachableWaitMinutes: 1_440, chargeWaitMinutes: 60, pauseWindowMinutes: 60, emptyRetryMinutes: 5, longestWaitMinutes: 1_440, forgetStopsMinutes: 10_080, quietMinutes: 1_440 };
 
 export const INSTANT_LIMITS_EMPTY: InstantLimits = {
   maxRunMicros: null,
@@ -404,8 +410,11 @@ export const INSTANT_LIMIT_LABELS: Record<keyof InstantLimits, { label: string; 
   unclearWaitMinutes: { label: 'How long an unclear run is looked up for', hint: 'Minutes, from when it went out. After that it is closed on what is known and the person’s hold goes back.', unit: 'minutes' },
   unreachableWaitMinutes: { label: 'How long to wait when Composio’s log cannot be reached', hint: 'Minutes, from when the run went out. After that the person’s hold is given back (they are never charged for it later), the cost is ours, and the Costs report says it was released unconfirmed. A run is never charged once it is a day old, whatever this says.', unit: 'minutes' },
   chargeWaitMinutes: { label: 'Wait for Composio’s charge', hint: 'Minutes. After that the top price stands as an estimate until the monthly check.', unit: 'minutes' },
-  pauseWindowMinutes: { label: 'Failure window and wait before trying again', hint: 'Minutes of recent runs the failure check reads. After Instant stops itself, it waits this long, then tries again, and longer each time it has to stop again.', unit: 'minutes' },
+  pauseWindowMinutes: { label: 'Failure window and wait before trying again', hint: 'Minutes of recent runs the failure check reads. After Instant stops itself, it waits this long, then tries again, and longer each time it has to stop again. Code jobs that stopped themselves wait this long too, and computer work reads its failures over it.', unit: 'minutes' },
   emptyRetryMinutes: { label: 'Wait before trying again when the balance ran out', hint: 'Minutes. A try while the balance is still empty is refused and costs nothing.', unit: 'minutes' },
+  longestWaitMinutes: { label: 'Longest wait before trying again', hint: 'Minutes. Each stop in a row doubles the wait, up to this. Instant Apps and code jobs.', unit: 'minutes' },
+  forgetStopsMinutes: { label: 'Start the waits over after this long without a stop', hint: 'Minutes. 10,080 is a week. An App held for costing too much is also tried again after this.', unit: 'minutes' },
+  quietMinutes: { label: 'Call it working after this long with nothing to show it', hint: 'Minutes. After a stop lifts, the Brick says it works once something has worked, or after this long.', unit: 'minutes' },
 };
 
 export const INSTANT_LIMIT_RANGES: Record<keyof InstantLimits, { min: number; max: number }> = {
@@ -426,6 +435,9 @@ export const INSTANT_LIMIT_RANGES: Record<keyof InstantLimits, { min: number; ma
   chargeWaitMinutes: { min: 1, max: 10_080 },
   pauseWindowMinutes: { min: 1, max: 10_080 },
   emptyRetryMinutes: { min: 1, max: 1_440 },
+  longestWaitMinutes: { min: 1, max: 43_200 },
+  forgetStopsMinutes: { min: 60, max: 525_600 },
+  quietMinutes: { min: 1, max: 43_200 },
 };
 
 /** The settings a run cannot start without. */

@@ -71,9 +71,6 @@ export interface InstantPause {
   emptySince?: string | null;
 }
 
-/** A stop this long after the last counted one is the first again. */
-const STRIKES_FORGOTTEN_MS = 7 * 24 * 60 * 60 * 1000;
-
 const struck = (value: { strikes?: unknown; struckAt?: unknown }): Pick<InstantPause, 'strikes' | 'struckAt'> =>
   typeof value.strikes === 'number' && typeof value.struckAt === 'string' ? { strikes: value.strikes, struckAt: value.struckAt } : {};
 
@@ -107,8 +104,8 @@ export async function pauseInstant(reason: string, userId: string | null = null,
     // Decided from what was read before a resume: the resume came later and wins (see evaluatePause)
     if (ifResumedAt !== undefined && (current.resumedAt ?? null) !== ifResumedAt) return current;
     const at = new Date();
-    // Strikes older than a week are forgotten, whatever this stop is for
-    const recent = !!current.struckAt && at.getTime() - Date.parse(current.struckAt) < STRIKES_FORGOTTEN_MS;
+    // Strikes older than the Limit are forgotten, whatever this stop is for
+    const recent = !!current.struckAt && at.getTime() - Date.parse(current.struckAt) < (await getInstantLimits(tx)).forgetStopsMinutes * 60_000;
     let count = recent ? struck(current) : {};
     if (reason === 'price_over_top' || reason === 'failure_rate') {
       const before = recent ? (current.strikes ?? 0) : 0;

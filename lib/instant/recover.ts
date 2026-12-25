@@ -4,20 +4,18 @@ import { checkPriceDrift } from '@/lib/instant/drift';
 import { claimInstantRetry, getInstantLimits, getInstantPause, handStopToPriceFault, isPriceFault, resumeInstant, type InstantPause } from '@/lib/instant/state';
 import { instantListedPrices, type InstantLimits } from '@/lib/instant/values';
 
-const DAY_MINUTES = 24 * 60;
-
-type Waits = Pick<InstantLimits, 'pauseWindowMinutes' | 'emptyRetryMinutes'>;
+type Waits = Pick<InstantLimits, 'pauseWindowMinutes' | 'emptyRetryMinutes' | 'longestWaitMinutes'>;
 
 /**
  * How long this stop waits (both are Limits values). An empty provider balance has its own short wait: a try then costs nothing.
  * Over-price runs and too many failures may happen again as soon as it is back, so each such stop in a row doubles the failure
- * window, up to a day (or the window, when that is longer). A price-list stop that takes over from one keeps that longer wait.
+ * window, up to the longest wait (or the window, when that is longer). A price-list stop that takes over from one keeps that longer wait.
  */
 export function instantWaitMinutes(pause: InstantPause, waits: Waits): number {
   if (pause.reason === 'provider_empty') return waits.emptyRetryMinutes;
   const window = waits.pauseWindowMinutes;
   if (!isPriceFault(pause.reason) && pause.reason !== 'failure_rate') return window;
-  return Math.min(window * 2 ** Math.max(0, (pause.strikes ?? 1) - 1), Math.max(window, DAY_MINUTES));
+  return Math.min(window * 2 ** Math.max(0, (pause.strikes ?? 1) - 1), Math.max(window, waits.longestWaitMinutes));
 }
 
 /** When a stopped Instant is next tried: after that wait, from the stop or from the last try. */

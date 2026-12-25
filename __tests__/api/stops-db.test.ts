@@ -8,11 +8,22 @@ import { NextRequest } from 'next/server';
 const mockUser: { current: { id: string; email?: string | null } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn(), captureMessage: jest.fn() }));
+// Computer work is only there with a computer service; these stand in for one that is failing or not
+const mockRoutes: { current: { route: string; failedPeople: number; paused: boolean }[] | null } = { current: null };
+jest.mock('@/lib/computer-provider', () => {
+  const real = jest.requireActual('@/lib/computer-provider');
+  return { ...real, getComputerProvider: () => (mockRoutes.current ? {} : real.getComputerProvider()) };
+});
+jest.mock('@/lib/computer-fault-ops', () => {
+  const real = jest.requireActual('@/lib/computer-fault-ops');
+  return { ...real, giveBackOverview: (now?: Date) => (mockRoutes.current ? Promise.resolve({ routes: mockRoutes.current }) : real.giveBackOverview(now)) };
+});
 
 import { prisma } from '@/lib/db';
 import { setAdapterForTests } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
-import { tellPerson, tellingState } from '@/lib/brick-tell';
+import { tellPerson, tellingState, tellingsToSay } from '@/lib/brick-tell';
+import { heldInstantTools, holdInstantTool } from '@/lib/instant/held';
 import { instantListedPrices } from '@/lib/instant/values';
 import { createBrick } from '@/lib/brick-create';
 import { getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
@@ -39,10 +50,12 @@ const request = (path: string, init: { method?: string; body?: unknown; token?: 
 
 let boss = '';
 let brick = '';
+let people: string[] = [];
 const envBefore = { service: process.env.BOT_SERVICE_TOKEN, admins: process.env.SUPER_ADMINS };
 
 const clean = async () => {
-  await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state', 'code-job-state', 'stops-told', 'apps-pause', 'computer-pause', 'computer-wind-down'] } } });
+  await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state', 'code-job-state', 'stops-told', 'apps-pause', 'computer-pause', 'computer-wind-down', 'instant-held-tools'] } } });
+  mockRoutes.current = null;
   await prisma.brickTelling.deleteMany({});
   await prisma.stopSeen.deleteMany({});
 };
@@ -55,6 +68,7 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     process.env.SUPER_ADMINS = bossEmail;
     boss = (await prisma.user.create({ data: { uuid: `boss-${tag}`, email: bossEmail, name: 'Boss', matrixChatId: `@boss-${tag}:example.test` } })).id;
     brick = (await createBrick({ ownerId: boss, name: 'Scout' })).id;
+    people = await Promise.all(['a', 'b'].map(async (one) => (await prisma.user.create({ data: { uuid: `person-${one}-${tag}`, email: `person-${one}-${tag}@example.test`, name: one } })).id));
   });
   beforeEach(async () => {
     quiet = [jest.spyOn(console, 'error').mockImplementation(() => undefined), jest.spyOn(console, 'warn').mockImplementation(() => undefined)];
@@ -65,7 +79,7 @@ run('what stopped, and what an admin’s Brick tells them', () => {
   afterEach(() => quiet.forEach((spy) => spy.mockRestore()));
   afterAll(async () => {
     await clean();
-    await prisma.user.deleteMany({ where: { id: boss } });
+    await prisma.user.deleteMany({ where: { id: { in: [boss, ...people] } } });
     if (envBefore.service === undefined) delete process.env.BOT_SERVICE_TOKEN; else process.env.BOT_SERVICE_TOKEN = envBefore.service;
     if (envBefore.admins === undefined) delete process.env.SUPER_ADMINS; else process.env.SUPER_ADMINS = envBefore.admins;
     await prisma.$disconnect();
@@ -73,9 +87,9 @@ run('what stopped, and what an admin’s Brick tells them', () => {
 
   it('says what broke, who it reaches, what fixes it and when it is next tried, with one link to the fix', async () => {
     await pauseInstant('provider_empty');
-    await noteStopped('instant', 'person-a', later(1));
-    await noteStopped('instant', 'person-b', later(1));
-    await noteStopped('instant', 'person-a', later(5));
+    await noteStopped('instant', people[0], later(1));
+    await noteStopped('instant', people[1], later(1));
+    await noteStopped('instant', people[0], later(5));
     const [stop] = await readStops();
     expect(stop).toMatchObject({ key: 'instant', title: 'Instant Apps are resting', people: 2, action: 'try-again', fix: 'Add credit at that service.', after: 'It tries again every 5 minutes and starts by itself.', link: { href: 'https://dashboard.composio.dev' } });
     expect(stop.retryAt).not.toBeNull();
@@ -83,7 +97,7 @@ run('what stopped, and what an admin’s Brick tells them', () => {
 
   it('a person’s Brick is told once when it stops, with the fix and Try again, and once when it is working again', async () => {
     await pauseInstant('provider_empty');
-    await noteStopped('instant', 'person-a', later(1));
+    await noteStopped('instant', people[0], later(1));
     await announceStops();
     await announceStops();
     let rows = await tellings();
@@ -194,5 +208,54 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     await pauseCodeJobs('manual');
     expect((await codeJobPauseNow(later(100_000))).paused).toBe(true);
     expect((await getCodeJobPause()).reason).toBe('manual');
+  });
+
+  it('computer work that stops and starts at its failure limit is told once, and called working only after the quiet time', async () => {
+    const failing = [{ route: 'chat', failedPeople: 3, paused: true }];
+    for (let turn = 0; turn < 3; turn += 1) {
+      mockRoutes.current = failing;
+      await announceStops(later(turn * 10));
+      mockRoutes.current = [];
+      await announceStops(later(turn * 10 + 5));
+    }
+    expect((await tellings()).map((row) => row.text)).toHaveLength(1);
+    await announceStops(later(25 + 24 * 60 - 1));
+    expect(await tellings()).toHaveLength(1);
+    await announceStops(later(25 + 24 * 60 + 1));
+    expect((await tellings()).map((row) => row.text).pop()).toBe('Computer work is going again.');
+  });
+
+  it('two asks at once tell a stop with no time of its own once', async () => {
+    mockRoutes.current = [{ route: 'chat', failedPeople: 3, paused: true }];
+    await Promise.all([announceStops(), announceStops(later(1))]);
+    expect(await tellings()).toHaveLength(1);
+  });
+
+  it('a tool that cost more than its price stays held after Instant is back, is said, and is tried again after a week', async () => {
+    const hold = (charged: number) => prisma.$transaction((tx) => holdInstantTool(tx, 'TAVILY_SEARCH', charged));
+    await hold(900_000_000);
+    expect(Object.keys(await heldInstantTools())).toEqual(['TAVILY_SEARCH']);
+    const [stop] = await readStops();
+    expect(stop).toMatchObject({ key: 'instant-price', action: null, after: 'Universe offers it again by itself after 7 days, to see what it costs then.' });
+    expect(stop.title).toContain('resting');
+    expect(await heldInstantTools(later(7 * 24 * 60 + 1))).toEqual({});
+    await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
+    // A charge our price covers holds nothing
+    await hold(1);
+    expect(await heldInstantTools()).toEqual({});
+  });
+
+  it('who met a stop goes with their account, and old notices are cleared', async () => {
+    const person = await prisma.user.create({ data: { uuid: `gone-${tag}`, email: `gone-${tag}@example.test`, name: 'Gone' } });
+    await noteStopped('instant', person.id);
+    expect(await prisma.stopSeen.count()).toBe(1);
+    await prisma.user.delete({ where: { id: person.id } });
+    expect(await prisma.stopSeen.count()).toBe(0);
+    await tellPerson({ userId: boss, key: 'long-ago', text: 'Old.' });
+    await tellPerson({ userId: boss, key: 'long-waiting', text: 'Still to be said.' });
+    await prisma.brickTelling.updateMany({ data: { createdAt: later(-91 * 24 * 60) } });
+    await prisma.brickTelling.updateMany({ where: { key: 'long-ago' }, data: { saidAt: new Date() } });
+    await tellingsToSay();
+    expect((await tellings()).map((row) => row.key)).toEqual(['long-waiting']);
   });
 });

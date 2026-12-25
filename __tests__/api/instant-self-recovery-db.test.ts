@@ -32,7 +32,7 @@ function prices(listing: () => Listing) {
   return { adapter, asked };
 }
 
-const clean = () => prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state'] } } });
+const clean = () => prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state', 'instant-held-tools'] } } });
 
 run('Instant comes back by itself', () => {
   let quiet: jest.SpyInstance[] = [];

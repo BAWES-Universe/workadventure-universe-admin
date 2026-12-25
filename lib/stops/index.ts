@@ -5,8 +5,9 @@ import { isWindingDown } from '@/lib/computer';
 import { getComputerProvider } from '@/lib/computer-provider';
 import { giveBackOverview } from '@/lib/computer-fault-ops';
 import { instantPauseNow, instantRetryAt } from '@/lib/instant/recover';
+import { heldInstantTools } from '@/lib/instant/held';
 import { getInstantLimits, type InstantPause } from '@/lib/instant/state';
-import { instantAppOf } from '@/lib/instant/values';
+import { instantAppOf, instantCatalog } from '@/lib/instant/values';
 import { peopleStopped, type StopKey } from '@/lib/stops/noticed';
 import { codeJobPauseNow, codeJobRetryAt } from '@/lib/workbench/state';
 
@@ -60,8 +61,9 @@ const BY_HAND = {
   action: 'start-again' as const,
 };
 
-/** After "every": "5 minutes", "hour", "2 hours". */
-const minutesWords = (minutes: number): string => (minutes === 1 ? 'minute' : minutes === 60 ? 'hour' : minutes > 60 && minutes % 60 === 0 ? `${minutes / 60} hours` : `${minutes} minutes`);
+/** After "every": "5 minutes", "hour", "2 hours", "7 days". */
+const minutesWords = (minutes: number): string =>
+  minutes === 1 ? 'minute' : minutes === 60 ? 'hour' : minutes >= 2880 && minutes % 1440 === 0 ? `${minutes / 1440} days` : minutes > 60 && minutes % 60 === 0 ? `${minutes / 60} hours` : `${minutes} minutes`;
 
 /** What the runs before a "too many failures" stop show. */
 async function failureWords(pause: InstantPause, windowMinutes: number): Promise<string> {
@@ -80,10 +82,10 @@ async function failureWords(pause: InstantPause, windowMinutes: number): Promise
 
 /**
  * Back after an empty balance with no run yet to show it was filled: still said, so the page never calls it working on a try
- * that has not happened. It goes once a run works, or after a quiet day.
+ * that has not happened. It goes once a run works, or after the quiet time in Limits.
  */
 async function unproven(pause: InstantPause, now: Date): Promise<Stop | null> {
-  if (!pause.emptySince || !pause.resumedAt || now.getTime() - Date.parse(pause.resumedAt) >= 24 * 60 * 60_000) return null;
+  if (!pause.emptySince || !pause.resumedAt || now.getTime() - Date.parse(pause.resumedAt) >= (await getInstantLimits()).quietMinutes * 60_000) return null;
   if ((await prisma.instantRun.count({ where: { state: 'succeeded', finishedAt: { gte: new Date(pause.resumedAt) } } })) > 0) return null;
   return {
     key: 'instant',
@@ -134,6 +136,30 @@ async function instantStop(now: Date): Promise<Stop | null> {
   }
 }
 
+/** Tools held for having cost more than Universe charges for them (lib/instant/held). */
+async function heldToolStop(now: Date): Promise<Stop | null> {
+  const held = await heldInstantTools(now);
+  const tools = Object.keys(held).sort();
+  if (tools.length === 0) return null;
+  const names = [...new Set(instantCatalog().filter((row) => tools.includes(row.tool)).map((row) => instantAppOf(row.toolkit)?.name ?? row.toolkit))];
+  const stamps = tools.map((tool) => Date.parse(held[tool].at));
+  const since = new Date(Math.min(...stamps)).toISOString();
+  const forget = (await getInstantLimits()).forgetStopsMinutes;
+  return {
+    key: 'instant-price',
+    why: tools.join(','),
+    since,
+    people: await peopleStopped('instant-price', since),
+    title: `${names.join(' and ')} ${names.length === 1 ? 'is' : 'are'} resting`,
+    cause: 'A run cost more than Universe charges for it, so it is not offered. Other Instant Apps are not affected.',
+    fix: 'Universe needs the new price.',
+    after: `Universe offers it again by itself after ${minutesWords(forget)}, to see what it costs then.`,
+    retryAt: new Date(Math.min(...stamps) + forget * 60_000).toISOString(),
+    link: null,
+    action: null,
+  };
+}
+
 async function codeJobStop(now: Date): Promise<Stop | null> {
   const pause = await codeJobPauseNow(now);
   if (!pause.paused) return null;
@@ -148,7 +174,7 @@ async function codeJobStop(now: Date): Promise<Stop | null> {
     cause: 'The AI service ran tools of its own during a job, which Universe does not allow, so no new job starts.',
     fix: 'The service has to stop doing that. Ask your Brick if it happens again.',
     after: 'Universe tries one job again by itself, waiting twice as long each time it happens again.',
-    retryAt: await codeJobRetryAt(pause, (await getInstantLimits()).pauseWindowMinutes),
+    retryAt: await codeJobRetryAt(pause, await getInstantLimits()),
     link: null,
     action: 'try-again',
   };
@@ -205,7 +231,7 @@ async function computersStop(): Promise<Stop | null> {
   };
 }
 
-const SOURCES: ((now: Date) => Promise<Stop | null>)[] = [instantStop, codeJobStop, () => computerRouteStop(), () => appsStop(), () => computersStop()];
+const SOURCES: ((now: Date) => Promise<Stop | null>)[] = [instantStop, heldToolStop, codeJobStop, () => computerRouteStop(), () => appsStop(), () => computersStop()];
 
 /** What has stopped now. A source that cannot be read fails the whole read: the page never says "working" on a guess. */
 export async function readStops(now: Date = new Date()): Promise<Stop[]> {

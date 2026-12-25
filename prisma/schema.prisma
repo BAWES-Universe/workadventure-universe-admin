@@ -85,6 +85,7 @@ model User {
   universeMemberships UniverseMember[]
   notices          UserNotice[]
   brickTellings    BrickTelling[]
+  stopsSeen        StopSeen[]
   pushDevices      PushDevice[]
   pushActivity     PushActivity?
   artifacts        Artifact[]        @relation("ArtifactOwner")
@@ -5483,6 +5484,7 @@ model StopSeen {
   stopKey  String   @map("stop_key") @db.VarChar(20)
   personId String   @map("person_id")
   lastAt   DateTime @map("last_at")
+  person   User     @relation(fields: [personId], references: [id], onDelete: Cascade)
 
   @@id([stopKey, personId])
   @@map("stop_seen")

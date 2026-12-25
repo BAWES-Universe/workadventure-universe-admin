@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getInstantLimits } from '@/lib/instant/state';
+import { readInstantLimits, type InstantLimits } from '@/lib/instant/values';
 import { readCodeJobLimits, type CodeJobLimits } from '@/lib/workbench/values';
 
 /**
@@ -87,9 +88,6 @@ export async function pauseCodeJobs(reason: string, userId: string | null = null
   });
 }
 
-/** A stop this long after the last one is the first again. */
-const STRIKES_FORGOTTEN_MS = 7 * 24 * 60 * 60 * 1000;
-
 interface Strikes {
   strikes?: number;
   struckAt?: string;
@@ -103,7 +101,8 @@ async function savedStrikes(db: SettingsDb): Promise<Strikes> {
 
 async function nextStrike(db: SettingsDb, at: Date): Promise<Strikes> {
   const before = await savedStrikes(db);
-  const recent = !!before.struckAt && at.getTime() - Date.parse(before.struckAt) < STRIKES_FORGOTTEN_MS;
+  const forgotten = readInstantLimits((await db.appSetting.findUnique({ where: { key: 'instant-limits' } }))?.value).forgetStopsMinutes * 60_000;
+  const recent = !!before.struckAt && at.getTime() - Date.parse(before.struckAt) < forgotten;
   return { strikes: (recent ? (before.strikes ?? 0) : 0) + 1, struckAt: at.toISOString() };
 }
 
@@ -121,14 +120,13 @@ export async function resumeCodeJobs(userId: string | null, only?: CodeJobPause)
   });
 }
 
-const DAY_MINUTES = 24 * 60;
-
-/** When code jobs that stopped themselves are next tried: one window after the stop, doubled for each stop in a row, up to a day. */
-export async function codeJobRetryAt(pause: CodeJobPause, windowMinutes: number, db: SettingsDb = prisma): Promise<string | null> {
+/** When code jobs that stopped themselves are next tried: one window after the stop, doubled for each stop in a row, up to the longest wait. */
+export async function codeJobRetryAt(pause: CodeJobPause, waits: Pick<InstantLimits, 'pauseWindowMinutes' | 'longestWaitMinutes'>, db: SettingsDb = prisma): Promise<string | null> {
   const at = pause.paused && pause.reason !== 'manual' && pause.at ? Date.parse(pause.at) : NaN;
   if (Number.isNaN(at)) return null;
   const { strikes } = await savedStrikes(db);
-  const wait = Math.min(windowMinutes * 2 ** Math.max(0, (strikes ?? 1) - 1), Math.max(windowMinutes, DAY_MINUTES));
+  const window = waits.pauseWindowMinutes;
+  const wait = Math.min(window * 2 ** Math.max(0, (strikes ?? 1) - 1), Math.max(window, waits.longestWaitMinutes));
   return new Date(at + wait * 60_000).toISOString();
 }
 
@@ -140,7 +138,7 @@ export async function codeJobPauseNow(now: Date = new Date(), seen?: CodeJobPaus
   const pause = seen ?? (await getCodeJobPause());
   if (!pause.paused || pause.reason === 'manual' || pause.reason === 'unreadable') return pause;
   try {
-    const due = await codeJobRetryAt(pause, (await getInstantLimits()).pauseWindowMinutes);
+    const due = await codeJobRetryAt(pause, await getInstantLimits());
     if (!due || now.getTime() < Date.parse(due)) return pause;
     return await resumeCodeJobs(null, pause);
   } catch (error) {

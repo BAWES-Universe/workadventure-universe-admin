@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { getInstantLimits } from '@/lib/instant/state';
 import { tellPerson, withdrawTellings, type TellButton } from '@/lib/brick-tell';
 import { readStops, type Stop, type StopKey } from '@/lib/stops';
 
@@ -9,19 +10,19 @@ import { readStops, type Stop, type StopKey } from '@/lib/stops';
  */
 
 const TOLD_KEY = 'stops-told';
-/** A stop that lifted and has done nothing since is called working after this long. */
-const QUIET_IS_WORKING_MS = 24 * 60 * 60_000;
-
 interface Told {
   since: string;
   /** The reason that was told. A retry that fails the same way is not told again; another reason is. */
   why: string;
   /** Lifted by a person or by a check that proved it: nothing more to wait for. */
   byHand: boolean;
+  /** For a stop with no time of its own lifting (computer work): when it was first seen gone. */
+  clearedAt?: string;
 }
 
 const BACK: Record<StopKey, string> = {
   instant: 'Instant Apps are working again.',
+  'instant-price': 'The Instant App that was resting is offered again.',
   'code-jobs': 'Code jobs are working again.',
   'computer-route': 'Computer work is going again.',
   apps: 'Apps are working again.',
@@ -55,19 +56,41 @@ async function readTold(): Promise<Partial<Record<StopKey, Told>>> {
   return row?.value && typeof row.value === 'object' && !Array.isArray(row.value) ? (row.value as unknown as Partial<Record<StopKey, Told>>) : {};
 }
 
-/** Whether what is no longer stopped has shown it works. An empty balance can lift and stop again at the next run: one that worked says so. */
-async function working(key: StopKey, told: Told, now: Date): Promise<boolean> {
-  if (told.byHand || (key !== 'instant' && key !== 'code-jobs')) return true;
+/**
+ * Whether what is no longer stopped has shown it works. A stop that lifted can land again at the next try (an empty balance, an AI
+ * at its failure limit), so it is called working once something worked, or after the quiet time in Limits.
+ */
+async function working(key: StopKey, told: Told, now: Date, quietMs: number): Promise<boolean> {
+  if (told.byHand) return true;
+  if (key === 'computer-route') {
+    if (!told.clearedAt) return false;
+    const clearedAt = new Date(told.clearedAt);
+    if (now.getTime() - clearedAt.getTime() >= quietMs) return true;
+    return (await prisma.computerJob.count({ where: { status: 'done', endedAt: { gte: clearedAt } } })) > 0;
+  }
+  if (key !== 'instant' && key !== 'code-jobs') return true;
   const state = await prisma.appSetting.findUnique({ where: { key: key === 'instant' ? 'instant-state' : 'code-job-state' } });
   const value = (state?.value ?? {}) as { resumedAt?: unknown };
   const resumedAt = typeof value.resumedAt === 'string' ? new Date(value.resumedAt) : null;
   if (!resumedAt) return true;
-  if (now.getTime() - resumedAt.getTime() >= QUIET_IS_WORKING_MS) return true;
+  if (now.getTime() - resumedAt.getTime() >= quietMs) return true;
   const worked = key === 'instant' ? await prisma.instantRun.count({ where: { state: 'succeeded', finishedAt: { gte: resumedAt } } }) : await prisma.codeJob.count({ where: { state: 'succeeded', finishedAt: { gte: resumedAt } } });
   return worked > 0;
 }
 
+/** One at a time: two bot servers asking together would each say a stop that has no time of its own. */
 export async function announceStops(now: Date = new Date()): Promise<void> {
+  await prisma.$transaction(
+    async (tx) => {
+      const [lock] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtext('stops:announce')) AS locked`;
+      // Someone else is at it: what they keep is read by the next ask
+      if (lock?.locked) await announce(now);
+    },
+    { timeout: 30_000 },
+  );
+}
+
+async function announce(now: Date): Promise<void> {
   const admins = await superAdminIds();
   if (admins.length === 0) return;
   const stops = await readStops(now);
@@ -77,7 +100,13 @@ export async function announceStops(now: Date = new Date()): Promise<void> {
 
   for (const stop of stops) {
     const was = told[stop.key];
-    if (was && was.why === stop.why) continue;
+    if (was && was.why === stop.why) {
+      if (was.clearedAt) {
+        next[stop.key] = { since: was.since, why: was.why, byHand: was.byHand };
+        changed = true;
+      }
+      continue;
+    }
     // What was said before and not yet delivered is out of date
     if (was) await withdrawTellings([tellingKey(stop.key, was)]);
     const said = { since: stop.since ?? now.toISOString(), why: stop.why };
@@ -88,11 +117,18 @@ export async function announceStops(now: Date = new Date()): Promise<void> {
     changed = true;
   }
 
+  const quietMs = (await getInstantLimits()).quietMinutes * 60_000;
   for (const key of Object.keys(told) as StopKey[]) {
-    const was = told[key];
-    if (!was || stops.some((stop) => stop.key === key) || !(await working(key, was, now))) continue;
+    let was = told[key];
+    if (!was || stops.some((stop) => stop.key === key)) continue;
+    if (key === 'computer-route' && !was.clearedAt) {
+      was = { ...was, clearedAt: now.toISOString() };
+      next[key] = was;
+      changed = true;
+    }
+    if (!(await working(key, was, now, quietMs))) continue;
     await withdrawTellings([tellingKey(key, was)]);
-    for (const userId of admins) await tellPerson({ userId, key: `back:${key}:${was.since}`, text: BACK[key], expiresAt: new Date(now.getTime() + QUIET_IS_WORKING_MS) });
+    for (const userId of admins) await tellPerson({ userId, key: `back:${key}:${was.since}`, text: BACK[key], expiresAt: new Date(now.getTime() + quietMs) });
     delete next[key];
     changed = true;
   }

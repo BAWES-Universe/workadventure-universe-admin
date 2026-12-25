@@ -31,7 +31,7 @@ export interface TellInput {
 
 export type TellingState = 'waiting' | 'said' | 'could-not';
 
-/** How many of a person's Bricks are offered to say it, most recently changed first. */
+/** How many of a person's Bricks are offered to say it, oldest first: an order an edit does not change, so a retry asks the same one. */
 const BRICKS_TRIED = 10;
 
 export async function tellPerson(input: TellInput): Promise<void> {
@@ -64,9 +64,13 @@ export interface Telling {
   card: TellCard | null;
 }
 
+/** What was said, or never can be, is kept this long (the usual 90 days for a log of notices). */
+const KEPT_MS = 90 * 24 * 60 * 60_000;
+
 /** What is to be said now, oldest first. One with nobody to say it to yet (no chat address, no Brick) waits. */
 export async function tellingsToSay(now: Date = new Date(), limit = 50): Promise<Telling[]> {
   await prisma.brickTelling.updateMany({ where: { saidAt: null, failedWhy: null, expiresAt: { lte: now } }, data: { failedWhy: 'stale' } });
+  await prisma.brickTelling.deleteMany({ where: { createdAt: { lt: new Date(now.getTime() - KEPT_MS) }, OR: [{ saidAt: { not: null } }, { failedWhy: { not: null } }] } });
   const rows = await prisma.brickTelling.findMany({
     where: { saidAt: null, failedWhy: null, user: { matrixChatId: { not: null } } },
     orderBy: { createdAt: 'asc' },
@@ -76,7 +80,7 @@ export async function tellingsToSay(now: Date = new Date(), limit = 50): Promise
   if (rows.length === 0) return [];
   const bricks = await prisma.bot.findMany({
     where: { ownerId: { in: Array.from(new Set(rows.map((row) => row.userId))) }, roomId: null, deletedAt: null, enabled: true },
-    orderBy: { updatedAt: 'desc' },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     select: { id: true, ownerId: true },
   });
   return rows.flatMap((row) => {

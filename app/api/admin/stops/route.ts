@@ -25,7 +25,7 @@ export const runtime = 'nodejs';
  *     explain      have my own Brick tell me about it in our chat
  * Nothing here can stop anything that is running: there is no switch.
  */
-const bodySchema = z.object({ key: z.enum(['instant', 'code-jobs', 'computer-route', 'apps', 'computers']), action: z.enum(['try-again', 'start-again', 'explain']) }).strict();
+const bodySchema = z.object({ key: z.enum(['instant', 'instant-price', 'code-jobs', 'computer-route', 'apps', 'computers']), action: z.enum(['try-again', 'start-again', 'explain']) }).strict();
 
 const noStore = { headers: { 'Cache-Control': 'no-store' } };
 

@@ -6,6 +6,7 @@ import { instantPauseNow } from '@/lib/instant/recover';
 import { noteStopped } from '@/lib/stops/noticed';
 import { SCHEMA_TTL_MS, toolSchemas as schemas } from '@/lib/instant/schema-cache';
 import { getInstantLimits } from '@/lib/instant/state';
+import { heldInstantTools } from '@/lib/instant/held';
 import { holdFor, instantAllowedArguments, instantAppOf, instantCatalog, missingInstantLimits, type InstantAppInfo } from '@/lib/instant/values';
 import { creditStanding } from '@/lib/credit-spend';
 
@@ -145,9 +146,10 @@ export async function offeredInstantTools(botId: string | null): Promise<Instant
   const ownerId = bot && bot.roomId === null && bot.deletedAt === null && bot.enabled && bot.ownerId ? bot.ownerId : null;
   // A Brick's owner's own App of the same service is on for it: the Universe-paid one is not offered beside it
   const own = botId && ownerId ? await brickOwnResearch(botId) : new Set<string>();
-  const offered = await instantToolsWhere((toolkit) => !!ownerId && !own.has(appKeyOf(toolkit)));
+  const { held, ...offered } = await instantToolsWhere((toolkit) => !!ownerId && !own.has(appKeyOf(toolkit)));
   // Counted so the Status page can say how many people a stop reaches
   if (ownerId && offered.reason === 'paused') await noteStopped('instant', ownerId);
+  if (ownerId && held) await noteStopped('instant-price', ownerId);
   if (offered.tools.length === 0 || !ownerId) return offered;
   // No credit that pays for even the cheapest run: nothing is offered (every search would be refused), and the Brick is told why, once
   const research = await researchStanding(ownerId, offered.tools);
@@ -163,7 +165,7 @@ async function appsUsedBy(personId: string): Promise<Set<string>> {
 }
 
 /** The tools of the table that can run now, for the Apps that `wanted` keeps, cheapest first (a free App is tried before a paid one). */
-async function instantToolsWhere(wanted: (toolkit: string) => boolean): Promise<{ ready: boolean; reason: string | null; tools: OfferedTool[] }> {
+async function instantToolsWhere(wanted: (toolkit: string) => boolean): Promise<{ ready: boolean; reason: string | null; tools: OfferedTool[]; held?: boolean }> {
   const instant = getAdapter()?.instant;
   if (!instant) return { ready: false, reason: 'off', tools: [] };
   if (!instantFundsAreWired()) return { ready: false, reason: 'no_credit', tools: [] };
@@ -171,10 +173,16 @@ async function instantToolsWhere(wanted: (toolkit: string) => boolean): Promise<
   if (missingInstantLimits(limits).length > 0) return { ready: false, reason: 'not_set', tools: [] };
   if ((await instantPauseNow()).paused) return { ready: false, reason: 'paused', tools: [] };
   const tools: OfferedTool[] = [];
+  const priceHeld = await heldInstantTools();
+  let held = false;
   for (const row of instantCatalog()) {
     const app = instantAppOf(row.toolkit);
     if (!app || !wanted(row.toolkit)) continue;
     if (row.fromMicros > (limits.maxRunMicros ?? 0)) continue;
+    if (priceHeld[row.tool]) {
+      held = true;
+      continue;
+    }
     let known = schemas.get(row.tool);
     if (!known || Date.now() - known.at > SCHEMA_TTL_MS) {
       try {
@@ -192,7 +200,7 @@ async function instantToolsWhere(wanted: (toolkit: string) => boolean): Promise<
   }
   // Cheapest first, the table's own order between equals: the order the Brick is told to try them in
   tools.sort((a, b) => a.fromMicros - b.fromMicros);
-  return { ready: true, reason: null, tools };
+  return { ready: true, reason: null, tools, ...(held ? { held } : {}) };
 }
 
 /**

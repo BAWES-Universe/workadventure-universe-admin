@@ -2,7 +2,7 @@ import { prisma } from '@/lib/db';
 
 /** Who has met a stop, so the Status page can say how many people it reaches. */
 
-export type StopKey = 'instant' | 'code-jobs' | 'computer-route' | 'apps' | 'computers';
+export type StopKey = 'instant' | 'instant-price' | 'code-jobs' | 'computer-route' | 'apps' | 'computers';
 
 /** Keeps that this person met the stop just now. Never a reason their request fails or waits. */
 export async function noteStopped(key: StopKey, personId: string, now: Date = new Date()): Promise<void> {
