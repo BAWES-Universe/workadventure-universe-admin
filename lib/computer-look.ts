@@ -18,7 +18,7 @@ import { inventoryFrom, keptInventory, lookCommand, parseLookAnswer, type Invent
 import { redactFileText } from '@/lib/computer-redact';
 import { effectsOf, endingFacts, fileNameOf, filesMadeBy, type ReportEffect } from '@/lib/computer-report';
 import { handedPathsOf } from '@/lib/computer-file-cards';
-import { underLookLock } from '@/lib/computer-look-lock';
+import { LONGEST_COMMAND_MS, lookPlaces, underLookLock } from '@/lib/computer-look-lock';
 import { readBesideJob } from '@/lib/computer-screen-home';
 import { stepsOf } from '@/lib/computer-job-steps';
 import { BRICK_SHAPE } from '@/lib/agent37/rates';
@@ -37,7 +37,8 @@ export interface LookInput {
 }
 
 /** Why the computer was not looked at just now: it is asleep, control is changing hands, it did not answer, or it was looked at too often in the last minute. */
-export type NotNow = 'asleep' | 'changing_hands' | 'unreachable' | 'too_many';
+/** `busy`: this server is reading as many computers as it reads at once. */
+export type NotNow = 'asleep' | 'changing_hands' | 'unreachable' | 'too_many' | 'busy';
 
 export interface LookedFile {
   path: string;
@@ -106,7 +107,7 @@ const HOW: string[] = [
   'What its browser was signed in to is cleared when a job ends. The person can watch a job and take over the screen.',
 ];
 
-const LOOK_TIMEOUT_MS = 20_000;
+const LOOK_TIMEOUT_MS = LONGEST_COMMAND_MS;
 const AWAKE_TIMEOUT_MS = 5_000;
 const HOLDING = ['running', 'waiting'];
 const JOBS_LOOKED = 40;
@@ -167,6 +168,8 @@ async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unk
     const awake = provider.awakeOnce ? await provider.awakeOnce(ref, AWAKE_TIMEOUT_MS) : await provider.awake(ref);
     if (!awake) return 'asleep';
     let gone: NotNow | null = null;
+    const release = lookPlaces.tryTake();
+    if (!release) return 'busy';
     const done = await readBesideJob(botId, (stillOn) =>
       // Under the lock a rest or a take-over waits for, on whichever server it runs
       underLookLock(botId, LOOK_TIMEOUT_MS, async (db) => {
@@ -178,9 +181,8 @@ async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unk
         else if (!stillOn() || !still || still.providerRef !== ref || !still.enabled || still.machine !== 'working' || holding === 0) gone = 'asleep';
         return gone ? null : provider.exec(ref, lookCommand(ask), { timeoutMs: LOOK_TIMEOUT_MS });
       }),
-    );
-    if (done === 'full') return 'too_many';
-    if (!done) return gone ?? 'changing_hands';
+    ).finally(release);
+    if (done === 'fenced' || !done) return gone ?? 'changing_hands';
     if (done.exitCode !== 0 || done.truncated) return 'unreachable';
     return parseLookAnswer(done.stdout) ?? 'unreachable';
   } catch (error) {

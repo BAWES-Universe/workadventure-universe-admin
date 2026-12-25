@@ -23,7 +23,7 @@ import { holdScreenWrites, readBesideJob, resetScreenHomeForTests, untilScreenWr
 import { POST } from '@/app/api/bots/[id]/computer-look/route';
 import { LOOKS_A_MINUTE, resetLooksForTests } from '@/lib/computer-look';
 import { saveMeterSettings } from '@/lib/meter';
-import { untilLookedElsewhere } from '@/lib/computer-look-lock';
+import { lookPlaces, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -185,6 +185,39 @@ run('a Brick looks at its own computer, in a real database', () => {
     await looking;
     await wait;
     expect(waited).toBe(true);
+  });
+
+  it('nothing is sent while a fence runs on any server, also one that marks nothing on the row', async () => {
+    const khalid = await person('fenced');
+    await working(khalid);
+    const before = looks();
+    const during = await withLooksHeldOff(khalid.brickId, () => look(khalid));
+    expect(during).toMatchObject({ now: false, notNow: 'changing_hands' });
+    expect(looks()).toBe(before);
+    expect(await look(khalid)).toMatchObject({ now: true });
+  });
+
+  it('one fence never waits for another on the same computer', async () => {
+    const began = Date.now();
+    expect(await withLooksHeldOff('bot-two-fences', () => withLooksHeldOff('bot-two-fences', async () => 'done'))).toBe('done');
+    expect(Date.now() - began).toBeLessThan(5_000);
+  });
+
+  it('a fence that fails still says why, and runs once', async () => {
+    let times = 0;
+    await expect(withLooksHeldOff('no-such-brick', async () => { times++; throw new Error('fence broke'); })).rejects.toThrow('fence broke');
+    expect(times).toBe(1);
+  });
+
+  it('with every place taken a look says the server is busy, and sends nothing', async () => {
+    const khalid = await person('busy');
+    await working(khalid);
+    const taken = [lookPlaces.tryTake(), lookPlaces.tryTake(), lookPlaces.tryTake()];
+    const before = looks();
+    expect(await look(khalid)).toMatchObject({ now: false, notNow: 'busy' });
+    expect(looks()).toBe(before);
+    taken.forEach((release) => release?.());
+    expect(await look(khalid)).toMatchObject({ now: true });
   });
 
   it('a computer the provider says is asleep is not sent a command (a command would wake it)', async () => {
