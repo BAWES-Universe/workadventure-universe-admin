@@ -334,6 +334,8 @@ run('bot data goes for good (real database)', () => {
 
     // Once it reports that, what they say next is remembered again
     await reportDropped(request(SERVICE_TOKEN, `/api/bots/memory/${botId}/forgotten`, 'POST', { ids: answer.forget!.rows.map((row) => row.id) }), params(botId));
+    // A save that arrives within a millisecond of the report is held back, on purpose
+    await settle();
     await save(botId, 'quiet');
     expect(await prisma.botsMemory.count({ where: { botId, userUuid: 'quiet' } })).toBe(1);
   });
