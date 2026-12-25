@@ -23,6 +23,7 @@ import { holdScreenWrites, readBesideJob, resetScreenHomeForTests, untilScreenWr
 import { POST } from '@/app/api/bots/[id]/computer-look/route';
 import { LOOKS_A_MINUTE, resetLooksForTests } from '@/lib/computer-look';
 import { saveMeterSettings } from '@/lib/meter';
+import { untilLookedElsewhere } from '@/lib/computer-look-lock';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -161,6 +162,29 @@ run('a Brick looks at its own computer, in a real database', () => {
     writeFileSync(path, wav(16000));
     utimesSync(path, 1_700_000_100, 1_700_000_100);
     expect((await beat()).seconds).toBeUndefined();
+  });
+
+  it('a rest or a take-over on another server waits for a look that is sending', async () => {
+    const khalid = await person('elsewhere');
+    await working(khalid);
+    const answer = provider.execAnswer!;
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    let sending = false;
+    provider.execAnswer = async (command: string) => {
+      if (command.includes('python3 -I -')) { sending = true; await gate; }
+      return answer(command);
+    };
+    const looking = look(khalid);
+    while (!sending) await new Promise((resolve) => setTimeout(resolve, 20));
+    let waited = false;
+    const wait = untilLookedElsewhere(khalid.brickId).then(() => { waited = true; });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(waited).toBe(false);
+    open();
+    await looking;
+    await wait;
+    expect(waited).toBe(true);
   });
 
   it('a computer the provider says is asleep is not sent a command (a command would wake it)', async () => {

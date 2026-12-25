@@ -45,7 +45,8 @@ import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
-import { keptInventory, takeInventory } from '@/lib/computer-look-script';
+import { underLookLock, untilLookedElsewhere } from '@/lib/computer-look-lock';
+import { takeInventory } from '@/lib/computer-look-script';
 import { computersArePaused } from '@/lib/capability-pause';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
 import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles } from '@/lib/computer-file-cards';
@@ -2217,8 +2218,9 @@ async function restIfUnheld(botId: string, now: Date, exceptJobId?: string): Pro
   }
   // Its work is saved before it rests, and a save that failed is not claimed
   await saveCopy(botId, row.providerRef, provider);
-  // A look or an inventory that is still reading it ends before the sleep is sent: the rest is claimed, so no new one starts
+  // A look or an inventory that is still reading it ends before the sleep is sent, on this server or another: the rest is claimed, so no new one sends
   await untilLooked(botId);
+  await untilLookedElsewhere(botId);
   // The sleep is a power operation (post-0.5.0 B), recorded under the row lock only while this rest's own claim still stands: a start that took the machine since (its ticket moved it on) gets no sleep sent under it, and one that
   // comes after sees the sleep open and waits for it
   const ref = row.providerRef;
@@ -3135,8 +3137,8 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
         // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). The one before is kept with the new
         // list, and the new one is read on the side: the person is told their job is done without waiting for it, only the machine's rest does
         const ref = row.providerRef;
-        const before = keptInventory(row.filesList);
-        await prisma.brickComputer.updateMany({ where: { botId, providerRef: ref }, data: { filesList: { ...taken, ...(before ? { inventory: before } : {}) } as unknown as Prisma.InputJsonValue } });
+        // The inventory is carried over from the row as it is at this write, not as it was read above: an earlier job's read may have landed since
+        await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${JSON.stringify(taken)}::jsonb ELSE jsonb_set(${JSON.stringify(taken)}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${ref}`;
         // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
         if (!(await underTurnHold(botId))) void keepInventory(botId, ref, provider);
       }
@@ -3169,11 +3171,20 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
  * fence and the machine's rest do. Best effort: a take that fails keeps the one before.
  */
 async function keepInventory(botId: string, providerRef: string, provider: Provider): Promise<void> {
-  await readBesideJob(botId, async () => {
-    const inventory = await takeInventory((command) => provider.exec(providerRef, command, { timeoutMs: 15_000 }), new Date());
-    if (!inventory) return;
-    // Only the inventory is written, so a list taken since stands
-    await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = jsonb_set("files_list"::jsonb, '{inventory}', ${JSON.stringify(inventory)}::jsonb) WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND "files_list" IS NOT NULL`;
+  await readBesideJob(botId, async (stillOn) => {
+    const inventory = await underLookLock(
+      botId,
+      15_000,
+      async (db) => {
+        const row = await db.brickComputer.findUnique({ where: { botId } });
+        if (!stillOn() || row?.providerRef !== providerRef || row.machine !== 'working') return null;
+        return takeInventory((command) => provider.exec(providerRef, command, { timeoutMs: 15_000 }), new Date());
+      },
+      { wait: true },
+    );
+    if (!inventory || inventory === 'full') return;
+    // Only the inventory is written, so a list taken since stands, and never over one that was read later
+    await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = jsonb_set("files_list"::jsonb, '{inventory}', ${JSON.stringify(inventory)}::jsonb) WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND "files_list" IS NOT NULL AND COALESCE("files_list"::jsonb -> 'inventory' ->> 'takenAt', '') <= ${inventory.takenAt}`;
   }).catch((error) => console.error('[Computer] Could not keep the inventory of a computer:', error instanceof Error ? error.message : 'unknown'));
 }
 
@@ -4318,6 +4329,7 @@ export async function fenceMachine(botId: string, stillLeader?: StillLeader, opt
   const release = holdScreenWrites(botId);
   try {
     await untilScreenWritten(botId);
+    await untilLookedElsewhere(botId);
     return await fenceMachineHeld(botId, stillLeader, options);
   } finally {
     release();

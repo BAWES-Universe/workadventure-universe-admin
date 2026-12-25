@@ -238,16 +238,22 @@ def judged(handle):
         else:
             yield raw + end, raw
 
-def open_inside(real):
-    """Opens a file the way it was checked: folder by folder from home, following no link that was put in the way since."""
-    parts = os.path.relpath(real, HOME).split(os.sep)
+def open_folder(real):
+    """Opens a folder the way it was checked: one step at a time from home, following no link that was put in the way since."""
     folder = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in parts[:-1]:
+    for part in [] if real == HOME else os.path.relpath(real, HOME).split(os.sep):
+        try:
             inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+        finally:
             os.close(folder)
-            folder = inner
-        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        folder = inner
+    return folder
+
+def open_inside(real):
+    """Opens a file the same way."""
+    folder = open_folder(os.path.dirname(real))
+    try:
+        return os.open(os.path.basename(real), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     finally:
         os.close(folder)
 
@@ -263,22 +269,30 @@ def inside(relative):
 
 def walk(base, state):
     seen = 0
-    for root, dirs, files in os.walk(base, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in SKIP)
-        for name in files:
-            seen += 1
-            if seen > 50000 or time.time() > UNTIL:
-                state['cut'] = True
-                return
-            if name.startswith('.'):
-                continue
-            full = os.path.join(root, name)
-            try:
-                info = os.lstat(full)
-            except OSError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                yield full, os.path.relpath(full, HOME), info
+    # The folder asked for is opened the checked way, and each one under it from the one above: a link put in the way is not followed
+    try:
+        top = open_folder(base)
+    except OSError:
+        return
+    try:
+        for root, dirs, files, here in os.fwalk('.', dir_fd=top, follow_symlinks=False):
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in SKIP)
+            for name in files:
+                seen += 1
+                if seen > 50000 or time.time() > UNTIL:
+                    state['cut'] = True
+                    return
+                if name.startswith('.'):
+                    continue
+                full = os.path.normpath(os.path.join(base, root, name))
+                try:
+                    info = os.stat(name, dir_fd=here, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    yield full, os.path.relpath(full, HOME), info
+    finally:
+        os.close(top)
 
 def clean(text):
     return text.encode('utf-8', 'replace').decode('utf-8')

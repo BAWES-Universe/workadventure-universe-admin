@@ -362,9 +362,10 @@ try:
     print('opened')
 except OSError:
     print('refused')
+print(len(list(walk(os.path.join(HOME, 'Outputs/swap'), {}))), len(list(walk(os.path.dirname(checked), {}))))
 os.remove(os.path.join(HOME, 'Outputs/swap'))
 `;
     const asked = Buffer.from(JSON.stringify({ verb: 'files' })).toString('base64');
-    expect(execFileSync('python3', ['-I', '-', asked], { input: trial, env: { ...process.env, HOME: home }, encoding: 'utf8' }).trim()).toBe('refused');
+    expect(execFileSync('python3', ['-I', '-', asked], { input: trial, env: { ...process.env, HOME: home }, encoding: 'utf8' }).trim()).toBe('refused\n0 0');
   });
 });
