@@ -270,8 +270,8 @@ function build(db: Db): DecisionStore {
     async getMonth() {
       return readMonth(db);
     },
-    async countBadAnswers(slot, subjectRef) {
-      return db.decisionLog.count({ where: { slot, subjectRef, errorCode: { in: BAD_ANSWERS }, createdAt: { gte: new Date(Date.now() - BAD_ANSWER_WINDOW_MS) } } });
+    async countBadAnswers(slot, subjectRef, revisionId) {
+      return db.decisionLog.count({ where: { slot, subjectRef, revisionId, errorCode: { in: BAD_ANSWERS }, createdAt: { gte: new Date(Date.now() - BAD_ANSWER_WINDOW_MS) } } });
     },
     async countPaidRejects(slot, subjectRef) {
       // The same codes as isPaidReject

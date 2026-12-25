@@ -195,9 +195,9 @@ export class MemoryDecisionStore implements DecisionStore {
     const row = await this.getSpend(slot);
     this.spend.set(slot, { ...row, paidRejectRetries: patch.paidRejectRetries });
   }
-  async countBadAnswers(slot: DecisionSlotId, subjectRef: string) {
+  async countBadAnswers(slot: DecisionSlotId, subjectRef: string, revisionId: string) {
     const since = this.now().getTime() - BAD_ANSWER_WINDOW_MS;
-    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && BAD_ANSWERS.includes(log.errorCode ?? '') && (this.logTimes.get(log)?.getTime() ?? Infinity) >= since).length;
+    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && log.revisionId === revisionId && BAD_ANSWERS.includes(log.errorCode ?? '') && (this.logTimes.get(log)?.getTime() ?? Infinity) >= since).length;
   }
   async countPaidRejects(slot: DecisionSlotId, subjectRef: string) {
     const since = this.now().getTime() - PAID_WINDOW_MS;

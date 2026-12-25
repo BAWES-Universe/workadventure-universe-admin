@@ -365,7 +365,9 @@ run('Universe AI Decisions on the Prisma store', () => {
       await log('l:y', 'bad_schema');
       expect(await store.countPaidRejects(slot, 'l:x')).toBe(3);
       // The unreadable ones of the last 30 days, the old one too
-      expect(await store.countBadAnswers(slot, 'l:x')).toBe(3);
+      await prisma.decisionLog.create({ data: { jobId: 'j-rev', slot, mode: 'live', revisionId: 'rev-x', subjectRef: 'l:x', verdict: 'wait', reasonCode: 'bad_schema', errorCode: 'bad_schema', usedFallback: false } });
+      expect(await store.countBadAnswers(slot, 'l:x', 'rev-x')).toBe(1);
+      expect(await store.countBadAnswers(slot, 'l:x', 'rev-y')).toBe(0);
       expect(await store.countPaidRejects('discover-check', 'l:x')).toBe(1);
       expect(await store.countPaidRejects(slot, 'l:none')).toBe(0);
     });

@@ -108,7 +108,8 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
         const { paidRejectRetries } = await store.getSpend(slot);
         const retries = paidRejectRetries ?? PAID_RETRIES;
         if ((await store.countPaidRejects(slot, ref)) > retries) return true;
-        if ((await store.countBadAnswers(slot, ref)) >= Math.max(BAD_ANSWER_LIMIT, retries + 1)) return true;
+        const { liveRevisionId } = await store.getSlot(slot);
+        if (liveRevisionId && (await store.countBadAnswers(slot, ref, liveRevisionId)) >= Math.max(BAD_ANSWER_LIMIT, retries + 1)) return true;
       }
       return false;
     } catch {

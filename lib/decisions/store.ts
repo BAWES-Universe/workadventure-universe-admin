@@ -145,8 +145,8 @@ export interface DecisionStore {
   getMonth(): Promise<{ spentMicros: number }>;
   /** Answers of this slot for this thing (any version, any route) that were paid for and then rejected: a bad answer, a route that was not the one asked for, an HTTP error. */
   countPaidRejects(slot: DecisionSlotId, subjectRef: string): Promise<number>;
-  /** How many answers about this subject could not be read in the last 30 days, on this slot. */
-  countBadAnswers(slot: DecisionSlotId, subjectRef: string): Promise<number>;
+  /** How many answers about this subject could not be read in the last 30 days, on this slot, under this setting of the model. */
+  countBadAnswers(slot: DecisionSlotId, subjectRef: string, revisionId: string): Promise<number>;
 }
 
 /** Turned down with nothing to pay for: the key, the balance or a busy service. It passes, so it never counts against a subject. */
@@ -158,7 +158,8 @@ export const PAID_WINDOW_MS = 24 * 60 * 60_000;
 export const BAD_ANSWERS = ['bad_schema', 'route_mismatch'];
 /**
  * A subject that gets these again and again is not asked about by itself past this many in 30 days (a choice, not from a source), so
- * that it does not cost a few calls every day with no end. A new version still gets its first try.
+ * that it does not cost a few calls every day with no end. A new version still gets its first try, and a changed model starts the count
+ * again, so a broken one does not leave good pages waiting after it is replaced.
  */
 export const BAD_ANSWER_LIMIT = 10;
 export const BAD_ANSWER_WINDOW_MS = 30 * PAID_WINDOW_MS;
