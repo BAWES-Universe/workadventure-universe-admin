@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
-import { cleanFacts, lendModels, modelFactsOf, refusedModels, servedModel } from '@/lib/ai-key-model-list';
+import { cleanFacts, lendModels, modelFactsOf, noModelWorks, refusedModels, servedModel } from '@/lib/ai-key-model-list';
 import { readReplyLimits, type ReplyLimits } from '@/lib/bot-limit-values';
 
 export type { AiKeyKind };
@@ -165,7 +165,8 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
             bots: bots
               .filter((bot) => bot.aiProviderRef === row.providerId && bot.room?.world.universeId === lend.universe.id)
               .map((bot) => {
-                const model = servedModel(bot, row, models);
+                // With every model it may use refused it replies on none of this key's, so none is named
+                const model = noModelWorks(bot, row, models) ? null : servedModel(bot, row, models);
                 return { id: bot.id, name: bot.name, replies: repliesOf.get(`${row.providerId}:${bot.id}`) ?? 0, model, output: model ? modelFactsOf(row, model).output ?? null : null };
               }),
           };
