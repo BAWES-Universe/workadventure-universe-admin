@@ -181,6 +181,8 @@ export async function hasBuiltRoom(rooms: AddressedRoom[]): Promise<Built | unde
   const play = configuredPlayUrl();
   if (!storage || !token || !play) return;
   let unread: string | undefined;
+  // The save must not still be checking after the person has been told it failed, so the whole check ends here.
+  const end = Date.now() + 45_000;
   try {
     const host = new URL(play).hostname;
     const addresses = rooms
@@ -189,8 +191,9 @@ export async function hasBuiltRoom(rooms: AddressedRoom[]): Promise<Built | unde
         .map(address => ({ ...address, room: `${room.universe}/${room.world}/${room.slug}` })));
     let found: Built | undefined;
     for (let from = 0; from < addresses.length; from += 8) {
-      // Each batch has its own time limit: a universe with many rooms takes longer, and is not refused for it.
-      const deadline = Date.now() + 10_000;
+      // Each batch has its own time limit too, so one slow batch does not use up the whole time.
+      if (Date.now() >= end) throw new DOMException('Checking the rooms took too long', 'TimeoutError');
+      const deadline = Math.min(Date.now() + 10_000, end);
       const built = await Promise.all(addresses.slice(from, from + 8).map(address =>
         builtAt(storage, token, address, deadline).catch(error => {
           unread ??= address.room;
@@ -202,7 +205,8 @@ export async function hasBuiltRoom(rooms: AddressedRoom[]): Promise<Built | unde
     return found;
   } catch (error) {
     console.warn('Could not check what is built under this address:', unread, error);
-    throw new RoomAddressError(503, unread
+    // Out of time, the room being read is not the one at fault.
+    throw new RoomAddressError(503, unread && Date.now() < end
       ? `Could not check the room at ${unread}. Please try again.`
       : 'Could not check this room address. Please try again.');
   }

@@ -102,6 +102,22 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
     expect((await (await save(place, { slug: 'new' })).json()).error).toContain('already have areas or objects');
   });
 
+  it('stops checking after 45 seconds in all, though each batch is in time', async () => {
+    (prisma.room.findMany as jest.Mock).mockResolvedValue(
+      Array.from({ length: 100 }, (_, i) => ({ slug: `room-${i}`, wamUrl: null, world: { slug: 'w' } })));
+    let now = Date.now();
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+    jest.mocked(fetch).mockImplementation(async () => {
+      now += 1_000;
+      return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+    });
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: 'Could not check this room address. Please try again.' });
+    expect(prisma[place].update).not.toHaveBeenCalled();
+    expect(jest.mocked(fetch).mock.calls.length).toBeLessThan(60);
+  });
+
   it('stays for an object placed seconds ago, before the file is saved', async () => {
     const stored = file([]);
     jest.mocked(fetch).mockImplementation(async (input) => {
