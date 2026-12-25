@@ -98,3 +98,29 @@ describe('shared and reserved IPv4 ranges (100.64.0.0/10, 0.0.0.0/8, 192.0.0.0/2
     },
   );
 });
+
+describe('IPv6 and IPv4 forms that are not public addresses', () => {
+  const blocked = [
+    '::', '::1', '::7f00:1', '::127.0.0.1', '::ffff:0:7f00:1', '64:ff9b::7f00:1', '64:ff9b::a9fe:a9fe', '64:ff9b::10.0.0.1', '64:ff9b:1::1',
+    '2002:7f00:1::', '2002:a00:1::1', '100::1', 'fec0::1', 'ff02::1',
+  ];
+  const allowed = ['2606:4700::6810:84e5', '2001:4860:4860::8888', '64:ff9b::5db8:d822', '2002:5db8:d822::1'];
+
+  it.each(blocked)('refuses %s in a URL and as what a name resolves to', async (ip) => {
+    expect(isAllowedServerUrl(`https://[${ip}]/`)).toBe(false);
+    mockLookup.mockResolvedValue([{ address: ip, family: 6 }]);
+    expect((await isAllowedServerIp('https://inside.example.com/mcp')).allowed).toBe(false);
+  });
+
+  it.each(allowed)('still allows the public address %s', async (ip) => {
+    expect(isAllowedServerUrl(`https://[${ip}]/`)).toBe(true);
+    mockLookup.mockResolvedValue([{ address: ip, family: 6 }]);
+    expect((await isAllowedServerIp('https://public.example.com/mcp')).allowed).toBe(true);
+  });
+
+  it.each(['255.255.255.255', '224.0.0.1', '240.0.0.1'])('refuses %s', async (ip) => {
+    expect(isAllowedServerUrl(`https://${ip}/`)).toBe(false);
+    mockLookup.mockResolvedValue([{ address: ip, family: 4 }]);
+    expect((await isAllowedServerIp('https://all.example.com/mcp')).allowed).toBe(false);
+  });
+});

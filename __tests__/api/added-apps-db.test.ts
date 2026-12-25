@@ -503,7 +503,10 @@ run('Apps added from Orbit, in a real database', () => {
   test('super admins are told when an added App stops accepting the codes typed for it', async () => {
     const authConfig = encryptApiKey(JSON.stringify({ clientId: `client-${tag}`, clientSecret: 's', authorizeUrl: `https://${HOST}/a`, tokenUrl: `https://${HOST}/t`, byHand: true }));
     await prisma.appCatalogEntry.create({ data: { key: `ours-signs-${tag}`, name: `Signs ${tag}`, blurb: 'Signs in', serverUrl: ADDRESS, authType: 'oauth', authConfig, access: 'signin' } });
-    await tellCodesEnded(`client-${tag}`);
+    // Only the same codes at the same token address count: a Client ID alone is public
+    await tellCodesEnded({ clientId: `client-${tag}`, clientSecret: 'guess', tokenUrl: `https://${HOST}/t` });
+    expect(await prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } })).toBe(0);
+    await tellCodesEnded({ clientId: `client-${tag}`, clientSecret: 's', tokenUrl: `https://${HOST}/t` });
     const notice = await prisma.userNotice.findFirstOrThrow({ where: { userId: boss, kind: 'app-codes-ended' } });
     expect(notice.href).toBe('/admin/ai-providers/apps');
     await prisma.userNotice.deleteMany({ where: { userId: boss } });

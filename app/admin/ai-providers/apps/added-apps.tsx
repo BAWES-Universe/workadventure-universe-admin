@@ -77,7 +77,11 @@ function micros(typed: string): number | null {
 
 const asTyped = (value: number) => (value === 0 ? '0' : (value / 1_000_000).toFixed(6).replace(/0+$/, '').replace(/\.(\d)$/, '.$10').replace(/\.$/, ''));
 
-type Checked = { state: 'idle' } | { state: 'checking' } | { state: 'reached'; actions: CheckedAction[]; signIn: boolean; needsKey: boolean } | { state: 'refused'; message: string };
+type Checked =
+  | { state: 'idle' }
+  | { state: 'checking' }
+  | { state: 'reached'; actions: CheckedAction[]; signIn: boolean; needsKey: boolean; tokenHost?: string; tokenElsewhere?: boolean }
+  | { state: 'refused'; message: string };
 
 type Found = Extract<FindLinkResult, { status: 'found' }>;
 type Link =
@@ -157,8 +161,8 @@ function useCheck(address: string, access: AddedAccess, key: string, id: string 
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ serverUrl, access, ...(access === 'universe' && key.trim() ? { key: key.trim() } : {}), ...(id ? { id } : {}) }),
         });
-        const body = (await response.json().catch(() => null)) as { error?: string; actions?: CheckedAction[]; signIn?: boolean; needsKey?: boolean } | null;
-        if (response.ok && body?.actions) next = { state: 'reached', actions: body.actions, signIn: !!body.signIn, needsKey: !!body.needsKey };
+        const body = (await response.json().catch(() => null)) as { error?: string; actions?: CheckedAction[]; signIn?: boolean; needsKey?: boolean; tokenHost?: string; tokenElsewhere?: boolean } | null;
+        if (response.ok && body?.actions) next = { state: 'reached', actions: body.actions, signIn: !!body.signIn, needsKey: !!body.needsKey, tokenHost: body.tokenHost, tokenElsewhere: !!body.tokenElsewhere };
         else if (body?.error) next = { state: 'refused', message: body.error };
       } catch {
         // Said as a check that failed
@@ -227,7 +231,9 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
   const newKey = !!key.trim();
   // Editing without touching the address or the key asks nothing of the App: its words and prices can be changed while it is down
   const [recheck, setRecheck] = useState(false);
-  const skip = !!app && !moved && !newKey && !recheck;
+  // New sign-in codes go to the address's token host, so it is looked at again before they are saved
+  const newClient = access === 'signin' && !!clientId.trim();
+  const skip = !!app && !moved && !newKey && !newClient && !recheck;
   // A typed key goes to an address only when the admin taps for it: never by itself while either is still being changed
   const [sending, setSending] = useState<{ address: string; key: string } | null>(null);
   const typedKey = access === 'universe' ? key.trim() : '';
@@ -274,6 +280,9 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
   const reached = skip || checked.state === 'reached';
   const ready = !!name.trim() && !!blurb.trim() && !!address && reached && !badPrice && (access !== 'universe' || actions.length > 0);
 
+  const finishes = access === 'signin' && checked.state === 'reached' ? checked : null;
+  const tokenHost = finishes?.tokenHost;
+
   const send = async (path: string, init: RequestInit): Promise<boolean> => {
     const { authenticatedFetch } = await import('@/lib/client-auth');
     const response = await authenticatedFetch(path, init);
@@ -295,6 +304,7 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
         serverUrl: address,
         ...(access === 'universe' ? { ...(newKey ? { key: key.trim() } : {}), prices: set } : {}),
         ...(access === 'signin' && clientId.trim() ? { clientId: clientId.trim(), clientSecret: clientSecret.trim() || undefined } : {}),
+        ...(tokenHost ? { tokenHost } : {}),
       };
       const done = await send(app ? `/api/admin/added-apps/${app.id}` : '/api/admin/added-apps', {
         method: app ? 'PATCH' : 'POST',
@@ -437,6 +447,11 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
 
       {access === 'signin' && (
         <div className="grid gap-3">
+          {tokenHost && finishes?.tokenElsewhere && (
+            <p className="text-sm text-amber-400 [overflow-wrap:anywhere]" data-testid="apps-added-elsewhere">
+              {words.elsewhere(tokenHost)}
+            </p>
+          )}
           <button type="button" className="flex min-h-11 items-center gap-2 text-start text-sm" aria-expanded={advanced} onClick={() => setAdvanced((now) => !now)}>
             <ChevronDown size={16} aria-hidden="true" className={advanced ? '' : '-rotate-90 rtl:rotate-90'} />
             <span className="font-semibold">{words.advanced}</span>
@@ -444,6 +459,7 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
           </button>
           {advanced && (
             <>
+              {tokenHost && !finishes?.tokenElsewhere && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{words.finishes(tokenHost)}</p>}
               {field('apps-added-client-id', words.clientId, clientId, setClientId)}
               {field('apps-added-client-secret', words.clientSecret, clientSecret, setClientSecret, { type: 'password' })}
             </>

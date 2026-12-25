@@ -21,34 +21,46 @@ interface ByHand {
   ownPage: boolean;
 }
 
+/** The client a sign-in or a renewal was made with. */
+export interface UsedClient {
+  clientId?: string | null;
+  clientSecret?: string | null;
+  tokenUrl?: string | null;
+}
+
 /** What was kept about a client a super admin typed in, or null for one Orbit registered itself (or none). */
-function byHand(authConfig: string | null): { clientId: string; developerUrl: string | null } | null {
+function byHand(authConfig: string | null): (UsedClient & { clientId: string; developerUrl: string | null }) | null {
   if (!authConfig) return null;
   try {
-    const config = parseOAuthConfig(decryptApiKey(authConfig)) as { clientId?: string; byHand?: boolean; developerUrl?: string | null } | null;
-    return config?.byHand && config.clientId ? { clientId: config.clientId, developerUrl: config.developerUrl ?? null } : null;
+    const config = parseOAuthConfig(decryptApiKey(authConfig)) as (UsedClient & { byHand?: boolean; developerUrl?: string | null }) | null;
+    return config?.byHand && config.clientId
+      ? { clientId: config.clientId, clientSecret: config.clientSecret, tokenUrl: config.tokenUrl, developerUrl: config.developerUrl ?? null }
+      : null;
   } catch {
     return null;
   }
 }
 
-async function appOfClient(clientId: string): Promise<ByHand | null> {
+/** The App whose kept codes these are: Client ID, secret and token address together. */
+async function appOfClient(used: UsedClient): Promise<ByHand | null> {
   const entries = await prisma.appCatalogEntry.findMany({
     where: { enabled: true, authConfig: { not: null }, OR: [{ ownSignIn: true }, { access: 'signin' }] },
     select: { key: true, name: true, authConfig: true, ownSignIn: true },
   });
   for (const entry of entries) {
     const kept = byHand(entry.authConfig);
-    if (entry.key && kept?.clientId === clientId) return { key: entry.key, name: entry.name, developerUrl: kept.developerUrl, ownPage: entry.ownSignIn };
+    if (entry.key && kept && kept.clientId === used.clientId && kept.tokenUrl === used.tokenUrl && (kept.clientSecret ?? '') === (used.clientSecret ?? '')) {
+      return { key: entry.key, name: entry.name, developerUrl: kept.developerUrl, ownPage: entry.ownSignIn };
+    }
   }
   return null;
 }
 
 /** Called when a sign-in or a renewal was answered `invalid_client`. Never throws: telling is beside the sign-in, not part of it. */
-export async function tellCodesEnded(clientId: string | null | undefined): Promise<void> {
-  if (!clientId) return;
+export async function tellCodesEnded(used: UsedClient): Promise<void> {
+  if (!used.clientId) return;
   try {
-    const app = await appOfClient(clientId);
+    const app = await appOfClient(used);
     if (!app) return;
     const emails = superAdminEmails();
     if (emails.length === 0) return;

@@ -83,6 +83,22 @@ it('uses a full MCP link as given, and picks the way from what it asks for', asy
   expect(sent('/api/admin/added-apps/check').at(-1)).toEqual({ serverUrl: 'https://mcp.songs.example/mcp', access: 'own_key' });
 });
 
+it('says when sign-ins finish at another site, and saves only for the host it showed', async () => {
+  found = { ...website, auth: 'signIn', foundBy: 'given' };
+  fetchMock.mockImplementation((path: string) =>
+    path.endsWith('/find-link') ? ok(found) : ok({ status: 'reached', actions: [], signIn: true, needsKey: false, tokenHost: 'codes.other.example', tokenElsewhere: true }),
+  );
+  type('apps-added-address', 'https://mcp.songs.example/mcp');
+  await settle();
+  await settle();
+  expect(screen.getByTestId('apps-added-elsewhere').textContent).toContain('codes.other.example');
+  type('apps-added-blurb', 'Songs');
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('apps-added-save'));
+  });
+  expect(sent('/api/admin/added-apps').at(-1)).toMatchObject({ tokenHost: 'codes.other.example' });
+});
+
 it('says when a website has no link, and checks nothing', async () => {
   found = { status: 'not_found', website: 'bakery.example' };
   type('apps-added-address', 'bakery.example');

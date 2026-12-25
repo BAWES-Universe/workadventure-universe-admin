@@ -49,6 +49,8 @@ export interface SaveOwnSignIn {
   serverUrl?: string;
   clientId?: string;
   clientSecret?: string;
+  /** Where the super admin was shown that sign-ins finish: nothing is saved when the address now says another host. */
+  tokenHost?: string;
   /** The super admin was told the address is not secure and chose to use it. */
   acceptInsecure?: boolean;
 }
@@ -78,7 +80,7 @@ export type PreparedSignIn =
  * The sign-in setup of an App at an address: found at the address, with the client typed in or one registered there. Used for an App's own
  * sign-in and for an App a super admin adds (lib/added-apps). The answer holds the client's secret: it is encrypted before it is kept.
  */
-export async function prepareSignIn(name: string, serverUrl: string, input: { clientId: string; clientSecret: string; acceptInsecure: boolean }): Promise<PreparedSignIn> {
+export async function prepareSignIn(name: string, serverUrl: string, input: { clientId: string; clientSecret: string; acceptInsecure: boolean; tokenHost?: string }): Promise<PreparedSignIn> {
   const refused = (message: string): PreparedSignIn => ({ status: 'refused', message });
   let found;
   try {
@@ -87,6 +89,8 @@ export async function prepareSignIn(name: string, serverUrl: string, input: { cl
     found = null;
   }
   if (!found) return refused(`We couldn’t find a sign-in at this address. Check it in ${name}’s help pages.`);
+  // Where sign-ins finish is where the codes go: nothing is kept when it moved since the super admin was shown it
+  if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return refused(`The sign-in at this address changed since it was checked. Check it again.`);
   if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
 
   let client: { clientId: string; clientSecret: string | null } | null = input.clientId ? { clientId: input.clientId, clientSecret: input.clientSecret || null } : null;
@@ -103,6 +107,7 @@ export async function prepareSignIn(name: string, serverUrl: string, input: { cl
     ...(client.clientSecret ? { clientSecret: client.clientSecret } : {}),
     authorizeUrl: found.authorizeUrl,
     tokenUrl: found.tokenUrl,
+    ...(found.issuer ? { issuer: found.issuer } : {}),
     scopes: scopes.join(' '),
     scopesSupported: found.scopesSupported,
     ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
@@ -148,7 +153,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     return saved();
   }
 
-  const prepared = await prepareSignIn(app.name, serverUrl, { clientId, clientSecret, acceptInsecure: !!input.acceptInsecure });
+  const prepared = await prepareSignIn(app.name, serverUrl, { clientId, clientSecret, acceptInsecure: !!input.acceptInsecure, tokenHost: input.tokenHost });
   if (prepared.status === 'insecure') return { status: 'insecure' };
   if (prepared.status === 'refused') return refused(prepared.message);
   if (prepared.status === 'register') return { status: 'register', developerUrl: prepared.developerUrl, message: `${app.name} wants Universe to register first.` };

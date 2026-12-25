@@ -1,0 +1,70 @@
+import { findSignIn, type DiscoveryFetch } from '@/lib/mcp/oauth-discovery';
+import { sameSite } from '@/lib/mcp/sites';
+
+/** The issuer an address names for its sign-in, and the page it names for developers. */
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+const at = (said: Record<string, unknown>): DiscoveryFetch => async (url) => {
+  if (url === 'https://mcp.acme.com/.well-known/oauth-authorization-server') {
+    return json({ authorization_endpoint: 'https://acme.com/authorize', token_endpoint: 'https://acme.com/token', ...said });
+  }
+  return new Response('', { status: 401 });
+};
+const find = (said: Record<string, unknown>) => findSignIn('https://mcp.acme.com/mcp', at(said));
+
+describe('the name a sign-in gives itself', () => {
+  it.each([
+    ['its own site', 'https://acme.com'],
+    ['the site the code is sent to', 'https://id.acme.com/tenant'],
+  ])('is kept when it is of %s', async (_what, issuer) => {
+    expect((await find({ issuer }))?.issuer).toBe(issuer);
+  });
+
+  it('is kept when it is of the site the code is sent to, wherever it was published', async () => {
+    expect((await find({ issuer: 'https://acme.auth0.com', token_endpoint: 'https://acme.auth0.com/token' }))?.issuer).toBe('https://acme.auth0.com');
+  });
+
+  it('of a third site: the sign-in is not used', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await find({ issuer: 'https://accounts.third.example' })).toBeNull();
+  });
+
+  it('missing: nothing is kept', async () => {
+    expect((await find({}))?.issuer).toBeNull();
+  });
+});
+
+describe('the page for developers a sign-in names', () => {
+  const page = async (service_documentation: unknown) => (await find({ service_documentation }))?.documentationUrl;
+
+  it('is kept in the standard written form of an address', async () => {
+    const said = await page('https://acme.com/developer docs\n/new app');
+    expect(said).toBe('https://acme.com/developer%20docs/new%20app');
+  });
+
+  it.each([
+    ['one that is far too long', `https://acme.com/${'a'.repeat(400)}`],
+    ['one that is not https', 'http://acme.com/docs'],
+    ['one with a name and password in it', 'https://admin:pw@acme.com/docs'],
+    ['an internal one', 'https://10.0.0.1/docs'],
+    ['something that is not an address', 'read our docs'],
+    ['something that is not text', 7],
+  ])('is dropped when it is %s', async (_what, value) => {
+    expect(await page(value)).toBeNull();
+  });
+});
+
+describe('the same site', () => {
+  it.each([
+    ['https://auth.acme.com/a', 'https://acme.com', true],
+    ['https://acme.co.uk', 'https://other.co.uk', false],
+    ['https://one.workers.dev', 'https://two.workers.dev', false],
+    ['https://one.vercel.app', 'https://two.vercel.app', false],
+    ['http://93.184.216.34:8080/x', 'http://93.184.216.34/y', true],
+    ['https://93.184.216.34', 'https://93.184.216.35', false],
+    ['nonsense', 'nonsense', false],
+  ])('%s and %s: %s', (a, b, same) => {
+    expect(sameSite(a, b)).toBe(same);
+  });
+});

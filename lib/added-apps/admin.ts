@@ -7,6 +7,7 @@ import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { findSignIn } from '@/lib/mcp/oauth-discovery';
 import { forgetCodesEnded } from '@/lib/app-codes-ended';
+import { sameSite } from '@/lib/mcp/sites';
 import { prepareSignIn, type PreparedSignIn } from '@/lib/app-own-sign-in';
 import { disconnect } from '@/lib/app-connections';
 import { removeCatalogEntry } from '@/lib/app-catalog';
@@ -44,6 +45,8 @@ export const addSchema = z
     prices: prices.optional(),
     clientId: z.string().trim().max(500).optional(),
     clientSecret: z.string().trim().max(2_000).optional(),
+    /** Where the super admin was shown that sign-ins finish: nothing is saved when the address now says another host. */
+    tokenHost: z.string().max(260).optional(),
   })
   .strict();
 
@@ -58,6 +61,7 @@ export const changeSchema = z
     prices: prices.optional(),
     clientId: z.string().trim().max(500).optional(),
     clientSecret: z.string().trim().max(2_000).optional(),
+    tokenHost: z.string().max(260).optional(),
     /** Read what the App can do again (it gained or changed an action). */
     recheck: z.boolean().optional(),
   })
@@ -70,7 +74,8 @@ export interface CheckedAction {
 }
 
 export type CheckOutcome =
-  | { status: 'reached'; actions: CheckedAction[]; signIn: boolean; needsKey: boolean }
+  /** `tokenHost` gets each sign-in's code and the client secret; `tokenElsewhere` when that is another site than the sign-in page. */
+  | { status: 'reached'; actions: CheckedAction[]; signIn: boolean; needsKey: boolean; tokenHost?: string; tokenElsewhere?: boolean }
   | { status: 'refused'; message: string };
 
 export interface AddedAppView {
@@ -179,7 +184,8 @@ export async function checkApp(input: z.infer<typeof checkSchema>): Promise<Chec
     } catch {
       found = null;
     }
-    return found ? { status: 'reached', actions: [], signIn: true, needsKey: false } : refused('We couldn’t find a sign-in at this address.');
+    if (!found) return refused('We couldn’t find a sign-in at this address.');
+    return { status: 'reached', actions: [], signIn: true, needsKey: false, tokenHost: new URL(found.tokenUrl).host, tokenElsewhere: !sameSite(found.authorizeUrl, found.tokenUrl) };
   }
   // Editing an App: the key it already has stands when none is typed, but only for the address it was saved with
   let secret = input.access === 'universe' ? input.key?.trim() || null : null;
@@ -238,7 +244,7 @@ export async function addApp(input: z.infer<typeof addSchema>): Promise<SaveOutc
     authType: 'bearer',
   };
   if (input.access === 'signin') {
-    const prepared = await prepareSignIn(input.name, input.serverUrl, { clientId: input.clientId ?? '', clientSecret: input.clientSecret ?? '', acceptInsecure: false });
+    const prepared = await prepareSignIn(input.name, input.serverUrl, { clientId: input.clientId ?? '', clientSecret: input.clientSecret ?? '', acceptInsecure: false, tokenHost: input.tokenHost });
     if (prepared.status !== 'ok') return refused(whyNot(prepared, input.name, 'added'));
     data.authType = 'oauth';
     data.authConfig = encryptApiKey(prepared.authConfig);
@@ -281,7 +287,7 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
   }
 
   if (entry.access === 'signin' && (moved || input.clientId)) {
-    const prepared = await prepareSignIn(input.name ?? entry.name, serverUrl, { clientId: input.clientId ?? '', clientSecret: input.clientSecret ?? '', acceptInsecure: false });
+    const prepared = await prepareSignIn(input.name ?? entry.name, serverUrl, { clientId: input.clientId ?? '', clientSecret: input.clientSecret ?? '', acceptInsecure: false, tokenHost: input.tokenHost });
     if (prepared.status !== 'ok') return refused(whyNot(prepared, input.name ?? entry.name, 'used'));
     data.authConfig = encryptApiKey(prepared.authConfig);
   }

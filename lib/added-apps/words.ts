@@ -15,6 +15,8 @@ export const addedWords = {
   useLink: 'Use this link',
   useTyped: 'Use the address as typed',
   checkKey: (host: string) => `Check the key with ${host}`,
+  finishes: (host: string) => `Sign-ins finish at ${host}.`,
+  elsewhere: (host: string) => `The sign-in page is on one site and each sign-in finishes at another: ${host}. Use it only if you trust that.`,
   notFound: 'No MCP link on this website',
   notFoundLine: 'The App may not have one yet, or only shows it after you sign in there. Paste the MCP link if you have it.',
   notPublic: 'That isn’t a public web address. Check it and try again.',
