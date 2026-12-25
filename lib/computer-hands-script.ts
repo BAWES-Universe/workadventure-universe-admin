@@ -19,7 +19,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { HELD_CLICK, HELD_EXIT, SECRET_EXIT, SECRET_FIELD } from '@/lib/computer-hands-guard';
+import { HELD_EXIT, PROBE_CLICK, SECRET_EXIT, SECRET_FIELD } from '@/lib/computer-hands-guard';
 
 /** A step id: the caller's own, safe as a folder name and in a command. */
 export const STEP_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -528,7 +528,7 @@ export function parseReport(stdout: string): Report | null {
 
 /**
  * Drives the browser that is on the computer's screen, over its DevTools port (loopback, the computer's own). One action, one answer.
- * Arguments: base64 of `{ action, url?, selector?, text?, phone?, approved? }`.
+ * Arguments: base64 of `{ action, url?, selector?, text?, phone?, does?, approved? }`.
  */
 export const BROWSER_SCRIPT = `import { createHash } from "node:crypto";
 const args = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"));
@@ -559,18 +559,20 @@ try {
   if (args.action === "open") { await send("Page.navigate", { url: args.url }); await settle(); console.log(await read()); }
   else if (args.action === "text") console.log(await read());
   else if (args.action === "click") {
-    const held = await evaluate("(" + ${JSON.stringify(HELD_CLICK)} + ")(" + element + ")");
+    const probe = "(" + ${JSON.stringify(PROBE_CLICK)} + ")";
+    const found = await evaluate(probe + "(" + JSON.stringify("look") + ", " + JSON.stringify(args.selector ?? "") + ", " + JSON.stringify(args.does ?? "") + ")");
+    if (!found) throw new Error("nothing on the page to click matches " + args.selector);
+    const { at, held } = found;
     if (held) {
-      // Not clicked without the mark of exactly this: the person is asked first
+      // Not pressed without the mark of exactly this: the person is asked first
       const mark = createHash("sha256").update(JSON.stringify(held.holds)).digest("hex");
       if (args.approved !== mark) {
-        process.stdout.write(JSON.stringify({ ask: held.kind, what: held.what, where: held.where, mark }));
+        process.stdout.write(JSON.stringify({ ask: held.kind, what: held.what, where: held.where, total: held.total, filled: held.filled, mark }));
         process.exit(${HELD_EXIT});
       }
     }
-    const at = await evaluate("(() => { const el = " + element + "; if (!el) return null; el.scrollIntoView({ block: 'center', inline: 'center' }); const r = el.getBoundingClientRect(); return r.width && r.height ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()");
-    if (!at) throw new Error("nothing on the page to click matches " + args.selector);
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
+    if (!(await evaluate(probe + "(" + JSON.stringify("still") + ")"))) throw new Error("the page moved before the click: look at it again");
     await send("Input.dispatchMouseEvent", { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount: 1 });
     await settle(); console.log(await read());
@@ -582,7 +584,9 @@ try {
     // Typed as a keyboard does it, so a page that keeps its own copy of the field (React and the like) sees it
     const found = await evaluate("(() => { const el = " + element + "; if (!el) return false; el.scrollIntoView({ block: 'center' }); el.focus(); if (el.select) el.select(); else if (el.isContentEditable) getSelection().selectAllChildren(el); else return false; return true; })()");
     if (!found) throw new Error("no field on the page matches " + args.selector);
-    if (args.text) await send("Input.insertText", { text: args.text });
+    // A line break in a one-line field would send its form
+    const oneLine = await evaluate(element + ".tagName === 'INPUT'");
+    if (args.text) await send("Input.insertText", { text: oneLine ? args.text.replace(/[\\r\\n]+/g, " ") : args.text });
     else for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
     await new Promise((r) => setTimeout(r, 300));
     const holds = await evaluate("(() => { const el = " + element + "; if (!el) return null; const v = el.value ?? el.innerText ?? ''; return el.type === 'password' ? v.length + ' characters' : JSON.stringify(v.slice(0, 2000)); })()");

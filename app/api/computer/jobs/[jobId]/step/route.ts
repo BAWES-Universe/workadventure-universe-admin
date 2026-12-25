@@ -34,8 +34,8 @@ const action = z.union([
   z.object({ kind: z.literal('get'), path, offset: z.number().int().min(0).optional(), length: z.number().int().positive().max(GET_MOST_BYTES).optional() }).strict(),
   z.object({ kind: z.literal('browser'), action: z.literal('open'), url: z.string().max(2_000).regex(/^(https?|file):\/\//) }).strict(),
   z.object({ kind: z.literal('browser'), action: z.literal('text') }).strict(),
-  // `approved`: the mark of the held click the person said yes to
-  z.object({ kind: z.literal('browser'), action: z.literal('click'), selector, approved: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict(),
+  // `does`: what the model says the click does. `approved`: the mark of the held click the person said yes to
+  z.object({ kind: z.literal('browser'), action: z.literal('click'), selector, does: z.enum(['nothing', 'pays', 'sends', 'deletes', 'submits']).optional(), approved: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict(),
   z.object({ kind: z.literal('browser'), action: z.literal('type'), selector, text: z.string().max(10_000) }).strict(),
   z.object({ kind: z.literal('browser'), action: z.literal('look'), phone: z.boolean().optional() }).strict(),
 ]);

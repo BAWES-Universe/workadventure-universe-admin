@@ -1,33 +1,129 @@
 /**
- * Paying, sending a form and typing a secret always ask. The browser script runs these two on the page, before it touches anything,
- * so no instruction on a page or from a model gets a click through: a held click goes only with the mark of exactly what the person
- * said yes to, and the mark changes with the page, the button or what the form holds.
+ * Paying, sending, deleting and typing a secret always ask. The browser script runs these on the page before it presses anything.
+ * The press goes to a point on the screen, so what is judged is what lies at that point (through open components and frames of the
+ * same site), and it is pressed only if it is still there. A held click goes only with the mark of exactly what the person said yes
+ * to: the page, the button, the prices and what is filled in.
+ *
+ * This guards the browser steps. A command run on the computer can reach the browser by itself; see the job's notes.
  */
 
-/** `(element) => null | { kind: 'pay' | 'send' | 'submit', what, where, holds }`: what a click on the element would do, when it needs a yes. */
-export const HELD_CLICK = `(found) => {
-  if (!found) return null;
-  const el = found.closest("button, input, a, summary, [role=button]") || found;
-  const form = el.form || el.closest("form");
-  const type = (el.getAttribute("type") || (el.tagName === "BUTTON" ? "submit" : "")).toLowerCase();
-  const search = !!form && (form.getAttribute("method") || "get").toLowerCase() === "get" && (form.getAttribute("role") === "search" || !!form.querySelector("input[type=search]"));
-  const submits = !!form && (type === "submit" || type === "image") && !search;
-  const what = String(el.innerText || el.textContent || el.value || el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("alt") || "").replace(/\\s+/g, " ").trim().slice(0, 200);
-  const short = what.length <= 40;
-  const pays = short && /\\b(pay|buy|purchase|check ?out|place (the |your |my )?order|order now|subscribe|donate|book now)\\b|ادفع|شراء|اشتر|اطلب الآن|احجز|اشترك|تبرع/i.test(what);
-  const sends = short && /\\b(send|post|publish|submit|confirm|delete|sign up|register|apply)\\b|أرسل|إرسال|انشر|نشر|تأكيد|أكد|احذف|حذف|سجل|قدم الطلب/i.test(what);
-  if (!pays && !sends && !submits) return null;
-  const holds = form ? Array.from(form.elements).map((f) => [f.name || f.id || "", f.type || "", f.type === "password" ? String(f.value || "").length : String(f.value || ""), !!f.checked]) : [];
-  const shown = String((form || el.parentElement || el).innerText || (form || el.parentElement || el).textContent || "").replace(/\\s+/g, " ").slice(0, 4000);
-  return { kind: pays ? "pay" : sends ? "send" : "submit", what: what || "a button", where: location.origin + location.pathname, holds: [location.href, what, shown, holds] };
-}`;
+/** Words of the field that only the person types. */
+const SECRET_WORDS = String.raw`\bcc-|one-time-code|passw|passcode|card.?(number|num|cvc|cvv|expiry)|cc.?(num|number|cvc|cvv|exp)|\bcv[cvn]2?\b|\biban\b|(^|[^a-z])(pin|otp|ssn)([^a-z]|$)|security.?code|social.?security|كلمة (المرور|السر)|الرقم السري|رمز (التحقق|الأمان)`;
 
-/** `(element) => boolean`: the field takes a password or a payment card, which only the person types. */
+/** `(element) => boolean`: the field takes a password, a code or a payment card. */
 export const SECRET_FIELD = `(el) => {
   if (!el) return false;
   if ((el.getAttribute("type") || "").toLowerCase() === "password") return true;
-  const hint = [el.getAttribute("autocomplete"), el.getAttribute("name"), el.getAttribute("id")].join(" ");
-  return /\\bcc-|one-time-code|current-password|new-password|card.?(number|num|cvc|cvv|expiry)|\\bcv[cv]2?\\b|\\biban\\b/i.test(hint);
+  const labels = Array.from(el.labels || []).map((l) => l.textContent || "");
+  const hints = [el.getAttribute("autocomplete"), el.getAttribute("name"), el.getAttribute("id"), el.getAttribute("aria-label"), el.getAttribute("placeholder")].concat(labels);
+  const secret = new RegExp(${JSON.stringify(SECRET_WORDS)}, "i");
+  return hints.some((hint) => !!hint && secret.test(String(hint).replace(/_/g, " ").trim()));
+}`;
+
+const PAY_WORDS = String.raw`(?<![a-z])(pay|buy|purchase|check[- ]?out|place (the |your |my )?order|complete (the |your |my )?(order|purchase|booking|payment)|order now|subscribe|donate|book now|transfer|withdraw|top ?up|upgrade|bezahlen|kaufen|bestellen|payer|acheter|commander|pagar|comprar|paga|acquista|afrekenen|betalen)(?![a-z])|оплатить|купить|支付|付款|购买|下单|ادفع|شراء|اشتر|اطلب|احجز|اشترك|تبرع|تحويل|حوّل`;
+const SEND_WORDS = String.raw`(?<![a-z])(send|post|publish|submit|confirm|delete|erase|reply|sign ?up|register|unsubscribe|deactivate|remove (the |my |this )?(account|card|member|user|page|project|post|all)|(close|cancel) (the |my )?(account|subscription|order|booking)|senden|löschen|envoyer|supprimer|enviar|eliminar)(?![a-z])|отправить|удалить|发送|删除|提交|أرسل|إرسال|انشر|نشر|تأكيد|أكد|احذف|حذف|سجل|قدم الطلب|إلغاء (الاشتراك|الحساب|الطلب)`;
+const MONEY = String.raw`(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)\s?\d[\d.,]*|\d[\d.,]*\s?(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)`;
+/** What counts down on a page and says nothing of what is agreed to. */
+const TICKING = String.raw`\b\d{1,2}(:\d{2}){1,3}(?!\d)|\b\d+\s*(seconds?|secs?|minutes?|mins?)(?![a-z])|\b\d{10,}(?!\d)`;
+
+/**
+ * `(element, declared) => null | { kind: 'pay' | 'send' | 'submit', what, where, total, filled, holds }`: what pressing this element
+ * would do, when it needs a yes. `declared` is what the model says the click does: it can add a question, never remove one.
+ */
+export const JUDGE_CLICK = `(found, declared) => {
+  if (!found) return null;
+  const secret = ${SECRET_FIELD};
+  const up = (node) => node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+  let el = found;
+  while (el && !el.matches("button, input, a, summary, label, [role=button]")) el = up(el);
+  el = el || found;
+  if (el.tagName === "LABEL" && el.control) el = el.control;
+  const doc = el.ownerDocument;
+  const tidy = (text) => String(text || "").replace(/\\s+/g, " ").trim();
+  const names = (node) => [node.innerText, node.textContent, /^(button|submit|reset|image)$/i.test(node.type || "") ? node.value : "", node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("alt")]
+    .concat(Array.from(node.querySelectorAll("img[alt], [aria-label]")).map((n) => n.getAttribute("alt") || n.getAttribute("aria-label")))
+    .concat(String(node.getAttribute("aria-labelledby") || "").split(/\\s+/).map((id) => (id && doc.getElementById(id) ? doc.getElementById(id).textContent : "")))
+    .concat(Array.from(node.labels || []).map((l) => l.textContent));
+  const said = Array.from(new Set(names(el).concat(found === el ? [] : names(found)).map(tidy).filter(Boolean)));
+  const words = said.join(" · ");
+  const form = el.form || el.closest("form");
+  const type = (el.getAttribute("type") || (el.tagName === "BUTTON" ? "submit" : "")).toLowerCase();
+  const fields = form ? Array.from(form.elements) : [];
+  const get = !!form && (form.getAttribute("method") || "get").toLowerCase() === "get";
+  const harmless = get && !fields.some(secret) && (form.hasAttribute("action") || form.getAttribute("role") === "search" || !!form.querySelector("input[type=search]"));
+  const submits = !!form && (type === "submit" || type === "image") && !harmless;
+  const href = el.tagName === "A" ? (el.getAttribute("href") || "").trim() : "";
+  // A plain link only opens a page
+  const link = !!href && !href.startsWith("#") && !/^javascript:/i.test(href) && !el.hasAttribute("onclick") && el.getAttribute("role") !== "button";
+  const pressable = el.matches("button, [role=button], input[type=submit], input[type=button], input[type=image]");
+  const cards = Array.from(doc.querySelectorAll("input")).some((i) => /(^|\\s)cc-/.test(i.getAttribute("autocomplete") || "") || /card.?num|cc.?num|cvc|cvv/i.test((i.name || "") + " " + (i.id || "")))
+    || Array.from(doc.querySelectorAll("iframe")).some((f) => /stripe|paypal|braintree|adyen|checkout|payment|moyasar|myfatoorah|tap\\.company/i.test(f.getAttribute("src") || "") || /payment/.test(f.getAttribute("allow") || ""));
+  const pays = declared === "pays" || (!link && (new RegExp(${JSON.stringify(PAY_WORDS)}, "i").test(words) || (cards && pressable)));
+  const sends = declared === "sends" || declared === "deletes" || (!link && new RegExp(${JSON.stringify(SEND_WORDS)}, "i").test(words));
+  const kind = pays ? "pay" : sends ? "send" : submits || declared === "submits" ? "submit" : null;
+  if (!kind) return null;
+  const view = doc.defaultView;
+  const own = (address) => { try { const u = new URL(address, doc.baseURI); return u.protocol === "file:" || /^(localhost|127\\.0\\.0\\.1|\\[::1\\])$/.test(u.hostname); } catch (e) { return false; } };
+  // A page the Brick made, sending to itself: it has to be able to try its own buttons. Never a payment
+  if (kind !== "pay" && form && own(view.location.href) && own(form.getAttribute("action") || view.location.href)) return null;
+  const scope = form || el.closest("dialog, [role=dialog], section, article, main") || doc.body || el;
+  const shown = tidy(scope.innerText || scope.textContent);
+  const total = Array.from(new Set(shown.match(new RegExp(${JSON.stringify(MONEY)}, "g")) || [])).slice(0, 10);
+  const entry = fields.length ? fields : Array.from(scope.querySelectorAll("input, select, textarea"));
+  const named = (f) => tidy((f.labels && f.labels[0] && f.labels[0].textContent) || f.getAttribute("aria-label") || f.getAttribute("placeholder") || f.name || f.id).slice(0, 60);
+  const filled = entry
+    .filter((f) => !/^(hidden|submit|button|reset|image|fieldset)$/i.test(f.type || "") && f.tagName !== "BUTTON" && !secret(f))
+    .filter((f) => (/^(checkbox|radio)$/i.test(f.type || "") ? f.checked : String(f.value || "") !== ""))
+    .map((f) => [named(f), /^(checkbox|radio)$/i.test(f.type || "") ? "yes" : String(f.value).slice(0, 100)])
+    .slice(0, 20);
+  const kept = entry.map((f) => [f.name || f.id || "", f.type || "", secret(f) ? String(f.value || "").length : String(f.value || ""), !!f.checked]);
+  const steady = shown.slice(0, 4000).replace(new RegExp(${JSON.stringify(TICKING)}, "gi"), "#");
+  return { kind, what: (said[0] || "a button").slice(0, 200), where: view.location.origin + view.location.pathname, total, filled, holds: [view.location.href, words, total, kept, steady] };
+}`;
+
+/**
+ * `('look', selector, declared) => { at, held } | null` scrolls to what the selector names, finds what really lies where the press
+ * would land, and judges that. `('still') => boolean`: the same thing is still there.
+ */
+export const PROBE_CLICK = `(command, selector, declared) => {
+  const judge = ${JUDGE_CLICK};
+  const lies = (x, y) => {
+    let el = document.elementFromPoint(x, y);
+    while (el) {
+      if (el.shadowRoot) {
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (inner && inner !== el) { el = inner; continue; }
+      }
+      if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+        let inside = null;
+        try { inside = el.contentDocument; } catch (e) { inside = null; }
+        if (!inside) return { el, frame: true };
+        const box = el.getBoundingClientRect();
+        x -= box.x + el.clientLeft;
+        y -= box.y + el.clientTop;
+        const inner = inside.elementFromPoint(x, y);
+        if (inner) { el = inner; continue; }
+      }
+      break;
+    }
+    return { el, frame: false };
+  };
+  if (command === "still") return !!window.__universeHit && lies(window.__universeAt.x, window.__universeAt.y).el === window.__universeHit;
+  const named = document.querySelector(selector);
+  if (!named) return null;
+  named.scrollIntoView({ block: "center", inline: "center" });
+  const box = named.getBoundingClientRect();
+  if (!box.width || !box.height) return null;
+  const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  const hit = lies(at.x, at.y);
+  if (!hit.el) return null;
+  window.__universeHit = hit.el;
+  window.__universeAt = at;
+  if (!hit.frame) return { at, held: judge(hit.el, declared) };
+  // A frame of another site cannot be read: wallets and card buttons live in such frames
+  let from = "another site";
+  try { from = new URL(hit.el.src, location.href).origin; } catch (e) {}
+  return { at, held: { kind: declared === "pays" ? "pay" : "submit", what: "something inside a frame from " + from, where: location.origin + location.pathname, total: [], filled: [], holds: [location.href, from] } };
 }`;
 
 /** How the browser script says it did not click, and that it did not type. */

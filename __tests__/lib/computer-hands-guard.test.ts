@@ -1,19 +1,33 @@
-/** @jest-environment jsdom */
-import { HELD_CLICK, SECRET_FIELD } from '@/lib/computer-hands-guard';
+/**
+ * @jest-environment jsdom
+ * @jest-environment-options {"url": "https://shop.example/basket"}
+ */
+import { JUDGE_CLICK, SECRET_FIELD } from '@/lib/computer-hands-guard';
 
-type Held = { kind: string; what: string; where: string; holds: unknown } | null;
-const held = new Function(`return (${HELD_CLICK})`)() as (el: Element | null) => Held;
+type Held = { kind: string; what: string; where: string; total: string[]; filled: string[][]; holds: unknown } | null;
+const held = new Function(`return (${JUDGE_CLICK})`)() as (el: Element | null, declared?: string) => Held;
 const secret = new Function(`return (${SECRET_FIELD})`)() as (el: Element | null) => boolean;
 
-const on = (html: string) => {
+// Judged as a page of a site, not as one of the Brick's own (jsdom serves from localhost, which counts as its own)
+const on = (html: string, declared?: string) => {
   document.body.innerHTML = html;
-  return held(document.querySelector('#x'));
+  return held(document.querySelector('#x'), declared);
 };
 
 describe('a click that pays, sends or deletes is held until the person says yes', () => {
   it.each([
     ['<button id="x">Pay now</button>', 'pay'],
-    ['<a id="x" href="/b">Buy</a>', 'pay'],
+    ['<a id="x" href="#">Buy</a>', 'pay'],
+    ['<button type="button" id="x">Pay $249.00 with Visa ending in 4242 today</button>', 'pay'],
+    ['<button type="button" id="x">Complete order</button>', 'pay'],
+    ['<button type="button" id="x">Transfer funds</button>', 'pay'],
+    ['<button type="button" id="x">Check-out</button>', 'pay'],
+    ['<button type="button" id="x">Jetzt bezahlen</button>', 'pay'],
+    ['<button type="button" id="x" aria-label="Send message">➤</button>', 'send'],
+    ['<button type="button" id="x">Remove account</button>', 'send'],
+    ['<button type="button" id="x">Reply</button>', 'send'],
+    ['<input autocomplete="cc-number"><button type="button" id="x">Continue</button>', 'pay'],
+    ['<iframe src="https://js.stripe.com/x"></iframe><button type="button" id="x">OK</button>', 'pay'],
     ['<button type="button" id="x">Place your order</button>', 'pay'],
     ['<button id="x">ادفع الآن</button>', 'pay'],
     ['<button type="button" id="x">Publish</button>', 'send'],
@@ -29,6 +43,11 @@ describe('a click that pays, sends or deletes is held until the person says yes'
     '<form role="search"><button id="x">Go</button></form>',
     '<form><input type="search" name="q"><button id="x">Find</button></form>',
     '<a id="x" href="/story">How we learned to send better newsletters to our readers</a>',
+    '<a id="x" href="/p">Latest post</a>',
+    '<a id="x" href="/r">How to register</a>',
+    '<a id="x" href="/o">Delivery and order now options</a>',
+    '<button type="button" id="x">Apply filters</button>',
+    '<form action="/find"><input name="q" value="cats"><button id="x">Search</button></form>',
   ])('lets through %s', (html) => expect(on(html)).toBeNull());
 
   it('what was said yes to changes with the price, the button and what the form holds', () => {
@@ -40,12 +59,32 @@ describe('a click that pays, sends or deletes is held until the person says yes'
     expect(first).not.toContain('abc');
   });
 
+  it('holds what the model says pays, whatever the button says, and shows the total and what is filled in', () => {
+    expect(on('<a id="x" href="/next">Next</a>', 'pays')?.kind).toBe('pay');
+    expect(on('<button type="button" id="x">Go</button>', 'deletes')?.kind).toBe('send');
+    const form = on('<form><p>Total $249.00</p><label>Name <input name="n" value="Sara"></label><input type="password" value="s3cret"><button id="x">Continue</button></form>', 'nothing')!;
+    expect(form).toMatchObject({ kind: 'submit', total: ['$249.00'], filled: [['Name', 'Sara']] });
+    expect(JSON.stringify(form)).not.toContain('s3cret');
+  });
+
+  it('asks the same thing again while only a countdown has moved', () => {
+    const page = (left: string) => JSON.stringify(on(`<form><p>Offer ends in ${left}</p><button id="x">Pay $5</button></form>`)!.holds);
+    expect(page('04:59')).toBe(page('04:12'));
+  });
+
   it.each([
     ['<input id="x" type="password">', true],
     ['<input id="x" autocomplete="cc-number">', true],
     ['<input id="x" name="card_number">', true],
     ['<input id="x" autocomplete="one-time-code">', true],
+    ['<input id="x" name="pin">', true],
+    ['<input id="x" name="otp">', true],
+    ['<input id="x" name="ccnum">', true],
+    ['<input id="x" name="security_code">', true],
+    ['<input id="x" name="ssn">', true],
+    ['<label>PIN <input id="x" name="a"></label>', true],
     ['<input id="x" name="email">', false],
+    ['<input id="x" name="shipping">', false],
     ['<input id="x" name="discover">', false],
   ])('typing into %s: a secret %s', (html, is) => {
     document.body.innerHTML = html;
