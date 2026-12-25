@@ -40,6 +40,13 @@ describe('text written another way', () => {
   });
 });
 
+describe('a number under a secret name', () => {
+  it('is filtered unless the name counts tokens', () => {
+    const event = withoutCredentials({ extra: { password: 12345678, apiToken: 42, input_tokens: 900, tokenCount: 7 } });
+    expect(event.extra).toEqual({ password: '[Filtered]', apiToken: '[Filtered]', input_tokens: 900, tokenCount: 7 });
+  });
+});
+
 describe('the browser', () => {
   it('keeps no console line', () => {
     expect(withoutConsoleBreadcrumbs({ category: 'console', message: 'hello Mona' })).toBeNull();
