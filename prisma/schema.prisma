@@ -93,6 +93,8 @@ model User {
   artifactPasses   ArtifactPass[]    @relation("ArtifactPassHolder")
   libraryItemsAdded    LibraryItem[]        @relation("LibraryItemAdder")
   libraryItemsWithdrawn LibraryItem[]       @relation("LibraryItemWithdrawer")
+  libraryReports LibraryReport[] @relation("LibraryReporter")
+  libraryPlatformReports LibraryPlatformReport[] @relation("LibraryPlatformReporter")
   libraryVersionsAdded LibraryItemVersion[] @relation("LibraryVersionAdder")
   libraryPasses        LibraryPass[]        @relation("LibraryPassHolder")
   nearbySharedItems NearbySharedItem[]
@@ -372,6 +374,10 @@ model LibraryItem {
   // Access withdrawn (its own action, apart from taking it off a shelf): nobody opens it until it is restored
   withdrawnAt      DateTime? @map("withdrawn_at")
   withdrawnById    String?   @map("withdrawn_by_id")
+  // Removed by the Universe team (lib/library-platform-removals.ts): while set, the universe cannot put the copy back or delete it
+  platformRemovedAt     DateTime? @map("platform_removed_at")
+  platformRemovedById   String?   @map("platform_removed_by")
+  platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -381,6 +387,7 @@ model LibraryItem {
   versions   LibraryItemVersion[]
   shelfItems LibraryShelfItem[]
   passes     LibraryPass[]
+  reports    LibraryReport[]
 
   @@unique([universeId, sourceArtifactId])
   @@index([universeId, createdAt])
@@ -418,6 +425,59 @@ model LibraryItemVersion {
 
 // "Start here" (kind start_here, one per Universe) and the named collections. A shelf only says where a copy is shown: taking a
 // copy off a shelf never changes who may open it.
+// A member's report of a team copy to that team's admins: one per member and copy, gone with either of them.
+model LibraryReport {
+  itemId     String   @map("item_id")
+  reporterId String   @map("reporter_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  item     LibraryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  reporter User        @relation("LibraryReporter", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@id([itemId, reporterId])
+  @@index([reporterId])
+  @@map("library_reports")
+}
+
+// Universe's own record of the same report (lib/library-platform-reports.ts). No relation to the copy or the team: the team clearing
+// its reports, or deleting the copy, does not take it away from Universe.
+model LibraryPlatformReport {
+  number     Int       @id @default(autoincrement())
+  itemId     String    @map("item_id")
+  universeId String    @map("universe_id")
+  reporterId String    @map("reporter_id")
+  title      String    @db.VarChar(120)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  closedAt   DateTime? @map("closed_at")
+  closedBy   String?   @map("closed_by")
+
+  reporter User @relation("LibraryPlatformReporter", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, reporterId])
+  @@index([closedAt, number])
+  @@index([reporterId])
+  @@map("library_platform_reports")
+}
+
+// Each removal of a Library copy by Universe and its undoing (lib/library-platform-removals.ts). No relations: it outlasts them.
+model LibraryPlatformRemoval {
+  number        Int       @id @default(autoincrement())
+  itemId        String    @map("item_id")
+  universeId    String    @map("universe_id")
+  title         String    @db.VarChar(120)
+  reason        String    @db.VarChar(500)
+  // SHA-256 of each version's page: the same page is not added to that Library again while the removal stands
+  contentHashes String[]  @map("content_hashes")
+  removedAt     DateTime  @map("removed_at")
+  removedById   String    @map("removed_by")
+  putBackAt     DateTime? @map("put_back_at")
+  putBackById   String?   @map("put_back_by")
+
+  @@index([universeId, putBackAt])
+  @@index([itemId])
+  @@map("library_platform_removals")
+}
+
 model LibraryShelf {
   id         String   @id @default(uuid())
   universeId String   @map("universe_id")

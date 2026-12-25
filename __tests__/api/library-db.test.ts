@@ -43,6 +43,12 @@ import {
   updateTeamCopy,
   withdrawTeamCopy,
 } from '@/lib/library-service';
+import { clearTeamCopyReports, listLibraryTeams, reportTeamCopy } from '@/lib/library-game';
+import { POST as teamsRoute } from '@/app/api/library/teams/route';
+import { closePlatformReport, openPlatformReports } from '@/lib/library-platform-reports';
+import { DELETE as putBackRoute, GET as reportsRoute, PATCH as closeRoute, POST as removeRoute } from '@/app/api/admin/library-reports/route';
+import { putBackForUniverse, removedByUniverse, removeForUniverse } from '@/lib/library-platform-removals';
+import { POST as reportRoute } from '@/app/api/library/items/[id]/report/route';
 import { servePassFile } from '@/lib/pass-files';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
 import { hashOf } from '@/lib/artifact-pass';
@@ -58,7 +64,7 @@ import { POST as createShelfRoute } from '@/app/api/library/shelves/route';
 import { DELETE as deleteUniverseRoute } from '@/app/api/admin/universes/[id]/route';
 import { db as store, fakeFiles } from '../helpers/artifacts-db';
 
-jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn(), captureMessage: jest.fn() }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -2143,6 +2149,17 @@ run('the team Library (real database)', () => {
       expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('owner'), name: `Route ${tag}` })).status).toBe(200);
     });
 
+    test('add and update record the zone the game sends, so the day is the person’s own', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const person = personOf('maker');
+      const added = await call(addRoute, { universeId: universes.a, person, artifactId: source.id, version: 1, timeZone: 'Pacific/Kiritimati' });
+      expect(added.status).toBe(200);
+      const itemId = (added.body.item as { id: string }).id;
+      expect((await call(updateRoute, { person, version: 2, timeZone: 'Pacific/Midway' }, { id: itemId })).status).toBe(200);
+      const rows = await prisma.dailyPublication.findMany({ where: { artifactId: source.id }, orderBy: { teamCopyVersion: 'asc' } });
+      expect(rows.map((row) => row.timeZone)).toEqual(['Pacific/Kiritimati', 'Pacific/Midway']);
+    });
+
     test('the check route: 401 without the token, 400 for a shape that does not fit, and the same answers as the service', async () => {
       const source = await makeArtifact('maker', { versions: 2 });
       const body = { universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 };
@@ -2494,6 +2511,305 @@ run('the team Library (real database)', () => {
         expect((await deleteAs(people.owner.id, id)).status).toBe(200);
         expect(await prisma.universe.count({ where: { id } })).toBe(0);
       });
+    });
+  });
+
+  describe('what the game screens ask: teams, teams left, and reports to the admins', () => {
+    let id: string;
+    let mine: { id: string; latest: number };
+    let itemId: string;
+
+    beforeAll(async () => {
+      id = await makeUniverse('screens', 'owner');
+      for (const who of ['maker', 'member', 'editor']) await join('screens', who, who === 'editor' ? 'editor' : undefined);
+      mine = await makeArtifact('maker', { versions: 2 });
+      itemId = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: mine.id, version: 1 }, ctx())).item.id;
+    });
+
+    test('a team is listed with its number of people, and the team copy of the artifact asked about', async () => {
+      const team = (await listLibraryTeams({ person: personOf('maker'), artifactId: mine.id })).teams.find((row) => row.id === id);
+      // The owner and three members
+      expect(team).toMatchObject({ name: 'Team screens', members: 4, copy: { itemId, latestVersion: 1, sourceVersion: 1, mine: true } });
+      expect(Date.parse(team?.copy?.updatedAt ?? '')).not.toBeNaN();
+    });
+
+    test('someone else never hears of a team copy through an artifact that is not theirs, and a withdrawn copy is not named', async () => {
+      const theirs = (await listLibraryTeams({ person: personOf('member'), artifactId: mine.id })).teams.find((row) => row.id === id);
+      expect(theirs).toBeDefined();
+      expect(theirs).not.toHaveProperty('copy');
+      await withdrawTeamCopy(itemId, personOf('owner'), ctx());
+      try {
+        expect((await listLibraryTeams({ person: personOf('maker'), artifactId: mine.id })).teams.find((row) => row.id === id)).not.toHaveProperty('copy');
+      } finally {
+        await restoreTeamCopy(itemId, personOf('owner'), ctx());
+      }
+    });
+
+    test('outsiders, world-only people and banned members are not given a team; a guest is asked to sign in', async () => {
+      for (const who of ['outsider', 'worldonly']) {
+        expect((await listLibraryTeams({ person: personOf(who) })).teams.map((row) => row.id)).not.toContain(id);
+      }
+      const ban = await prisma.ban.create({ data: { userId: people.member.id, universeId: id, isActive: true, reason: 'test', bannedById: people.owner.id } });
+      try {
+        const answer = await listLibraryTeams({ person: personOf('member') });
+        expect(answer.teams.map((row) => row.id)).not.toContain(id);
+        // A ban is not leaving
+        expect(answer.left.map((row) => row.id)).not.toContain(id);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      expect(await refused(listLibraryTeams({ person: personOf('guest') }))).toBe('sign_in_required');
+    });
+
+    test('someone who left is told the team keeps what they added: the name and how many, nothing else', async () => {
+      const leaver = 'second';
+      await join('screens', leaver);
+      const theirs = await makeArtifact(leaver);
+      await addTeamCopy({ universeId: id, person: personOf(leaver), artifactId: theirs.id }, ctx());
+      expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).not.toContain(id);
+      await leaveUniverse(prisma, id, people[leaver].id);
+      const answer = await listLibraryTeams({ person: personOf(leaver) });
+      expect(answer.teams.map((row) => row.id)).not.toContain(id);
+      expect(answer.left.find((row) => row.id === id)).toEqual({ id, name: 'Team screens', items: 1 });
+    });
+
+    test('someone banned and then removed is not told of the team as one they left', async () => {
+      const leaver = 'second';
+      const theirs = await makeArtifact(leaver);
+      await join('screens', leaver);
+      await addTeamCopy({ universeId: id, person: personOf(leaver), artifactId: theirs.id }, ctx());
+      await leaveUniverse(prisma, id, people[leaver].id);
+      const ban = await prisma.ban.create({ data: { userId: people[leaver].id, universeId: id, isActive: true } });
+      try {
+        expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).not.toContain(id);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).toContain(id);
+    });
+
+    test('a member reports once however often they say it; only arrangers see the count, and they can clear it', async () => {
+      expect(await reportTeamCopy(itemId, personOf('member'))).toEqual({ reported: true });
+      await reportTeamCopy(itemId, personOf('member'));
+      expect(await prisma.libraryReport.count({ where: { itemId } })).toBe(1);
+      const seen = async (who: string) => (await listTeamLibrary({ universeId: id, person: personOf(who) }, ctx())).items.find((row) => row.id === itemId);
+      expect(await seen('owner')).toMatchObject({ reports: 1, mine: false });
+      expect(await seen('editor')).toMatchObject({ reports: 1 });
+      expect(await seen('member')).not.toHaveProperty('reports');
+      expect(await seen('maker')).toMatchObject({ mine: true });
+      expect((await openTeamCopy(itemId, personOf('owner'), null, ctx())).item.reports).toBe(1);
+      expect(await refused(clearTeamCopyReports(itemId, personOf('member')))).toBe('organize_required');
+      await clearTeamCopyReports(itemId, personOf('editor'));
+      expect(await seen('owner')).not.toHaveProperty('reports');
+    });
+
+    test('a report reaches Universe too, and nothing the team does takes it away', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      await reportTeamCopy(copy.id, personOf('member'));
+      const mine = async () => (await openPlatformReports()).reports.filter((row) => row.title === copy.title);
+      expect(await mine()).toMatchObject([{ universe: 'Team screens', reporterId: people.member.id, addedBy: 'maker', copy: 'there' }]);
+
+      await clearTeamCopyReports(copy.id, personOf('editor'));
+      expect(await mine()).toHaveLength(1);
+      // Universe looked and closed it; a second tap changes nothing until the team's own record is gone
+      const number = (await mine())[0].number;
+      expect(await closePlatformReport(number, people.root.id)).toBe(true);
+      expect(await closePlatformReport(number, people.root.id)).toBe(false);
+      expect(await mine()).toEqual([]);
+      await reportTeamCopy(copy.id, personOf('member'));
+      expect(await mine()).toHaveLength(1);
+      await closePlatformReport(number, people.root.id);
+      await reportTeamCopy(copy.id, personOf('member'));
+      expect(await mine()).toEqual([]);
+      await clearTeamCopyReports(copy.id, personOf('editor'));
+      await reportTeamCopy(copy.id, personOf('member'));
+
+      await withdrawTeamCopy(copy.id, personOf('owner'), ctx());
+      expect(await mine()).toMatchObject([{ copy: 'removed' }]);
+      await deleteTeamCopy(copy.id, personOf('owner'), ctx());
+      expect(await mine()).toMatchObject([{ copy: 'deleted' }]);
+    });
+
+    test('only a super admin reads or closes Universe’s reports', async () => {
+      const before = process.env.SUPER_ADMINS;
+      process.env.SUPER_ADMINS = `root-${tag}@example.test`;
+      const get = () => reportsRoute(new NextRequest('http://orbit.test/api/admin/library-reports'));
+      const patch = (body: unknown) => closeRoute(new NextRequest('http://orbit.test/api/admin/library-reports', { method: 'PATCH', body: JSON.stringify(body) }));
+      try {
+        for (const session of [null, { id: people.owner.id, email: `owner-${tag}@example.test` }]) {
+          mockedSession.current = session as typeof mockedSession.current;
+          expect((await get()).status).toBe(403);
+          expect((await patch({ number: 1 })).status).toBe(403);
+        }
+        mockedSession.current = { id: people.root.id, email: `root-${tag}@example.test` } as unknown as typeof mockedSession.current;
+        const listed = await get();
+        expect(listed.status).toBe(200);
+        expect((await listed.json()).reports.length).toBeGreaterThan(0);
+        expect((await patch({ number: 2_000_000_000 })).status).toBe(404);
+        expect((await patch({ number: 1, extra: true })).status).toBe(400);
+      } finally {
+        mockedSession.current = null;
+        process.env.SUPER_ADMINS = before;
+      }
+    });
+
+    test('a copy Universe removes stays removed until Universe puts it back', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      await reportTeamCopy(copy.id, personOf('member'));
+      const notices = () => prisma.userNotice.findMany({ where: { kind: 'library-removed', dedupeKey: { startsWith: `library-removed:${copy.id}:` } } });
+      const seen = async (who: string) => (await listTeamLibrary({ universeId: id, person: personOf(who), includeWithdrawn: true }, ctx())).items.find((row) => row.id === copy.id);
+
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
+      expect(await removeForUniverse(copy.id, people.root.id, 'Again', ctx())).toBeNull();
+      // The owner and the person who added it, not the reporter and not an Editor
+      const told = await notices();
+      expect(told.map((row) => row.userId).sort()).toEqual([people.owner.id, people.maker.id].sort());
+      expect(told[0]).toMatchObject({ title: `Universe removed “${copy.title}”`, body: 'It was in the Team screens Library. Reason: Not allowed here', dismissedAt: null });
+      expect((await openPlatformReports()).reports.filter((row) => row.itemId === copy.id)).toEqual([]);
+      expect((await removedByUniverse()).removed).toContainEqual(expect.objectContaining({ itemId: copy.id, universe: 'Team screens', addedBy: 'maker', reason: 'Not allowed here' }));
+
+      expect(await seen('owner')).toMatchObject({ withdrawn: true, removedByUniverse: { reason: 'Not allowed here' } });
+      expect(await seen('maker')).toBeUndefined();
+      expect(await refused(openTeamCopy(copy.id, personOf('owner'), null, ctx()))).toBe('not_found');
+      expect(await refused(restoreTeamCopy(copy.id, personOf('owner'), ctx()))).toBe('removed_by_universe');
+      expect(await refused(deleteTeamCopy(copy.id, personOf('owner'), ctx()))).toBe('removed_by_universe');
+      expect(await refused(addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx()))).toBe('already_in_library');
+
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(false);
+      expect(await seen('maker')).toMatchObject({ withdrawn: false });
+      expect((await seen('owner'))?.removedByUniverse).toBeUndefined();
+      expect((await notices()).every((row) => row.dismissedAt)).toBe(true);
+    });
+
+    test('a removal the universe made before Universe’s stays after Universe puts the copy back', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      await join('screens', 'admin', 'admin');
+      await withdrawTeamCopy(copy.id, personOf('owner'), ctx());
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
+      // Admins are told too
+      expect((await prisma.userNotice.findMany({ where: { dedupeKey: { startsWith: `library-removed:${copy.id}:` } } })).map((row) => row.userId)).toContain(people.admin.id);
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
+      expect(await prisma.libraryItem.findUniqueOrThrow({ where: { id: copy.id } })).toMatchObject({ withdrawnById: people.owner.id, platformRemovedAt: null });
+      await restoreTeamCopy(copy.id, personOf('owner'), ctx());
+    });
+
+    test('a removed page is not taken in again while the removal stands, and the removal is on record', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      const page = await fakeFiles.get((await prisma.libraryItemVersion.findFirstOrThrow({ where: { itemId: copy.id } })).fileKey);
+      // The same page saved again as another artifact
+      const again = await makeArtifact('maker');
+      await fakeFiles.put((await prisma.artifactVersion.findFirstOrThrow({ where: { artifactId: again.id } })).fileKey, page, 'text/html');
+      const add = () => addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx());
+
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
+      expect(await refused(add())).toBe('removed_by_universe');
+      // Share is told before the confirm, not after it
+      expect(await checkTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx())).toMatchObject({ action: 'none', reason: 'removed_by_universe' });
+      const record = () => prisma.libraryPlatformRemoval.findFirstOrThrow({ where: { itemId: copy.id } });
+      expect(await record()).toMatchObject({ universeId: id, title: copy.title, reason: 'Not allowed here', removedById: people.root.id, putBackAt: null });
+
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
+      expect(await record()).toMatchObject({ reason: 'Not allowed here', putBackById: people.root.id, putBackAt: expect.any(Date) });
+      expect((await checkTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx())).action).toBe('add');
+      expect(await refused(add())).toBe('allowed');
+    });
+
+    test('a page the bucket cannot give is counted, and the removal goes ahead', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      const files = { get: async () => { throw new Error('bucket down'); } };
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', { files })).toEqual({ unread: 1 });
+      expect(Sentry.captureException).toHaveBeenCalled();
+      await putBackForUniverse(copy.id, people.root.id);
+    });
+
+    test('the database keeps a removed copy withdrawn, whoever writes, and a banned admin is not told of it', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      const ban = await prisma.ban.create({ data: { userId: people.admin.id, universeId: id, isActive: true } });
+      try {
+        expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
+        const told = (await prisma.userNotice.findMany({ where: { dedupeKey: { startsWith: `library-removed:${copy.id}:` } } })).map((row) => row.userId);
+        expect(told.sort()).toEqual([people.owner.id, people.maker.id].sort());
+        // What an Orbit from before the removal would write to put it back
+        await expect(prisma.libraryItem.update({ where: { id: copy.id }, data: { withdrawnAt: null, withdrawnById: null } })).rejects.toThrow(/removed_stays_withdrawn/);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+        await putBackForUniverse(copy.id, people.root.id);
+      }
+    });
+
+    test('only a super admin removes a copy or puts it back, and a reason is asked for', async () => {
+      const before = process.env.SUPER_ADMINS;
+      process.env.SUPER_ADMINS = `root-${tag}@example.test`;
+      const call = (route: typeof removeRoute, method: string, body: unknown, headers: Record<string, string> = {}) =>
+        route(new NextRequest('http://orbit.test/api/admin/library-reports', { method, body: JSON.stringify(body), headers }));
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      try {
+        mockedSession.current = { id: people.owner.id, email: `owner-${tag}@example.test` } as unknown as typeof mockedSession.current;
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: 'x' })).status).toBe(403);
+        expect((await call(putBackRoute, 'DELETE', { itemId: copy.id })).status).toBe(403);
+        mockedSession.current = { id: people.root.id, email: `root-${tag}@example.test` } as unknown as typeof mockedSession.current;
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: 'x' }, { 'sec-fetch-site': 'cross-site' })).status).toBe(403);
+        for (const reason of ['', '   ', 'x'.repeat(501)]) expect((await call(removeRoute, 'POST', { itemId: copy.id, reason })).status).toBe(400);
+        expect((await call(putBackRoute, 'DELETE', { itemId: copy.id })).status).toBe(404);
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: ' Not allowed here ' })).status).toBe(200);
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: 'x' })).status).toBe(404);
+        const listed = await (await reportsRoute(new NextRequest('http://orbit.test/api/admin/library-reports?removed=0'))).json();
+        expect(listed.removed.find((row: { itemId: string }) => row.itemId === copy.id)).toMatchObject({ reason: 'Not allowed here' });
+        expect((await call(putBackRoute, 'DELETE', { itemId: copy.id })).status).toBe(200);
+      } finally {
+        mockedSession.current = null;
+        process.env.SUPER_ADMINS = before;
+      }
+    });
+
+    test('nobody outside the team can report, and reports go with the copy', async () => {
+      expect(await refused(reportTeamCopy(itemId, personOf('outsider')))).toBe('not_found');
+      await reportTeamCopy(itemId, personOf('member'));
+      await deleteTeamCopy(itemId, personOf('owner'), ctx());
+      expect(await prisma.libraryReport.count({ where: { itemId } })).toBe(0);
+    });
+
+    test('adding and updating a team copy write the daily publishing record, and say whether it completed the day', async () => {
+      const who = 'member';
+      const work = await makeArtifact(who, { versions: 2 });
+      const added = await addTeamCopy({ universeId: id, person: personOf(who), artifactId: work.id, version: 1 }, ctx());
+      const updated = await updateTeamCopy({ itemId: added.item.id, person: personOf(who), version: 2 }, ctx());
+      const rows = await prisma.dailyPublication.findMany({ where: { userId: people[who].id, artifactId: work.id }, orderBy: { version: 'asc' } });
+      expect(rows.map((row) => [row.action, row.destination, row.teamId, row.teamCopyId, row.teamCopyVersion, row.version])).toEqual([
+        ['publish', 'library', id, added.item.id, 1, 1],
+        ['publish', 'library', id, added.item.id, 2, 2],
+      ]);
+      expect(added.dayEarned).toBe(rows[0].dayEarned);
+      expect(added.localDate).toBe(rows[0].localDate);
+      // One earned day however many publishes
+      expect(updated.dayEarned).toBe(false);
+    });
+
+    test('the two routes ask for the game server’s token and keep to their bodies', async () => {
+      const call = (route: typeof teamsRoute, body: unknown, token: string | null) =>
+        route(new NextRequest('http://orbit.test/api/library', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } }), {
+          params: Promise.resolve({ id: 'nothing' }),
+        });
+      const before = process.env.ADMIN_API_TOKEN;
+      process.env.ADMIN_API_TOKEN = 'game-token';
+      try {
+        expect((await call(teamsRoute, { person: personOf('maker') }, null)).status).toBe(401);
+        expect((await call(teamsRoute, { person: personOf('maker'), extra: 1 }, 'game-token')).status).toBe(400);
+        expect((await call(teamsRoute, { person: personOf('maker') }, 'game-token')).status).toBe(200);
+        expect((await call(reportRoute, { person: personOf('maker') }, null)).status).toBe(401);
+        expect((await call(reportRoute, { person: personOf('maker') }, 'game-token')).status).toBe(404);
+      } finally {
+        if (before === undefined) delete process.env.ADMIN_API_TOKEN;
+        else process.env.ADMIN_API_TOKEN = before;
+      }
     });
   });
 });

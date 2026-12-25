@@ -1,6 +1,6 @@
 # Daily publishing · Orbit handoff
 
-This PR supplies the record and the reads. Existing publishing and Library actions do not write the record yet. Coordinate D with the owners of Orbit #1099, #1133 and #1134 after all three merge.
+Publish, unpublish, restore, sharing that takes a link away, and adding or updating a team copy write the record, each in its own transaction (`./events.ts`).
 
 ## Calling recordPublish in D
 
