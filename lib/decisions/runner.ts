@@ -5,7 +5,7 @@ import { pendingCollections, recheckCollections } from './collections';
 import { listingFingerprint } from './content';
 import { BACKOFF_BASE_MS, GATE_TIMEOUT_MS, LEASE_MS, withDeadline, type DecisionEngine } from './engine';
 import { failSubject } from './receipt';
-import type { DecisionStore } from './store';
+import { BAD_ANSWER_LIMIT, type DecisionStore } from './store';
 import { prismaDecisionStore } from './store-prisma';
 import type { SubjectGate } from './subject-gate';
 import { JOB_SLOTS, isDecisionSlot } from './types';
@@ -106,7 +106,9 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
     try {
       for (const slot of JOB_SLOTS) {
         const { paidRejectRetries } = await store.getSpend(slot);
-        if ((await store.countPaidRejects(slot, ref)) > (paidRejectRetries ?? PAID_RETRIES)) return true;
+        const retries = paidRejectRetries ?? PAID_RETRIES;
+        if ((await store.countPaidRejects(slot, ref)) > retries) return true;
+        if ((await store.countBadAnswers(slot, ref)) >= Math.max(BAD_ANSWER_LIMIT, retries + 1)) return true;
       }
       return false;
     } catch {

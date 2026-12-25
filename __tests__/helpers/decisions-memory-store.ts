@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ChangeEvent, DecisionStore, JobPatch, NewJob, NewRevision, RevisionPatch, SlotPatch } from '@/lib/decisions/store';
-import { PAID_WINDOW_MS, isPaidReject } from '@/lib/decisions/store';
+import { BAD_ANSWERS, BAD_ANSWER_WINDOW_MS, PAID_WINDOW_MS, isPaidReject } from '@/lib/decisions/store';
 import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord, SpendRecord } from '@/lib/decisions/types';
 
 /** The same contract as the Prisma store, in memory, for the engine and settings tests (no database needed). */
@@ -194,6 +194,10 @@ export class MemoryDecisionStore implements DecisionStore {
   async setSpend(slot: DecisionSlotId, patch: { paidRejectRetries: number | null }) {
     const row = await this.getSpend(slot);
     this.spend.set(slot, { ...row, paidRejectRetries: patch.paidRejectRetries });
+  }
+  async countBadAnswers(slot: DecisionSlotId, subjectRef: string) {
+    const since = this.now().getTime() - BAD_ANSWER_WINDOW_MS;
+    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && BAD_ANSWERS.includes(log.errorCode ?? '') && (this.logTimes.get(log)?.getTime() ?? Infinity) >= since).length;
   }
   async countPaidRejects(slot: DecisionSlotId, subjectRef: string) {
     const since = this.now().getTime() - PAID_WINDOW_MS;

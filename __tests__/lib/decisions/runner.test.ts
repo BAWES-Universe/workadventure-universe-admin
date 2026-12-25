@@ -260,6 +260,19 @@ describe('H1: a paid answer that was rejected is not asked for again by the retr
     expect(recheckListing).toHaveBeenCalledWith('unpaid', undefined, { epoch: 3, reason: 'check_unavailable' });
   });
 
+  it('leaves a listing that got ten unreadable answers this month, though none of them today', async () => {
+    const { pass, store } = fixtures();
+    store.now = () => new Date(Date.now() - 3 * 24 * 60 * 60_000);
+    for (const [ref, count] of [['l:ten', 10], ['l:nine', 9]] as const) {
+      for (let i = 0; i < count; i += 1) await store.addLog({ jobId: 'j' + i, slot: 'discover-check', revisionId: 'r', mode: 'live', subjectRef: ref, verdict: 'wait', reasonCode: 'bad_schema', provider: null, model: null, usage: null, latencyMs: null, errorCode: 'bad_schema', usedFallback: false });
+    }
+    store.now = () => new Date();
+    retry.mockResolvedValueOnce([{ id: 'ten', epoch: 2 }, { id: 'nine', epoch: 3 }]);
+    await pass();
+    expect(recheckListing).toHaveBeenCalledTimes(1);
+    expect(recheckListing).toHaveBeenCalledWith('nine', undefined, { epoch: 3, reason: 'check_unavailable' });
+  });
+
   it('a typed number of retries is the most that was paid for after the first answer', async () => {
     const { pass, store } = fixtures();
     await store.setSpend('discover-check', { paidRejectRetries: 2 });

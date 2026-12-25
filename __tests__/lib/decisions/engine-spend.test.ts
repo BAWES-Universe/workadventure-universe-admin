@@ -17,7 +17,7 @@ interface Metered {
   calls: Array<{ model: string; maxCostMicros: number | undefined }>;
   max: number | null;
   cost: number | null;
-  body: 'pass' | 'unsure' | 'bad-schema' | 'http-503';
+  body: 'pass' | 'unsure' | 'bad-schema' | 'http-503' | 'http-429';
 }
 
 /** A plain adapter (never marked as a fixture) that states its largest charge, like a provider adapter does. */
@@ -32,6 +32,7 @@ function install(meter: Metered): void {
         const usage = { inputTokens: 5, outputTokens: 5, images: 0, costMicros: meter.cost };
         const base = { provider: context.provider.name, model: context.model, usage };
         if (meter.body === 'http-503') throw new AdapterError('provider_http_503', true);
+        if (meter.body === 'http-429') throw new AdapterError('provider_http_429', true);
         if (meter.body === 'bad-schema') return { ...base, body: { nonsense: true } };
         return { ...base, body: { decision: meter.body === 'unsure' ? 'unsure' : 'pass', score: 0.1, reason: 'clean', shelf: null, shelfScore: 0 } };
       },
@@ -94,6 +95,13 @@ describe('H1: every real call is counted, and none waits for money', () => {
     await ask(world);
     await world.engine.runNext(SLOT);
     expect(await world.store.getSpend(SLOT)).toMatchObject({ committedMicros: 10 });
+  });
+
+  it.each([['http-429', 0], ['http-503', 10]] as const)('a refusal with nothing to pay for leaves nothing in the month (%s)', async (body, spent) => {
+    const world = await live(meter({ body, cost: null }));
+    await ask(world);
+    await world.engine.runNext(SLOT);
+    expect(await world.store.getSpend(SLOT)).toMatchObject({ committedMicros: spent });
   });
 
   it('a route that states no maximum is never called', async () => {

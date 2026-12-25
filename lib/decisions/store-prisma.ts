@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
 import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict, FirstAnswer } from '@/lib/decisions/types';
-import { PAID_WINDOW_MS, UNCHARGED_REFUSALS, type ChangeEvent, type DecisionStore } from '@/lib/decisions/store';
+import { BAD_ANSWERS, BAD_ANSWER_WINDOW_MS, PAID_WINDOW_MS, UNCHARGED_REFUSALS, type ChangeEvent, type DecisionStore } from '@/lib/decisions/store';
 import { isCompanyId } from './companies';
 import { countMonth, readMonth, settleMonth } from './month-spend';
 import { companyLabel } from './wire';
@@ -269,6 +269,9 @@ function build(db: Db): DecisionStore {
     },
     async getMonth() {
       return readMonth(db);
+    },
+    async countBadAnswers(slot, subjectRef) {
+      return db.decisionLog.count({ where: { slot, subjectRef, errorCode: { in: BAD_ANSWERS }, createdAt: { gte: new Date(Date.now() - BAD_ANSWER_WINDOW_MS) } } });
     },
     async countPaidRejects(slot, subjectRef) {
       // The same codes as isPaidReject

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { AdapterError, CHECK_TIMEOUT_MS, buildAdapter, failureResult, runAdapter } from '@/lib/decisions/adapters';
 import { decideVerdict, heldVerdict, StaleHandover } from '@/lib/decisions/outcome';
 import type { CommittedVerdict, SubjectGate } from '@/lib/decisions/subject-gate';
-import { isPaidReject, type DecisionStore } from '@/lib/decisions/store';
+import { UNCHARGED_REFUSALS, isPaidReject, type DecisionStore } from '@/lib/decisions/store';
 import { isBound, isFixture } from '@/lib/decisions/spending';
 import type { DecisionInput, DecisionSlotId, DecisionSubject, JobMode, JobRecord, Modality, NormalizedResult, ProviderRef, RevisionRecord, SpendRefusal, Usage, Verdict } from '@/lib/decisions/types';
 import { PAID_RETRIES, watchedRevisionId } from '@/lib/decisions/types';
@@ -232,7 +232,8 @@ export function createEngine(deps: EngineDeps) {
     }
     const result = await runAdapter(adapter, input, route, timeoutMs, maximum);
     try {
-      await store.settleSpend(slot, reserved.period, maximum, result.error && NEVER_SENT.has(result.error.code) ? 0 : result.usage.costMicros);
+      const free = !!result.error && (NEVER_SENT.has(result.error.code) || UNCHARGED_REFUSALS.includes(result.error.code));
+      await store.settleSpend(slot, reserved.period, maximum, free ? 0 : result.usage.costMicros);
     } catch {
       // The reservation stays counted at its maximum, which is the safe side
       logger.warn('spend_settle_failed', { slot });

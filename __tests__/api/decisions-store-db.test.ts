@@ -364,6 +364,8 @@ run('Universe AI Decisions on the Prisma store', () => {
       await log('l:x', 'bad_schema', 'discover-check');
       await log('l:y', 'bad_schema');
       expect(await store.countPaidRejects(slot, 'l:x')).toBe(3);
+      // The unreadable ones of the last 30 days, the old one too
+      expect(await store.countBadAnswers(slot, 'l:x')).toBe(3);
       expect(await store.countPaidRejects('discover-check', 'l:x')).toBe(1);
       expect(await store.countPaidRejects(slot, 'l:none')).toBe(0);
     });
