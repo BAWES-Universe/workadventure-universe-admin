@@ -489,6 +489,18 @@ run('approvals around the moment they end', () => {
       expect(await use(grant.id)).toMatchObject({ allowed: true });
     });
 
+    it('a Brick’s own server: the bot server asks here too, so another key ends the card and the approval it was let through by', async () => {
+      const server = await own();
+      const before = await claimedCard(server.id);
+      const allowed = await allow(server.id);
+      const asCard = async () => (await appCheckRoute(post(`/api/bots/${brick}/mcp-servers/${server.id}/use`, { callId: before.attemptId }), { params: Promise.resolve({ id: brick, serverId: server.id }) })).json();
+      expect(await asCard()).toMatchObject({ allowed: true, viaConnection: false });
+      expect(await use(server.id, [allowed])).toMatchObject({ allowed: true, viaConnection: false });
+      await signIn(server.id);
+      expect(await asCard()).toMatchObject({ allowed: false, reason: 'gone' });
+      expect(await use(server.id, [allowed])).toMatchObject({ allowed: false, reason: 'gone' });
+    });
+
     it('a sign-in still being saved is waited for, then refuses', async () => {
       const grant = (await grantToBrick(sara, (await notes()).id, brick))!;
       const allowed = await allow(grant.id);
