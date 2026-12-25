@@ -4,7 +4,7 @@ import { addNotice, clearNotices } from '@/lib/notices';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { keyVersionOf } from '@/lib/ai-key-refusals';
-import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, forgetModelTurns, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
+import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
 import { servedModel } from '@/lib/ai-key-model-list';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
@@ -31,7 +31,6 @@ const endsRuns = () => ({ where: { ...checked(hosted), downSince: null, OR: [{ f
 const downNow = (key: KeyRow, over: Partial<KeyRow> = {}): KeyRow => ({ ...key, downSince: new Date('2026-10-19T12:00:00Z'), ...over });
 
 beforeEach(() => {
-  forgetModelTurns();
   for (const fn of [...Object.values(db), notice, clear, probe, chat]) fn.mockReset();
   db.updateMany.mockResolvedValue({ count: 1 });
   (prisma.$transaction as jest.Mock).mockReset().mockImplementation(async (work: (tx: unknown) => unknown) => work(prisma));
@@ -435,8 +434,9 @@ describe('recordReply', () => {
         if (data.refusedInARow) refused += 1;
         return { refusedInARow: refused, failedReplies: 1 };
       });
-      db.updateMany.mockImplementation(async ({ data }: { data: { refusedInARow?: number } }) => {
-        if (data.refusedInARow === 0) refused = 0;
+      db.updateMany.mockImplementation(async ({ where, data }: { where: { healthCheckedAt?: unknown }; data: { refusedInARow?: number } }) => {
+        // The write that starts a stale run over matches nothing here: this run was checked just now
+        if (data.refusedInARow === 0 && !where.healthCheckedAt) refused = 0;
         return { count: 1 };
       });
     });
@@ -549,9 +549,9 @@ describe('recordReply', () => {
     });
 
     it.each([
-      ['refused too', { ok: false, reason: 'rejected', status: 403, message: 'no' }, 2],
-      ['passed', { ok: true }, 1],
-    ])('takes a 403’s refusal back only when the check finds the key itself dead (the check %s)', async (_what, answer, writes) => {
+      ['refused too', { ok: false, reason: 'rejected', status: 403, message: 'no' }, 1],
+      ['passed', { ok: true }, 2],
+    ])('counts a 403 only once its check does not find the key itself dead (the check %s)', async (_what, answer, writes) => {
       const raw = prisma.$executeRaw as unknown as jest.Mock;
       raw.mockReset().mockResolvedValue(1);
       const query = jest.fn(async (strings: string[]) => (strings.join('?').includes('FROM "bots_ai_providers"') ? [{ model: 'deepseek-chat' }] : [{ ai_provider_ref: 'key-1', ai_model: null }]));
@@ -561,30 +561,55 @@ describe('recordReply', () => {
       chat.mockResolvedValue(answer);
       await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
       expect(raw).toHaveBeenCalledTimes(writes);
-      if (writes === 2) expect((raw.mock.calls[1][0] as string[]).join('?')).toContain('"down_since" IS NOT NULL');
+      // The run is opened with nothing added to it
+      expect(raw.mock.calls[0][5]).toBe(0);
+      if (writes === 2) expect((raw.mock.calls[1][0] as string[]).join('?')).toContain('"down_since" IS NULL');
     });
 
-    it('takes a refusal back only from the run it was added to, by the run’s name in the database', async () => {
+    it('counts a 403 only into the run it was opened for, by the run’s name in the database', async () => {
       const raw = prisma.$executeRaw as unknown as jest.Mock;
       raw.mockReset().mockResolvedValue(1);
       const query = jest.fn(async (strings: string[]) => (strings.join('?').includes('FROM "bots_ai_providers"') ? [{ model: 'deepseek-chat', refused_bricks: {} }] : [{ ai_provider_ref: 'key-1', ai_model: null }]));
       (prisma.$transaction as jest.Mock).mockReset().mockImplementation(async (work: (tx: unknown) => unknown) => work({ botsAiProvider: db, $queryRaw: query, $executeRaw: raw }));
       db.findFirst.mockResolvedValue(withModel());
       probe.mockResolvedValue(list);
-      chat.mockResolvedValue({ ok: false, reason: 'rejected', status: 403, message: 'no' });
+      chat.mockResolvedValue({ ok: true });
       await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
-      const [counted, tookBack] = raw.mock.calls;
-      const name = counted[2];
-      expect(counted[1]).toBe('run:bot-1');
-      expect((tookBack[0] as string[]).join('?')).toContain('"refused_bricks" ->> ? = ?');
-      expect(tookBack.slice(-2)).toEqual(['run:bot-1', name]);
+      const [opened, counted] = raw.mock.calls;
+      const name = opened[2];
+      expect(opened[1]).toBe('run:bot-1');
+      expect((counted[0] as string[]).join('?')).toContain('"refused_bricks" ->> ? = ?');
+      expect(counted.slice(-2)).toEqual(['run:bot-1', name]);
+    });
+
+    it('holds a check that is out for half a minute past its last sign of life, so one lost to a restart is made again soon', async () => {
+      jest.useFakeTimers({ now: new Date('2026-12-25T10:00:00Z') });
+      try {
+        db.findFirst.mockResolvedValue(withModel());
+        probe.mockResolvedValue(list);
+        let answer: (value: { ok: boolean }) => void = () => {};
+        chat.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+        const report = recordReply('key-1', forbidden);
+        await jest.advanceTimersByTimeAsync(0);
+        const stamps = () => db.updateMany.mock.calls.map(([call]) => call.data.healthCheckedAt).filter(Boolean) as Date[];
+        const dueIn = (stamp: Date) => stamp.getTime() + RECHECK_MS - Date.now();
+        expect(dueIn(stamps()[0])).toBe(30_000);
+        await jest.advanceTimersByTimeAsync(40_000);
+        expect(dueIn(stamps().at(-1) as Date)).toBeGreaterThan(20_000);
+        answer({ ok: true });
+        await report;
+        // Once it is over the next one waits the usual five minutes
+        expect(dueIn(stamps().at(-1) as Date)).toBe(RECHECK_MS);
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it('takes a key Down from a reply’s check only while the check time is still that check’s own', async () => {
       db.findFirst.mockResolvedValue(withModel());
       probe.mockResolvedValue({ ok: false, reason: 'rejected', message: 'no' });
       await recordReply('key-1', forbidden);
-      const claimedAt = db.updateMany.mock.calls[2][0].data.healthCheckedAt;
+      const claimedAt = db.updateMany.mock.calls[3][0].data.healthCheckedAt;
       expect(downWrites()[0][0].where).toMatchObject({ healthCheckedAt: claimedAt, checkClaim: 'run-1' });
     });
 
@@ -593,26 +618,28 @@ describe('recordReply', () => {
       probe.mockResolvedValue(list);
       chat.mockResolvedValue({ ok: true });
       await recordReply('key-1', forbidden);
-      const [[held], [name], [claim], [passed]] = db.updateMany.mock.calls;
+      const [[held], [stale], [name], [claim], [passed]] = db.updateMany.mock.calls;
       // The key's row is taken first, so no reply that works lands between naming the run and reading the name
       expect(held.data).toEqual({ refusedInARow: { increment: 0 } });
+      // A run nobody has added to in a day is started over
+      expect(stale).toEqual({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null, healthCheckedAt: { lt: expect.any(Date) } }, data: { refusedInARow: 0, checkClaim: null } });
       expect(name).toEqual({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null, checkClaim: null }, data: { checkClaim: expect.any(String) } });
       expect(claim.where).toMatchObject({ checkClaim: 'run-1' });
       // ...and what the check then writes is limited to its own claim, so a reply that worked meanwhile leaves it nothing to write
       expect(passed.where).toEqual({ ...checked(hosted), healthCheckedAt: claim.data.healthCheckedAt, checkClaim: 'run-1' });
     });
 
-    it('gives no verdict from a check whose claim was lost, so a Brick’s refusal is not taken back', async () => {
+    it('gives no verdict from a check whose claim was lost, so the Brick’s refusal still counts', async () => {
       const raw = prisma.$executeRaw as unknown as jest.Mock;
       raw.mockReset().mockResolvedValue(1);
       (prisma.$queryRaw as unknown as jest.Mock).mockReset().mockImplementation(async (strings: string[]) => (strings.join('?').includes('FROM "bots_ai_providers"') ? [{ model: 'deepseek-chat' }] : [{ ai_provider_ref: 'key-1', ai_model: null }]));
       (prisma.$transaction as jest.Mock).mockImplementation(async (work: (tx: unknown) => unknown) => work({ botsAiProvider: db, $queryRaw: prisma.$queryRaw, $executeRaw: raw }));
       db.findFirst.mockResolvedValue(withModel());
-      db.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+      db.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
       probe.mockResolvedValue({ ok: false, reason: 'rejected', message: 'no' });
       await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
-      // The one write is the count going up
-      expect(raw).toHaveBeenCalledTimes(1);
+      // The run is opened, then counted
+      expect(raw).toHaveBeenCalledTimes(2);
     });
 
     it('spends no check on a key the Brick has moved off since the report', async () => {
@@ -636,7 +663,7 @@ describe('recordReply', () => {
       db.findUnique.mockResolvedValue({ checkClaim: null });
       await recordReply('key-1', forbidden);
       expect(probe).not.toHaveBeenCalled();
-      expect(db.updateMany).toHaveBeenCalledTimes(2);
+      expect(db.updateMany).toHaveBeenCalledTimes(3);
     });
 
     it('counts a 403 the check passed as that Brick’s request turned down', async () => {
@@ -659,8 +686,8 @@ describe('recordReply', () => {
       db.findFirst.mockResolvedValue(withModel());
       probe.mockResolvedValue({ ok: false, reason: 'busy', message: 'busy' });
       await recordReply('key-1', forbidden, 'bot-1', 'deepseek-chat');
-      // The one write is the count going up: nothing takes it back
-      expect(raw).toHaveBeenCalledTimes(1);
+      // The run is opened, then counted
+      expect(raw).toHaveBeenCalledTimes(2);
     });
 
     it.each([
@@ -678,11 +705,11 @@ describe('recordReply', () => {
 
     it('writes nothing more when newer state overtook the check before it ended', async () => {
       db.findFirst.mockResolvedValue(withModel());
-      db.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+      db.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
       probe.mockResolvedValue({ ok: false, reason: 'rejected', message: 'no' });
       await recordReply('key-1', forbidden);
-      // The two writes that name the run, the claim of the check, and the Down write that found its claim gone
-      expect(db.updateMany).toHaveBeenCalledTimes(4);
+      // The three writes that name the run, the claim of the check, the Down write that found its claim gone, and the check's time
+      expect(db.updateMany).toHaveBeenCalledTimes(6);
     });
 
     it.each([
@@ -711,12 +738,13 @@ describe('recordReply', () => {
       await recordReply('key-1', forbidden);
       expect(probe).not.toHaveBeenCalled();
       expect(chat).not.toHaveBeenCalled();
-      expect(db.updateMany).toHaveBeenCalledTimes(3);
-      const { where, data } = db.updateMany.mock.calls[2][0];
+      expect(db.updateMany).toHaveBeenCalledTimes(4);
+      const { where, data } = db.updateMany.mock.calls[3][0];
       expect(where).toMatchObject({ providerId: 'key-1', downSince: null });
       expect(where.OR[0]).toEqual({ healthCheckedAt: null });
-      expect(data.healthCheckedAt.getTime()).toBeGreaterThanOrEqual(before);
-      expect(data.healthCheckedAt.getTime() - where.OR[1].healthCheckedAt.lt.getTime()).toBe(RECHECK_MS);
+      expect(where.OR[1].healthCheckedAt.lt.getTime()).toBeGreaterThanOrEqual(before - RECHECK_MS);
+      // Claimed as out now: due again in half a minute if this copy stops saying so
+      expect(data.healthCheckedAt.getTime() - where.OR[1].healthCheckedAt.lt.getTime()).toBe(30_000);
     });
   });
 
@@ -762,7 +790,7 @@ describe('recordReply', () => {
       await recordReply('key-1', { ok: false, status: 400 }, 'bot-1', 'm-key');
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).toContain('jsonb_set("refused_bricks"');
-      expect(sqlOf()).toContain("COALESCE((\"refused_bricks\" ->> ?)::int, 0) + 1");
+      expect(sqlOf()).toContain("COALESCE((\"refused_bricks\" ->> ?)::int, 0) + ?::int");
       expect(raw.mock.calls[0].slice(1)).toContain('bot-1');
       expect(notice).not.toHaveBeenCalled();
     });
@@ -773,7 +801,7 @@ describe('recordReply', () => {
       expect(raw).toHaveBeenCalledTimes(1);
       expect(sqlOf()).not.toContain('jsonb_object_keys');
       expect(sqlOf()).not.toContain('CASE');
-      expect(raw.mock.calls[0].slice(1)).toEqual(['run:brick-21', expect.any(String), 'brick-21', 'brick-21', 'key-1']);
+      expect(raw.mock.calls[0].slice(1)).toEqual(['run:brick-21', expect.any(String), 'brick-21', 'brick-21', 1, 'key-1']);
     });
 
     it('only the key owner\'s own Bricks count: a room bot or a bot of someone else leaves the run alone', async () => {
@@ -1068,11 +1096,30 @@ describe('checkKey and checkAndRecord', () => {
       expect(chat).toHaveBeenCalledTimes(1);
     });
 
+    it('a key Down for credit is asked for a reply as long as its Bricks ask for, the shortest of them', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['deepseek-chat'] });
+      chat.mockResolvedValue({ ok: true });
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ maxReplyTokens: null }, { maxReplyTokens: 4000 }]);
+      expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: true });
+      expect(chat).toHaveBeenLastCalledWith(expect.objectContaining({ maxTokens: 4000 }));
+      // No Brick on it: the key's own limit
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue([]);
+      expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: true });
+      expect(chat).toHaveBeenLastCalledWith(expect.objectContaining({ maxTokens: 32000 }));
+      // Down for anything else, credit is not the question
+      expect(await checkKey(downNow(withModel(hosted), { downReason: 'errors' }))).toEqual({ ok: true });
+      expect(chat).toHaveBeenLastCalledWith(expect.objectContaining({ maxTokens: 500 }));
+    });
+
     it('a Down key is asked at a normal reply size, and a model that refuses even that leaves it as it is', async () => {
       probe.mockResolvedValue({ ok: true, models: ['something-else'] });
       chat.mockResolvedValue({ ok: true });
       expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: true });
-      expect(chat).toHaveBeenLastCalledWith(expect.objectContaining({ maxTokens: 500 }));
+      // A length the model won't take is asked again at the usual one
+      chat.mockClear();
+      chat.mockResolvedValueOnce(badRequest).mockResolvedValueOnce({ ok: true });
+      expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: true });
+      expect(chat.mock.calls.map(([call]) => call.maxTokens)).toEqual([32000, 500]);
       chat.mockResolvedValue(badRequest);
       expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: false, busy: true, message: badRequest.message });
       chat.mockResolvedValue({ ok: false, reason: 'other', badRequest: true, message: 'refused on the other route' });
@@ -1087,7 +1134,7 @@ describe('checkKey and checkAndRecord', () => {
     it('a Down key with no saved model has its listed models asked at a normal reply size too', async () => {
       probe.mockResolvedValue({ ok: true, models: ['deepseek-chat'] });
       chat.mockResolvedValue({ ok: true });
-      expect(await checkKey(downNow({ ...hosted, model: null }, { downReason: 'credit' }))).toMatchObject({ ok: true });
+      expect(await checkKey(downNow({ ...hosted, model: null }, { downReason: 'errors' }))).toMatchObject({ ok: true });
       expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'deepseek-chat', withTool: true, maxTokens: 500 }));
     });
 
@@ -1219,10 +1266,14 @@ describe('checkKey and checkAndRecord', () => {
       probe.mockResolvedValue({ ok: true, models: [], facts: {} });
       (prisma.bot.findMany as jest.Mock).mockResolvedValue(['m1', 'm2', 'm3', 'm4', 'm5'].map((aiModel) => ({ aiModel })));
       chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
+      const noted = prisma.$executeRaw as unknown as jest.Mock;
+      noted.mockReset().mockResolvedValue(1);
       await checkKey(downNow(hosted));
       expect(chat.mock.calls.map(([call]) => call.model).slice(0, 3)).toEqual(['m1', 'm2', 'm3']);
+      // Where the next one starts is kept on the key, so a restart carries on from there
+      expect(noted.mock.calls[0].slice(1)).toEqual([3, 'key-1']);
       chat.mockClear();
-      await checkKey(downNow(hosted));
+      await checkKey(downNow(hosted, { settings: { kind: 'deepseek', askedFrom: 3 } }));
       expect(chat.mock.calls.map(([call]) => call.model).slice(0, 3)).toEqual(['m4', 'm5', 'm1']);
     });
 

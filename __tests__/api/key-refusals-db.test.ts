@@ -19,7 +19,7 @@ import { saveMeterSettings } from '@/lib/meter';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
-import { checkAndRecord, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
+import { checkAndRecord, checkKey, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { askRefusedModelsIfDue, markModels } from '@/lib/ai-key-model-marks';
@@ -95,7 +95,7 @@ run('a key\'s refused replies, in a real database', () => {
   });
 
   // The other copy of Orbit is stood in for by what it writes: it clears the run and counts two new refusals while this one's check is out
-  it('takes a refusal back from the run it was added to, never from one started again while the key was checked', async () => {
+  it('counts a 403 only into the run it was opened for, never into one started again while the key was checked', async () => {
     const sara = await person('sara');
     const providerId = await keyOf(sara.id);
     const brick = await createBrick({ ownerId: sara.id, name: 'Refused' });
@@ -104,7 +104,7 @@ run('a key\'s refused replies, in a real database', () => {
     const rejected = { ok: false as const, reason: 'rejected' as const, message: 'no' };
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x'], facts: {} });
 
-    // The run stays: the check finds the key dead, so the refusal is taken back
+    // The check finds the key dead, so the refusal is never counted
     (probeChat as jest.Mock).mockResolvedValueOnce(rejected);
     await recordReply(providerId, { ok: false, status: 403 }, brick.id, 'gpt-x');
     expect(await runOf(providerId)).toEqual({});
@@ -604,6 +604,35 @@ run('a key\'s refused replies, in a real database', () => {
   const ok = { ok: true };
   const busy = { ok: false, reason: 'busy', message: 'busy' };
   const broke = { ok: false, reason: 'credit', status: 402, message: 'no credit' };
+
+  it('a count left from days ago is started over, not added to', async () => {
+    const key = await listedKey('sara', ['gpt-x'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 4, checkClaim: 'old', healthCheckedAt: new Date(Date.now() - 2 * DAY) } });
+    await recordReply(key.providerId, { ok: false, status: 402 });
+    expect(await key.read()).toMatchObject({ refusedInARow: 1, downSince: null });
+  });
+
+  it('keeps where the next check starts among the Bricks’ models on the key, so a restart carries on', async () => {
+    const owner = await person('sara');
+    const providerId = await keyOf(owner.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { model: null, settings: { kind: 'lmstudio', modelCount: 5 }, endpoint: 'https://lm.example.test', downSince: new Date(), downReason: 'errors' } });
+    const bricks = [];
+    for (const model of ['m1', 'm2', 'm3', 'm4', 'm5']) {
+      const brick = await createBrick({ ownerId: owner.id, name: `Brick ${model}` });
+      await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: providerId, aiModel: model } });
+      bricks.push(brick);
+    }
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: [], facts: {} });
+    (probeChat as jest.Mock).mockReset().mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
+    const read = () => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    const asked = () => (probeChat as jest.Mock).mock.calls.map(([call]) => call.model).slice(0, 3);
+    await checkKey(await read());
+    expect(asked()).toEqual(['m1', 'm2', 'm3']);
+    expect((await read()).settings).toMatchObject({ kind: 'lmstudio', modelCount: 5, askedFrom: 3 });
+    (probeChat as jest.Mock).mockClear();
+    await checkKey(await read());
+    expect(asked()).toEqual(['m4', 'm5', 'm1']);
+  });
 
   it('passing failures on the owner’s model never change it', async () => {
     const key = await listedKey('sara', ['gpt-x', 'big'], (model) => (model === 'gpt-x' ? busy : ok));

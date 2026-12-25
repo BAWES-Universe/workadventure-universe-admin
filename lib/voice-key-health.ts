@@ -6,6 +6,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { checkVoiceKeyWithCompany } from '@/lib/voice-key-check';
 import { isOwnSpeechAdapter, loadOwnSpeechServer } from '@/lib/voice-own-server';
 import { voiceKeyVersion } from '@/lib/voice-key-version';
+import { RUN_STALE_MS, heldStamp, whileHeld } from '@/lib/key-recheck';
 import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, REFUSED_IN_A_ROW_TO_DOWN, judgeFailedReply, type DownReason, type ReplyVerdict } from '@/lib/ai-key-health';
 
 /**
@@ -107,6 +108,8 @@ async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, stat
   // key's row, so the name read is the one this refusal joined. A check is claimed, and counts, only while the key still carries it
   const run = refusals(part);
   const claim = await prisma.$transaction(async (tx) => {
+    // Every refusal claims a check or finds one claimed minutes ago, so a check time this old means nothing was refused since
+    await tx.voiceProvider.updateMany({ where: { ...working, healthCheckedAt: { lt: new Date(now.getTime() - RUN_STALE_MS) } }, data: { refusedRecognition: 0, refusedSpeech: 0, checkClaim: null } });
     const counted = await tx.voiceProvider.updateMany({ where: working, data: { [run]: { increment: 1 } } });
     if (counted.count === 0) return null;
     await tx.voiceProvider.updateMany({ where: { ...working, checkClaim: null }, data: { checkClaim: randomUUID() } });
@@ -118,12 +121,19 @@ async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, stat
     // Down only while the run is still long enough, decided in that statement: a call that worked meanwhile has ended it
     if (await markDown(id, status === 402 ? 'credit' : 'errors', part, now, { ...asRead, [run]: { gte: REFUSED_IN_A_ROW_TO_DOWN } })) return;
     if (!claim || !(await mayCheck())) return;
+    const held = { at: heldStamp(now) };
     const claimed = await prisma.voiceProvider.updateMany({
       where: { ...working, checkClaim: claim, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
-      data: { healthCheckedAt: now },
+      data: { healthCheckedAt: held.at },
     });
-    // Only while this claim still stands: after a call that worked, or a key that went Down and came back, the answer no longer counts
-    if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, { ...asRead, healthCheckedAt: now, checkClaim: claim });
+    if (claimed.count === 0) return;
+    const move = async (from: Date, to: Date) => (await prisma.voiceProvider.updateMany({ where: { id, healthCheckedAt: from }, data: { healthCheckedAt: to } })).count > 0;
+    try {
+      // Only while this claim still stands: after a call that worked, or a key that went Down and came back, the answer no longer counts
+      if (await whileHeld(held, move, () => turnedAway(row))) await markDown(id, 'rejected', null, now, { ...asRead, healthCheckedAt: held.at, checkClaim: claim });
+    } finally {
+      await move(held.at, now);
+    }
   } catch (error) {
     console.error('[VoiceKeys] The check after a refused call failed:', error instanceof Error ? error.message : 'unknown');
   }

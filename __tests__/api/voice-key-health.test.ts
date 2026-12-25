@@ -253,6 +253,24 @@ describe('what the bot server reports', () => {
       expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 1 });
     });
 
+    it('starts a run left from days ago over, rather than adding to it', async () => {
+      asked(200);
+      rows[0] = row({ refusedSpeech: REFUSED_IN_A_ROW_TO_DOWN - 1, checkClaim: 'old', healthCheckedAt: new Date(THEN.getTime() - 2 * 24 * 60 * 60_000) });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(1));
+      expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 1 });
+    });
+
+    it('holds a check that is out for half a minute only, and waits the usual time once it is over', async () => {
+      let during: Date | null = null;
+      jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
+        during = rows[0].healthCheckedAt as Date;
+        return new Response('{}', { status: 200 });
+      });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(10));
+      expect(during).toEqual(new Date(at(10).getTime() - 5 * 60_000 + 30_000));
+      expect(rows[0]).toMatchObject({ downSince: null, healthCheckedAt: at(10) });
+    });
+
     it('drops a speech check’s answer when listening worked while its company was asked', async () => {
       jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
         await reportVoiceKeyCall('k1', 'recognition', { ok: true }, at(2));
