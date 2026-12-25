@@ -156,7 +156,7 @@ describe('passwords and keys are taken out on the computer, before anything is c
 
   it('a private key in an ordinary file: not by search, not by reading into the middle of it', () => {
     write('secret.txt', `notes\n-----BEGIN RSA PRIVATE KEY-----\n${body}\n${body}\n-----END RSA PRIVATE KEY-----\nafter\n`);
-    expect(matches('MIIB')).toEqual([expect.objectContaining({ line: 3, text: HIDDEN_LINE }), expect.objectContaining({ line: 4, text: HIDDEN_LINE })]);
+    expect(matches('MIIB')).toEqual([]);
     const whole = run({ verb: 'read', path: 'Outputs/secret.txt' });
     expect(whole.text).toBe(`notes\n${HIDDEN_LINE}\nafter\n`);
     for (const offset of [6, 10, 30, 70]) expect(said(run({ verb: 'read', path: 'Outputs/secret.txt', offset }))).not.toContain('MIIB');
@@ -164,7 +164,8 @@ describe('passwords and keys are taken out on the computer, before anything is c
 
   it('a long line with its clue far before the match shows none of it', () => {
     write('long.json', `{"password": "${'x'.repeat(400)}endofit"}\n`);
-    expect(matches('endofit')).toEqual([expect.objectContaining({ text: HIDDEN_LINE })]);
+    expect(matches('endofit')).toEqual([]);
+    expect(matches('password')).toEqual([expect.objectContaining({ text: HIDDEN_LINE })]);
     expect(said(run({ verb: 'read', path: 'Outputs/long.json' }))).not.toContain('xxxx');
   });
 
@@ -263,5 +264,91 @@ describe('secrets a page or a line break could let through', () => {
   it('keeps how long a file plays with the time it was last changed', () => {
     const inventory = inventoryFrom(run({ verb: 'system' }), new Date());
     for (const one of inventory?.media ?? []) expect(one.modifiedAt).toBeGreaterThan(0);
+  });
+});
+
+describe('hidden lines, long lines and swapped files', () => {
+  const write = (content: string) => writeFileSync(join(home, 'Outputs/secret.txt'), content);
+  const read = () => run({ verb: 'read', path: 'Outputs/secret.txt' }).text;
+  const found = (query: string) => run({ verb: 'search', query, path: 'Outputs' }).matches as { line: number; text: string }[];
+  afterAll(() => rmSync(join(home, 'Outputs/secret.txt'), { force: true }));
+
+  it('does not let a search confirm a guess at what a hidden line holds', () => {
+    write('export DB_PASSWORD=hunter22\ntoken: "abc123def"\nhunter\n');
+    for (const guess of ['=h', 'd=hunter', 'abc123', ': "a']) expect(found(guess)).toEqual([]);
+    expect(found('db_password')).toEqual([expect.objectContaining({ line: 1, text: HIDDEN_LINE })]);
+    expect(found('hunter')).toEqual([expect.objectContaining({ line: 3, text: 'hunter' })]);
+  });
+
+  it.each(['passwords: hunter22', 'secrets = hunter22', 'userPassword2: hunter22', 'Passcode: hunter22', 'pw: hunter22', 'token2=hunter22'])('hides %s', (line) => {
+    write(`${line}\nnext\n`);
+    expect(read()).toBe(`${HIDDEN_LINE}\nnext\n`);
+    expect(redactFileText(line)).toBe(HIDDEN_LINE);
+  });
+
+  it.each([
+    ['the second name on a line', 'password: "", token:\nhunter22\nname: chef\n'],
+    ['a second name after a value', 'password=abc token=\nhunter22\nname: chef\n'],
+    ['lines that end the Windows way', 'password:\r\n  hunter22\r\nname: chef\r\n'],
+  ])('hides the next line for %s', (_, content) => {
+    write(content);
+    for (const shown of [read(), redactFileText(content)]) {
+      expect(shown).not.toContain('hunter');
+      expect(shown).toContain('name: chef');
+    }
+  });
+
+  it.each(['name = input("Password: ")\nprint(name)\ndone\n', 'print("Enter the token:")\nrun()\ndone\n'])('reads on after a prompt: %s', (content) => {
+    write(content);
+    for (const shown of [read(), redactFileText(content)]) expect(shown.endsWith('done\n')).toBe(true);
+  });
+
+  it('keeps a key hidden that begins inside a very long line', () => {
+    write(`-----BEGIN PRIVATE KEY-----${' '.repeat(1_100_000)}\nQUJDREVGR0g\n-----END PRIVATE KEY-----\nafter\n`);
+    expect(read()).toBe(`[a very long line is not shown]\n${HIDDEN_LINE}\nafter\n`);
+    expect(found('QUJD')).toEqual([]);
+  });
+
+  it('shows nothing after a very long line that names a secret', () => {
+    write(`password:${' '.repeat(1_100_000)}\n  hunter22\nmore\n`);
+    expect(read()).toBe(`[a very long line is not shown]\n${HIDDEN_LINE}\n`);
+  });
+
+  it.each([
+    ['a repeated name with dashes', 'token-'.repeat(33_000)],
+    ['a repeated name with underscores', 'password_'.repeat(22_000)],
+    ['a repeated flag', '--token'.repeat(28_000)],
+    ['a repeated token start', 'eyJ-'.repeat(50_000)],
+    ['many spaces', `password:${' '.repeat(200_000)}x`],
+    ['one run of letters', 'a'.repeat(200_000)],
+    ['names in quotes', 'password: " " '.repeat(14_000)],
+    ['names with no value', 'token='.repeat(33_000)],
+    ['a key that never names itself', `-----BEGIN ${'PRIVATE KEY '.repeat(16_000)}`],
+  ])('reads a very long line in good time: %s', (_, line) => {
+    write(`${line}\n`);
+    const began = Date.now();
+    expect(typeof read()).toBe('string');
+    expect(Date.now() - began).toBeLessThan(10_000);
+  });
+
+  it('opens no file through a folder that was swapped for a link', () => {
+    const script = Buffer.from(/printf %s '([^']+)'/.exec(lookCommand({ verb: 'files' }))![1], 'base64').toString('utf8');
+    const trial = `${script.slice(0, script.indexOf("verb = ask.get('verb')"))}
+os.makedirs(os.path.join(HOME, 'Outputs/swap'), exist_ok=True)
+open(os.path.join(HOME, 'Outputs/swap/relay.json'), 'w').write('fine')
+checked = inside('Outputs/swap/relay.json')
+os.close(open_inside(checked))
+import shutil
+shutil.rmtree(os.path.join(HOME, 'Outputs/swap'))
+os.symlink(os.path.join(HOME, '.universe'), os.path.join(HOME, 'Outputs/swap'))
+try:
+    open_inside(checked)
+    print('opened')
+except OSError:
+    print('refused')
+os.remove(os.path.join(HOME, 'Outputs/swap'))
+`;
+    const asked = Buffer.from(JSON.stringify({ verb: 'files' })).toString('base64');
+    expect(execFileSync('python3', ['-I', '-', asked], { input: trial, env: { ...process.env, HOME: home }, encoding: 'utf8' }).trim()).toBe('refused');
   });
 });

@@ -166,14 +166,15 @@ async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unk
     const awake = provider.awakeOnce ? await provider.awakeOnce(ref, AWAKE_TIMEOUT_MS) : await provider.awake(ref);
     if (!awake) return 'asleep';
     let gone: NotNow | null = null;
-    const done = await readBesideJob(botId, async () => {
+    const done = await readBesideJob(botId, async (stillOn) => {
       // Read again right before the command: the job may have ended, the machine gone to rest or control started to move while the provider was asked
       const [still, holding] = await Promise.all([
         prisma.brickComputer.findUnique({ where: { botId } }),
         prisma.computerJob.count({ where: { botId, status: { in: HOLDING } } }),
       ]);
       if (still?.controlState === 'fencing' || still?.controlState === 'returning') gone = 'changing_hands';
-      else if (!still || still.providerRef !== ref || !still.enabled || still.machine !== 'working' || holding === 0) gone = 'asleep';
+      // A rest that stopped waiting for this look has gone ahead: a command now would wake the computer again
+      else if (!stillOn() || !still || still.providerRef !== ref || !still.enabled || still.machine !== 'working' || holding === 0) gone = 'asleep';
       return gone ? null : provider.exec(ref, lookCommand(ask), { timeoutMs: LOOK_TIMEOUT_MS });
     });
     if (!done) return gone ?? 'changing_hands';

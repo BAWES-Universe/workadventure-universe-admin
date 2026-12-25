@@ -161,30 +161,42 @@ export function holdScreenWrites(botId: string): () => void {
 }
 
 /** The looks the Brick is taking at its computer right now (lib/computer-look.ts), by Brick: each is a command of its own, so the fence waits for them as it waits for a status write. */
-const looking = new Map<string, Set<Promise<unknown>>>();
+interface Look {
+  done: Promise<unknown>;
+  /** Set once a rest has stopped waiting for this look: it may send nothing from then on. */
+  given: boolean;
+}
+const looking = new Map<string, Set<Look>>();
 
-/** Runs one read-only command beside the job that holds the computer. Null when the take-over fence is running (or about to): nothing is sent then. */
-export async function readBesideJob<T>(botId: string, run: () => Promise<T>): Promise<T | null> {
+/** Runs one read-only command beside the job that holds the computer. Null when the take-over fence is running (or about to): nothing is sent then. `run` asks `stillOn` right before it sends. */
+export async function readBesideJob<T>(botId: string, run: (stillOn: () => boolean) => Promise<T>): Promise<T | null> {
   if (held.has(botId)) return null;
-  const reading = run();
-  const set = looking.get(botId) ?? new Set<Promise<unknown>>();
-  set.add(reading);
+  const look: Look = { done: Promise.resolve(), given: false };
+  const reading = run(() => !look.given);
+  look.done = reading;
+  const set = looking.get(botId) ?? new Set<Look>();
+  set.add(look);
   looking.set(botId, set);
   try {
     return await reading;
   } finally {
-    set.delete(reading);
+    set.delete(look);
     if (set.size === 0 && looking.get(botId) === set) looking.delete(botId);
   }
 }
 
-/** Waits until the looks at this computer that are running now have ended (at most `maxMs`): a rest sent under one could be woken again by it. */
+/** Waits until the looks at this computer that are running now have ended (at most `maxMs`): a rest sent under one could be woken again by it. One that has not ended by then is told to send nothing. */
 export async function untilLooked(botId: string, maxMs: number = WRITE_TIMEOUT_MS + 5_000): Promise<void> {
   const reads = [...(looking.get(botId) ?? [])];
   if (reads.length === 0) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([Promise.allSettled(reads), new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); timer.unref?.(); })]);
+  let ended = false;
+  await Promise.race([
+    Promise.allSettled(reads.map((look) => look.done)).then(() => { ended = true; }),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); timer.unref?.(); }),
+  ]);
   clearTimeout(timer);
+  if (!ended) for (const look of reads) look.given = true;
 }
 
 /** Waits until a status write that is running on this computer has ended, and any look at it (at most `maxMs`: a command that hangs is not waited for for ever). */

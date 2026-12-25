@@ -17,7 +17,7 @@ jest.mock('@/lib/db', () => ({
 jest.mock('@/lib/computer-provider', () => ({ getComputerProvider: () => ({ kind: 'real', exec: (...args: unknown[]) => (jest.requireMock('@/lib/computer-provider') as { exec: (...a: unknown[]) => unknown }).exec(...args) }), exec: jest.fn() }));
 
 import { prisma } from '@/lib/db';
-import { QUIET_WRITE_MS, holdScreenWrites, readBesideJob, untilScreenWritten, homeStatusFile, homeStatusOf, homeWriteCommand, resetScreenHomeForTests, showAfterHandsChanged, showJobOnScreen, showOnScreen, type HomeJob } from '@/lib/computer-screen-home';
+import { QUIET_WRITE_MS, holdScreenWrites, readBesideJob, untilLooked, untilScreenWritten, homeStatusFile, homeStatusOf, homeWriteCommand, resetScreenHomeForTests, showAfterHandsChanged, showJobOnScreen, showOnScreen, type HomeJob } from '@/lib/computer-screen-home';
 
 const job = (over: Partial<HomeJob> = {}): HomeJob => ({ title: 'Blender live view', status: 'running', stepDone: 2, stepTotal: 6, stepLabel: 'Installing Blender 4.5', waitingFor: null, startedAt: new Date('2026-12-05T10:00:00Z'), ...over });
 const mockDb = prisma as unknown as { brickComputer: { findUnique: jest.Mock }; bot: { findUnique: jest.Mock }; computerJob: { findFirst: jest.Mock; findUnique: jest.Mock } };
@@ -393,6 +393,19 @@ describe('when it is written', () => {
     void untilScreenWritten('bot-1', 1_000).then(() => { done = true; });
     await jest.advanceTimersByTimeAsync(1_000);
     expect(done).toBe(true);
+  });
+
+  it('tells a read that was waited for too long that it may not send anything any more', async () => {
+    let allowed: (() => boolean) | undefined;
+    void readBesideJob('bot-1', (stillOn) => {
+      allowed = stillOn;
+      return new Promise(() => undefined);
+    });
+    expect(allowed?.()).toBe(true);
+    const waited = untilLooked('bot-1', 1_000);
+    await jest.advanceTimersByTimeAsync(1_010);
+    await waited;
+    expect(allowed?.()).toBe(false);
   });
 
   it('has one limit for a read and a write that both never end', async () => {
