@@ -8,6 +8,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
+import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { GET, PATCH, PUT } from '@/app/api/admin/budget/route';
 import { POST as chatRoute } from '@/app/api/bricks/budget-warnings/route';
@@ -20,6 +21,8 @@ import { accountOf, balanceFrom, servicesInUse, type Service } from '@/lib/budge
 import { getLimitsOverview } from '@/lib/limits-overview';
 import { sharedState } from '@/lib/limits-overview-view';
 import { warningBody, type WarningFacts } from '@/lib/budget/values';
+
+jest.mock('@sentry/nextjs', () => ({ ...jest.requireActual('@sentry/nextjs'), captureException: jest.fn() }));
 
 const mockUser: { current: { id: string; email: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
@@ -743,6 +746,9 @@ run('the Budget page and its warnings', () => {
       await look(now);
       const body = (await openNotices(people.boss.id))[0].body;
       expect(body).toBe('$10.00 of $10.00 given this month. No more credit is given out. The platform funding account’s own budget is the one in force, not the number on Limits. Tap to see the limits.');
+      // Short for one person's $5 grant with $2 left: a smaller one still goes out, so it does not say no more is given
+      const short = warningBody({ item: 'share_gifts', fix: 'limit', share: 100, used: 8_000_000, ceiling: 10_000_000, measure: 'usd', ownBudget: true } as WarningFacts);
+      expect(short).toBe('$8.00 of $10.00 given this month. Someone due credit cannot be given it. The platform funding account’s own budget is the one in force, not the number on Limits.');
     } finally {
       await prisma.fundingAccount.update({ where: { id: 'funding-platform' }, data: { budgetMicros: null } });
     }
@@ -756,6 +762,7 @@ run('the Budget page and its warnings', () => {
     try {
       expect((await readBudgetState({ now, services: [] })).shares).toBeNull();
       await expect(look(at(0.01))).resolves.toBe(true);
+      expect(Sentry.captureException).toHaveBeenCalledWith(expect.any(Error), { tags: { area: 'budget' } });
     } finally {
       skips.mockRestore();
       log.mockRestore();

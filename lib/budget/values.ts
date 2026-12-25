@@ -290,8 +290,8 @@ function shareBody(facts: WarningFacts, lang: Lang, timeZone?: string): string {
   // Raising the number on Limits would do nothing here, so it is not offered
   const own = facts.ownBudget ? (ar ? ' المعمول به هو ميزانية حساب التمويل الخاص بالمنصة، لا الرقم في صفحة الحدود.' : ' The platform funding account’s own budget is the one in force, not the number on Limits.') : '';
   if (facts.share !== 100) return `${sum}${own}`;
-  if (own) return `${sum} ${AT_LIMIT.share_gifts[ar ? 1 : 0]}.${own}`;
-  // Gifts and extra can be full with money left: not enough of it for someone who is due credit
+  // Gifts and extra can be full with money left: not enough of it for someone who is due credit. A smaller grant still goes out
+  if (own) return `${sum} ${shortForSomeone(facts) ? (ar ? 'لا يمكن منح شخص رصيده المستحق' : 'Someone due credit cannot be given it') : AT_LIMIT.share_gifts[ar ? 1 : 0]}.${own}`;
   if (shortForSomeone(facts)) {
     const until = facts.resetsAt ? dayWords(new Date(facts.resetsAt), lang, timeZone) : null;
     return ar ? `${sum} لا يمكن منح شخص رصيده المستحق حتى ترفع الحد${until ? ` أو حتى ${until}` : ''}.` : `${sum} Someone due credit cannot be given it until you raise it${until ? `, or until ${until}` : ''}.`;

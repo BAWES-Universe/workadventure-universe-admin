@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { getMeterSettingsStrict } from '@/lib/meter';
 import { INSTANT_ROUTE, sureOf, type Sure } from '@/lib/meter-costs';
@@ -406,6 +407,8 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
     speechSeconds: { used: apps.speech.usedSeconds, ceiling: settings.speechCeilingSeconds },
     // Their own reads failing leaves the balances and the days-left warnings working
     shares: await sharedLimits(now).catch((error) => {
+      // Reported, since the check carries on: the 50%, 75% and 100% warnings would otherwise stop unseen
+      Sentry.captureException(error, { tags: { area: 'budget' } });
       console.error('[Budget] The shared limits could not be read:', error instanceof Error ? error.name : 'unknown');
       return null;
     }),
