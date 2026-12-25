@@ -23,6 +23,7 @@ import { credentialsForBot } from '@/lib/bot-ai-credentials';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { brickIsHereFor, endStaleVisits, keepVisitAlive, placeOfRoomUrl, startVisit, visitState, whereIsBrick } from '@/lib/brick-visit';
 import { mayReadRoomBots, whoMayReadRoomBots } from '@/lib/bot-room-access';
+import { GET as getCard, PUT as putCard } from '@/app/api/bricks/[id]/card/route';
 import { GET as getVisit, POST as postVisit, DELETE as deleteVisit } from '@/app/api/bricks/[id]/visit/route';
 import { POST as roomFeed } from '@/app/api/brick-visits/room/route';
 import { POST as seenFeed } from '@/app/api/brick-visits/seen/route';
@@ -931,6 +932,71 @@ run('bringing a Brick along, in a real database', () => {
       expect(await lets()).toBe(true);
       await prisma.bot.update({ where: { id: brickId }, data: { enabled: false } });
       expect(await lets()).toBe(false);
+    });
+  });
+
+  describe('what its card shows (approved 23 Dec)', () => {
+    const piece = async (title: string, openScope: string, publishedVersion: number | null) =>
+      (await prisma.artifact.create({ data: { ownerId: sara.id, makerBotId: brickId, makerName: 'Brick', title, kind: 'page', openScope, publishedVersion, publishedTitle: publishedVersion ? title : null, publishedAt: publishedVersion ? NOW : null } })).id;
+    const card = async () => getCard(call('GET', `/api/bricks/${brickId}/card`), ids(brickId));
+    const save = async (body: unknown) => putCard(call('PUT', `/api/bricks/${brickId}/card`, body), ids(brickId));
+
+    it('takes only published work of its own from its owner, and shows it to people only while it visits a room they may see', async () => {
+      const open = await piece('Study table', 'public', 1);
+      const linked = await piece('Market loop', 'link', 1);
+      const draft = await piece('Lo-fi for reading', 'me', null);
+      as(sara);
+      expect((await save({ tryFirst: 'Make a loop', work: [draft] })).status).toBe(422);
+      expect((await save({ tryFirst: 'Make a loop', work: [open, linked] })).status).toBe(200);
+      const edit = await getCard(call('GET', `/api/bricks/${brickId}/card?edit=1`), ids(brickId));
+      expect(await edit.json()).toMatchObject({ tryFirst: 'Make a loop', work: [open, linked] });
+
+      as(omar);
+      expect((await save({ tryFirst: null, work: [] })).status).toBe(404);
+      expect((await getCard(call('GET', `/api/bricks/${brickId}/card?edit=1`), ids(brickId))).status).toBe(404);
+      // Not visiting: nobody else can read it
+      expect((await card()).status).toBe(404);
+      await startVisit(brickId, sara.id, universes.open.roomUrl);
+      expect(await (await card()).json()).toMatchObject({ tryFirst: 'Make a loop', work: [{ id: open, title: 'Study table' }, { id: linked, title: 'Market loop' }] });
+      // Unpublished later: it leaves the card by itself
+      await prisma.artifact.update({ where: { id: linked }, data: { publishedVersion: null, publishedTitle: null, publishedAt: null } });
+      expect((await (await card()).json()).work).toEqual([{ id: open, title: 'Study table', kind: 'page' }]);
+      await prisma.artifact.deleteMany({ where: { id: { in: [open, linked, draft] } } });
+    });
+
+    it('answers nobody the Brick is not visiting for, and drops a piece that is narrowed after it was picked', async () => {
+      const open = await piece('Study table', 'public', 1);
+      as(sara);
+      expect((await save({ tryFirst: 'Make a loop', work: [open] })).status).toBe(200);
+      await startVisit(brickId, sara.id, universes.open.roomUrl);
+      as(omar);
+      expect((await card()).status).toBe(200);
+
+      // The universe stops taking visiting Bricks
+      await prisma.universe.update({ where: { id: universes.open.id }, data: { allowVisitingBricks: false } });
+      expect((await card()).status).toBe(404);
+      await prisma.universe.update({ where: { id: universes.open.id }, data: { allowVisitingBricks: true } });
+
+      // The person asking is banned from it
+      const ban = await prisma.ban.create({ data: { userId: omar.id, universeId: universes.open.id, isActive: true } });
+      expect((await card()).status).toBe(404);
+      await prisma.ban.delete({ where: { id: ban.id } });
+
+      // Its owner is banned from it
+      const owners = await prisma.ban.create({ data: { userId: sara.id, universeId: universes.open.id, isActive: true } });
+      expect((await card()).status).toBe(404);
+      await prisma.ban.delete({ where: { id: owners.id } });
+
+      // Picked while Public, then "anyone with the link": the link is not handed to people who meet the Brick
+      await prisma.artifact.update({ where: { id: open }, data: { openScope: 'link' } });
+      // Nor does a Save from a page that still shows it as Public: the owner looks again first
+      as(sara);
+      expect((await save({ tryFirst: 'Make a loop', work: [open], seenPublic: [open] })).status).toBe(422);
+      as(omar);
+      expect((await (await card()).json()).work).toEqual([]);
+      as(sara);
+      expect((await (await getCard(call('GET', `/api/bricks/${brickId}/card?edit=1`), ids(brickId))).json()).work).toEqual([]);
+      await prisma.artifact.delete({ where: { id: open } });
     });
   });
 

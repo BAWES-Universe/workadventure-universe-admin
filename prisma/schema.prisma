@@ -1424,6 +1424,10 @@ model BrickItemRun {
   // How the run was to be reported, kept with the delivery (what a goal that reached its outcome said, its progress, whether it waits): a
   // run handed out again after a restart reports that, not a plain "said". Null for a reminder and for a run from before this.
   deliveredReport  Json?     @map("delivered_report")
+  /// The chat event of the message that told the person about this failed run (the `told` call). Null for a run nobody was told about.
+  toldEventId      String?   @map("told_event_id") @db.VarChar(255)
+  /// What the run's message was, in a few words, for its row in "Everything Brick did".
+  headline         String?   @db.VarChar(120)
   /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
   complete         Boolean   @default(false)
 

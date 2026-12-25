@@ -110,7 +110,7 @@ function steady(cadence: Cadence): Cadence {
     case 'daily':
       return { type: 'daily', time: cadence.time, days: [...cadence.days].sort((a, b) => a - b) };
     case 'every':
-      return { type: 'every', minutes: cadence.minutes };
+      return { type: 'every', minutes: cadence.minutes, ...(cadence.from && cadence.to ? { from: cadence.from, to: cadence.to } : {}) };
     case 'once':
       return { type: 'once', at: cadence.at };
     default:

@@ -16,7 +16,8 @@ import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { makeBrick } from '@/lib/brick-make';
-import { claimDueRuns, createItem, finishRun, type NewItemInput } from '@/lib/brick-items';
+import { claimDueRuns, createItem, finishRun, markDelivered, markTold, type NewItemInput } from '@/lib/brick-items';
+import { POST as told } from '@/app/api/bricks/items/runs/[runId]/told/route';
 import { GET as listAll } from '@/app/api/bricks/items/route';
 import { GET as listOne } from '@/app/api/bricks/[id]/items/route';
 import { GET as readOne, PATCH as tap } from '@/app/api/bricks/[id]/items/[itemId]/route';
@@ -133,10 +134,10 @@ run('goals and tasks screens, in a real database', () => {
   it('lists everything Brick did, newest first, failed runs and quiet checks included, a page at a time', async () => {
     const eli = await person('eli');
     const watch = await set(eli, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
-    const outcomes: { state: 'done' | 'failed'; outcome?: 'quiet' | 'spoke'; result?: string; error?: string }[] = [
+    const outcomes: { state: 'done' | 'failed'; outcome?: 'quiet' | 'spoke'; result?: string; headline?: string; error?: string }[] = [
       { state: 'done', outcome: 'quiet' },
       { state: 'failed', error: 'The site did not answer' },
-      { state: 'done', outcome: 'quiet', result: 'Still 120' },
+      { state: 'done', outcome: 'quiet', result: 'Still 120', headline: 'Looked at the price' },
     ];
     for (let i = 0; i < outcomes.length; i++) {
       const [one] = (await claimDueRuns(at((i + 1) * HOUR + 60_000))).filter((run) => run.itemId === watch.id);
@@ -149,12 +150,54 @@ run('goals and tasks screens, in a real database', () => {
       ['failed', null],
       ['done', 'quiet'],
     ]);
-    expect(page.runs[0]).toMatchObject({ words: 'Flight', kind: 'watch', result: 'Still 120', late: false });
+    expect(page.runs[0]).toMatchObject({ words: 'Flight', kind: 'watch', result: 'Still 120', headline: 'Looked at the price', late: false });
+    expect(page.runs[2]).toMatchObject({ headline: null });
     expect(page.runs[1]).toMatchObject({ error: 'The site did not answer' });
     expect(page.next).toBeNull();
-    // Rows only: nothing that was said anywhere
-    expect(Object.keys(page.runs[0]).sort()).toEqual(['brickId', 'dueAt', 'error', 'finishedAt', 'fresh', 'itemId', 'kind', 'late', 'manual', 'outcome', 'result', 'runId', 'state', 'words']);
+    // Rows only: nothing that was said anywhere. A run that sent nothing has no message to point at
+    expect(Object.keys(page.runs[0]).sort()).toEqual(['brickId', 'dueAt', 'error', 'eventId', 'finishedAt', 'fresh', 'headline', 'itemId', 'kind', 'late', 'manual', 'outcome', 'result', 'runId', 'state', 'told', 'words']);
+    expect(page.runs.map((one: { eventId: string | null }) => one.eventId)).toEqual([null, null, null]);
+    // The message a run sent is named, and so is the one that told the person a run failed, so the chat can be opened there
+    expect((await markDelivered(page.runs[0].runId, '$said:example.test', at(4 * HOUR))).ok).toBe(true);
+    await markTold(page.runs[1].runId, '$told:example.test');
+    const named = await (await did(req(`/api/bricks/${eli.brickId}/did`), idParams(eli.brickId))).json();
+    expect(named.runs.map((one: { eventId: string | null; told: boolean }) => [one.eventId, one.told])).toEqual([['$said:example.test', false], ['$told:example.test', true], [null, false]]);
+    // What the check last said is still the message it sent, not the one about the failure
+    expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: page.runs[1].runId } })).deliveredEventId).toBeNull();
     expect((await did(req(`/api/bricks/${eli.brickId}/did?before=soon`), idParams(eli.brickId))).status).toBe(400);
+  });
+
+  it('claims no message when the bot server names none, refuses a wrong name, and keeps the words of a message whose run was dropped', async () => {
+    const nada = await person('nada');
+    const watch = await set(nada, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+    const [one] = (await claimDueRuns(at(HOUR + 60_000))).filter((run) => run.itemId === watch.id);
+    await finishRun(one.runId, { state: 'failed', error: 'The site did not answer', attempt: one.attempt }, at(HOUR + 120_000));
+    const [two] = (await claimDueRuns(at(2 * HOUR + 180_000))).filter((run) => run.itemId === watch.id);
+    await markDelivered(two.runId, '$sent:example.test', at(2 * HOUR + 200_000), { outcome: 'spoke', result: 'It is 90 now', headline: 'Told you the price' });
+    await prisma.brickItemRun.update({ where: { id: two.runId }, data: { state: 'dropped' } });
+    process.env.BOT_SERVICE_TOKEN = 'test-bot-token';
+    const tell = (body?: unknown) =>
+      told(new NextRequest(`http://localhost/api/bricks/items/runs/${one.runId}/told`, { method: 'POST', headers: { authorization: 'Bearer test-bot-token', 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }), { params: Promise.resolve({ runId: one.runId }) });
+    expect((await tell({ eventId: 7 })).status).toBe(400);
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).failureTold).toBe(false);
+    expect((await tell()).status).toBe(200);
+    signedInAs(nada.id);
+    const page = await (await did(req(`/api/bricks/${nada.brickId}/did`), idParams(nada.brickId))).json();
+    expect(page.runs.map((row: { headline: string | null; eventId: string | null; told: boolean }) => [row.headline, row.eventId, row.told])).toEqual([['Told you the price', '$sent:example.test', false], [null, null, false]]);
+  });
+
+  it('gives what a goal found when it asks its owner, and only once the question went out', async () => {
+    const rami = await person('rami');
+    const goal = await set(rami, { kind: 'goal', words: 'Get my visa', outcome: 'Visa issued', cadence: { type: 'every', minutes: 60 } });
+    const [one] = (await claimDueRuns(at(HOUR + 60_000))).filter((run) => run.itemId === goal.id);
+    await finishRun(one.runId, { state: 'done', outcome: 'waiting', ask: 'unsure', result: 'The site says Issued, but there is no visa to download yet.', attempt: one.attempt }, at(HOUR + 120_000));
+    signedInAs(rami.id);
+    const read = async () => (await (await listOne(req(`/api/bricks/${rami.brickId}/items`), idParams(rami.brickId))).json()).items[0];
+    expect(await read()).toMatchObject({ asking: 'unsure', asked: null });
+    await prisma.brickItem.update({ where: { id: goal.id }, data: { askToldAt: at(HOUR + 180_000) } });
+    expect(await read()).toMatchObject({ asking: 'unsure', asked: 'The site says Issued, but there is no visa to download yet.' });
+    await tap(req(`/api/bricks/${rami.brickId}/items/${goal.id}`, { method: 'PATCH', body: { action: 'keep' } }), itemParams(rami.brickId, goal.id));
+    expect(await read()).toMatchObject({ asking: null, asked: null });
   });
 
   it('reads one item for its owner only: another person, a signed-out visitor and an item that is not there all get nothing', async () => {

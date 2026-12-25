@@ -50,7 +50,9 @@ export async function createBrick(input: NewBrick, db: Prisma.TransactionClient 
       createRequestKey: input.createRequestKey ?? null,
       createRequestName: input.createRequestKey ? input.name : null,
       behaviorType: 'idle',
-      behaviorConfig: startWithToolCallsOn({}),
+      // A new Brick starts with short answers (approved 23 Dec): a setting on its page, and its owner's own instructions still win.
+      // A Brick made before the setting existed has none and answers as it did.
+      behaviorConfig: startWithToolCallsOn({ answerLength: 'short' }),
       aiProviderRef: UNIVERSE_AI_REF,
       madeByBrickId: input.madeByBrickId ?? null,
     },
