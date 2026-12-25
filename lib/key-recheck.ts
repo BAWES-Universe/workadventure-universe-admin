@@ -32,3 +32,6 @@ export async function whileHeld<T>(held: { at: Date }, move: (from: Date, to: Da
 
 /** Refusals this long apart don't add up: a count left behind (by a copy of Orbit that doesn't keep it, say) is started over. */
 export const RUN_STALE_MS = 24 * 60 * 60_000;
+
+/** A check time that says the next check is due now, without counting as long ago: a run of refusals is started over only once. */
+export const overdue = (now = new Date()) => new Date(now.getTime() - RECHECK_MS - 1_000);

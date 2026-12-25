@@ -72,3 +72,40 @@ export async function firstAnswering(
   const status = 'status' in why ? (why as { status?: number }).status : undefined;
   return { ok: false, message: why.message, reason: why.reason, ...(status === undefined ? {} : { status }) };
 }
+
+/** No more models than this are asked before a key is judged on them. */
+const MOST_ASKED = 20;
+
+/** A failure that is one model's, so the next may still answer. A rejected key, a busy provider or no answer says the same for all. */
+const oneModels = (answer: { reason: ProbeFailure; status?: number }) =>
+  answer.reason === 'credit' || answer.reason === 'gone' || answer.reason === 'other' || answer.reason === 'request' ||
+  (answer.reason === 'rejected' && answer.status === 403) || (answer.reason === 'unreachable' && answer.status !== undefined);
+
+/**
+ * `firstAnswering`, then every model a bot uses that it did not get to: a key is judged only once each of those has been
+ * asked, so one that works is never missed for being further down.
+ */
+export async function answeringBeforeDown(
+  target: { kind: string; address?: string; apiKey?: string; withTool?: boolean; maxTokens?: number },
+  candidates: string[],
+  inUse: string[],
+  suggested: string | undefined,
+  facts: ModelFactsById = {},
+  ask?: (model: string) => Promise<ChatResult>,
+): Promise<Answering> {
+  const asked = new Map<string, Promise<ChatResult>>();
+  let first: Answering | null = null;
+  if (candidates.length > 0) {
+    first = await firstAnswering(target, candidates, suggested, asked, facts, ask);
+    if (first.ok || !oneModels(first)) return first;
+  }
+  let rest = inUse.filter((model) => !asked.has(model));
+  while (rest.length > 0 && asked.size < MOST_ASKED) {
+    const next = await firstAnswering(target, rest.slice(0, ANSWER_TRIES), undefined, asked, facts, ask);
+    if (next.ok) return next;
+    first ??= next;
+    if (!oneModels(next)) break;
+    rest = rest.slice(ANSWER_TRIES);
+  }
+  return first ?? { ok: false, message: 'No model answered.', reason: 'other' };
+}

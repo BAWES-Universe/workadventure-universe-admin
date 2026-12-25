@@ -213,7 +213,7 @@ export function isRefusedModel(settings: unknown, model: string): boolean {
 type ServedKey = { model: string | null; settings?: unknown };
 
 /** The model this bot's lend and pick lead to, with no regard to which models work. */
-function wantedModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
+export function wantedModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
   const model = bot.aiModel ?? key.model;
   if (!lend || (model && lend.includes(model))) return model;
   return firstForBots(lend, key);

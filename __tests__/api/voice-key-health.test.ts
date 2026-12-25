@@ -260,6 +260,13 @@ describe('what the bot server reports', () => {
       expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 1 });
     });
 
+    it('starts it over once, so refusals that no check can be made for still add up', async () => {
+      asked(200);
+      rows[0] = row({ healthCheckedAt: new Date(THEN.getTime() - 2 * 24 * 60 * 60_000) });
+      for (let i = 0; i < 2; i += 1) await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(1), async () => false);
+      expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 2 });
+    });
+
     it('holds a check that is out for half a minute only, and waits the usual time once it is over', async () => {
       let during: Date | null = null;
       jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {

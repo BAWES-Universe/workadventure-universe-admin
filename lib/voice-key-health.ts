@@ -6,7 +6,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { checkVoiceKeyWithCompany } from '@/lib/voice-key-check';
 import { isOwnSpeechAdapter, loadOwnSpeechServer } from '@/lib/voice-own-server';
 import { voiceKeyVersion } from '@/lib/voice-key-version';
-import { RUN_STALE_MS, heldStamp, whileHeld } from '@/lib/key-recheck';
+import { RUN_STALE_MS, heldStamp, overdue, whileHeld } from '@/lib/key-recheck';
 import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, REFUSED_IN_A_ROW_TO_DOWN, judgeFailedReply, type DownReason, type ReplyVerdict } from '@/lib/ai-key-health';
 
 /**
@@ -109,7 +109,7 @@ async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, stat
   const run = refusals(part);
   const claim = await prisma.$transaction(async (tx) => {
     // Every refusal claims a check or finds one claimed minutes ago, so a check time this old means nothing was refused since
-    await tx.voiceProvider.updateMany({ where: { ...working, healthCheckedAt: { lt: new Date(now.getTime() - RUN_STALE_MS) } }, data: { refusedRecognition: 0, refusedSpeech: 0, checkClaim: null } });
+    await tx.voiceProvider.updateMany({ where: { ...working, healthCheckedAt: { lt: new Date(now.getTime() - RUN_STALE_MS) } }, data: { refusedRecognition: 0, refusedSpeech: 0, checkClaim: null, healthCheckedAt: overdue(now) } });
     const counted = await tx.voiceProvider.updateMany({ where: working, data: { [run]: { increment: 1 } } });
     if (counted.count === 0) return null;
     await tx.voiceProvider.updateMany({ where: { ...working, checkClaim: null }, data: { checkClaim: randomUUID() } });

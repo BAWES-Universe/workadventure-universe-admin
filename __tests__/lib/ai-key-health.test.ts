@@ -46,6 +46,9 @@ beforeEach(() => {
   (prisma.bot.findUnique as jest.Mock).mockReset().mockResolvedValue({ id: 'bot-1', createdById: 'owner', roomId: null, ownerId: 'owner', deletedAt: null, aiProviderRef: 'key-1' });
 });
 
+/** What the database answers for the owner's own Bricks on a key, one for each model. */
+const ownBricks = (...models: string[]) => models.map((aiModel) => ({ id: `brick-${aiModel}`, createdById: 'owner', roomId: null, ownerId: 'owner', deletedAt: null, aiModel }));
+
 describe('markDown', () => {
   it('flips a Working key once and tells its owner once, in the hosted wording', async () => {
     const at = new Date('2026-10-19T12:00:00Z');
@@ -157,6 +160,8 @@ describe('recordReply: a missing model is about one bot (#575)', () => {
 
 describe('checkAndRecord: a new check model (#575)', () => {
   const followers = prisma.bot.findMany as jest.Mock;
+  /** The Bricks that follow the check model, for the save that moves them; the check's own look for models in use finds none. */
+  const followersOfCheckModel = (...bricks: { id: string }[]) => followers.mockImplementation(async ({ select }: { select: { aiAssignmentRev?: boolean } }) => (select.aiAssignmentRev ? bricks : []));
   const rawRun = jest.fn();
   const followersRev = jest.fn();
   beforeEach(() => {
@@ -172,7 +177,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-chat'], facts: {} });
     chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
     chat.mockResolvedValueOnce({ ok: true });
-    followers.mockResolvedValue([{ id: 'b1' }, { id: 'b2' }]);
+    followersOfCheckModel({ id: 'b1' }, { id: 'b2' });
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
     expect(followers).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'owner' }, select: { id: true, aiAssignmentRev: true } });
     expect(rawRun).toHaveBeenCalledTimes(1);
@@ -189,7 +194,7 @@ describe('checkAndRecord: a new check model (#575)', () => {
     chat.mockResolvedValueOnce({ ok: true });
     db.updateMany.mockResolvedValue({ count: 0 });
     db.findUnique.mockResolvedValue({ endpoint: hosted.endpoint, apiKeyEncrypted: hosted.apiKeyEncrypted, settings: hosted.settings });
-    followers.mockResolvedValue([{ id: 'b1' }]);
+    followersOfCheckModel({ id: 'b1' });
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
     expect(rawRun).not.toHaveBeenCalled();
     expect(followersRev).not.toHaveBeenCalled();
@@ -591,7 +596,7 @@ describe('recordReply', () => {
         chat.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
         const report = recordReply('key-1', forbidden);
         await jest.advanceTimersByTimeAsync(0);
-        const stamps = () => db.updateMany.mock.calls.map(([call]) => call.data.healthCheckedAt).filter(Boolean) as Date[];
+        const stamps = () => db.updateMany.mock.calls.filter(([call]) => call.data.refusedInARow !== 0).map(([call]) => call.data.healthCheckedAt).filter(Boolean) as Date[];
         const dueIn = (stamp: Date) => stamp.getTime() + RECHECK_MS - Date.now();
         expect(dueIn(stamps()[0])).toBe(30_000);
         await jest.advanceTimersByTimeAsync(40_000);
@@ -622,7 +627,7 @@ describe('recordReply', () => {
       // The key's row is taken first, so no reply that works lands between naming the run and reading the name
       expect(held.data).toEqual({ refusedInARow: { increment: 0 } });
       // A run nobody has added to in a day is started over
-      expect(stale).toEqual({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null, healthCheckedAt: { lt: expect.any(Date) } }, data: { refusedInARow: 0, checkClaim: null } });
+      expect(stale).toEqual({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null, healthCheckedAt: { lt: expect.any(Date) } }, data: { refusedInARow: 0, checkClaim: null, healthCheckedAt: expect.any(Date) } });
       expect(name).toEqual({ where: { ...checked(hosted), ownerId: { not: null }, downSince: null, checkClaim: null }, data: { checkClaim: expect.any(String) } });
       expect(claim.where).toMatchObject({ checkClaim: 'run-1' });
       // ...and what the check then writes is limited to its own claim, so a reply that worked meanwhile leaves it nothing to write
@@ -700,7 +705,7 @@ describe('recordReply', () => {
       await recordReply('key-1', { ok: false, status: 403 }, 'bot-1');
       expect(probe).not.toHaveBeenCalled();
       // The run of refusals is named; no check is claimed
-      expect(db.updateMany.mock.calls.filter(([write]) => write.data.healthCheckedAt)).toHaveLength(0);
+      expect(db.updateMany.mock.calls.filter(([write]) => write.data.healthCheckedAt && write.data.refusedInARow !== 0)).toHaveLength(0);
     });
 
     it('writes nothing more when newer state overtook the check before it ended', async () => {
@@ -1111,6 +1116,14 @@ describe('checkKey and checkAndRecord', () => {
       expect(chat).toHaveBeenLastCalledWith(expect.objectContaining({ maxTokens: 500 }));
     });
 
+    it('a length refused on the second route is asked again at the usual one too', async () => {
+      probe.mockResolvedValue({ ok: true, models: ['deepseek-chat'] });
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue([]);
+      chat.mockResolvedValueOnce({ ok: false, reason: 'other', badRequest: true, message: 'no' }).mockResolvedValueOnce({ ok: true });
+      expect(await checkKey(downNow(withModel(hosted), { downReason: 'credit' }))).toEqual({ ok: true });
+      expect(chat.mock.calls.map(([call]) => call.maxTokens)).toEqual([32000, 500]);
+    });
+
     it('a Down key is asked at a normal reply size, and a model that refuses even that leaves it as it is', async () => {
       probe.mockResolvedValue({ ok: true, models: ['something-else'] });
       chat.mockResolvedValue({ ok: true });
@@ -1236,12 +1249,12 @@ describe('checkKey and checkAndRecord', () => {
 
     it('a Down key with no saved model is asked first on the model its owner’s Brick is on, however far down the list', async () => {
       probe.mockResolvedValue({ ok: true, models: ['a', 'b', 'c', 'd', 'e'], facts: { a: { tools: true }, b: { tools: true } } });
-      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'e' }]);
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue(ownBricks('e'));
       chat.mockResolvedValue({ ok: true });
       expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
       expect(chat).toHaveBeenCalledTimes(1);
       expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'e' }));
-      expect(prisma.bot.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { aiProviderRef: 'key-1', ownerId: 'owner', deletedAt: null, aiModel: { not: null } } }));
+      expect(prisma.bot.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { aiProviderRef: 'key-1', deletedAt: null } }));
     });
 
     it('a check of a key read as Working never brings one back, asked by Check now or by a reply', async () => {
@@ -1253,18 +1266,19 @@ describe('checkKey and checkAndRecord', () => {
 
     it('a Down key with no saved model keeps one try for the list when its owner’s Bricks name four or more', async () => {
       probe.mockResolvedValue({ ok: true, models: ['a', 'b', 'deepseek-v4-flash'], facts: { a: { tools: true } } });
-      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'm1' }, { aiModel: 'm2' }, { aiModel: 'm3' }, { aiModel: 'm4' }]);
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue(ownBricks('m1', 'm2', 'm3', 'm4'));
       chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
       await checkKey(downNow(hosted));
       const asked = chat.mock.calls.map(([call]) => call.model);
       expect(asked.slice(0, 3)).toEqual(['m1', 'm2', 'm3']);
-      expect(asked).toHaveLength(4);
       expect(['a', 'b', 'deepseek-v4-flash']).toContain(asked[3]);
+      // ...and the Brick's model that did not fit the first tries is asked before the key is judged
+      expect(asked.slice(4)).toEqual(['m4']);
     });
 
     it('asks every model its owner’s Bricks name over a few checks when they are more than one check can ask', async () => {
       probe.mockResolvedValue({ ok: true, models: [], facts: {} });
-      (prisma.bot.findMany as jest.Mock).mockResolvedValue(['m1', 'm2', 'm3', 'm4', 'm5'].map((aiModel) => ({ aiModel })));
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue(ownBricks('m1', 'm2', 'm3', 'm4', 'm5'));
       chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
       const noted = prisma.$executeRaw as unknown as jest.Mock;
       noted.mockReset().mockResolvedValue(1);
@@ -1279,7 +1293,7 @@ describe('checkKey and checkAndRecord', () => {
 
     it('asks its owner’s Brick models when the provider’s list is empty, on a Down key with no saved model', async () => {
       probe.mockResolvedValue({ ok: false, empty: true, reason: 'other', message: 'no models' });
-      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'm1' }]);
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue(ownBricks('m1'));
       chat.mockResolvedValue({ ok: true });
       expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
       expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'm1', withTool: true }));
@@ -1288,14 +1302,14 @@ describe('checkKey and checkAndRecord', () => {
     it('says what the empty list says when no Brick names a model, and when the key has a model of its own', async () => {
       probe.mockResolvedValue({ ok: false, empty: true, reason: 'other', message: 'no models' });
       expect(await checkKey(downNow(hosted))).toEqual({ ok: false, reason: 'stopped', message: 'no models' });
-      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'm1' }]);
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue(ownBricks('m1'));
       expect(await checkKey(downNow(withModel(hosted)))).toEqual({ ok: false, reason: 'stopped', message: 'no models' });
       expect(chat).not.toHaveBeenCalled();
     });
 
     it('asks a Brick’s own model even when the list says it calls no tools: the reply decides', async () => {
       probe.mockResolvedValue({ ok: true, models: ['m1'], facts: { m1: { tools: false } } });
-      (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'm1' }]);
+      (prisma.bot.findMany as jest.Mock).mockResolvedValue(ownBricks('m1'));
       chat.mockResolvedValue({ ok: true });
       expect(await checkKey(downNow(hosted))).toEqual({ ok: true });
       expect(chat).toHaveBeenCalledWith(expect.objectContaining({ model: 'm1' }));

@@ -156,6 +156,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   const settings = { ...(isRecord(key.settings) ? key.settings : {}) };
   // An edited key starts over: what was refused was refused to the old address or secret
   delete settings.refusedModels;
+  delete settings.tripped;
+  delete settings.failedOn;
   if (onList) {
     if (Object.keys(caps).length > 0) settings.caps = caps;
     else delete settings.caps;
