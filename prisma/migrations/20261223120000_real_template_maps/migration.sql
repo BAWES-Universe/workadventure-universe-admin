@@ -4,7 +4,7 @@
 -- Rooms keep the map they have: a room holds its own map link, and no rooms row is touched.
 
 -- A short line under a map's picture on "Pick a map".
-ALTER TABLE "room_template_maps" ADD COLUMN "tagline" TEXT;
+ALTER TABLE "room_template_maps" ADD COLUMN IF NOT EXISTS "tagline" TEXT;
 
 -- 1. The empty islands were shown with pictures of different places.
 UPDATE "room_template_maps"

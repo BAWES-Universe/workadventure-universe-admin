@@ -32,7 +32,9 @@ run('the template maps after the upgrade', () => {
     const row = (id: string, template: string, slug: string, url = `${MAPS}universe-empty.tmj`, picture = `${MAPS}universe-empty.png`) =>
       `('${id}', '${template}', '${slug}', '${slug}', '${url}', '${picture}', now())`;
     await db.client.query(`
-      INSERT INTO room_template_categories (id, slug, name, updated_at) VALUES ('c', 'c', 'C', now());
+      INSERT INTO room_template_categories (id, slug, name, "order", updated_at) VALUES ('c', 'c', 'C', 0, now()),
+        ('learn', 'knowledge', 'Knowledge Rooms', 4, now()), ('jobs', 'work', 'Our own name', 2, now()),
+        ('meet', 'social', 'Social Rooms', 9, now());
       INSERT INTO room_templates (id, category_id, slug, name, updated_at) VALUES
         ('empty', 'c', 'empty-room', 'Empty', now()), ('work', 'c', 'work-room', 'Work', now()),
         ('social', 'c', 'social-room', 'Social', now()), ('knowledge', 'c', 'knowledge-room', 'Knowledge', now()),
@@ -43,7 +45,11 @@ run('the template maps after the upgrade', () => {
         ${row('w2', 'work', 'support-desk', `${MAPS}my-own.tmj`, `${MAPS}my-own.png`)},
         ${row('s', 'social', 'lounge', LIVE_PLACEHOLDER, `${MAPS}universe-empty.png`)},
         ${row('k', 'knowledge', 'classroom')},
-        ${row('a', 'event', 'auditorium', `${MAPS}adventure.tmj`, `${MAPS}adventure.png`)};
+        ${row('a', 'event', 'auditorium', `${MAPS}adventure.tmj`, `${MAPS}adventure.png`)},
+        ${row('d', 'empty', 'default')}, ${row('wide', 'empty', 'wide', `${MAPS}universe-empty-wide.tmj`, `${MAPS}universe-empty-wide.png`)};
+      UPDATE room_template_maps SET name = 'Empty Room — Default' WHERE id = 'd';
+      UPDATE room_template_maps SET name = 'Empty Room — Wide' WHERE id = 'wide';
+      UPDATE room_template_maps SET name = 'Event Room — Auditorium' WHERE id = 'a';
     `);
     const all = deploy(db);
     expect({ status: all.status, tail: all.out.slice(-200) }).toEqual({ status: 0, tail: expect.stringContaining('All migrations have been successfully applied') });
@@ -54,7 +60,32 @@ run('the template maps after the upgrade', () => {
     expect(await listed('work')).toEqual(['maker-workshop', 'support-desk', 'mission-control']);
     expect(await listed('social')).toEqual(['lantern-souk', 'tea-garden']);
     expect(await listed('knowledge')).toEqual(['olive-academy', 'quiet-observatory']);
-    expect(await listed('empty')).toEqual(['empty-room-default']);
+    expect(await listed('empty')).toEqual(['default', 'empty-room-default', 'wide']);
+  });
+
+  it('gives each listed map the name, short line and picture "Pick a map" shows', async () => {
+    expect(await map('d')).toMatchObject({ name: 'Empty Room', tagline: 'Build it yourself' });
+    expect(await map('wide')).toMatchObject({
+      name: 'Empty Room, wide',
+      tagline: 'More space to build',
+      preview_image_url: `${MAPS}templates/previews/empty-island-wide.jpg`,
+    });
+    expect(await map('a')).toMatchObject({ name: 'Auditorium', tagline: 'Rows of seats and a stage' });
+    expect((await rows(`SELECT tagline FROM room_template_maps WHERE slug = 'tea-garden'`))[0].tagline).toBe('Tables by the water');
+    // The four old entries on the outside map are one map under one name; a map an admin pointed elsewhere keeps its own.
+    for (const id of ['w1', 's']) {
+      expect(await map(id)).toMatchObject({ name: 'Green ring in space', preview_image_url: `${MAPS}templates/previews/green-ring.jpg` });
+    }
+    expect((await map('w2')).name).toBe('support-desk');
+  });
+
+  it('names the filters, leaving a category an admin renamed or moved', async () => {
+    const categories = await rows(`SELECT id, name, "order" FROM room_template_categories WHERE id <> 'c' ORDER BY id`);
+    expect(categories).toEqual([
+      { id: 'jobs', name: 'Our own name', order: 2 },
+      { id: 'learn', name: 'Learn', order: 1 },
+      { id: 'meet', name: 'Meet', order: 9 },
+    ]);
   });
 
   it('keeps the retired rows with the map they had, and gives the empty island its own picture', async () => {
