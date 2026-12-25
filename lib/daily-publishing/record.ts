@@ -1,5 +1,5 @@
 import type { Prisma } from '@prisma/client';
-import { mayBeSame } from '@/lib/daily-publishing/reconcile';
+import { lineage } from '@/lib/daily-publishing/reconcile';
 
 // A Library action names the team copy and the exact revision of it that the action committed (library_item_versions.number):
 // the same source version can have more than one revision, and the calendar must open the one that was recorded.
@@ -18,6 +18,8 @@ export type PublishEvent = Target & {
   action: 'publish' | 'restore' | 'relist' | 'share' | 'unpublish';
   // The existing version's publishedAt BEFORE the successful write, including pre-ledger history.
   previouslyPublished: boolean;
+  /** From `wasShown`, read at the same moment: earlier work that had been seen and that this version may or may not be. */
+  unsureOf?: string[];
   succeededAt: Date;
   timeZone?: string;
 };
@@ -46,7 +48,7 @@ export async function workOf(db: Db, artifactId: string, version: number): Promi
 
 /** The version rows that hold one of these identities, and what was seen of each. */
 const versionsOf = (db: Db, works: string[]) =>
-  db.artifactVersion.findMany({ where: { OR: [{ id: { in: works } }, { workId: { in: works } }] }, select: { artifactId: true, number: true, publishedAt: true, shownBefore: true } });
+  db.artifactVersion.findMany({ where: { OR: [{ id: { in: works } }, { workId: { in: works } }] }, select: { id: true, workId: true, artifactId: true, number: true, publishedAt: true, shownBefore: true } });
 
 /**
  * The team revisions that hold this work. One written while the upgrade was rolling out carries no identity, so it is still
@@ -57,17 +59,38 @@ const holding = (works: string[], from: { artifactId: string; number: number }[]
   ...from.map((one) => ({ workId: null, sourceVersion: one.number, item: { sourceArtifactId: one.artifactId } })),
 ];
 
+/** The identity of each of these team revisions: its own, or that of the version it was copied from. */
+async function identitiesOf(db: Db, revisions: { workId: string | null; sourceVersion: number | null; item: { sourceArtifactId: string | null } }[]): Promise<string[]> {
+  const identities = await Promise.all(revisions.map(async (one) =>
+    one.workId ?? (one.item.sourceArtifactId !== null && one.sourceVersion !== null ? workOf(db, one.item.sourceArtifactId, one.sourceVersion) : null)));
+  return identities.filter((work): work is string => work !== null);
+}
+
+const identified = { workId: true, sourceVersion: true, item: { select: { sourceArtifactId: true } } } as const;
+
+/** The identities among these under which people could already see the work. */
+async function seenAs(db: Db, userId: string, works: string[], also: { artifactId: string; number: number }[]): Promise<string[]> {
+  if (!works.length) return [];
+  const rows = await versionsOf(db, works);
+  // The record and the Library revisions both outlive a deleted page
+  const published = await db.dailyPublication.findMany({ where: { userId, workId: { in: works }, action: 'publish' }, select: { workId: true } });
+  const given = await db.libraryItemVersion.findMany({ where: { addedById: userId, OR: holding(works, [...also, ...rows]) }, select: identified });
+  return [...new Set([
+    ...rows.filter((row) => Boolean(row.publishedAt) || row.shownBefore === true).map((row) => row.workId ?? row.id),
+    ...published.map((row) => row.workId!),
+    ...(await identitiesOf(db, given)),
+  ])];
+}
+
 /**
  * Whether people could already see the work in this version: published, shown by a link that showed every change, or given to
- * a team Library. Read BEFORE the write that publishes.
+ * a team Library. Read BEFORE the write that publishes. `unsureOf` is what was seen of work this version may be a repeat of,
+ * while that cannot be told (see `lineage`).
  */
-export async function wasShown(db: Db, userId: string, artifactId: string, version: number): Promise<boolean> {
-  const works = await mayBeSame(db, userId, await workOf(db, artifactId, version));
-  const rows = await versionsOf(db, works);
-  if (rows.some((row) => Boolean(row.publishedAt) || row.shownBefore === true)) return true;
-  // The record and the Library revisions both outlive a deleted page
-  return Boolean(await db.dailyPublication.findFirst({ where: { userId, workId: { in: works }, action: 'publish' }, select: { userId: true } })) ||
-    Boolean(await db.libraryItemVersion.findFirst({ where: { addedById: userId, OR: holding(works, [{ artifactId, number: version }, ...rows]) }, select: { id: true } }));
+export async function wasShown(db: Db, userId: string, artifactId: string, version: number): Promise<{ shown: boolean; unsureOf: string[] }> {
+  const { sure, all } = await lineage(db, userId, await workOf(db, artifactId, version));
+  if ((await seenAs(db, userId, sure, [{ artifactId, number: version }])).length) return { shown: true, unsureOf: [] };
+  return { shown: false, unsureOf: await seenAs(db, userId, all.filter((work) => !sure.includes(work)), []) };
 }
 
 /** The zone a Game sends with an action: one it cannot mean is dropped, never a reason to refuse the action. */
@@ -115,19 +138,31 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   // A restored or copied version of work that was already recorded is that work again
   const workId = event.workId ?? (await workOf(tx, artifactId, version));
   // Also what the version holds now: it may have been given its identity while the action was copying its files
-  const works = creditable ? await mayBeSame(tx, userId, workId, await workOf(tx, artifactId, version)) : [];
+  const { sure, all } = creditable ? await lineage(tx, userId, workId, await workOf(tx, artifactId, version)) : { sure: [], all: [] };
+  const surely = new Set<string | null>(sure);
   const history = creditable ? await tx.dailyPublication.findMany({
-    where: { userId, workId: { in: works }, action: 'publish' },
-    select: { teamId: true },
+    where: { userId, workId: { in: all }, action: 'publish' },
+    select: { teamId: true, workId: true },
   }) : [];
-  const personal = creditable && !event.previouslyPublished && !history.length;
-  let team = creditable && teamId !== null && !history.some(row => row.teamId === teamId);
-  if (team && teamId !== null) {
+  // Seen before for certain: no credit. Seen only if this turns out to repeat something: the credit waits (reconcile.ts)
+  const personalNew = creditable && !event.previouslyPublished && !history.some(row => surely.has(row.workId));
+  const personalWaits = personalNew ? [...new Set([...(event.unsureOf ?? []), ...history.map(row => row.workId!)])] : [];
+  const personal = personalNew && !personalWaits.length;
+  let team = false;
+  let teamWaits: string[] = [];
+  if (creditable && teamId !== null && !history.some(row => row.teamId === teamId && surely.has(row.workId))) {
     // Given to this team before the record existed. The revision being recorded is already written, so it is left out
-    team = !(await tx.libraryItemVersion.findFirst({
-      where: { addedById: userId, item: { universeId: teamId }, OR: holding(works, [{ artifactId, number: version }, ...(await versionsOf(tx, works))]), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
-      select: { id: true },
-    }));
+    const given = async (works: string[], also: { artifactId: string; number: number }[]) => !works.length ? [] : tx.libraryItemVersion.findMany({
+      where: { addedById: userId, item: { universeId: teamId }, OR: holding(works, [...also, ...(await versionsOf(tx, works))]), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
+      select: identified,
+    });
+    if (!(await given(sure, [{ artifactId, number: version }])).length) {
+      teamWaits = [...new Set([
+        ...history.filter(row => row.teamId === teamId).map(row => row.workId!),
+        ...(await identitiesOf(tx, await given(all.filter(work => !surely.has(work)), []))),
+      ])];
+      team = !teamWaits.length;
+    }
   }
   const dayEarned = personal && !(await tx.dailyPublication.findFirst({
     where: { userId, localDate, dayEarned: true }, select: { userId: true },
@@ -146,6 +181,6 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   }
   return tx.dailyPublication.create({ data: {
     userId, requestId, artifactId, version, workId, trigger, action, destination, teamId, teamCopyId: event.teamCopyId ?? null, teamCopyVersion: event.teamCopyVersion ?? null,
-    timeZone, localDate, succeededAt, personal, team, dayEarned, teamDayEarned,
+    timeZone, localDate, succeededAt, personal, team, dayEarned, teamDayEarned, personalWaits, teamWaits,
   } });
 }

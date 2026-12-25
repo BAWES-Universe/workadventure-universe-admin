@@ -1,8 +1,10 @@
 /** Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database. Its rows are deleted afterwards. */
 import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+import { me } from '@/lib/daily-publishing/http';
 import { prisma } from '@/lib/db';
 import { publishArtifact, setSharing } from '@/lib/artifact-service';
-import type { ArtifactFiles } from '@/lib/artifact-storage';
+import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { reconcileWork } from '@/lib/daily-publishing/reconcile';
 import { recordPublish, wasShown } from '@/lib/daily-publishing/record';
 
@@ -268,18 +270,146 @@ run('the work identity of versions made before it was kept', () => {
     expect(await works(original.rows.slice(1))).toEqual([original.rows[0], original.rows[2], null]);
   });
 
-  it('gives no second day for a restore that cannot be compared with what was already published', async () => {
+  // A public page published long ago, and a restore of it that reads as the same: what the restore is, the files say
+  const restoreOfPublished = async (restored = 'first') => {
     const owner = await person();
     const identifier = (await prisma.user.findUniqueOrThrow({ where: { id: owner } })).uuid;
-    const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
+    const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: restored }]);
     await prisma.artifact.update({ where: { id: source.id }, data: { openScope: 'link' } });
     await prisma.artifactVersion.update({ where: { id: source.rows[0] }, data: { publishedAt: new Date(Date.UTC(2026, 0, 1)) } });
-    const unreadable = { ...files, get: async () => { throw new Error('bucket down'); } };
+    const who = { person: { identifier, signedIn: true }, inChat: false };
+    const publish = (with_: unknown = files) => publishArtifact(source.id, who, { version: 2 }, { files: with_ as ArtifactFiles, now: new Date() });
+    return { owner, identifier, source, publish };
+  };
+  const down = () => ({ ...files, get: async () => { throw new Error('bucket down'); } });
+  const credit = async (userId: string) => (await prisma.dailyPublication.findMany({ where: { userId }, orderBy: { succeededAt: 'asc' } }))
+    .map((row) => ({ personal: row.personal, dayEarned: row.dayEarned, team: row.team, teamDayEarned: row.teamDayEarned, waits: [...row.personalWaits, ...row.teamWaits] }));
+  const none = { personal: false, dayEarned: false, team: false, teamDayEarned: false };
 
-    await publishArtifact(source.id, { person: { identifier, signedIn: true }, inChat: false }, { version: 2 }, { files: unreadable as unknown as ArtifactFiles, now: new Date() });
+  it('gives no second day for a restore that cannot be compared with what was already published', async () => {
+    const { owner, source, publish } = await restoreOfPublished();
+
+    await publish(down());
 
     expect(await works([source.rows[1]])).toEqual([null]);
-    expect(await prisma.dailyPublication.findFirstOrThrow({ where: { userId: owner } })).toMatchObject({ personal: false, dayEarned: false });
+    expect(await credit(owner)).toEqual([{ ...none, waits: [source.rows[0]] }]);
+
+    // Read again: it is the published work, so it never earns, however often it is looked at
+    await reconcileWork(owner, files);
+    await reconcileWork(owner, files);
+
+    expect(await works([source.rows[1]])).toEqual([source.rows[0]]);
+    expect(await credit(owner)).toEqual([{ ...none, waits: [] }]);
+  });
+
+  it('gives the waiting credit, once, when the restore turns out to be other work', async () => {
+    // The same length, so only the bytes tell them apart
+    const { owner, publish } = await restoreOfPublished('other');
+
+    await publish(down());
+    expect(await credit(owner)).toEqual([{ ...none, waits: [expect.any(String)] }]);
+
+    // Still unreadable: nothing is decided
+    await reconcileWork(owner, down());
+    expect(await credit(owner)).toEqual([{ ...none, waits: [expect.any(String)] }]);
+
+    await reconcileWork(owner, files);
+    await reconcileWork(owner, files);
+
+    expect(await credit(owner)).toEqual([{ ...none, personal: true, dayEarned: true, waits: [] }]);
+  });
+
+  it('gives a late personal credit no second day on a date already earned', async () => {
+    const { owner, publish } = await restoreOfPublished('other');
+    const another = await page(owner, null, [{ content: 'new today' }]);
+    await prisma.artifact.update({ where: { id: another.id }, data: { openScope: 'link' } });
+    const identifier = (await prisma.user.findUniqueOrThrow({ where: { id: owner } })).uuid;
+
+    await publish(down());
+    await publishArtifact(another.id, { person: { identifier, signedIn: true }, inChat: false }, { version: 1 }, { files: down() as unknown as ArtifactFiles, now: new Date() });
+    await reconcileWork(owner, files);
+
+    expect(await credit(owner)).toEqual([
+      { ...none, personal: true, dayEarned: false, waits: [] },
+      { ...none, personal: true, dayEarned: true, waits: [] },
+    ]);
+  });
+
+  it.each([['first', false], ['other', true]])('holds a team’s credit the same way, for a restore reading “%s”', async (restored, fresh) => {
+    const { owner, source } = await restoreOfPublished(restored);
+    const universe = await prisma.universe.create({ data: { slug: `work-${randomUUID().slice(0, 8)}`, name: 'Team', ownerId: owner } });
+    universes.push(universe.id);
+    const give = (requestId: string, version: number, teamCopyVersion: number, previouslyPublished: boolean, unsureOf: string[]) => prisma.$transaction((tx) => recordPublish(tx, {
+      userId: owner, requestId, artifactId: source.id, version, trigger: 'person', action: 'publish', destination: 'library',
+      teamId: universe.id, teamCopyId: 'copy', teamCopyVersion, previouslyPublished, unsureOf, succeededAt: new Date(),
+    }));
+    // The team already got the first version
+    await give('one', 1, 1, true, []);
+    // Nothing has been compared: the database gave up before it could
+    const seen = await wasShown(prisma, owner, source.id, 2);
+    expect(seen).toEqual({ shown: false, unsureOf: [source.rows[0]] });
+    await give('two', 2, 2, seen.shown, seen.unsureOf);
+    expect((await credit(owner))[1]).toEqual({ ...none, waits: [source.rows[0], source.rows[0]] });
+
+    await reconcileWork(owner, files);
+
+    // The team's day was already earned by the first version
+    expect((await credit(owner))[1]).toEqual({ personal: fresh, dayEarned: fresh, team: fresh, teamDayEarned: false, waits: [] });
+  });
+
+  it('counts what was never compared as seen when its page is deleted', async () => {
+    const { owner, source, publish } = await restoreOfPublished('other');
+    await publish(down());
+
+    await reconcileWork(owner, down(), source.id);
+
+    expect(await credit(owner)).toEqual([{ ...none, waits: [] }]);
+  });
+
+  it('keeps waiting when the page deleted is not one the comparison needs', async () => {
+    const { owner, source, publish } = await restoreOfPublished('other');
+    const copy = await page(owner, source.id, [{ content: 'first' }]);
+    await prisma.artifactVersion.update({ where: { id: copy.rows[0] }, data: { workId: source.rows[0] } });
+    await publish(down());
+
+    await reconcileWork(owner, down(), copy.id);
+    await prisma.artifact.delete({ where: { id: copy.id } });
+    expect(await credit(owner)).toEqual([{ ...none, waits: expect.arrayContaining([source.rows[0]]) }]);
+
+    await reconcileWork(owner, files);
+    expect(await credit(owner)).toEqual([{ ...none, personal: true, dayEarned: true, waits: [] }]);
+  });
+
+  it('knows a restore of a restore that was published, though the rows made meanwhile were not moved', async () => {
+    const owner = await person();
+    const source = await page(owner, null, [{ content: 'first' }, { content: 'first' }, { content: 'first' }]);
+    // The database failed after the middle one was settled and before what named it was moved along
+    await prisma.artifactVersion.update({ where: { id: source.rows[1] }, data: { workId: source.rows[0] } });
+    await prisma.artifactVersion.update({ where: { id: source.rows[2] }, data: { workId: source.rows[1] } });
+    await prisma.artifactVersion.update({ where: { id: source.rows[0] }, data: { publishedAt: new Date() } });
+
+    expect((await wasShown(prisma, owner, source.id, 3)).shown).toBe(true);
+  });
+
+  it('looks at waiting credit again when its owner opens their calendar', async () => {
+    const { owner, identifier, publish } = await restoreOfPublished('other');
+    await publish(down());
+    const get = jest.spyOn(artifactFiles, 'get').mockImplementation(files.get);
+    const etag = jest.spyOn(artifactFiles, 'etag').mockImplementation(files.etag);
+    const before = process.env.ADMIN_API_TOKEN;
+    process.env.ADMIN_API_TOKEN = 'calendar-test';
+    try {
+      const answer = await me(new NextRequest('http://orbit.test/api/daily-publishing/me', {
+        method: 'POST', headers: { authorization: 'Bearer calendar-test', 'content-type': 'application/json' },
+        body: JSON.stringify({ person: { identifier, signedIn: true }, timeZone: 'UTC' }),
+      }));
+      expect(await answer.json()).toMatchObject({ doneToday: true });
+      expect(await credit(owner)).toEqual([{ ...none, personal: true, dayEarned: true, waits: [] }]);
+    } finally {
+      get.mockRestore();
+      etag.mockRestore();
+      process.env.ADMIN_API_TOKEN = before;
+    }
   });
 
   it('finds what a team already holds whichever way the two versions are asked about', async () => {
@@ -291,7 +421,8 @@ run('the work identity of versions made before it was kept', () => {
     // Given by the earlier Orbit during the rollout, so it names no work
     await prisma.libraryItemVersion.create({ data: { itemId: item.id, number: 1, title: 'Page', sourceVersion: 2, addedById: owner, addedByName: 'Maker', fileKey: `l/${item.id}`, sizeBytes: 5 } });
 
-    expect(await wasShown(prisma, owner, source.id, 1)).toBe(true);
+    // It reads as a repeat of what the team holds, which nothing has compared yet
+    expect(await wasShown(prisma, owner, source.id, 1)).toEqual({ shown: false, unsureOf: [source.rows[1]] });
 
     // The restore is given its identity between a request reading it and writing its record
     await prisma.libraryItemVersion.updateMany({ where: { itemId: item.id }, data: { workId: source.rows[0] } });

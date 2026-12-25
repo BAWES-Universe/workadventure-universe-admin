@@ -960,7 +960,7 @@ const destinationOf = (artifact: { openScope: string }) => (artifact.openScope =
 async function recordOwnerAction(
   tx: Prisma.TransactionClient,
   userId: string | null,
-  event: { artifactId: string; version: number; action: PublishEvent['action']; destination: 'link' | 'discover'; previouslyPublished: boolean; succeededAt: Date; requestId?: string; timeZone?: string },
+  event: { artifactId: string; version: number; action: PublishEvent['action']; destination: 'link' | 'discover'; previouslyPublished: boolean; unsureOf?: string[]; succeededAt: Date; requestId?: string; timeZone?: string },
 ): Promise<void> {
   if (!userId) return;
   await recordPublish(tx, { ...event, userId, trigger: 'person', requestId: event.requestId ?? randomUUID() });
@@ -1086,7 +1086,8 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
     const row = await findVersion(artifact, input.version ?? artifact.latestVersion);
     // Asked before the write. A link that showed every change has already shown this version
     if (who.userId !== null) await reconcileWork(who.userId, ctx.files);
-    const previouslyPublished = linkFollowsLatest(artifact) || (who.userId !== null && (await wasShown(prisma, who.userId, artifact.id, row.number)));
+    const seen = who.userId === null ? { shown: false, unsureOf: [] } : await wasShown(prisma, who.userId, artifact.id, row.number);
+    const previouslyPublished = linkFollowsLatest(artifact) || seen.shown;
     const destination = destinationOf(artifact);
     const receipt = async (tx: Prisma.TransactionClient) => {
       await keepShown(tx, artifact);
@@ -1097,7 +1098,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
       });
       const since = earlier.filter((one) => !(one.action === 'publish' && one.version === row.number && one.destination === destination)).length;
       await recordOwnerAction(tx, who.userId, {
-        artifactId: artifact.id, version: row.number, action: 'publish', destination, previouslyPublished, succeededAt: now,
+        artifactId: artifact.id, version: row.number, action: 'publish', destination, previouslyPublished, unsureOf: seen.unsureOf, succeededAt: now,
         requestId: `publish:${artifact.id}:${row.number}:${destination}${since ? `:${since}` : ''}`, timeZone: zoneOf(input.timeZone),
       });
     };
@@ -1553,7 +1554,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
 
   // A copy of one's own page is the same work: publishing it is not new work once either has been public. What was public is
   // also kept on the copy, since the page it came from can be deleted
-  const shownBefore = own && (linkFollowsLatest(source) || (await wasShown(prisma, who.userId!, source.id, row.number)));
+  const shownBefore = own && (linkFollowsLatest(source) || (await wasShown(prisma, who.userId!, source.id, row.number)).shown);
   const copyId = randomUUID();
   const fileKey = newFileKey(copyId, 1, kind);
   const media = placeMedia(fileKey, mergeMedia(mediaOf(row), [], [], kind, maxMediaBytes));

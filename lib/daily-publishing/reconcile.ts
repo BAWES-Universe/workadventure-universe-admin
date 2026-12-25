@@ -85,18 +85,39 @@ function candidatesOf(db: Prisma.TransactionClient, userId: string): Promise<Can
     WHERE a.owner_id = ${userId}`;
 }
 
-/**
- * Every identity a piece of work may be kept under. Normally only its own. While a restore or a copy could not be compared (a
- * file could not be read), it is counted together with what it reads as a repeat of, both ways, so neither counts as new again.
- */
-export async function mayBeSame(db: Prisma.TransactionClient, userId: string, ...starts: string[]): Promise<string[]> {
-  const links = (await candidatesOf(db, userId)).filter(alike).map((row) => [row.id, row.sourceWorkId ?? row.sourceId]);
-  const works = new Set(starts);
+/** Adds every identity that what is written ties to these: a version row's own id and the work it says it is. */
+async function written(db: Prisma.TransactionClient, works: Set<string>): Promise<void> {
   for (let size = 0; size < works.size; ) {
     size = works.size;
-    for (const [later, earlier] of links) if (works.has(later) || works.has(earlier)) works.add(later).add(earlier);
+    const ids = [...works];
+    const rows = await db.artifactVersion.findMany({ where: { OR: [{ id: { in: ids } }, { workId: { in: ids } }] }, select: { id: true, workId: true } });
+    for (const row of rows) if (row.workId) works.add(row.id).add(row.workId);
   }
-  return [...works];
+}
+
+/**
+ * The identities a piece of work may be kept under. `sure` are the ones that are it. `all` adds those it may be: while a restore
+ * or a copy could not be compared (a file could not be read, or the database failed on the way), it is looked up together with
+ * what it reads as a repeat of, both ways, so that neither earns again before that can be told.
+ */
+export async function lineage(db: Prisma.TransactionClient, userId: string, ...starts: string[]): Promise<{ sure: string[]; all: string[] }> {
+  return related(db, userId, starts);
+}
+
+/** `lineage`, as it will be once `leaving` is gone: what needs one of its versions to be compared is no longer tied. */
+async function related(db: Prisma.TransactionClient, userId: string, starts: string[], leaving?: string): Promise<{ sure: string[]; all: string[] }> {
+  const sure = new Set(starts);
+  await written(db, sure);
+  const links = (await candidatesOf(db, userId))
+    .filter((row) => alike(row) && (leaving === undefined || (row.artifactId !== leaving && row.sourceArtifactId !== leaving)))
+    .map((row) => [row.id, row.sourceWorkId ?? row.sourceId]);
+  const all = new Set(sure);
+  for (let size = 0; size < all.size; ) {
+    size = all.size;
+    for (const [later, earlier] of links) if (all.has(later) || all.has(earlier)) all.add(later).add(earlier);
+    await written(db, all);
+  }
+  return { sure: [...sure], all: [...all] };
 }
 
 /** Whether the files two versions carry under each name hold the same bytes; null when that cannot be told now. */
@@ -187,6 +208,52 @@ async function keepSeen(userId: string): Promise<void> {
 }
 
 /**
+ * Gives the credit a publication was left waiting for, or settles that there is none, once it can be told whether the work had
+ * been seen before. Each is looked at under the lock recordPublish takes and answered once: an answered one waits for nothing.
+ * `leaving` is a page about to be deleted: what can only be told by comparing with it never can be, so it counts as seen.
+ */
+async function settleCredit(userId: string, leaving?: string): Promise<void> {
+  const waiting = await prisma.dailyPublication.findMany({
+    where: { userId, OR: [{ personalWaits: { isEmpty: false } }, { teamWaits: { isEmpty: false } }] },
+    orderBy: [{ succeededAt: 'asc' }, { requestId: 'asc' }],
+    select: { requestId: true },
+  });
+  for (const { requestId } of waiting) {
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM daily_publishers WHERE user_id = ${userId} FOR UPDATE`;
+      const row = await tx.dailyPublication.findUnique({ where: { userId_requestId: { userId, requestId } } });
+      if (!row?.workId) return;
+      const own = await lineage(tx, userId, row.workId);
+      const kept = leaving === undefined ? null : (await related(tx, userId, [row.workId], leaving)).all;
+      // true: it was new work. false: it had been seen. A list: still not told. null: nothing was waiting
+      const answer = async (waits: string[]): Promise<boolean | string[] | null> => {
+        if (!waits.length) return null;
+        const theirs = (await lineage(tx, userId, ...waits)).sure;
+        const among = (works: string[]) => theirs.some((work) => works.includes(work));
+        if (among(own.sure)) return false;
+        if (!among(own.all)) return true;
+        // Kept with every identity it now has, so that it is still known when the row that ties them is deleted
+        return kept === null || among(kept) ? theirs : false;
+      };
+      const personal = await answer(row.personalWaits);
+      const team = await answer(row.teamWaits);
+      // A day is given once, also when it is given late
+      const free = async (where: Prisma.DailyPublicationWhereInput) =>
+        !(await tx.dailyPublication.findFirst({ where: { userId, localDate: row.localDate, ...where }, select: { userId: true } }));
+      await tx.dailyPublication.update({
+        where: { userId_requestId: { userId, requestId } },
+        data: {
+          ...(personal === null ? {} : { personalWaits: Array.isArray(personal) ? personal : [] }),
+          ...(personal === true ? { personal: true, dayEarned: await free({ dayEarned: true }) } : {}),
+          ...(team === null ? {} : { teamWaits: Array.isArray(team) ? team : [] }),
+          ...(team === true ? { team: true, teamDayEarned: await free({ teamId: row.teamId, teamDayEarned: true }) } : {}),
+        },
+      });
+    });
+  }
+}
+
+/**
  * A publish, restore or copy is never refused because this bookkeeping could not be done. `leaving` names a page that is about
  * to be deleted: what could not be compared with it now never can be. A file that cannot be read is marked as below, but if the
  * database step itself fails this throws, so the page stays and the delete can be asked for again.
@@ -237,6 +304,7 @@ export async function reconcileWork(userId: string, files: Files, leaving?: stri
       // A mark just put on the page that is going is carried to every other row holding that work before it goes
       await keepSeen(userId);
     }
+    await settleCredit(userId, leaving);
   } catch (error) {
     console.error('[DailyPublishing] Could not look at earlier versions:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error instanceof Error ? error.name : 'unknown');
     if (leaving !== undefined) throw error;

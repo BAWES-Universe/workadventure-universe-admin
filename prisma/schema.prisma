@@ -5314,6 +5314,9 @@ model DailyPublication {
   team        Boolean
   dayEarned   Boolean @map("day_earned")
   teamDayEarned Boolean @map("team_day_earned")
+  // Credit not yet given or refused: earlier work this may repeat, while that cannot be told (lib/daily-publishing)
+  personalWaits String[] @default([]) @map("personal_waits")
+  teamWaits     String[] @default([]) @map("team_waits")
   publisher   DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@id([userId, requestId])

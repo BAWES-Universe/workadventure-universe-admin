@@ -6,6 +6,8 @@ Each of these writes it in its own transaction, so neither lands without the oth
 
 Old work does not earn again. A restored version and a copy of one's own page are the same work as what they copied (`artifact_versions.work_id`, kept on the record and on team revisions too, so deleting a page changes nothing), and what a link that showed every change had shown stays shown (`shown_before`). A copy of someone else's page is a project of the copier's own.
 
+When a restore or a copy cannot be compared (a file or the database did not answer), publishing still goes ahead. If the credit depends on the answer, the record keeps it waiting (`personal_waits`, `team_waits`); the next action, or the owner opening their calendar, compares again and gives it or not, once. A page deleted while it still cannot be compared counts as seen.
+
 ## Calling recordPublish
 
 - In the same transaction as a successful, authorized publication, call `recordPublish(tx, event)` from `./record`. No browser route can award days. The caller must validate the source version and team target under its normal ownership and access rules. Use the signed-in requester's Orbit user ID. Set `trigger` to `person`. Reserve `brick_request` for an explicit human instruction. Never call from a scheduled task, draft, check completion or failed attempt.

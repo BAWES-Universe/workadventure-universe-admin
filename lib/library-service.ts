@@ -470,7 +470,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const kind = source.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? 'Untitled';
   // Asked before the write: a version already shown by link counts for the team, not as new work of the person's own
-  const previouslyPublished = linkFollowsLatest(source) || (await wasShown(prisma, who.id, source.id, row.number));
+  const seen = await wasShown(prisma, who.id, source.id, row.number);
+  const previouslyPublished = linkFollowsLatest(source) || seen.shown;
   const content = await files.get(row.fileKey);
   const itemId = randomUUID();
   const fileKey = libraryFileKey(input.universeId, itemId, 1, kind);
@@ -523,7 +524,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
         await recordPublish(tx, {
           userId: who.id, requestId: `library:${itemId}:1`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
           destination: 'library', teamId: input.universeId, teamCopyId: itemId, teamCopyVersion: 1,
-          previouslyPublished, succeededAt: now, timeZone: zoneOf(input.timeZone),
+          previouslyPublished, unsureOf: seen.unsureOf, succeededAt: now, timeZone: zoneOf(input.timeZone),
         });
         return item;
       }),
@@ -585,7 +586,8 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const kind = item.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? item.title;
   const next = item.latestVersion + 1;
-  const previouslyPublished = linkFollowsLatest(source) || (await wasShown(prisma, who.id, source.id, row.number));
+  const seen = await wasShown(prisma, who.id, source.id, row.number);
+  const previouslyPublished = linkFollowsLatest(source) || seen.shown;
   const content = await files.get(row.fileKey);
   const fileKey = libraryFileKey(item.universeId, item.id, next, kind);
   const media = placeMedia(fileKey, { keep: mediaOf(row), add: [] });
@@ -615,7 +617,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
       await recordPublish(tx, {
         userId: who.id, requestId: `library:${item.id}:${next}`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
         destination: 'library', teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next,
-        previouslyPublished, succeededAt: now, timeZone: zoneOf(input.timeZone),
+        previouslyPublished, unsureOf: seen.unsureOf, succeededAt: now, timeZone: zoneOf(input.timeZone),
       });
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
       return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
