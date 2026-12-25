@@ -68,21 +68,25 @@ function withoutTail(piece: string): string {
   return cut === Infinity ? piece : piece.slice(0, cut);
 }
 
-// What an escape stands for. A line break or a tab ends an address, as a space does
+// What an escape stands for. \n is read as an n: it may be a password's own backslash, and an address written with plain
+// slashes is cut across it too
 function readEscape(_escape: string, four?: string, two?: string, one = ''): string {
   const code = four ?? two;
   if (code) return String.fromCharCode(parseInt(code, 16));
-  return 'ntrfv'.includes(one) ? ' ' : one;
+  return one;
 }
 
-// Takes the name and password out of every address, then looks again with the escapes read. A text that shows none
-// either way stays as it was written
+// Takes the name and password out of every address, then looks again with the escapes read. Run by run: the rest of
+// the text keeps its escapes, or a quote inside a token's value would seem to end it
 function withoutSignIn(text: string): string {
   const cut = text.replace(SIGN_IN, '//');
   if (!cut.includes('\\')) return cut;
-  const plain = cut.replace(SOURCE_ESCAPE, readEscape);
-  const hidden = plain.replace(SIGN_IN, '//');
-  return hidden === plain ? cut : hidden;
+  return cut.replace(PIECE, (piece) => {
+    if (!piece.includes('\\')) return piece;
+    const plain = piece.replace(SOURCE_ESCAPE, readEscape);
+    const hidden = plain.replace(SIGN_IN, '//');
+    return hidden === plain ? piece : hidden;
+  });
 }
 
 /** The same text with the query, fragment and any name and password cut from every address in it. */

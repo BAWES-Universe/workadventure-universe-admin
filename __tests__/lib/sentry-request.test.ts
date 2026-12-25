@@ -199,9 +199,17 @@ describe('addresses and long texts', () => {
     String.raw`https://user:SE\x43RET\u0040host.example.test/a`,
     String.raw`https:\/\/user:SE\$RET@host.example.test/a`,
     String.raw`https://user:SE\nRET@host.example.test/a`,
+    String.raw`https:\/\/user:SE\\nRET@host.example.test/a`,
   ])('takes a name and password out of an address written as %s', (address) => {
     const event = cleanSentryRequest({ exception: { values: [{ stacktrace: { frames: [{ context_line: `"${address}"` }] } }] } });
     expect(event.exception.values[0].stacktrace.frames[0].context_line).toBe('"https://host.example.test/a"');
+  });
+
+  it('keeps the escapes of the rest of the text, so a token beside the address is still found whole', () => {
+    const message = String.raw`{"url":"https:\/\/user:SECRET@host.example.test\/a","token":"ab\"cdSECRET","at":"C:\new"}`;
+    expect(withoutCredentials(cleanSentryRequest({ message })).message).toBe(
+      String.raw`{"url":"https://host.example.test/a","token":"[Filtered]","at":"C:\new"}`,
+    );
   });
 
   it('leaves escapes as they were written where there is no name and password', () => {
