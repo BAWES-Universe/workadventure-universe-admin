@@ -1,0 +1,165 @@
+import { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { monthOf } from '@/lib/meter-values';
+
+/**
+ * The scheduler's part of a watch on an App (approved item 44): what a run of it is told it was woken by, and the owner's
+ * most a day. Kept apart from lib/brick-wake so the scheduler and the wake screens never import each other in a circle.
+ */
+
+const DAY = 24 * 60 * 60 * 1000;
+
+/** What a run is told about its wake. Never anything the App sent: the Brick reads the App itself, as it may. */
+export interface RunWake {
+  app: string;
+  eventName: string | null;
+  /** Orbit's own address of the App's picture, when it has one. */
+  logo?: string | null;
+  /** When what woke it arrived; null when nothing is known to have arrived, also for a catch-up look. */
+  arrivedAt: string | null;
+  /** A catch-up look (nothing is known to have arrived): owed since when, so one that fails is owed again. */
+  catchUpAt?: string;
+  /** The App could not tell us between these two times, and this run is the look after. */
+  away: { from: string; to: string } | null;
+  /** This is the last wake of the day's most: when it can be woken again, and the most. */
+  restsUntil: string | null;
+  maxPerDay: number | null;
+}
+
+/**
+ * Called under the item's row lock, before a run is made. `hold` when the day's most is used up (the wake rests until the
+ * oldest of them is a day old, and the item keeps nothing due). `wake` is what to keep on the run; null for any other item.
+ * A run the owner asked for (Run now) is extra: it neither counts nor waits.
+ */
+export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now: Date, manual: boolean): Promise<{ hold: boolean; wake: RunWake | null }> {
+  const wake = await tx.brickWake.findUnique({ where: { itemId } });
+  if (!wake) return { hold: false, wake: null };
+  const rest: Prisma.BrickWakeUpdateInput = {};
+  let restsUntil: Date | null = null;
+  if (!manual && wake.event && wake.maxPerDay !== null) {
+    const counted = await tx.brickItemRun.findMany({
+      where: { itemId, manual: false, itemReminder: false, claimedAt: { gt: new Date(now.getTime() - DAY) }, NOT: { state: 'dropped', attempts: 0 } },
+      orderBy: { claimedAt: 'asc' },
+      select: { claimedAt: true },
+    });
+    if (counted.length >= wake.maxPerDay) {
+      // What was waiting to be looked at is still owed: it is looked at once after the rest
+      const restingUntil = new Date(counted[counted.length - wake.maxPerDay].claimedAt.getTime() + DAY);
+      await tx.brickWake.update({ where: { itemId }, data: { restingUntil, arrivedAt: wake.arrivedAt ?? now, catchUp: wake.arrivedAt ? wake.catchUp : true } });
+      return { hold: true, wake: null };
+    }
+    if (counted.length + 1 >= wake.maxPerDay) {
+      restsUntil = new Date((counted[0]?.claimedAt ?? now).getTime() + DAY);
+      rest.restingUntil = restsUntil;
+    }
+  }
+  const away = wake.awaySince && wake.awayUntil ? { from: wake.awaySince.toISOString(), to: wake.awayUntil.toISOString() } : null;
+  await tx.brickWake.update({ where: { itemId }, data: { ...rest, arrivedAt: null, catchUp: false, ...(away ? { awaySince: null, awayUntil: null } : {}) } });
+  const owedSince = wake.arrivedAt?.toISOString() ?? null;
+  return {
+    hold: false,
+    wake: {
+      app: wake.appName,
+      eventName: wake.eventName,
+      logo: wake.logo,
+      arrivedAt: wake.catchUp ? null : owedSince,
+      ...(wake.catchUp && owedSince ? { catchUpAt: owedSince } : {}),
+      away,
+      restsUntil: restsUntil?.toISOString() ?? null,
+      maxPerDay: wake.maxPerDay,
+    },
+  };
+}
+
+/**
+ * A woken run that did not get to look (it failed, or was dropped unreported): what it was to look at is still owed, so it is
+ * put back. With `retryAt` the watch is due again then; the most a day still holds it (takeWake).
+ */
+export async function owedAgain(tx: Prisma.TransactionClient, itemId: string, runWake: unknown, retryAt: Date | null): Promise<void> {
+  const run = runWake as RunWake | null | undefined;
+  const owed = run?.arrivedAt ?? run?.catchUpAt ?? run?.away?.to;
+  if (!run || !owed) return;
+  const wake = await tx.brickWake.findUnique({ where: { itemId } });
+  if (!wake?.event) return;
+  // Something that arrived while the run was out stays an arrival
+  const arrived = run.arrivedAt ?? (wake.arrivedAt && !wake.catchUp ? wake.arrivedAt.toISOString() : null);
+  await tx.brickWake.update({
+    where: { itemId },
+    data: { arrivedAt: new Date(arrived ?? owed), catchUp: arrived === null, ...(run.away && !wake.awaySince ? { awaySince: new Date(run.away.from), awayUntil: new Date(run.away.to) } : {}) },
+  });
+  if (retryAt) await tx.brickItem.updateMany({ where: { id: itemId, state: 'on' }, data: { nextDueAt: retryAt } });
+}
+
+/** One owner's watches that wait because App use is used up: which Apps, and when App use is there again. */
+export interface AppUsePause {
+  itemId: string;
+  brickId: string;
+  userId: string;
+  matrixUserId: string | null;
+  apps: string[];
+  timeZone: string;
+  resumesAt: string;
+  waitId: string;
+}
+
+/**
+ * The one line owed when App use is used up and watches stop hearing (decided 25 Dec 2026): one for each owner a month, naming
+ * every App that waits. Handed out again after `retryMs` until it is confirmed said.
+ */
+export async function claimAppUsePauses(now: Date, retryMs: number, limit: number): Promise<AppUsePause[]> {
+  const month = monthOf(now);
+  const retryBefore = new Date(now.getTime() - retryMs);
+  const owed = await prisma.$queryRaw<{ owner_id: string }[]>(Prisma.sql`
+    SELECT DISTINCT i."owner_id" FROM "brick_wakes" w
+    JOIN "brick_items" i ON i."id" = w."item_id"
+    JOIN "bots" b ON b."id" = i."bot_id"
+    WHERE w."no_room_since" IS NOT NULL AND i."state" = 'on'
+      AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
+      AND NOT EXISTS (SELECT 1 FROM "brick_wake_pauses" p WHERE p."owner_id" = i."owner_id"
+        AND p."month_start" >= ${month.start} AND (p."told_at" IS NOT NULL OR p."notice_at" > ${retryBefore}))
+    LIMIT ${limit}`);
+  const notices: AppUsePause[] = [];
+  for (const { owner_id: ownerId } of owed) {
+    try {
+      const notice = await prisma.$transaction(async (tx) => {
+        const rows = await tx.brickWake.findMany({
+          where: { noRoomSince: { not: null }, item: { ownerId, state: 'on', bot: { enabled: true, deletedAt: null, roomId: null, ownerId } } },
+          // The same first watch whoever asks, so a line handed out twice is the same line to the chat server
+          orderBy: { itemId: 'asc' },
+          include: { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } },
+        });
+        const first = rows[0];
+        if (!first) return null;
+        // Claimed by the write itself: another server asking at the same moment changes nothing and says nothing
+        const claimed = await tx.$queryRaw<{ owner_id: string }[]>(Prisma.sql`
+          INSERT INTO "brick_wake_pauses" AS p ("owner_id", "month_start", "notice_at") VALUES (${ownerId}, ${month.start}, ${now})
+          ON CONFLICT ("owner_id") DO UPDATE SET "month_start" = EXCLUDED."month_start", "notice_at" = EXCLUDED."notice_at", "told_at" = NULL
+            WHERE p."month_start" < EXCLUDED."month_start" OR (p."told_at" IS NULL AND p."notice_at" <= ${retryBefore})
+          RETURNING "owner_id"`);
+        if (!claimed.length) return null;
+        return {
+          itemId: first.itemId,
+          brickId: first.item.botId,
+          userId: first.item.owner.uuid,
+          matrixUserId: first.item.owner.matrixChatId,
+          apps: [...new Set(rows.map((row) => row.appName))],
+          timeZone: first.item.timeZone,
+          resumesAt: month.end.toISOString(),
+          waitId: first.noRoomSince!.toISOString(),
+        } satisfies AppUsePause;
+      });
+      if (notice) notices.push(notice);
+    } catch (error) {
+      console.error('[BrickWake] Could not hand out a used-up line:', error instanceof Error ? error.message : 'unknown');
+    }
+  }
+  return notices;
+}
+
+/** The line was said, so that owner is told for this month. False when this was no such line. */
+export async function markAppUsePauseTold(itemId: string, since: Date): Promise<boolean> {
+  const wake = await prisma.brickWake.findFirst({ where: { itemId, noRoomSince: since }, select: { item: { select: { ownerId: true } } } });
+  if (!wake) return false;
+  await prisma.brickWakePause.updateMany({ where: { ownerId: wake.item.ownerId, toldAt: null }, data: { toldAt: new Date() } });
+  return true;
+}

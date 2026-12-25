@@ -1,4 +1,4 @@
-import { AdapterError, type SetupField, type KeyField, type ProviderAppDetail, type AppLink, type ConnectStart, type InstantAdapter, type InstantCall, type InstantLog, type LinkAnswer, type ProviderAction, type ReadyMadeAdapter, type UseResult, type WorkbenchAdapter, type WorkbenchRun } from '@/lib/app-adapter/types';
+import { AdapterError, type SetupField, type KeyField, type ProviderAppDetail, type TriggerAdapter, type TriggerType, type AppLink, type ConnectStart, type InstantAdapter, type InstantCall, type InstantLog, type LinkAnswer, type ProviderAction, type ReadyMadeAdapter, type UseResult, type WorkbenchAdapter, type WorkbenchRun } from '@/lib/app-adapter/types';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { INSTANT_ACCOUNT, readInstantCharge } from '@/lib/instant/values';
 
@@ -17,6 +17,13 @@ import { INSTANT_ACCOUNT, readInstantCharge } from '@/lib/instant/values';
  *  - Sign-in setup: with no auth config chosen by a super admin, the provider's own managed one for the app is used: found with
  *    GET /auth_configs?toolkit_slug&is_composio_managed, or made with POST /auth_configs { toolkit: { slug } } (its default is
  *    Composio-managed auth), so nobody registers anything with Google or others and nothing needs setting up.
+ *
+ * EVENTS that wake a Brick (approved item 44), docs.composio.dev read 23 Dec 2026:
+ *  - GET /triggers_types?toolkit_slugs=&cursor= -> { items: [{ slug, name, type: webhook | poll, config, toolkit }], next_cursor }.
+ *  - POST /trigger_instances/{slug}/upsert { connected_account_id, user_id, type: "webhook", trigger_config: {} } -> { trigger_id, type }.
+ *  - DELETE /trigger_instances/manage/{id}.
+ *  - GET | POST /webhook_subscriptions, PATCH /webhook_subscriptions/{id} { webhook_url, enabled_events, version }: ONE per project;
+ *    its answers carry the signing secret (how a delivery is checked: lib/app-events/signature.ts).
  *
  * The key is sent on every call to a person's app link too (it answers 401 without it), by Orbit alone (callLink). A 429 is asked again
  * after the wait the provider names (its limit is 2,000 calls a minute for the account).
@@ -347,6 +354,74 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
   };
 
 
+  /** A delete or a change that has no body to send on. 404: it is not there. */
+  async function change(method: 'DELETE' | 'PATCH', path: string, body?: Record<string, unknown>): Promise<Record<string, unknown> | 'gone'> {
+    const response = await send(`${base}${path}`, () => ({
+      method,
+      headers: { ...(body ? { 'content-type': 'application/json' } : {}), 'x-api-key': options.apiKey },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(30_000),
+      redirect: 'error',
+    }));
+    if (response.status === 404) return 'gone';
+    if (!response.ok) throw new AdapterError('provider', `Provider answered ${response.status}`, response.status);
+    return ((await response.json().catch(() => null)) as Record<string, unknown> | null) ?? {};
+  }
+
+  const triggers: TriggerAdapter = {
+    async types(toolkit) {
+      const out: TriggerType[] = [];
+      let cursor: string | null = null;
+      // 50 a page is the provider's most; ten pages is far past any one App's list
+      for (let page = 0; page < 10; page += 1) {
+        const json = await call(`/triggers_types?toolkit_slugs=${encodeURIComponent(toolkit)}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, null);
+        for (const item of readFields(json.items)) {
+          const slug = str(item.slug);
+          if (!slug) continue;
+          const config = isObject(item.config) ? item.config : {};
+          // Either shape of a config: a JSON schema (properties, required) or a map of fields that each say whether they are required
+          const needsSettings =
+            (Array.isArray(config.required) && config.required.length > 0) || Object.values(isObject(config.properties) ? config.properties : config).some((field) => isObject(field) && field.required === true);
+          out.push({ slug, name: str(item.name) ?? slug, atOnce: item.type === 'webhook', needsSettings });
+        }
+        cursor = str(json.next_cursor);
+        if (!cursor) return out;
+      }
+      return out;
+    },
+
+    async create({ event, person, providerAccountId }) {
+      const json = await call(`/trigger_instances/${encodeURIComponent(event)}/upsert`, { connected_account_id: providerAccountId, user_id: person, type: 'webhook', trigger_config: {} });
+      const triggerId = str(json.trigger_id);
+      if (!triggerId) throw new AdapterError('provider', 'Provider gave no id for the event subscription');
+      return { triggerId, atOnce: json.type !== 'poll' };
+    },
+
+    async remove(triggerId) {
+      await change('DELETE', `/trigger_instances/manage/${encodeURIComponent(triggerId)}`);
+    },
+
+    async signingSecret(url) {
+      const events = ['composio.trigger.message', 'composio.trigger.disabled'];
+      const list = await call('/webhook_subscriptions', null);
+      const current = readFields(list.items)[0];
+      let subscription: Record<string, unknown>;
+      if (!current) {
+        subscription = await call('/webhook_subscriptions', { webhook_url: url, enabled_events: events, version: 'V3' });
+      } else {
+        if (str(current.webhook_url) !== url) throw new AdapterError('provider', 'The provider project already sends its events to another address');
+        const has = Array.isArray(current.enabled_events) ? (current.enabled_events as unknown[]) : [];
+        const missing = events.filter((event) => !has.includes(event));
+        const id = str(current.id);
+        if (missing.length > 0 && id) await change('PATCH', `/webhook_subscriptions/${encodeURIComponent(id)}`, { webhook_url: url, enabled_events: [...has, ...missing] });
+        subscription = current;
+      }
+      const secret = str(subscription.secret);
+      if (!secret) throw new AdapterError('provider', 'Provider gave no signing secret');
+      return secret;
+    },
+  };
+
   const WORKBENCH_SLUG = 'COMPOSIO_REMOTE_WORKBENCH';
   const MOUNT = 'files';
   const MOUNT_PAGE = 500;
@@ -553,6 +628,7 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
   };
 
   return {
+    triggers,
     instant,
     workbench,
     async providerApps() {

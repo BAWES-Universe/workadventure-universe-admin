@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
-import { changeItem, itemActionSchema, readItem, viewOf, type ItemKind, type ItemView, type Refused, type RunNowInfo } from '@/lib/brick-items';
+import { changeItem, itemActionSchema, readItem, viewOf, wakeViewOf, type ItemKind, type ItemView, type Refused, type RunNowInfo } from '@/lib/brick-items';
 import type { z } from 'zod';
 
 /**
@@ -31,7 +31,7 @@ const groupOf = (item: ItemView): ItemGroup => (item.state === 'done' ? 'done' :
 export async function itemsForScreen(ownerId: string, brickId?: string): Promise<ScreenItem[]> {
   const rows = await prisma.brickItem.findMany({
     where: { ownerId, ...(brickId ? { botId: brickId } : {}), state: { not: 'deleted' }, bot: { roomId: null, deletedAt: null } },
-    include: { bot: { select: { name: true } } },
+    include: { bot: { select: { name: true } }, wake: true },
     orderBy: [{ nextDueAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }],
   });
   const views = rows.map((row) => ({ view: viewOf(row), brickName: row.bot.name }));
@@ -125,7 +125,11 @@ export async function ownsBrickNow(brickId: string, userId: string): Promise<boo
 export async function changeFromScreen(ownerId: string, brickId: string, itemId: string, input: Omit<z.infer<typeof itemActionSchema>, 'userId'>): Promise<{ ok: true; item: ItemView; run?: RunNowInfo } | Refused> {
   const owner = await prisma.user.findUnique({ where: { id: ownerId }, select: { uuid: true } });
   if (!owner) return { ok: false, status: 404, error: 'Brick not found' };
-  return changeItem(brickId, itemId, { ...input, userId: owner.uuid });
+  const answer = await changeItem(brickId, itemId, { ...input, userId: owner.uuid });
+  if (!answer.ok) return answer;
+  // The screen that asked keeps saying which App a watch waits on
+  const wake = await prisma.brickWake.findUnique({ where: { itemId } });
+  return wake ? { ...answer, item: { ...answer.item, wake: wakeViewOf(wake) } } : answer;
 }
 
 /** One item for the owner's own screen. */

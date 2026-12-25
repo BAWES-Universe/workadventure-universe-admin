@@ -173,6 +173,13 @@ describe('the month’s bill', () => {
     expect(bill).toMatchObject({ freeExecutions: 20_000, paidExecutions: 10_000, usageMicros: 10_000 * 500, creditUsedMicros: 5_000_000, extraMicros: 0, billedMicros: 29_000_000 });
   });
 
+  it('bills an App’s delivered events past the month’s included ones, and counts none of them as a call', () => {
+    const event = { executions: 0, costMicros: 3000, trigger: true };
+    expect(billFrom(many(10_000, event), COMPOSIO_BILLING_DEFAULTS, '2026-11')).toMatchObject({ triggerEvents: 10_000, freeLookups: 0, executions: 0, usageMicros: 0, tiers: [] });
+    expect(billFrom(many(10_002, event), COMPOSIO_BILLING_DEFAULTS, '2026-11')).toMatchObject({ triggerEvents: 10_002, usageMicros: 2 * 3000 });
+    expect(readEvent({ occurredAt: new Date(), costMicros: BigInt(3000), detail: { kind: 'trigger', toolkit: 'gmail', tier: 'managed_listed', executions: 0, sandboxRuns: 0 } })).toMatchObject({ trigger: true, executions: 0 });
+  });
+
   it('bills past the credit', () => {
     // 20,000 free, then 100,000 at $0.002 = $200: the credit takes $29 off
     const bill = billFrom([event({ executions: 120_000, tier: 'managed_listed' })], COMPOSIO_BILLING_DEFAULTS, '2026-11');
