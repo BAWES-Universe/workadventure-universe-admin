@@ -4,13 +4,14 @@
 // nothing is switched on per person (Khalid, 11 Nov). Amounts are multiples of the usual on purpose. A gift is never owed; "I'll bill
 // for it" only records what was agreed outside Universe, and the person sees one plain line and nothing about billing.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Info, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PickCard, Radio, Segmented } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from '../../components/form-sheet';
+import { GiftSheet } from '../../ai-providers/grants/grants-sheets';
 import { LoadError, StatLine } from '../../components/ds';
 import { amountWords, askedForLine, day, dollars } from '@/lib/costs-words';
 import type { PersonUsage } from '@/lib/meter-person';
@@ -30,8 +31,11 @@ const inDays = (days: number) => new Date(Date.now() + days * 86400000);
 const dateInput = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 const gb = (bytes: number) => (bytes <= 0 ? null : `${(bytes / 1_000_000_000).toFixed(1)} GB kept`);
 
-export function ExtraUsage({ userId, name }: { userId: string; name: string }) {
+export function ExtraUsage({ userId, name, woka }: { userId: string; name: string; woka?: string[] }) {
   const { addToast } = useToast();
+  // Instant Apps is paid with credit, not extra usage, so an ask for it is answered with a gift to this person
+  const [giving, setGiving] = useState(false);
+  const person = useMemo(() => ({ id: userId, name, woka: woka ?? [] }), [userId, name, woka]);
   const [usage, setUsage] = useState<PersonUsage | null>(null);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
@@ -187,6 +191,13 @@ export function ExtraUsage({ userId, name }: { userId: string; name: string }) {
             {new Date(ask.at).toDateString() === new Date().toDateString() ? 'Today' : day(ask.at)} at{' '}
             {new Date(ask.at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })} · {askedForLine(category, ask.askedByBrick)}
           </span>
+          {category === 'apps' && (
+            <div className="pt-2">
+              <Button variant="outline" className="h-11 px-5" onClick={() => setGiving(true)} data-testid="extra-usage-apps-credit">
+                Give Apps credit
+              </Button>
+            </div>
+          )}
         </div>
       ))}
       {extra ? (
@@ -222,6 +233,16 @@ export function ExtraUsage({ userId, name }: { userId: string; name: string }) {
           </Button>
         </div>
       )}
+
+      <GiftSheet
+        open={giving}
+        person={person}
+        onClose={() => setGiving(false)}
+        onSaved={() => {
+          setGiving(false);
+          load();
+        }}
+      />
 
       <FormSheet
         open={open}

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createGiftFor, issuerFor } from '@/lib/grants-admin';
+import { answerAppAsks, createGiftFor, issuerFor } from '@/lib/grants-admin';
 import { readBody, readRequest, refuseUnauthorized, refusal, serverError, superAdminOf } from '@/lib/grants-route';
 
 export const runtime = 'nodejs';
@@ -21,6 +21,7 @@ export async function POST(request: NextRequest) {
   if (!checked.ok || checked.value.what !== 'gift') return NextResponse.json({ error: checked.ok ? 'Invalid request' : checked.error }, { status: 400 });
   try {
     const program = await createGiftFor({ ...checked.value, settlement: body.settlement, note: (body.note as string | null | undefined) ?? null, grantKey: body.grantKey }, issuerFor(admin, true));
+    if (checked.value.audience.kind === 'people') await answerAppAsks(checked.value.audience.userIds);
     return NextResponse.json({ ok: true, id: program.programId }, { status: 201 });
   } catch (error) {
     return refusal(error) ?? serverError('give the credit', error);

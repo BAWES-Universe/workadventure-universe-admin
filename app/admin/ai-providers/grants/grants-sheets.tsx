@@ -22,6 +22,7 @@ import {
   type Interval,
   type MoneyCategory,
   type MoneyDefaultView,
+  type PersonView,
   type PreviewRequest,
   type Recipients,
 } from '@/lib/grants-view';
@@ -335,7 +336,8 @@ export function ExceptionSheet({ open, editing, onClose, onSaved }: { open: bool
 
 type Settlement = 'gift' | 'to_bill';
 
-export function GiftSheet({ open, onClose, onSaved }: { open: boolean; onClose: Done; onSaved: Done }) {
+/** `person`: opened from that person's page for what they asked, so they are already picked and it pays for Instant Apps. */
+export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; onClose: Done; onSaved: Done; person?: PersonView }) {
   const { addToast } = useToast();
   const [audience, setAudience] = useState<RecipientDraft>(emptyDraft('people'));
   const [picking, setPicking] = useState(true);
@@ -351,16 +353,16 @@ export function GiftSheet({ open, onClose, onSaved }: { open: boolean; onClose: 
   const pending = useRef<{ key: string; sig: string } | null>(null);
   useEffect(() => {
     if (!open) return;
-    setAudience(emptyDraft('people'));
-    setPicking(true);
-    setScope('both');
+    setAudience({ ...emptyDraft('people'), people: person ? [person] : [] });
+    setPicking(!person);
+    setScope(person ? 'apps' : 'both');
     setAmount('');
     setShared('each');
     setUntil(dateInput(inDays(30)));
     setSettlement('gift');
     setNote('');
     pending.current = null;
-  }, [open]);
+  }, [open, person]);
 
   const zoneName = (() => {
     try {

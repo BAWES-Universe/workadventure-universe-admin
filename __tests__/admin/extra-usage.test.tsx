@@ -367,3 +367,34 @@ it('keeps the requesting Brick and the category together on the person’s page'
   expect(screen.getByText(/Computer time is used up for this month · Asked by Peach$/)).toBeTruthy();
   expect(screen.queryByText('On the usual allowance, like every member.')).toBeNull();
 });
+
+describe('an ask for Instant Apps is answered with Apps credit', () => {
+  const at = new Date().toISOString();
+
+  it('offers it on that request only', async () => {
+    answer(usage({ asked: { at } }));
+    render(<ExtraUsage userId="sara" name="Sara" />);
+    expect(await screen.findByText('Sara asked for more')).toBeTruthy();
+    expect(screen.queryByText('Give Apps credit')).toBeNull();
+  });
+
+  it('opens Give credit with the person picked and Instant Apps chosen, gives it, and reads what is left of the ask', async () => {
+    let given = false;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/admin/grants/gifts') && init?.method === 'POST') given = true;
+      const numbers = { people: 1, ownRules: 0, laterToo: false, amountMicros: 3_000_000, interval: 'once', shared: false, mostNowMicros: 3_000_000, noLifetimeMax: false, already: [], budget: { budgetMicros: 100_000_000, roomMicros: 90_000_000 } };
+      const body = url.startsWith('/api/admin/users/') ? usage(given ? {} : { appsAsked: { at } }) : url === '/api/admin/grants/preview' ? { numbers, clash: null } : { ok: true };
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    });
+    render(<ExtraUsage userId="sara" name="Sara" />);
+    fireEvent.click(await screen.findByText('Give Apps credit'));
+    expect(await screen.findByText('1 person you picked')).toBeTruthy();
+    expect(screen.getByRole('radio', { name: 'Instant Apps' }).getAttribute('aria-checked')).toBe('true');
+    fireEvent.change(screen.getByLabelText('Gift amount'), { target: { value: '3' } });
+    await waitFor(() => expect((screen.getByTestId('grants-save') as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByTestId('grants-save'));
+    await waitFor(() => expect(screen.queryByText('Sara asked for more')).toBeNull());
+    const sent = JSON.parse(String(fetchMock.mock.calls.find(([url]) => url === '/api/admin/grants/gifts')?.[1].body));
+    expect(sent).toMatchObject({ audience: { kind: 'people', userIds: ['sara'] }, scope: 'apps', amountMicros: 3_000_000 });
+  });
+});

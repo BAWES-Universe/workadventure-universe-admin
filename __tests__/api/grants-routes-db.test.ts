@@ -339,6 +339,18 @@ run('the grants routes, on the real books', () => {
     expect((await overview()).gifts[0]).toMatchObject({ ended: true });
   });
 
+  it('answers what a picked person asked for as soon as Instant Apps credit is given, and only that', async () => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    await askForMore(omar, new Date(), 'apps');
+    const give = (scope: string) => call(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar, noor] }, scope, amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } });
+    expect((await give('computers')).status).toBe(201);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+    expect((await give('apps')).status).toBe(201);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+    // Nobody else's credit is written early: it reaches them when they first use an App, as before
+    expect(await prisma.creditLot.count({ where: { subjectKey: { contains: noor } } })).toBe(0);
+  });
+
   it('saves an exception for people you pick, one rule for each category, and ends it', async () => {
     const [omar, noor] = [await person('Omar'), await person('Noor')];
     const saved = await call(postException, '/x', { method: 'POST', body: { audience: { kind: 'people', userIds: [omar, noor] }, instant_apps: { mode: 'own', amountMicros: 10 * MILLION, interval: 'monthly' }, computers: { mode: 'none' } } });
