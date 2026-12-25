@@ -524,8 +524,8 @@ export async function endException(id: string, issuer: Issuer, now: Date = new D
   return results.some((result) => result !== 'not_found') ? 'ended' : 'not_found';
 }
 
-export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string }, issuer: Issuer, now: Date = new Date()): Promise<ProgramView> {
-  return createGift(await giftInput(request, now), issuer, now);
+export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string }, issuer: Issuer, now: Date = new Date(), after?: Parameters<typeof createGift>[3]): Promise<ProgramView> {
+  return createGift(await giftInput(request, now), issuer, now, after);
 }
 
 /** "End it now" for a gift: stops it reaching anyone new. Only a gift can be ended here, never a default or an exception. */

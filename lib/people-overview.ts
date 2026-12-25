@@ -11,7 +11,7 @@ import { extraFor, peopleWithExtras, type ExtraKind } from '@/lib/limit-extras';
 import { usd } from '@/lib/grants-view';
 import { monthOf } from '@/lib/meter-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
-import type { PeopleList, PeopleTab, PersonDetail, PersonRow, StopKind } from '@/lib/people-overview-view';
+import { LOT_KEY, type PeopleList, type PeopleTab, type PersonDetail, type PersonRow, type StopKind } from '@/lib/people-overview-view';
 
 /**
  * The People page: who a limit stopped lately, who is waiting for an answer, who has extra, and one person's limits. Reads only,
@@ -114,16 +114,23 @@ const share = (used: number, limit: number | null | undefined) => (limit === nul
 
 /** Every extra a person was ever given, newest end first: extra usage, extras on a counted limit and gifts of money. */
 async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['given']> {
-  const [grants, counted, lots] = await Promise.all([
+  const [grants, counted, lots, mine] = await Promise.all([
     prisma.meterGrant.findMany({ where: { personId, cancelledAt: null }, select: { multiplier: true, noLimit: true, endsAt: true } }),
-    prisma.limitExtra.findMany({ where: { personId }, select: { grantKey: true, what: true, amount: true, endsAt: true } }),
-    prisma.creditLot.findMany({ where: { personId, source: 'gift' }, select: { amountMicros: true, covers: true, expiresAt: true } }),
+    prisma.limitExtra.findMany({ where: { personId }, select: { grantKey: true, what: true, amount: true, endsAt: true, endedAt: true } }),
+    prisma.creditLot.findMany({ where: { personId, source: 'gift' }, select: { id: true, programId: true, amountMicros: true, covers: true, expiresAt: true } }),
+    // The gifts made from this page, which can be ended here
+    prisma.grantProgram.findMany({ where: { kind: 'gift', requestKey: { startsWith: `${personId}:` } }, select: { id: true } }),
   ]);
+  const fromHere = new Set(mine.map((program) => program.id));
   const rows: { words: string; until: Date | null; endKey?: string }[] = [
     ...grants.map((grant) => ({ words: grant.noLimit ? 'No limit on usage' : `${grant.multiplier}× usage`, until: grant.endsAt })),
-    // A counted extra that still runs can be ended here
-    ...counted.map((extra) => ({ words: extraWords(extra.what as ExtraKind, Number(extra.amount)), until: extra.endsAt, ...(extra.endsAt > now && { endKey: extra.grantKey }) })),
-    ...lots.map((lot) => ({ words: `${usd(Number(lot.amountMicros))} for ${lot.covers.includes('computers') ? (lot.covers.includes('instant_apps') ? 'computers or Instant Apps' : 'computers') : 'Instant Apps'}`, until: lot.expiresAt })),
+    // What still runs can be ended here
+    ...counted.map((extra) => ({ words: extraWords(extra.what as ExtraKind, Number(extra.amount)), until: extra.endedAt ?? extra.endsAt, ...(!extra.endedAt && extra.endsAt > now && { endKey: extra.grantKey }) })),
+    ...lots.map((lot) => ({
+      words: `${usd(Number(lot.amountMicros))} for ${lot.covers.includes('computers') ? (lot.covers.includes('instant_apps') ? 'computers or Instant Apps' : 'computers') : 'Instant Apps'}`,
+      until: lot.expiresAt,
+      ...(lot.programId && fromHere.has(lot.programId) && (!lot.expiresAt || lot.expiresAt > now) && { endKey: `${LOT_KEY}${lot.id}` }),
+    })),
   ];
   return rows
     .sort((a, b) => (b.until?.getTime() ?? Infinity) - (a.until?.getTime() ?? Infinity))

@@ -1,10 +1,11 @@
 import { prisma } from '@/lib/db';
 import { createGiftFor, endGift, issuerFor } from '@/lib/grants-admin';
 import { ensureIssued, type SkipReason } from '@/lib/credit-issue';
-import { EXTRA_KINDS, ExtraAlreadyRunning, MOST, giveExtra, type ExtraKind } from '@/lib/limit-extras';
+import { endLot } from '@/lib/credit-spend';
+import { EXTRA_KINDS, ExtraAlreadyRunning, MOST, endExtra, giveExtra, type ExtraKind } from '@/lib/limit-extras';
 import { answerRequests } from '@/lib/meter-requests';
 import { microsOfDollars } from '@/lib/grants-view';
-import { GIVE_KINDS, type GiveKind } from '@/lib/people-overview-view';
+import { GIVE_KINDS, LOT_KEY, type GiveKind } from '@/lib/people-overview-view';
 
 /**
  * "Give extra" on the People page. A limit that is counted (replies, App uses, voice) takes an extra on top of the person's usual
@@ -24,6 +25,8 @@ export interface GiveInput {
   /** As typed: replies, dollars, or minutes. */
   amount: string;
   endsAt: string;
+  /** The admin was told they already have this and means a second one. */
+  again?: boolean;
 }
 
 const whole = (text: string) => (/^\d{1,9}$/.test(text.trim()) ? Number(text.trim()) : null);
@@ -59,44 +62,66 @@ export async function givePersonExtra(input: GiveInput, admin: { id: string }, n
   if (!person) throw new GiveRefused('Person not found');
   const key = `${input.personId}:${input.grantKey}`;
   if (EXTRA_KINDS.includes(input.what as ExtraKind)) {
-    await giveExtra({ grantKey: key, personId: input.personId, what: input.what as ExtraKind, amount, endsAt, givenById: admin.id }, now);
+    await giveExtra({ grantKey: key, personId: input.personId, what: input.what as ExtraKind, amount, endsAt, givenById: admin.id }, now, { again: input.again });
     return;
   }
   await giveMoney(input, { key, amount, endsAt }, admin, now);
 }
 
-/** Computer and Instant Apps: money as a gift in the credit books. It is either in their name when this returns, or it was not given. */
+/**
+ * Computer and Instant Apps: money as a gift in the credit books. It is either in their name when this returns, or it was not given.
+ * No step holds a database connection while it asks for another, so any number of these can run at once.
+ */
 async function giveMoney(input: GiveInput, gift: { key: string; amount: number; endsAt: Date }, admin: { id: string }, now: Date): Promise<void> {
   const scope = input.what === 'computer' ? 'computers' : 'apps';
+  const covers = scope === 'computers' ? 'computers' : 'instant_apps';
   const issuer = issuerFor(admin, true);
-  // One gift to a person at a time, held until this one is in their name or ended, so two admins never both give the same thing
-  await prisma.$transaction(
-    async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`people_gift:${input.personId}`}))`;
-      const retry = await tx.grantProgram.findUnique({ where: { requestKey: gift.key }, select: { id: true } });
-      if (!retry) {
-        const same = await tx.creditLot.findFirst({
-          where: { personId: input.personId, source: 'gift', amountMicros: BigInt(gift.amount), expiresAt: gift.endsAt, covers: { has: scope === 'computers' ? 'computers' : 'instant_apps' } },
-          select: { id: true },
-        });
-        if (same) throw new ExtraAlreadyRunning();
-      }
-      const program = await createGiftFor(
-        { what: 'gift', audience: { kind: 'people', userIds: [input.personId] }, scope, amountMicros: gift.amount, shared: false, endsAt: gift.endsAt.toISOString(), settlement: 'gift', note: null, grantKey: gift.key },
-        issuer,
-        now,
-      );
-      // The credit is put in their name now, not at their next use: it shows on this page, and work waiting on it can go on
-      const { skipped } = await ensureIssued(input.personId);
-      const given = async () => !!(await prisma.creditLot.findFirst({ where: { programId: program.programId, personId: input.personId }, select: { id: true } }));
-      if (await given()) return;
-      // Not in their name, so it is not left waiting to arrive later: the gift is ended. Looked at once more, since issuing elsewhere
-      // may have got there first and what was given stays given
-      await endGift(program.programId, issuer, now);
-      if (await given()) return;
-      throw new GiveRefused(notGiven(skipped.find((skip) => skip.programId === program.programId)?.reason));
-    },
-    { maxWait: 10_000, timeout: 60_000 },
+  const program = await createGiftFor(
+    { what: 'gift', audience: { kind: 'people', userIds: [input.personId] }, scope, amountMicros: gift.amount, shared: false, endsAt: gift.endsAt.toISOString(), settlement: 'gift', note: null, grantKey: gift.key },
+    issuer,
+    now,
+    // In the save itself, which takes gifts of one kind one at a time: two admins never both give the same thing. The same form sent
+    // again finds its own gift by its key and does not come here
+    input.again
+      ? undefined
+      : async (tx) => {
+          // Given from here and in their name already, or saved by someone a moment ago and on its way there
+          const given = await tx.creditLot.findFirst({ where: { personId: input.personId, source: 'gift', amountMicros: BigInt(gift.amount), expiresAt: gift.endsAt, covers: { has: covers } }, select: { id: true } });
+          const saved = await tx.grantProgram.findFirst({
+            where: { kind: 'gift', status: 'active', requestKey: { startsWith: `${input.personId}:`, not: gift.key }, rules: { some: { state: 'current', amount: BigInt(gift.amount), lotExpiresAt: gift.endsAt, covers: { has: covers } } } },
+            select: { id: true },
+          });
+          if (given || saved) throw new ExtraAlreadyRunning();
+        },
   );
+  const inTheirName = async () => !!(await prisma.creditLot.findFirst({ where: { programId: program.programId, personId: input.personId }, select: { id: true } }));
+  let reason: SkipReason | undefined;
+  try {
+    // The credit is put in their name now, not at their next use: it shows on this page, and work waiting on it can go on
+    reason = (await ensureIssued(input.personId)).skipped.find((skip) => skip.programId === program.programId)?.reason;
+  } catch (error) {
+    console.error('[People] Could not issue a gift:', error instanceof Error ? error.message : 'unknown');
+  }
+  if (!(await inTheirName())) {
+    // Not in their name, so it is not left waiting to arrive later: the gift is ended. Looked at once more, since issuing elsewhere
+    // may have got there first and what was given stays given
+    await endGift(program.programId, issuer, now);
+    if (!(await inTheirName())) throw new GiveRefused(notGiven(reason));
+  }
   await answerRequests(input.personId, gift.key, new Date(), now, input.what === 'computer' ? 'computer' : 'apps');
+}
+
+/**
+ * "End it now" on the People page. A counted extra stops counting; money given here is taken back as far as it is unused. Either way
+ * what was used stays used. Answers false when there is nothing running under that key.
+ */
+export async function endPersonExtra(personId: string, key: string, admin: { id: string }, now: Date = new Date()): Promise<boolean> {
+  if (!key.startsWith(LOT_KEY)) return endExtra(personId, key, admin.id, now);
+  const lot = await prisma.creditLot.findFirst({ where: { id: key.slice(LOT_KEY.length), personId, source: 'gift' }, select: { id: true, programId: true } });
+  if (!lot?.programId) return false;
+  // Only a gift made from this page, which is theirs alone: a gift to several people is ended where it was made
+  const program = await prisma.grantProgram.findFirst({ where: { id: lot.programId, requestKey: { startsWith: `${personId}:` } }, select: { id: true } });
+  if (!program) return false;
+  await endGift(program.id, issuerFor(admin, true), now);
+  return endLot({ lotId: lot.id, personId, note: `Ended from the People page by ${admin.id}` }, now);
 }

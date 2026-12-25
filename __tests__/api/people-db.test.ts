@@ -8,10 +8,12 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { appUseHasRoom } from '@/lib/app-use-cap';
 import { checkSpeechCap } from '@/lib/speech-cap';
-import { endExtra, ExtraAlreadyRunning, extraFor, ExtraKeyUsed } from '@/lib/limit-extras';
+import { ExtraAlreadyRunning, extraFor, ExtraKeyUsed } from '@/lib/limit-extras';
 import { recordLimitStop } from '@/lib/limit-stops';
 import { listPeople, personDetail, sayNo } from '@/lib/people-overview';
-import { GiveRefused, givePersonExtra } from '@/lib/people-extra';
+import { endPersonExtra, GiveRefused, givePersonExtra } from '@/lib/people-extra';
+import { holdCredit, settleHold } from '@/lib/credit-spend';
+import { createGiftFor, issuerFor } from '@/lib/grants-admin';
 import { ensureIssued } from '@/lib/credit-issue';
 import { getFundingAccount, platformAccount, PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
 import { saveMeterSettings } from '@/lib/meter';
@@ -112,9 +114,11 @@ run('the People page', () => {
     expect(await extraFor(lina, 'replies', new Date())).toBe(50);
 
     const [row] = (await personDetail(lina, admin.id, new Date()))!.given.filter((extra) => extra.endKey);
-    expect(await endExtra(noor, row.endKey!)).toBe(false);
-    expect(await endExtra(lina, row.endKey!)).toBe(true);
-    expect(await endExtra(lina, row.endKey!)).toBe(false);
+    expect(await endPersonExtra(noor, row.endKey!, admin)).toBe(false);
+    expect(await endPersonExtra(lina, row.endKey!, admin)).toBe(true);
+    expect(await endPersonExtra(lina, row.endKey!, admin)).toBe(false);
+    // Who ended it is kept, with the day it was to end
+    expect(await prisma.limitExtra.findUnique({ where: { grantKey: row.endKey! }, select: { endedById: true, endsAt: true } })).toEqual({ endedById: admin.id, endsAt: new Date(soon) });
     expect(await extraFor(lina, 'replies', new Date())).toBe(0);
     expect((await personDetail(lina, admin.id, new Date()))!.given.some((extra) => extra.endKey)).toBe(false);
     // Ended, so the right figure can be given
@@ -157,5 +161,87 @@ run('the People page', () => {
     expect(lots).toEqual([{ amountMicros: BigInt(3_000_000), covers: ['computers'] }]);
     expect(await prisma.meterRequest.count({ where: { personId: noor, answeredAt: null } })).toBe(0);
     expect((await personDetail(noor, admin.id, new Date()))?.given.map((row) => row.words)).toEqual(['$3 for computers']);
+  });
+
+  const someone = async (name: string) => {
+    const id = `people-${name}-${randomUUID()}`;
+    await prisma.user.create({ data: { id, uuid: id, name, email: `${id}@example.test`, isGuest: false } });
+    return id;
+  };
+  const money = (personId: string, amount: string, more: { grantKey?: string; again?: boolean } = {}) =>
+    givePersonExtra({ grantKey: randomUUID(), personId, what: 'computer', amount, endsAt: soon, ...more }, admin, new Date());
+  const lotsOf = (personId: string) => prisma.creditLot.findMany({ where: { personId, source: 'gift' } });
+
+  it('many gifts given at the same moment all arrive, and the same one given ten times arrives once', async () => {
+    const people = await Promise.all(Array.from({ length: 12 }, (_, index) => someone(`many${index}`)));
+    await Promise.all(people.map((person) => money(person, '1')));
+    expect(await prisma.creditLot.count({ where: { personId: { in: people }, source: 'gift' } })).toBe(12);
+
+    const one = await someone('ten');
+    const all = await Promise.allSettled(Array.from({ length: 10 }, () => money(one, '2')));
+    expect(all.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(all.filter((result) => result.status === 'rejected').map((result) => (result as PromiseRejectedResult).reason)).toEqual(Array.from({ length: 9 }, () => expect.any(ExtraAlreadyRunning)));
+    expect(await lotsOf(one)).toHaveLength(1);
+    expect(await prisma.grantProgram.count({ where: { requestKey: { startsWith: `${one}:` } } })).toBe(1);
+  }, 60_000);
+
+  it('a gift whose issuing breaks is ended, so it neither arrives later nor stops the next try', async () => {
+    const person = await someone('breaks');
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    await prisma.$executeRawUnsafe(`CREATE FUNCTION people_test_break() RETURNS trigger AS $$ BEGIN IF NEW.person_id = '${person}' THEN RAISE EXCEPTION 'test: issuing breaks'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
+    await prisma.$executeRawUnsafe('CREATE TRIGGER people_test_break BEFORE INSERT ON credit_lots FOR EACH ROW EXECUTE FUNCTION people_test_break()');
+    try {
+      await expect(money(person, '7')).rejects.toThrow('Not given. The money couldn’t be added. Nothing changed.');
+    } finally {
+      await prisma.$executeRawUnsafe('DROP TRIGGER people_test_break ON credit_lots');
+      await prisma.$executeRawUnsafe('DROP FUNCTION people_test_break()');
+    }
+    await ensureIssued(person, new Date());
+    expect(await lotsOf(person)).toHaveLength(0);
+    await money(person, '7');
+    expect(await lotsOf(person)).toHaveLength(1);
+  });
+
+  it('a second one of the same is given when the admin says they mean it', async () => {
+    const person = await someone('again');
+    await money(person, '4');
+    await expect(money(person, '4')).rejects.toBeInstanceOf(ExtraAlreadyRunning);
+    await money(person, '4', { again: true });
+    expect(await lotsOf(person)).toHaveLength(2);
+
+    const replies = (again?: boolean) => givePersonExtra({ grantKey: randomUUID(), personId: person, what: 'replies', amount: '9', endsAt: soon, again }, admin, new Date());
+    await replies();
+    await expect(replies()).rejects.toBeInstanceOf(ExtraAlreadyRunning);
+    await replies(true);
+    expect(await extraFor(person, 'replies', new Date())).toBe(18);
+  });
+
+  it('"End it now" takes back money given here that is unused; what was used stays used', async () => {
+    const person = await someone('takeback');
+    await money(person, '5');
+    expect(await holdCredit({ holdKey: `h-${person}`, personId: person, category: 'computers', amountMicros: 2_000_000, chargeClass: 'computer_job' }, new Date())).toMatchObject({ ok: true });
+    await settleHold({ holdKey: `h-${person}`, customerMicros: 2_000_000 }, new Date());
+
+    const [row] = (await personDetail(person, admin.id, new Date()))!.given;
+    expect(row.endKey).toMatch(/^lot:/);
+    expect(await endPersonExtra(noor, row.endKey!, admin)).toBe(false);
+    expect(await endPersonExtra(person, row.endKey!, admin)).toBe(true);
+    expect(await endPersonExtra(person, row.endKey!, admin)).toBe(false);
+    expect(await holdCredit({ holdKey: `h2-${person}`, personId: person, category: 'computers', amountMicros: 1_000_000, chargeClass: 'computer_job' }, new Date())).toMatchObject({ ok: false });
+    const [lot] = await lotsOf(person);
+    expect(lot.note).toContain(admin.id);
+    expect((await personDetail(person, admin.id, new Date()))!.given.some((extra) => extra.endKey)).toBe(false);
+    // Ended, so the right figure can be given
+    await money(person, '5');
+    expect(await lotsOf(person)).toHaveLength(2);
+  });
+
+  it('money given from the Grants screen is not ended from here', async () => {
+    const person = await someone('grants');
+    await createGiftFor({ what: 'gift', audience: { kind: 'people', userIds: [person] }, scope: 'computers', amountMicros: 1_000_000, shared: false, endsAt: soon, settlement: 'gift', note: null, grantKey: randomUUID() }, issuerFor(admin, true), new Date());
+    await ensureIssued(person, new Date());
+    const [row] = (await personDetail(person, admin.id, new Date()))!.given;
+    expect(row.words).toBe('$1 for computers');
+    expect(row.endKey).toBeUndefined();
   });
 });

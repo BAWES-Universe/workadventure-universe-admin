@@ -454,6 +454,21 @@ export async function refundHold(input: { holdKey: string; refundKey: string; am
   });
 }
 
+/**
+ * Takes back what is left of one person's lot: it pays for nothing new from now. What was used stays used, and work already holding
+ * some of it settles as usual. Under the person's spending lock, so nothing is taken from it while it is being ended.
+ */
+export async function endLot(input: { lotId: string; personId: string; note: string }, now: Date = new Date()): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await lockAll(tx, [lockOfPerson(input.personId)]);
+    const lot = await tx.creditLot.findFirst({ where: { id: input.lotId, personId: input.personId, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }, select: { startsAt: true } });
+    if (!lot) return false;
+    // A lot ends after it starts, also when it is ended in the moment it was made
+    await tx.creditLot.update({ where: { id: input.lotId }, data: { expiresAt: new Date(Math.max(now.getTime(), lot.startsAt.getTime() + 1)), note: input.note } });
+    return true;
+  });
+}
+
 /** Holds whose time ran out without being settled or released: what they spent is not known, so they keep counting until a reconciler closes them. */
 export async function lapsedHolds(now: Date = new Date(), limit = 100): Promise<HoldView[]> {
   const rows = await prisma.creditHold.findMany({ where: { state: 'held', expiresAt: { lte: now } }, include: { allocations: { orderBy: { position: 'asc' } } }, orderBy: { expiresAt: 'asc' }, take: limit });

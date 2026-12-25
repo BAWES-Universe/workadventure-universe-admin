@@ -46,6 +46,9 @@ export const STOP_WORDS: Record<StopKind, string> = {
   voice: 'Voice minutes ran out',
 };
 
+/** How the page names money given from it when it asks to end it (a counted extra is named by its grant key). */
+export const LOT_KEY = 'lot:';
+
 export const GIVE_KINDS = ['replies', 'computer', 'apps', 'instant', 'voice'] as const;
 export type GiveKind = (typeof GIVE_KINDS)[number];
 

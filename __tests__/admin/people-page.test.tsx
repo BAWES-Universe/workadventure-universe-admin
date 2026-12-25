@@ -65,6 +65,27 @@ describe('People page', () => {
     expect(body).toMatchObject({ what: 'replies', amount: '20', endsAt: endOf('month', '') });
   });
 
+  it('offers a second one when they already have it, and sends it as meant', async () => {
+    fetchMock.mockImplementation((url: string, init?: { method?: string; body?: string }) => {
+      if (url === '/api/admin/people/lina/extra' && !JSON.parse(init!.body!).again) return Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve({ error: 'They already have this extra until that day. Nothing was added.', code: 'already' }) });
+      return ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? person : {});
+    });
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+    fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('They already have this extra until that day.');
+    // Another figure is another extra, so it is given the usual way
+    fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '21' } });
+    expect(screen.queryByRole('button', { name: 'Give it again' })).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Give it again' }));
+    const sent = () => fetchMock.mock.calls.filter(([url]) => url === '/api/admin/people/lina/extra').map(([, init]) => JSON.parse((init as { body: string }).body));
+    await waitFor(() => expect(sent()).toHaveLength(2));
+    expect(sent()[1]).toMatchObject({ amount: '20', again: true });
+    expect(sent()[1].grantKey).not.toBe(sent()[0].grantKey);
+  });
+
   it('ends on the last second of this month or the next, or of the day picked', () => {
     const now = new Date('2026-12-25T10:00:00.000Z');
     expect(endOf('month', '', now)).toBe('2026-12-31T23:59:59.000Z');

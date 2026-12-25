@@ -2656,6 +2656,8 @@ model LimitExtra {
   startsAt  DateTime @map("starts_at")
   endsAt    DateTime @map("ends_at")
   givenById String   @map("given_by_id")
+  endedAt   DateTime? @map("ended_at")
+  endedById String?   @map("ended_by_id")
   person    User     @relation(fields: [personId], references: [id], onDelete: Cascade)
 
   @@index([personId, endsAt])

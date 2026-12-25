@@ -30,25 +30,29 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
   const [until, setUntil] = useState<Until>('month');
   const [day, setDay] = useState('');
   const [saving, setSaving] = useState(false);
+  // What they already have, when that is why nothing was given: shown with a way to give it anyway
+  const [already, setAlready] = useState<{ sig: string; words: string } | null>(null);
   // One key for what is being given: a double tap, or a second try after an answer that never came back, gives it once
   const pending = useRef<{ key: string; sig: string } | null>(null);
   const first = person.name.split(/\s+/)[0];
   const endsAt = endOf(until, day);
   const ready = amount.trim() !== '' && endsAt !== null;
+  const sig = JSON.stringify([what, amount.trim(), endsAt]);
 
-  async function give() {
+  async function give(again = false) {
     if (!ready) return;
-    const sig = JSON.stringify([what, amount.trim(), endsAt]);
     if (!pending.current || pending.current.sig !== sig) pending.current = { key: crypto.randomUUID(), sig };
     setSaving(true);
-    const result = await sendJson(`/api/admin/people/${encodeURIComponent(person.id)}/extra`, 'POST', { grantKey: pending.current.key, what, amount: amount.trim(), endsAt });
+    const result = await sendJson(`/api/admin/people/${encodeURIComponent(person.id)}/extra`, 'POST', { grantKey: pending.current.key, what, amount: amount.trim(), endsAt, ...(again && { again }) });
     setSaving(false);
     if (!result.ok) {
       // A plain "no" gave nothing, so the next try is a new one. No answer, or a server fault, keeps the key: it may have been given
       if (result.status === 400 || result.status === 409) pending.current = null;
+      if (result.data?.code === 'already') return setAlready({ sig, words: result.error ?? '' });
       return addToast({ description: result.error ?? 'That didn’t save.', variant: 'error' });
     }
     pending.current = null;
+    setAlready(null);
     addToast({ description: 'Given', variant: 'success', duration: 2000 });
     onGiven();
   }
@@ -94,9 +98,18 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
         />
         {until === 'day' && <Input className="h-11" type="date" aria-label="Day it ends" value={day} onChange={(event) => setDay(event.target.value)} />}
       </div>
-      <Button type="submit" className="h-12" disabled={!ready || saving}>
-        Give extra
-      </Button>
+      {already?.sig === sig ? (
+        <div className="grid gap-3" role="alert">
+          <p className="text-sm">{already.words}</p>
+          <Button type="button" variant="outline" className="h-12" disabled={saving} onClick={() => give(true)}>
+            Give it again
+          </Button>
+        </div>
+      ) : (
+        <Button type="submit" className="h-12" disabled={!ready || saving}>
+          Give extra
+        </Button>
+      )}
     </form>
   );
 }
