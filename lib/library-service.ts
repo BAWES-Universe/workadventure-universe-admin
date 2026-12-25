@@ -590,8 +590,9 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
     // Under the Library's lock like every other write, so that "did it land?" (namesFile) can wait for this transaction to end
     inLibrary(item.universeId, async (tx) => {
       await requireStillIn(tx, item.universeId, who.id, now);
-      // The limit as it is now, not as it was before the upload: an administrator may have lowered it in between
-      checkVersionRoom(item.latestVersion, (await getServerLimits()).artifacts.versions);
+      // The limit as it is now, not as it was before the upload: an administrator may have lowered it in between (read on this
+      // transaction's own connection, never through the pool while the Library's lock is held)
+      checkVersionRoom(item.latestVersion, (await getServerLimits(tx)).artifacts.versions);
       // The one who gets here first moves it on; a second update from the same version fails here, and so does one that lands
       // after the item was withdrawn
       const moved = await tx.libraryItem.updateMany({ where: { id: item.id, latestVersion: item.latestVersion, withdrawnAt: null }, data: { latestVersion: next, title } });

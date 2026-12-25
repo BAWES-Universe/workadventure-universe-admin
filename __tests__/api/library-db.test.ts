@@ -2625,19 +2625,27 @@ run('the team Library (real database)', () => {
       expect(still.name).toBe(shelf.name);
     });
 
-    test('update: the version limit lowered while the upload runs is the one that counts', async () => {
+    test('update: the version limit lowered while the upload runs is the one that counts, read on the write\'s own connection', async () => {
       const who = `lim${n++}x${tag}`;
       await makeUser(who);
       await join('a', who);
       const source = await makeArtifact(who, { versions: 2 });
       const item = (await addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id, version: 1 }, ctx())).item;
-      let limit: jest.SpyInstance | null = null;
-      const files = { ...fakeFiles, put: async (...args: Parameters<typeof fakeFiles.put>) => { const done = await fakeFiles.put(...args); limit ??= jest.spyOn(prisma.appSetting, 'findUnique').mockResolvedValue({ key: 'bot-limits', value: { artifacts: { versions: 1 } } } as never); return done; } };
+      const saved = await prisma.appSetting.findUnique({ where: { key: 'bot-limits' } });
+      let lowered = false;
+      // The administrator lowers the limit (a real saved setting) while the person's upload is running
+      const files = { ...fakeFiles, put: async (...args: Parameters<typeof fakeFiles.put>) => { const done = await fakeFiles.put(...args); if (!lowered) { lowered = true; await prisma.appSetting.upsert({ where: { key: 'bot-limits' }, create: { key: 'bot-limits', value: { artifacts: { versions: 1 } } }, update: { value: { artifacts: { versions: 1 } } } }); } return done; } };
       const before = new Set(store.files.keys());
+      // Every connection the pool has is in use: a read through the pool while the Library's lock is held would wait for one, forever
+      const pooled = jest.spyOn(prisma.appSetting, 'findUnique');
       try {
         expect(await refused(updateTeamCopy({ itemId: item.id, person: personOf(who), version: 2 }, { files, now: new Date() }))).toBe('too_many_versions');
+        // The read made while the lock is held did not go through the pool's client: only the one before the upload did
+        expect(pooled).toHaveBeenCalledTimes(1);
       } finally {
-        (limit as jest.SpyInstance | null)?.mockRestore();
+        pooled.mockRestore();
+        if (saved) await prisma.appSetting.update({ where: { key: 'bot-limits' }, data: { value: saved.value as never } });
+        else await prisma.appSetting.deleteMany({ where: { key: 'bot-limits' } });
       }
       expect(await prisma.libraryItemVersion.count({ where: { itemId: item.id } })).toBe(1);
       expect(newKeys(before)).toEqual([]);
