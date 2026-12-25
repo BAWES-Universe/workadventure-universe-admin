@@ -4236,14 +4236,14 @@ export async function requestHandoverAs(
   // The job's row is locked FIRST and everything is read and written under that lock: a finish intent that was kept while this waited for the row is seen by the write (it refuses), and the stretch read here is the
   // stored one. The write names the very `secondsRun` and `stretchStarted` it read, so a delayed handover can never land over a newer one (a second asking, a note that put the job back to running) or count seconds twice
   // One turn hands over once. Its answer can be lost on the way, and by the time the runner asks again the person may have replied in words (the job is Brick's
-  // again): that second ask must not put the wait back
+  // again) or a newer turn may be waiting for something else: that second ask writes nothing, in either state
   const once = typeof owner.responseId === 'string' ? { id: handoverCommandId(jobId, owner.responseId) } : null;
   const found = await prisma.$transaction(async (tx) => {
     if (!(await lockJobRow(tx, jobId))) return null;
     const job = await tx.computerJob.findUniqueOrThrow({ where: { id: jobId } });
     let landed = 0;
-    const handedBefore = job.status === 'running' && !!once && !!(await tx.computerJobCommand.findUnique({ where: { commandId: once.id }, select: { commandId: true } }));
-    if (job.status === 'running' && !handedBefore) {
+    if (once && (await tx.computerJobCommand.findUnique({ where: { commandId: once.id }, select: { commandId: true } }))) return { landed };
+    if (job.status === 'running') {
       // The stretch so far is counted, and the machine stays awake for them
       const stretch = job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
       const done = await tx.computerJob.updateMany({
@@ -4252,11 +4252,11 @@ export async function requestHandoverAs(
         data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
       });
       landed = done.count;
-      if (landed > 0 && once) await claimCommandIn(tx, once, commandRow(job.botId, job.personId, jobId, 'handover'), { ok: true });
     } else if (job.status === 'waiting') {
       const done = await tx.computerJob.updateMany({ where: { id: jobId, status: 'waiting', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts }, data: { waitingFor, ...readyData, ...outwardData } });
       landed = done.count;
     }
+    if (landed > 0 && once) await claimCommandIn(tx, once, commandRow(job.botId, job.personId, jobId, 'handover'), { ok: true });
     return { landed };
   });
   if (!found) return { job: null, refused: null };

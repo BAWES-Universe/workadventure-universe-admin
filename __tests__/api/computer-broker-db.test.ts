@@ -1068,6 +1068,16 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       const next = await jobRoute(post({ action: 'handover', waitingFor: 'pay', epoch: claim.epoch, generation: 0, responseId: 'resp-2' }), { params: Promise.resolve({ id: sara.brickId, jobId }) });
       expect((await next.json()).reason).toBeUndefined();
       expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', waitingFor: 'pay', handoverSeq: 2 });
+      // The first turn's ask, arriving once more, leaves the newer wait as it is
+      const ask = (waitingFor: string, responseId: string) => jobRoute(post({ action: 'handover', waitingFor, epoch: claim.epoch, generation: 0, responseId }), { params: Promise.resolve({ id: sara.brickId, jobId }) });
+      expect((await (await ask('signin', 'resp-1')).json()).reason).toBeUndefined();
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', waitingFor: 'pay', handoverSeq: 2 });
+      // A turn that changed what a waiting job waits for has handed over too: asked again after the reply, it puts no wait back
+      expect((await (await ask('upload', 'resp-3')).json()).reason).toBeUndefined();
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', waitingFor: 'upload' });
+      expect(await addJobNote(sara.brickId, sara.id, jobId, 'I added the file', NOW)).toMatchObject({ ok: true });
+      expect((await (await ask('upload', 'resp-3')).json()).reason).toBeUndefined();
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'running', waitingFor: null });
     });
 
     it('keeps the turn’s id when the reader goes away before it ends, so it can be reconnected or cancelled', async () => {
