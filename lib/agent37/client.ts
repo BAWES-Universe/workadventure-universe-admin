@@ -140,7 +140,7 @@ export type NetworkPolicy = 'allow-all' | 'deny-all' | { allow: string[] };
 
 const REQUEST_TIMEOUT_MS = 30_000;
 /** The whole of a folder's archive, from the request to the last byte: a machine that stops answering ends the save at this. */
-const ARCHIVE_TIMEOUT_MS = 20 * 60_000;
+export const ARCHIVE_TIMEOUT_MS = 20 * 60_000;
 const RETRY_WAITS_MS = [1_000, 3_000, 8_000];
 /** Which answers a stop or a sleep is asked again after: `any` (a gateway's too, for a restart under a wake's own ticket) or `refused` (only an answer that says it was NOT taken: a power operation of ours, whose earlier attempt must not be hidden). */
 export type Retry = 'any' | 'refused';
