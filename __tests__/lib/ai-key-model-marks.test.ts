@@ -91,6 +91,17 @@ describe('asking a refused model again', () => {
     expect(marked()).toContain('gpt-z');
   });
 
+  it('looks for a replacement when the marked check model is still gone, and not for a passing failure', async () => {
+    const look = jest.fn();
+    chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
+    await askRefusedModelsIfDue({ ...read(), model: 'gpt-a' }, at, look);
+    expect(look).toHaveBeenCalledTimes(1);
+    stored = { kind: 'openai', refusedModels: { ...marks } };
+    chat.mockResolvedValue({ ok: false, reason: 'busy', message: 'busy' });
+    await askRefusedModelsIfDue({ ...read(), model: 'gpt-a' }, at, look);
+    expect(look).toHaveBeenCalledTimes(1);
+  });
+
   it('asks every one for “Check now”', async () => {
     chat.mockResolvedValue({ ok: true });
     await askRefusedModelsNow(read());

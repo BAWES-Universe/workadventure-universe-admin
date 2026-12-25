@@ -319,6 +319,13 @@ describe('what the bot server reports', () => {
     expect(rows[0]).toMatchObject({ downPart: 'recognition' });
   });
 
+  it('takes the whole key Down when the other job’s model is missing too', async () => {
+    await call({ ok: false, status: 404 }, 'recognition');
+    rows[0].downPart = 'speech';
+    await call({ ok: false, status: 404 }, 'recognition');
+    expect(rows[0]).toMatchObject({ downPart: null, downReason: 'model' });
+  });
+
   it('counts a refused call once: a check that fails after it is not an error to the reporter', async () => {
     const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
     await expect(reportVoiceKeyCall('k1', 'recognition', { ok: false, status: 402 }, new Date(), async () => { throw new Error('database is down'); })).resolves.not.toBeNull();

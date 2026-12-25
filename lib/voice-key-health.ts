@@ -181,6 +181,8 @@ export async function reportVoiceKeyCall(
       await markDown(id, verdict.down, only, now, asRead);
       // Already Down: a failed try starts the wait again, and a clearer reason replaces a vaguer one
       await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: { not: null }, ...(only ? { downPart: only } : {}) }, data: { downReason: verdict.down, downPart: only, healthCheckedAt: now } });
+      // Down for the other job and now this job's model is missing too: neither works, so the whole key is Down
+      if (only) await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: { not: null }, downPart: only === 'speech' ? 'recognition' : 'speech' }, data: { downReason: verdict.down, downPart: null, healthCheckedAt: now } });
     } else if (verdict.counts) {
       // A failed try restarts the wait only for the job the key is Down for (or a key turned away whole): the other job
       // failing now and then does not push that job's next try back

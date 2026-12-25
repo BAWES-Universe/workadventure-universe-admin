@@ -22,7 +22,7 @@ import { purgeBrick } from '@/lib/brick-purge';
 import { checkAndRecord, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
-import { markModels } from '@/lib/ai-key-model-marks';
+import { askRefusedModelsIfDue, markModels } from '@/lib/ai-key-model-marks';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -588,6 +588,52 @@ run('a key\'s refused replies, in a real database', () => {
     await recordReply(providerId, { ok: false, status: 403 }, brick.id, 'gpt-y');
     expect(await runOf(providerId)).toEqual({});
     expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ downSince: null, settings: { refusedModels: { 'gpt-y': expect.any(String) } } });
+  });
+
+  /** A key on a typed address with these listed models; `answer` says what each tiny request gets now. */
+  async function listedKey(name: string, models: string[], answer: (model: string) => unknown) {
+    const owner = await person(name);
+    const providerId = await keyOf(owner.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models, facts: {} });
+    (probeChat as jest.Mock).mockImplementation(async ({ model }: { model: string }) => answer(model));
+    const read = () => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    const marks = async () => Object.keys(((await read()).settings as { refusedModels?: Record<string, string> }).refusedModels ?? {}).sort();
+    return { providerId, read, marks };
+  }
+  const ok = { ok: true };
+  const busy = { ok: false, reason: 'busy', message: 'busy' };
+  const broke = { ok: false, reason: 'credit', status: 402, message: 'no credit' };
+
+  it('passing failures on the owner’s model never change it', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'big'], (model) => (model === 'gpt-x' ? busy : ok));
+    for (let i = 0; i < 2; i += 1) await recordReply(key.providerId, { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'gpt-x' });
+    expect(await key.read()).toMatchObject({ model: 'gpt-x', downSince: null, failedReplies: 0 });
+    expect(await key.marks()).toEqual(['gpt-x']);
+  });
+
+  it('a gone check model that found no replacement gets one at the next look', async () => {
+    let others: unknown = busy;
+    const key = await listedKey('sara', ['gpt-x', 'gpt-y'], (model) => (model === 'gpt-x' ? { ok: false, reason: 'gone', message: 'gone' } : others));
+    await markModels(await key.read(), { refused: ['gpt-x'] });
+    others = ok;
+    const marked = await key.read();
+    await askRefusedModelsIfDue(marked, new Date(Date.now() + 6 * 60_000), () => checkAndRecord(marked, { afterReply: true }));
+    expect(await key.read()).toMatchObject({ model: 'gpt-y', downSince: null });
+  });
+
+  it('no credit on two paid models marks each alone and leaves the key Working on the free one', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1', 'paid-2'], (model) => (model === 'gpt-x' ? ok : broke));
+    await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+    for (let i = 0; i < 4; i += 1) await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-2' });
+    expect(await key.read()).toMatchObject({ model: 'gpt-x', downSince: null, refusedInARow: 0 });
+    expect(await key.marks()).toEqual(['paid-1', 'paid-2']);
+  });
+
+  it('five refused for credit in a row on a model that passes the tiny request still takes the key Down', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], () => ok);
+    for (let i = 0; i < 5; i += 1) await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+    expect(await key.read()).toMatchObject({ downReason: 'credit' });
   });
 
 });

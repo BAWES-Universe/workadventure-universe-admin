@@ -123,6 +123,11 @@ export async function askSentModelIfDue(key: MarkedKey & { model?: string | null
   return true;
 }
 
+function isCheckModel(key: MarkedKey & { model?: string | null }, model: string): boolean {
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  return !!key.model && (kind ? cleanModelId(key.model, kind) : key.model) === model;
+}
+
 /** The models a live Brick on the key, or a lend of it, could be served: the check model, their picks, what lends name and the ones that see. */
 async function neededModels(key: MarkedKey & { model?: string | null }): Promise<Set<string>> {
   const [bricks, lends, seeing] = await Promise.all([
@@ -144,7 +149,7 @@ async function neededModels(key: MarkedKey & { model?: string | null }): Promise
  * many requests make one call), the same rhythm a Down key is checked at. Only a model some Brick or lend names is asked. A
  * model comes back only by answering itself. Never throws: the Brick is served meanwhile whatever happens here.
  */
-export async function askRefusedModelsIfDue(key: MarkedKey & { model?: string | null }, now = new Date()): Promise<void> {
+export async function askRefusedModelsIfDue(key: MarkedKey & { model?: string | null }, now = new Date(), findReplacement?: () => Promise<unknown>): Promise<void> {
   const due = Object.entries(refusedModels(key.settings)).filter(([, last]) => now.getTime() - Date.parse(last) >= RECHECK_MS);
   if (due.length === 0) return;
   try {
@@ -152,7 +157,11 @@ export async function askRefusedModelsIfDue(key: MarkedKey & { model?: string | 
     for (const [model, last] of due) {
       if (!needed.has(model)) continue;
       const claimed = await changeMarks(key, (marks) => (marks[model] === last ? { ...marks, [model]: now.toISOString() } : null));
-      if (claimed) await askModelNow(key, model);
+      if (!claimed) continue;
+      const chat = await ask(key, model);
+      if (chat && (chat.ok || chat.reason === 'request')) await markModels(key, { answered: [model] });
+      // The check model is still gone or refused: a check looks for one that replies to take its place
+      else if (chat && !chat.ok && (chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403)) && isCheckModel(key, model)) await findReplacement?.();
     }
   } catch (error) {
     console.error('[AiKeys] Could not ask a refused model again:', error instanceof Error ? error.message : 'unknown');

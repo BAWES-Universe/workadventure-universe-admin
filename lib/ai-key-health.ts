@@ -350,7 +350,7 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent }: { askCha
     // A refused request is no reply, so a Down key is left as it is
     if (!found.ok && key.downSince) return { ok: false, busy: true, message: found.message };
   }
-  if (key.model && (askChat || !models.ok || info.keyCheck.type === 'chat' || key.downSince || !models.models.includes(cleanModelId(key.model, info.kind)))) {
+  if (key.model && (askChat || !models.ok || info.keyCheck.type === 'chat' || key.downSince || isRefusedModel(key.settings, key.model) || !models.models.includes(cleanModelId(key.model, info.kind)))) {
     const chat = await probeChat({ kind: info.kind, address, apiKey, model: key.model, ...size, ...(models.ok ? {} : { noList: true }) });
     // The provider took the key and the model but refused this tiny request (a reasoning model that wants a bigger cap, say):
     // that is the request's problem, not the key's, and a real reply's 400 is not counted against a key either
@@ -359,25 +359,26 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent }: { askCha
     // Bots with no model of their own reply with the check model and always offer tools, so one the provider says calls none
     // never becomes it, and the others are asked with a tool, as a bot asks
     const others = models.ok ? models.models.filter((model) => model !== asked && models.facts?.[model]?.tools !== false) : [];
-    // Refused at a normal size too: no reply from this model. Another listed one that really replies takes over as the check
-    // model, so one model that turns the test down doesn't hold the key Down; else it is left as it is
-    if (!chat.ok && key.downSince && refusedTinyRequest(chat)) {
+    // This model gives no reply now, though nothing says it is gone or refused: it turns the test down at a normal size, or there
+    // is no credit for it. Another that really replies shows the key itself works, so it stays Working with this model marked Not
+    // working. The owner's choice of model is never changed for this: it is asked again like any marked one
+    const unable = !chat.ok && (chat.reason === 'credit' || (!!key.downSince && refusedTinyRequest(chat)));
+    if (!chat.ok && unable) {
       const rest = others.filter((model) => !isRefusedModel(key.settings, model));
       const found = rest.length > 0 ? await firstAnswering({ kind: info.kind, address, apiKey, withTool: true, ...size }, rest, info.suggestedModel, undefined, models.ok ? models.facts : {}) : null;
-      if (!found?.ok) return { ok: false, busy: true, message: chat.message };
-      return { ok: true, checkModel: found.model, facts: (models.ok ? models.facts[found.model] : undefined) ?? {} };
+      if (found?.ok) return { ok: true, refused: [asked], ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}) };
+      // ...and with none, no credit is the account's, and a refused request is no reply: a Down key is left as it is
+      return chat.reason === 'credit' ? failed(chat) : { ok: false, busy: true, message: chat.message };
     }
     // A 403 is one model's too (an organization not verified for it): the key is judged on the others
-    // No credit for it can be its alone too (a paid model beside a free one): it gives way only when another really replies
-    if (!chat.ok && (refusesModel(chat) || chat.reason === 'credit') && others.length > 0) {
+    if (!chat.ok && refusesModel(chat) && others.length > 0) {
       // Ones already known to be refused are asked only when nothing else is left
       const untried = others.filter((model) => model !== seen.refused && !isRefusedModel(key.settings, model));
       const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true, ...size }, untried.length > 0 ? untried : others, info.suggestedModel, undefined, models.ok ? models.facts : {});
       // The check model is marked whichever way it was refused: a lend may not include the one taking its place, and must not fall back to it
       const dropped = { refused: [asked] };
       // None answering says why; a refused call with a tool in it says less than the check model being gone
-      // ...and with none, no credit is the account's, not this model's
-      if (!found.ok) return chat.reason === 'credit' ? failed(chat) : { ...failed(found.reason === 'request' ? chat : found), ...dropped };
+      if (!found.ok) return { ...failed(found.reason === 'request' ? chat : found), ...dropped };
       return { ok: true, checkModel: found.model, facts: (models.ok ? models.facts[found.model] : undefined) ?? {}, ...dropped, ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}) };
     }
     if (!chat.ok && chat.reason !== 'request') return failed(chat);
@@ -634,6 +635,8 @@ export async function recordReply(
     if (outcome.status === 403) noted = await noteRefusal(key, botId, model, assignment);
     // A key low on credit can pass the short check while its real replies keep getting a 402
     else if ((await countRefusedReply(key, run)) >= REFUSED_IN_A_ROW_TO_DOWN) {
+      // Unless the run is one model's: it has no credit when asked alone, and another of the key's models replies
+      if (sent && (!botId || (await mayRunOn(key, botId))) && (await isItThisModel(key, sent, { credit: true, run: 'refusedInARow' })) === 'alone') return;
       await markDown(key, 'credit', new Date(), { refusedInARow: { gte: REFUSED_IN_A_ROW_TO_DOWN } });
       return;
     }
@@ -641,10 +644,15 @@ export async function recordReply(
     if (!run || (botId && !(await mayRunOn(key, botId)))) return;
     const check = await checkAfterReply(key, run, sent);
     // The key had its check for now, so a second model that is refused is asked on its own turn
-    if (!check && outcome.status === 403 && sent && (await askSentModelIfDue(key, sent)) && noted && botId) await takeBackRefusal(providerId, botId, noted, true);
+    if (!check && sent) {
+      if (outcome.status === 402) await isItThisModel(key, sent, { credit: true, run: 'refusedInARow' });
+      else if ((await askSentModelIfDue(key, sent)) && noted && botId) await takeBackRefusal(providerId, botId, noted, true);
+    }
     // Only a check that says the key itself is Down, or the model refused: one that could not tell leaves the Brick's run as it is
     const keyDown = check && !check.ok && !('busy' in check) && check.reason !== 'stopped';
     const modelRefused = !!sent && !!check?.refused?.includes(sent);
+    // The run so far was on a model now marked: it is not carried over to the next one
+    if (modelRefused && outcome.status === 402) await prisma.botsAiProvider.updateMany({ where: { providerId, downSince: null, ...keyConfigWhere(key) }, data: { refusedInARow: 0 } });
     if (noted && botId && (keyDown || modelRefused)) await takeBackRefusal(providerId, botId, noted, modelRefused);
     return;
   }
@@ -657,6 +665,8 @@ export async function recordReply(
   if (verdict.down) {
     const decided = verdict.down === 'model' && botId ? await moveBotOffGoneModel(key, botId, assignment, sent) : false;
     if (decided === true) return;
+    // The model that was missing now says no credit: that can be its own, when another of the key's models replies
+    if (decided === 'credit' && sent && (await isItThisModel(key, sent, { trustReplies: true })) === 'alone') return;
     // Asking again can show the key itself was refused or ran out of credit: it is Down for that, not for a model. A
     // model that answers when asked again counts the failure as any other, below.
     if (decided !== 'count') {
@@ -672,36 +682,72 @@ export async function recordReply(
       throw error;
     });
   if (!bumped || bumped.failedReplies < FAILED_REPLIES_TO_DOWN) return;
-  if (sent && (!botId || (await mayRunOn(key, botId))) && (await onlyThatModel(key, sent))) return;
+  if (sent && (!botId || (await mayRunOn(key, botId)))) {
+    // A model that answers when asked is not condemned on two failures (one may have been another model's): only on a long run
+    const verdict = await isItThisModel(key, sent, { trustReplies: bumped.failedReplies >= REFUSED_IN_A_ROW_TO_DOWN, run: 'failedReplies' });
+    if (verdict !== 'key') return;
+  }
   await markDown(key, 'errors');
 }
 
+/** Whose the failures are: that model's alone (it is marked), nobody's yet (it answers when asked), or the whole key's. */
+type ModelVerdict = 'alone' | 'answers' | 'key';
+type ModelQuestion = {
+  /** The replies themselves are proof enough: the model is not asked alone first. */
+  trustReplies?: boolean;
+  /** Only "no credit" from the model itself counts against it. */
+  credit?: boolean;
+  /** The count the failures are kept in: a reply that works empties it, and then nothing is marked. */
+  run?: 'failedReplies' | 'refusedInARow';
+};
+
+/** Failures reported together share one question, so a burst of them makes one set of calls on the owner's key. */
+const asking = new Map<string, Promise<ModelVerdict>>();
+
+function isItThisModel(key: KeyRow, sent: string, question: ModelQuestion): Promise<ModelVerdict> {
+  const id = `${key.providerId}|${sent}|${JSON.stringify(question)}`;
+  const running = asking.get(id);
+  if (running) return running;
+  const answer = askWhose(key, sent, question).finally(() => asking.delete(id));
+  asking.set(id, answer);
+  return answer;
+}
+
 /**
- * Replies keep failing on one model (timeouts, busy, server errors). Another of the key's models is asked: when one answers,
- * the failure is that model's, so it alone is marked Not working and the key stays Working.
+ * Replies keep failing on one model (timeouts, busy, server errors, no credit). Another of the key's models is asked: when one
+ * answers, the failure is that model's, so it alone is marked Not working and the key stays Working. Nothing else of the owner's
+ * changes: these pass, so the check model stays the one they chose and is asked again like any marked model.
  */
-async function onlyThatModel(key: KeyRow, sent: string): Promise<boolean> {
+async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credit = false, run }: ModelQuestion): Promise<ModelVerdict> {
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
-  if (!info) return false;
+  if (!info) return 'key';
   let apiKey: string | undefined;
   try {
     apiKey = key.apiKeyEncrypted ? decryptApiKey(key.apiKeyEncrypted) : undefined;
   } catch {
-    return false;
+    return 'key';
   }
   const address = key.endpoint ?? undefined;
   const failing = cleanModelId(sent, info.kind);
   const models = await probeModels({ kind: info.kind, address, apiKey });
-  if (!models.ok) return false;
-  const check = key.model ? cleanModelId(key.model, info.kind) : null;
+  if (!models.ok) return 'key';
   const others = models.models.filter((model) => model !== failing && models.facts?.[model]?.tools !== false && !isRefusedModel(key.settings, model));
-  if (others.length === 0) return false;
+  if (others.length === 0) return 'key';
+  if (!trustReplies) {
+    const own = await probeChat({ kind: info.kind, address, apiKey, model: failing, withTool: true });
+    if (own.ok || own.reason === 'request' || (credit && own.reason !== 'credit')) return 'answers';
+  }
+  const check = key.model ? cleanModelId(key.model, info.kind) : null;
   const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true }, others, check && others.includes(check) ? check : info.suggestedModel, undefined, models.facts ?? {});
-  if (!found.ok) return false;
+  if (!found.ok) return 'key';
+  if (run) {
+    const now = await prisma.botsAiProvider.findFirst({ where: { providerId: key.providerId }, select: { failedReplies: true, refusedInARow: true } });
+    // A reply worked while this was asked: nothing is marked on older word
+    if (now && now[run] === 0) return 'answers';
+  }
   await markModels(key, { refused: [failing] });
-  if (failing === check) await saveCheckModel(key, found.model, models.facts?.[found.model] ?? {}, {});
-  await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, downSince: null, ...keyConfigWhere(key) }, data: { failedReplies: 0 } });
-  return true;
+  await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, downSince: null, ...keyConfigWhere(key) }, data: { failedReplies: 0, refusedInARow: 0 } });
+  return 'alone';
 }
 
 /**

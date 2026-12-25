@@ -1414,21 +1414,54 @@ describe('health is kept for each model', () => {
     expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true, sent: 'deepseek-v4-pro' })).toEqual({ ok: true, refused: ['deepseek-v4-pro'] });
   });
 
-  it('no credit for the check model alone hands the check to a model that replies; none replying takes the key Down for credit', async () => {
+  it('no credit for the check model alone marks it and keeps the owner’s choice; none replying takes the key Down for credit', async () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
     const broke = { ok: false, reason: 'credit', status: 402, message: 'no credit' };
     chat.mockResolvedValueOnce(broke).mockResolvedValue({ ok: true });
-    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true })).toMatchObject({ ok: true, checkModel: 'deepseek-v4-pro', refused: ['deepseek-v4-flash'] });
+    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true })).toEqual({ ok: true, refused: ['deepseek-v4-flash'] });
     chat.mockReset().mockResolvedValue(broke);
     const none = await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true });
     expect(none).toMatchObject({ ok: false, reason: 'credit' });
     expect(none.refused).toBeUndefined();
   });
 
-  it('a Down key whose check model turns the test down moves to another that replies', async () => {
+  it('a Down key whose check model turns the test down comes back when another replies, with the choice unchanged', async () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
     chat.mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' }).mockResolvedValue({ ok: true });
-    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash', downSince: new Date('2026-12-25T00:00:00.000Z') })).toMatchObject({ ok: true, checkModel: 'deepseek-v4-pro' });
+    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash', downSince: new Date('2026-12-25T00:00:00.000Z') })).toEqual({ ok: true, refused: ['deepseek-v4-flash'] });
+  });
+
+  /** A Working key one failure into a run, with two listed models; `working` are the ones that answer a tiny request. */
+  const failing = (failures: number, working: string[]) => {
+    const row = { ...hosted, model: 'deepseek-v4-flash', failedReplies: failures - 1, refusedInARow: 0 };
+    db.findFirst.mockResolvedValue(row);
+    db.findUnique.mockResolvedValue(row);
+    db.update.mockResolvedValue({ failedReplies: failures });
+    probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
+    chat.mockImplementation(async ({ model }: { model: string }) => (working.includes(model) ? { ok: true } : { ok: false, reason: 'busy', message: 'busy' }));
+  };
+  const writes = () => db.updateMany.mock.calls.map(([args]) => args.data);
+
+  it('passing failures on the owner’s own model mark it and never replace it', async () => {
+    failing(2, ['deepseek-v4-pro']);
+    await recordReply('key-1', { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'deepseek-v4-flash' });
+    expect(writes().some((data) => data.settings?.refusedModels?.['deepseek-v4-flash'])).toBe(true);
+    expect(writes().some((data) => data.model || data.downSince)).toBe(false);
+  });
+
+  it('a model that answers when asked is left alone on two failures, and marked after five', async () => {
+    failing(2, ['deepseek-v4-flash', 'deepseek-v4-pro']);
+    await recordReply('key-1', { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'deepseek-v4-pro' });
+    expect(writes().some((data) => data.settings || data.downSince)).toBe(false);
+    failing(5, ['deepseek-v4-flash', 'deepseek-v4-pro']);
+    await recordReply('key-1', { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'deepseek-v4-pro' });
+    expect(writes().some((data) => data.settings?.refusedModels?.['deepseek-v4-pro'])).toBe(true);
+  });
+
+  it('failures reported together ask once', async () => {
+    failing(2, ['deepseek-v4-flash']);
+    await Promise.all([1, 2, 3].map(() => recordReply('key-1', { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'deepseek-v4-pro' })));
+    expect(probe).toHaveBeenCalledTimes(1);
   });
 
   const lent: KeyRow = { ...hosted, model: 'deepseek-v4-flash' };
