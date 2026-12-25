@@ -47,9 +47,10 @@ function room(overrides: { room?: boolean; world?: boolean; universe?: boolean; 
   };
 }
 
-function call(accessToken?: string) {
+function call(accessToken?: string, gameServer = false) {
   const url = new URL('http://localhost:3333/api/map');
   url.searchParams.set('playUri', PLAY_URI);
+  if (gameServer) url.searchParams.set('forGameServer', '1');
   if (accessToken) url.searchParams.set('accessToken', accessToken);
   return GET(new NextRequest(url));
 }
@@ -76,6 +77,15 @@ describe('map details of members-only rooms', () => {
   ])('%s', (_name, layers) => {
     beforeEach(() => {
       (prisma.room.findFirst as jest.Mock).mockResolvedValue(room(layers));
+    });
+
+    it('gives the game server the room and its file, so what people build there is saved', async () => {
+      const json = await (await call(undefined, true)).json();
+      expect(json.wamUrl).toContain('map.wam');
+      expect(json.editable).toBeDefined();
+      expect(json.group).toBe('secret-universe/secret-world');
+      expect(json.authenticationMandatory).toBe(true);
+      expect(validateAccessToken).not.toHaveBeenCalled();
     });
 
     it('tells someone who has not signed in only to sign in: no names, owner or addresses', async () => {
@@ -154,6 +164,17 @@ describe('"Walk through it first": an address with no room behind it', () => {
     expect(details.wamUrl).toBeUndefined();
     expect(createWamFile).not.toHaveBeenCalled();
     expect(prisma.room.update).not.toHaveBeenCalled();
+  });
+
+  it('gives the game server the map being walked through, not the start map', async () => {
+    (prisma.room.findFirst as jest.Mock).mockResolvedValue(null);
+    (prisma.roomTemplateMap.findFirst as jest.Mock).mockResolvedValue({ id: 'map-1', name: 'Tea Garden', mapUrl: 'https://x/tea.tmj' });
+    const url = new URL('http://localhost:3333/api/map');
+    url.searchParams.set('playUri', `https://play.example.test/@/secret-universe/secret-world/${tryRoomSlug('try', 'map-1', 'u')}`);
+    url.searchParams.set('forGameServer', '1');
+    const json = await (await GET(new NextRequest(url))).json();
+    expect(json.mapUrl).toBe('https://x/tea.tmj');
+    expect(json.wamUrl).toBeUndefined();
   });
 
   it('tells somebody who has not signed in nothing about the map', async () => {

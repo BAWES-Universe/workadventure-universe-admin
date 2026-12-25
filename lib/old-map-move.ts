@@ -5,14 +5,16 @@
  * moved every one of them; there is a way back, which also stops it moving them again.
  *
  * Nothing moves before the copy is published and checked: the map file is the very one that was reviewed, and every
- * picture it draws is there and, while the old page still answers, the same bytes as the old one. Each room is then
- * moved like a map switch in the room's settings, and its file is read before and after: only the map link may differ.
+ * picture it draws is there and, while the old page still answers, the same bytes as the old one. Nothing moves either
+ * before map storage keeps unsaved edits through a map switch (Orbit is released before the game, so at first it does
+ * not). Each room is then moved like a map switch in the room's settings, and its file is read before and after: only
+ * the map link may differ.
  */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from './db';
-import { lockRoomParents, patchWamMapUrl, readStoredWam } from './map-storage';
+import { lockRoomParents, patchWamMapUrl, readStoredWam, storageKeepsEdits } from './map-storage';
 import { OLD_MAP, OWN_MAP } from './old-map';
 import { configuredPlayUrl, findSwitchTarget, roomWamAddresses } from './room-wam';
 
@@ -45,6 +47,11 @@ async function bytes(url: string): Promise<Buffer | null> {
   } catch {
     return null;
   }
+}
+
+/** A room file with what a switch may add to it (empty lists of its own) left aside, and the link. */
+function besidesTheLink(wam: Record<string, unknown>) {
+  return { ...wam, mapUrl: null, vendor: wam.vendor ?? {}, metadata: wam.metadata ?? {} };
 }
 
 /** Why the copy cannot be moved onto yet, or null when it is all there. */
@@ -108,7 +115,7 @@ async function switchRoom(room: MovingRoom, from: string, to: string): Promise<b
       const before = (await readStoredWam(target.url, token, deadline)) as Record<string, unknown>;
       if (!(await patchWamMapUrl(storage, target.path, to, token, deadline))) return true;
       const after = (await readStoredWam(target.url, token, deadline)) as Record<string, unknown>;
-      if (!isDeepStrictEqual({ ...after, mapUrl: null }, { ...before, mapUrl: null }) || after.mapUrl !== to) {
+      if (!isDeepStrictEqual(besidesTheLink(after), besidesTheLink(before)) || after.mapUrl !== to) {
         // Something else changed the file in the same moment. Put the link back and try again another time.
         await patchWamMapUrl(storage, target.path, from, token, deadline);
         throw new Error('The room’s file did not read the same after the move');
@@ -138,6 +145,10 @@ export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResu
   const rooms = await prisma.room.findMany({ where: { templateMapId: { in: ids }, mapUrl: OLD_MAP }, select: roomsSelect });
   const problem = await copyProblem(sha256);
   if (problem) return { done: false, why: problem };
+  const storage = process.env.PUBLIC_MAP_STORAGE_URL;
+  if (rooms.length && storage && !(await storageKeepsEdits(storage))) {
+    return { done: false, why: 'map storage does not yet keep unsaved edits through a map switch (the game release after this one)' };
+  }
 
   const moved: string[] = [];
   let failed = 0;
@@ -165,7 +176,18 @@ export async function moveOldMapRoomsBack(): Promise<MoveResult> {
   if (record?.state !== 'moved') return { done: false, why: 'there is nothing to move back' };
   const rooms = await prisma.room.findMany({ where: { id: { in: record.rooms }, mapUrl: OWN_MAP }, select: roomsSelect });
   let back = 0;
-  for (const room of rooms) if (await switchRoom(room, OWN_MAP, OLD_MAP)) back += 1;
+  let failed = 0;
+  for (const room of rooms) {
+    try {
+      if (await switchRoom(room, OWN_MAP, OLD_MAP)) back += 1;
+    } catch (error) {
+      // One room that will not go must not keep the others on the copy.
+      failed += 1;
+      console.error('[OldMap] Could not move a room back:', room.id, error);
+      Sentry.captureException(error, { extra: { roomId: room.id } });
+    }
+  }
+  if (failed) return { done: false, why: `${failed} of ${rooms.length} rooms could not be moved back` };
   const entries = await oldEntries(OWN_MAP);
   await prisma.roomTemplateMap.updateMany({ where: { id: { in: entries.map((entry) => entry.id) } }, data: { mapUrl: OLD_MAP } });
   await saveRecord({ ...record, state: 'back', at: new Date().toISOString() });

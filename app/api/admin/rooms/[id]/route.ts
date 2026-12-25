@@ -9,12 +9,14 @@ import {
   roomBinding, roomWamAddresses,
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
+import { isWalkThroughAddress, WALK_THROUGH_ADDRESS } from '@/lib/walk-through-address';
 import { canSeeRoom } from '@/lib/room-visibility';
 
 class MapSwitchError extends Error {}
 
 const updateRoomSchema = z.object({
-  slug: z.string().min(1).max(100).refine(validWamSegment, 'Invalid room address.').optional(),
+  slug: z.string().min(1).max(100).refine(validWamSegment, 'Invalid room address.')
+    .refine((slug) => !isWalkThroughAddress(slug), WALK_THROUGH_ADDRESS).optional(),
   name: z.string().min(1).max(200).optional(),
   description: z.string().optional().nullable(),
   mapUrl: z.string().url().optional().nullable().or(z.literal('')),

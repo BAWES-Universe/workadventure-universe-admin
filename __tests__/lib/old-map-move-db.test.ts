@@ -23,14 +23,18 @@ const COPY = JSON.stringify({ tilesets: [{ image: 'a.png' }], properties: [{ nam
 const files = new Map<string, Record<string, unknown>>();
 const pathOf = (url: string) => new URL(url).pathname.slice(1);
 let breakFile: string | null = null;
+let storageReady = true;
 jest.mock('@/lib/map-storage', () => ({
   ...jest.requireActual('@/lib/map-storage'),
+  storageKeepsEdits: jest.fn(async () => storageReady),
   checkWamExistsDirect: jest.fn(async (_storage: string, path: string) => files.has(path)),
-  readStoredWam: jest.fn(async (url: string) => structuredClone(files.get(pathOf(url)))),
+  // As a real read does: parsed afresh, with this realm’s own objects.
+  readStoredWam: jest.fn(async (url: string) => (files.has(pathOf(url)) ? JSON.parse(JSON.stringify(files.get(pathOf(url)))) : undefined)),
   patchWamMapUrl: jest.fn(async (_storage: string, path: string, mapUrl: string) => {
     if (!files.has(path)) return false;
     if (path === breakFile) throw new Error('storage is down');
-    files.set(path, { ...files.get(path), mapUrl });
+    // Map storage adds an empty list of its own to a file that had none.
+    files.set(path, { vendor: {}, ...files.get(path), mapUrl });
     return true;
   }),
 }));
@@ -108,6 +112,16 @@ run('moving the rooms off the outside map', () => {
     expect(await lib.moveOldMapRooms(sha())).toEqual({ done: false, why: 'a.png does not load from the copy' });
   });
 
+  it('waits until map storage keeps unsaved edits through a map switch', async () => {
+    publish();
+    storageReady = false;
+    const result = await lib.moveOldMapRooms(sha());
+    storageReady = true;
+    expect(result).toEqual({ done: false, why: expect.stringContaining('map storage does not yet keep unsaved edits') });
+    expect(await roomMaps()).toMatchObject({ visited: OLD, new: OLD });
+    expect(files.get(wam('visited'))).toEqual({ mapUrl: OLD, areas: [{ id: 'kept' }] });
+  });
+
   it('leaves a room on the old map when its file cannot be changed, and tries the rest', async () => {
     publish();
     breakFile = wam('visited');
@@ -123,7 +137,7 @@ run('moving the rooms off the outside map', () => {
     publish();
     expect(await lib.moveOldMapRooms(sha())).toEqual({ done: true, rooms: 1 });
     expect(await roomMaps()).toEqual({ visited: OWN, new: OWN, mine: 'https://maps.example.com/mine.tmj', typed: OLD });
-    expect(files.get(wam('visited'))).toEqual({ mapUrl: OWN, areas: [{ id: 'kept' }] });
+    expect(files.get(wam('visited'))).toEqual({ mapUrl: OWN, areas: [{ id: 'kept' }], vendor: {} });
     expect(files.has(wam('new'))).toBe(false);
     expect((await rows(`SELECT DISTINCT map_url FROM room_template_maps WHERE id IN ('std', 'lounge')`))).toEqual([{ map_url: OWN }]);
     expect((await lib.moveRecord())?.rooms.sort()).toEqual(['r1', 'r2']);
@@ -132,9 +146,14 @@ run('moving the rooms off the outside map', () => {
 
   it('moves them back, and keeps them there', async () => {
     publish();
-    expect(await lib.moveOldMapRoomsBack()).toEqual({ done: true, rooms: 2 });
+    // One room that will not go does not keep the other on the copy, and the way back can be taken again.
+    breakFile = wam('visited');
+    expect(await lib.moveOldMapRoomsBack()).toEqual({ done: false, why: '1 of 2 rooms could not be moved back' });
+    breakFile = null;
+    expect(await roomMaps()).toMatchObject({ visited: OWN, new: OLD });
+    expect(await lib.moveOldMapRoomsBack()).toEqual({ done: true, rooms: 1 });
     expect(await roomMaps()).toMatchObject({ visited: OLD, new: OLD });
-    expect(files.get(wam('visited'))).toEqual({ mapUrl: OLD, areas: [{ id: 'kept' }] });
+    expect(files.get(wam('visited'))).toEqual({ mapUrl: OLD, areas: [{ id: 'kept' }], vendor: {} });
     expect(await lib.moveOldMapRooms(sha())).toEqual({ done: true, rooms: 0 });
     expect(await roomMaps()).toMatchObject({ visited: OLD, new: OLD });
     expect(await lib.moveOldMapRoomsBack()).toEqual({ done: false, why: 'there is nothing to move back' });

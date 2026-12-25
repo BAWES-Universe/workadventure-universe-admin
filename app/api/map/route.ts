@@ -108,6 +108,9 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const playUri = searchParams.get('playUri');
     const authToken = searchParams.get('authToken') || searchParams.get('accessToken');
+    // The game server asking what it is to run, not a visitor: it holds the admin token, sends no player's token and
+    // needs the room's map and file to save what people build. Who may enter is decided at /api/room/access.
+    const forGameServer = searchParams.get('forGameServer') === '1';
     
     if (!playUri) {
       const error: ErrorApiData = {
@@ -189,9 +192,9 @@ export async function GET(request: NextRequest) {
       // nothing to edit or keep. A real room of that address comes first. Who may enter is decided at /api/room/access.
       const tried = !roomData ? parseTryRoom(roomSlug) : null;
       if (tried) {
-        const viewer = authToken ? await validateAccessToken(authToken) : null;
-        if (!viewer) return NextResponse.json(getSignInBootstrap(request));
-        const map = await findTryMap(tried.mapId, tried.from, isSuperAdmin(viewer.email ?? null));
+        const viewer = !forGameServer && authToken ? await validateAccessToken(authToken) : null;
+        if (!forGameServer && !viewer) return NextResponse.json(getSignInBootstrap(request));
+        const map = await findTryMap(tried.mapId, tried.from, forGameServer || isSuperAdmin(viewer?.email ?? null));
         if (!map) return NextResponse.json(getBaseStartMap(authToken));
         const look = getSignInBootstrap(request);
         return NextResponse.json({
@@ -213,7 +216,7 @@ export async function GET(request: NextRequest) {
       // or written for them either. Signed in means the token is a real one: the address carries whatever the caller
       // typed, so a made-up token is the same as none.
       const isPublicRoom = roomData.isPublic && roomData.world.isPublic && roomData.world.universe.isPublic;
-      if (!isPublicRoom && !(authToken && (await validateAccessToken(authToken)))) {
+      if (!isPublicRoom && !forGameServer && !(authToken && (await validateAccessToken(authToken)))) {
         return NextResponse.json(getSignInBootstrap(request));
       }
 
@@ -245,7 +248,7 @@ export async function GET(request: NextRequest) {
             // The new file carries the current selection. If the room was made private while this visit
             // waited, answer as for a private room, not from the visibility read before.
             if (isPublicRoom && created.isPublic === false) {
-              if (!(authToken && (await validateAccessToken(authToken)))) {
+              if (!forGameServer && !(authToken && (await validateAccessToken(authToken)))) {
                 return NextResponse.json(getSignInBootstrap(request));
               }
               roomData.isPublic = false;
