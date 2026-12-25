@@ -384,6 +384,10 @@ export function createConfigService(deps: {
         || !(await tx.updateRevision(live.id, { state: 'retired' }, 'live'))
         || !(await tx.setSlot(slot, { liveRevisionId: next.id, previousLiveRevisionId: live.id }, { liveRevisionId: live.id }))) return fail('changed', 409, 'The settings changed. Look again.');
       await tx.addEvent({ slot, revisionId: next.id, action: 'sure', actorId, evidence: { from: live.calibration, to: calibration } });
+      // A model left alone for failing its test stays so under the new bar, until a run passes it (in about an hour)
+      if ((await tx.lastSelfTest(slot, live.id))?.passed === false) {
+        for (const passed of [false, null]) await tx.addEvent({ slot, revisionId: next.id, action: 'selftest', actorId: null, evidence: { passed } });
+      }
       return live.id;
     });
     await repin(slot, { replacedLive: replaced });

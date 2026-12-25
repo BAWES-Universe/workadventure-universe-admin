@@ -2,7 +2,7 @@
  * Automatic checks: a page the model is unsure of, or cannot answer, goes to a stronger AI; a model that gets its made-up test set wrong
  * is left alone until it passes again. Voice never goes to the stronger AI: the speaker is asked.
  */
-import { normalizeAnswer, normalizeUsage } from '@/lib/decisions/adapters';
+import { AdapterError, failureResult, normalizeAnswer, normalizeUsage } from '@/lib/decisions/adapters';
 import { createSelfTest } from '@/lib/decisions/health';
 import type { AskStronger } from '@/lib/decisions/stronger';
 import type { DecisionAdapter } from '@/lib/decisions/types';
@@ -30,6 +30,7 @@ async function started(ask: AskStronger, text: string, extra: Parameters<typeof 
   await world.engine.enqueue(SLOT, 'v1', 'fp-v1-1');
   return world;
 }
+const decided = (world: World) => world.store.logs.filter((log) => log.reasonCode !== 'stand_in_call').at(-1);
 const events = (world: World, action: string) => world.store.events.filter((event) => event.action === action);
 const liveId = async (world: World, slot = SLOT) => (await world.store.getSlot(slot)).liveRevisionId as string;
 
@@ -39,7 +40,7 @@ describe('the stronger AI for community pages', () => {
     const world = await started(other.ask, '[[stand-in:unsure]] a game');
     expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
     expect(other.asked).toEqual(['v1']);
-    expect(world.store.logs[0]).toMatchObject({ provider: 'Universe AI', usedFallback: true });
+    expect(decided(world)).toMatchObject({ provider: 'Universe AI', usedFallback: true });
   });
 
   it('with no Universe AI an unsure page is not listed, as before', async () => {
@@ -66,7 +67,7 @@ describe('the stronger AI for community pages', () => {
     world.routes.set('fake-a', 'model-a', { mode: 'fail', failCode: 'provider_http_503' });
     expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
     expect(events(world, 'stood_in')).toMatchObject([{ evidence: { why: 'down' } }]);
-    expect(world.store.logs[0]).toMatchObject({ provider: 'Universe AI', usedFallback: false });
+    expect(decided(world)).toMatchObject({ provider: 'Universe AI', usedFallback: false });
   });
 
   it('takes over from a model that became slow', async () => {
@@ -96,27 +97,51 @@ describe('the stronger AI for community pages', () => {
 });
 
 describe('what the other AI may cost', () => {
-  const wait = async (world: World, rounds: number) => {
-    for (let round = 0; round < rounds; round += 1) {
+  const HOUR = 60 * 60_000;
+  /** The page as the runner keeps at it: each round a new job for the same page, an hour at a time. */
+  async function rounds(world: World, count: number) {
+    for (let round = 0; round < count; round += 1) {
+      await world.engine.enqueue(SLOT, 'v1', `fp-v1-1`);
+      world.store.jobs.forEach((job) => { if (job.status === 'failed') Object.assign(job, { status: 'queued', attempts: 0, runAfter: world.clock.now }); });
       await world.engine.runNext(SLOT);
-      world.clock.now = new Date(world.clock.now.getTime() + 60 * 60_000);
+      world.clock.now = new Date(world.clock.now.getTime() + HOUR);
     }
+  }
+
+  /** Universe AI in every way it can let a page down. */
+  const failing = (code: string | null) => {
+    const asked: string[] = [];
+    const ask: AskStronger = async (input) => {
+      asked.push(input.subjectRef);
+      if (!code) return stronger('unknown').ask(input, null);
+      return failureResult(new AdapterError(code, true), { provider: 'Universe AI', model: 'big' }, 5);
+    };
+    return { ask, asked };
   };
 
-  it('is asked only so many times about a page it cannot decide, when the model is down or stopped', async () => {
-    for (const stopped of [false, true]) {
-      const other = stronger('unknown');
-      const world = await started(other.ask, 'A page.');
-      if (stopped) await world.store.addEvent({ slot: SLOT, revisionId: await liveId(world), action: 'selftest', actorId: null, evidence: { passed: false } });
-      else world.routes.set('fake-a', 'model-a', { mode: 'fail' });
-      await wait(world, 8);
-      // The page asked for again, as the runner does each round
-      await world.engine.enqueue(SLOT, 'v1', 'fp-v1-1');
-      await wait(world, 8);
-      expect(other.asked.length).toBeGreaterThan(0);
-      expect(other.asked.length).toBeLessThanOrEqual(3);
-    }
-  });
+  for (const [name, model, text, code] of [
+    ['unsure, and Universe AI times out', 'normal', '[[stand-in:unsure]] a game', 'stronger_unavailable'],
+    ['unsure, and Universe AI returns errors', 'normal', '[[stand-in:unsure]] a game', 'provider_http_503'],
+    ['down, and Universe AI times out', 'fail', 'A page.', 'stronger_unavailable'],
+    ['down, and Universe AI cannot say', 'fail', 'A page.', null],
+    ['stopped, and Universe AI returns errors', 'stopped', 'A page.', 'bad_schema'],
+  ] as const) {
+    it(`asks about one page three times a day at most: the model ${name}`, async () => {
+      const other = failing(code);
+      const world = await started(other.ask, text);
+      world.store.now = () => new Date(world.clock.now);
+      if (model === 'stopped') await world.store.addEvent({ slot: SLOT, revisionId: await liveId(world), action: 'selftest', actorId: null, evidence: { passed: false } });
+      if (model === 'fail') world.routes.set('fake-a', 'model-a', { mode: 'fail' });
+      await rounds(world, 20);
+      expect(other.asked).toHaveLength(3);
+      // The next day it is asked again, so an outage that is over does not strand the page
+      world.clock.now = new Date(world.clock.now.getTime() + 24 * HOUR);
+      await rounds(world, 1);
+      expect(other.asked).toHaveLength(4);
+      // And none of it counted against the page's own model
+      expect(await world.store.countPaidRejects(SLOT, 'v1')).toBe(0);
+    });
+  }
 
   it('is never asked for a model that is only being watched', async () => {
     const other = stronger('pass');
@@ -185,6 +210,15 @@ describe('the daily test', () => {
     later(1.1);
     await run();
     expect(results()).toEqual([null, null, null, true]);
+  });
+
+  it('stays stopped when the bar is changed, until a run passes under it', async () => {
+    const { world, run, later } = await tested('always-clean');
+    await run();
+    later(1.1);
+    await run();
+    const changed = await world.config.setSure(SLOT, await liveId(world), 0.7, 'admin-1');
+    expect(await world.store.lastSelfTest(SLOT, changed.live!.id)).toMatchObject({ passed: false, finished: false });
   });
 
   it('does not overrule a bar the super admin lowered below what its test needed', async () => {

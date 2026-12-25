@@ -6,7 +6,7 @@ import { isPaidReject, type DecisionStore } from '@/lib/decisions/store';
 import { isBound, isFixture } from '@/lib/decisions/spending';
 import type { AskStronger } from '@/lib/decisions/stronger';
 import type { CheckCalibration, DecisionInput, DecisionSlotId, DecisionSubject, JobMode, JobRecord, Modality, NormalizedResult, ProviderRef, RevisionRecord, SpendRefusal, Usage, Verdict } from '@/lib/decisions/types';
-import { PAID_RETRIES, watchedRevisionId } from '@/lib/decisions/types';
+import { PAID_RETRIES, STAND_IN_PROVIDER, watchedRevisionId } from '@/lib/decisions/types';
 
 /**
  * The automatic check engine. A version waits as "Checking" until a verdict is committed; an outage never changes what is
@@ -33,8 +33,9 @@ export const MAX_TEXT_CHARS = 100_000;
 export const MAX_MEDIA_ITEMS = 10;
 export const MAX_REF_CHARS = 120;
 
-/** The log's word for a call to the other AI, in the model's place, that did not decide. */
-export const STAND_IN_MISS = 'stand_in_undecided';
+/** The log's word for one call to the other AI, written before it is made. */
+export const STAND_IN_CALL = 'stand_in_call';
+const STAND_IN_WINDOW_MS = 24 * 60 * 60_000;
 
 /** Why the stronger AI decided in the model's place. */
 export type StandInWhy = 'slow' | 'down' | 'wrong';
@@ -273,13 +274,20 @@ export function createEngine(deps: EngineDeps) {
   }
 
   /**
-   * The other AI is paid for too. Once it was asked this many times about a subject without deciding (the first time and the retries), it is
-   * not asked about that subject again: the page waits for its own model. A count that cannot be read stops it too.
+   * The other AI is paid for too, on either path (an unsure answer, or in the model's place). Each call is written down BEFORE it is made,
+   * and one page gets only so many in a day (the first and the retries), whatever came of them: an answer, an error, or no answer at all.
+   * A call that cannot be counted or written down is not made. The day passing is what lets it be asked again after an outage.
    */
-  async function mayStandIn(job: Pick<JobRecord, 'slot' | 'subjectRef'>): Promise<boolean> {
+  async function bookStandIn(job: JobRecord, revisionId: string): Promise<boolean> {
     try {
       const { paidRejectRetries } = await store.getSpend(job.slot);
-      return (await store.countStandInMisses(job.slot, job.subjectRef)) <= (paidRejectRetries ?? PAID_RETRIES);
+      const since = new Date(now().getTime() - STAND_IN_WINDOW_MS);
+      if ((await store.countStandInCalls(job.slot, job.subjectRef, since)) > (paidRejectRetries ?? PAID_RETRIES)) return false;
+      await store.addLog({
+        jobId: job.id, slot: job.slot, revisionId, mode: job.mode, subjectRef: job.subjectRef, verdict: 'wait', reasonCode: STAND_IN_CALL,
+        provider: STAND_IN_PROVIDER, model: null, usage: null, latencyMs: null, errorCode: null, usedFallback: false,
+      });
+      return true;
     } catch {
       return false;
     }
@@ -448,16 +456,17 @@ export function createEngine(deps: EngineDeps) {
       // when the model cannot answer, or got its made-up test pages wrong. A model only being watched never has it: its answers change
       // nothing, and the page was not sent to Universe AI for that
       const stronger = job.slot === 'discover-check' && job.mode === 'live' && !second ? deps.stronger : undefined;
-      const askStronger = () => stronger!(input, (revision.calibration && 'passAt' in revision.calibration ? revision.calibration : null) as CheckCalibration | null);
+      const askStronger = async (): Promise<NormalizedResult | null> => {
+        if (!(await bookStandIn(job, revision.id))) return failureResult(new AdapterError('stand_in_capped', true), { provider: STAND_IN_PROVIDER, model: 'unknown' }, 0);
+        return stronger!(input, (revision.calibration && 'passAt' in revision.calibration ? revision.calibration : null) as CheckCalibration | null);
+      };
       const wrong = !!stronger && (await store.lastSelfTest(job.slot, revision.id))?.passed === false;
       let stoodIn = false;
       const standIn = async (why: StandInWhy): Promise<boolean> => {
-        if (!(await mayStandIn(job))) return false;
         const answer = await askStronger();
-        if (!answer) return false;
-        // Only a clear answer decides in the model's place: anything else leaves the check to be tried again, and is counted
-        if (answer.status !== 'answered' && answer.status !== 'rejected') {
-          if (answer.error?.code !== 'minute_limit') await record(job, revision.id, { verdict: 'wait', reasonCode: STAND_IN_MISS, result: answer });
+        // Only a clear answer decides in the model's place: anything else leaves the check to be tried again
+        if (!answer || (answer.status !== 'answered' && answer.status !== 'rejected')) {
+          if (answer?.error) logger.warn('stand_in_missed', { jobId: job.id, slot: job.slot, reason: answer.error.code });
           return false;
         }
         primary = answer;

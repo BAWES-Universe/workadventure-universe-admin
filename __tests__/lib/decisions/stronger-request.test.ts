@@ -52,6 +52,15 @@ it('names the reply limit as OpenAI wants it', async () => {
   expect(JSON.parse(String(sent(request).init.body))).toMatchObject({ max_completion_tokens: 8000 });
 });
 
+it('asks once more without the limit when the company turns the longer reply down', async () => {
+  provider.mockResolvedValue({ type: 'openai', endpoint: 'https://own.example.test/v1', apiKeyEncrypted: 'x', model: 'small' });
+  const request = jest.fn()
+    .mockResolvedValueOnce(new Response('{}', { status: 400 }))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: verdict } }] }))) as jest.MockedFunction<typeof fetch>;
+  expect(await askUniverseAi(input, null, request)).toMatchObject({ status: 'answered' });
+  expect(JSON.parse(String(request.mock.calls[1][1]!.body))).not.toHaveProperty('max_tokens');
+});
+
 it('stops at the calls a minute, without sending or booking', async () => {
   provider.mockResolvedValue({ type: 'openai', apiKeyEncrypted: 'x', model: 'm' });
   inMinute.mockResolvedValueOnce(600);

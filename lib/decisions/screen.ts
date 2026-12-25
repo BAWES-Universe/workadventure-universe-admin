@@ -5,7 +5,7 @@ import { VOICE_CALLS_PER_MINUTE } from '@/lib/meter-values';
 import { TERMS_CHECKED } from './companies';
 import { listConnections, targetOf, type ConnectionView } from './connections';
 import type { SlotView } from './config';
-import { STAND_IN_MISS, type StandInWhy } from './engine';
+import { STAND_IN_CALL, type StandInWhy } from './engine';
 import { decisionConfig } from './index';
 import type { JobId } from './jobs';
 import { ceilingOf } from './setup';
@@ -122,6 +122,18 @@ async function fixedNotes(now: Date, standIn: string | null): Promise<FixedNote[
   return [...out('community', community, moved), ...out('voice', voice, false)];
 }
 
+/** The label typed for the provider, and who the words really go to: the company, or the host of the address. */
+function whoIs(provider: Awaited<ReturnType<typeof resolveUniverseAiProvider>>): string | null {
+  if (!provider) return null;
+  if (provider.type === 'anthropic') return `${provider.name} (Anthropic)`;
+  const address = provider.endpoint || (provider.type === 'openai' ? 'https://api.openai.com' : '');
+  try {
+    return `${provider.name} (${new URL(address).host})`;
+  } catch {
+    return provider.name;
+  }
+}
+
 async function testCeilings(connections: ConnectionView[]): Promise<DecisionScreen['testMicros']> {
   const out: DecisionScreen['testMicros'] = {};
   for (const connection of connections) {
@@ -134,16 +146,17 @@ async function testCeilings(connections: ConnectionView[]): Promise<DecisionScre
 
 export async function decisionScreen(now: Date = new Date()): Promise<DecisionScreen> {
   const midnight = new Date(Math.floor(now.getTime() / 86_400_000) * 86_400_000);
-  const standIn = (await resolveUniverseAiProvider().catch(() => null))?.name ?? null;
+  const standIn = whoIs(await resolveUniverseAiProvider().catch(() => null));
   const [slots, connections, meter, voiceToday, discoverToday, pictureToday, voiceUnsure, discoverUnsure, fixed] = await Promise.all([
     decisionConfig.views(),
     listConnections(),
     getMeterSettings(),
     prisma.voiceDecisionLog.count({ where: { createdAt: { gte: midnight } } }),
-    prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', reasonCode: { not: STAND_IN_MISS }, createdAt: { gte: midnight } } }),
+    prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', reasonCode: { not: STAND_IN_CALL }, createdAt: { gte: midnight } } }),
     prisma.decisionLog.count({ where: { slot: 'picture-check', mode: 'live', createdAt: { gte: midnight } } }),
     prisma.voiceDecisionLog.count({ where: { reason: 'uncertain', createdAt: { gte: midnight } } }),
-    prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', usedFallback: true, createdAt: { gte: midnight } } }),
+    // A second AI that did not answer decided nothing
+    prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', usedFallback: true, errorCode: null, createdAt: { gte: midnight } } }),
     fixedNotes(now, standIn),
   ]);
   return {

@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { isDecisionSlot, isProtocol } from '@/lib/decisions/types';
+import { STAND_IN_PROVIDER, isDecisionSlot, isProtocol } from '@/lib/decisions/types';
 import type { DecisionSlotId, FallbackConfig, JobRecord, JobStatus, RevisionRecord, RevisionState, SlotRecord, ValidationReport, Verdict, FirstAnswer } from '@/lib/decisions/types';
 import type { ChangeEvent, DecisionStore } from '@/lib/decisions/store';
 import { isCompanyId } from './companies';
@@ -270,13 +270,13 @@ function build(db: Db): DecisionStore {
     async getMonth() {
       return readMonth(db);
     },
-    async countStandInMisses(slot, subjectRef) {
-      return db.decisionLog.count({ where: { slot, subjectRef, reasonCode: 'stand_in_undecided' } });
+    async countStandInCalls(slot, subjectRef, since) {
+      return db.decisionLog.count({ where: { slot, subjectRef, reasonCode: 'stand_in_call', createdAt: { gte: since } } });
     },
     async countPaidRejects(slot, subjectRef) {
       const [row] = await db.$queryRaw<Array<{ count: bigint }>>`
         SELECT count(*) AS count FROM "decision_logs"
-        WHERE "slot" = ${slot} AND "subject_ref" = ${subjectRef}
+        WHERE "slot" = ${slot} AND "subject_ref" = ${subjectRef} AND "provider" IS DISTINCT FROM ${STAND_IN_PROVIDER}
           AND ("error_code" IN ('bad_schema', 'route_mismatch') OR left("error_code", 14) = 'provider_http_')`;
       return Number(row?.count ?? 0);
     },

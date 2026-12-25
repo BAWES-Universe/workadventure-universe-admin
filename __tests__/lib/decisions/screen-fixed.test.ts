@@ -12,7 +12,7 @@ jest.mock('@/lib/db', () => ({
   },
 }));
 jest.mock('@/lib/meter', () => ({ getMeterSettings: async () => ({ voiceCallsPerMinute: null }) }));
-jest.mock('@/lib/universe-ai', () => ({ resolveUniverseAiProvider: async () => ({ model: 'm', name: 'DeepSeek' }) }));
+jest.mock('@/lib/universe-ai', () => ({ resolveUniverseAiProvider: async () => ({ model: 'm', name: 'Main', type: 'openai', endpoint: 'https://api.deepseek.com' }) }));
 jest.mock('@/lib/decisions/connections', () => ({ listConnections: async () => [], targetOf: async () => null }));
 jest.mock('@/lib/decisions/index', () => ({ decisionConfig: { views: async () => [] } }));
 jest.mock('@/lib/decisions/setup', () => ({ ceilingOf: () => null }));
@@ -29,6 +29,10 @@ beforeEach(() => {
 });
 
 const fixed = async () => (await decisionScreen(NOW)).fixed;
+
+it('names who Universe AI really sends to, not only the label typed for it', async () => {
+  expect((await decisionScreen(NOW)).standIn).toBe('Main (api.deepseek.com)');
+});
 
 it('says nothing when nothing went wrong, and nothing about one lost line', async () => {
   lines.mockResolvedValue(voice(['09:00', 'addressed'], ['09:01', 'timeout'], ['09:02', 'timeout'], ['09:03', 'not_addressed']));

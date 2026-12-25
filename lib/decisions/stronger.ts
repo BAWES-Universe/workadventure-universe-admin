@@ -7,7 +7,7 @@ import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { AdapterError, CHECK_TIMEOUT_MS, failureResult, normalizeAnswer, normalizeUsage } from './adapters';
 import { checkAsk, checkBody } from './ask';
 import { boundedText } from './send';
-import type { CheckCalibration, DecisionAdapter, DecisionInput, NormalizedResult } from './types';
+import { STAND_IN_PROVIDER as NAME, type CheckCalibration, type DecisionAdapter, type DecisionInput, type NormalizedResult } from './types';
 
 /**
  * The stronger AI for a page the decision model is unsure of, or cannot answer: Universe AI, whichever provider is its Default. Pages only:
@@ -23,7 +23,6 @@ const MAX_REPLY_BYTES = 256 * 1024;
 const MAX_OUTPUT_TOKENS = 8_000;
 /** A guard against a bug, like voice's (lib/voice-spend.ts): no more calls than this in one clock minute. */
 const CALLS_PER_MINUTE = VOICE_CALLS_PER_MINUTE;
-const NAME = 'Universe AI';
 const EVENT_PREFIX = 'decision-stronger:';
 
 type Provider = NonNullable<Awaited<ReturnType<typeof resolveUniverseAiProvider>>>;
@@ -58,11 +57,11 @@ export async function askUniverseAi(input: DecisionInput, calibration: CheckCali
     if (!provider?.model || !call) return null;
     route = { provider: NAME, model: provider.model };
     const minute = new Date(Math.floor(started / 60_000) * 60_000);
-    const inMinute = await prisma.meterEvent.count({ where: { occurredAt: { gte: minute }, eventId: { startsWith: EVENT_PREFIX } } });
+    const inMinute = await prisma.meterEvent.count({ where: { pool: 'chat', kind: 'model_call', occurredAt: { gte: minute }, eventId: { startsWith: EVENT_PREFIX } } });
     if (inMinute >= CALLS_PER_MINUTE) throw new AdapterError('minute_limit', true);
     const ask = checkAsk(input, false);
     const messages = [{ role: 'user', content: ask.state }];
-    const body = call.anthropic
+    const body: Record<string, unknown> = call.anthropic
       ? { model: provider.model, max_tokens: ask.maxOutputTokens, system: ask.chatInstructions, messages }
       : { model: provider.model, stream: false, [call.limitField]: MAX_OUTPUT_TOKENS, messages: [{ role: 'system', content: ask.chatInstructions }, ...messages] };
     // Booked before it is sent, with no price (an unknown price is never written as 0)
@@ -76,11 +75,19 @@ export async function askUniverseAi(input: DecisionInput, calibration: CheckCali
       sourceRef: null,
       detail: { slot: input.slot, source: 'stronger' },
     });
-    const response = await request(call.url, {
-      method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+    const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS);
+    const send = () => request(call.url, {
+      method: 'POST', redirect: 'error', cache: 'no-store', signal,
       headers: { ...call.headers, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
+    let response = await send();
+    // A model whose longest reply is shorter than the limit turns the whole request down (no charge): asked once more without it
+    if (response.status === 400 && !call.anthropic) {
+      void response.body?.cancel().catch(() => {});
+      delete body[call.limitField];
+      response = await send();
+    }
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       throw new AdapterError('provider_http_' + response.status, true);
