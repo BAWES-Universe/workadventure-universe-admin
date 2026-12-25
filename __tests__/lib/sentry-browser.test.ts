@@ -94,7 +94,10 @@ describe('an encoded & inside a secret', () => {
       ["/x?password='say \"hi\" secret'&b=2", "/x?password='[Filtered]'&b=2"],
       ['/x?pass%77ord="it\'s secret"&b=2', '/x?pass%77ord="[Filtered]"&b=2'],
       ["/x?pass%77ord='say \"hi\" secret'&b=2", "/x?pass%77ord='[Filtered]'&b=2"],
-      ['password="ONE\' token="TWOSECRET" end', 'password="[Filtered]"[Filtered]" end'],
+      ['password="ONE\' token="TWOSECRET" end', 'password="[Filtered]" end'],
+      ['/x?pass%77ord="ONE\' token="TWOSECRET" end', '/x?pass%77ord="[Filtered]" end'],
+      ["/x?pass%77ord='a\" token=/x?code='TWOSECRET b'", "/x?pass%77ord='[Filtered]'"],
+      ["token='a\" user=/x?code='TWOSECRET b'", "token='[Filtered]'"],
       ['password="it\'s a secr', 'password="[Filtered]'],
       ['/x?pass%77ord="it\'s a secr', '/x?pass%77ord="[Filtered]'],
     ])
