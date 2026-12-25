@@ -5,11 +5,11 @@
 import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => ({ id: 'someone' })) }));
-jest.mock('dns/promises', () => ({ resolve4: jest.fn(async () => ['93.184.216.34']), resolve6: jest.fn(async () => []) }));
+const mockApp = jest.fn<Promise<Response>, []>();
+jest.mock('@/lib/mcp/outbound-guard', () => ({ ...jest.requireActual('@/lib/mcp/outbound-guard'), pinnedFetch: () => mockApp() }));
 
 import { GET as discover } from '@/app/api/mcp/oauth-discover/route';
 
-const originalFetch = global.fetch;
 const adminUrlBefore = process.env.ADMIN_API_URL;
 beforeAll(() => {
   process.env.ADMIN_API_URL = 'https://orbit.app.example';
@@ -17,15 +17,12 @@ beforeAll(() => {
 afterAll(() => {
   if (adminUrlBefore === undefined) delete process.env.ADMIN_API_URL; else process.env.ADMIN_API_URL = adminUrlBefore;
 });
-afterEach(() => {
-  global.fetch = originalFetch;
-});
 
 const ask = () => discover(new NextRequest('http://localhost/api/mcp/oauth-discover?serverUrl=' + encodeURIComponent('https://mcp.app.example/mcp')));
 const answering = (extra: Record<string, unknown>) => {
-  global.fetch = jest.fn(async () =>
+  mockApp.mockImplementation(async () =>
     new Response(JSON.stringify({ error: { data: { authorization_endpoint: 'https://auth.app.example/a', token_endpoint: 'https://auth.app.example/t', ...extra } } }), { status: 401, headers: { 'content-type': 'application/json' } }),
-  ) as unknown as typeof fetch;
+  );
 };
 
 describe('discovery: where the app takes a sign-in back', () => {

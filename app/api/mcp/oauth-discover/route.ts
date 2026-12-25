@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { getOAuthCallbackUrl, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
-import { resolve4, resolve6 } from 'dns/promises';
 import { corsHeaders } from '@/lib/cors';
 import { nameFromAddress } from '@/lib/mcp/app-names';
-import { findSignIn, isExternalUrl, isPrivateIp, registerClient } from '@/lib/mcp/oauth-discovery';
+import { findSignIn, isExternalUrl, registerClient } from '@/lib/mcp/oauth-discovery';
+import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 
 export const runtime = 'nodejs';
 
@@ -16,98 +16,18 @@ export async function OPTIONS(request: NextRequest) {
   return NextResponse.json({}, { headers: corsHeaders(request) });
 }
 
-// ---------------------------------------------------------------------------
-// SSRF protection helpers
-// ---------------------------------------------------------------------------
-
 /**
- * Resolve a hostname via DNS and validate that none of the resolved addresses
- * are private / internal.  Returns true when safe (all resolved IPs are
- * external).  Returns true immediately for literal IPs (already checked by
- * caller).
+ * Every request goes to an address that was checked, never to a second look-up of the name (`pinnedFetch`), and each redirect is checked
+ * again before it is followed.
  */
-async function resolveIsExternal(hostname: string): Promise<boolean> {
-  // Skip DNS for literal IP addresses — already validated by isExternalUrl.
-  if (/^[\d.]+$/.test(hostname) || (/^[0-9a-f:]+$/i.test(hostname) && hostname.includes(':')) || hostname.startsWith('[')) {
-    return true;
-  }
-  let safe = true;
-  // Check IPv4
-  try {
-    const v4 = await resolve4(hostname);
-    if (v4.some(isPrivateIp)) safe = false;
-  } catch {
-    // No A record — not a problem
-  }
-  // Check IPv6
-  try {
-    const v6 = await resolve6(hostname);
-    if (v6.some(isPrivateIp)) safe = false;
-  } catch {
-    // No AAAA record — not a problem
-  }
-  return safe;
-}
-
-/**
- * Fetch a URL with SSRF protection:
- * 1. DNS-resolve the target hostname and reject private IPs.
- * 2. Use `redirect: 'manual'` so we can validate each redirect target.
- * 3. Follow redirects manually (max depth = 5) with per-hop validation.
- */
-async function safeFetch(
-  url: string,
-  options: RequestInit = {},
-  depth = 0,
-): Promise<Response> {
-  const MAX_REDIRECT_DEPTH = 5;
-  if (depth > MAX_REDIRECT_DEPTH) {
-    throw new Error(`SSRF blocked: too many redirects (depth > ${MAX_REDIRECT_DEPTH})`);
-  }
-
-  // 1. Check literal URL is external
-  if (!isExternalUrl(url)) {
-    throw new Error('SSRF blocked: URL points to a private/internal address');
-  }
-
-  // 2. DNS-resolve the hostname and check for private IPs
-  const parsed = new URL(url);
-  const hostnameSafe = await resolveIsExternal(parsed.hostname);
-  if (!hostnameSafe) {
-    throw new Error(
-      `SSRF blocked: '${parsed.hostname}' resolves to a private/internal IP address`,
-    );
-  }
-
-  // 3. Fetch with redirect: 'manual'
-  const response = await fetch(url, { ...options, redirect: 'manual' });
-
-  // 4. Handle redirects manually
-  if (response.status >= 300 && response.status < 400) {
-    const location = response.headers.get('location');
-    if (!location) {
-      return response;
-    }
-
-    const redirectUrl = new URL(location, url).toString();
-
-    // Validate the redirect target
-    if (!isExternalUrl(redirectUrl)) {
-      throw new Error('SSRF blocked: redirect target points to a private/internal address');
-    }
-    const redirectParsed = new URL(redirectUrl);
-    const redirectSafe = await resolveIsExternal(redirectParsed.hostname);
-    if (!redirectSafe) {
-      throw new Error(
-        `SSRF blocked: redirect target '${redirectParsed.hostname}' resolves to a private/internal IP`,
-      );
-    }
-
-    // Follow the redirect with incremented depth
-    return safeFetch(redirectUrl, options, depth + 1);
-  }
-
-  return response;
+async function safeFetch(url: string, init: Parameters<typeof pinnedFetch>[1] = {}, depth = 0): Promise<Response> {
+  if (depth > 5) throw new Error('SSRF blocked: too many redirects');
+  if (!isExternalUrl(url)) throw new Error('SSRF blocked: URL points to a private/internal address');
+  const response = await pinnedFetch(url, init);
+  const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+  if (!location) return response;
+  await response.body?.cancel().catch(() => undefined);
+  return safeFetch(new URL(location, url).toString(), init, depth + 1);
 }
 
 /**
