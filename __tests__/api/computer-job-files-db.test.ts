@@ -1583,7 +1583,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       for (const acks of [false, true]) {
         const sara = await owner(acks ? 'meanwhileack' : 'meanwhileplain');
         const file = await fileOf(sara);
-        const item = await prisma.brickItem.create({ data: { ownerId: sara.id, botId: sara.brickId, kind: 'goal', words: 'Open it', cadence: {}, timeZone: 'UTC' } });
+        const item = await prisma.brickItem.create({ data: { ownerId: sara.id, botId: sara.brickId, kind: 'goal', words: 'Open it', cadence: {}, timeZone: 'UTC', computer: true } });
         const runId = (await prisma.brickItemRun.create({ data: { itemId: item.id, dueAt: new Date(), revision: 1, leaseUntil: new Date(Date.now() + 30 * 60_000) } })).id;
         const base = { botId: sara.brickId, personId: sara.id, title: 'Open it', origin: { kind: 'dm' as const, ref: CHAT }, runId };
         let second: Awaited<ReturnType<typeof startJob>> | null = null;

@@ -841,6 +841,32 @@ export function brickLimits(values: BrickLimits): Limit[] {
       ],
     },
     {
+      id: 'goalsComputerShare',
+      label: 'Share of a person’s computer time that goals and tasks may use',
+      hint: 'Out of the computer time a person gets each month. A goal, watch or briefing uses a computer only when its owner turned that on for it. Past this share they stop using it, so what the person asks for in chat keeps room.',
+      unit: '%',
+      value: values.goalsComputerShare,
+      recommended: recommended.goalsComputerShare,
+      options: [
+        { value: 20, label: '20%', meaning: 'Chat keeps most of it.' },
+        { value: 30, label: '30%', meaning: 'A steady balance.' },
+        { value: 50, label: '50%', meaning: 'Half for goals and tasks.' },
+      ],
+    },
+    {
+      id: 'computerWarnPercent',
+      label: 'Say that most of the month’s computer time is used',
+      hint: 'At this much used, a Brick says it once that month, only to the person whose time it is, with a link to Usage and no number. 0 means it never says it.',
+      unit: '%',
+      value: values.computerWarnPercent,
+      recommended: recommended.computerWarnPercent,
+      options: [
+        { value: 0, label: 'Never', meaning: 'Nothing is said before the time runs out.' },
+        { value: 75, label: '75%', meaning: 'Early notice.' },
+        { value: 85, label: '85%', meaning: 'Later notice.' },
+      ],
+    },
+    {
       id: 'keyFormMinutes',
       label: 'How long the safe form for a key stays open',
       hint: 'A Brick or a person asks for a key, and the form opens. After this time it is asked for again, so an old link in a chat cannot be used.',

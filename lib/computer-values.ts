@@ -44,6 +44,21 @@ export type EndedBy = (typeof ENDED_BY)[number];
  * agent's turn broke three times in a row, the stream broke. `agent`: the agent wrote that it could not go on, or it hit its turn cap: the
  * job ran, and its time is the person's like any other run. A runner that says nothing is `agent`, so nothing is given back on its word alone.
  */
+/**
+ * Why Orbit stops a goal or task's job by its own rules. Each is kept as ended by `rule` with these words as the job's note, and is read
+ * back from them, so it is never said as a spending limit the person set.
+ */
+export const GOAL_STOP_WORDS = {
+  not_agreed: 'the computer is no longer switched on for this goal or task',
+  goal_stopped: 'the goal or task it was for was paused, changed or ended',
+  goals_time: 'goals and tasks have used their share of this month\u2019s computer time',
+} as const;
+export type GoalStop = keyof typeof GOAL_STOP_WORDS;
+export function goalStopOf(job: { endedBy: string | null; endNote: string | null }): GoalStop | null {
+  if (job.endedBy !== 'rule') return null;
+  return (Object.keys(GOAL_STOP_WORDS) as GoalStop[]).find((stop) => GOAL_STOP_WORDS[stop] === job.endNote) ?? null;
+}
+
 export const FINISH_CAUSES = ['ours', 'agent'] as const;
 export type FinishCause = (typeof FINISH_CAUSES)[number];
 
@@ -144,7 +159,7 @@ export const jobTagOf = (jobId: string): string => `${JOB_TAG_PREFIX}${jobId}]${
  * a start with 429 (or any other non-200 status) for a refusal, so a 429 a caller sees on a start did not come from Orbit: an intermediary (a proxy, a gateway) said it, and the start's outcome is NOT known: look it up by its key.
  * A start that fails is 400 (the input is not valid), 401 (not the bot server) or 500 (Orbit could not do it): never with an `ok` field.
  */
-export const START_REFUSALS = ['not_owner', 'off', 'not_open', 'broken_start', 'no_run', 'paused', 'cheaper_route', 'not_set', 'rule', 'expired', 'cannot_continue', 'retired', 'stale_consent', 'retired_by_game', 'file_gone', 'file_not_yours', 'file_too_big', 'file_not_dm'] as const;
+export const START_REFUSALS = ['not_owner', 'off', 'not_open', 'broken_start', 'no_run', 'paused', 'cheaper_route', 'not_set', 'rule', 'expired', 'cannot_continue', 'retired', 'stale_consent', 'retired_by_game', 'file_gone', 'file_not_yours', 'file_too_big', 'file_not_dm', 'not_agreed', 'goal_stopped', 'goals_time'] as const;
 
 /**
  * How long one command on a machine may take: waiting for the machine's own lock, stopping the browser, moving a profile, starting the browser

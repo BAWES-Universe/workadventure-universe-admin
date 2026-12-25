@@ -8,6 +8,7 @@ import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { drawComputerCredit } from '@/lib/computer-credit';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
+import { runMayUseComputer } from '@/lib/computer-goal-share';
 import { monthOf } from '@/lib/meter-values';
 import { checkSpend } from '@/lib/spend-rules';
 import { priceChanges, pinnedMicrosPerMinute } from '@/lib/spend-rules-values';
@@ -55,7 +56,7 @@ import { epochMatches, leaseUntil, lockJob, lockJobRow, noEndingWhere, ownerWher
 import { POOL_BUSY_WORDS } from '@/lib/task-receipt-words';
 import { recordRefundObligationsForBrick, sweepRefundObligations } from '@/lib/computer-refunds';
 import { decidePendingForPurge, decideRunnerFinish, lockPerson, readGiveBackLimits, writeDecision, writeOrbitDecision, markDeliveredLate, noteEffectSettled, sweepGiveBackDecisions, sweepLateEvidence, type Verdict } from '@/lib/computer-giveback';
-import {
+import { GOAL_STOP_WORDS, type GoalStop,
   AFTER_TAKE_OVER,
   HOLDS_MACHINE,
   PERSON_ONLY,
@@ -674,6 +675,8 @@ export type Started =
   | { ok: true; job: JobView; restoredFrom: Date | null; continued?: true }
   /** Not the owner's Brick, or not theirs to ask: only the owner starts computer work on their Brick. */
   | { ok: false; reason: 'not_owner' | 'off' | 'not_open' | 'broken_start' | 'no_run' | 'paused' }
+  // A goal or task's run: its owner did not turn the computer on for it, it was paused, changed or ended, or goals and tasks have used their share of this month's computer time
+  | { ok: false; reason: GoalStop }
   /** The chat file the person named for this job cannot go (file reading, step 5): gone (removed, or never there), not theirs, over the biggest size, or not from their direct chat. Nothing is made or spent. */
   | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }
   /** A connected app would do this for less than the computer: nothing is started, and the Brick is told which app to use. */
@@ -1329,6 +1332,8 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
     if (!(await runIsTheirs(input.botId, input.personId, input.runId))) return { done: { ok: false, reason: 'no_run' } };
     const again = await reuseJob(input.botId, { botId_runId: { botId: input.botId, runId: input.runId } }, now);
     if (again) return { done: again };
+    const may = await runMayUseComputer(input.runId, input.personId, now);
+    if (may !== 'ok') return { done: { ok: false, reason: may } };
   }
   // A start with a key that was already made (the caller asked again: its first answer was lost) finds the job that key made, whatever it came to, and takes no second room
   if (input.startKey) {
@@ -1855,6 +1860,14 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   if (!job || job.status !== 'queued') return job ? (job.status === 'running' ? 'running' : 'gone') : 'gone';
   // A paused job is skipped until it is resumed: a repeated ask for it, the sweep and the line never start it
   if (job.queuedFor === 'paused') return 'queued';
+  // A goal or task's job in line never starts once its yes is taken back or the goal or task was stopped
+  if (job.runId) {
+    const may = await runMayUseComputer(job.runId, job.personId, now);
+    if (may === 'not_agreed' || may === 'goal_stopped') {
+      await endJob(job.id, 'stopped', 'rule', now, false, 'queued', true, null, false, { note: GOAL_STOP_WORDS[may] });
+      return 'gone';
+    }
+  }
   const row = await prisma.brickComputer.findUnique({ where: { botId: job.botId } });
   const provider = providerFor(row);
   if (!row || !row.enabled || !provider) {
@@ -2666,6 +2679,15 @@ export async function renewJob(
   if (!first.reservationKey) return { ok: false, reason: 'over' };
   const row = await prisma.brickComputer.findUnique({ where: { botId: first.botId } });
   const provider = providerFor(row);
+  // A goal or task's job stops once its owner's yes is taken back, or the goal or task is paused, changed or ended (also while it waits for
+  // them), or goals and tasks have used their share of the month (while it works). Never while the person has the screen.
+  const may = first.runId && (first.status === 'running' || first.status === 'waiting') && first.control === 'brick' && epochMatches(first.ownerEpoch, owner.epoch) ? await runMayUseComputer(first.runId, first.personId, now) : 'ok';
+  if (may !== 'ok' && !(may === 'goals_time' && first.status === 'waiting')) {
+    const words = GOAL_STOP_WORDS[may];
+    const report: EndReport = {};
+    await endJob(jobId, 'stopped', 'rule', now, true, undefined, true, null, false, { owner: { epoch: first.ownerEpoch }, refusal: {}, note: words }, report);
+    return refusedAnswer(report, { ok: false, reason: 'rule', words } as const);
+  }
   const settings = await getMeterSettings();
   const moreMicros = roomFor(settings.renewMinutes, provider ? provider.microsPerMinute() : null);
   // Read when called: lib/computer-job-controls builds on this module
@@ -5400,6 +5422,8 @@ export interface RunnableJob {
   writes: boolean;
   /** The agent has a turn going (the runner reconnects to it instead of starting another). */
   hasTurn: boolean;
+  /** A goal or task's check started it: what the computer answers with goes back to that check. */
+  forCheck?: true;
   /** "Try again" (piece 8): the ended job this one carries on from, in the same agent conversation (its first words say so, and where that job kept its files); null for every other job. */
   continuesJobId: string | null;
   /** The chat files this job was started with (file reading, step 5): the runner brings them onto the computer before its first turn, and tells the agent where they are. Names only; empty for every other job. */
@@ -5446,13 +5470,13 @@ export async function runnableJobsPage(limit = 50, cursor?: string | null): Prom
     },
     orderBy: [{ startedAt: 'asc' }, { id: 'asc' }],
     take: size + 1,
-    select: { id: true, botId: true, title: true, brief: true, writes: true, agentResponseId: true, startedAt: true, continuesJobId: true, // Every file the job was started with that is not taken off yet (a copy under way and a failed one too): the runner asks to bring them before its first turn, and a failed one is answered by that ask with its reason (never dropped from the list)
+    select: { id: true, botId: true, title: true, brief: true, writes: true, runId: true, agentResponseId: true, startedAt: true, continuesJobId: true, // Every file the job was started with that is not taken off yet (a copy under way and a failed one too): the runner asks to bring them before its first turn, and a failed one is answered by that ask with its reason (never dropped from the list)
     inputs: { where: { state: { in: ['pending', 'copying', 'copied', 'failed'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
   });
   const page = rows.slice(0, size);
   const last = page[page.length - 1];
   return {
-    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => input.name) })),
+    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => input.name), ...(row.runId ? { forCheck: true as const } : {}) })),
     nextCursor: rows.length > size && last?.startedAt ? cursorOf(last.startedAt, last.id) : null,
   };
 }

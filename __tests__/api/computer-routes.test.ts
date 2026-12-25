@@ -327,7 +327,10 @@ describe('the bot server’s calls', () => {
     resolve.mockResolvedValue({ personId: 'u-sara', guest: false });
     lib.startJob.mockResolvedValue({ ok: true, job: { id: JOB, status: 'queued', queuedFor: 'allowance' } as never, restoredFrom: null });
     const started = await startRoute(asBot('/x', { body: { userId: 'wa-sara', title: 'Visa form' } }), params);
-    expect(await started.json()).toEqual({ ok: true, job: { id: JOB, status: 'queued', queuedFor: 'allowance' }, restoredFrom: null });
+    // In line for their month: the answer says when it renews, the first of next month
+    const today = new Date();
+    const renewsAt = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 1)).toISOString();
+    expect(await started.json()).toEqual({ ok: true, job: { id: JOB, status: 'queued', queuedFor: 'allowance' }, restoredFrom: null, renewsAt });
     expect(lib.startJob).toHaveBeenCalledWith(expect.objectContaining({ botId: BRICK, personId: 'u-sara', title: 'Visa form', origin: null }));
     // The chat it began in is kept, and only a direct chat can start computer work
     await startRoute(asBot('/x', { body: { userId: 'wa-sara', title: 'Visa form', origin: { kind: 'dm', ref: '!room:matrix' } } }), params);

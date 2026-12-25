@@ -6,6 +6,7 @@ import { WAITING_FOR, EFFECT_KINDS, FINISH_CAUSES } from '@/lib/computer-values'
 import { beatJob, claimJob, finishJobUnder, getJob, planEffect, recordFinishIntent, releaseJob, renewJob, reportProgressAs, requestHandoverAs, settleEffectAs } from '@/lib/computer';
 import { SUPERSEDED } from '@/lib/computer-owner';
 import { notesSent, pendingNotes } from '@/lib/computer-job-notes';
+import { checkResultOf, keepRunAnswer } from '@/lib/computer-run-answer';
 
 export const runtime = 'nodejs';
 // Finishing a job hands its files over before it answers (limited by time: a few minutes), so a host that limits how long a request may run is told how long this one may
@@ -35,7 +36,7 @@ const actionSchema = z.discriminatedUnion('action', [
     /** For "details": what Brick is ready to put in and where, named before the person is asked. */
     ready: z.object({ what: z.string().trim().min(1).max(150), where: z.string().trim().min(1).max(150) }).nullable().optional(),
   }),
-  z.object({ action: z.literal('finish'), epoch: epochSchema, outcome: z.enum(['done', 'failed']), /** Who a failure is down to (`ours` is given back, `agent` is the person's); left out, it is the person's. */ cause: z.enum(FINISH_CAUSES).nullable().optional(), /** The turns the runner judged failed: Orbit decides a give-back from the relay's rows for them (the cause is only a hint). */ turns: z.array(z.number().int().min(0).max(100_000)).max(200).nullable().optional(), /** The runner's run (a restart makes a new run that numbers turns again): where the failure's turns were numbered, and which run is finishing. A finish from a run that was replaced (another run prepared since) answers `stale` and ends nothing. Send it with EVERY finish. */ run: z.string().min(1).max(40).regex(/^[0-9A-Za-z._:-]+$/).nullable().optional(), /** The computer's one sentence about why it could not go on; cleaned before it is kept. */ why: z.string().max(2000).nullable().optional(), /** The control generation the runner acts under (from `GET`): a finish from an older one is `stale` and does nothing. Left out, as before. */ generation: z.number().int().min(0).nullable().optional() }),
+  z.object({ action: z.literal('finish'), epoch: epochSchema, outcome: z.enum(['done', 'failed']), /** Who a failure is down to (`ours` is given back, `agent` is the person's); left out, it is the person's. */ cause: z.enum(FINISH_CAUSES).nullable().optional(), /** The turns the runner judged failed: Orbit decides a give-back from the relay's rows for them (the cause is only a hint). */ turns: z.array(z.number().int().min(0).max(100_000)).max(200).nullable().optional(), /** The runner's run (a restart makes a new run that numbers turns again): where the failure's turns were numbered, and which run is finishing. A finish from a run that was replaced (another run prepared since) answers `stale` and ends nothing. Send it with EVERY finish. */ run: z.string().min(1).max(40).regex(/^[0-9A-Za-z._:-]+$/).nullable().optional(), /** The computer's one sentence about why it could not go on; cleaned before it is kept. */ why: z.string().max(2000).nullable().optional(), /** The control generation the runner acts under (from `GET`): a finish from an older one is `stale` and does nothing. Left out, as before. */ generation: z.number().int().min(0).nullable().optional(), /** What the computer answered with. Kept only for a job a goal or task's check started, for that check to read. */ answer: z.string().max(20_000).nullable().optional() }),
   // The runner's committed word that this job is to end, kept BEFORE it gives up (what the finish will say, as the finish says it)
   z.object({ action: z.literal('finish-intent'), epoch: epochSchema, outcome: z.enum(['done', 'failed']), cause: z.enum(FINISH_CAUSES).nullable().optional(), turns: z.array(z.number().int().min(0).max(100_000)).max(200).nullable().optional(), run: z.string().min(1).max(40).regex(/^[0-9A-Za-z._:-]+$/).nullable().optional(), why: z.string().max(2000).nullable().optional(), generation: z.number().int().min(0).nullable().optional(), /** What the stop rests on: `pool` = the runner gives up only because the pool refused its calls. A stop on that basis is stale once a call was admitted for its turn (or a later one) of the run. */ basis: z.enum(['pool']).nullable().optional() }),
   z.object({ action: z.literal('plan-effect'), epoch: epochSchema, key: z.string().min(1).max(255), kind: z.enum(EFFECT_KINDS), evidence: z.string().max(500).nullable().optional() }),
@@ -60,7 +61,7 @@ async function jobOf(botId: string, jobId: string) {
 }
 
 /**
- * GET /api/bots/:id/computer-jobs/:jobId - the job as it stands, with the details the person asked Brick to fill in that are still
+ * GET /api/bots/:id/computer-jobs/:jobId - the job as it stands (with `check=1`, the check's own read of a job it started, also `run`: how it ended and what it answered), with the details the person asked Brick to fill in that are still
  * to be done (what and where), and `notes`: what the person told the job since it started that the agent has not been given yet ([{ seq, text }], in
  * order). Auth: service token only.
  */
@@ -70,7 +71,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const { id, jobId } = await params;
   const job = await jobOf(id, jobId);
   // `job.notes`: what the person told the job since it started, still to give the agent, in order ([{ seq, text }]); after giving them, say `notes-sent` with the highest seq
-  return job ? NextResponse.json({ job: { ...job, notes: await pendingNotes(jobId) } }) : NextResponse.json({ error: 'Job not found' }, { status: 404 });
+  if (!job) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
+  return NextResponse.json({ job: { ...job, notes: await pendingNotes(jobId) }, ...(request.nextUrl.searchParams.get('check') === '1' ? await checkResultOf(jobId) : {}) });
 }
 
 /**
@@ -134,6 +136,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         return NextResponse.json({ job: done.job });
       }
       case 'finish': {
+        // Before the job is seen to be over, so the check that started it never finds it ended with no answer yet
+        if (body.answer) await keepRunAnswer(jobId, body.answer);
         const finished = await finishJobUnder(jobId, body.generation, body.outcome, new Date(), body.why, body.cause, body.turns, body.run, body.epoch);
         // A finish from an older control generation is business, not an error: HTTP 200 `{ ok: false, reason: 'stale', job }` and nothing changed
         return NextResponse.json(finished.stale ? { ok: false, reason: 'stale', ...(finished.superseded ? { run: 'superseded' } : {}), job: finished.job } : { job: finished.job });

@@ -26,6 +26,10 @@ export const STOPPED_WORDS = {
   allowance: 'Stopped: your computer time ran out',
   person: 'Stopped by you',
   pool: 'Stopped: our computers were busy',
+  // A goal or task's job, stopped by Orbit's own rules (lib/computer-values GOAL_STOP_WORDS)
+  not_agreed: 'Stopped: no longer allowed to use your computer',
+  goal_stopped: 'Stopped: the goal or task was paused, changed or ended',
+  goals_time: 'Stopped: goals and tasks used their share of computer time',
 } as const;
 export const STOPPED_AT_RULE = STOPPED_WORDS.rule;
 
@@ -81,7 +85,8 @@ export function dollars(micros: number): string {
 /** The headline of a receipt for how it came to end: "Stopped at your spending rule", "$0.03 refund pending", and the plain words for the rest. */
 export function outcomeTextOf(outcome: ActivityOutcome, facts: { stoppedBy?: string | null; refundPendingMicros?: number; givenBack?: boolean } = {}): string {
   if (outcome === 'stopped' && facts.stoppedBy === 'pool') return facts.givenBack ? `${STOPPED_WORDS.pool}, and its time was given back` : STOPPED_WORDS.pool;
-  if (outcome === 'stopped' && (facts.stoppedBy === 'rule' || facts.stoppedBy === 'allowance' || facts.stoppedBy === 'person')) return STOPPED_WORDS[facts.stoppedBy];
+  const by = facts.stoppedBy;
+  if (outcome === 'stopped' && (by === 'rule' || by === 'allowance' || by === 'person' || by === 'not_agreed' || by === 'goal_stopped' || by === 'goals_time')) return STOPPED_WORDS[by];
   if (outcome === 'refund_pending' && facts.refundPendingMicros !== undefined && facts.refundPendingMicros > 0) return `${dollars(facts.refundPendingMicros)} refund pending`;
   return OUTCOME_WORDS[outcome];
 }
@@ -180,7 +185,7 @@ export function outcomeNote(outcome: ActivityOutcome, actions: readonly { outcom
 
   const after = [...computer, ...charged, ...taken, ...net];
   const stoppedSaid = (by: string | null | undefined): string[] =>
-    by === 'rule' ? ['The computer stopped at your spending rule.'] : by === 'allowance' ? ['The computer stopped because your computer time ran out.'] : by === 'person' ? ['You stopped the computer.'] : by === 'pool' ? ['The computer stopped because our computers were busy.'] : [];
+    by === 'rule' ? ['The computer stopped at your spending rule.'] : by === 'allowance' ? ['The computer stopped because your computer time ran out.'] : by === 'person' ? ['You stopped the computer.'] : by === 'pool' ? ['The computer stopped because our computers were busy.'] : by === 'not_agreed' ? ['The computer stopped because this goal or task may no longer use it.'] : by === 'goal_stopped' ? ['The computer stopped because the goal or task it was for was paused, changed or ended.'] : by === 'goals_time' ? ['The computer stopped because goals and tasks have used their share of this month’s computer time.'] : [];
   if (outcome === 'partial') {
     if (worked === 0 || failed + unknown === 0) return null;
     // A computer that failed on our side, beside an App that worked: said as that (the blanket "you weren’t charged" is never said beside an App that was), with what came back, what the App took and what the person pays in all

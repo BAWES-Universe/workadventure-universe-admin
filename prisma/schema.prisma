@@ -98,6 +98,7 @@ model User {
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
+  computerTimeWarnings ComputerTimeWarning[]
 
   @@map("users")
 }
@@ -1363,6 +1364,10 @@ model BrickItem {
   // Set while a run waits because the person's Universe AI usage for goals and tasks is used up (it carries on when it is back), and
   // when Brick was last asked to say so (asked again after a while until it confirms) and when it confirmed: told once per wait
   heldSince   DateTime?   @map("held_since")
+  // The owner's yes for this goal or task to use the computer (asked per goal, never assumed)
+  computer      Boolean   @default(false)
+  // Since when a due check waits because the owner has control of the computer
+  computerWaitSince DateTime? @map("computer_wait_since")
   heldToldAt  DateTime?   @map("held_told_at")
   heldNoticeAt  DateTime? @map("held_notice_at")
   // When the bot server was last asked to tell the person about a run that was given up without a report (handed out again until it confirms with markTold)
@@ -1403,6 +1408,8 @@ model BrickItemRun {
   late       Boolean   @default(false)
   // A watch or goal check run after an outage: one fresh check, never the missed ones
   fresh      Boolean   @default(false)
+  // It waited for the owner to hand the computer back
+  waitedComputer Boolean  @default(false) @map("waited_computer")
   // queued (Run now was asked and the bot server has not been handed it yet), claimed, done, failed, dropped (the item changed before it ran)
   state      String    @default("claimed") @db.VarChar(8)
   // Run now: an extra run the owner asked for, outside the recurrence. It never moves the item's next due time, and `requestKey` is its
@@ -4052,6 +4059,10 @@ model ComputerJob {
   startDecidedAt DateTime? @map("start_decided_at")
   // The run of a goal or task that started it (game #2002), so a run handed out again finds its job and never starts a second
   runId          String?   @map("run_id") @db.VarChar(36)
+  // What a job a check started answered with, for that check to read
+  runAnswer     String?   @map("run_answer") @db.VarChar(4000)
+  // When that check was given the answer. The ending is told only once the check has also finished or sent its message
+  checkReadAt   DateTime? @map("check_read_at")
   // The caller's own key for ONE start the person asked for (the bot server makes a uuid per start and sends it with the start and with every look for it): a start repeating a key finds the job that key made and never
   // makes a second one, and "did my start reach Orbit" is read by this key alone. Null for a start that sent none. Unique per Brick and person (Postgres lets many rows have none).
   startKey       String?   @map("start_key") @db.VarChar(64)
@@ -5440,4 +5451,18 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// The once-a-month "most of this month's computer time is used": one row a person a month. `jobId` is the job whose report carries it,
+// `toldAt` when that report reached them.
+model ComputerTimeWarning {
+  personId String    @map("person_id")
+  month    String    @db.VarChar(7)
+  jobId    String    @map("job_id")
+  toldAt   DateTime? @map("told_at")
+
+  person User @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@id([personId, month])
+  @@map("computer_time_warnings")
 }
