@@ -20,6 +20,8 @@ describe('reading the price facts', () => {
 
   it('keeps a real zero for an own computer', () => {
     expect(readUsagePriceFacts({ costBasis: 'own_computer', costMicros: 0 })).toMatchObject({ costBasis: 'own_computer', costMicros: 0 });
+    // A stopped reply's cost, worked out from its text: kept as sent, marked
+    expect(readUsagePriceFacts({ costBasis: 'estimated', costMicros: 14 })).toMatchObject({ costBasis: 'estimated', costMicros: 14 });
   });
 
   it('never gives an unknown price a number, whatever was sent with it', () => {
@@ -55,14 +57,21 @@ describe('adding rows up', () => {
     const totals = emptyCostTotals();
     addCostRow(totals, { apiCalls: 1, cost: '0.0300', costMicros: null, costBasis: null });
     addCostRow(totals, { apiCalls: 1, cost: null, costMicros: 40, costBasis: 'priced' });
-    expect(totals).toEqual({ cost: 0.00004, oldEstimateCost: 0.03, unknownCalls: 0 });
+    expect(totals).toEqual({ cost: 0.00004, estimateCost: 0, oldEstimateCost: 0.03, unknownCalls: 0 });
   });
 
   it('counts calls with no price and adds nothing for them', () => {
     const totals = emptyCostTotals();
     addCostRow(totals, { apiCalls: 2, cost: null, costMicros: null, costBasis: 'unknown' });
     addCostRow(totals, { apiCalls: 1, cost: null, costMicros: 0, costBasis: 'own_computer' });
-    expect(totals).toEqual({ cost: 0, oldEstimateCost: 0, unknownCalls: 2 });
+    expect(totals).toEqual({ cost: 0, estimateCost: 0, oldEstimateCost: 0, unknownCalls: 2 });
+  });
+
+  it('keeps the estimated cost of stopped calls apart from real prices', () => {
+    const totals = emptyCostTotals();
+    addCostRow(totals, { apiCalls: 1, cost: null, costMicros: 250, costBasis: 'estimated' });
+    addCostRow(totals, { apiCalls: 1, cost: null, costMicros: 40, costBasis: 'priced' });
+    expect(totals).toEqual({ cost: 0.00004, estimateCost: 0.00025, oldEstimateCost: 0, unknownCalls: 0 });
   });
 });
 

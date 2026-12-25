@@ -40,10 +40,14 @@ const manages = canManageThisBot as jest.Mock;
 const place = (settings as unknown as { loadBotPlace: jest.Mock }).loadBotPlace;
 
 const today = rangeDays('today', 'UTC')[0];
-const row = (extra: object) => ({
-  day: today, channel: 'dm', person_id: null, guest: null, guest_id: null, provider_id: 'ds', key_owner_id: null,
-  replies: 1, tokens: 100, cost_micros: null, unpriced: 1, first_at: new Date(`${today}T08:00:00Z`), last_at: new Date(`${today}T09:00:00Z`), ...extra,
-});
+const row = (extra: object) => {
+  const group = {
+    day: today, channel: 'dm', person_id: null, guest: null, guest_id: null, provider_id: 'ds', key_owner_id: null,
+    replies: 1, tokens: 100, cost_micros: null, unpriced: 1, priced: 0, first_at: new Date(`${today}T08:00:00Z`), last_at: new Date(`${today}T09:00:00Z`), ...extra,
+  };
+  // Every row here is a good reply, so the last reply is the last row
+  return { last_reply_at: group.last_at, ...group };
+};
 
 const get = (query = '') =>
   GET(new NextRequest(`http://localhost:3333/api/bots/bot-1/usage${query}`), { params: Promise.resolve({ id: 'bot-1' }) });
@@ -147,7 +151,7 @@ describe('what it shows', () => {
 
   it("what it ran on: the maker's key with its estimated cost, Universe AI as one free line", async () => {
     db.$queryRaw.mockResolvedValue([
-      row({ provider_id: 'key-1', key_owner_id: 'u-maker', replies: 5, tokens: 5000, cost_micros: 410000, unpriced: 0 }),
+      row({ provider_id: 'key-1', key_owner_id: 'u-maker', replies: 5, tokens: 5000, cost_micros: 410000, unpriced: 0, priced: 5 }),
       row({ provider_id: 'ds', replies: 3, first_at: new Date(`${today}T10:00:00Z`) }),
       row({ provider_id: 'ds2', replies: 2, first_at: new Date(`${today}T10:30:00Z`) }),
     ]);

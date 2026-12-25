@@ -175,7 +175,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       usage,
-      stats: { ...stats, oldEstimateCost: totals.oldEstimateCost, unknownCalls: totals.unknownCalls },
+      stats: { ...stats, estimateCost: totals.estimateCost, oldEstimateCost: totals.oldEstimateCost, unknownCalls: totals.unknownCalls },
       totalEntries: usage.length,
     });
   } catch (error) {

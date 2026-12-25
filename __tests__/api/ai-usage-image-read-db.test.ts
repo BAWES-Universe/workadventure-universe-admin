@@ -168,4 +168,59 @@ run('a look Universe AI takes at an image, in a real database', () => {
     const page = await botUsageReport({ id: mira.brickId, createdById: mira.id }, { range: '7d', timeZone: 'UTC' });
     expect(page.totals.replies).toBe(1);
   });
+
+  it('keeps a stopped reply’s estimated cost as an estimate, counts the reply once, and counts a failed one not at all', async () => {
+    const omar = await person('omar');
+    // What the bot server sends for a reply the person stopped, and for one that failed after it had cost something
+    await report(omar, { costMicros: 250, costBasis: 'estimated', inputTokens: 100, outputTokens: 20 });
+    await report(omar, { costMicros: 90, costBasis: 'priced', inputTokens: 40, outputTokens: 5, error: true });
+    await settle();
+    const rows = await prisma.botsAiUsage.findMany({ where: { botId: omar.brickId }, orderBy: { costMicros: 'desc' } });
+    expect(rows.map((row) => [row.costBasis, row.costMicros, row.error])).toEqual([['estimated', 250, false], ['priced', 90, true]]);
+    const stopped = await prisma.meterEvent.findFirst({ where: { sourceRef: `bots_ai_usage:${rows[0].id}` } });
+    expect(stopped).toMatchObject({ basis: 'estimated' });
+    const page = await botUsageReport({ id: omar.brickId, createdById: omar.id }, { range: '7d', timeZone: 'UTC' });
+    expect(page.totals.replies).toBe(1);
+  });
+
+  it('shows what a failed reply cost on a person’s own key, without counting it as a reply or a person’s reply', async () => {
+    const lina = await person('lina');
+    // Universe AI: a failed reply costs the Brick's owner nothing and adds nothing to the page
+    await report(lina, { costMicros: 90, costBasis: 'priced', inputTokens: 40, outputTokens: 5, error: true });
+    await settle();
+    const before = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
+    expect(before.totals).toMatchObject({ replies: 0, tokens: 0, people: 0 });
+    expect(before.ranOn).toEqual([]);
+    expect(before.hasUsage).toBe(false);
+    // The same failed reply on a key of their own was paid for by them
+    await prisma.botsAiUsage.updateMany({ where: { botId: lina.brickId }, data: { keyOwnerId: lina.id } });
+    const after = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
+    expect(after.totals).toMatchObject({ replies: 0, people: 0 });
+    expect(after.people).toEqual([]);
+    expect(after.hasUsage).toBe(true);
+    // The same when the model has no known price: tokens were used, so the Brick has been used
+    await prisma.botsAiUsage.updateMany({ where: { botId: lina.brickId }, data: { costMicros: null, costBasis: 'unknown', tokensUsed: 45 } });
+    const unpriced = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
+    expect(unpriced.hasUsage).toBe(true);
+    expect(unpriced.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, tokens: 45, costMicros: null })]);
+    // A known price of nothing (their own computer) is nothing, never "not known"
+    await prisma.botsAiUsage.updateMany({ where: { botId: lina.brickId }, data: { costMicros: 0, costBasis: 'own_computer' } });
+    const free = await botUsageReport({ id: lina.brickId, createdById: lina.id }, { range: '7d', timeZone: 'UTC' });
+    expect(free.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, tokens: 45, costMicros: 0 })]);
+    expect(after.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, costMicros: 90 })]);
+  });
+
+  it('dates what it ran on by the replies, never by a later failed Universe AI call', async () => {
+    const tala = await person('tala');
+    await report(tala, { costMicros: 100, costBasis: 'priced', inputTokens: 40, outputTokens: 5 });
+    await report(tala, { costMicros: 90, costBasis: 'priced', inputTokens: 40, outputTokens: 5, error: true });
+    await settle();
+    const [reply, failed] = await prisma.botsAiUsage.findMany({ where: { botId: tala.brickId }, orderBy: { id: 'asc' } });
+    // Both on the same day, an hour apart, ending just before now
+    const at = new Date(Date.now() - 2 * 60 * 60_000);
+    await prisma.botsAiUsage.update({ where: { id: reply.id }, data: { timestamp: at } });
+    await prisma.botsAiUsage.update({ where: { id: failed.id }, data: { timestamp: new Date(at.getTime() + 60 * 60_000) } });
+    const page = await botUsageReport({ id: tala.brickId, createdById: tala.id }, { range: '7d', timeZone: 'UTC' });
+    expect(page.ranOn).toEqual([expect.objectContaining({ kind: 'universe-ai', firstAt: at.toISOString(), lastAt: at.toISOString() })]);
+  });
 });
