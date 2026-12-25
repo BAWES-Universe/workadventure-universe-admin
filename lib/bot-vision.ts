@@ -93,7 +93,7 @@ export async function usableVisionKey(
     // A key used only for images is never asked for as a bot's main key, so nothing else would check it again: ask here (the
     // 5-minute rule is the same). The answer does not wait for the check; the next request sees what it found.
     if (options.recheck) {
-      recheckIfDue({ ...key, ifDown: 'universe-ai' }).catch((error) => {
+      recheckIfDue({ ...key, ifDown: 'universe-ai' }, new Date(), verdict.lendModels).catch((error) => {
         console.error('[AiKeys] Recheck of a vision key failed:', error instanceof Error ? error.message : 'unknown');
       });
     }

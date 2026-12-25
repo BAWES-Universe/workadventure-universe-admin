@@ -213,6 +213,14 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     expect(body.settings).toEqual({ kind: 'claude' });
   });
 
+  it('has a Down key rechecked only on the models the lend there allows', async () => {
+    verdict.mockResolvedValue({ ok: true, lendModels: ['gemma-3-12b-it'] });
+    provider.findUnique.mockResolvedValue({ ...ownKey });
+    bot.findUnique.mockResolvedValue(botOn('key-1'));
+    await ask();
+    expect(recheckIfDue).toHaveBeenCalledWith(expect.anything(), expect.any(Date), ['gemma-3-12b-it']);
+  });
+
   it('never serves a model the lend leaves out: the first one it allows', async () => {
     provider.findUnique.mockResolvedValue({ ...ownKey, model: 'qwen3-8b' });
     verdict.mockResolvedValue({ ok: true, lendModels: ['gemma-3-12b-it'] });

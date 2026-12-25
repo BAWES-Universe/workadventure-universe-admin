@@ -111,15 +111,21 @@ async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, stat
     await tx.voiceProvider.updateMany({ where: { ...working, checkClaim: null }, data: { checkClaim: randomUUID() } });
     return (await tx.voiceProvider.findFirst({ where: working, select: { checkClaim: true } }))?.checkClaim ?? null;
   });
-  // Down only while the run is still long enough, decided in that statement: a call that worked meanwhile has ended it
-  if (await markDown(id, status === 402 ? 'credit' : 'errors', part, now, { ...asRead, [run]: { gte: REFUSED_IN_A_ROW_TO_DOWN } })) return;
-  if (!claim || !(await mayCheck())) return;
-  const claimed = await prisma.voiceProvider.updateMany({
-    where: { ...working, checkClaim: claim, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
-    data: { healthCheckedAt: now },
-  });
-  // Only while this claim still stands: after a call that worked, or a key that went Down and came back, the answer no longer counts
-  if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, { ...asRead, healthCheckedAt: now, checkClaim: claim });
+  // The refusal is counted. A failure from here on is only logged: answering the report with an error would invite it to be
+  // sent again, and the same call counted twice
+  try {
+    // Down only while the run is still long enough, decided in that statement: a call that worked meanwhile has ended it
+    if (await markDown(id, status === 402 ? 'credit' : 'errors', part, now, { ...asRead, [run]: { gte: REFUSED_IN_A_ROW_TO_DOWN } })) return;
+    if (!claim || !(await mayCheck())) return;
+    const claimed = await prisma.voiceProvider.updateMany({
+      where: { ...working, checkClaim: claim, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
+      data: { healthCheckedAt: now },
+    });
+    // Only while this claim still stands: after a call that worked, or a key that went Down and came back, the answer no longer counts
+    if (claimed.count > 0 && (await turnedAway(row))) await markDown(id, 'rejected', null, now, { ...asRead, healthCheckedAt: now, checkClaim: claim });
+  } catch (error) {
+    console.error('[VoiceKeys] The check after a refused call failed:', error instanceof Error ? error.message : 'unknown');
+  }
 }
 
 /**

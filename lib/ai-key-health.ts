@@ -8,7 +8,7 @@ import { cleanModelId, probeChat, probeModels, refusedTinyRequest, NORMAL_REPLY_
 import { addNotice, clearNotices } from '@/lib/notices';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { ANSWER_TRIES, firstAnswering } from '@/lib/ai-key-answering';
-import { cleanFacts, forgetKeyModels } from '@/lib/ai-key-model-list';
+import { cleanFacts, forgetKeyModels, lendModels } from '@/lib/ai-key-model-list';
 
 /**
  * Is a personal key working, and what do its bots do while it isn't (#374). A key is Down after two replies in a row
@@ -293,16 +293,18 @@ export async function checkKey(key: KeyRow, { askChat = false, only = null }: { 
   // An empty list leaves a key with no saved model one thing to ask: the models its owner's Bricks are on
   const askBricks = !key.model && (askChat || !!key.downSince);
   if (!models.ok && !models.noList && !(models.empty && askBricks)) return failed(models);
-  // A check for a Brick on a lend that names models asks only those: a reply from one proves the key, and the check model stays as it is
-  if (only) {
-    const first = key.model && only.includes(key.model) ? key.model : only[0];
-    const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true }, only, first, undefined, models.ok ? models.facts : {});
-    if (found.ok) return { ok: true };
-    // Only "rejected" and "out of credit" speak for the whole key: a model that is gone, or turns the request down, speaks for itself
-    return found.reason === 'rejected' || found.reason === 'credit' ? failed(found) : { ok: false, busy: true, message: found.message };
-  }
   // A Down key comes back only on a reply of the size a Brick asks for: a model that refuses the tiny request can still give that one
   const size = key.downSince ? { maxTokens: NORMAL_REPLY_TOKENS } : {};
+  // A check held to a lend's models asks only those: a reply from one proves the key, and the check model stays as it is
+  if (only) {
+    const first = key.model && only.includes(key.model) ? key.model : only[0];
+    const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true, ...size }, only, first, undefined, models.ok ? models.facts : {});
+    if (found.ok) return { ok: true };
+    // Out of credit speaks for the whole key. A refusal does too only when the check model was among those asked: one from other
+    // models says nothing about the ones left out. A model that is gone, or turns the request down, speaks for itself
+    const wholeKey = found.reason === 'credit' || (found.reason === 'rejected' && !!key.model && only.includes(key.model));
+    return wholeKey ? failed(found) : { ok: false, busy: true, message: found.message };
+  }
   // A provider with no model list (typed model) is asked for a chat reply every time: nothing else proves the key
   // A kind whose model list is public proves nothing about the key, so only a chat reply does
   // A key saved with no check model, when a reply has to be seen: the models its provider lists are asked, as a bot would ask
@@ -502,7 +504,19 @@ async function mayRunOn(key: Pick<KeyRow, 'providerId' | 'ownerId'>, botId: stri
   // Read here, not taken from the report: a Brick moved to another key meanwhile spends nothing on the one it left
   if (!bot || bot.deletedAt || bot.aiProviderRef !== key.providerId) return null;
   const verdict = await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot });
-  return verdict.ok ? { only: verdict.lendModels } : null;
+  if (!verdict.ok) return null;
+  if (bot.roomId !== null) return { only: verdict.lendModels };
+  // A Brick also answers other people, on the models the lend to where they are allows, and a report does not say whose reply
+  // it was. So its check asks only what every lend of the key allows; with nothing in common, none is made
+  const only = await modelsEveryLendAllows(key.providerId);
+  return only && only.length === 0 ? null : { only };
+}
+
+/** The models all of the key's lends allow (null: no lend names any). */
+async function modelsEveryLendAllows(providerId: string): Promise<string[] | null> {
+  const lends = await prisma.aiKeyLend.findMany({ where: { providerId }, select: { models: true } });
+  const named = lends.map((lend) => lendModels(lend.models)).filter((models): models is string[] => models !== null);
+  return named.length === 0 ? null : named.reduce((all, models) => all.filter((model) => models.includes(model)));
 }
 
 /**
@@ -599,8 +613,9 @@ export async function recordReply(
  * If the key is Down and has not been checked for 5 minutes, checks it (one request claims the check, so a busy bot does
  * not make a pile of them). Returns the key as it is after. With Stop replying the answer waits for the check, so a key
  * that came back is used at once; with Universe AI answering meanwhile, it does not.
+ * `only`: the models the asking Brick's lend allows, so a check made for it asks no other (null: no limit).
  */
-export async function recheckIfDue(key: KeyRow, now = new Date()): Promise<KeyRow> {
+export async function recheckIfDue(key: KeyRow, now = new Date(), only: string[] | null = null): Promise<KeyRow> {
   if (!key.downSince) return key;
   const due = !key.healthCheckedAt || now.getTime() - key.healthCheckedAt.getTime() >= RECHECK_MS;
   if (!due) return key;
@@ -615,7 +630,7 @@ export async function recheckIfDue(key: KeyRow, now = new Date()): Promise<KeyRo
       data: { healthCheckedAt: now },
     });
     if (claimed.count === 0) return key;
-    const running = checkAndRecord(key).catch((error) => {
+    const running = checkAndRecord(key, { only }).catch((error) => {
       console.error('[AiKeys] Recheck failed:', error instanceof Error ? error.message : 'unknown');
     });
     if (key.ifDown !== 'stop') {

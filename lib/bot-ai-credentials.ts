@@ -256,7 +256,7 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
   }
   const verdict = await checkKeyForBot({ keyId: ref, keyOwnerId: provider.ownerId, bot: { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt } });
   if (verdict.ok) {
-    const health = await recheckIfDue(provider);
+    const health = await recheckIfDue(provider, new Date(), lent?.ok ? lent.lendModels : verdict.lendModels);
     if (health.downSince) {
       if (health.ifDown === 'stop') return { status: 200, body: { source: 'resting', keyOwnerId: provider.ownerId, restingLine: RESTING_LINE } };
       const answer = await universeAi();

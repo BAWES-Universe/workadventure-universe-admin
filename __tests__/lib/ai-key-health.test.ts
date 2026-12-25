@@ -6,7 +6,7 @@ import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { checkKeyForBot } from '@/lib/ai-key-pay';
 import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, forgetModelTurns, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
 
-jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
+jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, aiKeyLend: { findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
 // The real rule, unless a test says what it answers
 jest.mock('@/lib/ai-key-pay', () => {
@@ -45,6 +45,8 @@ beforeEach(() => {
     return { endpoint: now.endpoint, apiKeyEncrypted: now.apiKeyEncrypted, settings: now.settings, checkClaim: 'run-1' };
   });
   notice.mockResolvedValue(true);
+  // The key is lent nowhere, unless a test says so
+  (prisma.aiKeyLend.findMany as jest.Mock).mockReset().mockResolvedValue([]);
   // No Brick of the owner's is on the key, unless a test says so
   (prisma.bot.findMany as jest.Mock).mockReset().mockResolvedValue([]);
   // The Brick a report names is its key owner's own, so it may be served on the key
@@ -638,6 +640,7 @@ describe('recordReply', () => {
     it('asks only the models a lend names, on a check for a Brick on such a lend', async () => {
       const pay = checkKeyForBot as jest.Mock;
       pay.mockResolvedValueOnce({ ok: true, lendModels: ['lent-model'] });
+      (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ id: 'bot-1', createdById: 'owner', roomId: 'room-1', ownerId: null, deletedAt: null, aiProviderRef: 'key-1' });
       db.findFirst.mockResolvedValue(withModel());
       probe.mockResolvedValue(list);
       chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
@@ -653,6 +656,33 @@ describe('recordReply', () => {
       expect(await checkKey(withModel(), { askChat: true, only: ['lent-model'] })).toEqual({ ok: false, reason: 'credit', message: 'no credit' });
       chat.mockResolvedValue({ ok: true });
       expect(await checkKey(withModel(), { askChat: true, only: ['lent-model'] })).toEqual({ ok: true });
+    });
+
+    it('asks only what every lend of the key allows, on a check for a Brick: a report does not say whose reply it was', async () => {
+      (prisma.aiKeyLend.findMany as jest.Mock).mockResolvedValue([{ models: ['a', 'b'] }, { models: null }, { models: ['b', 'c'] }]);
+      db.findFirst.mockResolvedValue(withModel());
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: false, reason: 'rejected', status: 403, message: 'no' });
+      await recordReply('key-1', forbidden, 'bot-1');
+      expect(prisma.aiKeyLend.findMany).toHaveBeenCalledWith({ where: { providerId: 'key-1' }, select: { models: true } });
+      expect(chat.mock.calls.map(([call]) => call.model)).toEqual(['b']);
+      // Refused on a model that is not the check model: it says nothing about the models the lends leave out
+      expect(downWrites()).toHaveLength(0);
+    });
+
+    it('makes no check for a Brick when the lends of the key have no model in common', async () => {
+      (prisma.aiKeyLend.findMany as jest.Mock).mockResolvedValue([{ models: ['a'] }, { models: ['c'] }]);
+      db.findFirst.mockResolvedValue(withModel());
+      await recordReply('key-1', forbidden, 'bot-1');
+      expect(probe).not.toHaveBeenCalled();
+      expect(chat).not.toHaveBeenCalled();
+    });
+
+    it('takes the key Down when the check model itself is among those asked and is refused', async () => {
+      probe.mockResolvedValue(list);
+      chat.mockResolvedValue({ ok: false, reason: 'rejected', status: 403, message: 'no' });
+      expect(await checkKey(withModel(), { askChat: true, only: ['deepseek-chat'] })).toEqual({ ok: false, reason: 'rejected', message: 'no' });
+      expect(await checkKey(withModel(), { askChat: true, only: ['other-model'] })).toEqual({ ok: false, busy: true, message: 'no' });
     });
 
     it('checks nothing when a reply worked before the name could be read', async () => {
@@ -1351,6 +1381,14 @@ describe('recheckIfDue', () => {
   it('leaves a Working key alone', async () => {
     expect(await recheckIfDue(hosted, now)).toBe(hosted);
     expect(db.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('asks only the models it is held to, with a reply of a Brick’s size', async () => {
+    probe.mockResolvedValue({ ok: true, models: ['deepseek-chat', 'lent-model'], facts: {} });
+    chat.mockResolvedValue({ ok: true });
+    db.findUnique.mockResolvedValue({ ...hosted, model: 'deepseek-chat' });
+    await recheckIfDue(downNow(hosted, { model: 'deepseek-chat', ifDown: 'stop', healthCheckedAt: minutesAgo(6) }), now, ['lent-model']);
+    expect(chat.mock.calls.map(([call]) => [call.model, call.maxTokens])).toEqual([['lent-model', expect.any(Number)]]);
   });
 
   it('does not check again inside 5 minutes', async () => {
