@@ -16,7 +16,12 @@ export async function DELETE(request: NextRequest) {
   if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
   try {
     const result = await moveOldMapRoomsBack();
-    if (!result.done) return NextResponse.json({ error: `Nothing was moved: ${result.why}.` }, { status: 409 });
+    if (!result.done) {
+      const error = result.moved
+        ? `${result.moved} moved back, but ${result.why}. Try again.`
+        : `Nothing was moved: ${result.why}.`;
+      return NextResponse.json({ error }, { status: 409 });
+    }
     return NextResponse.json({ rooms: result.rooms });
   } catch (error) {
     console.error('[OldMap] Moving back failed:', error);

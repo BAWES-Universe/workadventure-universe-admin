@@ -101,6 +101,23 @@ function getSignInBootstrap(request: NextRequest): MapDetailsData {
   };
 }
 
+/**
+ * The game server asking what it is to run, not a visitor: it sends no player's token and needs the room's map and file
+ * to save what people build. Who may enter is decided at /api/room/access. Only holders of the admin token get here.
+ *
+ * It says so with `forGameServer=1`. The one released before it did (Orbit goes out first, and a game can be rolled
+ * back) says nothing, but is the one caller that asks for plain JSON and names no language: the server that asks for
+ * visitors always names one.
+ */
+function isGameServer(request: NextRequest, searchParams: URLSearchParams): boolean {
+  if (searchParams.get('forGameServer') === '1') return true;
+  return (
+    request.headers.get('accept') === 'application/json' &&
+    !request.headers.has('accept-language') &&
+    ['authToken', 'accessToken', 'userId'].every((name) => !searchParams.has(name))
+  );
+}
+
 export async function GET(request: NextRequest) {
   try {
     requireAuth(request);
@@ -108,9 +125,7 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const playUri = searchParams.get('playUri');
     const authToken = searchParams.get('authToken') || searchParams.get('accessToken');
-    // The game server asking what it is to run, not a visitor: it holds the admin token, sends no player's token and
-    // needs the room's map and file to save what people build. Who may enter is decided at /api/room/access.
-    const forGameServer = searchParams.get('forGameServer') === '1';
+    const forGameServer = isGameServer(request, searchParams);
     
     if (!playUri) {
       const error: ErrorApiData = {

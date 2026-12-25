@@ -47,12 +47,12 @@ function room(overrides: { room?: boolean; world?: boolean; universe?: boolean; 
   };
 }
 
-function call(accessToken?: string, gameServer = false) {
+function call(accessToken?: string, gameServer = false, headers?: Record<string, string>) {
   const url = new URL('http://localhost:3333/api/map');
   url.searchParams.set('playUri', PLAY_URI);
   if (gameServer) url.searchParams.set('forGameServer', '1');
   if (accessToken) url.searchParams.set('accessToken', accessToken);
-  return GET(new NextRequest(url));
+  return GET(new NextRequest(url, { headers }));
 }
 
 const SECRETS = ['Secret Room', 'Secret World', 'Secret Universe', 'secret-map', 'secret-room', 'secret-world', 'secret-universe', 'Olivia', 'olivia@example.test', 'map.wam'];
@@ -86,6 +86,21 @@ describe('map details of members-only rooms', () => {
       expect(json.group).toBe('secret-universe/secret-world');
       expect(json.authenticationMandatory).toBe(true);
       expect(validateAccessToken).not.toHaveBeenCalled();
+    });
+
+    it('knows the game server released before it said so, and no other caller for it', async () => {
+      // What that release sends: plain JSON, no language, no player.
+      expect((await (await call(undefined, false, { accept: 'application/json' })).json()).wamUrl).toContain('map.wam');
+      // What the server that asks for visitors sends always names a language, and takes more than plain JSON.
+      for (const headers of [
+        { accept: 'application/json, text/plain, */*', 'accept-language': 'en' },
+        { accept: 'application/json, text/plain, */*' },
+        { accept: 'application/json', 'accept-language': '' },
+      ]) {
+        expect((await (await call(undefined, false, headers as Record<string, string>)).json()).wamUrl).toBeUndefined();
+      }
+      // With a player's token it is a question about that player, whatever the headers.
+      expect((await (await call('made-up', false, { accept: 'application/json' })).json()).wamUrl).toBeUndefined();
     });
 
     it('tells someone who has not signed in only to sign in: no names, owner or addresses', async () => {

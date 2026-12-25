@@ -146,9 +146,14 @@ run('moving the rooms off the outside map', () => {
 
   it('moves them back, and keeps them there', async () => {
     publish();
+    // Not onto a map storage that would drop unsaved edits, as after a game rollback.
+    storageReady = false;
+    expect(await lib.moveOldMapRoomsBack()).toEqual({ done: false, why: expect.stringContaining('map storage does not yet keep') });
+    storageReady = true;
+    expect(await roomMaps()).toMatchObject({ visited: OWN, new: OWN });
     // One room that will not go does not keep the other on the copy, and the way back can be taken again.
     breakFile = wam('visited');
-    expect(await lib.moveOldMapRoomsBack()).toEqual({ done: false, why: '1 of 2 rooms could not be moved back' });
+    expect(await lib.moveOldMapRoomsBack()).toEqual({ done: false, why: '1 of 2 rooms could not be moved back', moved: 1 });
     breakFile = null;
     expect(await roomMaps()).toMatchObject({ visited: OWN, new: OLD });
     expect(await lib.moveOldMapRoomsBack()).toEqual({ done: true, rooms: 1 });

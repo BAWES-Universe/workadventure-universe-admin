@@ -49,6 +49,13 @@ async function bytes(url: string): Promise<Buffer | null> {
   }
 }
 
+/** Why a room's map cannot be switched yet, either way, or null: a switch must not drop what somebody just built. */
+async function storageProblem(): Promise<string | null> {
+  const storage = process.env.PUBLIC_MAP_STORAGE_URL;
+  if (!storage || (await storageKeepsEdits(storage))) return null;
+  return 'map storage does not yet keep unsaved edits through a map switch (it needs the newer game release)';
+}
+
 /** A room file with what a switch may add to it (empty lists of its own) left aside, and the link. */
 function besidesTheLink(wam: Record<string, unknown>) {
   return { ...wam, mapUrl: null, vendor: wam.vendor ?? {}, metadata: wam.metadata ?? {} };
@@ -134,7 +141,8 @@ async function oldEntries(mapUrl: string) {
   });
 }
 
-export type MoveResult = { done: true; rooms: number } | { done: false; why: string };
+/** `moved` is set when some rooms did move before it could not go on. */
+export type MoveResult = { done: true; rooms: number } | { done: false; why: string; moved?: number };
 
 /** Moves every room of the four old entries onto our copy. Safe to run again: it does what is left. */
 export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResult> {
@@ -145,10 +153,8 @@ export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResu
   const rooms = await prisma.room.findMany({ where: { templateMapId: { in: ids }, mapUrl: OLD_MAP }, select: roomsSelect });
   const problem = await copyProblem(sha256);
   if (problem) return { done: false, why: problem };
-  const storage = process.env.PUBLIC_MAP_STORAGE_URL;
-  if (rooms.length && storage && !(await storageKeepsEdits(storage))) {
-    return { done: false, why: 'map storage does not yet keep unsaved edits through a map switch (the game release after this one)' };
-  }
+  const unsafe = rooms.length ? await storageProblem() : null;
+  if (unsafe) return { done: false, why: unsafe };
 
   const moved: string[] = [];
   let failed = 0;
@@ -175,6 +181,8 @@ export async function moveOldMapRoomsBack(): Promise<MoveResult> {
   const record = await moveRecord();
   if (record?.state !== 'moved') return { done: false, why: 'there is nothing to move back' };
   const rooms = await prisma.room.findMany({ where: { id: { in: record.rooms }, mapUrl: OWN_MAP }, select: roomsSelect });
+  const problem = rooms.length ? await storageProblem() : null;
+  if (problem) return { done: false, why: problem };
   let back = 0;
   let failed = 0;
   for (const room of rooms) {
@@ -187,7 +195,7 @@ export async function moveOldMapRoomsBack(): Promise<MoveResult> {
       Sentry.captureException(error, { extra: { roomId: room.id } });
     }
   }
-  if (failed) return { done: false, why: `${failed} of ${rooms.length} rooms could not be moved back` };
+  if (failed) return { done: false, why: `${failed} of ${rooms.length} rooms could not be moved back`, moved: back };
   const entries = await oldEntries(OWN_MAP);
   await prisma.roomTemplateMap.updateMany({ where: { id: { in: entries.map((entry) => entry.id) } }, data: { mapUrl: OLD_MAP } });
   await saveRecord({ ...record, state: 'back', at: new Date().toISOString() });
