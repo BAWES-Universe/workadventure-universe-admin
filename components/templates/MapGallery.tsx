@@ -97,7 +97,7 @@ function Look({ map, onUse, onTry }: { map: GalleryMap; onUse: (map: GalleryMap)
           {map.sizeLabel && (
             <li className="flex items-center gap-3">
               <Ruler className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-              {map.sizeLabel} size
+              {map.sizeLabel.charAt(0).toUpperCase() + map.sizeLabel.slice(1).toLowerCase()} size
             </li>
           )}
           <li className="flex items-center gap-3">
