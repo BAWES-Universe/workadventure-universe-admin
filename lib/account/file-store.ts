@@ -14,8 +14,8 @@ export interface AccountStore {
   get(key: string): Promise<AsyncIterable<Uint8Array>>;
   remove(key: string): Promise<void>;
   /** The list of erased accounts, kept outside the database so restoring an old backup does not forget them. */
-  noteErased(code: string, messages: string): Promise<void>;
-  erased(): Promise<{ code: string; messages: string }[]>;
+  noteErased(code: string, messages: string, cutoff: number): Promise<void>;
+  erased(): Promise<{ code: string; messages: string; cutoff: number }[]>;
 }
 
 const MAGIC = Buffer.from('UAF1');
@@ -70,20 +70,20 @@ export const bucketStore: AccountStore = {
     const { s3, bucket } = artifactBucket();
     await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
   },
-  async noteErased(code, messages) {
+  async noteErased(code, messages, cutoff) {
     const { s3, bucket } = artifactBucket();
-    await s3.send(new PutObjectCommand({ Bucket: bucket, Key: `${ERASED}${code}.${messages}`, Body: '', CacheControl: 'private, no-store' }));
+    await s3.send(new PutObjectCommand({ Bucket: bucket, Key: `${ERASED}${code}.${messages}.${cutoff}`, Body: '', CacheControl: 'private, no-store' }));
   },
   async erased() {
     const { s3, bucket } = artifactBucket();
     const { ListObjectsV2Command } = await import('@aws-sdk/client-s3');
-    const found: { code: string; messages: string }[] = [];
+    const found: { code: string; messages: string; cutoff: number }[] = [];
     let next: string | undefined;
     do {
       const page = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: ERASED, ContinuationToken: next }));
       for (const object of page.Contents ?? []) {
-        const [code, messages] = (object.Key ?? '').slice(ERASED.length).split('.');
-        if (/^[0-9a-f]{64}$/.test(code)) found.push({ code, messages: messages === 'keep' ? 'keep' : 'erase' });
+        const [code, messages, cutoff] = (object.Key ?? '').slice(ERASED.length).split('.');
+        if (/^[0-9a-f]{64}$/.test(code) && /^[0-9]+$/.test(cutoff)) found.push({ code, messages: messages === 'keep' ? 'keep' : 'erase', cutoff: Number(cutoff) });
       }
       next = page.IsTruncated ? page.NextContinuationToken : undefined;
     } while (next);

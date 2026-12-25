@@ -15,19 +15,25 @@ const BATCH = 1000;
 
 export async function reapplyErasures(now: Date = new Date()): Promise<{ listed: number; found: number }> {
   const [kept, stored] = await Promise.all([
-    prisma.erasedAccount.findMany({ select: { code: true, messages: true } }),
+    prisma.erasedAccount.findMany({ select: { code: true, messages: true, erasedAt: true } }),
     accountStore().erased(),
   ]);
-  const erased = new Map([...kept, ...stored].map((row) => [row.code, row.messages as MessageChoice]));
+  // With the first erasure's own moment, the earliest one kept: what was made since is left alone
+  const erased = new Map<string, { messages: MessageChoice; cutoff: number }>();
+  for (const row of [...kept.map(({ erasedAt, ...one }) => ({ ...one, cutoff: erasedAt.getTime() })), ...stored]) {
+    const before = erased.get(row.code);
+    if (!before || row.cutoff < before.cutoff) erased.set(row.code, { messages: row.messages as MessageChoice, cutoff: row.cutoff });
+  }
   let found = 0;
   let cursor: string | undefined;
   for (;;) {
     const users = await prisma.user.findMany({ select: { id: true }, orderBy: { id: 'asc' }, take: BATCH, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}) });
     for (const { id } of users) {
-      const messages = erased.get(accountCode(id));
-      if (!messages) continue;
+      const listed = erased.get(accountCode(id));
+      if (!listed) continue;
+      const { messages, cutoff } = listed;
       // `reapply`: "Keep my account" cannot take this one back
-      const request = { messages, dueAt: now, status: 'waiting', nextTryAt: null, paused: { bricks: [], aiKeys: [], voiceKeys: [], checks: [], pages: [], reapply: true } };
+      const request = { messages, dueAt: now, status: 'waiting', nextTryAt: null, paused: { bricks: [], aiKeys: [], voiceKeys: [], checks: [], pages: [], reapply: true, cutoff } };
       await prisma.accountDeletion.upsert({ where: { userId: id }, create: { userId: id, requestedAt: now, ...request }, update: request });
       await prisma.user.update({ where: { id }, data: { sessionsEndedAt: now } });
       found += 1;

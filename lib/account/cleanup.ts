@@ -20,7 +20,6 @@ export type Cleanup =
   | { kind: 'github-signin'; payload: { authConfig: string } }
   | { kind: 'app-account'; payload: { providerAccountId: string } }
   | { kind: 'posthog'; payload: { distinctIds: string[] } }
-  | { kind: 'erased-list'; payload: { messages: string } }
   | { kind: 'chat-account'; payload: ChatTask };
 
 const MINUTE = 60_000;
@@ -96,7 +95,6 @@ async function run(id: string, code: string, task: Cleanup): Promise<'working' |
     return;
   }
   if (task.kind === 'posthog') return erasePostHog(task.payload.distinctIds);
-  await accountStore().noteErased(code, task.payload.messages);
 }
 
 /** `only`: one account's steps of one kind, for what should not wait for the next pass. */

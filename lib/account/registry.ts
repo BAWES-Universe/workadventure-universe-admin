@@ -99,7 +99,9 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   UniverseMemberRole: nothing('Goes with the membership.', ['memberId']),
   MembershipInvitation: { parts: [{ mine: (p) => ({ OR: [{ invitedUserId: p.userId }, { invitedByUserId: p.userId }] }), erase: 'cascade' }] },
   OwnershipOffer: { parts: [{ mine: (p) => ({ OR: [{ toUserId: p.userId }, { offeredById: p.userId }] }), erase: 'cascade' }] },
-  RoomAccess: { parts: [{ mine: (p) => ({ OR: [{ userId: p.userId }, { userUuid: { in: p.refs } }, ...(p.email ? [{ userEmail: { equals: p.email, mode: 'insensitive' } }] : [])] }), erase: 'delete' }], names_nobody: ['userName', 'ipAddress', 'membershipTags'] },
+  // A visit that names an account is that account's, whatever address or sign-in id it also carries: an address can change hands.
+  // By id or address only for a visit that names no account
+  RoomAccess: { parts: [{ mine: (p) => ({ OR: [{ userId: p.userId }, { userId: null, OR: [{ userUuid: { in: p.refs } }, ...(p.email ? [{ userEmail: { equals: p.email, mode: 'insensitive' } }] : [])] }] }), erase: 'delete' }], names_nobody: ['userName', 'ipAddress', 'membershipTags'] },
   RoomAccessRelink: { parts: [{ mine: (p) => ({ OR: [{ userId: p.userId }, { oldUserId: p.userId }, { oldUserUuid: { in: p.refs } }] }), erase: 'delete', file: false }], names_nobody: ['oldUserName', 'oldUserEmail'] },
   NearbySharedItem: {
     // Their own saved list goes with the account. Rows of other people that name them are cleaned by a step

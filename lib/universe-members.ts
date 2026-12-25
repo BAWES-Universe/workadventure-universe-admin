@@ -96,12 +96,23 @@ export async function tagsGiveAdministrator(db: Db, universeId: string, tags: re
 }
 
 /**
+ * The owner's account can be being deleted (Orbit #509). Its erasure takes this same row and looks again for other people
+ * (lib/account/erase.ts), so a join either is counted there, and the account waits, or is refused here.
+ */
+async function refuseWhileOwnerIsErased(db: Db, universeId: string): Promise<void> {
+  await db.$queryRaw`SELECT 1 FROM "users" WHERE "id" = (SELECT "owner_id" FROM "universes" WHERE "id" = ${universeId}) FOR SHARE`;
+  const going = await db.accountDeletion.findFirst({ where: { status: 'erasing', user: { ownedUniverses: { some: { id: universeId } } } }, select: { userId: true } });
+  if (going) throw new Error('This universe is being deleted with its owner’s account');
+}
+
+/**
  * Join a universe, or add to an existing membership: worlds and roles are added to what they already have, never
  * taken away. Returns the roles that were not given because they are Administrator and were offered in only some
  * worlds.
  */
 export async function joinUniverse(db: Db, request: JoinRequest): Promise<{ id: string; name: string }[]> {
   const { universeId, userId } = request;
+  await refuseWhileOwnerIsErased(db, universeId);
   await ensureBuiltInRoles(db, universeId);
   const existing = await db.universeMember.findUnique({
     where: { universeId_userId: { universeId, userId } },

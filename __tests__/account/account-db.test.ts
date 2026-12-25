@@ -42,6 +42,7 @@ import { fileState, makeFile, openFile, requestFile } from '@/lib/account/file';
 import { useAccountStore, type AccountStore } from '@/lib/account/file-store';
 import { runCleanups } from '@/lib/account/cleanup';
 import { reapplyErasures } from '@/lib/account/reapply';
+import { joinUniverse } from '@/lib/universe-members';
 import { claimBans } from '@/lib/account/bans';
 import { ACCOUNT_DATA } from '@/lib/account/registry';
 import { seal } from '@/lib/workbench/store';
@@ -59,7 +60,7 @@ const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const stored = (storage as unknown as { stored: Map<string, Uint8Array> }).stored;
 
 const files = new Map<string, Buffer>();
-const erasedList = new Map<string, string>();
+const erasedList = new Map<string, { messages: string; cutoff: number }>();
 const memory: AccountStore = {
   async put(key, body) {
     const chunks: Buffer[] = [];
@@ -76,11 +77,11 @@ const memory: AccountStore = {
   async remove(key) {
     files.delete(key);
   },
-  async noteErased(code, messages) {
-    erasedList.set(code, messages);
+  async noteErased(code, messages, cutoff) {
+    erasedList.set(code, { messages, cutoff });
   },
   async erased() {
-    return [...erasedList].map(([code, messages]) => ({ code, messages }));
+    return [...erasedList].map(([code, kept]) => ({ code, ...kept }));
   },
 };
 
@@ -404,7 +405,7 @@ run('a person’s data file and account deletion', () => {
     await claimBans(back);
     expect((await prisma.ban.findUniqueOrThrow({ where: { id: s.ban.id } })).userId).toBe(back.id);
 
-    expect(erasedList.get(accountCode(s.leaver.id))).toBe('erase');
+    expect(erasedList.get(accountCode(s.leaver.id))).toMatchObject({ messages: 'erase' });
     expect(await prisma.accountCleanup.count({ where: { code: accountCode(s.leaver.id) } })).toBe(0);
   });
 
@@ -476,6 +477,52 @@ run('a person’s data file and account deletion', () => {
     expect((await prisma.botMemoryForget.findMany({ where: { botId: off.id }, select: { userUuid: true } })).map((row) => row.userUuid)).toEqual([storedPlayerId(s.email)]);
   });
 
+  it('leaves a visit that names another account, though it carries the address they have now', async () => {
+    const s = await seed();
+    const room = s.theirs.room;
+    const visit = { userEmail: s.email, ipAddress: '10.0.0.9', universeId: s.theirs.universe.id, worldId: s.theirs.world.id, roomId: room.id, universeSlug: 'u', worldSlug: 'w', roomSlug: 'r', playUri: 'https://play.test/@/u/w/r' };
+    const theirs = await prisma.roomAccess.create({ data: { ...visit, userId: s.other.id, userUuid: s.email } });
+    const unowned = await prisma.roomAccess.create({ data: { ...visit, userUuid: null } });
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    expect(await prisma.roomAccess.findUnique({ where: { id: theirs.id } })).not.toBeNull();
+    expect(await prisma.roomAccess.findUnique({ where: { id: unowned.id } })).toBeNull();
+  });
+
+  it('notes the erasure outside the database before anything goes, with the moment it began', async () => {
+    const s = await seed();
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    const began = new Date(Date.now() - 60_000);
+    const note = jest.spyOn(memory, 'noteErased').mockRejectedValueOnce(new Error('storage down'));
+    expect(await eraseAccount(s.leaver.id, began)).toBe('failed');
+    // Nothing went: the note comes first
+    expect(await prisma.accountCleanup.count({ where: { code: accountCode(s.leaver.id), kind: 'posthog' } })).toBe(0);
+    expect(await prisma.bot.count({ where: { id: s.brick.id, goneAt: null } })).toBe(1);
+    note.mockRestore();
+    expect(await eraseAccount(s.leaver.id, new Date(began.getTime() + 25 * 60 * 60 * 1000))).toBe('erased');
+    expect(erasedList.get(accountCode(s.leaver.id))).toEqual({ messages: 'erase', cutoff: began.getTime() });
+    expect((await prisma.erasedAccount.findUniqueOrThrow({ where: { code: accountCode(s.leaver.id) } })).erasedAt).toEqual(began);
+  });
+
+  it('asks the chat server, after a restored backup, only about what was made before the first erasure', async () => {
+    const s = await seed();
+    const cutoff = Date.now() - 5 * 24 * 60 * 60 * 1000;
+    erasedList.set(accountCode(s.leaver.id), { messages: 'erase', cutoff });
+    await reapplyErasures();
+    expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 1000))).toBe('erased');
+    const chat = await prisma.accountCleanup.findFirstOrThrow({ where: { code: accountCode(s.leaver.id), kind: 'chat-account' } });
+    expect((chat.payload as { createdBefore: number }).createdBefore).toBe(cutoff);
+  });
+
+  it('does not let a join slip in while the account is being erased', async () => {
+    const s = await seed();
+    const solo = await prisma.universe.findFirstOrThrow({ where: { id: s.solo.universe.id } });
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    await prisma.accountDeletion.update({ where: { userId: s.leaver.id }, data: { status: 'erasing' } });
+    await expect(prisma.$transaction((tx) => joinUniverse(tx, { universeId: solo.id, userId: s.other.id, worlds: { allWorlds: true, worldIds: [] }, roles: [] }))).rejects.toThrow('being deleted');
+    expect(await prisma.universeMember.count({ where: { universeId: solo.id, userId: s.other.id } })).toBe(0);
+  });
+
   it('keeps their words without their name when they chose to', async () => {
     const s = await seed();
     await requestDeletion(s.leaver.id, 'keep', new Date(Date.now() - 40 * 24 * 60 * 60 * 1000));
@@ -486,7 +533,7 @@ run('a person’s data file and account deletion', () => {
 
   it('erases an account again when an old backup brought it back', async () => {
     const s = await seed();
-    erasedList.set(accountCode(s.leaver.id), 'erase');
+    erasedList.set(accountCode(s.leaver.id), { messages: 'erase', cutoff: Date.now() });
     expect((await reapplyErasures()).found).toBeGreaterThanOrEqual(1);
     expect(await keepAccount(s.leaver.id)).toBe(false);
     expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 1000))).toBe('erased');
@@ -602,7 +649,7 @@ run('a person’s data file and account deletion', () => {
   it('says why a held deletion waits, to the person and to an admin', async () => {
     const s = await seed();
     process.env.ADMIN_API_TOKEN = 'admin-token';
-    erasedList.set(accountCode(s.leaver.id), 'erase');
+    erasedList.set(accountCode(s.leaver.id), { messages: 'erase', cutoff: Date.now() });
     await reapplyErasures();
     await prisma.worldMember.create({ data: { userId: s.other.id, worldId: s.solo.world.id } });
     expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 1000))).toBe('held');

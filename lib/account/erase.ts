@@ -41,7 +41,12 @@ interface Progress extends Paused {
   person?: Person;
   /** Whether what has to be called outside has been written down. */
   queued?: boolean;
+  /** When the first erasure began (ms). A restored backup brings it from the list of erased accounts. */
+  cutoff?: number;
 }
+
+/** What is made outside after this moment is not this erasure's: a chat account opened since, above all. */
+type Cutoff = Progress & { cutoff: number };
 
 type Delegate = { deleteMany: (args: Record<string, unknown>) => Promise<unknown>; updateMany: (args: Record<string, unknown>) => Promise<unknown> };
 const delegate = (model: string): Delegate => (prisma as unknown as Record<string, Delegate>)[model[0].toLowerCase() + model.slice(1)];
@@ -72,12 +77,14 @@ async function run(userId: string, now: Date): Promise<Erased> {
     // during the wait (or since the backup that brought the account back)
     const account = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
     if (isSuperAdmin(account?.email ?? null)) return hold(userId, ADMINISTRATOR, now);
-    const shared = await sharedThings(userId);
-    if (shared.length > 0) return hold(userId, sharedHold(shared.map((thing) => thing.name)), now);
+    // Looked at under the lock a join takes too (lib/universe-members.ts), so nobody gets in between the look and the start
     const started = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${userId} FOR UPDATE`;
-      return tx.accountDeletion.updateMany({ where: { userId, status: 'waiting', dueAt: { lte: now } }, data: { status: 'erasing' } });
+      const shared = await sharedThings(userId, tx);
+      if (shared.length > 0) return { shared, count: 0 };
+      return { shared, ...(await tx.accountDeletion.updateMany({ where: { userId, status: 'waiting', dueAt: { lte: now } }, data: { status: 'erasing' } })) };
     });
+    if (started.shared.length > 0) return hold(userId, sharedHold(started.shared.map((thing) => thing.name)), now);
     if (started.count !== 1) return 'skipped';
   }
 
@@ -89,7 +96,14 @@ async function run(userId: string, now: Date): Promise<Erased> {
     await prisma.accountDeletion.update({ where: { userId }, data: { paused: progress as unknown as Prisma.InputJsonValue } });
   }
   const person = progress.person;
-  if (!progress.queued) await queueOutside(userId, progress, request.messages, now);
+  if (progress.cutoff === undefined) {
+    progress.cutoff = now.getTime();
+    await prisma.accountDeletion.update({ where: { userId }, data: { paused: progress as unknown as Prisma.InputJsonValue } });
+  }
+  const { cutoff } = progress as Cutoff;
+  // Written outside the database before anything goes: a backup restored from any moment from here on still finds it
+  await accountStore().noteErased(accountCode(userId), request.messages, cutoff);
+  if (!progress.queued) await queueOutside(userId, progress as Cutoff, request.messages, now);
 
   const waiting: string[] = [];
   await stopComputers(userId, now);
@@ -113,8 +127,7 @@ async function run(userId: string, now: Date): Promise<Erased> {
 
   await prisma.$transaction(async (tx) => {
     const code = accountCode(userId);
-    await queueCleanups(tx, code, [{ kind: 'erased-list', payload: { messages: request.messages } }], now);
-    await tx.erasedAccount.upsert({ where: { code }, create: { code, messages: request.messages, erasedAt: now }, update: { erasedAt: now } });
+    await tx.erasedAccount.upsert({ where: { code }, create: { code, messages: request.messages, erasedAt: new Date(cutoff) }, update: {} });
     await tx.user.delete({ where: { id: userId } });
   }, { timeout: 120_000 });
   await retireFiles({ files: artifactFiles, now });
@@ -161,7 +174,7 @@ async function hold(userId: string, why: Hold, now: Date): Promise<Erased> {
 }
 
 /** What has to be taken back at other companies is written down before the rows that say what it is are deleted. */
-async function queueOutside(userId: string, progress: Progress, messages: string, now: Date): Promise<void> {
+async function queueOutside(userId: string, progress: Cutoff, messages: string, now: Date): Promise<void> {
   const universes = (await prisma.universe.findMany({ where: { ownerId: userId }, select: { id: true } })).map((row) => row.id);
   const [connections, servers] = await Promise.all([
     prisma.appConnection.findMany({ where: { OR: [{ ownerId: userId }, { universeId: { in: universes } }] }, select: { source: true, authType: true, authConfig: true, providerAccountId: true } }),
@@ -182,7 +195,7 @@ async function queueOutside(userId: string, progress: Progress, messages: string
   // The chat account. After a restore the address is left out: a chat account they have made since is found by it
   tasks.push({
     kind: 'chat-account',
-    payload: { action: messages === 'erase' ? 'erase' : 'keep', subject: person.uuid, email: progress.reapply ? null : person.email, chatId: person.matrixChatId, createdBefore: now.getTime() },
+    payload: { action: messages === 'erase' ? 'erase' : 'keep', subject: person.uuid, email: progress.reapply ? null : person.email, chatId: person.matrixChatId, createdBefore: progress.cutoff },
   });
   progress.queued = true;
   await prisma.$transaction(async (tx) => {
