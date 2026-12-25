@@ -49,6 +49,14 @@ const AT_A_TIME = 8;
  * onto it. Only a row written that way names a version whose work is another one, so this changes nothing else.
  */
 async function follow(db: Prisma.TransactionClient, userId: string): Promise<void> {
+  // Written while the version it names was being deleted: moved onto what that version was
+  await db.$executeRaw`
+    UPDATE artifact_versions v SET work_id = t.work_id
+    FROM artifacts a, daily_work_ties t
+    WHERE a.id = v.artifact_id AND a.owner_id = ${userId} AND t.user_id = ${userId} AND t.name = v.work_id`;
+  await db.$executeRaw`
+    UPDATE library_item_versions l SET work_id = t.work_id
+    FROM daily_work_ties t WHERE l.added_by_id = ${userId} AND t.user_id = ${userId} AND t.name = l.work_id`;
   await db.$executeRaw`
     UPDATE artifact_versions v SET work_id = s.work_id
     FROM artifacts a, artifact_versions s

@@ -473,6 +473,22 @@ run('the work identity of versions made before it was kept', () => {
     expect((await wasShown(prisma, owner, source.id, 1)).shown).toBe(true);
   });
 
+  it('keeps what was seen on a copy made while the page it was made from was being deleted', async () => {
+    const owner = await person();
+    const master = await page(owner, null, [{ content: 'first' }]);
+    await prisma.artifactVersion.update({ where: { id: master.rows[0] }, data: { publishedAt: new Date() } });
+    const between = await page(owner, master.id, [{ summary: 'Copy of version 1', content: 'first' }]);
+    await remove(owner, between.id, down());
+    // The copy of the middle one landed after the last look, naming a row that is now gone
+    const late = await page(owner, null, [{ content: 'first' }]);
+    await prisma.artifactVersion.update({ where: { id: late.rows[0] }, data: { workId: between.rows[0] } });
+
+    await remove(owner, master.id);
+
+    expect(await works(late.rows)).toEqual([master.rows[0]]);
+    expect((await wasShown(prisma, owner, late.id, 1)).shown).toBe(true);
+  });
+
   it.each(['the other page', 'the page published'])('gives the credit when what it might have repeated was found different and %s then deleted', async (gone) => {
     const owner = await person();
     const original = await page(owner, null, [{ content: 'first' }]);
