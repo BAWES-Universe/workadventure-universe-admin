@@ -43,12 +43,13 @@ function run(html: string, opener: unknown = null) {
   const later: { ms: number; fn: () => void }[] = [];
   let heard: (event: unknown) => void = () => {};
   const timer = (fn: () => void, ms: number) => later.push({ fn, ms });
+  const close = jest.fn();
   new Function('window', 'history', 'location', 'document', 'addEventListener', 'BroadcastChannel', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', script)(
-    { opener }, history, location, { getElementById: () => line }, (_: string, fn: (event: unknown) => void) => { heard = fn; }, Channel, timer, timer, () => {}, () => {},
+    { opener, close }, history, location, { getElementById: () => line }, (_: string, fn: (event: unknown) => void) => { heard = fn; }, Channel, timer, timer, () => {}, () => {},
   );
   // A one-off timer runs once; the asking one stays
   const after = (ms: number) => { const due = later.filter((one) => one.ms === ms); if (ms === 1000) due.forEach((one) => later.splice(later.indexOf(one), 1)); due.forEach((one) => one.fn()); };
-  return { location, history, line, later, hear: (event: unknown) => heard(event), after };
+  return { location, history, line, later, close, hear: (event: unknown) => heard(event), after };
 }
 
 describe('finishing a sign-in through an open page', () => {
@@ -174,6 +175,22 @@ describe('finishing a sign-in through an open page', () => {
       expect(window_.location.replace).toHaveBeenCalledWith(expect.stringContaining('oauth=error'));
     }
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('never sends a return again once a page that took it went silent', async () => {
+    const silent = jest.fn(() => new Promise<Response>(() => {}));
+    const second = jest.fn(async () => new Response('{}'));
+    answerSignInReturns(silent, () => true);
+    const window_ = run(await page('s'));
+    await turns(window_);
+    window_.after(60000);
+    expect(window_.close).toHaveBeenCalled();
+    answerSignInReturns(second, () => true);
+    window_.after(2000);
+    await turns(window_);
+    expect(second).not.toHaveBeenCalled();
+    window_.after(500);
+    expect(window_.line.textContent).toBe('Close this window.');
   });
 
   it('gives up after ten minutes, and nothing in the address can break out of the script', async () => {
