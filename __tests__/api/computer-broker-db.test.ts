@@ -33,11 +33,15 @@ import { FakeComputerProvider, setComputerProviderForTests, type TurnEvent } fro
 import { isFenceCheckCommand, isFenceCommand } from '@/lib/computer-fence-script';
 const isPlainFence = (command: string) => isFenceCommand(command) && !isFenceCheckCommand(command);
 import { Agent37Error, Agent37Unreached, TurnNotSent } from '@/lib/agent37/client';
-import { fenceMachine, finishJob, finishJobUnder, recordFinishIntent, settleTurnHold, underTurnHold, wakeIfStopped, setLeaderStopTimesForTests, giveComputer, handBack, runnableJobs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
+import { claimJob, fenceMachine, finishJob, finishJobUnder, recordFinishIntent, settleTurnHold, underTurnHold, wakeIfStopped, setLeaderStopTimesForTests, giveComputer, handBack, runnableJobs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
 import { verifyJobToken } from '@/lib/computer-token';
 import { cutoffLockKey, lockCutoff, readFaultRows, recordFaults } from '@/lib/computer-faults';
 import { removeCommand, strayListCommand } from '@/lib/computer-job-files';
 import { cancelJobTurn, prepareJob, reattachJobTurn, startTurn } from '@/lib/computer-broker';
+import { addJobNote } from '@/lib/computer-job-notes';
+import { NextRequest } from 'next/server';
+import { POST as turnRoute } from '@/app/api/computer/jobs/[jobId]/turn/route';
+import { POST as jobRoute } from '@/app/api/bots/[id]/computer-jobs/[jobId]/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -1037,6 +1041,35 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       expect(fake.openedTurns[0].input).toEqual({ text: `[universe-job:${jobId}] (a tag for the system, there is no need to repeat it)\nFill the form`, sessionId: null });
     });
 
+    // The runner reads the whole turn, THEN hands over, naming that turn. Orbit has let go of the id by then (the turn is over), so this is the order every
+    // real hand-over arrives in: through the two routes the runner calls, as it calls them
+    it('takes the hand-over of the turn that just ended, though its id is no longer kept, so the job waits for its person', async () => {
+      const { sara, jobId } = await running();
+      const claim = await claimJob(jobId, { run: 'r1', seen: 0 }, NOW);
+      if (!claim.ok) throw new Error('the job was not claimed');
+      const words = '[[handover signin]]';
+      fake.turns = [[{ type: 'created', id: 'resp-1', sessionId: 'sess-1' }, { type: 'completed', outputText: words, usage: null }]];
+      const post = (body: unknown) => new NextRequest('http://orbit.test/x', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' } });
+      const turn = await turnRoute(post({ input: 'Fill the form', epoch: claim.epoch }), { params: Promise.resolve({ jobId }) });
+      expect(await turn.text()).toContain('resp-1');
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'running', agentResponseId: null });
+
+      const handover = await jobRoute(post({ action: 'handover', waitingFor: 'signin', epoch: claim.epoch, generation: 0, responseId: 'resp-1' }), { params: Promise.resolve({ id: sara.brickId, jobId }) });
+      const answer = await handover.json();
+      expect(answer.reason).toBeUndefined();
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', waitingFor: 'signin', control: 'brick', handoverSeq: 1, handoverUntold: true });
+
+      // The answer to the runner is lost, the person replies in words, and only then does the runner ask again: the reply stands, no second wait
+      expect(await addJobNote(sara.brickId, sara.id, jobId, 'I am signed in already', NOW)).toMatchObject({ ok: true });
+      const again = await jobRoute(post({ action: 'handover', waitingFor: 'signin', epoch: claim.epoch, generation: 0, responseId: 'resp-1' }), { params: Promise.resolve({ id: sara.brickId, jobId }) });
+      expect((await again.json()).reason).toBeUndefined();
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'running', waitingFor: null, handoverSeq: 1 });
+      // A later turn of the same job hands over as any other
+      const next = await jobRoute(post({ action: 'handover', waitingFor: 'pay', epoch: claim.epoch, generation: 0, responseId: 'resp-2' }), { params: Promise.resolve({ id: sara.brickId, jobId }) });
+      expect((await next.json()).reason).toBeUndefined();
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', waitingFor: 'pay', handoverSeq: 2 });
+    });
+
     it('keeps the turn’s id when the reader goes away before it ends, so it can be reconnected or cancelled', async () => {
       const { jobId } = await running();
       fake.turns = [[{ type: 'created', id: 'resp-1', sessionId: 'sess-1' }, { type: 'text', text: 'Hel' }, { type: 'text', text: 'lo' }, { type: 'completed', outputText: 'Hello', usage: null }]];
@@ -1999,7 +2032,9 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       const taken = await takeOver(sara.brickId, sara.id, NOW);
       expect(taken.ok).toBe(true);
       expect(fake.cancelledTurns).toEqual(['resp-5']);
-      expect(fake.commands.map((entry) => (isFenceCheckCommand(entry.command) ? 'check' : isPlainFence(entry.command) ? 'fence' : entry.command))).toEqual(['fence', 'check']);
+      // (the Home page's own file, `now.js`, is written beside the take over, at no fixed moment: it is no part of the fence)
+      const fencing = fake.commands.filter((entry) => !entry.command.includes('now.js'));
+      expect(fencing.map((entry) => (isFenceCheckCommand(entry.command) ? 'check' : isPlainFence(entry.command) ? 'fence' : entry.command))).toEqual(['fence', 'check']);
       expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('working');
       expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).agentResponseId).toBeNull();
     });
