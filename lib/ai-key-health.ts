@@ -362,8 +362,9 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent }: { askCha
       // Ones already known to be refused are asked only when nothing else is left
       const untried = others.filter((model) => model !== seen.refused && !isRefusedModel(key.settings, model));
       const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true, ...size }, untried.length > 0 ? untried : others, info.suggestedModel, undefined, models.ok ? models.facts : {});
+      // The check model is marked whichever way it was refused: a lend may not include the one taking its place, and must not fall back to it
+      const dropped = { refused: [asked] };
       // None answering says why; a refused call with a tool in it says less than the check model being gone
-      const dropped = chat.reason === 'rejected' ? { refused: [asked] } : {};
       if (!found.ok) return { ...failed(found.reason === 'request' ? chat : found), ...dropped };
       return { ok: true, checkModel: found.model, facts: (models.ok ? models.facts[found.model] : undefined) ?? {}, ...dropped, ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}) };
     }

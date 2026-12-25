@@ -5,6 +5,7 @@ import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { keyVersionOf } from '@/lib/ai-key-refusals';
 import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, forgetModelTurns, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
+import { servedModel } from '@/lib/ai-key-model-list';
 
 jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
@@ -260,8 +261,8 @@ describe('checkAndRecord: a new check model (#575)', () => {
       db.findUnique.mockResolvedValue(now());
       const result = await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash', downSince: new Date() });
       expect(result).toEqual({ ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED });
-      // Nothing was written: not the check model, not Working, not a checked time
-      expect(db.updateMany).not.toHaveBeenCalled();
+      // Nothing was written: not the check model, not Working, not a checked time. The one call is the hold on the key as it was checked, which found no row
+      expect(db.updateMany.mock.calls.map(([args]) => args.data)).toEqual([{ refusedInARow: { increment: 0 } }]);
       expect(db.update).not.toHaveBeenCalled();
       expect(notice).not.toHaveBeenCalled();
     });
@@ -1107,7 +1108,7 @@ describe('checkKey and checkAndRecord', () => {
       // Gone, but the provider lists another: that one is asked, and becomes the key's check model when it answers (#575)
       chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'DeepSeek no longer has the model deepseek-v4-flash.' });
       chat.mockResolvedValueOnce({ ok: true });
-      expect(await checkKey(withModel(hosted))).toEqual({ ok: true, checkModel: 'something-else', facts: {} });
+      expect(await checkKey(withModel(hosted))).toEqual({ ok: true, checkModel: 'something-else', facts: {}, refused: ['deepseek-v4-flash'] });
       expect(chat).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'something-else' }));
       // Neither answers: the key is Down for its model, as before
       chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'DeepSeek no longer has the model deepseek-v4-flash.' });
@@ -1128,7 +1129,7 @@ describe('checkKey and checkAndRecord', () => {
       probe.mockResolvedValue({ ok: true, models: ['deepseek-chat', 'deepseek-v4-flash'], facts: { 'deepseek-v4-flash': { vision: false } } });
       chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
       chat.mockResolvedValueOnce({ ok: true });
-      expect(await checkKey({ ...withModel(hosted), model: 'deepseek-v3' })).toEqual({ ok: true, checkModel: 'deepseek-v4-flash', facts: { vision: false } });
+      expect(await checkKey({ ...withModel(hosted), model: 'deepseek-v3' })).toEqual({ ok: true, checkModel: 'deepseek-v4-flash', facts: { vision: false }, refused: ['deepseek-v3'] });
     });
 
     it('a gone check model moves to the first listed model that really replies, past one that doesn’t chat', async () => {
@@ -1137,7 +1138,7 @@ describe('checkKey and checkAndRecord', () => {
       chat.mockResolvedValueOnce({ ok: false, reason: 'other', message: 'not a chat model' });
       chat.mockResolvedValueOnce({ ok: false, reason: 'request', message: 'a chat call to nomic-text failed (400).' });
       chat.mockResolvedValueOnce({ ok: true });
-      expect(await checkKey(withModel(hosted))).toEqual({ ok: true, checkModel: 'qwen3-8b', facts: {} });
+      expect(await checkKey(withModel(hosted))).toEqual({ ok: true, checkModel: 'qwen3-8b', facts: {}, refused: ['deepseek-v4-flash'] });
       // Only models that refused a call with a tool in it, as bots send: none becomes the check model, since bots on it
       // couldn't reply either
       chat.mockReset();
@@ -1422,6 +1423,15 @@ describe('health is kept for each model', () => {
   it('a check model refused on its own moves the check to a model that answers, and stays marked', async () => {
     chat.mockResolvedValueOnce(forbidden).mockResolvedValue({ ok: true });
     expect(await checkKey(lent, { askChat: true, sent: 'deepseek-v4-flash' })).toMatchObject({ ok: true, checkModel: 'deepseek-v4-pro', refused: ['deepseek-v4-flash'] });
+  });
+
+  it('a gone check model replaced by another is marked too, so a lend without the new one never falls back to it', async () => {
+    probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-pro', 'deepseek-chat'], facts: {} });
+    chat.mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockResolvedValue({ ok: true });
+    const down = { ...lent, downSince: new Date('2026-12-25T00:00:00.000Z') };
+    expect(await checkKey(down)).toMatchObject({ ok: true, checkModel: 'deepseek-v4-pro', refused: ['deepseek-v4-flash'] });
+    const after = { ...down, model: 'deepseek-v4-pro', settings: { kind: 'deepseek', refusedModels: { 'deepseek-v4-flash': '2026-12-25T00:00:00.000Z' } } };
+    expect(servedModel({ aiModel: null }, after, ['deepseek-v4-flash', 'deepseek-chat'])).toBe('deepseek-chat');
   });
 
   it('when no model answers, the key is Down', async () => {
