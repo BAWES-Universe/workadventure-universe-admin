@@ -33,6 +33,7 @@ const libraryReportWords = {
     told: 'The universe’s admins and the person who added it see this. They don’t see who reported it.', cancel: 'Cancel',
     removedTitle: 'Removed by Universe', universeRemoved: 'Removed by Universe', putBack: 'Put back', moreRemoved: 'More removed copies',
     changeFailed: 'That didn’t work. Try again.',
+    unread: 'Removed. Some of it couldn’t be read, so the same page could be added again.',
   },
   ar: {
     title: 'بلاغات المكتبة', loading: 'جارٍ التحميل', empty: 'لا بلاغات في الانتظار', failed: 'تعذّر تحميل البلاغات.', retry: 'حاول مرة أخرى',
@@ -41,6 +42,7 @@ const libraryReportWords = {
     told: 'يرى هذا مديرو الكون ومن أضاف النسخة. ولا يرون من أبلغ عنها.', cancel: 'إلغاء',
     removedTitle: 'أزالتها Universe', universeRemoved: 'أزالتها Universe', putBack: 'إعادة', moreRemoved: 'المزيد من النسخ المُزالة',
     changeFailed: 'لم ينجح ذلك. حاول مرة أخرى.',
+    unread: 'تمت الإزالة. تعذّرت قراءة جزء منها، لذا يمكن إضافة الصفحة نفسها مرة أخرى.',
   },
 };
 
@@ -57,6 +59,7 @@ function ReportList() {
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
   const [changeFailed, setChangeFailed] = useState(false);
+  const [unread, setUnread] = useState(false);
   // The report whose copy is being removed, and the reason typed for it
   const [removing, setRemoving] = useState<{ number: number; reason: string } | null>(null);
   const latest = useRef(0);
@@ -84,6 +87,7 @@ function ReportList() {
         // What was typed stays when it did not go through
         if (!worked) return;
         setRemoving(null);
+        if (change.method === 'POST' && done?.ok) setUnread(!!(await done.json()).unread);
       }
       const query = before ? '?before=' + before : moreRemoved !== undefined ? '?removed=' + moreRemoved : '';
       const response = await authenticatedFetch(url + query, { cache: 'no-store' });
@@ -116,6 +120,7 @@ function ReportList() {
   function request(input: Input = {}) {
     setPending(true);
     setChangeFailed(false);
+    setUnread(false);
     void run(input);
   }
 
@@ -123,6 +128,7 @@ function ReportList() {
     <section lang={lang} dir={ar ? 'rtl' : 'ltr'} className="grid min-w-0 gap-4" aria-busy={pending}>
       <PageHeader title={words.title} />
       {changeFailed && <p role="alert">{words.changeFailed}</p>}
+      {unread && <p role="alert">{words.unread}</p>}
       {failed ? (
         <div role="alert">
           <p>{words.failed}</p>

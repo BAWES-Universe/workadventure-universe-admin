@@ -665,8 +665,8 @@ export interface CheckInput {
 
 /**
  * What Share may offer for this version before the person confirms: "add" (no team copy of this artifact yet), "update" (their own
- * team copy exists and this version is not it), or "none" with the plain reason. Read-only: it writes nothing, reads no file and
- * makes no pass. It asks the same questions Add and Update ask, in the same order, so a button is never offered that the write
+ * team copy exists and this version is not it), or "none" with the plain reason. Read-only: it writes nothing and makes no pass, and
+ * reads the page only in a Library Universe has removed something from. It asks the same questions Add and Update ask, in the same order, so a button is never offered that the write
  * would then refuse for a reason known now (a write can still lose a race, and says so). For "update" it names the team copy, so
  * the person can preview that exact change before confirming. Nothing about another person: no address, no name.
  */
@@ -696,8 +696,14 @@ export async function checkTeamCopy(input: CheckInput, ctx: Context = defaultCon
   const source = await prisma.artifact.findUnique({ where: { id: input.artifactId } });
   if (!source || hasExpired(source, now) || source.ownerId !== who.id) throw new ArtifactError('not_found', 404, 'No such artifact.');
   const number = input.version ?? source.latestVersion;
-  const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number } }, select: { number: true } });
+  const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number } }, select: { number: true, fileKey: true } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
+  // The page is read only in a Library Universe has removed something from
+  const refuseRemoved = async () => {
+    if (await prisma.libraryPlatformRemoval.findFirst({ where: { universeId: input.universeId, putBackAt: null }, select: { number: true } })) {
+      await requireNotRemoved(input.universeId, await ctx.files.get(row.fileKey));
+    }
+  };
 
   // The team copy, once it is known and may be named (never a withdrawn one)
   let named: { itemId?: string; teamVersion?: number } = {};
@@ -710,6 +716,7 @@ export async function checkTeamCopy(input: CheckInput, ctx: Context = defaultCon
         throw new ArtifactError('no_authority', 403, 'Only something you made yourself can be given to a team for good. This one is a copy of someone else’s work.');
       }
       await requireAskedByThem(source, number, who.id);
+      await refuseRemoved();
       // Counted only up to the limit: a Library near it is not read whole on every answer (Add's own locked write is the final word)
       if ((await prisma.libraryItem.count({ where: { universeId: input.universeId }, take: MAX_LIBRARY_ITEMS })) >= MAX_LIBRARY_ITEMS) {
         throw new ArtifactError('library_full', 409, `A Library keeps up to ${MAX_LIBRARY_ITEMS.toLocaleString('en-US')} items. Delete some to add more.`);
@@ -725,6 +732,7 @@ export async function checkTeamCopy(input: CheckInput, ctx: Context = defaultCon
     const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } }, select: { sourceVersion: true } });
     if (current?.sourceVersion === number) throw new ArtifactError('already_current', 409, 'The team copy is already this version.');
     // A settings read that fails is an error, not "no limit": the write would then refuse what this offered
+    await refuseRemoved();
     checkVersionRoom(item.latestVersion, (await getServerLimitsOrThrow()).artifacts.versions);
     return { action: 'update', version: number, ...named, you };
   } catch (error) {

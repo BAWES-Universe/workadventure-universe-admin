@@ -56,10 +56,12 @@ export function PATCH(request: NextRequest) {
     (await closePlatformReport(body.number, adminId)) ? reply({ closed: true }) : reply({ error: 'not_found' }, 404));
 }
 
-/** POST { itemId, reason }: removes a copy and tells the people concerned. 404 when it is gone or already removed. */
+/** POST { itemId, reason }: removes a copy and tells the people concerned; `unread` counts pages that could be added again. 404 when it is gone or already removed. */
 export function POST(request: NextRequest) {
-  return change(request, remove, async (body, adminId) =>
-    (await removeForUniverse(body.itemId, adminId, body.reason)) ? reply({ removed: true }) : reply({ error: 'not_found' }, 404));
+  return change(request, remove, async (body, adminId) => {
+    const done = await removeForUniverse(body.itemId, adminId, body.reason);
+    return done ? reply({ removed: true, ...done }) : reply({ error: 'not_found' }, 404);
+  });
 }
 
 /** DELETE { itemId }: puts back a copy Universe removed. 404 when there is no such removal. */

@@ -2661,8 +2661,8 @@ run('the team Library (real database)', () => {
       const notices = () => prisma.userNotice.findMany({ where: { kind: 'library-removed', dedupeKey: { startsWith: `library-removed:${copy.id}:` } } });
       const seen = async (who: string) => (await listTeamLibrary({ universeId: id, person: personOf(who), includeWithdrawn: true }, ctx())).items.find((row) => row.id === copy.id);
 
-      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here')).toBe(true);
-      expect(await removeForUniverse(copy.id, people.root.id, 'Again')).toBe(false);
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
+      expect(await removeForUniverse(copy.id, people.root.id, 'Again', ctx())).toBeNull();
       // The owner and the person who added it, not the reporter and not an Editor
       const told = await notices();
       expect(told.map((row) => row.userId).sort()).toEqual([people.owner.id, people.maker.id].sort());
@@ -2689,7 +2689,7 @@ run('the team Library (real database)', () => {
       const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
       await join('screens', 'admin', 'admin');
       await withdrawTeamCopy(copy.id, personOf('owner'), ctx());
-      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here')).toBe(true);
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
       // Admins are told too
       expect((await prisma.userNotice.findMany({ where: { dedupeKey: { startsWith: `library-removed:${copy.id}:` } } })).map((row) => row.userId)).toContain(people.admin.id);
       expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
@@ -2706,14 +2706,26 @@ run('the team Library (real database)', () => {
       await fakeFiles.put((await prisma.artifactVersion.findFirstOrThrow({ where: { artifactId: again.id } })).fileKey, page, 'text/html');
       const add = () => addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx());
 
-      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toBe(true);
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
       expect(await refused(add())).toBe('removed_by_universe');
+      // Share is told before the confirm, not after it
+      expect(await checkTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx())).toMatchObject({ action: 'none', reason: 'removed_by_universe' });
       const record = () => prisma.libraryPlatformRemoval.findFirstOrThrow({ where: { itemId: copy.id } });
       expect(await record()).toMatchObject({ universeId: id, title: copy.title, reason: 'Not allowed here', removedById: people.root.id, putBackAt: null });
 
       expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
       expect(await record()).toMatchObject({ reason: 'Not allowed here', putBackById: people.root.id, putBackAt: expect.any(Date) });
+      expect((await checkTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx())).action).toBe('add');
       expect(await refused(add())).toBe('allowed');
+    });
+
+    test('a page the bucket cannot give is counted, and the removal goes ahead', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      const files = { get: async () => { throw new Error('bucket down'); } };
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', { files })).toEqual({ unread: 1 });
+      expect(Sentry.captureException).toHaveBeenCalled();
+      await putBackForUniverse(copy.id, people.root.id);
     });
 
     test('the database keeps a removed copy withdrawn, whoever writes, and a banned admin is not told of it', async () => {
@@ -2721,7 +2733,7 @@ run('the team Library (real database)', () => {
       const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
       const ban = await prisma.ban.create({ data: { userId: people.admin.id, universeId: id, isActive: true } });
       try {
-        expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toBe(true);
+        expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
         const told = (await prisma.userNotice.findMany({ where: { dedupeKey: { startsWith: `library-removed:${copy.id}:` } } })).map((row) => row.userId);
         expect(told.sort()).toEqual([people.owner.id, people.maker.id].sort());
         // What an Orbit from before the removal would write to put it back

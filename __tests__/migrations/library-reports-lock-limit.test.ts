@@ -8,13 +8,14 @@ const NEW_TABLES = [
 ];
 const REMOVALS = '20261225120000_library_platform_removals';
 const RECORD = '20261225150000_library_removal_record';
+const REPAIR = '20261225170000_library_removed_stays_withdrawn_repair';
 
 function read(name: string) {
   const sql = readFileSync(join(process.cwd(), 'prisma/migrations', name, 'migration.sql'), 'utf8');
   return { sql, statements: sql.replace(/^\s*--.*$/gm, '').split(';').map((statement) => statement.trim()).filter(Boolean) };
 }
 
-describe.each([...NEW_TABLES.map((one) => one.name), REMOVALS, RECORD])('%s', (name) => {
+describe.each([...NEW_TABLES.map((one) => one.name), REMOVALS, RECORD, REPAIR])('%s', (name) => {
   const { sql, statements } = read(name);
   it('sets the 5 s lock limit first, clears it last and never changes it between', () => {
     expect(statements[0]).toBe("SET lock_timeout = '5s'");
@@ -50,4 +51,11 @@ it('the removal record migration (255) adds its table and one rule on library_it
   expect(statements.filter((statement) => /^ALTER TABLE/i.test(statement))).toEqual([
     'ALTER TABLE "library_items" ADD CONSTRAINT "library_items_removed_stays_withdrawn" CHECK ("platform_removed_at" IS NULL OR "withdrawn_at" IS NOT NULL) NOT VALID',
   ]);
+});
+
+it('the repair (256) writes only to copies marked removed and not withdrawn', () => {
+  const [, repair, ...rest] = read(REPAIR).statements;
+  expect(rest).toEqual(['RESET lock_timeout']);
+  expect(repair.startsWith('UPDATE "library_items"')).toBe(true);
+  expect(repair.endsWith('WHERE "platform_removed_at" IS NOT NULL AND "withdrawn_at" IS NULL')).toBe(true);
 });

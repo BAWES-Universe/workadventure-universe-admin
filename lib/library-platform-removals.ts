@@ -15,31 +15,34 @@ export const REASON_MAX = 500;
 export const REMOVED_PAGE = 50;
 const NOTICE = 'library-removed';
 
-/** The fingerprints of a copy's pages. A page the bucket cannot give is left out and reported: the removal goes ahead. */
-async function pagesOf(itemId: string, files: { get(key: string): Promise<string> }): Promise<string[]> {
+/** The fingerprints of a copy's pages. A page the bucket cannot give is counted and reported: the removal goes ahead. */
+async function pagesOf(itemId: string, files: { get(key: string): Promise<string> }): Promise<{ hashes: string[]; unread: number }> {
   const versions = await prisma.libraryItemVersion.findMany({ where: { itemId }, select: { fileKey: true } });
   const hashes: string[] = [];
+  let unread = 0;
   for (const version of versions) {
     try {
       hashes.push(pageHash(await files.get(version.fileKey)));
     } catch (error) {
+      unread++;
       Sentry.captureException(error);
     }
   }
-  return [...new Set(hashes)];
+  return { hashes: [...new Set(hashes)], unread };
 }
 
+/** Null when the copy is gone or already removed. `unread`: pages with no fingerprint, which could be added again. */
 export async function removeForUniverse(
   itemId: string,
   adminId: string,
   reason: string,
   { files = artifactFiles, now = new Date() }: { files?: { get(key: string): Promise<string> }; now?: Date } = {},
-): Promise<boolean> {
-  const contentHashes = await pagesOf(itemId, files);
+): Promise<{ unread: number } | null> {
+  const { hashes: contentHashes, unread } = await pagesOf(itemId, files);
   return prisma.$transaction(async (tx) => {
     // Locked first: the mark and the withdrawal are written together, as the database asks
     const [copy] = await tx.$queryRaw<{ withdrawn: boolean }[]>`SELECT (withdrawn_at IS NOT NULL) AS withdrawn FROM library_items WHERE id = ${itemId} AND platform_removed_at IS NULL FOR UPDATE`;
-    if (!copy) return false;
+    if (!copy) return null;
     await tx.libraryItem.update({
       where: { id: itemId },
       data: {
@@ -90,7 +93,7 @@ export async function removeForUniverse(
       })),
       skipDuplicates: true,
     });
-    return true;
+    return { unread };
   });
 }
 

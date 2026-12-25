@@ -48,7 +48,7 @@ describe('Library reports', () => {
     mockFetch
       .mockResolvedValueOnce(ok({ reports: [there], next: null, removed: [], removedNext: null }))
       .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({}) })
-      .mockResolvedValueOnce(ok({ removed: true }))
+      .mockResolvedValueOnce(ok({ removed: true, unread: 1 }))
       .mockResolvedValueOnce(ok({ reports: [], next: null, removed: [removed], removedNext: null }))
       .mockResolvedValueOnce(ok({ putBack: true }))
       .mockResolvedValueOnce(ok({ reports: [], next: null, removed: [], removedNext: null }));
@@ -64,8 +64,8 @@ describe('Library reports', () => {
     await waitFor(() => expect(confirm().disabled).toBe(false));
     fireEvent.click(confirm());
     await screen.findByText('Removed by Universe');
+    expect(screen.getByRole('alert').textContent).toContain('could be added again');
     expect(mockFetch).toHaveBeenNthCalledWith(3, url, { method: 'POST', body: JSON.stringify({ itemId: 'item-1', reason: 'Not allowed here' }) });
-    expect(screen.queryByRole('alert')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Put back' }));
     await waitFor(() => expect(screen.queryByText('Removed by Universe')).toBeNull());
     expect(mockFetch).toHaveBeenNthCalledWith(5, url, { method: 'DELETE', body: JSON.stringify({ itemId: 'item-1' }) });
