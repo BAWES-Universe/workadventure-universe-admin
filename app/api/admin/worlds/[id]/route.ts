@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
+import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
@@ -206,6 +208,9 @@ export async function PATCH(
     
     // Check if slug is being changed and already exists
     if (data.slug && data.slug !== existing.slug) {
+      if (!validWamSegment(data.slug)) {
+        return NextResponse.json({ error: 'Invalid address.' }, { status: 400 });
+      }
       const slugExists = await prisma.world.findUnique({
         where: {
           universeId_slug: {
@@ -223,7 +228,7 @@ export async function PATCH(
       }
     }
     
-    const updateData: any = {};
+    const updateData: Prisma.WorldUpdateInput = {};
     if (data.slug !== undefined) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;

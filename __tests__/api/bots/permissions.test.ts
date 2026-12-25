@@ -70,7 +70,7 @@ describe('who may reach the rules', () => {
     manages.mockResolvedValue(false);
     for (const response of [await call(GET, 'GET'), await call(PUT, 'PUT', { privateBot: true }), await call(PUT_RULE, 'PUT', { roleId: 'r' }, { path: '/rules' }), await call(DELETE_RULE, 'DELETE', undefined, { path: '/rules?roleId=r' })]) {
       expect(response.status).toBe(404);
-      expect(await response.json()).toEqual({ error: 'Bot not found' });
+      expect(await response.json()).toEqual({ error: 'Brick not found' });
     }
     expect(mocked.saveBotSettings).not.toHaveBeenCalled();
     expect(mocked.saveBotRule).not.toHaveBeenCalled();
