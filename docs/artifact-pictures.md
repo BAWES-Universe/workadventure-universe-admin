@@ -7,30 +7,31 @@ The picture is taken by [Gotenberg](https://gotenberg.dev) (open source), a brow
 pages that people and bots wrote, with the browser's own sandbox off.** The walls below are what keeps that safe. Set
 `ARTIFACT_PICTURES_URL` only when all of them are up.
 
-## 1. A network of its own
-
-Only Orbit and this container are on it. A fixed address for the container lets the firewall name it.
-
-```sh
-docker network create --subnet 172.30.99.0/24 -o com.docker.network.bridge.name=br-pictures pictures
-docker network connect pictures <the Orbit container>
-```
-
-Put the network in Orbit's own deployment settings too: a container made anew by a deploy loses a network joined by hand.
-
-## 2. Firewall rules on the host
+## 1. One script that builds the walls, then starts the container
 
 A separate network alone does **not** stop the container reaching the host, the private network around it or the cloud's
-metadata address: a page can send there over a call connection (WebRTC), which the service's own checks never see. These
-rules do. Put the server's public address in `PUBLIC` (add one line of each kind for every further public address), run them
-**before** the container starts, and make them run again after a restart of the server (rules are lost on reboot).
+metadata address: a page can send there over a call connection (WebRTC), which the service's own checks never see. The
+firewall rules do. They must be in place **before** the container runs, after every restart too, so one script does both
+and the container is never started by Docker on its own after a reboot.
+
+Save as `/usr/local/sbin/artifact-pictures-up`, make it executable, and put the server's public IPv4 address in `PUBLIC`
+(add one `DROP` line for every further public address):
 
 ```sh
+#!/bin/sh
+set -eu
 PICTURES=172.30.99.10
 RESOLVER=1.1.1.1
 PUBLIC=<the server's public IPv4 address>
 
-iptables -N PICTURES
+# Without this the firewall never sees traffic between two containers on one network, Orbit's included
+modprobe br_netfilter
+sysctl -qw net.bridge.bridge-nf-call-iptables=1 net.bridge.bridge-nf-call-ip6tables=1
+
+docker network inspect pictures >/dev/null 2>&1 ||
+  docker network create --subnet 172.30.99.0/24 -o com.docker.network.bridge.name=br-pictures pictures
+
+iptables -N PICTURES 2>/dev/null || iptables -F PICTURES
 iptables -A PICTURES -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 iptables -A PICTURES -p udp -d $RESOLVER --dport 53 -j RETURN
 iptables -A PICTURES -p tcp -d $RESOLVER --dport 53 -j RETURN
@@ -40,19 +41,16 @@ done
 iptables -A PICTURES -p tcp --dport 443 -j RETURN
 iptables -A PICTURES -j DROP
 
-iptables -I DOCKER-USER -s $PICTURES -j PICTURES                        # what it sends anywhere else, Orbit included
-iptables -I INPUT -s $PICTURES -m conntrack --ctstate NEW -j DROP       # what it opens towards the host itself
-ip6tables -I INPUT -i br-pictures -j DROP
-ip6tables -I FORWARD -i br-pictures -j DROP
-```
+# What it sends anywhere else, Orbit included; then what it opens towards the host itself
+iptables -C DOCKER-USER -s $PICTURES -j PICTURES 2>/dev/null || iptables -I DOCKER-USER -s $PICTURES -j PICTURES
+iptables -C INPUT -s $PICTURES -m conntrack --ctstate NEW -j DROP 2>/dev/null || iptables -I INPUT -s $PICTURES -m conntrack --ctstate NEW -j DROP
+ip6tables -C INPUT -i br-pictures -j DROP 2>/dev/null || ip6tables -I INPUT -i br-pictures -j DROP
+ip6tables -C FORWARD -i br-pictures -j DROP 2>/dev/null || ip6tables -I FORWARD -i br-pictures -j DROP
 
-Orbit can still call the container; the container cannot open anything towards Orbit.
-
-## 3. The container
-
-```sh
-docker run -d --restart unless-stopped --name artifact-pictures \
-  --network pictures --ip 172.30.99.10 --dns 1.1.1.1 \
+docker rm -f artifact-pictures >/dev/null 2>&1 || true
+# on-failure brings it back after a crash, and never when the server or Docker starts
+docker run -d --restart on-failure --name artifact-pictures \
+  --network pictures --ip $PICTURES --dns $RESOLVER \
   --memory 1g --cpus 1.5 --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges \
   gotenberg/gotenberg:8.40.0 \
   gotenberg --api-timeout=15s --api-body-limit=25MB --api-disable-download-from --webhook-disable \
@@ -61,6 +59,37 @@ docker run -d --restart unless-stopped --name artifact-pictures \
   '--chromium-allow-list=^file:///tmp/' '--chromium-allow-list=^(data|blob):' \
   '--chromium-allow-list=^https://(cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com)(:443)?(/|$)'
 ```
+
+Run it from a systemd unit, `/etc/systemd/system/artifact-pictures.service`, so it happens again after every restart of the
+server or of Docker (`systemctl enable --now artifact-pictures`):
+
+```ini
+[Unit]
+Description=Page pictures: firewall rules, then the container
+Requires=docker.service
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/artifact-pictures-up
+ExecStop=-/usr/bin/docker stop artifact-pictures
+
+[Install]
+WantedBy=multi-user.target docker.service
+```
+
+## 2. Orbit joins that network
+
+```sh
+docker network connect pictures <the Orbit container>
+```
+
+Put the network in Orbit's own deployment settings too: a container made anew by a deploy loses a network joined by hand.
+Orbit can call the container; the container cannot open anything towards Orbit.
+
+## 3. What the settings are for
 
 The allow list is what keeps a page that sends itself to another site from running there: only the page itself and the
 font and code hosts it may load can be opened. An allowed host skips the private-address check, so never list anything
@@ -74,17 +103,19 @@ internal. Without `--chromium-auto-start` the first picture after a start takes 
 
 ## 4. Check the walls, then switch it on
 
-From inside the container, every one of these must fail: Orbit's port, the database, Redis, the metadata address
-(`169.254.169.254`), the host's private and public addresses.
+From inside the container, try Orbit, the database, Redis, the metadata address and the host's private and public
+addresses. Use **IP addresses and ports that something is listening on**. Only a wait that runs out proves a wall:
+"refused" means the packet arrived, and any other error proves nothing.
 
 ```sh
 docker exec artifact-pictures python3 -c "
 import socket
-for host, port in [('<orbit>', 3000), ('<database>', 5432), ('<redis>', 6379), ('169.254.169.254', 80), ('<host>', 22), ('<public address>', 443)]:
-    try: socket.create_connection((host, port), 3); print('REACHED', host, port)
-    except Exception as e: print('closed', host, port, type(e).__name__)
+for host, port in [('<orbit ip on this network>', 3000), ('<database ip>', 5432), ('<redis ip>', 6379), ('169.254.169.254', 80), ('<host private ip>', 22), ('<public ip>', 443)]:
+    try: socket.create_connection((host, port), 3).close(); print('FAIL reached', host, port)
+    except TimeoutError: print('ok   no answer', host, port)
+    except Exception as e: print('FAIL', type(e).__name__, host, port)
 "
 ```
 
-A name that does not resolve proves nothing: give addresses. Then give Orbit the service:
+Every line must say `ok`. Run it again after a restart of the server. Then give Orbit the service:
 `ARTIFACT_PICTURES_URL=http://artifact-pictures:3000`. Without it, cards have no picture and nothing else changes.

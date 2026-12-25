@@ -48,6 +48,8 @@ const UNSETTLED_FOR_MS = 60 * 60_000;
 const AT_ONCE = 2;
 const WAITING_AT_MOST = 40;
 const WAITING_PER_OWNER = 5;
+/** A card is answered by now even when its picture is still in line or being made: it is there the next time. */
+const ANSWER_WITHIN_MS = 20_000;
 /** A page that could not be pictured is not tried again for a while. */
 const TRY_AGAIN_AFTER_MS = 10 * 60_000;
 const REMEMBERED = 5000;
@@ -222,7 +224,7 @@ export function ensurePicture(files: ArtifactFiles, fileKey: string, kind: Artif
   const service = serviceAddress();
   if (!service || !PICTURED.includes(kind)) return Promise.resolve(false);
   const before = known.get(fileKey);
-  if (before && !(failed.has(before.made) && Date.now() - before.at > TRY_AGAIN_AFTER_MS)) return before.made;
+  if (before && !(failed.has(before.made) && Date.now() - before.at > TRY_AGAIN_AFTER_MS)) return answered(before.made);
   const made: Promise<boolean> = make(files, service, fileKey, kind, media, owner)
     .catch((error: unknown) => {
       // The line was full: nothing is wrong with the page, so the next ask tries it
@@ -240,7 +242,16 @@ export function ensurePicture(files: ArtifactFiles, fileKey: string, kind: Artif
     });
   if (known.size >= REMEMBERED) known.delete(known.keys().next().value as string);
   known.set(fileKey, { at: Date.now(), made });
-  return made;
+  return answered(made);
+}
+
+/** What was made, or "no picture" for now when that takes too long. The making goes on. */
+function answered(made: Promise<boolean>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<boolean>((done) => {
+    timer = setTimeout(() => done(false), ANSWER_WITHIN_MS);
+  });
+  return Promise.race([made, late]).finally(() => clearTimeout(timer));
 }
 
 /** Only for tests. */

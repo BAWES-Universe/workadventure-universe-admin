@@ -204,6 +204,24 @@ describe('the picture of a page', () => {
     expect(await again).toBe(true);
   });
 
+  it('answers a card that has waited long enough, and still makes its picture', async () => {
+    let finish: () => void = () => undefined;
+    service.mockImplementation(() => new Promise<Response>((done) => (finish = () => done(new Response(Uint8Array.from([9]))))));
+    const fileKey = 'artifacts/slow/v1-aaaa.html';
+    db.files.set(fileKey, '<p>x</p>');
+    db.versions.push({ fileKey } as (typeof db.versions)[number]);
+
+    jest.useFakeTimers();
+    const first = ensurePicture(fakeFiles, fileKey, 'page', [], 'me');
+    await jest.advanceTimersByTimeAsync(20_000);
+    expect(await first).toBe(false);
+    jest.useRealTimers();
+
+    finish();
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
+    expect(service).toHaveBeenCalledTimes(1);
+  });
+
   it('does not keep a picture it cannot account for', async () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const listed = jest.spyOn(fakePrisma.libraryPendingFile, 'createMany');
