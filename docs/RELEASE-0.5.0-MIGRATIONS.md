@@ -417,6 +417,7 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261223160000_page_sales`
 253. `20261223170000_page_items`
 254. `20261227090000_page_sales_numbers`
+255. `20261227090100_page_sales_refunded_minor`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
