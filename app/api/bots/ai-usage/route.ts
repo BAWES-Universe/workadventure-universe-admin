@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
@@ -14,9 +14,11 @@ import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
  * Track AI usage (tokens, API calls, costs)
  * 
  * Auth: Service token only
- * Fire-and-forget (non-blocking)
+ * Fire-and-forget (non-blocking), except a website reply's report that carries the bot server's own id: that one is
+ * answered once its row is written, so the bot server can send it again until it is, and one id is one row.
  */
 export async function POST(request: NextRequest) {
+  let acknowledged = false;
   try {
     // Require service token
     requireServiceToken(request);
@@ -40,6 +42,9 @@ export async function POST(request: NextRequest) {
       eventId: clientEventId = null,
       runId: sentRunId = null,
     } = body;
+
+    const ownId = typeof clientEventId === 'string' && clientEventId ? clientEventId.slice(0, 200) : null;
+    acknowledged = readUsageChannel(channel) === 'website' && ownId !== null;
 
     // A bot on Universe AI is paid for by the provider that is the Default, so that is the row the usage belongs to
     let providerId = sentProviderId;
@@ -79,9 +84,10 @@ export async function POST(request: NextRequest) {
     // A bot server also marks it a greeting, so an Orbit from before this still keeps it out of every reply count; this one stores what it is
     const image = imageRead === true;
 
-    // This report's own id, made here and never taken from the request: every write of this report carries it, so a write that meets the row an
-    // earlier write of the same report left (its commit went through and only the answer was lost) is told so by the database, exactly
-    const reportKey = randomUUID();
+    // This report's own id: every write of this report carries it, so a write that meets the row an earlier write of the same report left (its
+    // commit went through and only the answer was lost) is told so by the database, exactly. A website report sent again is the same report, so
+    // its id is made from the Brick and the bot server's own id for it; every other report's is made here and never taken from the request
+    const reportKey = acknowledged ? createHash('sha256').update(`${botId}:${ownId}`).digest('hex').slice(0, 36) : randomUUID();
     const writeOnce = async (row: Parameters<typeof prisma.botsAiUsage.create>[0]['data']) => {
       try {
         return await prisma.botsAiUsage.create({ data: row });
@@ -95,7 +101,7 @@ export async function POST(request: NextRequest) {
 
     // Fire-and-forget: Don't await, just start the operation
     // This ensures bot operation isn't blocked if tracking fails
-    (async () => {
+    const written = (async () => {
       // A model call a goal or task made is the usage of the Brick's owner whoever the bot server names (it may name nobody), so it is
       // always counted in their window and against the share goals and tasks may use. Looked up here, with the write, so a failed lookup is
       // handled like any other failure of this report and never stops it: the row is still written, as the bot server named the person
@@ -153,14 +159,16 @@ export async function POST(request: NextRequest) {
         }
       }
       return writeOnce(data);
-    })()
+    })();
+
+    written
       // The meter's books (game #1998) copy the call from the row that was just counted. They never hold up or fail the report
       .then(async (row) =>
         recordModelCall({
           usageRowId: row.id,
           botId,
           // The bot server's own id for the call, when it sends one, so a report it sends twice is one event in the books
-          clientEventId: typeof clientEventId === 'string' && clientEventId ? clientEventId.slice(0, 200) : null,
+          clientEventId: ownId,
           providerId,
           sentProviderId,
           keyOwnerId: row.keyOwnerId,
@@ -187,6 +195,8 @@ export async function POST(request: NextRequest) {
         console.error('Error tracking AI usage:', err);
       });
 
+    if (acknowledged) await written;
+
     // Return immediately (fire-and-forget)
     return NextResponse.json({
       status: 'tracked',
@@ -197,6 +207,12 @@ export async function POST(request: NextRequest) {
         { error: 'Unauthorized' },
         { status: 401 }
       );
+    }
+
+    // The one report that is waited on was not written: the bot server keeps it and sends it again
+    if (acknowledged) {
+      console.error('Error tracking AI usage:', error);
+      return NextResponse.json({ error: 'Not recorded' }, { status: 500 });
     }
 
     // For other errors, still return success (fire-and-forget)

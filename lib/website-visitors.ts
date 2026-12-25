@@ -44,6 +44,8 @@ const TEAM_CHAT_BYTES = 20_000;
 
 const HOUR = 3_600_000;
 const SEND_LEASE_MS = 60_000;
+/** Longer than a reply can take to be written and closed. */
+const LOST_REPLY_MS = 15 * 60_000;
 /** How old an upload that never finished is when the sweep gives its space back. Far longer than any one upload takes. */
 const UNFINISHED_UPLOAD_MS = HOUR;
 
@@ -481,6 +483,8 @@ export type TurnClaim =
       credentials: Credentials;
       /** Who the usage report names: the owner, whose allowance or key pays. */
       usageUserId: string;
+      /** This attempt at the try: what closes it says which one it was. */
+      attempt: string;
     }
   | { allowed: false; limit: WebsiteLimit }
   /** This very try was answered already: the kept answer, at no cost. */
@@ -501,6 +505,7 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
   const ipHash = hashIp(input.ip);
   const payer = credentials.source === 'own-key' ? 'own-key' : 'universe-ai';
 
+  let attempt = '';
   const claim = await prisma.$transaction(async (tx) => {
     // Always the same order (the website, then the owner's window), so two claims never wait on each other in a circle
     await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:bot:${website.botId}`}))`);
@@ -509,6 +514,8 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
     if (await tx.websiteReply.findFirst({ where: { turnId: input.turnId, visitorId: { not: visitor.id } }, select: { id: true } })) {
       throw new WebsiteError('That try belongs to another chat.', 409);
     }
+    // A try left open far longer than a reply can take was lost with the server that was writing it: it is closed, so it can be asked again
+    await tx.websiteReply.updateMany({ where: { turnId: input.turnId, finishedAt: null, createdAt: { lte: new Date(now.getTime() - LOST_REPLY_MS) } }, data: { failed: true, finishedAt: now } });
     // Answered, or being written now. A try that failed may be asked again, and counts again
     if (await tx.websiteReply.findFirst({ where: { turnId: input.turnId, failed: false }, select: { id: true } })) {
       const kept = await tx.websiteMessage.findFirst({ where: { visitorId: visitor.id, turnId: input.turnId, sender: 'brick' } });
@@ -528,7 +535,7 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
       return { allowed: false, limit: held[0] } as const;
     }
 
-    await tx.websiteReply.create({ data: { turnId: input.turnId, botId: website.botId, visitorId: visitor.id, ipHash, ownerId, payer, createdAt: now } });
+    ({ id: attempt } = await tx.websiteReply.create({ data: { turnId: input.turnId, botId: website.botId, visitorId: visitor.id, ipHash, ownerId, payer, createdAt: now }, select: { id: true } }));
     // The chat keeps what the AI is given: a try asked again with other words or files replaces what was kept for it
     const said = await tx.websiteMessage.findFirst({ where: { visitorId: visitor.id, turnId: input.turnId, sender: 'visitor' }, select: { id: true } });
     const words = { text: message, files: attached.length ? attached.map((file) => ({ id: file.id, name: file.name })) : Prisma.DbNull };
@@ -547,6 +554,7 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
   return {
     allowed: true,
     turnId: input.turnId,
+    attempt,
     botId: website.botId,
     system: websiteSteering({ ...website, name: website.bot.name, company: companyOf(website) }, credentials.limits.roomChars, credentials.limits.readChars),
     history: earlier.reverse().map((one) => ({ from: one.sender, text: one.text.slice(0, credentials.limits.readChars) })),
@@ -558,7 +566,7 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
 }
 
 /** `called`: whether the AI provider was called for this try. */
-export const finishSchema = z.object({ failed: z.boolean().default(false), text: z.string().max(200_000).default(''), called: z.boolean().default(true) }).strict();
+export const finishSchema = z.object({ failed: z.boolean().default(false), text: z.string().max(200_000).default(''), called: z.boolean().default(true), attempt: z.string().max(64).optional() }).strict();
 
 /** A try that failed before any call was made costs nothing and stops counting. */
 async function giveBack(reply: WebsiteReply, now: Date) {
@@ -581,8 +589,9 @@ async function giveBack(reply: WebsiteReply, now: Date) {
 }
 
 export async function finishTurn(turnId: string, input: z.input<typeof finishSchema>, now: Date = new Date()) {
-  const { failed: said, text, called } = finishSchema.parse(input);
-  const reply = await prisma.websiteReply.findFirst({ where: { turnId, finishedAt: null } });
+  const { failed: said, text, called, attempt } = finishSchema.parse(input);
+  // A late close of an earlier attempt finds nothing of its own and changes nothing
+  const reply = await prisma.websiteReply.findFirst({ where: { turnId, finishedAt: null, ...(attempt ? { id: attempt } : {}) } });
   if (!reply) {
     if (!(await prisma.websiteReply.findFirst({ where: { turnId }, select: { id: true } }))) throw new WebsiteError('Reply not found', 404);
     return { turnId };

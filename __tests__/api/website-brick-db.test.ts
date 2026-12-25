@@ -280,6 +280,34 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect(claims.find((claim) => !claim.allowed)).toMatchObject({ limit: { kind: 'total' } });
   });
 
+  it('closes only the attempt it names, and lets a try left open be asked again', async () => {
+    await saveWebsite(brickId, sara.id, { perVisitorReplies: 10, perVisitorSeconds: 60 });
+    const token = await visitor('203.0.113.40');
+    const same = turn(token, '203.0.113.40');
+    const first = await claimTurn(same);
+    if (!first.allowed) throw new Error('not allowed');
+    await finishTurn(same.turnId, { failed: true, text: '', called: true, attempt: first.attempt });
+    const second = await claimTurn(same);
+    if (!second.allowed) throw new Error('not allowed');
+    // The first attempt's close, heard again
+    await finishTurn(same.turnId, { failed: true, text: '', called: true, attempt: first.attempt });
+    expect(await claimTurn(same)).toMatchObject({ allowed: false, busy: true });
+
+    // Nothing ever closed the second one: the server writing it went away
+    expect(await claimTurn(same, new Date(Date.now() + 16 * 60_000))).toMatchObject({ allowed: true });
+  });
+
+  it('keeps one row for a usage report sent twice, and says when it is written', async () => {
+    const send = () =>
+      reportUsage(
+        request('POST', '/api/bots/ai-usage', { botId: brickId, userId: sara.uuid, isGuest: false, channel: 'website', providerId: serverProviderId, tokensUsed: 7, eventId: `web:${tag}-once` }, { Authorization: `Bearer ${SERVICE_TOKEN}` }),
+      );
+    const before = await prisma.botsAiUsage.count({ where: { botId: brickId } });
+    expect((await send()).status).toBe(200);
+    expect((await send()).status).toBe(200);
+    expect(await prisma.botsAiUsage.count({ where: { botId: brickId } })).toBe(before + 1);
+  });
+
   it('counts visitors’ replies in the owner’s allowance, and stops when it is used up', async () => {
     const token = await visitor('203.0.113.6');
     const claim = await answer(token, '203.0.113.6');
