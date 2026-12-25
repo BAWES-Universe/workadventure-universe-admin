@@ -290,7 +290,7 @@ describe('saving a rule', () => {
   it('refuses Yes on Manage this bot for Everyone, but not a No or the other actions (CodeRabbit finding on #458)', async () => {
     await expect(saveBotRule(place, { roleId: 'r-everyone', manage: 'yes' })).rejects.toMatchObject({
       status: 400,
-      message: expect.stringContaining('Everyone cannot be given "Manage this bot"'),
+      message: expect.stringContaining('Everyone cannot be given "Manage this Brick"'),
     });
     expect(state.rows).toHaveLength(0);
     await expect(saveBotRule(place, { roleId: 'r-everyone', manage: 'no' })).resolves.toMatchObject({ manage: 'no' });
@@ -370,7 +370,7 @@ describe('saving a rule', () => {
     for (const body of [{ chat: 'no' }, { dm: 'no' }, { summon: 'yes' }, { change: 'no' }, { deleteOrSend: 'no' }, { chat: 'default', dm: 'no', manage: 'yes' }] as const) {
       await expect(saveBotRule(place, { userId: 'u-maker', ...body })).rejects.toMatchObject({
         status: 400,
-        message: expect.stringContaining('Only "Manage this bot"'),
+        message: expect.stringContaining('Only "Manage this Brick"'),
       });
     }
     expect(state.rows).toHaveLength(0);

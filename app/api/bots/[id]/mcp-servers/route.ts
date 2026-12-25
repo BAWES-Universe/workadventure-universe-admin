@@ -63,7 +63,7 @@ export async function GET(
     });
 
     if (!bot) {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
 
     // Gate: admin token skips ownership check (trusted internal call)
@@ -75,7 +75,7 @@ export async function GET(
 
       if (!(await canManageBotMcpServers(userId!, actorUser?.email ?? null, bot))) {
         // The same answer as for a bot that does not exist, so a stranger learns nothing about it
-        return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+        return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
       }
     }
 
@@ -237,7 +237,7 @@ export async function POST(
     });
 
     if (!bot) {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
 
     // Gate: admin token skips ownership check (trusted internal call)

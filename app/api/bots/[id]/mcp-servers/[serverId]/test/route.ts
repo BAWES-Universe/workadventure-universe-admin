@@ -187,7 +187,7 @@ export async function POST(
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
     if (error instanceof Error && error.message === 'NotFound') {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
     console.error('Error testing MCP server connection:', error);
     return NextResponse.json(
