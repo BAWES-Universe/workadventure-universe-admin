@@ -7,7 +7,7 @@ import { gitHubToken, GITHUB_SOURCE } from '@/lib/github/connection';
 import { checkWorkflows, GITHUB_TOOLS, isGitHubTool, repoOfCall, runGitHubTool, takesOneRepo, WORKFLOW_TOOLS, type ToolResult, type WorkflowPins } from '@/lib/github/tools';
 import { CHANGE_WORKFLOWS } from '@/lib/github/actions';
 import { WORKFLOW_WORDS } from '@/lib/github/workflow-change';
-import { digestOf, endedSinceClaim, ENDED_SINCE_WORDS } from '@/lib/bot-actions';
+import { digestOf, endedSinceAllowed, ENDED_SINCE_WORDS } from '@/lib/bot-actions';
 import type { ActionJudge } from '@/lib/app-actions/grant';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { offWords, refusalAnswer } from '@/lib/app-actions/link-guard';
@@ -187,7 +187,7 @@ async function checkCall(
 }
 
 export async function linkGitHub(
-  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string },
+  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string; /** The remembered approvals that let this call through. */ allowedBy?: string[] },
   fetchImpl: FetchLike = fetch,
 ): Promise<GitHubLinkOutcome> {
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -258,8 +258,8 @@ export async function linkGitHub(
       if (token.status === 'reconnect') {
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
       }
-      // The last step before anything is kept or sent, after the token was read: a card ended since it was claimed sends nothing
-      if (await endedSinceClaim(input.botId, input.callId)) return { status: 'done', answer: refusalAnswer(id, ENDED_SINCE_WORDS) };
+      // The last step before anything is kept or sent, after the token was read: a card or an "allow more" ended since sends nothing
+      if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', answer: refusalAnswer(id, ENDED_SINCE_WORDS) };
       if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, callId: input.callId, tool: params.name }))) {
         return { status: 'already_asked' };
       }

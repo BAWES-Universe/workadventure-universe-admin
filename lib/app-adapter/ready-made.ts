@@ -15,7 +15,7 @@ import { readComposioBilling } from '@/lib/composio-billing';
 import { truncateDetail, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
 import { linkJson } from '@/lib/app-adapter/link-json';
 import { answerCodeJobCall, boundAppAnswer, isCodeJobTool, sandboxRefusal, withCodeJobTools } from '@/lib/workbench/link';
-import { touchesSandbox } from '@/lib/workbench/values';
+import { touchesSandbox, TOOL_START } from '@/lib/workbench/values';
 import { getGitHubApp } from '@/lib/github/app';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { routeForRun, type RunRoute } from '@/lib/app-routes';
@@ -26,7 +26,7 @@ import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
 import { readAccountAfterSignIn } from '@/lib/app-account';
-import { endApprovalsForSignIn, endedSinceClaim, ENDED_SINCE_WORDS } from '@/lib/bot-actions';
+import { endApprovalsForSignIn, endedSinceAllowed, ENDED_SINCE_WORDS } from '@/lib/bot-actions';
 import { inOneWrite } from '@/lib/in-one-write';
 import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
@@ -406,7 +406,7 @@ const LINK_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/
  * their own signed-in connection and Brick only. A `tools/call` is a use: it needs a call id and is written to the meter first, once
  * for each call id (this is also how the provider's code sandbox runs, as an action of the link). Nothing else is passed on.
  */
-export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null }): Promise<ReadyMadeLinkOutcome> {
+export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null; allowedBy?: string[] }): Promise<ReadyMadeLinkOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -439,6 +439,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     // inside a batch, are refused on every link (a run sent that way has no deadline, no Limits and no cancel, and could reach the person's accounts).
     // Neither is counted here: a job is counted once, when it ends, and a refusal runs nothing.
     if (isCodeJobTool(params.name)) {
+      // Starting a job sends the person's code and reads out: the same last step as any call (asking after a job or stopping it sends nothing)
+      if (params.name === TOOL_START && (await endedSinceAllowed(input.botId, input.callId, input.allowedBy))) return { status: 'done', answer: refusalAnswer(input.message.id, ENDED_SINCE_WORDS) };
       const answer = await answerCodeJobCall({
         botId: input.botId,
         personId: input.ownerId,
@@ -449,7 +451,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
         callId: input.callId,
         messageId: input.message.id,
         read: async ({ tool, arguments: args, callId }) => {
-          const used = await runReadyMade({ botId: input.botId, connectionId: input.connectionId, ownerId: input.ownerId, tool, arguments: args, callId });
+          const used = await runReadyMade({ botId: input.botId, connectionId: input.connectionId, ownerId: input.ownerId, tool, arguments: args, callId, allowedBy: input.allowedBy });
           return used.status === 'done' ? { ok: used.ok, data: used.data } : null;
         },
       });
@@ -476,8 +478,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
         return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
       }
     }
-    // The last step before anything is counted or sent, after the account was read: a card ended since it was claimed sends nothing
-    if (await endedSinceClaim(input.botId, input.callId)) return { status: 'done', answer: refusalAnswer(input.message.id, ENDED_SINCE_WORDS) };
+    // The last step before anything is counted or sent, after the account was read: a card or an "allow more" ended since sends nothing
+    if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', answer: refusalAnswer(input.message.id, ENDED_SINCE_WORDS) };
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
@@ -599,7 +601,7 @@ async function notActionsOfApp(toolkit: string, tools: readonly string[]): Promi
  * not called again (an unclear outcome is looked up by the caller, never repeated). Paid by the universe: the cost is the super
  * admin's setting while it has one, else the built-in estimate (always `estimated`). Nothing is refused for the price.
  */
-export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string }): Promise<ReadyMadeUseOutcome> {
+export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string; allowedBy?: string[] }): Promise<ReadyMadeUseOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   // The team paused Apps: nothing is counted or sent
@@ -645,8 +647,8 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
   }
 
-  // The last step before anything is counted or sent, after the account was read: a card ended since it was claimed sends nothing
-  if (await endedSinceClaim(input.botId, input.callId)) return { status: 'done', ok: false, data: { error: ENDED_SINCE_WORDS } };
+  // The last step before anything is counted or sent, after the account was read: a card or an "allow more" ended since sends nothing
+  if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', ok: false, data: { error: ENDED_SINCE_WORDS } };
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };

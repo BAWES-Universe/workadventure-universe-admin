@@ -7,7 +7,7 @@ import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { endApprovalsForServers, endedSinceClaim } from '@/lib/bot-actions';
+import { endApprovalsForServers, endedSinceAllowed } from '@/lib/bot-actions';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
 import { botUniverseId, recordUse } from '@/lib/app-uses';
@@ -134,14 +134,14 @@ export const useCheckSchema = z
  *  - a universe's own app, used by a bot of that universe: the row is on. Any visitor may ask the bot.
  * The answer never says what is in it or whose it is.
  */
-export async function checkAppUse(botId: string, serverId: string, input: z.infer<typeof useCheckSchema>): Promise<AppUseVerdict | null> {
+export async function checkAppUse(botId: string, serverId: string, input: z.infer<typeof useCheckSchema>, allowedBy: string[] = []): Promise<AppUseVerdict | null> {
   const row = await prisma.botMcpServer.findFirst({
     where: { id: serverId, botId },
     include: { connection: true, bot: { select: { roomId: true, ownerId: true, deletedAt: true } } },
   });
   if (!row) return null;
-  // A card whose App was signed in again, or changed, after it was claimed: nothing is sent, and nothing is counted
-  if (input.callId && (await endedSinceClaim(botId, input.callId))) return { allowed: false, reason: 'gone', viaConnection: !!row.connectionId };
+  // A card or an "allow more" whose App was signed in again, or changed, after it let this call through: nothing is sent, and nothing is counted
+  if (await endedSinceAllowed(botId, input.callId, allowedBy)) return { allowed: false, reason: 'gone', viaConnection: !!row.connectionId };
   if (!row.connectionId) return { allowed: row.enabled, ...(row.enabled ? {} : { reason: 'off' as const }), viaConnection: false };
   const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });
   const connection = row.connection;

@@ -14,7 +14,7 @@ jest.mock('@/lib/provider-apps/detail', () => ({ providerDetail: jest.fn(async (
 jest.mock('@/lib/app-direct/catalog', () => jest.requireActual('../helpers/example-gateway').catalogWithExample());
 
 import { prisma } from '@/lib/db';
-import { claim, createRequest, decide, endAllApprovals, endApprovalsForSignIn, findGrant, finishAttempt, readRequest } from '@/lib/bot-actions';
+import { claim, createRequest, decide, endAllApprovals, endApprovalsForSignIn, findGrant, finishAttempt, readRequest, revokeGrants } from '@/lib/bot-actions';
 import { checkAppUse, grantToBrick, removeGrant } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
@@ -25,9 +25,15 @@ import { runKeyApp } from '@/lib/app-direct/use';
 import { linkGitHub } from '@/lib/github/link';
 import { dropRepoKey, repoKeyRefused, saveRepoKey } from '@/lib/github/access';
 import { PATCH } from '@/app/api/bots/[id]/mcp-servers/[serverId]/route';
+import { POST as appCheckRoute } from '@/app/api/bots/[id]/mcp-servers/[serverId]/use/route';
+import { POST as keyRoute } from '@/app/api/bots/[id]/key-apps/[serverId]/call/route';
+import { POST as readyUseRoute } from '@/app/api/ready-made/use/route';
+import { POST as linkRoute } from '@/app/api/ready-made/link/route';
+import { TOOL_START } from '@/lib/workbench/values';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
+import { saveMeterSettings } from '@/lib/meter';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -36,6 +42,8 @@ const GATE = 727_001;
 let sara = '';
 let brick = '';
 const keyBefore = process.env.ENCRYPTION_KEY;
+const tokenBefore = process.env.BOT_SERVICE_TOKEN;
+const SERVICE = 'service-token-for-these-tests';
 const fetchBefore = global.fetch;
 let asked = 0;
 
@@ -441,6 +449,146 @@ run('approvals around the moment they end', () => {
     });
   });
 
+  describe('a call that an "allow more" let through is not sent once that approval is over', () => {
+    // As the bot server sends it: the approvals that let this call through ride in a header, so an Orbit that does not read it is unchanged
+    const post = (path: string, body: unknown, allowedBy?: string[]) =>
+      new NextRequest(`http://localhost${path}`, { method: 'POST', headers: { authorization: `Bearer ${SERVICE}`, 'content-type': 'application/json', ...(allowedBy ? { 'x-allowed-by-grant': allowedBy.join(',') } : {}) }, body: JSON.stringify(body) });
+    const allow = async (serverId: string) => {
+      const answer = await tap(await ask(serverId), 'approveAndRemember');
+      if (answer.outcome !== 'decided' || !answer.grantId) throw new Error('not remembered');
+      return answer.grantId;
+    };
+    const who = () => ({ requesterKey: `sara-${tag}` });
+    const use = async (serverId: string, allowedBy?: string[]) =>
+      (await appCheckRoute(post(`/api/bots/${brick}/mcp-servers/${serverId}/use`, { ...who(), callId: 'toolu_1' }, allowedBy), { params: Promise.resolve({ id: brick, serverId }) })).json();
+    const notes = () => prisma.appConnection.create({ data: { ownerId: sara, name: 'Notes', serverUrl: 'https://notes.example/mcp' } });
+    const ready = () => gmail();
+
+    beforeAll(async () => {
+      process.env.BOT_SERVICE_TOKEN = SERVICE;
+      // A paid use is held against two Limits (lib/app-use-cap.ts) and other suites change that shared setting, so this one states its own
+      await saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: 1_000_000_000 }, sara);
+    });
+    afterAll(() => {
+      if (tokenBefore === undefined) delete process.env.BOT_SERVICE_TOKEN;
+      else process.env.BOT_SERVICE_TOKEN = tokenBefore;
+    });
+
+    it('the use check: a new sign-in, the end of its time, an unknown approval, one of several; an old bot server names none', async () => {
+      const grant = (await grantToBrick(sara, (await notes()).id, brick))!;
+      const first = await allow(grant.id);
+      expect(await use(grant.id, [first])).toMatchObject({ allowed: true });
+      expect(await use(grant.id, ['no-such-approval'])).toMatchObject({ allowed: false });
+      await prisma.botActionGrant.update({ where: { id: first }, data: { idleExpiresAt: new Date(Date.now() - 1000) } });
+      expect(await use(grant.id, [first])).toMatchObject({ allowed: false });
+
+      const second = await allow(grant.id);
+      await signIn(grant.id);
+      expect(await use(grant.id, [second])).toMatchObject({ allowed: false, reason: 'gone' });
+      expect(await use(grant.id, [await allow(grant.id), second])).toMatchObject({ allowed: false });
+      expect(await use(grant.id)).toMatchObject({ allowed: true });
+    });
+
+    it('a sign-in still being saved is waited for, then refuses', async () => {
+      const grant = (await grantToBrick(sara, (await notes()).id, brick))!;
+      const allowed = await allow(grant.id);
+      const writing = await signingIn(grant.id);
+      const used = use(grant.id, [allowed]);
+      await heldUp(used);
+      await writing.commit();
+      expect(await used).toMatchObject({ allowed: false });
+    });
+
+    it('a ready-made App, by use and by link, and the code it would run', async () => {
+      const adapter = fake();
+      setAdapterForTests(adapter);
+      const connection = await ready();
+      const grant = (await grantToBrick(sara, connection.id, brick))!;
+      const allowed = await allow(grant.id);
+      const base = { botId: brick, serverId: grant.id, ...who() };
+      const run = (callId: string, allowedBy?: string[]) => readyUseRoute(post('/api/ready-made/use', { ...base, tool: 'GMAIL_SEND_EMAIL', arguments: {}, callId }, allowedBy));
+      const link = async (callId: string, name: string, allowedBy?: string[]) =>
+        (await linkRoute(post('/api/ready-made/link', { ...base, callId, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: {} } } }, allowedBy))).json();
+
+      await run('use-1', [allowed]);
+      await link('link-1', 'GMAIL_SEND_EMAIL', [allowed]);
+      expect(adapter.use).toHaveBeenCalledTimes(1);
+      expect(adapter.callLink).toHaveBeenCalledTimes(1);
+
+      await signIn(grant.id);
+      expect(await (await run('use-2', [allowed])).json()).toMatchObject({ ok: false, data: { error: expect.stringContaining('Nothing was sent') } });
+      expect(await link('link-2', 'GMAIL_SEND_EMAIL', [allowed])).toMatchObject({ body: expect.stringContaining('Nothing was sent') });
+      expect(await link('link-3', TOOL_START, [allowed])).toMatchObject({ body: expect.stringContaining('Nothing was sent') });
+      expect(adapter.use).toHaveBeenCalledTimes(1);
+      expect(adapter.callLink).toHaveBeenCalledTimes(1);
+      // An old bot server names no approval: as before
+      await run('use-3');
+      expect(adapter.use).toHaveBeenCalledTimes(2);
+    });
+
+    it('GitHub', async () => {
+      const connection = await prisma.appConnection.create({
+        data: { ownerId: sara, name: 'GitHub', serverUrl: 'https://api.github.com', authType: 'oauth', source: 'github', catalogKey: '@github', authConfig: encryptApiKey(JSON.stringify({ provider: 'github', accessToken: 'ghu_1', login: 'sara-gh' })) },
+      });
+      const grant = (await grantToBrick(sara, connection.id, brick))!;
+      const allowed = await allow(grant.id);
+      await signIn(grant.id);
+      const github = jest.fn(async () => new Response('{}', { status: 201 }));
+      global.fetch = github as unknown as typeof fetch;
+      const answer = await linkRoute(
+        post('/api/ready-made/link', { botId: brick, serverId: grant.id, ...who(), callId: 'gh-1', message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'github_create_issue', arguments: { repo: 'noor/site', title: 'x' } } } }, [allowed]),
+      );
+      expect(await answer.json()).toMatchObject({ body: expect.stringContaining('Nothing was sent') });
+      expect(github).not.toHaveBeenCalled();
+    });
+
+    it('a key App', async () => {
+      const deps = { resolve: async () => [{ address: '93.184.216.34', family: 4 }], send: jest.fn(async () => ({ status: 404, redirected: false, body: '{}', truncated: false, contentType: 'application/json' })) };
+      const form = await openKeyForm({ ownerId: sara, service: 'examplepay' });
+      const app = await submitKey({ requestId: form.id, ownerId: sara, key: `sk_test_${'a'.repeat(32)}` }, deps);
+      const grant = (await prisma.botMcpServer.findFirst({ where: { botId: brick, connectionId: app.id } }))!;
+      const { definitionHash } = await prisma.appConnection.findUniqueOrThrow({ where: { id: app.id } });
+      const allowed = await allow(grant.id);
+      await signIn(grant.id);
+      deps.send.mockClear();
+      const body = { ...who(), operation: 'lookUpPayment', arguments: { chargeId: 'chg_1' }, definitionHash: definitionHash! };
+      expect(await runKeyApp({ botId: brick, serverId: grant.id, ...body, callId: 'key-1', allowedBy: [allowed] }, deps)).toMatchObject({ status: 'refused' });
+      expect(deps.send).not.toHaveBeenCalled();
+      const answer = await keyRoute(post(`/api/bots/${brick}/key-apps/${grant.id}/call`, { ...body, callId: 'key-2' }, [allowed]), { params: Promise.resolve({ id: brick, serverId: grant.id }) });
+      expect(await answer.json()).toMatchObject({ allowed: false, reason: 'gone' });
+    });
+  });
+
+  describe('"ask again", leaving and signing out leave nothing live beside a tap made at the same moment', () => {
+    it.each(['ask_again', 'left', 'signed_out'] as const)('%s', async (reason) => {
+      const server = await own();
+      const action = await ask(server.id);
+      const held = await gate('bot_action_grants');
+      const tapped = tap(action, 'approveAndRemember');
+      await heldUp(tapped);
+      const ending = revokeGrants(brick, { requesterKey: `sara-${tag}`, reason });
+      await heldUp(ending, 2);
+      await held.open();
+      await Promise.all([tapped, ending]);
+      expect(await liveGrants()).toBe(0);
+      // "Ask me again" leaves cards alone; leaving or signing out closes them
+      expect((await readRequest(brick, action.id)).status).toBe(reason === 'ask_again' ? 'approved' : 'closed');
+    });
+
+    it.each(['left', 'signed_out'] as const)('%s, for a card that names no server row', async (reason) => {
+      const action = await ask('computer');
+      const held = await gate('bot_action_grants');
+      const tapped = tap(action, 'approveAndRemember');
+      await heldUp(tapped);
+      const ending = revokeGrants(brick, { requesterKey: `sara-${tag}`, reason });
+      await heldUp(ending, 2);
+      await held.open();
+      await Promise.all([tapped, ending]);
+      expect(await liveGrants()).toBe(0);
+      expect(await readRequest(brick, action.id)).toMatchObject({ status: 'closed', closedReason: 'revoked' });
+    });
+  });
+
   it('taps, claims, ends of runs, cards and lookups all at once with sign-ins never deadlock', async () => {
     const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Notes', serverUrl: 'https://notes.example/mcp' } });
     const grant = (await grantToBrick(sara, connection.id, brick))!;
@@ -458,6 +606,8 @@ run('approvals around the moment they end', () => {
         signIn(server.id),
         ask(grant.id),
         findGrant(brick, lookup(server.id)),
+        revokeGrants(brick, { requesterKey: `sara-${tag}`, reason: round % 3 ? 'left' : 'ask_again' }),
+        checkAppUse(brick, grant.id, { requesterKey: `sara-${tag}`, callId: `toolu_${round}` }, ['no-such-approval']),
         round % 2 ? prisma.$transaction((tx) => endAllApprovals(tx, brick), { timeout: 20_000 }) : checkAppUse(brick, grant.id, { requesterKey: `sara-${tag}`, callId: running[0].attemptId }),
       ]);
       expect(results.filter((result) => result.status === 'rejected')).toEqual([]);

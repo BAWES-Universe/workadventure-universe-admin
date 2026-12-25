@@ -11,6 +11,17 @@ export const json = (request: NextRequest, body: unknown, status = 200) =>
 export const preflight = (request: NextRequest) => NextResponse.json({}, { headers: corsHeaders(request) });
 
 /**
+ * The remembered approvals ("allow more") the bot server let this call through by, for the last step before a send (`endedSinceAllowed`).
+ * A header, not a body field: the bodies are strict, so an Orbit without this takes a newer bot server's call as before, and an older
+ * bot server sends none.
+ */
+export const allowedByGrants = (request: NextRequest): string[] =>
+  (request.headers.get('x-allowed-by-grant') ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+
+/**
  * Every route for saved bot actions (#739) is for the bot server and the game only: they authenticate the person
  * (the signed-in account, or the guest's server session) and pass who it was. The same BOT_SERVICE_TOKEN as the access
  * check. A guessed or forwarded action id is not authority on its own.
