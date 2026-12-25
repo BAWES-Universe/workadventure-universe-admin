@@ -275,7 +275,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'reply',
       label: 'Longest reply',
-      hint: 'How much a bot can write in one go, an artifact included.',
+      hint: 'How much a Brick can write in one go, an artifact included.',
       unit: TOKENS,
       value: values.reply,
       recommended: recommended.reply,
@@ -286,12 +286,12 @@ export function replyLimits(values: ReplyLimits): Limit[] {
         { value: 32000, label: '32,000 tokens', meaning: 'A full app, with room for the model to think first.' },
         { value: 64000, label: '64,000 tokens', meaning: 'Very large apps. Only some models allow this much.' },
       ],
-      note: 'Chats stay short either way: this only sets how far a bot may go. You pay for what it writes, not for the limit.',
+      note: 'Chats stay short either way: this only sets how far a Brick may go. You pay for what it writes, not for the limit.',
     },
     {
       id: 'steps',
       label: 'Steps in one reply',
-      hint: 'How many times a bot may use an app before it answers: searching, reading, building.',
+      hint: 'How many times a Brick may use an app before it answers: searching, reading, building.',
       unit: 'steps',
       value: values.steps,
       recommended: recommended.steps,
@@ -305,7 +305,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'room',
       label: 'Room to work in one reply',
-      hint: 'What a bot keeps of its searches, reads and makes while it answers. Past this, the oldest shrink to one line.',
+      hint: 'What a Brick keeps of its searches, reads and makes while it answers. Past this, the oldest shrink to one line.',
       unit: 'characters',
       value: values.room,
       recommended: recommended.room,
@@ -334,7 +334,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'memory',
       label: 'Messages it remembers',
-      hint: 'Earlier messages in the chat a bot reads before each reply.',
+      hint: 'Earlier messages in the chat a Brick reads before each reply.',
       unit: 'messages',
       value: values.memory,
       recommended: recommended.memory,
@@ -347,7 +347,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'read',
       label: 'Reads from a page or file',
-      hint: 'How much of a web page or file a bot takes in at once.',
+      hint: 'How much of a web page or file a Brick takes in at once.',
       unit: 'characters',
       value: values.read,
       recommended: recommended.read,
@@ -360,7 +360,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'recentFiles',
       label: 'Newest files it sees',
-      hint: 'This person’s newest files a bot sees before each reply, so it can reuse them without searching.',
+      hint: 'This person’s newest files a Brick sees before each reply, so it can reuse them without searching.',
       unit: 'files',
       value: values.recentFiles,
       recommended: recommended.recentFiles,
@@ -374,7 +374,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'results',
       label: 'Files found in one search',
-      hint: 'How many files and artifacts a bot gets back each time it searches for one.',
+      hint: 'How many files and artifacts a Brick gets back each time it searches for one.',
       unit: 'files',
       value: values.results,
       recommended: recommended.results,
@@ -387,7 +387,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'part',
       label: 'Reads from an earlier file',
-      hint: 'How much of a file from an earlier message a bot opens at once. It reads on part by part.',
+      hint: 'How much of a file from an earlier message a Brick opens at once. It reads on part by part.',
       unit: 'characters',
       value: values.part,
       recommended: recommended.part,
@@ -401,7 +401,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'wait',
       label: 'Wait for the AI',
-      hint: 'How long a bot waits when its AI goes quiet before it gives up.',
+      hint: 'How long a Brick waits when its AI goes quiet before it gives up.',
       unit: 'seconds',
       value: values.wait,
       recommended: recommended.wait,
@@ -449,7 +449,7 @@ export function artifactLimits(values: ArtifactLimits): Limit[] {
     {
       id: 'save',
       label: 'Time to save',
-      hint: 'How long saving a version may take before the bot is told it failed.',
+      hint: 'How long saving a version may take before the Brick is told it failed.',
       unit: 'seconds',
       value: values.save,
       recommended: recommended.save,
@@ -462,7 +462,7 @@ export function artifactLimits(values: ArtifactLimits): Limit[] {
     {
       id: 'media',
       label: 'Media added in one save',
-      hint: 'The most songs, images and videos a bot can add to a page in one save. Files already on the page don’t count. If a bot goes over, nothing is saved and it is told the file doesn’t fit.',
+      hint: 'The most songs, images and videos a Brick can add to a page in one save. Files already on the page don’t count. If a Brick goes over, nothing is saved and it is told the file doesn’t fit.',
       unit: 'MB',
       value: values.media,
       recommended: recommended.media,
@@ -476,7 +476,7 @@ export function artifactLimits(values: ArtifactLimits): Limit[] {
     {
       id: 'mediaFiles',
       label: 'Files in one artifact',
-      hint: 'The most songs, images and videos one artifact can hold. If a save would leave more, nothing is saved and the bot is told the limit.',
+      hint: 'The most songs, images and videos one artifact can hold. If a save would leave more, nothing is saved and the Brick is told the limit.',
       unit: 'files',
       value: values.mediaFiles,
       recommended: recommended.mediaFiles,
@@ -492,12 +492,12 @@ export function artifactLimits(values: ArtifactLimits): Limit[] {
 /** What bots keep of the files in their chats (#1508): for all bots, set by a super admin. */
 export function fileLimits(values: FileLimits): Limit[] {
   const recommended = FILE_LIMITS_RECOMMENDED;
-  const notFound = 'Then the bot can’t find it, though it stays in the chat.';
+  const notFound = 'Then the Brick can’t find it, though it stays in the chat.';
   return withRanges([
     {
       id: 'text',
       label: 'Text kept from a file',
-      hint: 'How much of a document bots keep, to find and read again later. The prompt a bot made a file with is kept the same way.',
+      hint: 'How much of a document Bricks keep, to find and read again later. The prompt a Brick made a file with is kept the same way.',
       unit: 'characters',
       value: values.text,
       recommended: recommended.text,
@@ -509,15 +509,15 @@ export function fileLimits(values: FileLimits): Limit[] {
     },
     {
       id: 'findable',
-      label: 'Files bots can find again',
-      hint: 'How long a file from a chat stays in the bot’s list. Asking a bot to forget you removes yours at once.',
+      label: 'Files Bricks can find again',
+      hint: 'How long a file from a chat stays in the Brick’s list. Asking a Brick to forget you removes yours at once.',
       unit: 'days',
       value: values.findable,
       recommended: recommended.findable,
       options: [
         { value: 30, label: '30 days', meaning: notFound },
         { value: 365, label: '1 year', meaning: notFound },
-        { value: 0, label: 'Always', meaning: 'Until the person asks the bot to forget them.' },
+        { value: 0, label: 'Always', meaning: 'Until the person asks the Brick to forget them.' },
       ],
     },
     {
@@ -543,7 +543,7 @@ export function fairUsageLimits(values: FairUsage): Limit[] {
     {
       id: 'signedIn',
       label: 'Replies for a signed-in person',
-      hint: `Across all Universe AI bots, every ${FAIR_USAGE_WINDOW_HOURS} hours.`,
+      hint: `Across all Universe AI Bricks, every ${FAIR_USAGE_WINDOW_HOURS} hours.`,
       unit: 'replies',
       value: values.signedIn,
       recommended: recommended.signedIn,
@@ -567,8 +567,8 @@ export function fairUsageLimits(values: FairUsage): Limit[] {
     },
     {
       id: 'guestPool',
-      label: 'Replies for all guests on one bot',
-      hint: `Shared by every guest who talks to that bot, every ${FAIR_USAGE_WINDOW_HOURS} hours.`,
+      label: 'Replies for all guests on one Brick',
+      hint: `Shared by every guest who talks to that Brick, every ${FAIR_USAGE_WINDOW_HOURS} hours.`,
       unit: 'replies',
       value: values.guestPool,
       recommended: recommended.guestPool,
@@ -618,7 +618,7 @@ export function brickLimits(values: BrickLimits): Limit[] {
     {
       id: 'guestReplies',
       label: 'Replies for a guest from the Brick for guests',
-      hint: `Its own allowance, every ${FAIR_USAGE_WINDOW_HOURS} hours. Replies from a host’s bots don’t use it.`,
+      hint: `Its own allowance, every ${FAIR_USAGE_WINDOW_HOURS} hours. Replies from a host’s Bricks don’t use it.`,
       unit: 'replies',
       value: values.guestReplies,
       recommended: recommended.guestReplies,
@@ -999,15 +999,15 @@ export function brickLimits(values: BrickLimits): Limit[] {
     },
     {
       id: 'appsPerBot',
-      label: 'Apps one bot or Brick can use',
-      hint: 'Apps added by hand and Apps lent to a universe count together. A bot that is full says so and asks for one to be taken off first.',
+      label: 'Apps one Brick can use',
+      hint: 'Apps added by hand and Apps lent to a universe count together. A Brick that is full says so and asks for one to be taken off first.',
       unit: 'apps',
       value: values.appsPerBot,
       recommended: recommended.appsPerBot,
       options: [
-        { value: 5, label: '5 apps', meaning: 'Plenty for most bots.' },
-        { value: 10, label: '10 apps', meaning: 'For bots that do a lot.' },
-        { value: 20, label: '20 apps', meaning: 'For the busiest bots.' },
+        { value: 5, label: '5 apps', meaning: 'Plenty for most Bricks.' },
+        { value: 10, label: '10 apps', meaning: 'For Bricks that do a lot.' },
+        { value: 20, label: '20 apps', meaning: 'For the busiest Bricks.' },
       ],
     },
     {
@@ -1401,7 +1401,7 @@ export function modelCapOf(bots: CapBot[], reply: number): ModelCap | null {
     : 'Each gets what its model allows';
   return {
     at: soonest.output,
-    line: groups.length > 0 ? `${said.join(' ')} ${gets}${others ? '; your other bots get the full limit.' : '.'}` : null,
+    line: groups.length > 0 ? `${said.join(' ')} ${gets}${others ? '; your other Bricks get the full limit.' : '.'}` : null,
     short: `${soonest.model} stops at ${soonest.output.toLocaleString('en')} (${listOf(soonest.names)}).`,
   };
 }
@@ -1437,7 +1437,7 @@ export function voiceKeyLimits(values: VoiceKeyLimitValues): Limit[] {
     {
       id: 'turnSeconds',
       label: 'Longest turn',
-      hint: 'How long a person can speak to a bot in one go.',
+      hint: 'How long a person can speak to a Brick in one go.',
       unit: 'seconds',
       name: secondsLabel,
       steps: [
@@ -1450,7 +1450,7 @@ export function voiceKeyLimits(values: VoiceKeyLimitValues): Limit[] {
     {
       id: 'replyCharacters',
       label: 'Longest spoken reply',
-      hint: 'How much a bot says out loud in one reply.',
+      hint: 'How much a Brick says out loud in one reply.',
       unit: 'characters',
       name: charactersLabel,
       steps: [
@@ -1474,11 +1474,11 @@ export function voiceKeyLimits(values: VoiceKeyLimitValues): Limit[] {
     {
       id: 'listenMinutesPerDay',
       label: 'Listening a day',
-      hint: 'Minutes a day one bot listens for its name, all the people near it together.',
+      hint: 'Minutes a day one Brick listens for its name, all the people near it together.',
       unit: 'minutes',
       name: minutesLabel,
       steps: [
-        { value: 0, label: 'Never', meaning: 'The bot doesn’t listen, so nobody can speak to it.' },
+        { value: 0, label: 'Never', meaning: 'The Brick doesn’t listen, so nobody can speak to it.' },
         { value: 15, label: '15 minutes', meaning: 'Now and then.' },
         { value: 30, label: '30 minutes', meaning: 'A quiet room.' },
         { value: 120, label: '2 hours', meaning: 'A busy room.' },
@@ -1529,19 +1529,19 @@ export function voiceServerLimits(values: VoiceLimits, fair: { signedIn: number;
     own('followUpSeconds', {
       id: 'followUpSeconds',
       label: 'Keep talking without its name',
-      hint: 'After a bot answers, how long the person can carry on without saying its name.',
+      hint: 'After a Brick answers, how long the person can carry on without saying its name.',
       unit: 'seconds',
       name: secondsLabel,
       steps: [
         { value: 15, label: '15 seconds', meaning: 'Quick back and forth.' },
         { value: 30, label: '30 seconds', meaning: 'A natural pace.' },
-        { value: 60, label: '1 minute', meaning: 'A relaxed chat. The bot listens longer.' },
+        { value: 60, label: '1 minute', meaning: 'A relaxed chat. The Brick listens longer.' },
       ],
     }),
     own('voicesShownFirst', {
       id: 'voicesShownFirst',
       label: 'Voices shown first',
-      hint: 'How many voices a maker hears first when they give a bot a voice. The rest are behind “All voices”.',
+      hint: 'How many voices a maker hears first when they give a Brick a voice. The rest are behind “All voices”.',
       unit: 'voices',
       name: (value) => `${value} ${value === 1 ? 'voice' : 'voices'}`,
       steps: [
@@ -1576,7 +1576,7 @@ export function voiceServerLimits(values: VoiceLimits, fair: { signedIn: number;
     own('longestNoteSeconds', {
       id: 'longestNoteSeconds',
       label: 'Longest voice note',
-      hint: 'The longest voice note a bot listens to. A longer one is refused before anything is paid, with “Send a shorter one.”',
+      hint: 'The longest voice note a Brick listens to. A longer one is refused before anything is paid, with “Send a shorter one.”',
       unit: 'seconds',
       name: secondsLabel,
       steps: [
@@ -1588,7 +1588,7 @@ export function voiceServerLimits(values: VoiceLimits, fair: { signedIn: number;
     own('noteMinutesPerPerson', {
       id: 'noteMinutesPerPerson',
       label: 'Voice notes heard for a person',
-      hint: 'Minutes of voice notes Universe AI hears for one person in a day, from every bot together. A bot on its maker’s own listening key doesn’t count.',
+      hint: 'Minutes of voice notes Universe AI hears for one person in a day, from every Brick together. A Brick on its maker’s own listening key doesn’t count.',
       unit: 'minutes',
       name: (value) => (value === 0 ? 'None' : minutesLabel(value)),
       steps: [
@@ -1870,16 +1870,16 @@ export function UniverseAiLimits() {
         <>
           <LimitGroup
             title="Replies on Universe AI"
-            note="People with their own key set these on their key. A bot’s editors can lower them for one bot."
+            note="People with their own key set these on their key. A Brick’s editors can lower them for one Brick."
             limits={replyLimits(limits.universeAi)}
             onChange={(id, value) => save({ universeAi: { [id]: value } })}
           />
-          <LimitGroup title="Artifacts, for all bots" limits={artifactLimits(limits.artifacts)} onChange={(id, value) => save({ artifacts: { [id]: value } })} />
+          <LimitGroup title="Artifacts, for all Bricks" limits={artifactLimits(limits.artifacts)} onChange={(id, value) => save({ artifacts: { [id]: value } })} />
           <Settings label="Saving artifacts">
             <SettingSwitch
               id="guard"
               label="Say when nothing was saved"
-              hint="If a bot says it made or changed an artifact but nothing was saved, the chat shows “No new version was saved” and the bot tries once more."
+              hint="If a Brick says it made or changed an artifact but nothing was saved, the chat shows “No new version was saved” and the Brick tries once more."
               checked={limits.guard}
               disabled={savingGuard}
               onChange={async (checked) => {
@@ -1889,7 +1889,7 @@ export function UniverseAiLimits() {
               }}
             />
           </Settings>
-          <LimitGroup title="Files in chats, for all bots" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
+          <LimitGroup title="Files in chats, for all Bricks" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
           {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
@@ -1911,7 +1911,7 @@ export function UniverseAiLimits() {
             <LoadingRows label="the voice limits" rows={2} />
           ) : (
             <LimitGroup
-              title="Voice, for all bots"
+              title="Voice, for all Bricks"
               note="People with their own voice key can change the first four on their key."
               limits={voiceServerLimits(voice, limits.fairUsage)}
               onChange={(id, value) => saveVoice({ [id]: value })}
