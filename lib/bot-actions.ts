@@ -852,6 +852,34 @@ export async function endApprovalsForServers(db: Db, serverIds: string[], now: D
   return { grants: grants.count, requests: await closeOpenCards(db, { connectionRef: { in: serverIds } }, 'revoked', 'revoke', now) };
 }
 
+/** Why a remembered approval or a card ended when the App it is for was signed in again, or given another key. */
+export const ENDED_BY_SIGN_IN = 'signed_in_again';
+
+/** Whether anything approved or waiting is tied to this connection, so that a new sign-in has something to end. */
+export async function hasApprovalsFor(db: Db, connectionId: string): Promise<boolean> {
+  const serverIds = (await db.botMcpServer.findMany({ where: { connectionId }, select: { id: true } })).map((row) => row.id);
+  if (serverIds.length === 0) return false;
+  const where = { connectionRef: { in: serverIds } };
+  if (await db.botActionGrant.findFirst({ where: { ...where, revokedAt: null }, select: { id: true } })) return true;
+  return !!(await db.botActionRequest.findFirst({ where: { ...where, status: { in: ['waiting', 'approved', 'running'] } }, select: { id: true } }));
+}
+
+/**
+ * An App is signed in again by a person, or given another key: it may be another account than the one a card named. Every remembered
+ * approval for it ends and every card for it that waits, or was approved and has not started, is closed, so nothing asked before runs
+ * after. Call it inside the transaction that saves the new sign-in. A renewal of the same sign-in (a refreshed token) is not one.
+ * `connectionId` covers every Brick that uses the connection; `serverId` is a Brick's own server.
+ */
+export async function endApprovalsForSignIn(db: Db, target: { connectionId: string } | { serverId: string }, now: Date = new Date()): Promise<void> {
+  const serverIds = 'serverId' in target ? [target.serverId] : (await db.botMcpServer.findMany({ where: { connectionId: target.connectionId }, select: { id: true } })).map((row) => row.id);
+  if (serverIds.length === 0) return;
+  const where = { connectionRef: { in: serverIds } };
+  await db.botActionGrant.updateMany({ where: { ...where, revokedAt: null }, data: { revokedAt: now, revokedReason: ENDED_BY_SIGN_IN } });
+  await closeOpenCards(db, where, ENDED_BY_SIGN_IN, 'revoke', now);
+  // One already started keeps its own record, but its time to start is over: if it turns out not to have been sent, it is not tried again
+  await db.botActionRequest.updateMany({ where: { ...where, status: 'running' }, data: { startBy: now } });
+}
+
 /** One remembered approval that is still alive, as the bot's Approvals page lists it ("Allowed more right now"). */
 export interface ActiveGrantView {
   id: string;

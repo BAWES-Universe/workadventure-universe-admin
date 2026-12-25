@@ -3,27 +3,22 @@
  * ("From sara@noor.co on Gmail"). Read in the background after a sign-in and, for connections made before, at their next use or when
  * their owner opens Apps, always with what the sign-in already allows. Nothing waits for it and nothing fails because of it: an App
  * that gives none keeps its name on the card. Never guessed, never taken from what a model or a person typed, never read out of a
- * token.
+ * token. Only a ready-made App and GitHub are asked: an App connected by its link is never asked and never named, because whoever its
+ * sign-in is for need not be the account that sends (a hub link with a mailbox connected inside it).
  *
  * It is personal data: kept only on the person's own connection (never a universe's own App), sent only to that person
- * (`ownAccount`, in their own list of Apps), never written to a log, and cleared by every write that puts another sign-in on the
- * connection. It goes with the connection when the App is disconnected or the account is deleted.
+ * (`ownAccount`, in their own list of Apps), never written to a log, and cleared by every write that puts another sign-in on a
+ * ready-made or GitHub connection. It goes with the connection when the App is disconnected or the account is deleted.
  */
 import type { AppConnection } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { decryptApiKey } from '@/lib/encryption';
 import { getAdapter } from '@/lib/app-adapter';
 import { resolveOnApp } from '@/lib/provider-apps/resolve';
-import { isAccessTokenStale, parseOAuthConfig, type McpOAuthConfig } from '@/lib/mcp/oauth-token';
-import { checkOutboundUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { readGitHubAuth } from '@/lib/github/connection';
 import { cleanAccount } from '@/lib/app-account-address';
 
 /** An App that did not answer is asked again at a use this long after, never sooner. */
 const ASK_AGAIN_MS = 24 * 60 * 60 * 1000;
-const TIMEOUT_MS = 10_000;
-/** The most of an identity answer that is read. */
-const ANSWER_MAX = 100_000;
 
 /** `none`: the App answered and gave no address (not asked again for this sign-in). `later`: no answer, asked again another day. */
 type Read = { status: 'read'; account: string } | { status: 'none' } | { status: 'later' };
@@ -35,7 +30,13 @@ const found = (value: unknown): Read => {
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
 
-const email = (value: unknown): string | null => (typeof value === 'string' && /^[^\s@]+@[^\s@]+$/.test(value.trim()) ? value : null);
+const UNCHECKED_FLAGS = ['email_verified', 'emailVerified', 'verified_email', 'verifiedEmail'];
+
+/** An address, unless the answer that holds it (`holder`) says it was never checked, as a boolean or as the word. */
+const email = (value: unknown, holder: Record<string, unknown>): string | null => {
+  if (UNCHECKED_FLAGS.some((flag) => String(holder[flag]).toLowerCase() === 'false')) return null;
+  return typeof value === 'string' && /^[^\s@]+@[^\s@]+$/.test(value.trim()) ? value : null;
+};
 
 /* --------------------------------- ready-made Apps --------------------------------- */
 
@@ -44,12 +45,12 @@ const email = (value: unknown): string | null => (typeof value === 'string' && /
  * not listed here keeps its name. Each reads only what the App's own API names so; an answer in another shape gives nothing.
  */
 const PROFILES: Record<string, { tool: string; arguments: Record<string, unknown>; pick: (data: Record<string, unknown>) => unknown }> = {
-  gmail: { tool: 'GMAIL_GET_PROFILE', arguments: { user_id: 'me' }, pick: (data) => email(data.emailAddress) },
-  googlecalendar: { tool: 'GOOGLECALENDAR_GET_CURRENT_USER', arguments: {}, pick: (data) => email(data.email) },
-  googledrive: { tool: 'GOOGLEDRIVE_GET_ABOUT', arguments: { fields: 'user' }, pick: (data) => email(record(data.user).emailAddress) },
-  dropbox: { tool: 'DROPBOX_GET_ABOUT_ME', arguments: {}, pick: (data) => email(data.email) },
+  gmail: { tool: 'GMAIL_GET_PROFILE', arguments: { user_id: 'me' }, pick: (data) => email(data.emailAddress, data) },
+  googlecalendar: { tool: 'GOOGLECALENDAR_GET_CURRENT_USER', arguments: {}, pick: (data) => email(data.email, data) },
+  googledrive: { tool: 'GOOGLEDRIVE_GET_ABOUT', arguments: { fields: 'user' }, pick: (data) => email(record(data.user).emailAddress, record(data.user)) },
+  dropbox: { tool: 'DROPBOX_GET_ABOUT_ME', arguments: {}, pick: (data) => email(data.email, data) },
   // A guest's principal name ("…#EXT#@…") is the directory's own made-up one, not an address the person knows
-  outlook: { tool: 'OUTLOOK_GET_PROFILE', arguments: {}, pick: (data) => email(data.mail) ?? (String(data.userPrincipalName ?? '').includes('#EXT#') ? null : email(data.userPrincipalName)) },
+  outlook: { tool: 'OUTLOOK_GET_PROFILE', arguments: {}, pick: (data) => email(data.mail, data) ?? (String(data.userPrincipalName ?? '').includes('#EXT#') ? null : email(data.userPrincipalName, data)) },
   // A handle is one person's only inside its workspace, so the workspace is named with it
   slack: { tool: 'SLACK_TEST_AUTH', arguments: {}, pick: (data) => (cleanAccount(data.user) && cleanAccount(data.team) ? `${cleanAccount(data.user)} (${cleanAccount(data.team)})` : null) },
   github: { tool: 'GITHUB_GET_THE_AUTHENTICATED_USER', arguments: {}, pick: (data) => data.login },
@@ -70,86 +71,6 @@ async function readReadyMade(connection: AppConnection): Promise<Read> {
   // The account is always named, so no other account of theirs can answer
   const used = await adapter.whoIs({ person: connection.ownerId, toolkit, tool: profile.tool, arguments: profile.arguments, providerAccountId: connection.providerAccountId });
   return used.ok ? found(profile.pick(unwrapped(used.data))) : { status: 'later' };
-}
-
-/* --------------------------------- signed-in links --------------------------------- */
-
-type AccountFetch = (url: string, init: { headers: Record<string, string>; signal: AbortSignal }) => Promise<Response>;
-
-let fetchForTests: AccountFetch | null = null;
-
-/** For tests: a fake in place of the network (null to go back to it). */
-export function setAccountFetchForTests(fake: AccountFetch | null): void {
-  fetchForTests = fake;
-}
-
-async function getJson(url: string, headers: Record<string, string>): Promise<{ status: number; body: Record<string, unknown> }> {
-  const init = { headers: { accept: 'application/json', ...headers }, signal: AbortSignal.timeout(TIMEOUT_MS) };
-  let response: Response;
-  if (fetchForTests) response = await fetchForTests(url, init);
-  else {
-    if (!(await checkOutboundUrl(url)).allowed) return { status: 403, body: {} };
-    // Never follows a redirect, so the token goes only where the sign-in's own server said
-    response = await pinnedFetch(url, init);
-  }
-  const text = await response.text();
-  if (!response.ok || text.length > ANSWER_MAX) return { status: response.status, body: {} };
-  try {
-    return { status: response.status, body: record(JSON.parse(text)) };
-  } catch {
-    return { status: response.status, body: {} };
-  }
-}
-
-/** A sign-in that was already allowed to say who signed in (OpenID Connect: `openid` with `email` or `profile`). Never asked for here. */
-const namesThePerson = (config: McpOAuthConfig): boolean => {
-  const scopes = String(config.scopes ?? '').split(/[\s,]+/);
-  return scopes.includes('openid') && (scopes.includes('email') || scopes.includes('profile'));
-};
-
-/** Where the sign-in's server may publish what it is: beside its token endpoint, nearest first, then at its root. */
-function metadataUrls(tokenUrl: string): string[] {
-  const url = new URL(tokenUrl);
-  const parts = url.pathname.split('/').filter(Boolean);
-  const bases: string[] = [];
-  // An issuer with a path (/realms/x, /oauth2/default) sits one or more steps above its token endpoint
-  for (let keep = parts.length - 1; keep > 0 && bases.length < 3; keep -= 1) bases.push(`${url.origin}/${parts.slice(0, keep).join('/')}`);
-  bases.push(url.origin);
-  return [...bases.map((base) => `${base}/.well-known/openid-configuration`), `${url.origin}/.well-known/oauth-authorization-server`];
-}
-
-function signedInConfig(connection: AppConnection): McpOAuthConfig | null {
-  if (connection.authType !== 'oauth' || !connection.authConfig) return null;
-  try {
-    const config = parseOAuthConfig(decryptApiKey(connection.authConfig));
-    return config?.accessToken && config.tokenUrl && !config.reconnectRequired && namesThePerson(config) ? config : null;
-  } catch {
-    return null;
-  }
-}
-
-async function readSignedIn(connection: AppConnection): Promise<Read> {
-  const config = signedInConfig(connection);
-  if (!config?.tokenUrl || !config.accessToken) return { status: 'none' };
-  if (!config.tokenUrl.startsWith('https:')) return { status: 'none' };
-  let unreached = false;
-  for (const url of metadataUrls(config.tokenUrl)) {
-    const metadata = await getJson(url, {}).catch(() => null);
-    if (!metadata || metadata.status >= 500 || metadata.status === 429) {
-      unreached = true;
-      continue;
-    }
-    const endpoint = metadata.body.userinfo_endpoint;
-    // Only the metadata of the very server that gave this token: its own token endpoint is the one the sign-in used
-    if (metadata.body.token_endpoint !== config.tokenUrl || typeof endpoint !== 'string' || !endpoint.startsWith('https:')) continue;
-    const answer = await getJson(endpoint, { authorization: `Bearer ${config.accessToken}` });
-    if (answer.status >= 500 || answer.status === 429 || answer.status === 401) return { status: 'later' };
-    const info = answer.body;
-    if (typeof info.sub !== 'string') return { status: 'none' };
-    // An address the server says it never checked is not shown as theirs; the handle it reports is
-    return found((info.email_verified === false ? null : email(info.email)) ?? info.preferred_username);
-  }
-  return unreached ? { status: 'later' } : { status: 'none' };
 }
 
 /* ------------------------------------- reading ------------------------------------- */
@@ -173,10 +94,8 @@ function wayFor(connection: AppConnection): Way | null {
     if (!readGitHubAuth(connection)?.accessToken) return null;
     return { read: async (row) => found(readGitHubAuth(row)?.login), same: (row) => ({ authConfig: row.authConfig }) };
   }
-  const config = signedInConfig(connection);
-  // A token past its time is left to the calls that renew it; it is read at a use after that
-  if (!config || isAccessTokenStale(config)) return null;
-  return { read: readSignedIn, same: (row) => ({ authConfig: row.authConfig }) };
+  // An App connected by its link is never asked
+  return null;
 }
 
 const reading = new Map<string, Promise<void>>();
@@ -239,6 +158,8 @@ export async function accountsRead(): Promise<void> {
  */
 export function ownAccount(connection: AppConnection, repoKeyLogins: readonly (string | null)[] = []): string | undefined {
   if (!connection.ownerId || connection.universeId) return undefined;
+  // Only these two are asked: an address kept for any other App is never shown
+  if (connection.source !== 'ready_made' && connection.source !== 'github') return undefined;
   // GitHub's is read from the sign-in itself, while there is one: a key that was dropped leaves no account to name
   const auth = connection.source === 'github' ? readGitHubAuth(connection) : null;
   const account = connection.source === 'github' ? (auth?.accessToken ? cleanAccount(auth.login) : null) : connection.accountAddress;

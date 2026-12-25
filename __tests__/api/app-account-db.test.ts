@@ -7,7 +7,6 @@ import { NextRequest } from 'next/server';
 
 const mockUser: { current: { id: string; email?: string | null; isGuest?: boolean } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
-jest.mock('@/lib/mcp/outbound-guard', () => ({ ...jest.requireActual('@/lib/mcp/outbound-guard'), checkOutboundUrl: jest.fn(async () => ({ allowed: true })) }));
 
 import { prisma } from '@/lib/db';
 import { setAdapterForTests, type ReadyMadeAdapter, type UseResult } from '@/lib/app-adapter';
@@ -15,11 +14,10 @@ import { forgetOverrides } from '@/lib/app-adapter/settings';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
 import { connectReadyMade } from '@/lib/app-adapter/ready-made';
 import { checkAppUse, disconnect, effectiveServer, grantToBrick, listConnections, readConnection } from '@/lib/app-connections';
-import { accountsRead, setAccountFetchForTests } from '@/lib/app-account';
+import { accountsRead } from '@/lib/app-account';
 import { dropOwnKey } from '@/lib/github/connection';
 import { GET as myApps } from '@/app/api/me/apps/route';
 import { GET as brickServers } from '@/app/api/bots/[id]/mcp-servers/route';
-import { GET as signInReturn } from '@/app/api/oauth/mcp-callback/route';
 import { createBrick } from '@/lib/brick-create';
 import { encryptApiKey } from '@/lib/encryption';
 
@@ -67,7 +65,6 @@ run('the account an App is signed in to', () => {
   afterEach(async () => {
     await accountsRead();
     setAdapterForTests(undefined);
-    setAccountFetchForTests(null);
     global.fetch = fetchBefore;
     mockUser.current = null;
     forgetOverrides();
@@ -254,59 +251,28 @@ run('the account an App is signed in to', () => {
     expect(await shownTo(sara)).toEqual([undefined]);
   });
 
-  const TOKEN_URL = 'https://id.example/realms/noor/protocol/openid-connect/token';
-  const oauth = (scopes: string, extra: Record<string, unknown> = {}) =>
-    prisma.appConnection.create({
-      data: { ownerId: sara, name: 'Notes', serverUrl: 'https://notes.example/mcp', authType: 'oauth', authConfig: encryptApiKey(JSON.stringify({ clientId: 'c', authorizeUrl: 'https://id.example/auth', tokenUrl: TOKEN_URL, scopes, accessToken: 'at-1', ...extra })) },
+  it('never asks a signed-in link who is signed in, and shows no address it may have kept before', async () => {
+    const fetched = jest.fn(async () => new Response('{}', { status: 200 }));
+    global.fetch = fetched as unknown as typeof fetch;
+    // A sign-in that could say who it is: its identity server's person need not be the account that sends
+    const link = await prisma.appConnection.create({
+      data: { ownerId: sara, name: 'Notes', serverUrl: 'https://notes.example/mcp', authType: 'oauth', authConfig: encryptApiKey(JSON.stringify({ clientId: 'c', tokenUrl: 'https://id.example/token', scopes: 'openid email', accessToken: 'at-1' })) },
     });
-  const network = (info: Record<string, unknown>, metadata: Record<string, unknown> = { token_endpoint: TOKEN_URL, userinfo_endpoint: 'https://id.example/realms/noor/userinfo' }) =>
-    jest.fn<Promise<Response>, [string, { headers: Record<string, string> }]>(async (url) => {
-      if (url === 'https://id.example/realms/noor/.well-known/openid-configuration') return new Response(JSON.stringify(metadata), { status: 200 });
-      if (url === 'https://id.example/realms/noor/userinfo') return new Response(JSON.stringify(info), { status: 200 });
-      return new Response('', { status: 404 });
-    });
-
-  it('asks a signed-in link’s own identity server, only when the sign-in already allows it', async () => {
-    const fetched = network({ sub: '1', email: ADDRESS, preferred_username: 'sara' });
-    setAccountFetchForTests(fetched);
-    await oauth('notes.read');
-    await oauth('openid notes.read');
     await listConnections(sara);
     await accountsRead();
     expect(fetched).not.toHaveBeenCalled();
-    await oauth('openid email notes.read');
-    await listConnections(sara);
-    await accountsRead();
-    expect((await shownTo(sara))[2]).toBe(ADDRESS);
-    // The token goes to the identity endpoint only, never to where the server's description is read
-    for (const [url, init] of fetched.mock.calls) expect(!!init.headers.authorization).toBe(url.endsWith('/userinfo'));
+    expect(await row(link.id)).toMatchObject({ accountAddress: null, accountCheckedAt: null });
+    await prisma.appConnection.update({ where: { id: link.id }, data: { accountAddress: ADDRESS } });
+    expect(await shownTo(sara)).toEqual([undefined]);
+    expect((await readConnection(link.id, sara))?.account).toBeUndefined();
   });
 
-  it('takes the handle when the address was never checked, and nothing when the description is another server’s', async () => {
-    setAccountFetchForTests(network({ sub: '1', email: ADDRESS, email_verified: false, preferred_username: 'sara.n' }));
-    const unchecked = await oauth('openid profile');
+  it.each([['email_verified', false], ['email_verified', 'false'], ['verified_email', false], ['emailVerified', 'FALSE']])('takes no address the App says it never checked (%s: %j)', async (field, value) => {
+    setAdapterForTests(fake({ emailAddress: ADDRESS, [field]: value }));
+    const connection = await ready();
     await listConnections(sara);
     await accountsRead();
-    expect((await row(unchecked.id)).accountAddress).toBe('sara.n');
-
-    const fetched = network({ sub: '1', email: ADDRESS }, { token_endpoint: 'https://elsewhere.example/token', userinfo_endpoint: 'https://id.example/realms/noor/userinfo' });
-    setAccountFetchForTests(fetched);
-    const other = await oauth('openid email');
-    await listConnections(sara);
-    await accountsRead();
-    expect((await row(other.id)).accountAddress).toBe('');
-    expect(fetched.mock.calls.some(([url]) => url.endsWith('/userinfo'))).toBe(false);
-  });
-
-  it('clears the old account in the write that saves a new sign-in, then reads the new one', async () => {
-    const connection = await oauth('openid email', { clientSecret: 's' });
-    await prisma.appConnection.update({ where: { id: connection.id }, data: { accountAddress: `old-${tag}@noor.co`, signInNonce: 'n1', signInGeneration: 1, connectedById: sara } });
-    setAccountFetchForTests(network({ sub: '2', email: ADDRESS }));
-    global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'at-2', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch;
-    const state = encryptApiKey(JSON.stringify({ botId: '', serverId: connection.id, connectionId: connection.id, personId: sara, nonce: 'n1', generation: 1, resource: connection.serverUrl, redirectUrl: 'https://play.example/x' }));
-    const back = await signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(state)}`));
-    expect([back.status, back.headers.get('location') ?? (await back.text())].join(' ')).toContain('oauth=success');
-    await accountsRead();
-    expect((await row(connection.id)).accountAddress).toBe(ADDRESS);
+    expect((await row(connection.id)).accountAddress).toBe('');
+    expect(await shownTo(sara)).toEqual([undefined]);
   });
 });

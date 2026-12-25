@@ -5,8 +5,9 @@ import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { ownOrigin } from '@/lib/origin-policy';
 import { takeRefreshLease } from '@/lib/mcp/oauth-refresh';
-import { gitHubRequest, type FetchLike } from '@/lib/github/api';
+import { gitHubRequest, type FetchLike, GITHUB_WHO_MAX } from '@/lib/github/api';
 import { cleanAccount } from '@/lib/app-account-address';
+import { endApprovalsForSignIn } from '@/lib/bot-actions';
 import {
   appJwt,
   getGitHubApp,
@@ -274,9 +275,12 @@ export async function finishGitHubSignIn(state: SignInState, code: string, fetch
     }
     token = answer.access_token;
     let auth = withTokens({ provider: 'github' }, answer, Date.now());
-    const me = await gitHubRequest<{ login?: string; id?: number }>(token, '/user', {}, fetchImpl).catch(() => null);
+    const me = await gitHubRequest<{ login?: string; id?: number }>(token, '/user', { maxBytes: GITHUB_WHO_MAX }, fetchImpl).catch(() => null);
     if (me?.ok) auth = { ...auth, login: me.data.login, githubId: me.data.id };
-    await prisma.appConnection.update({ where: { id: connection.id }, data: { authConfig: sealAuth(auth), accountAddress: cleanAccount(auth.login), accountCheckedAt: null } });
+    await prisma.$transaction(async (tx) => {
+      await tx.appConnection.update({ where: { id: connection.id }, data: { authConfig: sealAuth(auth), accountAddress: cleanAccount(auth.login), accountCheckedAt: null } });
+      await endApprovalsForSignIn(tx, { connectionId: connection.id });
+    });
   } finally {
     await letGo();
   }
@@ -412,7 +416,7 @@ export type OwnKeyOutcome = { status: 'saved'; login: string } | { status: 'refu
 export async function saveOwnKey(connectionId: string, key: string, fetchImpl: FetchLike = fetch): Promise<OwnKeyOutcome> {
   const connection = await prisma.appConnection.findUnique({ where: { id: connectionId } });
   if (!connection || !isGitHubConnection(connection)) return { status: 'gone' };
-  const me = await gitHubRequest<{ login?: string; id?: number }>(key, '/user', {}, fetchImpl).catch(() => null);
+  const me = await gitHubRequest<{ login?: string; id?: number }>(key, '/user', { maxBytes: GITHUB_WHO_MAX }, fetchImpl).catch(() => null);
   if (!me) return { status: 'unavailable' };
   if (!me.ok || typeof me.data.login !== 'string') return { status: 'refused' };
   const auth: GitHubAuth = { provider: 'github', ownKey: true, accessToken: key, login: me.data.login, githubId: me.data.id, reconnectRequired: null };
@@ -421,7 +425,10 @@ export async function saveOwnKey(connectionId: string, key: string, fetchImpl: F
   const letGo = await takeRefreshLease(connectionId);
   if (!letGo) return (await prisma.appConnection.findUnique({ where: { id: connectionId }, select: { id: true } })) ? { status: 'unavailable' } : { status: 'gone' };
   try {
-    await prisma.appConnection.update({ where: { id: connectionId }, data: { authConfig: sealAuth(auth), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), signInNonce: null, accountAddress: cleanAccount(me.data.login), accountCheckedAt: null } });
+    await prisma.$transaction(async (tx) => {
+      await tx.appConnection.update({ where: { id: connectionId }, data: { authConfig: sealAuth(auth), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), signInNonce: null, accountAddress: cleanAccount(me.data.login), accountCheckedAt: null } });
+      await endApprovalsForSignIn(tx, { connectionId });
+    });
   } finally {
     await letGo();
   }

@@ -32,8 +32,12 @@ jest.mock('@/lib/db', () => ({
     user: {
       findUnique: jest.fn(),
     },
+    // The token write and what it ends are one transaction; here it runs on the same mock
+    $transaction: jest.fn(async (work: (tx: unknown) => unknown) => work(jest.requireMock('@/lib/db').prisma)),
   },
 }));
+// What a new sign-in ends is tested against a real database (app-sign-in-approvals-db)
+jest.mock('@/lib/bot-actions', () => ({ endApprovalsForSignIn: jest.fn() }));
 
 // These tests are about the routes' own work; who may use them is tested in bot-permissions and mcp-servers
 jest.mock('@/lib/bot-permissions', () => ({

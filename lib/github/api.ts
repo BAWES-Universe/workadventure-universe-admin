@@ -1,3 +1,4 @@
+import { textUpTo } from '@/lib/bounded-body';
 import { GITHUB_API } from '@/lib/github/app';
 
 /** One answer from GitHub's API: the status, the parsed JSON (or text), and the headers that matter. */
@@ -25,6 +26,9 @@ export function isRateLimited(status: number, headers: Pick<Headers, 'get'>, dat
 
 export const GITHUB_TIMEOUT_MS = 20_000;
 
+/** The most read of an answer about who a token belongs to. */
+export const GITHUB_WHO_MAX = 100_000;
+
 export type FetchLike = typeof fetch;
 
 /**
@@ -34,7 +38,8 @@ export type FetchLike = typeof fetch;
 export async function gitHubRequest<T = unknown>(
   token: string | null,
   path: string,
-  init: { method?: string; body?: unknown; accept?: string; basicAuth?: { user: string; password: string } } = {},
+  /** `maxBytes`: an answer longer than this is not read on and counts as no answer (`ok` false). */
+  init: { method?: string; body?: unknown; accept?: string; basicAuth?: { user: string; password: string }; maxBytes?: number } = {},
   fetchImpl: FetchLike = fetch,
 ): Promise<GitHubAnswer<T>> {
   if (!path.startsWith('/')) throw new Error('A GitHub path starts with /');
@@ -57,7 +62,8 @@ export async function gitHubRequest<T = unknown>(
     redirect: 'manual',
     signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
   });
-  const text = response.status === 204 ? '' : await response.text();
+  const read = response.status === 204 ? '' : init.maxBytes === undefined ? await response.text() : await textUpTo(response, init.maxBytes);
+  const text = read ?? '';
   let data: unknown = text;
   if (text) {
     try {
@@ -68,7 +74,7 @@ export async function gitHubRequest<T = unknown>(
   }
   return {
     status: response.status,
-    ok: response.status >= 200 && response.status < 300,
+    ok: read !== null && response.status >= 200 && response.status < 300,
     data: data as T,
     location: response.headers.get('location'),
     ...(isRateLimited(response.status, response.headers, data) ? { rateLimited: true } : {}),

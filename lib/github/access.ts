@@ -1,7 +1,8 @@
 import { createHash } from 'crypto';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { gitHubRequest, type FetchLike } from '@/lib/github/api';
+import { endApprovalsForSignIn } from '@/lib/bot-actions';
+import { gitHubRequest, type FetchLike, GITHUB_WHO_MAX } from '@/lib/github/api';
 import { getGitHubApp, GITHUB_WEB, installUrl, type GitHubApp } from '@/lib/github/app';
 import { GITHUB_CATALOG_KEY, gitHubToken, gitHubTokenRefused, isGitHubConnection, readGitHubAuth, readWaitingRequests, type TokenOutcome } from '@/lib/github/connection';
 export { listRepoKeys } from '@/lib/github/connection';
@@ -465,7 +466,7 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
   if (!repo) return { status: 'bad_repo' };
   // Only a fine-grained key can be held to this repository: a classic key would let a Brick reach everything its account can
   if (!isOneRepoKey(key)) return { status: 'not_one_repo_key' };
-  const me = await gitHubRequest<{ login?: string }>(key, '/user', {}, fetchImpl).catch(() => null);
+  const me = await gitHubRequest<{ login?: string }>(key, '/user', { maxBytes: GITHUB_WHO_MAX }, fetchImpl).catch(() => null);
   if (!me) return { status: 'unavailable' };
   // GitHub down or busy is no word about the key: only a plain no (401, 403) says it does not take it
   if (me.status >= 500 || me.rateLimited) return { status: 'unavailable' };
@@ -489,13 +490,17 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
     const held = await tx.$queryRaw<Array<{ one: number }>>`SELECT 1 AS one FROM "app_connections" WHERE "id" = ${connectionId} FOR NO KEY UPDATE`;
     // The connection went away (Disconnect) while GitHub was asked: nothing is kept
     if (held.length === 0) return 'gone' as const;
-    const already = await tx.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } }, select: { id: true } });
+    const already = await tx.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } }, select: { id: true, login: true } });
     if (!already && (await tx.gitHubRepoKey.count({ where: { connectionId } })) >= MAX_REPO_KEYS) return 'too_many' as const;
     await tx.gitHubRepoKey.upsert({
       where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } },
       create: { connectionId, repo: repoKeyOf(kept), keyCipher, login },
       update: { keyCipher, login },
     });
+    // Another account now acts for this repository than a card asked about: what was approved for this App ends (lib/bot-actions.ts)
+    const row = already ? null : await tx.appConnection.findUnique({ where: { id: connectionId }, select: { authConfig: true } });
+    const before = already ? already.login : row ? readGitHubAuth(row)?.login : null;
+    if (before?.toLowerCase() !== login.toLowerCase()) await endApprovalsForSignIn(tx, { connectionId });
     return 'saved' as const;
   });
   if (outcome !== 'saved') return { status: outcome };

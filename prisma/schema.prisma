@@ -3580,7 +3580,7 @@ model AvatarSetAuditLog {
 
 // A bot action that waits for a tap, kept so the tap runs it once, survives a restart and never runs twice (#739).
 // Redis may carry notices about it but is never the record. Status: waiting | approved | running | done | failed |
-// couldntConfirm | closed (with closedReason: declined | superseded | expired | stale | cancelled | revoked). Every change
+// couldntConfirm | closed (with closedReason: declined | superseded | expired | stale | cancelled | revoked | signed_in_again). Every change
 // is a conditional update on the status and revision the caller saw, so one tap wins. The tap names only this row's id and
 // revision, never new content: `arguments` is what was shown and what runs.
 model BotActionRequest {

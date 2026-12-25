@@ -26,6 +26,8 @@ import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
 import { readAccountAfterSignIn } from '@/lib/app-account';
+import { endApprovalsForSignIn } from '@/lib/bot-actions';
+import { inOneWrite } from '@/lib/in-one-write';
 import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
 /**
@@ -231,6 +233,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
             where: { id: existing.id },
             data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key', accountAddress: null, accountCheckedAt: null },
           });
+          await endApprovalsForSignIn(tx, { connectionId: existing.id });
           return { status: 'done' as const, id: existing.id, created: false };
         }
         try {
@@ -287,9 +290,12 @@ async function restartIfNotSignedIn(
   // before this moment cannot mark the new sign-in lost.
   const start = await adapter.startConnect({ person: ownerId, toolkit: key, returnUrl, authConfigId });
   const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
-  await db.appConnection.update({
-    where: { id: existing.id },
-    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind, accountAddress: null, accountCheckedAt: null },
+  await inOneWrite(db, async (tx) => {
+    await tx.appConnection.update({
+      where: { id: existing.id },
+      data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind, accountAddress: null, accountCheckedAt: null },
+    });
+    await endApprovalsForSignIn(tx, { connectionId: existing.id });
   });
   return { id: existing.id, redirectUrl: start.redirectUrl, created: false };
 }

@@ -1,6 +1,7 @@
 import { domainToUnicode } from 'node:url';
 import type { AppConnection } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { endApprovalsForSignIn } from '@/lib/bot-actions';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { catalogDefinition } from '@/lib/app-direct/catalog';
@@ -337,6 +338,8 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
           lastWorkedAt: null,
         },
       });
+      // The new key may be another account's: what was approved for the old one ends (lib/bot-actions.ts)
+      await endApprovalsForSignIn(tx, { connectionId: existing.id });
       return { id: updated.id, name: updated.name, created: false };
     }
     const created = await tx.appConnection.create({

@@ -220,12 +220,28 @@ describe('the real adapter speaks the provider as its docs say, against a preten
   });
 
   it('asks who is signed in for the one connected account it names, and never without one', async () => {
-    const adapter = make([answer({ successful: true, data: { emailAddress: 'a@b.example' }, error: null, log_id: 'log_10' })]);
+    const adapter = make([new Response(JSON.stringify({ successful: true, data: { emailAddress: 'a@b.example' }, error: null, log_id: 'log_10' }), { status: 200 })]);
     const ask = { person: 'p', toolkit: 'gmail', tool: 'GMAIL_GET_PROFILE', arguments: { user_id: 'me' } };
     expect((await adapter.whoIs!({ ...ask, providerAccountId: 'ca_1' })).data).toEqual({ emailAddress: 'a@b.example' });
     expect(sent()).toEqual({ user_id: 'p', connected_account_id: 'ca_1', arguments: { user_id: 'me' } });
     await expect(adapter.whoIs!({ ...ask, providerAccountId: '' })).rejects.toThrow('connected account');
     expect(calls).toHaveLength(1);
+  });
+
+  it('reads only so much of an answer about who is signed in', async () => {
+    const ask = { person: 'p', toolkit: 'gmail', tool: 'GMAIL_GET_PROFILE', arguments: {}, providerAccountId: 'ca_1' };
+    let pulled = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        if (pulled > 1_000) controller.close();
+        else controller.enqueue(new TextEncoder().encode('x'.repeat(10_000)));
+      },
+    });
+    await expect(make([new Response(endless, { status: 200 })]).whoIs!(ask)).rejects.toThrow('too long');
+    expect(pulled).toBeLessThan(20);
+    const real = new Response(JSON.stringify({ successful: true, data: { emailAddress: 'a@b.example' }, log_id: 'l' }), { status: 200 });
+    expect((await make([real]).whoIs!(ask)).data).toEqual({ emailAddress: 'a@b.example' });
   });
 
   it('a provider that says no, or is down, is an error and never a success', async () => {
