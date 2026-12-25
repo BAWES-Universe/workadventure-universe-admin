@@ -143,6 +143,23 @@ describe('addresses and long texts', () => {
     expect(event.request.headers).toEqual({ 'user-agent': 'x '.repeat(245) + '[email]' });
   });
 
+  it('masks a token before cutting a header, and leaves no start of one', () => {
+    const agent = 'x '.repeat(240) + 'Bearer abcdefgh12345678';
+    const event = cleanSentryRequest({ request: { headers: { 'user-agent': agent } } });
+    expect(JSON.stringify(event)).not.toContain('abcd');
+  });
+
+  it('takes a name written against a chat id with it', () => {
+    expect(withoutPeople('sara@localhost:443 and sara@192.0.2.1:443')).toBe('[chat id] and [chat id]');
+  });
+
+  it('cleans a copy of the trace name, not the one the SDK holds', () => {
+    const metadata = { dynamicSamplingContext: { transaction: 'GET /x?token=QUERYSECRET' } };
+    const event = cleanSentryRequest({ sdkProcessingMetadata: metadata });
+    expect(event.sdkProcessingMetadata.dynamicSamplingContext.transaction).toBe('GET /x');
+    expect(metadata.dynamicSamplingContext.transaction).toBe('GET /x?token=QUERYSECRET');
+  });
+
   it('sends only the start of a long header', () => {
     const event = cleanSentryRequest({ request: { headers: { 'user-agent': '/'.repeat(100_000), accept: 'a'.repeat(501) } } });
     expect(event.request.headers).toEqual({ 'user-agent': '/'.repeat(500), accept: 'a'.repeat(500) });

@@ -4,6 +4,7 @@
  *
  * It is a list of what is kept, not of what is removed, so a header the app or a proxy adds later is left out too.
  */
+import { withoutCredentialText } from './sentry-credentials';
 
 const KEPT_HEADERS = new Set(['user-agent', 'content-type', 'content-length', 'accept', 'host']);
 
@@ -76,9 +77,14 @@ export function withoutQueries(value: string): string {
  */
 function masked(text: string): string {
   const found: [number, number, string][] = [];
+  let taken = 0;
   for (const match of text.matchAll(CHAT_ID)) {
-    const at = match.index ?? 0;
-    found.push([at, at + match[0].length, '[chat id]']);
+    let start = match.index ?? 0;
+    const end = start + match[0].length;
+    // A name written against it goes too: sara@localhost:443 is no chat id, and sara must not be left behind
+    while (start > taken && NAME_CHAR.test(text[start - 1])) start--;
+    found.push([start, end, '[chat id]']);
+    taken = end;
   }
   let read = 0;
   for (const match of text.matchAll(EMAIL)) {
@@ -90,7 +96,8 @@ function masked(text: string): string {
     read = end;
   }
   if (found.length === 0) return text;
-  found.sort((a, b) => a[0] - b[0]);
+  // Where both begin together it is an email, and is named one
+  found.sort((a, b) => a[0] - b[0] || Number(a[2] === '[chat id]') - Number(b[2] === '[chat id]'));
   let out = '';
   let done = 0;
   for (const [start, end, mask] of found) {
@@ -115,9 +122,9 @@ function bareAddress(value: string): string {
   return value.replace(SIGN_IN, '//').split(/[?#]/, 1)[0];
 }
 
-// Masked before it is cut: a cut can leave the front of an email with too little after it to be known as one
+// Masked before it is cut: a cut can leave the front of an email or a token with too little after it to be known as one
 function cutHeader(value: string): string {
-  return withoutPeople(withoutQueries(value)).slice(0, MAX_HEADER);
+  return withoutCredentialText(withoutPeople(withoutQueries(value))).slice(0, MAX_HEADER);
 }
 
 function keptHeaders(headers: object): Record<string, unknown> {
@@ -170,9 +177,13 @@ export function cleanSentryRequest<E extends object>(event: E): E {
       ...(headers === undefined ? {} : { headers: keptHeaders(headers) }),
     };
   }
-  // The trace's name also travels in the envelope's header, which is written from here
-  const trace = record.sdkProcessingMetadata?.dynamicSamplingContext;
-  if (trace?.transaction) trace.transaction = withoutPeople(withoutQueries(trace.transaction));
+  // The trace's name also travels in the envelope's header, which is written from here. A copy: the SDK still holds the other
+  const metadata = record.sdkProcessingMetadata;
+  const trace = metadata?.dynamicSamplingContext;
+  if (trace?.transaction) {
+    const transaction = withoutPeople(withoutQueries(trace.transaction));
+    record.sdkProcessingMetadata = { ...metadata, dynamicSamplingContext: { ...trace, transaction } };
+  }
   clean(record as Record<string, unknown>, 0, new WeakSet());
   return event;
 }
