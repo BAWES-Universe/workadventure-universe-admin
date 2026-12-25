@@ -14,6 +14,7 @@ import { DELETE, PUT } from '@/app/api/bots/[id]/shared-apps/[connectionId]/rout
 import { PUT as PUT_POLICY } from '@/app/api/bots/[id]/mcp-servers/[serverId]/policy/route';
 import { PATCH as PATCH_SERVER } from '@/app/api/bots/[id]/mcp-servers/[serverId]/route';
 import { POST as LINK } from '@/app/api/ready-made/link/route';
+import { POST as CONFIGURE } from '@/app/api/bots/configuration/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID();
@@ -217,6 +218,30 @@ run('Apps a map Brick owner lets it use', () => {
     expect((await grant()).audience).toBe('everyone');
     await narrowSharesAfterMove(prisma, botId, people.manager.id);
     expect((await grant()).audience).toBe('onlyMe');
+  });
+
+  it('narrows a share when the configuration save moves the Brick', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'everyone' })).status).toBeLessThan(300);
+    const before = await prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: { roomId: true, room: { select: { worldId: true } } } });
+    const lobby = await prisma.room.create({ data: { worldId: before.room!.worldId, slug: `lobby-${tag}`, name: 'Lobby' } });
+    // Another manager of the Brick, not the App’s owner
+    const mover = await prisma.user.create({ data: { uuid: `mover-${tag}`, email: `mover-${tag}@example.test`, name: 'Mover' } });
+    await member(universe, mover.id, managers);
+    try {
+      as(mover.id);
+      const save = (slug: string) =>
+        CONFIGURE(req('POST', { botId, name: 'Greeter', behaviorType: 'idle', roomUrl: `https://play.example.test/@/${tag}/${tag}/${slug}` }));
+      expect((await save(tag)).status).toBe(200);
+      expect((await grant()).audience).toBe('everyone');
+      expect((await save(`lobby-${tag}`)).status).toBe(200);
+      expect((await prisma.bot.findUniqueOrThrow({ where: { id: botId } })).roomId).toBe(lobby.id);
+      expect((await grant()).audience).toBe('onlyMe');
+    } finally {
+      await prisma.bot.update({ where: { id: botId }, data: { roomId: before.roomId } });
+      await prisma.room.delete({ where: { id: lobby.id } });
+      await prisma.user.delete({ where: { id: mover.id } });
+    }
   });
 
   it('never lets the person talking say yes on the owner’s App, keeps names plain and caps what waits for the owner', async () => {
