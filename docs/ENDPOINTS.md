@@ -751,8 +751,8 @@ Authorize access to Room API (gRPC API).
 
 ### GET /api/room-card
 
-The card of a room link sent in chat, as the caller may see it. Called by the game in the browser (CORS, the game's
-origin only).
+The card of a room link sent in chat, as the caller may see it. Called by the game in the browser. CORS follows the
+shared list (`lib/cors.ts`): Orbit's own origin, the game's origin and any in `CORS_ALLOWED_ORIGINS`.
 
 - Query: `path` (required), the room's path `/@/universe/world/room`.
 - Headers: `Authorization: Bearer {sessionId}` for a signed-in person. Without it the caller is a guest.
@@ -760,7 +760,7 @@ origin only).
   when they may enter the room (public, or theirs, or a world they belong to, and not banned from it).
 - `200` `{ "status": "unavailable" }` (signed in) or `{ "status": "sign_in" }` (guest) when they may not, or there is no
   such room. The two are not told apart.
-- `400` not a room path, `401` the session has run out, `403` another origin.
+- `400` not a room path, `401` the session has run out, `403` an origin outside that list.
 
 ---
 
