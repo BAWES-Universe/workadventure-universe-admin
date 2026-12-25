@@ -124,7 +124,8 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
   const at = label && read.lastIndexOf(label) >= 0 ? read.lastIndexOf(label) : read.length;
   const rank = (one) => (after.has(one[1]) ? 0 : 1);
   const nearest = prices.slice().sort((a, b) => rank(a) - rank(b) || Math.abs(a[1] - at) - Math.abs(b[1] - at));
-  const total = Array.from(new Set((latin(words).match(money()) || []).concat(nearest.map((one) => one[0])))).slice(0, 10);
+  const onButton = latin(words).match(money()) || [];
+  const total = Array.from(new Set(onButton.concat(nearest.map((one) => one[0])))).slice(0, 10);
   const entry = fields.length ? fields : Array.from(scope.querySelectorAll("input, select, textarea"));
   const named = (f) => tidy((f.labels && f.labels[0] && f.labels[0].textContent) || f.getAttribute("aria-label") || f.getAttribute("placeholder") || f.name || f.id).slice(0, 60);
   const filled = entry
@@ -134,7 +135,11 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     .slice(0, 20);
   const kept = entry.map((f) => [f.name || f.id || "", f.type || "", secret(f) ? String(f.value || "").length : String(f.value || ""), !!f.checked]);
   const steady = shown.slice(0, 4000).replace(new RegExp(${JSON.stringify(TICKING)}, "gi"), "#");
-  return { kind, what: (said[0] || "a button").slice(0, 200), where: view.location.origin + view.location.pathname, total, filled, holds: [view.location.href, words, total, prices.map((one) => one[0]), kept, steady] };
+  // What a yes holds to: what the button names and what a word for total stands before; only where there is neither, the
+  // form's own prices. Other prices on the page (other things on offer, a ticker) may change and the yes still counts
+  let held = onButton.concat(prices.filter((one) => after.has(one[1])).map((one) => one[0]));
+  if (!held.length) held = amounts(shown).found.map((one) => one[0]);
+  return { kind, what: (said[0] || "a button").slice(0, 200), where: view.location.origin + view.location.pathname, total, filled, holds: [view.location.href, words, held, kept, steady] };
 }`;
 
 /**
