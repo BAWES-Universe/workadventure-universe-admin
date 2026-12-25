@@ -121,4 +121,20 @@ describe('checkMcpApp', () => {
     expect(sent[0].headers['x-goog-api-key']).toBe('good-key');
     expect(sent[0].headers['X-Goog-Api-Key']).toBeUndefined();
   });
+
+  it.each([
+    ['inside an answer that is otherwise fine, when it opens', 'initialize', 200],
+    ['inside an answer that is otherwise fine, when it lists', 'tools/list', 200],
+    ['with a server error’s status', 'initialize', 500],
+    ['with a server error’s status, on the call', 'tools/call', 500],
+  ])('says refused when the app says the key is wrong %s', async (_name, at, status) => {
+    app({ callNeedsKey: false });
+    const open = global.fetch;
+    global.fetch = (async (url: string, init?: RequestInit) => {
+      const message = init?.method === 'DELETE' ? null : JSON.parse(String(init?.body));
+      if (message?.method !== at) return open(url, init);
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Invalid API key' } }), { status, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: false, check: 'refused' });
+  });
 });

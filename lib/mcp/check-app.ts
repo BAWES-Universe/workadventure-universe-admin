@@ -28,8 +28,10 @@ export async function checkMcpApp(server: Server): Promise<CheckedResult> {
   const sends = (server.authType !== 'none' && !!server.authConfig) || Object.keys(server.headers ?? {}).length > 0;
   const result = await testMcpConnection(server);
   if (!result.success) {
-    // Some say a key is wrong with another status (400), in words
-    const turnedAway = result.status === 401 || result.status === 403 || (result.status === 400 && readsAsRefusal(result.errorBody ?? ''));
+    // Some say a key is wrong in words only: with another status (400, 500), or inside an answer that is otherwise fine (200)
+    const words = `${result.error ?? ''} ${result.errorBody ?? ''}`;
+    const nothingThere = [404, 405, 410].includes(result.status ?? 0);
+    const turnedAway = result.status === 401 || result.status === 403 || (!nothingThere && readsAsRefusal(words));
     return sends && turnedAway ? { ...result, check: 'refused' } : result;
   }
   if (!sends) return { ...result, check: 'not-needed' };

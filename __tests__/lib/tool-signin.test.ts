@@ -77,7 +77,9 @@ describe('a real call', () => {
     db.botMcpServer.findFirst.mockResolvedValue({ connectionId: null, signInLostAt: null, noAnswerAt: null, connection: null });
     db.botMcpServer.updateMany.mockResolvedValue({ count: 1 });
     expect(await noteToolWorked('bot-1', 's1', T2)).toEqual({ changed: false });
-    expect(db.botMcpServer.updateMany.mock.calls).toEqual([[{ where: { id: 's1', botId: 'bot-1', OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: T2 } }] }, data: { lastWorkedAt: T2 } }]]);
+    // A call from before a new key or sign-in writes nothing: the time of the last reconnect is part of the rule
+    const where = { id: 's1', botId: 'bot-1', AND: [{ OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: T2 } }] }, { OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: T2 } }] }] };
+    expect(db.botMcpServer.updateMany.mock.calls).toEqual([[{ where, data: { lastWorkedAt: T2 } }]]);
   });
 
   it('is a 404 for a bot with no such server', async () => {

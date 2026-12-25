@@ -133,15 +133,23 @@ async function getAuthorizedBot(botId: string, actorUserId: string): Promise<{ i
 /** How many times a save is re-merged onto a config that changed under it. */
 const SAVE_ATTEMPTS = 3;
 
+const originOf = (url: string): string => (URL.canParse(url) ? new URL(url).origin : url);
+const addressOf = (url: string): string => (URL.canParse(url) ? new URL(url).href : url);
+
 /**
  * Overlay a saved OAuth config onto the stored one (a partial update such as scopes-only
  * is supported). Changing either endpoint URL means switching providers, so the stored
- * tokens are cleared rather than carried over.
+ * tokens are cleared rather than carried over, and so they are when the app's own address
+ * changed (`moved`). A client secret stays with the token address it was given for.
  */
-function mergeOAuthConfig(storedEncrypted: string, incomingRaw: string): string {
+function mergeOAuthConfig(storedEncrypted: string, incomingRaw: string, moved: boolean): string {
   const existingParsed = JSON.parse(decryptApiKey(storedEncrypted));
   const incomingParsed = JSON.parse(incomingRaw);
+  if (incomingParsed.tokenUrl && existingParsed.tokenUrl && originOf(incomingParsed.tokenUrl) !== originOf(existingParsed.tokenUrl) && incomingParsed.clientSecret === undefined) {
+    incomingParsed.clientSecret = null;
+  }
   if (
+    moved ||
     (incomingParsed.authorizeUrl && incomingParsed.authorizeUrl !== existingParsed.authorizeUrl) ||
     (incomingParsed.tokenUrl && incomingParsed.tokenUrl !== existingParsed.tokenUrl)
   ) {
@@ -223,6 +231,17 @@ export async function PATCH(
           { status: 409, headers: corsHeaders(request) }
         );
       }
+    }
+
+    // A saved key or sign-in was given for one address: it is never sent to another one, so a new address asks for it again
+    const moved = validatedData.serverUrl !== undefined && addressOf(validatedData.serverUrl) !== addressOf(existing.serverUrl);
+    const keptSecret = validatedData.authConfig === undefined && !!existing.authConfig;
+    const effectiveType = validatedData.authType ?? existing.authType;
+    if (moved && keptSecret && effectiveType === existing.authType && (effectiveType === 'api-key' || effectiveType === 'bearer')) {
+      return NextResponse.json(
+        { error: `The address changed, so paste the ${effectiveType === 'bearer' ? 'access token' : 'key'} again.` },
+        { status: 400, headers: corsHeaders(request) }
+      );
     }
 
     // Build update data
@@ -380,6 +399,11 @@ export async function PATCH(
         // Switching to 'none' — clear the secret
         updateData.authConfig = null;
       }
+      else if (moved && existing.authType === 'oauth' && existing.authConfig) {
+        // A sign-in's tokens were for the old address: they go, the app's own details stay
+        updateData.authConfig = mergeOAuthConfig(existing.authConfig, '{}', true);
+        mergedFrom = existing.authConfig;
+      }
       // else: keep existing authConfig (unchanged)
     } else if (validatedData.authConfig === null || validatedData.authConfig === '') {
       // Explicitly clearing authConfig
@@ -389,7 +413,7 @@ export async function PATCH(
         // For existing OAuth servers, merge partial updates with the stored config
         // (e.g., frontend sends { scopes: "new" }, merged with existing endpoints/tokens)
         if (existing.authConfig && existing.authType === 'oauth' && effectiveAuthType === 'oauth') {
-          updateData.authConfig = mergeOAuthConfig(existing.authConfig, validatedData.authConfig);
+          updateData.authConfig = mergeOAuthConfig(existing.authConfig, validatedData.authConfig, moved);
           mergedFrom = existing.authConfig;
         } else {
           // Full replacement for non-OAuth or switching auth types
@@ -455,7 +479,7 @@ export async function PATCH(
         });
         if (!current?.authConfig || current.authType !== 'oauth') break;
         expected = current.authConfig;
-        updateData.authConfig = mergeOAuthConfig(current.authConfig, validatedData.authConfig as string);
+        updateData.authConfig = mergeOAuthConfig(current.authConfig, validatedData.authConfig ?? '{}', moved);
       }
       if (!saved) {
         return NextResponse.json(

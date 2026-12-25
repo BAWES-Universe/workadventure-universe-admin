@@ -347,7 +347,8 @@ export async function noteToolWorked(botId: string, serverId: string, at?: Date)
   });
   if (!server) return null;
   const when = clampAt(at);
-  const older = { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: when } }] };
+  // Newer than the last one seen, and not from before a new key or sign-in: a call made with the old one says nothing about the new
+  const older = { AND: [{ OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: when } }] }, { OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: when } }] }] };
   if (server.connectionId) await prisma.appConnection.updateMany({ where: { id: server.connectionId, ...older }, data: { lastWorkedAt: when } });
   else await prisma.botMcpServer.updateMany({ where: { id: serverId, botId, ...older }, data: { lastWorkedAt: when } });
   const state = server.connectionId ? server.connection : server;
