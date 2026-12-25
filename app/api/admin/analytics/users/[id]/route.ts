@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, isPrivileged, viewerUserId, unauthorizedResponse, forbiddenResponse } from '@/lib/access-scope';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemUniverse } from '@/lib/system-user';
 
@@ -29,7 +30,7 @@ export async function GET(
     const skip = (page - 1) * limit;
     
     // Build where clause
-    const where: any = {
+    const where: Prisma.RoomAccessWhereInput = {
       userId: id,
     };
     

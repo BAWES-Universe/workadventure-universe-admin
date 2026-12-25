@@ -94,7 +94,7 @@ describe('POST /api/bots/[id]/access', () => {
     check.mockRejectedValue(new Error('database down'));
     const response = await post({ action: 'chat', person: { signedIn: false } });
     expect(response.status).toBe(500);
-    expect(await response.json()).toEqual({ error: 'Failed to check bot access' });
+    expect(await response.json()).toEqual({ error: 'Failed to check Brick access' });
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     expect(require('@sentry/nextjs').captureException).toHaveBeenCalled();
   });
