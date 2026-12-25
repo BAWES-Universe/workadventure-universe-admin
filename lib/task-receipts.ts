@@ -32,7 +32,8 @@ import {
   type ReceiptOutcome,
   type ReceiptState,
 } from '@/lib/task-receipts-values';
-import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, outcomeNote, outcomeTextOf, type NoteFacts } from '@/lib/task-receipt-words';
+import { isSearchToolkit } from '@/lib/search-apps';
+import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, outcomeNote, outcomeNoteSay, outcomeTextOf, stopSayOf, type NoteFacts, type NoteSay, type StopSay } from '@/lib/task-receipt-words';
 import { isOver } from '@/lib/computer-values';
 import { isUnconfirmedRun } from '@/lib/instant/values';
 
@@ -61,8 +62,12 @@ export interface ActivityItem {
   outcome: ActivityOutcome;
   /** The words for `outcome` ("Partly done"; see `lib/task-receipt-words.ts`). */
   outcomeText: string;
+  /** For a stopped headline: which stop it says, for a page to word it in the reader's language. */
+  outcomeSay?: StopSay;
   /** The sentence under a partly done receipt ("Two steps worked and one didn’t. Nothing was taken for the one that didn’t."); null otherwise. */
   outcomeNote: string | null;
+  /** The same sentence piece by piece, for a page to word it in the reader's language. Absent when there is no sentence. */
+  noteSay?: NoteSay[];
   /** Each Instant action of the task and how it ended. Empty for a task with none (a computer's). */
   actions: ActivityAction[];
   /** What the person pays for the task, net of anything given back: null when nothing, and while a refund is still pending (the net amount is said once it is settled). */
@@ -84,6 +89,8 @@ export interface ActivityAction {
   outcome: ActionOutcome;
   /** "Gmail · didn't work" */
   text: string;
+  /** A search App sends nothing anywhere, so what could not be confirmed is that it finished, never a delivery. */
+  search?: true;
   /** "Nothing taken" for an action that did not work or could not be confirmed ("Hold being released" while its credit is still on hold); null for one that did (what it took is on the receipt's own lines). */
   takenText: string | null;
   /**
@@ -660,6 +667,8 @@ function itemOf(header: Header, events: readonly LineEvent[], botName: string, r
     ...(appCharges.length > 0 ? { appCharges } : {}),
     ...(spent !== null ? { netMicros: spent } : {}),
   };
+  const stopSay = stopSayOf(outcome, { stoppedBy: header.stoppedBy, givenBack: header.job === 'returned' });
+  const noteSay = outcomeNoteSay(outcome, header.actions, facts);
   return {
     id: header.id,
     title: header.title,
@@ -670,6 +679,8 @@ function itemOf(header: Header, events: readonly LineEvent[], botName: string, r
     outcome,
     outcomeText: outcomeTextOf(outcome, { stoppedBy: header.stoppedBy, refundPendingMicros: header.refund.pendingMicros, givenBack: header.job === 'returned' }),
     outcomeNote: outcomeNote(outcome, header.actions, facts),
+    ...(stopSay ? { outcomeSay: stopSay } : {}),
+    ...(noteSay ? { noteSay } : {}),
     actions: header.actions.map((action): ActivityAction => {
       // A run let go unconfirmed was never charged and is never charged later (its hold goes back whatever late evidence says), so a worked action on it shows no amount taken: its hold wording
       // comes from the run's own money state, not from what the action says now. An ordinary worked run shows what the books took (or settlement pending), as ever
@@ -679,7 +690,7 @@ function itemOf(header: Header, events: readonly LineEvent[], botName: string, r
       const wasReleased = (action.outcome === 'unknown' || (action.outcome === 'worked' && letGo)) && !held && header.releasedRuns.has(action.run);
       const released = wasReleased ? releasedOf(action.run) : 0;
       const takenText = held ? HOLD_BEING_RELEASED : released > 0 || (action.outcome === 'worked' && wasReleased) ? HOLD_RELEASED : action.outcome === 'worked' ? null : NOTHING_TAKEN;
-      return { label: action.label, outcome: action.outcome, text: actionWords(action.label, action.outcome), takenText, ...(taken === null ? {} : { amountMicros: taken }), ...(released > 0 ? { releasedMicros: released } : {}) };
+      return { label: action.label, outcome: action.outcome, text: actionWords(action.label, action.outcome), ...(action.outcome === 'unknown' && isSearchToolkit(action.label) ? { search: true as const } : {}), takenText, ...(taken === null ? {} : { amountMicros: taken }), ...(released > 0 ? { releasedMicros: released } : {}) };
     }),
     spentMicros: spent,
     ...(header.refund.returnedMicros > 0 && header.refund.pendingMicros === 0 ? { returnedMicros: header.refund.returnedMicros } : {}),

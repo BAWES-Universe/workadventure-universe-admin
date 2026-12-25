@@ -92,6 +92,35 @@ const countWord = (n: number): string => COUNT_WORDS[n] ?? String(n);
 const capital = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
 const listOf = (items: readonly string[]): string => (items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`);
 
+/** Which of our own stops a stopped headline says, for a page to word it in the reader's language. */
+export interface StopSay {
+  stoppedBy: keyof typeof STOPPED_WORDS;
+  givenBack?: true;
+}
+
+export function stopSayOf(outcome: ActivityOutcome, facts: { stoppedBy?: string | null; givenBack?: boolean } = {}): StopSay | null {
+  const by = facts.stoppedBy;
+  if (outcome !== 'stopped' || !by || !Object.hasOwn(STOPPED_WORDS, by)) return null;
+  return { stoppedBy: by as StopSay['stoppedBy'], ...(facts.givenBack && (by === 'pool' || by === 'updated') ? { givenBack: true as const } : {}) };
+}
+
+/** One sentence under a receipt: which it is, with its numbers and App names, for a page to word it in the reader's language. */
+export interface NoteSay {
+  s: string;
+  micros?: number;
+  count?: number;
+  worked?: number;
+  failed?: number;
+  unknown?: number;
+  apps?: string[];
+  /** Beside `apps` (released), the Apps whose hold is still being released. */
+  held?: string[];
+}
+
+/** The English sentence beside what it says. */
+type Part = [english: string, say: NoteSay];
+const part = (english: string, s: string, numbers: Omit<NoteSay, 's'> = {}): Part => [english, { s, ...numbers }];
+
 /** What the receipt knows beyond its actions, for the sentence under it. */
 export interface NoteFacts {
   /**
@@ -139,9 +168,19 @@ export interface NoteFacts {
  * behind a refunded computer. What was taken is only ever said from the books' amounts the caller passes in; a hold still on is said as a hold being released.
  */
 export function outcomeNote(outcome: ActivityOutcome, actions: readonly { outcome: ActionOutcome; label?: string }[], facts: NoteFacts = {}): string | null {
+  const parts = noteParts(outcome, actions, facts);
+  return parts === null ? null : parts.map(([english]) => english).join(' ').trim();
+}
+
+/** The same sentence as `outcomeNote`, piece by piece in the same order. */
+export function outcomeNoteSay(outcome: ActivityOutcome, actions: readonly { outcome: ActionOutcome; label?: string }[], facts: NoteFacts = {}): NoteSay[] | null {
+  return noteParts(outcome, actions, facts)?.map(([, say]) => say) ?? null;
+}
+
+function noteParts(outcome: ActivityOutcome, actions: readonly { outcome: ActionOutcome; label?: string }[], facts: NoteFacts): Part[] | null {
   // Refunded needs nothing more said, except why when the computer could not reach our own service: the person is told that, in the approved words
-  if (outcome === 'refunded' && facts.job === 'returned' && facts.unreachable) return UNREACHABLE_WORDS;
-  if (outcome === 'refunded' && facts.job === 'returned' && facts.reached) return REACHED_WORDS;
+  if (outcome === 'refunded' && facts.job === 'returned' && facts.unreachable) return [part(UNREACHABLE_WORDS, 'unreachable_service')];
+  if (outcome === 'refunded' && facts.job === 'returned' && facts.reached) return [part(REACHED_WORDS, 'reached')];
   if (outcome === 'done' || outcome === 'refunded') return null;
   const steps: ActionOutcome[] = [...actions.map((action) => action.outcome), ...(facts.job ? [facts.job === 'worked' ? ('worked' as const) : ('failed' as const)] : [])];
   const count = (wanted: ActionOutcome) => steps.filter((step) => step === wanted).length;
@@ -155,43 +194,64 @@ export function outcomeNote(outcome: ActivityOutcome, actions: readonly { outcom
   const pending = facts.refundPendingMicros !== undefined && facts.refundPendingMicros > 0;
 
   // What the computer cost, said for each way it can have ended
-  const computer: string[] = [];
+  const computer: Part[] = [];
   if (facts.job === 'returned') {
-    if (pending) computer.push(`Computer cost of ${dollars(facts.refundPendingMicros ?? 0)} refund pending.`);
-    else if (facts.returnedMicros !== undefined && facts.returnedMicros > 0) computer.push(`Computer cost of ${dollars(facts.returnedMicros)} was given back.`);
+    if (pending) computer.push(part(`Computer cost of ${dollars(facts.refundPendingMicros ?? 0)} refund pending.`, 'computer_refund_pending', { micros: facts.refundPendingMicros ?? 0 }));
+    else if (facts.returnedMicros !== undefined && facts.returnedMicros > 0) computer.push(part(`Computer cost of ${dollars(facts.returnedMicros)} was given back.`, 'computer_given_back', { micros: facts.returnedMicros }));
   } else if (computerKnown) {
-    if (facts.computerMicros === null) computer.push('Computer time price not known yet.');
-    else computer.push(facts.deciding !== undefined ? `Computer time ${dollars(facts.computerMicros ?? 0)} is charged for now.` : `Computer time used ${dollars(facts.computerMicros ?? 0)}.`);
+    const micros = facts.computerMicros ?? 0;
+    if (facts.computerMicros === null) computer.push(part('Computer time price not known yet.', 'computer_price_unknown'));
+    else computer.push(facts.deciding !== undefined ? part(`Computer time ${dollars(micros)} is charged for now.`, 'computer_for_now', { micros }) : part(`Computer time used ${dollars(micros)}.`, 'computer_used', { micros }));
   }
   // What each App that worked took (for a task with a computer; any other task has its lines)
-  const charged: string[] = hasComputer
-    ? (facts.appCharges ?? []).map((charge) => (charge.micros === null ? (charge.settling ? `${appLabel(charge.label)}: ${SETTLEMENT_PENDING.toLowerCase()}.` : `${appLabel(charge.label)} price not known yet.`) : `${appLabel(charge.label)} charged ${dollars(charge.micros)}.`))
+  const charged: Part[] = hasComputer
+    ? (facts.appCharges ?? []).map((charge) => {
+        const app = appLabel(charge.label);
+        if (charge.micros !== null) return part(`${app} charged ${dollars(charge.micros)}.`, 'app_charged', { apps: [app], micros: charge.micros });
+        return charge.settling ? part(`${app}: ${SETTLEMENT_PENDING.toLowerCase()}.`, 'app_settling', { apps: [app] }) : part(`${app} price not known yet.`, 'app_price_unknown', { apps: [app] });
+      })
     : [];
   // What was taken for the actions that did not work
-  const taken: string[] = [];
+  const taken: Part[] = [];
   if (notWorked.length > 0) {
-    if (facts.holdPending) taken.push('We’re releasing your hold.');
-    else if (facts.releasedMicros !== undefined && facts.releasedMicros > 0) taken.push(`Your hold of ${dollars(facts.releasedMicros)} was released.`);
-    else if (hasComputer) for (const label of labels) taken.push(`${label} charged $0.`);
-    else if (notWorked.every((action) => action.outcome === 'failed') && outcome === 'partial') taken.push(`Nothing was taken for ${notWorked.length === 1 ? 'the one that didn’t' : 'the ones that didn’t'}.`);
-    else taken.push(`Nothing was taken for ${notWorked.length === 1 ? 'it' : 'them'}.`);
+    if (facts.holdPending) taken.push(part('We’re releasing your hold.', 'releasing_hold'));
+    else if (facts.releasedMicros !== undefined && facts.releasedMicros > 0) taken.push(part(`Your hold of ${dollars(facts.releasedMicros)} was released.`, 'hold_released', { micros: facts.releasedMicros }));
+    else if (hasComputer) for (const label of labels) taken.push(part(`${label} charged $0.`, 'app_charged', { apps: [label], micros: 0 }));
+    else if (notWorked.every((action) => action.outcome === 'failed') && outcome === 'partial') taken.push(part(`Nothing was taken for ${notWorked.length === 1 ? 'the one that didn’t' : 'the ones that didn’t'}.`, 'nothing_for_failed', { count: notWorked.length }));
+    else taken.push(part(`Nothing was taken for ${notWorked.length === 1 ? 'it' : 'them'}.`, 'nothing_for_them', { count: notWorked.length }));
   }
   // What the person pays in all, once everything is settled
-  const net: string[] = hasComputer && facts.netMicros !== undefined && facts.netMicros !== null && !pending && facts.returnedMicros !== undefined && facts.returnedMicros > 0 ? [`You pay ${dollars(facts.netMicros)} in all.`] : [];
+  const net: Part[] = hasComputer && facts.netMicros !== undefined && facts.netMicros !== null && !pending && facts.returnedMicros !== undefined && facts.returnedMicros > 0 ? [part(`You pay ${dollars(facts.netMicros)} in all.`, 'you_pay', { micros: facts.netMicros })] : [];
 
   const after = [...computer, ...charged, ...taken, ...net];
-  const stoppedSaid = (by: string | null | undefined): string[] =>
-    by === 'rule' ? ['The computer stopped at your spending rule.'] : by === 'allowance' ? ['The computer stopped because your computer time ran out.'] : by === 'person' ? ['You stopped the computer.'] : by === 'pool' ? ['The computer stopped because our computers were busy.'] : [];
+  const stoppedSaid = (by: string | null | undefined): Part[] =>
+    by === 'rule'
+      ? [part('The computer stopped at your spending rule.', 'stopped_rule')]
+      : by === 'allowance'
+      ? [part('The computer stopped because your computer time ran out.', 'stopped_allowance')]
+      : by === 'person'
+      ? [part('You stopped the computer.', 'stopped_person')]
+      : by === 'pool'
+      ? [part('The computer stopped because our computers were busy.', 'stopped_pool')]
+      : [];
   if (outcome === 'partial') {
     if (worked === 0 || failed + unknown === 0) return null;
     // A computer that failed on our side, beside an App that worked: said as that (the blanket "you weren’t charged" is never said beside an App that was), with what came back, what the App took and what the person pays in all
     if (facts.job === 'returned') {
-      const lead = facts.unreachable
-        ? `We couldn’t reach our own service, so the computer part didn’t finish, and its time${pending ? ` (${dollars(facts.refundPendingMicros ?? 0)}) is refund pending.` : `${facts.returnedMicros !== undefined && facts.returnedMicros > 0 ? ` (${dollars(facts.returnedMicros)})` : ''} was given back.`}`
+      const waiting = facts.refundPendingMicros ?? 0;
+      const back = facts.returnedMicros !== undefined && facts.returnedMicros > 0 ? facts.returnedMicros : null;
+      const lead: Part = facts.unreachable
+        ? pending
+          ? part(`We couldn’t reach our own service, so the computer part didn’t finish, and its time (${dollars(waiting)}) is refund pending.`, 'part_unreachable_pending', { micros: waiting })
+          : part(`We couldn’t reach our own service, so the computer part didn’t finish, and its time${back !== null ? ` (${dollars(back)})` : ''} was given back.`, 'part_unreachable', back !== null ? { micros: back } : {})
         : pending
-        ? `The computer part didn’t finish because of a problem on our side. Its time (${dollars(facts.refundPendingMicros ?? 0)}) is refund pending.`
-        : `The computer part didn’t finish because of a problem on our side, and its time${facts.returnedMicros !== undefined && facts.returnedMicros > 0 ? ` (${dollars(facts.returnedMicros)})` : ''} was given back.`;
-      const apps = (facts.appCharges ?? []).map((charge) => (charge.micros === null ? (charge.settling ? `${appLabel(charge.label)} worked. Its charge is ${SETTLEMENT_PENDING.toLowerCase()}.` : `${appLabel(charge.label)} worked. Its price is not known yet.`) : `${appLabel(charge.label)} worked and was charged ${dollars(charge.micros)}.`));
+        ? part(`The computer part didn’t finish because of a problem on our side. Its time (${dollars(waiting)}) is refund pending.`, 'part_problem_pending', { micros: waiting })
+        : part(`The computer part didn’t finish because of a problem on our side, and its time${back !== null ? ` (${dollars(back)})` : ''} was given back.`, 'part_problem', back !== null ? { micros: back } : {});
+      const apps = (facts.appCharges ?? []).map((charge) => {
+        const app = appLabel(charge.label);
+        if (charge.micros !== null) return part(`${app} worked and was charged ${dollars(charge.micros)}.`, 'app_worked_charged', { apps: [app], micros: charge.micros });
+        return charge.settling ? part(`${app} worked. Its charge is ${SETTLEMENT_PENDING.toLowerCase()}.`, 'app_worked_settling', { apps: [app] }) : part(`${app} worked. Its price is not known yet.`, 'app_worked_price_unknown', { apps: [app] });
+      });
       // An App that was let go unconfirmed and was delivered after all (nothing charged, its hold released): said first, then what became of the computer, in the approved words
       const late = (facts.deliveredAfterRelease ?? []).map(appLabel);
       // Each delivery says its own hold: still on ("is being released") or acknowledged ("was released"), so one run's release is never said for another's, not even for another run of the same App. Without the
@@ -201,11 +261,12 @@ export function outcomeNote(outcome: ActivityOutcome, actions: readonly { outcom
       // A search App (Exa, Tavily) sent nothing anywhere: it confirmed a step completed, and nothing was charged for that step (never "delivered", never a hold said for it)
       const searchIndexes = (facts.deliveredAfterRelease ?? []).map((toolkit, index) => (isSearchToolkit(toolkit) ? index : -1)).filter((index) => index >= 0);
       const sentIndexes = late.map((_label, index) => index).filter((index) => !searchIndexes.includes(index));
-      const holdsSaid = (indexes: readonly number[]): string => {
+      const holdsSaid = (indexes: readonly number[]): Part => {
         const allHeld = indexes.every((index) => heldOf(index));
         const noneHeld = indexes.every((index) => !heldOf(index));
-        if (allHeld) return indexes.length === 1 ? 'Its hold is being released.' : 'Their holds are being released.';
-        if (noneHeld) return indexes.length === 1 ? 'Its hold was released.' : 'Their holds were released.';
+        const count = indexes.length;
+        if (allHeld) return part(count === 1 ? 'Its hold is being released.' : 'Their holds are being released.', 'holds_releasing', { count });
+        if (noneHeld) return part(count === 1 ? 'Its hold was released.' : 'Their holds were released.', 'holds_released', { count });
         // Mixed: said per App, the runs of one App with the same hold counted together ("Gmail’s holds were released")
         const said = (held: boolean): string[] => {
           const counts = new Map<string, number>();
@@ -214,26 +275,41 @@ export function outcomeNote(outcome: ActivityOutcome, actions: readonly { outcom
           });
           return [...counts].map(([label, count]) => (held ? `${label}’s ${count > 1 ? 'holds are' : 'hold is'} being released` : `${label}’s ${count > 1 ? 'holds were' : 'hold was'} released`));
         };
-        return `${listOf(said(false))} and ${listOf(said(true))}.`;
+        const appsOf = (held: boolean): string[] => [...new Set(indexes.filter((index) => heldOf(index) === held).map((index) => late[index]))];
+        return part(`${listOf(said(false))} and ${listOf(said(true))}.`, 'holds_mixed', { apps: appsOf(false), held: appsOf(true) });
       };
-      const searchSaid = searchIndexes.length === 0 ? [] : [`${listOf(searchIndexes.map((index) => late[index]))} confirmed ${searchIndexes.length === 1 ? 'the step' : 'the steps'} completed.`, `You weren’t charged for ${searchIndexes.length === 1 ? 'that step' : 'those steps'}.`];
-      const sentSaid = sentIndexes.length === 0 ? [] : [`${listOf(sentIndexes.map((index) => late[index]))} ${sentIndexes.length === 1 ? 'was' : 'were'} delivered.`, holdsSaid(sentIndexes)];
+      const searching = searchIndexes.map((index) => late[index]);
+      const searchSaid: Part[] =
+        searchIndexes.length === 0
+          ? []
+          : [
+              part(`${listOf(searching)} confirmed ${searchIndexes.length === 1 ? 'the step' : 'the steps'} completed.`, 'search_confirmed', { apps: searching, count: searching.length }),
+              part(`You weren’t charged for ${searchIndexes.length === 1 ? 'that step' : 'those steps'}.`, 'search_not_charged', { count: searching.length }),
+            ];
+      const sent = sentIndexes.map((index) => late[index]);
+      const sentSaid: Part[] = sentIndexes.length === 0 ? [] : [part(`${listOf(sent)} ${sent.length === 1 ? 'was' : 'were'} delivered.`, 'delivered', { apps: sent, count: sent.length }), holdsSaid(sentIndexes)];
       const lateSaid = [...searchSaid, ...sentSaid];
-      const computerSaid = lateSaid.length > 0 && !facts.unreachable ? `The computer part didn’t finish and its cost ${pending ? 'is being returned' : 'was returned'}.` : lead;
-      return [...lateSaid, computerSaid, ...apps, ...taken, ...net].join(' ');
+      const computerSaid = lateSaid.length > 0 && !facts.unreachable ? part(`The computer part didn’t finish and its cost ${pending ? 'is being returned' : 'was returned'}.`, pending ? 'part_returning' : 'part_returned') : lead;
+      return [...lateSaid, computerSaid, ...apps, ...taken, ...net];
     }
-    const parts = [`${capital(countWord(worked))} ${worked === 1 ? 'step' : 'steps'} worked`];
-    const rest = [failed > 0 ? `${countWord(failed)} didn’t` : null, unknown > 0 ? `${countWord(unknown)} couldn’t be confirmed` : null].filter((part): part is string => part !== null);
+    const rest = [failed > 0 ? `${countWord(failed)} didn’t` : null, unknown > 0 ? `${countWord(unknown)} couldn’t be confirmed` : null].filter((piece): piece is string => piece !== null);
+    const steps = part(`${capital(countWord(worked))} ${worked === 1 ? 'step' : 'steps'} worked and ${rest.join(' and ')}.`, 'steps', { worked, failed, unknown });
     // A computer cost that is only provisional while Orbit decides is said beside the steps
-    const deciding = facts.deciding === undefined ? [] : [STILL_CHECKING];
-    const stopped = facts.job !== 'stopped' ? [] : stoppedSaid(facts.stoppedBy).length > 0 ? stoppedSaid(facts.stoppedBy) : ['The computer was stopped before it finished.'];
-    return [`${parts[0]} and ${rest.join(' and ')}.`, ...stopped, ...deciding, ...after].join(' ').trim();
+    const deciding = facts.deciding === undefined ? [] : [part(STILL_CHECKING, 'still_checking')];
+    const stopped = facts.job !== 'stopped' ? [] : stoppedSaid(facts.stoppedBy).length > 0 ? stoppedSaid(facts.stoppedBy) : [part('The computer was stopped before it finished.', 'stopped_other')];
+    return [steps, ...stopped, ...deciding, ...after];
   }
-  if (outcome === 'failed') return [facts.job === 'returned' && facts.unreachable ? UNREACHABLE_WORDS : 'It didn’t finish.', ...after].join(' ');
-  if (outcome === 'stopped') return ['It stopped before it finished, and nothing was confirmed as done.', ...after].join(' ');
-  if (outcome === 'refund_pending') return [...(facts.job === 'returned' && facts.unreachable ? ['We couldn’t reach our own service.'] : []), `We’re returning ${dollars(facts.refundPendingMicros ?? 0)} to your credit.`, ...charged, ...taken].join(' ');
-  if (outcome === 'deciding') return [STILL_CHECKING, ...computer, ...charged, ...taken].join(' ');
+  if (outcome === 'failed') return [facts.job === 'returned' && facts.unreachable ? part(UNREACHABLE_WORDS, 'unreachable_service') : part('It didn’t finish.', 'didnt_finish'), ...after];
+  if (outcome === 'stopped') return [part('It stopped before it finished, and nothing was confirmed as done.', 'stopped_nothing_done'), ...after];
+  if (outcome === 'refund_pending')
+    return [
+      ...(facts.job === 'returned' && facts.unreachable ? [part('We couldn’t reach our own service.', 'service_unreached')] : []),
+      part(`We’re returning ${dollars(facts.refundPendingMicros ?? 0)} to your credit.`, 'returning', { micros: facts.refundPendingMicros ?? 0 }),
+      ...charged,
+      ...taken,
+    ];
+  if (outcome === 'deciding') return [part(STILL_CHECKING, 'still_checking'), ...computer, ...charged, ...taken];
   // unconfirmed
   const names = labels.length > 0 ? listOf(labels) : 'it';
-  return [`We couldn’t confirm whether ${names} finished.`, ...after].join(' ');
+  return [part(`We couldn’t confirm whether ${names} finished.`, 'unconfirmed', { apps: labels }), ...after];
 }
