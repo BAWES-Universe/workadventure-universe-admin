@@ -100,6 +100,17 @@ run('goals and tasks on the Usage page', () => {
     expect(now.runs.map((run) => run.steps)).toEqual([1]);
   });
 
+  it('counts the figures over the runs’ own stretch when no window is running', async () => {
+    const rana = await person('rana');
+    const finished = await ran((await item(rana, {})).id);
+    await replies(rana, 1, { channel: 'task', brickRunId: finished.id });
+    await replies(rana, 2);
+    await recordGrant({ personId: rana.id, settlement: 'gift', startsAt: new Date(Date.now() - 1000), endsAt: new Date(Date.now() + 3_600_000), givenById: rana.id, grantKey: `goalusage-none-${randomUUID()}`, noLimit: true });
+    const now = await goalUsage(rana.id);
+    expect(now).toMatchObject({ state: 'no_limit', split: { chat: 2, tasks: 1, inFlight: 0 } });
+    expect(now.runs.map((run) => run.steps)).toEqual([1]);
+  });
+
   it('says the window is full when chat used it all', async () => {
     const lina = await person('lina');
     await openWindow(lina);

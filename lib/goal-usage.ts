@@ -97,17 +97,20 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
   // With no personal limit nothing is held, and the runs are still theirs to see: those of the running window, or of the last window's length
   let since = standing.windowStart;
-  if (standing.noLimit) {
-    const running = await prisma.replyWindow.findUnique({ where: { key: `ua:person:${personId}` }, select: { startedAt: true } });
-    const length = limits.windowHours * 60 * 60 * 1000;
-    since = running && running.startedAt.getTime() + length > now.getTime() ? running.startedAt : new Date(now.getTime() - length);
+  let split = { chat: standing.chat, tasks: standing.tasks, inFlight: standing.inFlight };
+  if (standing.noLimit && !since) {
+    // No window is running: the figures are counted over the same stretch as the runs, so they add up
+    since = new Date(now.getTime() - limits.windowHours * 60 * 60 * 1000);
+    const [counted] = await prisma.$queryRaw<{ counted: bigint; tasks: bigint }[]>(Prisma.sql`
+      SELECT count(*) AS counted, count(*) FILTER (WHERE a."channel" = 'task') AS tasks FROM "bots_ai_usage" a WHERE ${countedUsage(personId, since)}`);
+    split = { ...split, chat: Number(counted.counted) - Number(counted.tasks), tasks: Number(counted.tasks) };
   }
   return {
     state: standing.noLimit ? 'no_limit' : standing.hold ?? 'ok',
     total: standing.total,
     percent: standing.percent,
     share: standing.share,
-    split: { chat: standing.chat, tasks: standing.tasks, inFlight: standing.inFlight },
+    split,
     resumesAt: standing.resumesAt?.toISOString() ?? null,
     windowStartedAt: since?.toISOString() ?? null,
     replies: { perWindow: perWindow * (extra?.multiplier ?? 1), exception: perWindow !== limits.signedIn, extra: extra !== null && (extra.noLimit || (extra.multiplier ?? 1) > 1), windowHours: limits.windowHours },
