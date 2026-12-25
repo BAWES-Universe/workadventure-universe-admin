@@ -1,4 +1,7 @@
-import { actionOutcomeOfRun, activityIdOf, categoryOf, computerTakenOf, withComputerRefund, jobActivityIdOf, outcomeOfActions, outcomeOfRuns, readActions, readActivityId, receiptLines, receiptLink, spentOf, stateOfOutcome, takenForRun, type LineEvent } from '@/lib/task-receipts-values';
+import { actionOutcomeOfRun, activityIdOf, categoryOf, computerTakenOf, withComputerRefund, jobActivityIdOf, outcomeOfActions, outcomeOfRuns, readActions, readActivityId, receiptLines as linesBuilt, receiptLink, spentOf, stateOfOutcome, takenForRun, type LineEvent } from '@/lib/task-receipts-values';
+
+/** The words of each line; what a line says for another language is checked on its own below. */
+const receiptLines = (...args: Parameters<typeof linesBuilt>) => linesBuilt(...args).map(({ say: _say, ...line }) => line);
 
 const event = (over: Partial<LineEvent>): LineEvent => ({ kind: 'app_use', route: 'instant', quantity: 1, costMicros: 30_000, detail: null, ...over });
 
@@ -237,5 +240,24 @@ describe('what one Instant run took (takenForRun)', () => {
     expect(takenForRun(events, 'c')).toBeNull();
     expect(takenForRun(events, 'd')).toBeNull();
     expect(takenForRun(events, 'zzz')).toBeNull();
+  });
+});
+
+describe('what a receipt line says, for another language', () => {
+  const event = (over: Partial<LineEvent>): LineEvent => ({ kind: 'computer_time', route: 'computer', quantity: 1, costMicros: null, detail: null, payerKind: null, pool: null, ...over }) as LineEvent;
+
+  it('gives the kind and the numbers beside the English words', () => {
+    const lines = linesBuilt(
+      [event({ quantity: 360, costMicros: 50_000 }), event({ kind: 'model_call', route: 'own-key', payerKind: 'person', pool: 'computer' }), event({ kind: 'model_call', route: 'universe-ai', detail: { replyFor: 'm1' } })],
+      'Teal Brick',
+      { waitedSeconds: 660 },
+    );
+    expect(lines.map((line) => line.say)).toEqual([
+      { what: 'computer', seconds: 360 },
+      { what: 'thinking', name: 'Teal Brick', note: 'own_key' },
+      { what: 'replies', replies: 1 },
+      { what: 'waiting', seconds: 660, note: 'not_counted' },
+      { what: 'waking', note: 'not_counted' },
+    ]);
   });
 });
