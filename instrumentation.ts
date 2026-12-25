@@ -54,6 +54,13 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Who used a page's AI is kept for that day's limits only. A failure here never takes the server down.
+    try {
+      const { startPageAiSweep } = await import("./lib/page-ai/sweep");
+      startPageAiSweep();
+    } catch (error) {
+      console.error("[PageAi] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");

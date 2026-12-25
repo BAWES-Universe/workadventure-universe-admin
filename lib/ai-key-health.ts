@@ -221,11 +221,13 @@ export type KeyCheck =
  * not on the list is asked too (a list can miss an alias that chat accepts, so the chat reply decides, not the list).
  * A model list can answer while chat does not (the model was removed, the credit ran out).
  *
+ * A Down key saved with no check model is asked on the models its provider lists, and comes back only when one replies.
+ *
  * Since #575 the saved model is only the key's check model: bots pick their own. When the provider no longer has it but
  * lists others, one of those (its suggested model, else the first) becomes the check model and is asked instead, so a key
  * is never marked Down for one model it dropped (`checkModel` says which, for `checkAndRecord` to save).
  */
-export async function checkKey(key: KeyRow): Promise<KeyCheck> {
+export async function checkKey(key: KeyRow, { askChat = false }: { askChat?: boolean } = {}): Promise<KeyCheck> {
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
   if (!info) return { ok: false, reason: 'stopped', message: 'This key’s type is not known.' };
   let apiKey: string | undefined;
@@ -239,7 +241,15 @@ export async function checkKey(key: KeyRow): Promise<KeyCheck> {
   if (!models.ok && !models.noList) return failed(models);
   // A provider with no model list (typed model) is asked for a chat reply every time: nothing else proves the key
   // A kind whose model list is public proves nothing about the key, so only a chat reply does
-  if (key.model && (!models.ok || info.keyCheck.type === 'chat' || key.downSince || !models.models.includes(cleanModelId(key.model, info.kind)))) {
+  // A key saved with no check model, when a reply has to be seen: the models its provider lists are asked, as a bot would ask
+  if (!key.model && models.ok && (askChat || (key.downSince && models.models.length > 0))) {
+    const usable = models.models.filter((model) => models.facts?.[model]?.tools !== false);
+    const found = await firstAnswering({ kind: info.kind, address, apiKey, withTool: true }, usable, info.suggestedModel, undefined, models.facts);
+    if (!found.ok && found.reason !== 'request') return failed(found);
+    // A refused request is no reply, so a Down key is left as it is
+    if (!found.ok && key.downSince) return { ok: false, busy: true, message: found.message };
+  }
+  if (key.model && (askChat || !models.ok || info.keyCheck.type === 'chat' || key.downSince || !models.models.includes(cleanModelId(key.model, info.kind)))) {
     const chat = await probeChat({ kind: info.kind, address, apiKey, model: key.model, ...(models.ok ? {} : { noList: true }) });
     // The provider took the key and the model but refused this tiny request (a reasoning model that wants a bigger cap, say):
     // that is the request's problem, not the key's, and a real reply's 400 is not counted against a key either
@@ -281,12 +291,17 @@ const KEY_SELECT = {
   downReason: true,
 } as const;
 
-/** Checks the key now and updates its state: Working if it answers, Down if not. Used by Check now and the 5-minute recheck. */
-export async function checkAndRecord(key: KeyRow): Promise<KeyCheck> {
-  const result = await checkKey(key);
+/**
+ * Checks the key now and updates its state: Working if it answers, Down if not. Used by Check now and the 5-minute recheck.
+ * `afterReply`: a reply asked for the check, so a reply is asked for, and the key goes Down only when the provider says it is
+ * rejected, out of credit or without its model. One unanswered check is not enough, as one unanswered reply is not. It was asked
+ * about a Working key, so it never brings one back: a key that went Down while it ran stays Down for the next due check.
+ */
+export async function checkAndRecord(key: KeyRow, { afterReply = false }: { afterReply?: boolean } = {}): Promise<KeyCheck> {
+  const result = await checkKey(key, { askChat: afterReply });
   // Every write below is on the key as it was checked (its address, secret and kind): an edit that lands meanwhile is never marked Down or Working for what the OLD address said
   const asChecked = { providerId: key.providerId, ...keyConfigWhere(key) };
-  if ('busy' in result) {
+  if ('busy' in result || (afterReply && !result.ok && result.reason === 'stopped')) {
     // Neither Working nor Down is proven: keep the state, and look again at the next due check
     await prisma.botsAiProvider.updateMany({ where: asChecked, data: { healthCheckedAt: new Date() } });
     return result;
@@ -296,7 +311,7 @@ export async function checkAndRecord(key: KeyRow): Promise<KeyCheck> {
   if (result.ok) {
     // The new check model is saved first: a save that fails leaves a Down key Down, so the next due check tries again
     if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
-    await markWorking(key);
+    if (!afterReply) await markWorking(key);
     await prisma.botsAiProvider.updateMany({ where: asChecked, data: { healthCheckedAt: new Date() } });
   } else if (!(await markDown(key, result.reason))) {
     // Already Down: a plainer "stopped" never replaces a better explanation, but a rejection, no credit or a missing model does.
@@ -393,6 +408,28 @@ export async function recordReply(
       throw error;
     });
   if (bumped && bumped.failedReplies >= FAILED_REPLIES_TO_DOWN) await markDown(key, 'errors');
+}
+
+/**
+ * A reply was refused in a way that may be about the key or only about that one request: the key check, with its own fixed chat
+ * request, decides, so the key is marked Down only when that says so too (an unanswered check leaves it as it is). At most one such
+ * check every 5 minutes for a key, claimed on `healthCheckedAt`; a key that is Down already is `recheckIfDue`'s.
+ */
+export async function checkAfterRefusal(providerId: string, now = new Date()): Promise<void> {
+  const key = await prisma.botsAiProvider.findUnique({ where: { providerId }, select: KEY_SELECT });
+  if (!key) return;
+  const claimed = await prisma.botsAiProvider.updateMany({
+    where: {
+      providerId,
+      ownerId: { not: null },
+      downSince: null,
+      // Only for the key as it was read: a late report about an edited key leaves the new one its check
+      ...keyConfigWhere(key),
+      OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }],
+    },
+    data: { healthCheckedAt: now },
+  });
+  if (claimed.count > 0) await checkAndRecord(key, { afterReply: true });
 }
 
 /**

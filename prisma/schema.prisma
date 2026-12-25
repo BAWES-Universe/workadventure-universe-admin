@@ -72,6 +72,7 @@ model User {
   appConnections    AppConnection[] @relation("AppConnectionOwner")
   appKeyRequests    AppKeyRequest[] @relation("AppKeyRequestOwner")
   appPageJobs       AppPageJob[]    @relation("AppPageJobOwner")
+  pageAiJobs        PageAiJob[]     @relation("PageAiJobOwner")
   appConnectionsMade AppConnection[] @relation("AppConnectionConnectedBy")
   appLendsMade      AppLend[]       @relation("AppLendLentBy")
   appSharesMade     AppShare[]      @relation("AppShareBy")
@@ -265,6 +266,7 @@ model Artifact {
   versions ArtifactVersion[]
   passes   ArtifactPass[]
   pageJobs AppPageJob[]
+  aiJob    PageAiJob?
   discover DiscoverItem?
 
   @@index([ownerId, updatedAt])
@@ -5440,4 +5442,60 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+/// The one AI job of a page (item 45). The maker's Brick writes what is asked, the maker says yes to exactly that
+/// (`approvedHash`), picks what it runs on and how many uses a day. The page sends only the values of the named fields.
+model PageAiJob {
+  id              String    @id @default(uuid())
+  artifactId      String    @unique @map("artifact_id")
+  ownerId         String    @map("owner_id")
+  // What is asked: the fixed instruction, the fields the page sends ([{ name, label }]) and what it gets back
+  instruction     String    @db.VarChar(500)
+  sends           Json
+  returns         String    @db.VarChar(80)
+  askedHash       String    @map("asked_hash") @db.VarChar(64)
+  // The page's latest version when this job was written: an older published page keeps the job the maker allowed before
+  askedVersion    Int       @map("asked_version")
+  // The jobs the maker allowed, one per page version they were written for: [{ version, hash, instruction, sends, returns }]
+  allowed         Json      @default("[]")
+  // The hash of the job the maker allowed; anything else waits for a new yes. Null: never allowed, or stopped.
+  approvedHash    String?   @map("approved_hash") @db.VarChar(64)
+  // "universe-ai", or the id of one of the maker's own keys. Set with the approval.
+  runsOn          String?   @map("runs_on") @db.VarChar(50)
+  // The maker's own numbers, chosen at approval: there is no number in code
+  usesPerDay      Int?      @map("uses_per_day")
+  usesPerVisitor  Int?      @map("uses_per_visitor")
+  // How often one visitor may try in a day, tries that gave nothing included
+  triesPerVisitor Int?      @map("tries_per_visitor")
+  // The longest answer in tokens the maker chose; null follows the reply limit of what it runs on
+  answerTokens    Int?      @map("answer_tokens")
+  stoppedAt       DateTime? @map("stopped_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  owner    User        @relation("PageAiJobOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  artifact Artifact    @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  uses     PageAiUse[]
+
+  @@index([ownerId])
+  @@map("page_ai_jobs")
+}
+
+/// One try at a page's AI job: who (an account id or a hash, never a name or address) and on which day. Never what was typed or answered.
+/// Deleted once its day has passed (lib/page-ai/sweep.ts).
+model PageAiUse {
+  id         String   @id @default(uuid())
+  jobId      String   @map("job_id")
+  visitorKey String   @map("visitor_key") @db.VarChar(80)
+  day        DateTime @db.Date
+  // A use against the maker's numbers. False: the provider clearly refused it or it never went out, so it only counts as a try
+  counted    Boolean  @default(true)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  job PageAiJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId, day, visitorKey])
+  @@index([day])
+  @@map("page_ai_uses")
 }

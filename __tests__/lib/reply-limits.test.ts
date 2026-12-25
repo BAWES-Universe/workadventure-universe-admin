@@ -201,7 +201,8 @@ describe("the bot's own limit", () => {
     expect(await checkReplyAllowance('bot-1', { ...SARA, source: 'own-key' }, NOW)).toEqual({
       allowed: false, limit: 'bot', resetsAt: '2026-10-28T13:20:00.000Z', who: 'member',
     });
-    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { talkedPersonId: 'u-sara', botId: 'bot-1', error: false, greeting: false, imageRead: false, timestamp: { gte: STARTED } } });
+    // Everything but the uses of a page's AI job, which visitors make
+    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { talkedPersonId: 'u-sara', botId: 'bot-1', error: false, greeting: false, imageRead: false, timestamp: { gte: STARTED }, OR: [{ channel: null }, { channel: { not: 'page' } }] } });
   });
 
   it('is checked after Universe AI, which has the earlier end', async () => {
