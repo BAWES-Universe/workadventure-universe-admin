@@ -117,7 +117,7 @@ export default function AppsDemandPage() {
               <Link href="/admin/ai-providers/apps-asked" data-testid="apps-asked-link">Asked for</Link>
             </Button>
             <Button asChild variant="outline" className="h-11">
-              <Link href="/admin/ai-providers/costs">Costs</Link>
+              <Link href="/admin/ai-providers/costs">Budget</Link>
             </Button>
             {RANGES.map((range) => (
               <PickChip key={range} picked={days === range} onClick={() => setDays(range)} data-testid={`apps-range-${range}`}>

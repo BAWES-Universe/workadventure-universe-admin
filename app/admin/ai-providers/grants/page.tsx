@@ -273,7 +273,7 @@ export default function GrantsPage() {
               </Button>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-              A gift is a one-time extra with an end date. Separate gifts add up. When someone’s credit runs out, they can ask for more, and it shows on the Costs page under “Asked for more”.
+              A gift is a one-time extra with an end date. Separate gifts add up. When someone’s credit runs out, they can ask for more, and it shows on the Budget page under “Asked for more”.
             </p>
           </section>
         </>

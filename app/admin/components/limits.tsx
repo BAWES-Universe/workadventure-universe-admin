@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, Info, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -96,6 +96,8 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
     <button
       type="button"
       onClick={onOpen}
+      // The Budget page links straight to a row
+      id={`limit-${limit.id}`}
       data-testid={`limit-${limit.id}`}
       className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/20"
     >
@@ -1790,6 +1792,18 @@ export function UniverseAiLimits() {
     loadInstant();
     loadCodeJobs();
   }, []);
+
+  // A link to one limit (the Budget page's rows) lands on it once it has been read
+  const landed = useRef(false);
+  useEffect(() => {
+    const id = window.location.hash.slice(1);
+    if (landed.current || !id.startsWith('limit-')) return;
+    const row = document.getElementById(id);
+    if (!row) return;
+    landed.current = true;
+    row.scrollIntoView?.({ block: 'center' });
+    row.focus({ preventScroll: true });
+  });
 
   async function saveAllowance(dollars: number): Promise<boolean> {
     const result = await sendLimits('/api/admin/meter-settings', { memberAllowanceMicros: dollarsToMicros(dollars) });

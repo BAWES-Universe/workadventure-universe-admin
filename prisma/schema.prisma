@@ -5476,3 +5476,63 @@ model LimitStop {
   @@id([day, personId, botId, product, item, reason])
   @@map("limit_stops")
 }
+
+// ---------- The Budget page (super admins) ----------
+
+/// What a paid service said it had left, each time it was read. The pace of use comes from these.
+model BudgetReading {
+  id        String    @id @default(uuid())
+  source    String    @db.VarChar(20)
+  /// A mark of the key and address read, so two accounts' balances are never read as one.
+  account   String    @db.VarChar(20)
+  readAt    DateTime  @map("read_at")
+  ok        Boolean
+  unit      String?   @db.VarChar(12)
+  remaining BigInt?
+  capacity  BigInt?
+  renewsAt  DateTime? @map("renews_at")
+  refills   Boolean   @default(false)
+  blocked   Boolean   @default(false)
+
+  @@index([source, account, readAt])
+  @@map("budget_readings")
+}
+
+/// One warning from the time something starts running out until there is room again. At most one open per item (a partial unique index in the migration).
+model BudgetWarning {
+  id       String    @id @default(uuid())
+  item     String    @db.VarChar(40)
+  openedAt DateTime  @map("opened_at")
+  urgentAt DateTime? @map("urgent_at")
+  closedAt DateTime? @map("closed_at")
+  facts    Json
+
+  @@index([closedAt])
+  @@map("budget_warnings")
+}
+
+/// A warning's chat message to one person, once per step.
+model BudgetWarningMessage {
+  key       String    @id @db.VarChar(80)
+  warningId String    @map("warning_id")
+  userId    String    @map("user_id")
+  level     String    @db.VarChar(10)
+  lease     String?   @db.VarChar(40)
+  leasedAt  DateTime? @map("leased_at")
+  sentAt    DateTime? @map("sent_at")
+
+  @@map("budget_warning_messages")
+}
+
+/// Every saved change to a limit, written by a trigger on app_settings.
+model BudgetChange {
+  id          String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  settingKey  String   @map("setting_key") @db.VarChar(100)
+  oldValue    Json?    @map("old_value")
+  newValue    Json     @map("new_value")
+  changedById String?  @map("changed_by_id")
+  changedAt   DateTime @default(now()) @map("changed_at")
+
+  @@index([changedAt])
+  @@map("budget_changes")
+}

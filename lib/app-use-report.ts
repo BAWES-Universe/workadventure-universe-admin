@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { extrasByPerson } from '@/lib/limit-extras';
 import { getMeterSettingsStrict } from '@/lib/meter';
@@ -37,14 +38,26 @@ export interface AppUseReport {
   speech: { usedSeconds: number; stoppedTimes: number; lastStoppedAt: string | null };
 }
 
+/** The lines the Apps limit counts: ready-made Apps on Universe's money, leaving out a person's own sign-in. */
+const COUNTED_APP_USE = Prisma.sql`"pool" = 'chat' AND "kind" = 'app_use' AND "route" = 'app' AND "payer_kind" = 'universe' AND COALESCE("detail"->>'capExempt', 'false') <> 'true'`;
+
+/** How fast the Apps limit is being used up: from the same lines it counts. */
+export async function getAppLimitPace(since: Date, now: Date): Promise<{ used: number; unpriced: number; firstAt: Date | null }> {
+  const [[recent], [first]] = await Promise.all([
+    prisma.$queryRaw<{ used: bigint; unpriced: number }[]>`
+      SELECT COALESCE(SUM("cost_micros"), 0)::bigint AS used, (COUNT(*) FILTER (WHERE "cost_micros" IS NULL))::int AS unpriced FROM "meter_events"
+      WHERE ${COUNTED_APP_USE} AND "occurred_at" >= ${since} AND "occurred_at" <= ${now}`,
+    prisma.$queryRaw<{ first: Date | null }[]>`SELECT MIN("occurred_at") AS first FROM "meter_events" WHERE ${COUNTED_APP_USE}`,
+  ]);
+  return { used: Number(recent?.used ?? 0), unpriced: recent?.unpriced ?? 0, firstAt: first?.first ?? null };
+}
+
 export async function getAppUseReport(now: Date = new Date()): Promise<AppUseReport> {
   const settings = await getMeterSettingsStrict(prisma);
   const month = monthOf(now);
   const used = await prisma.$queryRaw<{ person_id: string | null; total: bigint; steps: bigint }[]>`
     SELECT "person_id", COALESCE(SUM("cost_micros"), 0)::bigint AS total, COALESCE(SUM("quantity"), 0)::bigint AS steps FROM "meter_events"
-    WHERE "pool" = 'chat' AND "kind" = 'app_use' AND "route" = 'app' AND "payer_kind" = 'universe'
-      AND "occurred_at" >= ${month.start} AND "occurred_at" < ${month.end}
-      AND COALESCE("detail"->>'capExempt', 'false') <> 'true'
+    WHERE ${COUNTED_APP_USE} AND "occurred_at" >= ${month.start} AND "occurred_at" < ${month.end}
     GROUP BY "person_id" ORDER BY total DESC`;
   const first = month.start.toISOString().slice(0, 10);
   const next = month.end.toISOString().slice(0, 10);

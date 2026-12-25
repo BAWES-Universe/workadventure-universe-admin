@@ -1,10 +1,11 @@
 import { prisma } from '@/lib/db';
 import { overview as grantsOverview } from '@/lib/grants-admin';
 import { getMeterSettingsStrict } from '@/lib/meter';
-import { envelopeIn } from '@/lib/meter-allowance';
+import { sharedLimits } from '@/lib/budget/state';
+import type { ShareItem } from '@/lib/budget/values';
 import { monthOf } from '@/lib/meter-values';
 import { getCodeJobLimits } from '@/lib/workbench/state';
-import type { LimitsOverview, RanOut } from '@/lib/limits-overview-view';
+import type { LimitsOverview, RanOut, SharedKey, SharedLimit } from '@/lib/limits-overview-view';
 
 /** What the short Limits page shows: what each person gets, what everyone shares, and how many ran out. Reads only. */
 
@@ -28,13 +29,12 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
   const month = monthOf(now);
   const last = monthOf(new Date(month.start.getTime() - 1));
 
-  const [apps] = await prisma.$queryRaw<Spent[]>`
-    SELECT COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
-    WHERE "pool" = 'chat' AND "kind" = 'app_use' AND "route" = 'app' AND "payer_kind" = 'universe'
-      AND "occurred_at" >= ${month.start} AND "occurred_at" < ${month.end}
-      AND COALESCE("detail"->>'capExempt', 'false') <> 'true'`;
-  const spoken = await prisma.meterEvent.aggregate({ where: { kind: 'speech', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } }, _sum: { quantity: true } });
-  const envelope = await prisma.$transaction((tx) => envelopeIn(tx, now, settings));
+  // The shared card shows the very figures the 50%, 75% and 100% warnings are read from
+  const shares = await sharedLimits(now);
+  const shared = (key: SharedKey, item: ShareItem, limit: number | null): SharedLimit => {
+    const row = shares.find((share) => share.item === item);
+    return { key, limit, used: row?.used ?? 0, ...(row?.reached === 100 ? { full: true } : {}) };
+  };
 
   const appsLast = await prisma.$queryRaw<Spent[]>`
     SELECT COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
@@ -62,11 +62,10 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
       appUses: settings.appUseMemberCeilingMicros,
     },
     together: [
-      { key: 'apps', limit: settings.appUseCeilingMicros, used: Number(apps?.total ?? 0) },
-      // Without what is held for jobs still running, as the warnings at 50, 75 and 100% count it: the bar and the message agree
-      { key: 'computers', limit: settings.poolCeilingMicros, used: envelope.totalMicros - envelope.reservedMicros },
-      { key: 'voice', limit: settings.speechCeilingSeconds, used: Number(spoken._sum.quantity ?? 0) },
-      { key: 'gifts', limit: grants.totals.budgetMicros, used: grants.totals.issuedMonthMicros },
+      shared('apps', 'share_apps', settings.appUseCeilingMicros),
+      shared('computers', 'share_computers', settings.poolCeilingMicros),
+      shared('voice', 'share_speech', settings.speechCeilingSeconds),
+      shared('gifts', 'share_gifts', grants.totals.budgetMicros),
     ],
     stats: {
       // Only those turned away are known for replies; nothing is said when the records hold none

@@ -22,7 +22,7 @@ type Billing = 'gift' | 'to_bill';
 const AMOUNTS: { value: Amount; label: string; meaning: string }[] = [
   { value: 'double', label: 'Double', meaning: 'Twice the usual, for chat, voice and computer time.' },
   { value: 'five', label: '5 times', meaning: 'Five times the usual, for chat, voice and computer time.' },
-  { value: 'none', label: 'No limit', meaning: 'Never held back. It still shows on the Costs page.' },
+  { value: 'none', label: 'No limit', meaning: 'Never held back. It still shows on the Budget page.' },
 ];
 
 const amountOf = (usage: { multiplier: number | null; noLimit: boolean }): Amount => (usage.noLimit ? 'none' : usage.multiplier === 2 ? 'double' : 'five');
@@ -39,7 +39,7 @@ export function ExtraUsage({ userId, name }: { userId: string; name: string }) {
   const [amount, setAmount] = useState<Amount>('five');
   const [until, setUntil] = useState<Until>('30');
   const [date, setDate] = useState(() => dateInput(inDays(30)));
-  // A gift is never owed. "I'll bill for it" only marks it on the Costs page: nothing in Universe takes money, and the person sees no bill.
+  // A gift is never owed. "I'll bill for it" only marks it on the Budget page: nothing in Universe takes money, and the person sees no bill.
   const [bill, setBill] = useState<Billing>('gift');
   const [note, setNote] = useState('');
   // One key per thing the admin asked for: a double tap, or a second try after an answer that never came back, gives the extra
@@ -275,7 +275,7 @@ export function ExtraUsage({ userId, name }: { userId: string; name: string }) {
               />
               {bill === 'to_bill' && <Input className="h-11" aria-label="Note for the bill" placeholder="What was agreed, if you like" maxLength={1000} value={note} onChange={(event) => setNote(event.target.value)} />}
               <p className="text-sm text-muted-foreground">
-                {bill === 'gift' ? 'A gift is never owed.' : 'Nothing is charged here. It stays marked “To bill” on the Costs page until you mark it billed.'}
+                {bill === 'gift' ? 'A gift is never owed.' : 'Nothing is charged here. It stays marked “To bill” on the Budget page until you mark it billed.'}
               </p>
             </div>
           )}
@@ -283,7 +283,7 @@ export function ExtraUsage({ userId, name }: { userId: string; name: string }) {
           <p className="flex items-start gap-2 rounded-xl bg-foreground/[.04] px-3.5 py-2.5 text-sm">
             <Info size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground" />
             <span>
-              {name} sees one line on their Usage page: “You have extra usage until {endsOn ?? 'then'}.” Nothing about billing shows in Universe. It is listed on the Costs page with the dates.
+              {name} sees one line on their Usage page: “You have extra usage until {endsOn ?? 'then'}.” Nothing about billing shows in Universe. It is listed on the Budget page with the dates.
             </span>
           </p>
 

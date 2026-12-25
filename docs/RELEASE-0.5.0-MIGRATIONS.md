@@ -421,6 +421,7 @@ the statements it sends keep working against the new columns, which are all null
 251. `20261217112000_discover_facts_actions_validate`
 252. `20261222150000_limit_stops`
 253. `20261222151000_limit_extras`
+254. `20261223120000_budget_page`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

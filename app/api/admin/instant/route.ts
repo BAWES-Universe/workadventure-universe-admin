@@ -7,27 +7,11 @@ import { sessionCheckStatus } from '@/lib/instant/sessions';
 import { getInstantLimits, getInstantPause, saveInstantLimits } from '@/lib/instant/state';
 import { exposureIn } from '@/lib/instant/executor';
 import { prisma } from '@/lib/db';
-import { INSTANT_LIMIT_LABELS, INSTANT_LIMIT_RANGES, INSTANT_LIMITS_RECOMMENDED, INSTANT_NEEDED, INSTANT_PRICE_VERSION, INSTANT_PRICES_READ_ON, checkInstantLimits, instantCatalog, missingInstantLimits, type InstantLimits } from '@/lib/instant/values';
+import { INSTANT_PRICE_VERSION, INSTANT_PRICES_READ_ON, checkInstantLimits, instantCatalog, instantLimitViews, missingInstantLimits } from '@/lib/instant/values';
 
 export const runtime = 'nodejs';
 
 const refused = () => NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
-
-/** Every limit with its value (null when empty), range, recommended value (null when there is none: the number is the super admin's) and words. */
-function shape(limits: InstantLimits) {
-  return Object.fromEntries(
-    (Object.keys(INSTANT_LIMIT_RANGES) as (keyof InstantLimits)[]).map((key) => [
-      key,
-      {
-        value: limits[key],
-        range: INSTANT_LIMIT_RANGES[key],
-        recommended: key in INSTANT_LIMITS_RECOMMENDED ? INSTANT_LIMITS_RECOMMENDED[key as keyof typeof INSTANT_LIMITS_RECOMMENDED] : null,
-        ...INSTANT_LIMIT_LABELS[key],
-        required: INSTANT_NEEDED.includes(key),
-      },
-    ]),
-  );
-}
 
 /** What Instant may owe the provider now, against its ceiling (held for runs not finished, charges not known yet, this month's settled charges); null when it cannot be read. */
 async function exposure(): Promise<{ usedMicros: number } | null> {
@@ -42,7 +26,7 @@ async function exposure(): Promise<{ usedMicros: number } | null> {
 async function answer() {
   const limits = await getInstantLimits();
   return {
-    limits: shape(limits),
+    limits: instantLimitViews(limits),
     exposure: await exposure(),
     missing: missingInstantLimits(limits),
     pause: await getInstantPause(),
