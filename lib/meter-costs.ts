@@ -331,8 +331,10 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
       where: { OR: [{ endsAt: { gt: now }, cancelledAt: null }, { settlement: 'to_bill', billedAt: null }, { id: { in: recentIds } }] },
       orderBy: { createdAt: 'desc' },
     }),
-    prisma.meterRequest.findMany({ where: { answeredAt: null }, orderBy: { createdAt: 'asc' }, take: ASKED_LISTED }),
-    prisma.meterRequest.count({ where: { answeredAt: null } }),
+    // Quick connect and goals have their own request actions on Grants. This
+    // view's two choices must never present either of them as computer time.
+    prisma.meterRequest.findMany({ where: { answeredAt: null, what: { in: ['computer', 'apps'] } }, orderBy: { createdAt: 'asc' }, take: ASKED_LISTED }),
+    prisma.meterRequest.count({ where: { answeredAt: null, what: { in: ['computer', 'apps'] } } }),
     prisma.bot.findMany({ where: { id: { in: listedBricks.map((brick) => brick.bot_id) } }, select: { id: true, name: true, ownerId: true } }),
   ]);
   // Each person's other grants count too: two that overlap a month share its spending, so the figures need all of a person's grants

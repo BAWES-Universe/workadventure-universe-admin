@@ -1,10 +1,12 @@
+import { creditStanding } from '@/lib/credit-spend';
+import { holdMonthly } from '@/lib/usage-waits';
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 import { ownerAsker } from '@/lib/instant/asker';
 import { runInstant, setInstantHooks } from '@/lib/instant/executor';
 import { instantRulesAndReceipts } from '@/lib/instant/rules-and-receipts';
-import { REASON_WORDS } from '@/lib/instant/values';
+import { REASON_WORDS, instantCatalog, instantAppOf } from '@/lib/instant/values';
 
 export const runtime = 'nodejs';
 
@@ -45,7 +47,16 @@ export async function POST(request: NextRequest) {
     const outcome = await runInstant({ botId, personId, tool, arguments: body.data.arguments, callId, taskKey });
     // A rule the person said in chat is final: `stop: true` means never retry it and never offer more credit for it; `message` is the rule's own words
     if (outcome.status === 'refused') {
-      return json(request, { status: 'refused', reason: outcome.reason, message: outcome.words ?? REASON_WORDS[outcome.reason], runId: outcome.runId ?? null, ...(outcome.reason === 'rule' ? { stop: true } : {}) });
+      let renewsAt: string | undefined;
+      if (outcome.reason === 'credit_used_up') {
+        const app = instantCatalog().find(row=>row.tool===tool);
+        if (app && instantAppOf(app.toolkit)?.kind === 'research') {
+          const standing = await creditStanding(personId,'instant_apps').catch(()=>null);
+          const date = standing?.renewsAt?.toISOString();
+          if (date && await holdMonthly(personId,botId,'instant',date)) renewsAt = date;
+        }
+      }
+      return json(request, { status: 'refused', ...(renewsAt ? {renewsAt} : {}), reason: outcome.reason, message: outcome.words ?? REASON_WORDS[outcome.reason], runId: outcome.runId ?? null, ...(outcome.reason === 'rule' ? { stop: true } : {}) });
     }
     return json(request, outcome, outcome.status === 'checking' ? 202 : 200);
   });

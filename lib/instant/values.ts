@@ -172,6 +172,7 @@ const TABLE: Record<string, InstantTool> = {
  * their own one wins and this one is not offered next to it) is decided by the one rule of lib/app-same.ts, from the key and the name.
  */
 export interface InstantAppInfo {
+  source: 'instant' | 'universe';
   name: string;
   /** What kind of App it is, said to the Brick with each tool: only a `research` one gets the "search right away" instructions. */
   kind: 'research';
@@ -179,11 +180,22 @@ export interface InstantAppInfo {
 }
 
 export const INSTANT_APPS: Record<string, InstantAppInfo> = {
-  exa: { name: 'Exa', kind: 'research', strength: 'Papers, companies and people' },
-  tavily: { name: 'Tavily', kind: 'research', strength: 'Fresh news and quick facts' },
+  exa: { source:'instant', name: 'Exa', kind: 'research', strength: 'Papers, companies and people' },
+  tavily: { source:'instant', name: 'Tavily', kind: 'research', strength: 'Fresh news and quick facts' },
 };
 
 /** The App a toolkit of the table belongs to, or null when it has none (a row without an App is never offered). */
+// Routing is a property of a reviewed tool, never a model argument. A
+// Universe search belongs in the own-tool path. It cannot reach Instant
+// admission, fallback or price reconciliation, even if its slug is reused.
+export function researchRoute(app: Pick<InstantAppInfo,'source'> | null, selectedOwn: boolean) {
+  if (selectedOwn) return {route:'own',payer:'No Universe connector fee'} as const;
+  if (!app) return null;
+  return app.source === 'universe'
+    ? {route:'universe',payer:'No Universe connector fee'} as const
+    : {route:'instant',payer:'Uses your Instant Apps credit'} as const;
+}
+
 export const instantAppOf = (toolkit: string): InstantAppInfo | null => (Object.prototype.hasOwnProperty.call(INSTANT_APPS, toolkit) ? INSTANT_APPS[toolkit] : null);
 
 /**
@@ -213,7 +225,7 @@ export type Admission =
  */
 export function admitInstantTool(tool: string, args: unknown): Admission {
   const row = Object.prototype.hasOwnProperty.call(TABLE, tool) ? TABLE[tool] : undefined;
-  if (!row) return { ok: false, reason: 'not_offered' };
+  if (!row || researchRoute(instantAppOf(row.toolkit),false)?.route !== 'instant') return { ok: false, reason: 'not_offered' };
   const units = row.bound(isRecord(args) ? args : {});
   if (units === null || !Number.isSafeInteger(units) || units < 1) return { ok: false, reason: 'unbounded' };
   const topMicros = units * row.unitMicros + feeMicros();
@@ -223,16 +235,16 @@ export function admitInstantTool(tool: string, args: unknown): Admission {
 
 /** What Universe offers: each tool's slug and app, and the most one run of the simplest kind costs (for a list, never for holding a run). */
 export function instantCatalog(): { tool: string; toolkit: string; fromMicros: number }[] {
-  return Object.entries(TABLE).map(([tool, row]) => ({ tool, toolkit: row.toolkit, fromMicros: row.unitMicros + feeMicros() }));
+  return Object.entries(TABLE).filter(([,row]) => researchRoute(instantAppOf(row.toolkit),false)?.route === 'instant').map(([tool, row]) => ({ tool, toolkit: row.toolkit, fromMicros: row.unitMicros + feeMicros() }));
 }
 
 /** The words Composio's own listing gave for each tool's price when the table was read, for the drift check. */
 export function instantListedPrices(): { tool: string; listed: string; unitMicros: number }[] {
-  return Object.entries(TABLE).map(([tool, row]) => ({ tool, listed: row.listed, unitMicros: row.unitMicros }));
+  return Object.entries(TABLE).filter(([,row]) => researchRoute(instantAppOf(row.toolkit),false)?.route === 'instant').map(([tool, row]) => ({ tool, listed: row.listed, unitMicros: row.unitMicros }));
 }
 
 /** Whether a tool slug is one the table offers at all. */
-export const isInstantTool = (tool: string): boolean => Object.prototype.hasOwnProperty.call(TABLE, tool);
+export const isInstantTool = (tool: string): boolean => Object.prototype.hasOwnProperty.call(TABLE, tool) && researchRoute(instantAppOf(TABLE[tool].toolkit),false)?.route === 'instant';
 
 // ---------- Exact money ----------
 

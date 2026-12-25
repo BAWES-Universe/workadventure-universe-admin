@@ -6,6 +6,7 @@ import { join } from 'path';
  * points at `meter_events`, the table every reply, App use and computer minute writes to: its foreign key takes a SHARE ROW EXCLUSIVE lock on it,
  * so without a limit a long transaction there makes the deploy wait with no end while every new meter write queues behind it. Both run in one
  * transaction with `SET LOCAL lock_timeout = '5s'` before the first statement, as migrations 247 and 248 do. 253 and 255 each create one table and point at nothing.
+ * The later App migrations that point at `users` (address approvals, usage waits) keep the same limit.
  * No database needed.
  */
 const read = (name: string) => readFileSync(join(process.cwd(), 'prisma/migrations', name, 'migration.sql'), 'utf8');
@@ -14,6 +15,7 @@ const WITHDRAWALS = '20261218181000_app_use_withdrawals';
 const CORRECTIONS = '20261218182000_instant_meter_corrections';
 const COLLISIONS = '20261218183000_app_use_collisions';
 const APPROVALS = '20261219110000_app_address_approvals';
+const WAITS = '20261219143000_usage_waits';
 
 /** The statements of a migration in order, with comments removed. */
 function statementsOf(text: string): string[] {
@@ -43,7 +45,7 @@ function withoutLimit(text: string): string[] {
   return unprotected;
 }
 
-describe.each([RECEIPTS, CORRECTIONS, APPROVALS])('migration %s lock limit', (name) => {
+describe.each([RECEIPTS, CORRECTIONS, APPROVALS, WAITS])('migration %s lock limit', (name) => {
   const sql = read(name);
 
   it('runs in one transaction that sets the 5 s limit first and commits last', () => {

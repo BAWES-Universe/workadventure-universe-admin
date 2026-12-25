@@ -748,7 +748,11 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         signal: AbortSignal.timeout(30_000),
         redirect: 'error',
       });
-      if (response.status === 402) await options.onAccountLimit?.();
+      if (response.status === 402) {
+        await options.onAccountLimit?.();
+        // The account is empty: refused before anything ran, so the room held for it can be given back
+        throw new AdapterError('provider', 'Provider answered 402', 402);
+      }
       const json: unknown = await response.json().catch(() => null);
       const providerCallId = isObject(json) ? receiptId(json.log_id) : null;
       if (!response.ok && !providerCallId) throw new AdapterError('provider', `Provider answered ${response.status}`, response.status);

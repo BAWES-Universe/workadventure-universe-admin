@@ -8,6 +8,7 @@ datasource db {
 
 // Users
 model User {
+  usageWaits UsageWait[]
   addressApprovals AppAddressApproval[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
@@ -5471,6 +5472,39 @@ model AppAddressApproval {
   @@index([connectionId, approvedAt(sort: Desc)], map: "app_address_approvals_connection")
   @@index([serverId, approvedAt(sort: Desc)], map: "app_address_approvals_server")
   @@map("app_address_approvals")
+}
+
+// Operational delivery state. The partial indexes are in the SQL migration.
+model UsageWait {
+  id            String @id
+  personId      String @map("person_id")
+  person        User @relation(fields: [personId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  product       String
+  botId         String @map("bot_id")
+  itemId        String @map("item_id")
+  kind          String
+  zone          String
+  startedAt     DateTime @map("started_at") @db.Timestamptz(6)
+  resumesAt     DateTime @map("resumes_at") @db.Timestamptz(6)
+  endedAt       DateTime? @map("ended_at") @db.Timestamptz(6)
+  endedBy       String? @map("ended_by")
+  occurrences   Json @default("{}")
+  /// What ran out is the limit everyone shares, not this person's own
+  shared        Boolean   @default(false)
+  /// What the refused App step would have added, and the limit that refused it
+  needMicros    BigInt?   @map("need_micros")
+  limitMicros   BigInt?   @map("limit_micros")
+  offeredAt     DateTime? @map("offered_at") @db.Timestamptz(6)
+  toldAt        DateTime? @map("told_at") @db.Timestamptz(6)
+  backOfferedAt DateTime? @map("back_offered_at") @db.Timestamptz(6)
+  backToldAt    DateTime? @map("back_told_at") @db.Timestamptz(6)
+  @@map("usage_waits")
+}
+
+model UsageGiftDelivery {
+  giftId String @id @map("gift_id")
+  offeredAt DateTime @map("offered_at") @db.Timestamptz(6)
+  @@map("usage_gift_delivery")
 }
 
 // One private save. Delete triggers in the migration clean up both ends without

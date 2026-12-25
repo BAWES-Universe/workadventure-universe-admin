@@ -136,4 +136,10 @@ describe('evidence for a single App use', () => {
     expect(linkEvidence(stream('data:\n\n' + match), 7)).toEqual(pending);
     expect(linkEvidence(stream(match + notification.trimEnd()), 7)).toEqual(pending);
   });
+
+  it('counts a whole request refused for an empty provider account as not run, a batch too', () => {
+    const refused = { ...stream(''), status: 402 };
+    expect(linkEvidence(refused, 7)).toEqual({ outcome: 'failed', providerCallId: null });
+    expect(linkEvidence(refused, 7, true)).toEqual({ outcome: 'failed', providerCallId: null });
+  });
 });
