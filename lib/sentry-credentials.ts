@@ -20,7 +20,7 @@ const SECRET_JSON_FIELD = /("[\w.-]{0,64}(?:token|secret|password|api[-_]?key|au
 const SECRET_QUOTED =
   /((?:authorization|cookie|password|secret|token|api[-_]?key)[\w.-]{0,64}\\{0,3}['"]?\s{0,8}[:=]\s{0,8}\\{0,3}['"])(?:[^'"\\]|\\(?!\\{0,3}['"]))+/gi;
 
-const BEARER = /\b(Bearer\s+)[\w.~+/=-]{8,}/g;
+const BEARER = /\b(Bearer\s+)[\w.~+/=-]{8,}/gi;
 
 /** An address needs a domain that ends in letters, so `package@1.2.3` is left alone. */
 const EMAIL = /[\w.+%-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/g;
@@ -46,8 +46,9 @@ function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<obj
     if (value === null || value === undefined) continue;
     if (SECRET_NAME.test(key) && typeof value !== 'number' && typeof value !== 'boolean') {
       holder[key] = FILTERED;
-    } else if (typeof value === 'string') {
-      holder[key] = withoutCredentialText(value);
+    } else if (typeof value === 'string' || value instanceof String) {
+      // A String object is text too: its letters cannot be written one by one
+      holder[key] = withoutCredentialText(String(value));
     } else if (typeof value === 'object') {
       if (depth >= MAX_DEPTH) holder[key] = '[too deep to read]';
       else clean(value as Record<string, unknown>, depth + 1, seen);

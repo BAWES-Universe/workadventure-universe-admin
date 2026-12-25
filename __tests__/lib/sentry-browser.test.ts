@@ -33,6 +33,13 @@ describe('a server event', () => {
   });
 });
 
+describe('text written another way', () => {
+  it('cleans a String object and a Bearer scheme in any case, and still sends the report', () => {
+    const event = withoutCredentials({ message: new String('refused bEARER abcdefgh12345678') as string });
+    expect(event.message).toBe('refused bEARER [Filtered]');
+  });
+});
+
 describe('the browser', () => {
   it('keeps no console line', () => {
     expect(withoutConsoleBreadcrumbs({ category: 'console', message: 'hello Mona' })).toBeNull();
