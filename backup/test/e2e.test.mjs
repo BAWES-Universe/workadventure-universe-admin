@@ -18,7 +18,7 @@ import { readList, writeList } from '../lists.mjs';
 import { dump, givingWay, pgEnv, restoreTest, scratchServer } from '../postgres.mjs';
 import { redisTarget } from '../redis.mjs';
 import { dueNow, retryAfter } from '../schedule.mjs';
-import { keepFile, keepFolder, openRepository, prune, setAside, snapshots } from '../store.mjs';
+import { folderStamp, keepFile, keepFolder, openRepository, prune, setAside, snapshots, wholeRemote } from '../store.mjs';
 
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
 const major = Number(process.env.TEST_PG_MAJOR || 16);
@@ -454,14 +454,72 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.ok((await listAgain(own)).every((i) => i.ok));
       // Someone who took the server over: the repository is gone
       await rm(own.RESTIC_REPOSITORY, { recursive: true });
+      await new Promise((done) => setTimeout(done, 1500));
+      const brokenIn = new Date();
+      // ...and adds copies of their own, named as if they were made before. The lock stops none of that
+      const sealed = await wholeRemote(own.BACKUP_FILES_DEST, own.BACKUP_NAME, own.RESTIC_PASSWORD);
+      const planted = join(dir, 'planted');
+      await writeFile(planted, 'not a copy at all');
+      const earlier = folderStamp(new Date(brokenIn.getTime() - 1000));
+      for (const kind of ['db/app', 'dir/x', 'keys-postgres/app', 'keys-dir/x']) await run('rclone', ['copyto', planted, `sealed:${kind}/${earlier}.gz`, '--no-traverse', '--ignore-times'], { env: sealed });
+      // Planted now, so it reached the store after the break-in
+      const until = ['--locked', '--until', brokenIn.toISOString()];
+      await assert.rejects(restore(['dir', 'x', join(dir, 'stuff-undated'), '--locked'], {}, own));
+      // Refused before anything is touched
+      await assert.rejects(readdir(join(dir, 'stuff-undated')));
       await createDatabase('whole_back');
-      await restore(['database', 'app', urlOf('whole_back'), '--locked'], {}, own);
+      await restore(['database', 'app', urlOf('whole_back'), ...until], {}, own);
       assert.equal(await rows('whole_back', 'SELECT count(*) FROM kept'), '29');
-      await restore(['dir', 'x', join(dir, 'stuff-back'), '--locked'], {}, own);
+      await restore(['dir', 'x', join(dir, 'stuff-back'), ...until], {}, own);
       assert.equal((await files(join(dir, 'stuff-back'))).length, 11);
       // Neither names nor contents can be read where they are kept, and only the path a lock is set on is plain
       const kept = (await readdir(join(dir, 'copies', 'whole', 'locked'), { recursive: true })).join('\n');
       assert.doesNotMatch(kept, /keys-|\.gz/);
+    });
+
+    await t.test('old whole copies go, the newest of each never does, and a missing lock is reported', async (t) => {
+      const bin = await mkdtemp('/tmp/job-test-bin-');
+      t.after(() => rm(bin, { recursive: true, force: true }));
+      // A destination with a lock refuses to delete: stood in for by an rclone that does
+      const fake = ['#!/bin/sh', 'case "$*" in "deletefile sealed:check/"*) exit 1;; esac', 'exec "$REAL" "$@"'];
+      await writeFile(join(bin, 'rclone'), `${fake.join('\n')}\n`, { mode: 0o755 });
+      const REAL = (await run('sh', ['-c', 'command -v rclone'])).trim();
+      const remote = { RCLONE_CONFIG_STORE_TYPE: 'local', BACKUP_FILES_DEST: `store:${join(dir, 'locks')}` };
+      const own = { ...common, ...remote, BACKUP_NAME: 'aged', BACKUP_DIR_X: maps, BACKUP_STATE_DIR: join(dir, 'state-aged'), RESTIC_REPOSITORY: join(dir, 'repository-aged') };
+      const sealed = await wholeRemote(join(dir, 'locks'), 'aged', own.RESTIC_PASSWORD);
+      const planted = join(dir, 'aged-file');
+      await writeFile(planted, 'x');
+      const old = [90, 60].map((days) => `${folderStamp(new Date(Date.now() - days * 86_400_000))}.gz`);
+      // A source that works and one that does not, each with two copies long past their time
+      for (const path of old.flatMap((file) => [`dir/x/${file}`, `redis/gone/${file}`])) await run('rclone', ['copyto', planted, `sealed:${path}`], { env: sealed });
+      own.BACKUP_REDIS_GONE = 'redis://127.0.0.1:1';
+      const open = await backupOnce({}, own);
+      assert.equal(item(open, 'check', 'lock').ok, false);
+      assert.match(item(open, 'check', 'lock').error, /lock rule is missing/);
+      assert.equal(item(open, 'dir', 'x').ok, true);
+      const kept = async (path) => (await run('rclone', ['lsf', '--files-only', `sealed:${path}`], { env: sealed })).split('\n').filter(Boolean);
+      assert.deepEqual((await kept('dir/x')).filter((file) => old.includes(file)), []);
+      assert.equal((await kept('dir/x')).length, 1);
+      // Nothing is removed for a source with something wrong
+      assert.deepEqual((await kept('redis/gone')).sort(), [...old].sort());
+      // Even past its time, the newest one there is stays
+      await rm(join(dir, 'locks', 'aged', 'locked'), { recursive: true });
+      for (const file of old) await run('rclone', ['copyto', planted, `sealed:check/lock/${file}`], { env: sealed });
+      await prune('aged', { wholeDays: 31 }, [], { whole: sealed });
+      assert.deepEqual(await kept('check/lock'), [old[1]]);
+      const locked = await backupOnce({ PATH: `${bin}:${process.env.PATH}`, REAL }, own);
+      assert.equal(item(locked, 'check', 'lock').ok, true, JSON.stringify(locked.items));
+    });
+
+    await t.test('a folder in use still gets its whole copy', async (t) => {
+      const bin = await mkdtemp('/tmp/job-test-bin-');
+      t.after(() => rm(bin, { recursive: true, force: true }));
+      // tar ends with 1 when a file changed while it was read
+      await writeFile(join(bin, 'tar'), '#!/bin/sh\n"$REAL" "$@" || exit $?\necho "tar: ./a: file changed as we read it" >&2\nexit 1\n', { mode: 0o755 });
+      const REAL = (await run('sh', ['-c', 'command -v tar'])).trim();
+      const own = { ...common, BACKUP_NAME: 'busy', BACKUP_DIR_X: maps, BACKUP_STATE_DIR: join(dir, 'state-busy'), RESTIC_REPOSITORY: join(dir, 'repository-busy') };
+      const report = await backupOnce({ PATH: `${bin}:${process.env.PATH}`, REAL }, own);
+      assert.equal(item(report, 'dir', 'x').ok, true, JSON.stringify(report.items));
     });
 
     await t.test('a stopped run leaves no readable copy behind', async () => {

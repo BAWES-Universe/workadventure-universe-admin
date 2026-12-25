@@ -9,7 +9,8 @@
 //   --apply-deletions  apply them even when they would remove a large share of what was restored
 //   --held             use the newest copy and list even if they were held
 //   --locked           use the whole copies that a lock protects, when the others are gone or cannot be trusted
-//                      (database, dir, redis and list)
+//                      (database, dir, redis and list). Needs --until, except for list: what reached the store after
+//                      that time is ignored, whatever its name says
 // An address can be given as env:NAME, to be read from that variable instead of the command line.
 import { once } from 'node:events';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -46,8 +47,13 @@ const wholeCopies = () => wholeRemote(process.env.BACKUP_FILES_DEST, host, proce
 /** The newest whole copy of `kind` before --until and not older than `after`. The repository is not asked at all. */
 async function newestWhole(kind, after) {
   const env = await wholeCopies();
-  const listed = await run('rclone', ['lsf', '--files-only', wholeFolder(kind, name)], { env }).catch(nothingThere);
-  const file = listed.split('\n').filter((line) => line.endsWith('.gz')).sort().filter((line) => stampTime(line.slice(0, -3)) <= until && stampTime(line.slice(0, -3)) >= after).at(-1);
+  // The store's own time of upload. A name can be chosen by whoever holds the key; that time cannot
+  const listed = await run('rclone', ['lsjson', '--files-only', '--use-server-modtime', wholeFolder(kind, name)], { env }).catch(nothingThere);
+  const file = JSON.parse(listed || '[]')
+    .filter((found) => found.Name.endsWith('.gz') && Date.parse(found.ModTime) <= until && stampTime(found.Name.slice(0, -3)) >= after)
+    .map((found) => found.Name)
+    .sort()
+    .at(-1);
   if (!file) return undefined;
   const fetch = async (dir) => {
     const packed = join(dir, file);
@@ -218,6 +224,8 @@ try {
     throw new Safe('usage: see the top of restore.mjs; BACKUP_NAME, RESTIC_REPOSITORY and RESTIC_PASSWORD must be set');
   } else if (values.locked && command === 'bucket') {
     throw new Safe('uploaded files have no locked copy');
+  } else if (values.locked && !values.until) {
+    throw new Safe('--locked needs --until: a time before anyone could have tampered with the copies');
   } else {
     // A backup that is running finishes first
     const release = await takeRunLock(host);

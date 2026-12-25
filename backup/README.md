@@ -20,6 +20,7 @@ The values live in Orbit (`/api/admin/backups`) and the job reads them before ea
 | `keepDaily`, `keepWeekly`, `keepMonthly` | 7, 4, 6 | How many copies are kept |
 | `dropPercent` | 50 | A source that has this much less than at its last good copy is held |
 | `minimumDays` | 7 | No copy is removed before it is this old (7 or more) |
+| `wholeDays` | 31 | How long a whole copy, the kind a lock protects, is kept. The newest of each is never removed |
 | `commandMinutes` | 180 | The longest one step may take |
 
 The rest is where things are, set on the service. All of the first seven are required:
@@ -47,7 +48,8 @@ Two volumes:
   does not outlive the container. The job refuses to run when `/work` is on the system's disk, because a large dump
   could fill that and stop the live databases. It tells the two apart by their sizes, so make it a different size from
   the system's disk. It needs room for the dump twice and for the database restored from
-  it, which can be many times the size Postgres reports when large text compresses well. Two ways to make one:
+  it, which can be many times the size Postgres reports when large text compresses well. Each folder also needs room
+  there for one archive of itself. Two ways to make one:
 
 ```sh
 # A fixed-size file on disk, mounted on the server and given to the container as /work (add it to /etc/fstab too)
@@ -97,10 +99,12 @@ RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=...
 RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
 ```
 
-6. For each server, add two rules on the bucket for the prefix `files/<server>/locked/`:
-   a [lock rule](https://developers.cloudflare.com/r2/buckets/bucket-locks/) of 30 days, and an
-   [object lifecycle rule](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) that deletes objects
-   after 31 days. Put no lock on any other prefix.
+6. For each server, add a [lock rule](https://developers.cloudflare.com/r2/buckets/bucket-locks/) on the bucket
+   for the prefix `files/<server>/locked/`, of 30 days: less than `wholeDays`. Put no lock on any other prefix, and no
+   rule that deletes objects by age. The job removes old copies itself.
+
+Until the lock is in place every nightly run reports `lock` as failed: it writes a small file there and tries to
+delete it.
 
 ### What someone who takes over a server can and cannot delete
 
@@ -109,6 +113,12 @@ copy, and every list, is also kept **whole**, one file each, under `locked/`, wh
 deleting or changing it for 30 days. The repository beside it cannot be protected this way: its copies share stored
 pieces, so deleting one old piece can break new copies too. The whole copies take more storage than the repository: a
 full one every night, kept for a month.
+
+A source that is failing or held, or a run that cannot open the repository, makes no new whole copy. The last one is
+not removed by the job, but once its 30 days are over the lock no longer protects it.
+
+A lock does not stop new files from being added, under any name. That is why a restore with `--locked` goes by when a
+file reached the store, and needs `--until`.
 
 **Uploaded files (buckets) have no locked copy.** Someone holding the server's key could delete their copies, and the
 host's server backups do not hold object storage.
@@ -131,7 +141,8 @@ node restore.mjs database <name> env:TARGET_DATABASE_URL --locked --until 2026-1
 ```
 
 - **A server was broken into:** add `--locked`, with `--until` a time before the break-in. It reads only the whole
-  copies, so it works with the repository gone. `database`, `dir`, `redis` and `list` take it.
+  copies, so it works with the repository gone, and ignores everything that reached the store after `--until`.
+  `database`, `dir`, `redis` and `list` take it.
 
 **Before anyone uses what you restored:**
 

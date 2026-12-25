@@ -4,7 +4,7 @@
 const SOURCE = /^BACKUP_(POSTGRES|REDIS|DIR|BUCKET)_([A-Z0-9_]+)$/;
 
 /** What Orbit answers until an admin changes it. */
-export const DEFAULT_SETTINGS = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, commandMinutes: 180 };
+export const DEFAULT_SETTINGS = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, wholeDays: 31, commandMinutes: 180 };
 
 export function readConfig(env = process.env) {
   const sources = [];

@@ -4,7 +4,7 @@ RUN apk add --no-cache \
   postgresql16 postgresql16-client postgresql16-contrib \
   postgresql17 postgresql17-client postgresql17-contrib \
   postgresql18 postgresql18-client postgresql18-contrib \
-  redis restic rclone ca-certificates tini
+  redis restic rclone tar ca-certificates tini
 WORKDIR /app
 COPY package.json *.mjs ./
 # /work holds readable copies while a run is going: give it its own volume that does not outlive the container

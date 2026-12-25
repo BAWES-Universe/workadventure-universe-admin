@@ -37,11 +37,13 @@ export async function separateSpace(dir = tmpdir(), system = '/') {
   }
 }
 
-/** A dump, its copy read back and the restored test database all take room. A full disk would stop the live ones. */
-export async function enoughSpace(databaseBytes, dir = tmpdir()) {
+/** Fails before the work space is filled rather than after. */
+export async function roomFor(needed, dir = tmpdir()) {
   const { bavail, bsize } = await statfs(dir);
   const free = bavail * bsize;
-  const needed = 3 * databaseBytes;
   const mb = (bytes) => Math.ceil(bytes / 1_000_000);
   if (free < needed) throw new Safe(`no space left for this copy: it needs ${mb(needed)} MB of temporary space and there is ${mb(free)} MB`);
 }
+
+/** A dump, its copy read back and the restored test database all take room. A full disk would stop the live ones. */
+export const enoughSpace = (databaseBytes, dir) => roomFor(3 * databaseBytes, dir);

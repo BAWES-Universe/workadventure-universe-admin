@@ -102,7 +102,8 @@ async function removePartial(host, name) {
  * Removes old copies of the sources given, which must be those with nothing wrong tonight. The newest good copy of each
  * is never removed, whatever the settings, and nothing younger than `minimumDays`.
  */
-export async function prune(host, settings, sources, env, now = new Date()) {
+export async function prune(host, settings, sources, { sealed, whole }, now = new Date()) {
+  const before = (days) => new Date(now.getTime() - days * 86_400_000);
   const floor = settings.minimumDays ? ['--keep-within', `${settings.minimumDays}d`] : [];
   const keep = ['--keep-last', '1', '--keep-daily', String(settings.keepDaily), '--keep-weekly', String(settings.keepWeekly), '--keep-monthly', String(settings.keepMonthly), ...floor];
   const aside = ['--keep-last', '1', '--keep-within', `${Math.max(settings.keepDaily, settings.minimumDays)}d`];
@@ -113,9 +114,11 @@ export async function prune(host, settings, sources, env, now = new Date()) {
       await forget(`${kind},name-${source.name},good`, kind.startsWith('keys') ? ['--keep-hourly', '48', ...keep] : keep);
       await forget(`${kind},name-${source.name},held`, aside);
       if (kind === 'dir') await forget(`aside-${kind},name-${source.name}`, ['--keep-last', '1', '--keep-within', `${keptDays(settings)}d`]);
+      if (whole) await ageWhole(whole, kind, source.name, before(settings.wholeDays));
     }
-    if (source.kind === 'bucket') await ageReplaced(host, source.name, env, new Date(now.getTime() - keptDays(settings) * 86_400_000));
+    if (source.kind === 'bucket') await ageReplaced(host, source.name, sealed, before(keptDays(settings)));
   }
+  if (whole) await ageWhole(whole, 'check', 'lock', before(settings.wholeDays));
   // Packs are never rewritten, so a lock on the destination can keep young ones from being removed
   if (sources.length) await restic(['prune', '--max-repack-size', '0']);
 }
@@ -132,8 +135,7 @@ export const stampTime = (stamp) => Date.parse(stamp.replace(/T(\d\d)-(\d\d)-(\d
 
 /*
  * Whole copies, one file each, beside the repository: the ones a lock can protect. The repository shares stored pieces
- * between its copies, so a lock that goes by age would still let old pieces that new copies need be deleted. The job
- * never removes a whole copy: the destination's own rule does, once the lock is over.
+ * between its copies, so a lock that goes by age would still let old pieces that new copies need be deleted.
  */
 export const wholeRemote = (filesDest, host, password) => sealedRemote(`${filesDest}/${host}/locked`, password);
 export const wholeFolder = (kind, name) => `sealed:${kind}/${name}`;
@@ -141,7 +143,8 @@ const wholeName = (takenAt) => `${folderStamp(new Date(takenAt))}.gz`;
 
 async function send(env, kind, name, file) {
   await run('rclone', ['copyto', file, `${wholeFolder(kind, name)}/${basename(file)}`], { env });
-  await run('rclone', ['cryptcheck', dirname(file), wholeFolder(kind, name), '--one-way', '--include', `/${basename(file)}`], { env });
+  // Read back in full: for a large file the store may keep no checksum, and nothing else ever reads this copy
+  await run('rclone', ['check', dirname(file), wholeFolder(kind, name), '--download', '--one-way', '--include', `/${basename(file)}`], { env });
   await rm(file);
 }
 
@@ -155,9 +158,36 @@ export async function keepWhole(env, kind, name, takenAt, file, dir) {
 /** A folder as one archive. */
 export async function keepWholeFolder(env, name, takenAt, path, dir) {
   const packed = join(dir, wholeName(takenAt));
-  await run('tar', ['-czf', packed, '-C', path, '.']);
+  // GNU tar ends with 1 when a file changed or went away while it was read: the folder is in use, and the archive is
+  // whole all the same. What could not be read at all ends with 2
+  await run('tar', ['-czf', packed, '-C', path, '.']).catch((error) => {
+    if (!error.message.startsWith('tar exited 1:')) throw error;
+  });
   await send(env, 'dir', name, packed);
 }
+
+/** Whether the destination refuses to delete a whole copy. Tried on a file of no worth, kept beside them. */
+export async function lockHolds(env, takenAt) {
+  const folder = wholeFolder('check', 'lock');
+  const file = folderStamp(new Date(takenAt));
+  await run('rclone', ['rcat', `${folder}/${file}`], { env, input: takenAt });
+  // Looked at again rather than trusted: a refused removal need not end in an error
+  await run('rclone', ['deletefile', `${folder}/${file}`], { env }).catch(() => {});
+  return (await run('rclone', ['lsf', '--files-only', folder], { env }).catch(nothingThere)).split('\n').includes(file);
+}
+
+/**
+ * Removes whole copies made before `cutoff`, never the newest, so a source that has been failing for long keeps its
+ * last one. One the lock still holds stays until a later night.
+ */
+async function ageWhole(env, kind, name, cutoff) {
+  const folder = wholeFolder(kind, name);
+  const files = (await run('rclone', ['lsf', '--files-only', folder], { env }).catch(nothingThere)).split('\n').filter(Boolean).sort();
+  for (const file of files.slice(0, -1)) {
+    if (file < folderStamp(cutoff)) await run('rclone', ['deletefile', `${folder}/${file}`], { env }).catch(() => {});
+  }
+}
+
 const place = (host, name) => `sealed:${host}/${name}`;
 
 /** For a listing that failed only because there is nothing there yet. Any other failure is thrown on. */

@@ -15,6 +15,8 @@ export interface BackupSettings {
   dropPercent: number;
   /** No copy is removed before it is this old. A week at least: a table emptied inside a large database goes unnoticed. */
   minimumDays: number;
+  /** How long a whole copy, the kind a storage lock protects, is kept. The newest of each is never removed. */
+  wholeDays: number;
   /** The longest any one step of a run may take. */
   commandMinutes: number;
 }
@@ -22,7 +24,7 @@ export interface BackupSettings {
 /** Up to when an admin has accepted that what was held really is that small now. */
 export type SavedBackupSettings = BackupSettings & { dropsAcceptedAt?: string };
 
-export const BACKUP_DEFAULTS: BackupSettings = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, commandMinutes: 180 };
+export const BACKUP_DEFAULTS: BackupSettings = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, wholeDays: 31, commandMinutes: 180 };
 export const BACKUP_RANGES: Record<keyof BackupSettings, [number, number]> = {
   hourUtc: [0, 23],
   keepDaily: [1, 365],
@@ -30,6 +32,7 @@ export const BACKUP_RANGES: Record<keyof BackupSettings, [number, number]> = {
   keepMonthly: [0, 120],
   dropPercent: [10, 99],
   minimumDays: [7, 90],
+  wholeDays: [7, 365],
   commandMinutes: [10, 1440],
 };
 

@@ -1,13 +1,13 @@
 // One full backup, and the hourly lists that let later deletions be applied to an older copy.
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { describe } from './errors.mjs';
-import { enoughSpace, judge, SMALL } from './guard.mjs';
+import { describe, Safe } from './errors.mjs';
+import { enoughSpace, judge, roomFor, SMALL } from './guard.mjs';
 import { withTempDir } from './lifecycle.mjs';
 import { linesOf, writeList } from './lists.mjs';
 import { databaseBytes, dump, keyList, restoreTest } from './postgres.mjs';
 import { redisCopy } from './redis.mjs';
-import { bucketFiles, checkRepository, folderFiles, keepFile, keepFolder, keepWhole, keepWholeFolder, mirrorBucket, openRepository, prune, sealedRemote, setAside, snapshots, takeFile, wholeRemote } from './store.mjs';
+import { bucketFiles, checkRepository, folderFiles, keepFile, keepFolder, keepWhole, keepWholeFolder, lockHolds, mirrorBucket, openRepository, prune, sealedRemote, setAside, snapshots, takeFile, wholeRemote } from './store.mjs';
 
 async function attempt(item, work) {
   try {
@@ -72,6 +72,8 @@ async function folder(config, source, settings, { whole }) {
       await setAside(config.name, 'dir', source.name, takenAt);
       throw error;
     });
+    // The archive is made on the work space: at most the files themselves and a header for each
+    await roomFor(result.bytes + 1024 * result.files);
     await withTempDir((dir) => keepWholeFolder(whole, source.name, takenAt, source.value, dir));
   }
   return unless(why, takenAt, result);
@@ -156,11 +158,18 @@ export async function fullBackup(config, settings, { defaults, only, previous = 
   }
   const check = await attempt({ kind: 'check', name: 'repository' }, async () => (await checkRepository(), {}));
   items.push(check);
+  // Only a remote can be locked; a plain folder as a destination has nothing to ask
+  if (/^[^/]+:/.test(config.filesDest)) {
+    items.push(await attempt({ kind: 'check', name: 'lock' }, async () => {
+      if (!(await lockHolds(whole, new Date().toISOString()))) throw new Safe('the whole copies can be deleted: the lock rule is missing or does not cover them');
+      return {};
+    }));
+  }
   // Nothing is removed on the word of a repository that does not check out, or for a source with anything wrong
   if (settings && check.ok) {
     const wrong = new Set(items.filter((item) => !item.ok).map(itemKey));
     const healthy = config.sources.filter((source) => !wrong.has(sourceKey(source)));
-    items.push(await attempt({ kind: 'prune', name: 'repository' }, async () => (await prune(config.name, settings, healthy, sealed), {})));
+    items.push(await attempt({ kind: 'prune', name: 'repository' }, async () => (await prune(config.name, settings, healthy, { sealed, whole }), {})));
   }
   return items;
 }

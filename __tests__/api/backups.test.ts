@@ -123,7 +123,7 @@ describe('reports', () => {
 describe('settings', () => {
   it('starts at 2 AM Kuwait with 7 daily, 4 weekly and 6 monthly copies, and changes what is named', async () => {
     const ask = async () => (await config(request('/api/backups/config', 'GET', undefined, 'backup-token'))).json();
-    const start = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, commandMinutes: 180 };
+    const start = { hourUtc: 23, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, dropPercent: 50, minimumDays: 7, wholeDays: 31, commandMinutes: 180 };
     expect(await ask()).toEqual(start);
     expect((await PATCH(request('/api/admin/backups', 'PATCH', { keepDaily: 30, hourUtc: 1 }))).status).toBe(200);
     expect(await ask()).toEqual({ ...start, hourUtc: 1, keepDaily: 30 });
