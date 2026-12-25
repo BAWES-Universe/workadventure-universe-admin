@@ -170,7 +170,7 @@ export function ExtraUsage({ userId, name }: { userId: string; name: string }) {
   // No limit shows first: a running no-limit grant counts even when the usual allowance is not set
   const computer = usage.noLimit ? `${used} this month, no limit` : !usage.allowanceSet ? `${used} this month` : usage.leftMicros === null ? `${used} of ${dollars(usage.allowanceMicros ?? 0)} this month` : `${used} this month, ${dollars(usage.leftMicros)} left of ${dollars(usage.allowanceMicros ?? 0)}`;
   // An ask shows beside a running grant too: someone can use up a raised allowance and ask again
-  const requests = [['computer', usage.asked], ['apps', usage.appsAsked]] as const;
+  const requests = [['computer', usage.asked], ['apps', usage.appsAsked], ['replies', usage.repliesAsked]] as const;
 
   return (
     <div className="grid min-w-0 gap-3" data-testid="extra-usage">
@@ -178,7 +178,7 @@ export function ExtraUsage({ userId, name }: { userId: string; name: string }) {
         <h2 className="text-sm font-semibold">Usage</h2>
         <StatLine items={['Chat and voice', `${dollars(usage.chatWeekMicros)} in the last 7 days`, `${usage.bricks} ${usage.bricks === 1 ? 'Brick' : 'Bricks'}`]} />
         <StatLine items={['Computer', computer, gb(usage.keptBytes)]} />
-        {!extra && !usage.asked && !usage.appsAsked && <p className="text-xs text-muted-foreground">On the usual allowance, like every member.</p>}
+        {!extra && !usage.asked && !usage.appsAsked && !usage.repliesAsked && <p className="text-xs text-muted-foreground">On the usual allowance, like every member.</p>}
       </div>
       {requests.map(([category, ask]) => ask && (
         <div key={category} className="grid min-w-0 gap-0.5 rounded-[14px] border bg-card px-[14px] py-3" data-testid="extra-usage-asked">

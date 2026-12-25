@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
@@ -14,9 +14,11 @@ import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
  * Track AI usage (tokens, API calls, costs)
  * 
  * Auth: Service token only
- * Fire-and-forget (non-blocking)
+ * Fire-and-forget (non-blocking), except a website reply's report that carries the bot server's own id: that one is
+ * answered once its row is written, so the bot server can send it again until it is, and one id is one row.
  */
 export async function POST(request: NextRequest) {
+  let acknowledged = false;
   try {
     // Require service token
     requireServiceToken(request);
@@ -41,6 +43,9 @@ export async function POST(request: NextRequest) {
       runId: sentRunId = null,
     } = body;
 
+    const ownId = typeof clientEventId === 'string' && clientEventId ? clientEventId.slice(0, 200) : null;
+    acknowledged = readUsageChannel(channel) === 'website' && ownId !== null;
+
     // A bot on Universe AI is paid for by the provider that is the Default, so that is the row the usage belongs to
     let providerId = sentProviderId;
     if (providerId === UNIVERSE_AI_REF) {
@@ -61,6 +66,8 @@ export async function POST(request: NextRequest) {
     });
 
     if (!provider) {
+      // A website report sent again after its key was removed cannot be kept: a row needs its key. Said here, so it is never lost in silence
+      if (acknowledged) console.error('A website reply was not recorded, its key is gone:', { eventId: ownId, botId, providerId, tokensUsed, timestamp });
       return NextResponse.json(
         { error: 'Provider not found' },
         { status: 404 }
@@ -74,14 +81,17 @@ export async function POST(request: NextRequest) {
     // Who talked, matched to their Orbit account so the bot page can name them (#491); a guest is only counted
     const talked = typeof talkedUserId === 'string' && talkedUserId ? talkedUserId.slice(0, 255) : null;
     const named = await resolveUsagePerson(talked, isGuest);
+    // A website report is sent again until it is told "tracked", so it is not filed under nobody because a lookup failed just now
+    if (acknowledged && named.lookupFailed) throw new Error('Could not look up whose usage this is');
     const task = readUsageChannel(channel) === 'task';
     // A look Universe AI's vision took at an image for this bot (game: the describe call): that person's Universe AI use, never a reply.
     // A bot server also marks it a greeting, so an Orbit from before this still keeps it out of every reply count; this one stores what it is
     const image = imageRead === true;
 
-    // This report's own id, made here and never taken from the request: every write of this report carries it, so a write that meets the row an
-    // earlier write of the same report left (its commit went through and only the answer was lost) is told so by the database, exactly
-    const reportKey = randomUUID();
+    // This report's own id: every write of this report carries it, so a write that meets the row an earlier write of the same report left (its
+    // commit went through and only the answer was lost) is told so by the database, exactly. A website report sent again is the same report, so
+    // its id is made from the Brick and the bot server's own id for it; every other report's is made here and never taken from the request
+    const reportKey = acknowledged ? createHash('sha256').update(`${botId}:${ownId}`).digest('hex').slice(0, 36) : randomUUID();
     const writeOnce = async (row: Parameters<typeof prisma.botsAiUsage.create>[0]['data']) => {
       try {
         return await prisma.botsAiUsage.create({ data: row });
@@ -89,13 +99,17 @@ export async function POST(request: NextRequest) {
         if ((err as { code?: string } | null)?.code !== 'P2002') throw err;
         const written = await prisma.botsAiUsage.findUnique({ where: { reportKey } });
         if (!written) throw err;
+        // A website call is first noted as started, with nothing known of it, and a bot server that finds only the note sends it. The
+        // report of what came of the call can still arrive after: it takes the note's place
+        const onlyNoted = acknowledged && written.error && written.tokensUsed === 0;
+        if (onlyNoted && ((row.tokensUsed ?? 0) > 0 || !row.error)) return prisma.botsAiUsage.update({ where: { reportKey }, data: row });
         return written;
       }
     };
 
     // Fire-and-forget: Don't await, just start the operation
     // This ensures bot operation isn't blocked if tracking fails
-    (async () => {
+    const written = (async () => {
       // A model call a goal or task made is the usage of the Brick's owner whoever the bot server names (it may name nobody), so it is
       // always counted in their window and against the share goals and tasks may use. Looked up here, with the write, so a failed lookup is
       // handled like any other failure of this report and never stops it: the row is still written, as the bot server named the person
@@ -135,10 +149,10 @@ export async function POST(request: NextRequest) {
         brickRunId: typeof sentRunId === 'string' && sentRunId ? sentRunId.slice(0, 36) : null,
         reportKey,
       };
-      // A row that counts as a reply (not an error, not a greeting, not a look at an image) is written under the lock every voice note reservation counts under
+      // A row that counts as a reply (not an error unless a website visitor asked for it, see COUNTS_AS_REPLY; not a greeting, not a look at an image) is written under the lock every voice note reservation counts under
       // (lib/voice-note-turns.ts): a reservation reads the notes on their way and then the replies used inside one hold of it, so a row is never
       // written between those two reads and a note that was answered is never missed by one of them. Other rows are written as before
-      if (error !== true && !data.greeting && !data.imageRead) {
+      if ((error !== true || data.channel === 'website') && !data.greeting && !data.imageRead) {
         try {
           return await prisma.$transaction(async (tx) => {
             await lockSpeech(tx);
@@ -153,14 +167,16 @@ export async function POST(request: NextRequest) {
         }
       }
       return writeOnce(data);
-    })()
+    })();
+
+    written
       // The meter's books (game #1998) copy the call from the row that was just counted. They never hold up or fail the report
       .then(async (row) =>
         recordModelCall({
           usageRowId: row.id,
           botId,
           // The bot server's own id for the call, when it sends one, so a report it sends twice is one event in the books
-          clientEventId: typeof clientEventId === 'string' && clientEventId ? clientEventId.slice(0, 200) : null,
+          clientEventId: ownId,
           providerId,
           sentProviderId,
           keyOwnerId: row.keyOwnerId,
@@ -187,6 +203,8 @@ export async function POST(request: NextRequest) {
         console.error('Error tracking AI usage:', err);
       });
 
+    if (acknowledged) await written;
+
     // Return immediately (fire-and-forget)
     return NextResponse.json({
       status: 'tracked',
@@ -197,6 +215,12 @@ export async function POST(request: NextRequest) {
         { error: 'Unauthorized' },
         { status: 401 }
       );
+    }
+
+    // The one report that is waited on was not written: the bot server keeps it and sends it again
+    if (acknowledged) {
+      console.error('Error tracking AI usage:', error);
+      return NextResponse.json({ error: 'Not recorded' }, { status: 500 });
     }
 
     // For other errors, still return success (fire-and-forget)

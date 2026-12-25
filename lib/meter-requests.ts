@@ -8,8 +8,8 @@ import { prisma } from '@/lib/db';
  * it. Nothing the person said is kept, only that they asked and when.
  */
 
-/** What a person can ask for more of: computer time, or Instant Apps credit. Chat and voice keep their own fair usage. */
-export type AskedFor = 'computer' | 'apps';
+/** What a person can ask for more of: computer time, Instant Apps credit, or the Universe AI replies their website Brick ran out of (item 73). Voice keeps its own fair usage. */
+export type AskedFor = 'computer' | 'apps' | 'replies';
 
 export interface OpenRequest {
   id: string;

@@ -152,7 +152,7 @@ describe('Universe AI, per person', () => {
   it('counts a signed-in person by their account across every Universe AI bot, and never key-paid replies', async () => {
     counts(0);
     await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai' }, NOW);
-    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { talkedPersonId: 'u-sara', keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: STARTED } } });
+    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { talkedPersonId: 'u-sara', keyOwnerId: null, AND: [{ OR: [{ error: false }, { channel: 'website' }] }], greeting: false, imageRead: false, timestamp: { gte: STARTED } } });
     expect(db.$queryRaw.mock.calls[0][0].values).toEqual(expect.arrayContaining(['ua:person:u-sara']));
   });
 
