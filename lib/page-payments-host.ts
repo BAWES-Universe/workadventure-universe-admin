@@ -938,8 +938,11 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
         const kept = response.ok && response.body?.saved === true;
         if (kept) {
           given = { contact: contact.trim(), note: note.trim() };
-          // Both fields emptied: nothing is left with the seller
-          if (sent.contact === '' && sent.note === '') sentBefore = false;
+          // Both fields emptied: nothing is left with the seller, and nothing is written into the next order by itself
+          if (sent.contact === '' && sent.note === '') {
+            written = { note: '', contact: '' };
+            sentBefore = false;
+          }
         }
         return kept;
       } catch {
