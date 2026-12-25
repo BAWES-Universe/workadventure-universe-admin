@@ -247,7 +247,7 @@ export async function POST(
           } = memory;
 
           if (!userUuid) {
-            console.warn('Skipping memory entry without userUuid:', memory);
+            console.warn('Skipping memory entry without userUuid');
             continue; // Skip invalid entries
           }
 
@@ -294,13 +294,14 @@ export async function POST(
                   if (isEmail) {
                     console.warn('User email not found in database, treating as guest');
                   } else {
-                    console.warn(`User UUID ${userUuid} not found in database, treating as guest`);
+                    console.warn('User UUID not found in database, treating as guest');
                   }
                 }
               }
             } catch (err) {
               // Database error during lookup - log but continue as guest
-              console.error(`Error looking up user (${userUuid}):`, err);
+              // The kind of failure only: a database error can quote what was looked up
+              console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
               finalIsGuest = true;
             }
           } else {
@@ -401,13 +402,14 @@ export async function POST(
                   if (isEmail) {
                     console.warn('User email not found in database, treating as guest');
                   } else {
-                    console.warn(`User UUID ${storedUuid} not found in database, treating as guest`);
+                    console.warn('User UUID not found in database, treating as guest');
                   }
                 }
               }
             } catch (err) {
               // Database error during lookup - log but continue as guest
-              console.error(`Error looking up user (${storedUuid}):`, err);
+              // The kind of failure only: a database error can quote what was looked up
+              console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
               finalIsGuest = true;
             }
           } else {
