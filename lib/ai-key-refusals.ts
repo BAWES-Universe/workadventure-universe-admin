@@ -3,11 +3,19 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
 /**
+ * Beside a Brick's count, `refused_bricks` names the run it belongs to (a random text, so never read as a count). A run that was
+ * cleared and started again has another name, on every copy of Orbit, so what was added to the old one is not taken from it.
+ */
+export const runNameOf = (botId: string) => `run:${botId}`;
+/** A Brick's count and the name of its run: cleared together. */
+const entriesOf = (botIds: string[]) => [...botIds, ...botIds.map(runNameOf)];
+
+/**
  * A Brick's refusals are over: a reply worked, or its owner changed its model or its key (the old run says nothing about the new
  * choice), or the Brick is deleted. Takes just that Brick out, from every key, in one statement (`db` is the transaction a delete runs in).
  */
 export async function clearBrickRefusals(botId: string, db: Pick<typeof prisma, '$executeRaw'> = prisma): Promise<void> {
-  await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botId}::text WHERE jsonb_exists("refused_bricks", ${botId})`;
+  await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${entriesOf([botId])}::text[] WHERE jsonb_exists("refused_bricks", ${botId})`;
 }
 
 /**
@@ -19,10 +27,10 @@ export async function clearBrickRefusals(botId: string, db: Pick<typeof prisma, 
 export async function clearBricksRefusals(botIds: string[], db: Pick<typeof prisma, '$executeRaw'> = prisma, scope: { onlyKey?: string } = {}): Promise<void> {
   if (botIds.length === 0) return;
   if (scope.onlyKey) {
-    await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botIds}::text[] WHERE "provider_id" = ${scope.onlyKey} AND jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
+    await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${entriesOf(botIds)}::text[] WHERE "provider_id" = ${scope.onlyKey} AND jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
     return;
   }
-  await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${botIds}::text[] WHERE jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
+  await db.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ${entriesOf(botIds)}::text[] WHERE jsonb_exists_any("refused_bricks", ${botIds}::text[])`;
 }
 
 /**
@@ -54,6 +62,9 @@ export function keyConfigOf(key: { endpoint: string | null; apiKeyEncrypted: str
   return createHash('sha256').update(JSON.stringify([key.endpoint ?? null, key.apiKeyEncrypted ?? null, kindOf(key.settings)])).digest('hex');
 }
 
+/** Served with a key's credentials and named back by the report of a reply, so one sent before an edit counts for nothing. */
+export const keyVersionOf = (key: { endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown }): string => keyConfigOf(key).slice(0, 16);
+
 /**
  * The rows that are still this key as it was read: its address, secret and kind (the ones a probe, a check or a decision about it was asked with).
  * Put in the `where` of a write that records what such a probe found, the write takes no row once the key was edited, in the same statement.
@@ -77,8 +88,9 @@ export async function replaceCheckModelOfKey(
   key: { providerId: string; ownerId: string | null; model?: string | null; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown },
   model: string,
   data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
+  only: Prisma.BotsAiProviderWhereInput = {},
 ): Promise<number> {
-  return (await replaceCheckModelFollowing(key, model, data)).count;
+  return (await replaceCheckModelFollowing(key, model, data, only)).count;
 }
 
 /** The same, and says which Bricks followed the check model to the new one in that same transaction (none when nothing was saved or the model stayed). */
@@ -86,12 +98,19 @@ export async function replaceCheckModelFollowing(
   key: { providerId: string; ownerId: string | null; model?: string | null; endpoint: string | null; apiKeyEncrypted: string | null; settings?: unknown },
   model: string,
   data: Pick<Prisma.BotsAiProviderUpdateManyMutationInput, 'settings' | 'supportsVision'>,
+  only: Prisma.BotsAiProviderWhereInput = {},
 ): Promise<{ count: number; followers: FollowingBrick[] }> {
   return prisma.$transaction(async (tx) => {
-    const saved = await tx.botsAiProvider.updateMany({
-      where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null, ...keyConfigWhere(key) },
-      data: { model, ...data },
-    });
+    const where = { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null, ...keyConfigWhere(key), ...only };
+    // The row is held, then the models marked on it now are carried into the settings written: one marked meanwhile is not lost
+    const held = await tx.botsAiProvider.updateMany({ where, data: { refusedInARow: { increment: 0 } } });
+    let settings = data.settings;
+    if (held.count > 0 && settings) {
+      const row = await tx.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
+      const marks = (row?.settings as Record<string, unknown> | null)?.refusedModels;
+      if (marks) settings = { ...(settings as Record<string, unknown>), refusedModels: marks } as Prisma.InputJsonValue;
+    }
+    const saved = await tx.botsAiProvider.updateMany({ where, data: { model, ...data, ...(settings ? { settings } : {}) } });
     // A check that leaves the model as it was changes nobody's choice
     const followers = saved.count > 0 && (key.model ?? null) !== model ? await forgetFollowersOfCheckModel(tx, key) : [];
     return { count: saved.count, followers };

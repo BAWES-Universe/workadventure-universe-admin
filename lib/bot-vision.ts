@@ -2,6 +2,7 @@ import type { BotsAiProvider, Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { checkKeyForBot, KEY_FOR_BOT_TEXT, type BotForKey } from '@/lib/ai-key-pay';
+import { isRefusedModel } from '@/lib/ai-key-model-list';
 import { recheckIfDue } from '@/lib/ai-key-health';
 import { resolveVisionSupport } from '@/lib/vision-models';
 import { UNIVERSE_AI_MISSING, resolveUniverseAiProvider } from '@/lib/universe-ai';
@@ -45,7 +46,8 @@ export function keyVisionModels(key: { model: string | null; supportsVision: boo
   if (key.model && resolveVisionSupport(key.model, key.supportsVision)) models.push(key.model);
   const facts = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.knownFacts ?? {};
   for (const [model, fact] of Object.entries(facts)) if (fact.vision === true && !models.includes(model)) models.push(model);
-  return models;
+  // One its provider refused is not offered until it answers
+  return models.filter((model) => !isRefusedModel(key.settings, model));
 }
 
 /**

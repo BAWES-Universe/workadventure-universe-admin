@@ -19,9 +19,10 @@ import { saveMeterSettings } from '@/lib/meter';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
-import { checkAndRecord, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
+import { checkAndRecord, checkKey, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
+import { askRefusedModelsIfDue, markModels } from '@/lib/ai-key-model-marks';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -93,6 +94,100 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ downSince: null, failedReplies: 0 });
   });
 
+  // The other copy of Orbit is stood in for by what it writes: it clears the run and counts two new refusals while this one's check is out
+  it('counts a 403 only into the run it was opened for, never into one started again while the key was checked', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    const brick = await createBrick({ ownerId: sara.id, name: 'Refused' });
+    await putOn(providerId, brick.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    const rejected = { ok: false as const, reason: 'rejected' as const, message: 'no' };
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x'], facts: {} });
+
+    // The check finds the key dead, so the refusal is never counted
+    (probeChat as jest.Mock).mockResolvedValueOnce(rejected);
+    await recordReply(providerId, { ok: false, status: 403 }, brick.id, 'gpt-x');
+    expect(await runOf(providerId)).toEqual({});
+
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { downSince: null, downReason: null, healthCheckedAt: null } });
+    (probeChat as jest.Mock).mockImplementationOnce(async () => {
+      // Written straight to the database, as another copy's clean-up reaches this one
+      await prisma.$executeRaw`UPDATE "bots_ai_providers" SET "refused_bricks" = "refused_bricks" - ARRAY[${brick.id}, ${`run:${brick.id}`}]::text[] WHERE "provider_id" = ${providerId}`;
+      await recordReply(providerId, { ok: false, status: 400 }, brick.id, 'gpt-x');
+      await recordReply(providerId, { ok: false, status: 400 }, brick.id, 'gpt-x');
+      return rejected;
+    });
+    await recordReply(providerId, { ok: false, status: 403 }, brick.id, 'gpt-x');
+    expect((await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).downSince).not.toBeNull();
+    expect(await runOf(providerId)).toEqual({ [brick.id]: 2 });
+  });
+
+  // Counted on the key's row, so reports served by different copies of Orbit add to one run and a working reply on any of them ends it
+  it('takes a key Down on the fifth 402 in a row the check passed, and a reply that works starts the run again', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x'], facts: {} });
+    (probeChat as jest.Mock).mockResolvedValue({ ok: true });
+    const read = () => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    for (let n = 0; n < 4; n++) await recordReply(providerId, { ok: false, status: 402 });
+    expect(await read()).toMatchObject({ refusedInARow: 4, downSince: null });
+    await recordReply(providerId, { ok: true });
+    expect(await read()).toMatchObject({ refusedInARow: 0, downSince: null });
+    // Reports landing together are each counted
+    await Promise.all(Array.from({ length: 5 }, () => recordReply(providerId, { ok: false, status: 402 })));
+    expect(await read()).toMatchObject({ downReason: 'credit', refusedInARow: 0 });
+    expect((await read()).downSince).not.toBeNull();
+  });
+
+  it('a reply that works while a refusal’s check is out leaves that check nothing to write', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x'], facts: {} });
+    const read = () => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    (probeChat as jest.Mock).mockImplementationOnce(async () => {
+      await recordReply(providerId, { ok: true });
+      return { ok: false, reason: 'rejected', message: 'no' };
+    });
+    await recordReply(providerId, { ok: false, status: 403 });
+    expect(await read()).toMatchObject({ downSince: null, checkClaim: null });
+    // The next refusal, past the wait, is checked afresh and its answer counts
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { healthCheckedAt: null } });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'rejected', message: 'no' });
+    await recordReply(providerId, { ok: false, status: 403 });
+    expect((await read()).downSince).not.toBeNull();
+  });
+
+  it('a check overtaken by a reply that works asks a refused check model again: it stays if it answers, else the tested one takes over', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test', model: 'gpt-x' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-y'], facts: {} });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockImplementationOnce(async () => {
+      await recordReply(providerId, { ok: true });
+      return { ok: true };
+    }).mockResolvedValueOnce({ ok: true });
+    await recordReply(providerId, { ok: false, status: 403 });
+    const kept = await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    expect(kept).toMatchObject({ model: 'gpt-x', downSince: null, checkClaim: null });
+    expect((kept.settings as { refusedModels?: unknown }).refusedModels).toBeUndefined();
+    // Still gone when asked again: the model the check tested takes over, so nothing untested is served meanwhile
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { healthCheckedAt: null } });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockImplementationOnce(async () => {
+      await recordReply(providerId, { ok: true });
+      return { ok: true };
+    }).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
+    await recordReply(providerId, { ok: false, status: 403 });
+    expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ model: 'gpt-y', downSince: null });
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { model: 'gpt-x', settings: { kind: 'lmstudio' } } });
+    // A check whose claim stands does replace a model that went
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { healthCheckedAt: null } });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockResolvedValueOnce({ ok: true });
+    await recordReply(providerId, { ok: false, status: 403 });
+    expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ model: 'gpt-y', downSince: null });
+  });
+
   it('a reply that works, or a change of model, takes out that Brick alone; a bot that is not the owner\'s own Brick counts nothing', async () => {
     const sara = await person('sara');
     const omar = await person('omar');
@@ -129,7 +224,8 @@ run('a key\'s refused replies, in a real database', () => {
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-z'], facts: {} });
     (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockResolvedValueOnce({ ok: true });
     await checkAndRecord(await asRow());
-    expect((await keyRow()).model).toBe('gpt-z');
+    // The model the owner chose for another Brick is asked ahead of the ones merely listed
+    expect((await keyRow()).model).toBe('gpt-y');
     expect(await runOf(providerId)).toEqual({ [explicit.id]: 2 });
   });
 
@@ -178,7 +274,7 @@ run('a key\'s refused replies, in a real database', () => {
     // The follower was refused on the old model before the check; the report reaches Orbit after it, naming the number it went out on
     await recordReply(providerId, { ok: false, status: 400 }, follower.id, 'gpt-z', before.follower);
     expect(await runOf(providerId)).toEqual({});
-    await recordReply(providerId, { ok: false, status: 400 }, follower.id, 'gpt-z', before.follower + 1);
+    await recordReply(providerId, { ok: false, status: 400 }, follower.id, 'gpt-y', before.follower + 1);
     expect(await runOf(providerId)).toEqual({ [follower.id]: 1 });
   });
 
@@ -466,4 +562,180 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await purgeBrick(gone.id, new Date(NOW.getTime() + 8 * DAY))).toBe('purged');
     expect(await runOf(providerId)).toEqual({ [stays.id]: 1 });
   });
+
+  it('keeps health for each model: a refused one is marked beside the other settings, however many checks land at once, and clears when it answers', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio', label: 'mine' }, endpoint: 'https://lm.example.test' } });
+    const key = await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    await Promise.all(['a', 'b', 'c', 'd'].map((model) => markModels(key, { refused: [model] })));
+    const settings = async () => (await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).settings as { label: string; refusedModels?: Record<string, string> };
+    expect(Object.keys((await settings()).refusedModels ?? {}).sort()).toEqual(['a', 'b', 'c', 'd']);
+    expect((await settings()).label).toBe('mine');
+    expect(await prisma.userNotice.count({ where: { userId: sara.id, dedupeKey: { startsWith: `model:${providerId}:` }, dismissedAt: null } })).toBe(4);
+    await markModels(key, { answered: ['a', 'b', 'c', 'd'] });
+    expect(await settings()).toEqual({ kind: 'lmstudio', label: 'mine' });
+    expect(await prisma.userNotice.count({ where: { userId: sara.id, dedupeKey: { startsWith: `model:${providerId}:` }, dismissedAt: null } })).toBe(0);
+  });
+
+  it('a refusal on a model the provider refuses is taken back from the Brick’s run, though the key stays Working', async () => {
+    const sara = await person('sara');
+    const providerId = await keyOf(sara.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    const brick = await createBrick({ ownerId: sara.id, name: 'Mine' });
+    await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: providerId, aiModel: 'gpt-y' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-x', 'gpt-y'], facts: {} });
+    (probeChat as jest.Mock).mockImplementation(async ({ model }: { model: string }) => (model === 'gpt-y' ? { ok: false, reason: 'rejected', status: 403, message: 'no' } : { ok: true }));
+    await recordReply(providerId, { ok: false, status: 403 }, brick.id, 'gpt-y');
+    expect(await runOf(providerId)).toEqual({});
+    expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ downSince: null, settings: { refusedModels: { 'gpt-y': expect.any(String) } } });
+  });
+
+  /** A key on a typed address with these listed models; `answer` says what each tiny request gets now. */
+  async function listedKey(name: string, models: string[], answer: (model: string) => unknown) {
+    const owner = await person(name);
+    const providerId = await keyOf(owner.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test' } });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models, facts: {} });
+    (probeChat as jest.Mock).mockImplementation(async ({ model }: { model: string }) => answer(model));
+    const read = () => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    const marks = async () => Object.keys(((await read()).settings as { refusedModels?: Record<string, string> }).refusedModels ?? {}).sort();
+    return { providerId, read, marks };
+  }
+  const ok = { ok: true };
+  const busy = { ok: false, reason: 'busy', message: 'busy' };
+  const broke = { ok: false, reason: 'credit', status: 402, message: 'no credit' };
+
+  it('a count left from days ago is started over, not added to', async () => {
+    const key = await listedKey('sara', ['gpt-x'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 4, checkClaim: 'old', healthCheckedAt: new Date(Date.now() - 2 * DAY) } });
+    await recordReply(key.providerId, { ok: false, status: 402 });
+    expect(await key.read()).toMatchObject({ refusedInARow: 1, downSince: null });
+  });
+
+  it('keeps where the next check starts among the Bricks’ models on the key, so a restart carries on', async () => {
+    const owner = await person('sara');
+    const providerId = await keyOf(owner.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { model: null, settings: { kind: 'lmstudio', modelCount: 5 }, endpoint: 'https://lm.example.test', downSince: new Date(), downReason: 'errors' } });
+    const bricks = [];
+    for (const model of ['m1', 'm2', 'm3', 'm4', 'm5']) {
+      const brick = await createBrick({ ownerId: owner.id, name: `Brick ${model}` });
+      await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: providerId, aiModel: model } });
+      bricks.push(brick);
+    }
+    (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: [], facts: {} });
+    (probeChat as jest.Mock).mockReset().mockResolvedValue({ ok: false, reason: 'gone', message: 'gone' });
+    const read = () => prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    const asked = () => (probeChat as jest.Mock).mock.calls.map(([call]) => call.model).slice(0, 3);
+    await checkKey(await read());
+    expect(asked()).toEqual(['m1', 'm2', 'm3']);
+    expect((await read()).settings).toMatchObject({ kind: 'lmstudio', modelCount: 5, askedFrom: 3 });
+    (probeChat as jest.Mock).mockClear();
+    await checkKey(await read());
+    expect(asked()).toEqual(['m4', 'm5', 'm1']);
+  });
+
+  it('passing failures on the owner’s model never change it', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'big'], (model) => (model === 'gpt-x' ? busy : ok));
+    for (let i = 0; i < 2; i += 1) await recordReply(key.providerId, { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'gpt-x' });
+    expect(await key.read()).toMatchObject({ model: 'gpt-x', downSince: null, failedReplies: 0 });
+    expect(await key.marks()).toEqual(['gpt-x']);
+  });
+
+  it('a gone check model that found no replacement gets one at the next look', async () => {
+    let others: unknown = busy;
+    const key = await listedKey('sara', ['gpt-x', 'gpt-y'], (model) => (model === 'gpt-x' ? { ok: false, reason: 'gone', message: 'gone' } : others));
+    await markModels(await key.read(), { refused: ['gpt-x'] });
+    others = ok;
+    const marked = await key.read();
+    await askRefusedModelsIfDue(marked, new Date(Date.now() + 6 * 60_000), () => checkAndRecord(marked, { replaceOnly: true }));
+    expect(await key.read()).toMatchObject({ model: 'gpt-y', downSince: null });
+  });
+
+  const gone = { ok: false, reason: 'gone', status: 404, message: 'gone' };
+  /** A Brick of the key's owner on a model of its own. */
+  const brickOn = async (providerId: string, model: string) => {
+    const { ownerId } = await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    const brick = await createBrick({ ownerId: ownerId!, name: `Own ${model}` });
+    await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: providerId, aiModel: model } });
+  };
+
+  it('the look for a replacement never takes the key Down when none answers', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'a', 'b', 'c', 'd'], () => gone);
+    await markModels(await key.read(), { refused: ['gpt-x'] });
+    const marked = await key.read();
+    await askRefusedModelsIfDue(marked, new Date(Date.now() + 6 * 60_000), () => checkAndRecord(marked, { replaceOnly: true }));
+    expect(await key.read()).toMatchObject({ model: 'gpt-x', downSince: null });
+  });
+
+  it('it asks the models the owner’s Bricks are on first, listed or not', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'a', 'b', 'c', 'd'], (model) => (model === 'mine' ? ok : gone));
+    await brickOn(key.providerId, 'mine');
+    await markModels(await key.read(), { refused: ['gpt-x'] });
+    const marked = await key.read();
+    (probeChat as jest.Mock).mockClear();
+    await checkAndRecord(marked, { replaceOnly: true });
+    expect((probeChat as jest.Mock).mock.calls.map(([call]) => call.model)).toEqual(['gpt-x', 'mine']);
+    expect(await key.read()).toMatchObject({ model: 'mine', downSince: null });
+  });
+
+  it('a model that fails real replies but passes the tiny request is told of once and waits longer each time', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'flaky'], () => ok);
+    const settings = async () => (await key.read()).settings as { tripped?: Record<string, number>; refusedModels?: Record<string, string> };
+    const fail = async () => {
+      for (let i = 0; i < 5; i += 1) await recordReply(key.providerId, { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'flaky' });
+    };
+    await brickOn(key.providerId, 'flaky');
+    const ownerId = (await key.read()).ownerId!;
+    const notices = () => prisma.userNotice.count({ where: { userId: ownerId, dismissedAt: null, dedupeKey: { startsWith: `model:${key.providerId}:flaky:` } } });
+    await fail();
+    expect((await settings()).tripped).toEqual({ flaky: 1 });
+    expect(await notices()).toBe(1);
+    await askRefusedModelsIfDue(await key.read(), new Date(Date.now() + 6 * 60_000));
+    expect(await key.marks()).toEqual([]);
+    await fail();
+    expect((await settings()).tripped).toEqual({ flaky: 2 });
+    expect(await notices()).toBe(1);
+    // Twice tripped: six minutes is not yet enough
+    await askRefusedModelsIfDue(await key.read(), new Date(Date.now() + 6 * 60_000));
+    expect(await key.marks()).toEqual(['flaky']);
+    await askRefusedModelsIfDue(await key.read(), new Date(Date.now() + 11 * 60_000));
+    expect(await key.marks()).toEqual([]);
+    // A real reply that works ends it
+    await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'flaky' });
+    expect((await settings()).tripped).toEqual({});
+    expect(await notices()).toBe(0);
+  });
+
+  it('the notice for a model with no credit says so', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], (model) => (model === 'gpt-x' ? ok : broke));
+    await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+    const notice = await prisma.userNotice.findFirstOrThrow({ where: { dedupeKey: { startsWith: `model:${key.providerId}:paid-1:` } } });
+    expect(notice.body).toContain('there isn’t enough credit for this model on your key.');
+  });
+
+  it('many refusals for credit between working replies ask at most once in the wait', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], () => ok);
+    (probeModels as jest.Mock).mockClear();
+    for (let i = 0; i < 10; i += 1) {
+      await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+      await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'gpt-x' });
+    }
+    expect((probeModels as jest.Mock).mock.calls.length).toBeLessThanOrEqual(2);
+  });
+
+  it('no credit on two paid models marks each alone and leaves the key Working on the free one', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1', 'paid-2'], (model) => (model === 'gpt-x' ? ok : broke));
+    await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+    for (let i = 0; i < 4; i += 1) await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-2' });
+    expect(await key.read()).toMatchObject({ model: 'gpt-x', downSince: null, refusedInARow: 0 });
+    expect(await key.marks()).toEqual(['paid-1', 'paid-2']);
+  });
+
+  it('five refused for credit in a row on a model that passes the tiny request still takes the key Down', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], () => ok);
+    for (let i = 0; i < 5; i += 1) await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+    expect(await key.read()).toMatchObject({ downReason: 'credit' });
+  });
+
 });

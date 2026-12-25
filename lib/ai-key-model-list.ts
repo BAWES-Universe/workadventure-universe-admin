@@ -1,7 +1,8 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { probeModels, type ModelFacts, type ModelFactsById } from '@/lib/ai-key-models';
+import { cleanModelId, probeModels, type ModelFacts, type ModelFactsById } from '@/lib/ai-key-models';
 
 /**
  * Which models a person's key can run, and which of them a bot may use (#575). One key gives a bot any of its provider's
@@ -133,7 +134,9 @@ async function rememberFacts(key: KeyForModels, facts: ModelFactsById, modelCoun
     const row = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true, endpoint: true, model: true } });
     if (!row || row.endpoint !== key.endpoint) return;
     const settings = { ...(isRecord(row.settings) ? row.settings : {}), modelFacts: slim, modelCount };
-    await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: row.model }, data: { settings } });
+    // Written only over the settings just read: a model marked meanwhile is never lost
+    const unchanged = { equals: (row.settings ?? Prisma.DbNull) as Prisma.InputJsonValue };
+    await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: row.model, settings: unchanged }, data: { settings } });
     key.settings = settings;
   } catch (error) {
     console.error('[AiKeys] Could not keep the model facts:', error instanceof Error ? error.message : 'unknown');
@@ -189,9 +192,50 @@ export function firstForBots(models: string[], key: { settings?: unknown; model:
   return models.find((model) => modelFactsOf({ settings: key.settings, model: key.model }, model).tools !== false) ?? models[0];
 }
 
-/** The model a bot on this key replies with: its own pick, else the key's check model, kept to what the lend allows. */
-export function servedModel(bot: { aiModel: string | null }, key: { model: string | null; settings?: unknown }, lend: string[] | null): string | null {
+/**
+ * The models of a key its provider refused when asked for that very model, each with when it was last asked. Health is kept for
+ * each model: one here is served to nobody and offered to no borrower until it answers itself.
+ */
+export function refusedModels(settings: unknown): Record<string, string> {
+  const raw = isRecord(settings) ? settings.refusedModels : null;
+  if (!isRecord(raw)) return {};
+  return Object.fromEntries(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
+export function isRefusedModel(settings: unknown, model: string): boolean {
+  const marks = refusedModels(settings);
+  if (Object.hasOwn(marks, model)) return true;
+  // A Brick can hold the provider's long name of a model ("models/…"); marks are kept under the one the provider is asked with
+  const kind = kindInfo((settings as { kind?: unknown } | null)?.kind)?.kind;
+  return !!kind && Object.hasOwn(marks, cleanModelId(model, kind));
+}
+
+type ServedKey = { model: string | null; settings?: unknown };
+
+/** The model this bot's lend and pick lead to, with no regard to which models work. */
+function wantedModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
   const model = bot.aiModel ?? key.model;
   if (!lend || (model && lend.includes(model))) return model;
   return firstForBots(lend, key);
+}
+
+/** The model a bot can be served: the one it wants, else another it may use that works. Null when none is left. */
+function workingModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
+  const wanted = wantedModel(bot, key, lend);
+  if (wanted && !isRefusedModel(key.settings, wanted)) return wanted;
+  // With no lend the check model is the only other one: it has answered a real request, a listed one may never have been asked
+  const others = (lend ?? [key.model]).filter(
+    (model): model is string => !!model && !isRefusedModel(key.settings, model) && canCallTools(modelFactsOf({ settings: key.settings, model: key.model }, model)),
+  );
+  return others.length > 0 ? firstForBots(others, key) : null;
+}
+
+/** The model a bot on this key replies with: its own pick, else the key's check model, kept to what the lend allows and what works. */
+export function servedModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
+  return workingModel(bot, key, lend) ?? wantedModel(bot, key, lend);
+}
+
+/** Every model this bot may use has been refused: the key can't serve it, whatever its other models do. */
+export function noModelWorks(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): boolean {
+  return wantedModel(bot, key, lend) !== null && workingModel(bot, key, lend) === null;
 }

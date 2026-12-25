@@ -4,7 +4,7 @@ import { probeChat, type ModelFactsById, type ProbeFailure } from '@/lib/ai-key-
 export const ANSWER_TRIES = 4;
 
 type ChatResult = Awaited<ReturnType<typeof probeChat>>;
-export type Answering = { ok: true; model: string } | { ok: false; message: string; reason: ProbeFailure };
+export type Answering = { ok: true; model: string } | { ok: false; message: string; reason: ProbeFailure; status?: number };
 
 /**
  * The first of a key's listed models that answers one tiny reply, the provider's suggested model first (#575). A list can
@@ -20,11 +20,13 @@ export type Answering = { ok: true; model: string } | { ok: false; message: stri
  * same model is never asked twice.
  */
 export async function firstAnswering(
-  target: { kind: string; address?: string; apiKey?: string; withTool?: boolean },
+  target: { kind: string; address?: string; apiKey?: string; withTool?: boolean; maxTokens?: number },
   models: string[],
   suggested: string | undefined,
   asked: Map<string, Promise<ChatResult>> = new Map(),
   facts: ModelFactsById = {},
+  /** How one model is asked, when it isn't the plain probe of `target`. */
+  ask: (model: string) => Promise<ChatResult> = (model) => probeChat({ ...target, model }),
 ): Promise<Answering> {
   const first = suggested && models.includes(suggested) ? [suggested] : [];
   const rest = models.filter((id) => !first.includes(id));
@@ -38,7 +40,7 @@ export async function firstAnswering(
   for (const model of ordered.slice(0, ANSWER_TRIES)) {
     let answer = asked.get(model);
     if (!answer) {
-      answer = probeChat({ ...target, model });
+      answer = ask(model);
       asked.set(model, answer);
     }
     const chat = await answer;
@@ -67,5 +69,6 @@ export async function firstAnswering(
   }
   if (refusedRequest && !credit) return { ok: true, model: refusedRequest };
   const why = credit ?? momentary ?? perModel ?? last ?? { message: 'No model answered.', reason: 'other' as const };
-  return { ok: false, message: why.message, reason: why.reason };
+  const status = 'status' in why ? (why as { status?: number }).status : undefined;
+  return { ok: false, message: why.message, reason: why.reason, ...(status === undefined ? {} : { status }) };
 }

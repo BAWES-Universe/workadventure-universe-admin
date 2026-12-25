@@ -1,0 +1,220 @@
+import type { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { decryptApiKey } from '@/lib/encryption';
+import { kindInfo } from '@/lib/ai-key-kinds';
+import { cleanModelId, probeChat } from '@/lib/ai-key-models';
+import { RECHECK_MS } from '@/lib/key-recheck';
+import { refusedModels } from '@/lib/ai-key-model-list';
+import { keyConfigWhere } from '@/lib/ai-key-refusals';
+import { addNotice, clearNotices } from '@/lib/notices';
+
+/** Writing which of a key's models work, and asking a refused one again (lib/ai-key-model-list.ts says what is kept). */
+
+type MarkedKey = { providerId: string; endpoint: string | null; apiKeyEncrypted: string | null; settings: unknown; name?: string; ownerId?: string | null };
+
+const NOTICE_KIND = 'ai-key-down';
+/** Every notice about single models of one key starts with this (with a model: that model's). */
+export const modelNoticePrefix = (providerId: string, model?: string) => `model:${providerId}:${model ? `${model}:` : ''}`;
+
+/**
+ * Changes the refused models of the key as it was read (one edited since is left alone), with its row held, so changes landing
+ * together keep each other's. `change` returns null to write nothing. True when written.
+ */
+async function changeMarks(key: MarkedKey, change: (marks: Record<string, string>, settings: Record<string, unknown>) => Record<string, string> | null): Promise<boolean> {
+  const where = { providerId: key.providerId, ownerId: { not: null }, ...keyConfigWhere(key) };
+  return await prisma.$transaction(async (tx) => {
+    // A write that changes nothing takes the key's row until the transaction ends
+    const held = await tx.botsAiProvider.updateMany({ where, data: { refusedInARow: { increment: 0 } } });
+    if (held.count === 0) return false;
+    const row = await tx.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
+    const settings: Record<string, unknown> = { ...((row?.settings as Record<string, unknown> | null) ?? {}) };
+    const next = change(refusedModels(settings), settings);
+    if (!next) return false;
+    if (Object.keys(next).length > 0) settings.refusedModels = next;
+    else delete settings.refusedModels;
+    await tx.botsAiProvider.updateMany({ where, data: { settings: settings as Prisma.InputJsonValue } });
+    return true;
+  });
+}
+
+/**
+ * Records models their provider refused, and takes out ones that answered. The owner is told once when a model stops working,
+ * unless `quiet`: the caller tells them itself (a Brick it moved off the model).
+ */
+export async function markModels(
+  key: MarkedKey,
+  { refused = [], answered = [], unpaid = [] }: { refused?: string[]; answered?: string[]; unpaid?: string[] },
+  { quiet = false, onReplies = false }: { quiet?: boolean; onReplies?: boolean } = {},
+): Promise<void> {
+  if (refused.length === 0 && answered.length === 0) return;
+  // Kept under the id the provider is asked with, whichever name the caller holds
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  const ids = (models: string[]) => (kind ? models.map((model) => cleanModelId(model, kind)) : models);
+  [refused, answered, unpaid] = [ids(refused), ids(answered), ids(unpaid)];
+  const now = new Date().toISOString();
+  let added: string[] = [];
+  let back: string[] = [];
+  let cleared: string[] = [];
+  const written = await changeMarks(key, (marks, settings) => {
+    added = refused.filter((model) => !marks[model]);
+    back = answered.filter((model) => marks[model]);
+    if (refused.length === 0 && back.length === 0) return null;
+    const tripped = trippedModels(settings);
+    if (onReplies) {
+      for (const model of added) tripped[model] = (tripped[model] ?? 0) + 1;
+      settings.tripped = tripped;
+    }
+    // One that failed real replies is told of once, and its notice stays until a real reply works: the tiny test it passes says little
+    added = added.filter((model) => !onReplies || tripped[model] === 1);
+    cleared = back.filter((model) => !tripped[model]);
+    const next = { ...marks };
+    for (const model of back) delete next[model];
+    for (const model of refused) next[model] = now;
+    return next;
+  });
+  if (written && key.ownerId) await tellOwner(key.ownerId, key, quiet ? [] : added, cleared, now, unpaid);
+}
+
+/** How often each model was marked for failing real replies, with none working since: { model: times }. */
+function trippedModels(settings: unknown): Record<string, number> {
+  const saved = (settings as { tripped?: unknown } | null)?.tripped;
+  return saved && typeof saved === 'object' ? { ...(saved as Record<string, number>) } : {};
+}
+
+export function timesTripped(settings: unknown, model: string): number {
+  const kind = kindInfo((settings as { kind?: unknown } | null)?.kind)?.kind;
+  return trippedModels(settings)[kind ? cleanModelId(model, kind) : model] ?? 0;
+}
+
+/** A real reply worked on it: what was remembered of its failures goes, with the notice. */
+export async function forgetTripped(key: MarkedKey, model: string): Promise<void> {
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  const id = kind ? cleanModelId(model, kind) : model;
+  const written = await changeMarks(key, (marks, settings) => {
+    const tripped = trippedModels(settings);
+    if (marks[id] || !tripped[id]) return null;
+    delete tripped[id];
+    settings.tripped = tripped;
+    return marks;
+  });
+  if (written && key.ownerId) await tellOwner(key.ownerId, key, [], [id], new Date().toISOString());
+}
+
+/** A notice that can't be written or cleared changes nothing about what is served. */
+async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back: string[], at: string, unpaid: string[] = []): Promise<void> {
+  const label = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.label ?? 'The provider';
+  try {
+    for (const model of back) await clearNotices(ownerId, NOTICE_KIND, modelNoticePrefix(key.providerId, model));
+    for (const model of added) {
+      await addNotice({
+        userId: ownerId,
+        kind: NOTICE_KIND,
+        dedupeKey: `${modelNoticePrefix(key.providerId, model)}${at}`,
+        title: `${model} isn’t working on ${key.name ?? 'your key'}`,
+        badge: 'Not working',
+        body: `${unpaid.includes(model) ? `${label} says there isn’t enough credit for this model on your key.` : `${label} doesn’t answer with this model on your key.`} Bricks set to it use another model if one is allowed, and otherwise Universe AI or rest, as you chose. Universe asks it again, at most every 5 minutes, and switches back when it answers.`,
+        href: '/admin/you/ai-keys',
+      });
+    }
+  } catch (error) {
+    console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+/** What the provider says to one tiny reply of this model now; null when the key can't be used to ask. */
+async function ask(key: MarkedKey, model: string) {
+  const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
+  if (!info) return null;
+  let apiKey: string | undefined;
+  try {
+    apiKey = key.apiKeyEncrypted ? decryptApiKey(key.apiKeyEncrypted) : undefined;
+  } catch {
+    return null;
+  }
+  return await probeChat({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, withTool: true });
+}
+
+export async function answers(key: MarkedKey, model: string): Promise<boolean> {
+  const chat = await ask(key, model);
+  return !!chat && (chat.ok || chat.reason === 'request');
+}
+
+/** A marked model that may work again: its mark comes off only if it answers now. */
+export async function askModelNow(key: MarkedKey, model: string): Promise<void> {
+  if (await answers(key, model)) await markModels(key, { answered: [model] });
+}
+
+/** When each model was last asked on a report's word, so one model is asked at most once in RECHECK_MS. */
+const askedOnReport = new Map<string, number>();
+
+/** True at most once in RECHECK_MS for one question, so reports landing together or one after another make one call. */
+export function claimAsk(question: string, now = new Date()): boolean {
+  if (now.getTime() - (askedOnReport.get(question) ?? 0) < RECHECK_MS) return false;
+  askedOnReport.set(question, now.getTime());
+  return true;
+}
+
+/** A refused reply on a model while the key's one check is already taken: that model is asked by itself, and marked if refused. */
+export async function askSentModelIfDue(key: MarkedKey & { model?: string | null }, model: string, now = new Date()): Promise<boolean> {
+  // The check model is left to the key's check, which saves a tested model in its place when it marks it
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  if (kind && key.model && cleanModelId(model, kind) === cleanModelId(key.model, kind)) return false;
+  if (!claimAsk(`${key.providerId}|${model}`, now)) return false;
+  const chat = await ask(key, model);
+  if (!chat || chat.ok || !(chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403))) return false;
+  await markModels(key, { refused: [model] });
+  return true;
+}
+
+function isCheckModel(key: MarkedKey & { model?: string | null }, model: string): boolean {
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  return !!key.model && (kind ? cleanModelId(key.model, kind) : key.model) === model;
+}
+
+/** The models a live Brick on the key, or a lend of it, could be served: the check model, their picks, what lends name and the ones that see. */
+async function neededModels(key: MarkedKey & { model?: string | null }): Promise<Set<string>> {
+  const [bricks, lends, seeing] = await Promise.all([
+    prisma.bot.findMany({ where: { aiProviderRef: key.providerId, deletedAt: null }, select: { aiModel: true } }),
+    prisma.aiKeyLend.findMany({ where: { providerId: key.providerId }, select: { models: true } }),
+    // Bricks on any key that picked a model of this one to look at pictures
+    prisma.bot.findMany({ where: { deletedAt: null, behaviorConfig: { path: ['vision', 'keyId'], equals: key.providerId } }, select: { behaviorConfig: true } }),
+  ]);
+  const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
+  const kind = info?.kind;
+  const picked = seeing.map((brick) => (brick.behaviorConfig as { vision?: { model?: unknown } } | null)?.vision?.model);
+  const documented = Object.entries(info?.knownFacts ?? {}).flatMap(([model, fact]) => (fact.vision === true ? [model] : []));
+  const named = [key.model, ...bricks.map((brick) => brick.aiModel), ...lends.flatMap((lend) => (Array.isArray(lend.models) ? lend.models : [])), ...picked, ...documented];
+  return new Set(named.filter((model): model is string => typeof model === 'string').map((model) => (kind ? cleanModelId(model, kind) : model)));
+}
+
+/**
+ * Asks the key's refused models again while a Brick needs the key, each at most once in RECHECK_MS (claimed with the row held, so
+ * many requests make one call), the same rhythm a Down key is checked at. Only a model some Brick or lend names is asked. A
+ * model comes back only by answering itself. Never throws: the Brick is served meanwhile whatever happens here.
+ */
+export async function askRefusedModelsIfDue(key: MarkedKey & { model?: string | null }, now = new Date(), findReplacement?: () => Promise<unknown>): Promise<void> {
+  // One marked again and again for failing real replies waits longer each time, up to an hour (the way Envoy ejects a failing host)
+  const due = Object.entries(refusedModels(key.settings)).filter(([model, last]) => now.getTime() - Date.parse(last) >= RECHECK_MS * Math.min(12, Math.max(1, timesTripped(key.settings, model))));
+  if (due.length === 0) return;
+  try {
+    const needed = await neededModels(key);
+    for (const [model, last] of due) {
+      if (!needed.has(model)) continue;
+      const claimed = await changeMarks(key, (marks) => (marks[model] === last ? { ...marks, [model]: now.toISOString() } : null));
+      if (!claimed) continue;
+      const chat = await ask(key, model);
+      if (chat && (chat.ok || chat.reason === 'request')) await markModels(key, { answered: [model] });
+      // The check model is still gone or refused: a check looks for one that replies to take its place
+      else if (chat && !chat.ok && (chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403)) && isCheckModel(key, model)) await findReplacement?.();
+    }
+  } catch (error) {
+    console.error('[AiKeys] Could not ask a refused model again:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+/** "Check now" asks every refused model again, not only the check model. */
+export async function askRefusedModelsNow(key: MarkedKey): Promise<void> {
+  for (const model of Object.keys(refusedModels(key.settings))) {
+    if (await answers(key, model)) await markModels(key, { answered: [model] });
+  }
+}

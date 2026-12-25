@@ -328,7 +328,7 @@ export async function readCompanyList(company: VoiceKeyCompanyInfo, apiKey: stri
  * which companies people may add. For a super admin setting up Universe's own key (#792): nothing is spoken or heard, so nothing is
  * billed. The key is sent only to the company's own fixed address and is never logged or returned.
  */
-export async function checkVoiceKeyWithCompany(adapter: unknown, apiKey: unknown, pickedRegion?: unknown): Promise<{ ok: true } | { ok: false; reason: 'refused' | 'unreachable' | 'bad-request'; message: string }> {
+export async function checkVoiceKeyWithCompany(adapter: unknown, apiKey: unknown, pickedRegion?: unknown, typedAddress?: unknown): Promise<{ ok: true } | { ok: false; reason: 'refused' | 'unreachable' | 'bad-request'; message: string }> {
   const company = voiceKeyCompanyInfo(adapter);
   if (!company) return { ok: false, reason: 'bad-request', message: 'Pick a speech company from the list.' };
   const key = typeof apiKey === 'string' ? apiKey.trim() : '';
@@ -337,7 +337,9 @@ export async function checkVoiceKeyWithCompany(adapter: unknown, apiKey: unknown
   // A company whose keys are made per region (AWS) is asked in the provider's own region; its key is the ID, a colon, the secret
   const region = company.account?.regions ? accountRegion(company, pickedRegion) : null;
   if (company.account?.regions && !region) return { ok: false, reason: 'bad-request', message: 'Pick the region first.' };
-  const verdict = await ask(company, key, null, region);
+  // A company whose keys live at the person's own account (Azure) is asked there; with no address it can't be asked
+  const address = company.account?.address ? accountAddress(company, typedAddress) : null;
+  const verdict = await ask(company, key, address, region);
   if (verdict === 'refused') return { ok: false, reason: 'refused', message: `${company.label} turned this key away. Check that you copied all of it.` };
   if (verdict === 'unreachable') return { ok: false, reason: 'unreachable', message: `Couldn’t reach ${company.label}. Try again in a moment.` };
   return { ok: true };
