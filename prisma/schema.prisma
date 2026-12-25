@@ -459,6 +459,25 @@ model LibraryPlatformReport {
   @@map("library_platform_reports")
 }
 
+// Each removal of a Library copy by Universe and its undoing (lib/library-platform-removals.ts). No relations: it outlasts them.
+model LibraryPlatformRemoval {
+  number        Int       @id @default(autoincrement())
+  itemId        String    @map("item_id")
+  universeId    String    @map("universe_id")
+  title         String    @db.VarChar(120)
+  reason        String    @db.VarChar(500)
+  // SHA-256 of each version's page: the same page is not added to that Library again while the removal stands
+  contentHashes String[]  @map("content_hashes")
+  removedAt     DateTime  @map("removed_at")
+  removedById   String    @map("removed_by")
+  putBackAt     DateTime? @map("put_back_at")
+  putBackById   String?   @map("put_back_by")
+
+  @@index([universeId, putBackAt])
+  @@index([itemId])
+  @@map("library_platform_removals")
+}
+
 model LibraryShelf {
   id         String   @id @default(uuid())
   universeId String   @map("universe_id")

@@ -64,6 +64,6 @@ export function POST(request: NextRequest) {
 
 /** DELETE { itemId }: puts back a copy Universe removed. 404 when there is no such removal. */
 export function DELETE(request: NextRequest) {
-  return change(request, putBack, async (body) =>
-    (await putBackForUniverse(body.itemId)) ? reply({ putBack: true }) : reply({ error: 'not_found' }, 404));
+  return change(request, putBack, async (body, adminId) =>
+    (await putBackForUniverse(body.itemId, adminId)) ? reply({ putBack: true }) : reply({ error: 'not_found' }, 404));
 }

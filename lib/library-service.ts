@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
 import { recordTeamCopy } from '@/lib/daily-publishing/events';
@@ -203,8 +203,8 @@ export function libraryPassLifeMs(): number {
 // Fail closed: ANY active ban that has not run out keeps someone out, whether it is from this Universe, from one of its worlds, or
 // from everywhere. Bans are made per world (/api/ban, world safety) and do not take the membership away, so a world ban is the
 // ban that actually happens; waiting for a Universe-wide one would let a banned member keep the Library.
-export async function shutOut(universeId: string, userId: string, now: Date): Promise<boolean> {
-  const banned = await prisma.ban.findFirst({
+export async function shutOut(universeId: string, userId: string, now: Date, db: Prisma.TransactionClient = prisma): Promise<boolean> {
+  const banned = await db.ban.findFirst({
     where: {
       userId,
       isActive: true,
@@ -274,6 +274,15 @@ function requireManage(access: LibraryAccess): void {
 
 function removedByUniverse(): ArtifactError {
   return new ArtifactError('removed_by_universe', 403, 'The Universe team removed this copy. Only they can put it back.');
+}
+
+/** The fingerprint of a page, by which one Universe removed is known again. */
+export const pageHash = (content: string) => createHash('sha256').update(content).digest('hex');
+
+/** A page Universe removed from this Library is not taken in again, however it was saved, while the removal stands. */
+async function requireNotRemoved(universeId: string, content: string): Promise<void> {
+  const removed = await prisma.libraryPlatformRemoval.findFirst({ where: { universeId, putBackAt: null, contentHashes: { has: pageHash(content) } }, select: { number: true } });
+  if (removed) throw new ArtifactError('removed_by_universe', 403, 'The Universe team removed this from the Library. Only they can allow it again.');
 }
 
 type ItemRow = Prisma.LibraryItemGetPayload<{ include: { shelfItems: { select: { shelfId: true } } } }>;
@@ -491,6 +500,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const kind = source.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? 'Untitled';
   const content = await files.get(row.fileKey);
+  await requireNotRemoved(input.universeId, content);
   const itemId = randomUUID();
   const fileKey = libraryFileKey(input.universeId, itemId, 1, kind);
   const media = placeMedia(fileKey, { keep: mediaOf(row), add: [] });
@@ -608,6 +618,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? item.title;
   const next = item.latestVersion + 1;
   const content = await files.get(row.fileKey);
+  await requireNotRemoved(item.universeId, content);
   const fileKey = libraryFileKey(item.universeId, item.id, next, kind);
   const media = placeMedia(fileKey, { keep: mediaOf(row), add: [] });
   const made = await storing(files, fileKey, kind, content, media, () =>

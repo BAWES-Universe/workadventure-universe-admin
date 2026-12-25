@@ -2677,8 +2677,8 @@ run('the team Library (real database)', () => {
       expect(await refused(deleteTeamCopy(copy.id, personOf('owner'), ctx()))).toBe('removed_by_universe');
       expect(await refused(addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx()))).toBe('already_in_library');
 
-      expect(await putBackForUniverse(copy.id)).toBe(true);
-      expect(await putBackForUniverse(copy.id)).toBe(false);
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(false);
       expect(await seen('maker')).toMatchObject({ withdrawn: false });
       expect((await seen('owner'))?.removedByUniverse).toBeUndefined();
       expect((await notices()).every((row) => row.dismissedAt)).toBe(true);
@@ -2692,9 +2692,44 @@ run('the team Library (real database)', () => {
       expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here')).toBe(true);
       // Admins are told too
       expect((await prisma.userNotice.findMany({ where: { dedupeKey: { startsWith: `library-removed:${copy.id}:` } } })).map((row) => row.userId)).toContain(people.admin.id);
-      expect(await putBackForUniverse(copy.id)).toBe(true);
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
       expect(await prisma.libraryItem.findUniqueOrThrow({ where: { id: copy.id } })).toMatchObject({ withdrawnById: people.owner.id, platformRemovedAt: null });
       await restoreTeamCopy(copy.id, personOf('owner'), ctx());
+    });
+
+    test('a removed page is not taken in again while the removal stands, and the removal is on record', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      const page = await fakeFiles.get((await prisma.libraryItemVersion.findFirstOrThrow({ where: { itemId: copy.id } })).fileKey);
+      // The same page saved again as another artifact
+      const again = await makeArtifact('maker');
+      await fakeFiles.put((await prisma.artifactVersion.findFirstOrThrow({ where: { artifactId: again.id } })).fileKey, page, 'text/html');
+      const add = () => addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx());
+
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toBe(true);
+      expect(await refused(add())).toBe('removed_by_universe');
+      const record = () => prisma.libraryPlatformRemoval.findFirstOrThrow({ where: { itemId: copy.id } });
+      expect(await record()).toMatchObject({ universeId: id, title: copy.title, reason: 'Not allowed here', removedById: people.root.id, putBackAt: null });
+
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
+      expect(await record()).toMatchObject({ reason: 'Not allowed here', putBackById: people.root.id, putBackAt: expect.any(Date) });
+      expect(await refused(add())).toBe('allowed');
+    });
+
+    test('the database keeps a removed copy withdrawn, whoever writes, and a banned admin is not told of it', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      const ban = await prisma.ban.create({ data: { userId: people.admin.id, universeId: id, isActive: true } });
+      try {
+        expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toBe(true);
+        const told = (await prisma.userNotice.findMany({ where: { dedupeKey: { startsWith: `library-removed:${copy.id}:` } } })).map((row) => row.userId);
+        expect(told.sort()).toEqual([people.owner.id, people.maker.id].sort());
+        // What an Orbit from before the removal would write to put it back
+        await expect(prisma.libraryItem.update({ where: { id: copy.id }, data: { withdrawnAt: null, withdrawnById: null } })).rejects.toThrow(/removed_stays_withdrawn/);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+        await putBackForUniverse(copy.id, people.root.id);
+      }
     });
 
     test('only a super admin removes a copy or puts it back, and a reason is asked for', async () => {

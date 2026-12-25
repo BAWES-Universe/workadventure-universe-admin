@@ -7,13 +7,14 @@ const NEW_TABLES = [
   { number: 253, name: '20261223120000_library_platform_reports', table: 'library_platform_reports' },
 ];
 const REMOVALS = '20261225120000_library_platform_removals';
+const RECORD = '20261225150000_library_removal_record';
 
 function read(name: string) {
   const sql = readFileSync(join(process.cwd(), 'prisma/migrations', name, 'migration.sql'), 'utf8');
   return { sql, statements: sql.replace(/^\s*--.*$/gm, '').split(';').map((statement) => statement.trim()).filter(Boolean) };
 }
 
-describe.each([...NEW_TABLES.map((one) => one.name), REMOVALS])('%s', (name) => {
+describe.each([...NEW_TABLES.map((one) => one.name), REMOVALS, RECORD])('%s', (name) => {
   const { sql, statements } = read(name);
   it('sets the 5 s lock limit first, clears it last and never changes it between', () => {
     expect(statements[0]).toBe("SET lock_timeout = '5s'");
@@ -41,4 +42,12 @@ it('the removals migration (254) only adds nullable columns to library_items', (
   expect(rest).toEqual(['RESET lock_timeout']);
   expect(change.startsWith('ALTER TABLE "library_items" ADD COLUMN')).toBe(true);
   expect(change).not.toMatch(/NOT NULL|DEFAULT|DROP/i);
+});
+
+it('the removal record migration (255) adds its table and one rule on library_items that reads no rows', () => {
+  const { statements } = read(RECORD);
+  expect(statements.filter((statement) => /^CREATE TABLE/i.test(statement))).toHaveLength(1);
+  expect(statements.filter((statement) => /^ALTER TABLE/i.test(statement))).toEqual([
+    'ALTER TABLE "library_items" ADD CONSTRAINT "library_items_removed_stays_withdrawn" CHECK ("platform_removed_at" IS NULL OR "withdrawn_at" IS NOT NULL) NOT VALID',
+  ]);
 });
