@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
+import { PeopleLimits } from './people-limits';
 import { ComputersAndMoney } from './computers-money';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
 import {
@@ -95,6 +96,7 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
     <button
       type="button"
       onClick={onOpen}
+      id={limit.id === 'goalsShare' ? 'goals-share' : undefined}
       data-testid={`limit-${limit.id}`}
       className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/20"
     >
@@ -1860,6 +1862,7 @@ export function UniverseAiLimits() {
         <LoadingRows label="the limits" rows={3} />
       ) : (
         <>
+          <PeopleLimits key={limits.bricks.goalsShare} share={limits.bricks.goalsShare} />
           <LimitGroup
             title="Replies on Universe AI"
             note="People with their own key set these on their key. A Brick’s editors can lower them for one Brick."

@@ -1,5 +1,9 @@
+import type { Prisma } from '@prisma/client';
+import { computerLevels, filesAndPages, type ComputerStorage, type FileInventory } from '@/lib/usage-storage';
 import { prisma } from '@/lib/db';
-import { getMeterSettings, getMeterSettingsStrict } from '@/lib/meter';
+import { usableLots } from '@/lib/credit-store';
+import { drawableForComputers } from '@/lib/computer-credit';
+import { getMeterSettingsStrict } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { openRequestFor } from '@/lib/meter-requests';
@@ -53,6 +57,8 @@ export interface ComputerBar {
   availableMicros?: number;
   totalMicros?: number;
   inProgressMicros?: number;
+  heldMicros?: number;
+  spentMicros?: number;
   renewsAt?: string;
   /** The numbers could not be read: the part says so rather than show a made-up bar. */
   unavailable?: boolean;
@@ -64,11 +70,14 @@ export interface MemberUsage {
   chat: UsageBar;
   computer: ComputerBar | null;
   storage: { bytes: number } | null;
+  /** A missing view is empty. A null view could not be read. Only computerStorage contributes to storage. */
+  computerStorage?: ComputerStorage[] | null;
+  fileInventory?: FileInventory[] | null;
   extra: { until: string } | null;
   /** One line for each finished task, newest first (paying spec 3, part O4): what it used and who paid. Empty when none, or when it could not be read. */
   activity: ActivityItem[];
   /** Instant Apps credit, in dollars. Missing (null) when nobody has been given any: no section. */
-  apps?: MoneyLine | Unavailable | null;
+  apps?: (MoneyLine & { heldMicros?: number; spentMicros?: number }) | Unavailable | null;
   /** Extra credit someone has now, one amount for everything it covers. */
   credit?: CreditEntry[] | Unavailable;
 }
@@ -77,19 +86,20 @@ export interface MemberUsage {
  * The Universe AI bar. Read without starting a window: someone who has not asked for anything in the last window sees a full
  * bar and no end time. With extra usage running the bar is measured against the raised limit; with no limit it is always full.
  */
-export async function chatBar(personId: string, now: Date, extra: RunningExtra | null): Promise<UsageBar> {
-  const limits = await getUniverseAiReplyLimits();
+export async function chatBar(personId: string, now: Date, extra: RunningExtra | null, snapshot?: { tx: Prisma.TransactionClient; limits: { signedIn: number; windowHours: number }; perWindow: number }): Promise<UsageBar> {
+  const limits = snapshot?.limits ?? await getUniverseAiReplyLimits();
+  const db = snapshot?.tx ?? prisma;
   const key = `ua:person:${personId}`;
-  const row = await prisma.replyWindow.findUnique({ where: { key } });
+  const row = await db.replyWindow.findUnique({ where: { key } });
   const endsAt = row ? new Date(row.startedAt.getTime() + limits.windowHours * 3_600_000) : null;
   // What the replies check enforces: Limits' number, or a super admin's exception for this person, times any extra running
-  const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
+  const perWindow = snapshot?.perWindow ?? await repliesPerWindowFor(personId, limits.signedIn, now);
   const total = perWindow * (extra?.multiplier ?? 1);
   const extraWords = extra ? { multiplier: extra.noLimit ? null : extra.multiplier, noLimit: extra.noLimit, until: extra.endsAt.toISOString() } : undefined;
   if (extra?.noLimit) return { left: 1, words: 'plenty', fullAgainAt: null, extra: extraWords };
   if (!row || !endsAt || endsAt <= now) return { left: perWindow > 0 ? 1 : 0, words: perWindow > 0 ? 'plenty' : 'out', fullAgainAt: null, replies: { available: total, total, running: false, windowHours: limits.windowHours }, ...(extraWords ? { extra: extraWords } : {}) };
   // Replies Universe AI paid for, from every Brick and bot: a reply a person's own key paid for is nobody's here
-  const used = await prisma.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: row.startedAt } } });
+  const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: row.startedAt } } });
   const left = total > 0 ? Math.min(1, Math.max(0, 1 - used / total)) : 0;
   return {
     left,
@@ -113,75 +123,97 @@ async function usesComputer(personId: string): Promise<boolean> {
   return !!found;
 }
 
-/** The bytes a person's Bricks keep: the newest size recorded for each of their Bricks, since a disk is a level. */
-async function storedBytes(personId: string): Promise<number> {
-  const rows = await prisma.$queryRaw<{ bytes: bigint | null }[]>`
-    SELECT COALESCE(SUM(latest.quantity), 0)::bigint AS bytes FROM (
-      SELECT DISTINCT ON (bot_id) quantity FROM meter_events
-      WHERE kind = 'stored_bytes' AND person_key = ${`person:${personId}`} AND bot_id IS NOT NULL
-      ORDER BY bot_id, occurred_at DESC, recorded_at DESC
-    ) latest`;
-  return Number(rows[0]?.bytes ?? 0);
+// A hold reserves room. A reservation past its deadline may still be counted, even when no work is running.
+// Show a split only for a balance that reconciles. A limit can change while a reservation is still outstanding.
+function usageSplit(total: number, available: number, held: number) {
+  const spent = total - available - held;
+  return spent >= 0 ? { heldMicros: held, spentMicros: spent } : {};
+}
+
+export function appsUsage(line: MoneyLine | Unavailable | null): MemberUsage['apps'] {
+  return line && !line.unavailable ? { ...line, ...usageSplit(line.totalMicros, line.availableMicros, line.inProgressMicros) } : line;
+}
+
+/** Shared by the owner and member views. Reads only. A missing computer and an unset allowance stay distinct. */
+export async function computerUsage(personId: string, now: Date) {
+  if (!(await usesComputer(personId))) return null;
+  let computer: ComputerBar | null = null;
+  // Read strictly: a failed read must reach the catch below and show the computer part as unavailable, not leave it out as "no allowance"
+  // The allowance, the grant it was worked from and the room held are read from one snapshot, so an admin changing a grant between
+  // the reads can never leave the bar with a total from one grant and a figure left from another
+  const settings = await getMeterSettingsStrict();
+  const { allowance, grant, held, creditHeld, asked } = await prisma.$transaction(
+    async (tx) => {
+      const grant = await runningExtra(personId, now, tx);
+      const allowance = await memberAllowance(personId, now, settings, tx);
+      const held = !allowance || allowance.unlimited ? 0 : await heldRoom(personId, now, tx);
+      const asked = (await openRequestFor(personId, 'computer', tx)) !== null;
+      // Drawable credit already excludes its holds from the allowance. Count them as held without subtracting them twice.
+      const creditHeld = allowance?.creditTotalMicros && !allowance.unlimited
+        ? (await usableLots(tx, personId, 'computers', now)).reduce((sum, lot) => sum + (drawableForComputers(lot.lot) ? lot.balance.heldMicros : 0), 0)
+        : 0;
+      return { grant, allowance, held, creditHeld, asked };
+    },
+    { isolationLevel: 'RepeatableRead' },
+  );
+  if (allowance && settings.memberAllowanceMicros) {
+    // Against what they have now: the usual, or the raised one while extra usage runs, so the bar is never more than full
+    // (their month is the default, or what an exception says for them, and credit given to them for computers is on top of it)
+    const total = allowance.baseMicros * (grant?.multiplier ?? 1) + allowance.creditTotalMicros;
+    // What is left is what new work can take: the allowance less everything held, as admission counts it (a hold that ran out and is not yet settled still counts)
+    const available = allowance.unlimited ? 0 : Math.max(0, (allowance.leftMicros ?? 0) - held);
+    const left = allowance.unlimited ? 1 : total > 0 ? Math.min(1, Math.max(0, available / total)) : 0;
+    const words = allowance.unlimited ? 'plenty' : usageWords(left);
+    // The legacy live-work field is not the held balance. Keep its existing independent read, including the fail-safe on errors.
+    const inProgress = await prisma.meterReservation.aggregate({ where: { personKey: `person:${personId}`, state: 'held', expiresAt: { gt: now } }, _sum: { amountMicros: true } });
+    // After a reduction, clamping availability to zero may hide an overhang. Do not infer spending from a clipped balance.
+    const split = (allowance.leftMicros ?? 0) >= held ? usageSplit(total, available, held + creditHeld) : {};
+    computer = {
+      left,
+      words,
+      startsAgainAt: nextMonthStart(now).toISOString(),
+      unlimited: allowance.unlimited,
+      asked,
+      canAskForMore: words === 'out',
+      ...(allowance.unlimited ? {} : { kind: 'monthly' as const, availableMicros: available, totalMicros: total, inProgressMicros: Number(inProgress._sum.amountMicros ?? 0), ...split, renewsAt: nextMonthStart(now).toISOString(), unavailable: false as const }),
+    };
+  }
+  return { computer };
 }
 
 /** What a signed-in person sees on their Usage page. */
 export async function memberUsage(personId: string, now: Date = new Date()): Promise<MemberUsage> {
   const extra = await runningExtra(personId, now);
   // Never a made-up bar: if the numbers cannot be read, the part says so
-  const chat: UsageBar = await chatBar(personId, now, extra).catch((error): UsageBar => {
-    console.error('[Usage] Could not read the chat bar:', error instanceof Error ? error.message : 'unknown');
+  const chat: UsageBar = await chatBar(personId, now, extra).catch((): UsageBar => {
+    console.error('[Usage] chat_unavailable');
     return { left: 0, words: 'out', fullAgainAt: null, unavailable: true };
   });
   const money = await creditUsage(personId, now);
-  let computer: ComputerBar | null = null;
+  const details: Pick<MemberUsage, 'computerStorage' | 'fileInventory'> = {};
   let storage: MemberUsage['storage'] = null;
-  // A computer part that cannot be read says so and leaves the others as they are: the bar and the credit above are what the person came for
-  try {
-  if (await usesComputer(personId)) {
-    // Read strictly: a failed read must reach the catch below and show the computer part as unavailable, not leave it out as "no allowance"
-    const settings = await getMeterSettingsStrict();
-    // The allowance, the grant it was worked from and the room held are read from one snapshot, so an admin changing a grant between
-    // the reads can never leave the bar with a total from one grant and a figure left from another
-    const { allowance, grant, held } = await prisma.$transaction(
-      async (tx) => {
-        const grant = await runningExtra(personId, now, tx);
-        const allowance = await memberAllowance(personId, now, settings, tx);
-        const held = !allowance || allowance.unlimited ? 0 : await heldRoom(personId, now, tx);
-        return { grant, allowance, held };
-      },
-      { isolationLevel: 'RepeatableRead' },
-    );
-    const asked = (await openRequestFor(personId, 'computer')) !== null;
-    if (allowance && settings.memberAllowanceMicros) {
-      // Against what they have now: the usual, or the raised one while extra usage runs, so the bar is never more than full
-      // (their month is the default, or what an exception says for them, and credit given to them for computers is on top of it)
-      const total = allowance.baseMicros * (grant?.multiplier ?? 1) + allowance.creditTotalMicros;
-      // What is left is what new work can take: the allowance less everything held, as admission counts it (a hold that ran out and is not yet settled still counts)
-      const available = allowance.unlimited ? 0 : Math.max(0, (allowance.leftMicros ?? 0) - held);
-      const left = allowance.unlimited ? 1 : total > 0 ? Math.min(1, Math.max(0, available / total)) : 0;
-      const words = allowance.unlimited ? 'plenty' : usageWords(left);
-      const inProgress = await prisma.meterReservation.aggregate({ where: { personKey: `person:${personId}`, state: 'held', expiresAt: { gt: now } }, _sum: { amountMicros: true } });
-      computer = {
-        left,
-        words,
-        startsAgainAt: nextMonthStart(now).toISOString(),
-        unlimited: allowance.unlimited,
-        asked,
-        canAskForMore: words === 'out',
-        ...(allowance.unlimited ? {} : { kind: 'monthly' as const, availableMicros: available, totalMicros: total, inProgressMicros: Number(inProgress._sum.amountMicros ?? 0), renewsAt: nextMonthStart(now).toISOString(), unavailable: false as const }),
-      };
+  const inventory = await filesAndPages(personId, now).catch(() => null);
+  if (inventory === null || inventory.length) details.fileInventory = inventory;
+
+  // A null snapshot means no computer. A failed read still allows the independent storage view.
+  const snapshot = await computerUsage(personId, now).catch(() => undefined);
+  const computer: ComputerBar | null = snapshot === undefined
+    ? { left: 0, words: 'out', startsAgainAt: nextMonthStart(now).toISOString(), unlimited: false, asked: false, canAskForMore: false, unavailable: true }
+    : snapshot?.computer ?? null;
+  if (snapshot !== null) {
+    const levels = await computerLevels(personId).catch(() => null);
+    const bytes = levels?.reduce((sum, row) => sum + row.bytes, 0);
+    if (levels?.length && bytes !== undefined && Number.isSafeInteger(bytes)) {
+      storage = { bytes };
+      details.computerStorage = levels;
+    } else {
+      details.computerStorage = null;
     }
-    storage = { bytes: await storedBytes(personId) };
-  }
-  } catch (error) {
-    console.error('[Usage] Could not read the computer part:', error instanceof Error ? error.message : 'unknown');
-    computer = { left: 0, words: 'out', startsAgainAt: nextMonthStart(now).toISOString(), unlimited: false, asked: false, canAskForMore: false, unavailable: true };
-    storage = null;
   }
   // A receipt that cannot be read leaves the list empty, never the whole page: the bars above are what the person came for
-  const activity = await activityFor(personId).catch((error) => {
-    console.error('[Usage] Could not read Activity:', error instanceof Error ? error.message : 'unknown');
+  const activity = await activityFor(personId).catch(() => {
+    console.error('[Usage] activity_unavailable');
     return [];
   });
-  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity };
+  return { version: now.getTime(), chat, computer, storage, ...details, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: appsUsage(money.apps), credit: money.credit, activity };
 }
