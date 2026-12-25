@@ -77,7 +77,7 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     await noteStopped('instant', 'person-b', later(1));
     await noteStopped('instant', 'person-a', later(5));
     const [stop] = await readStops();
-    expect(stop).toMatchObject({ key: 'instant', title: 'Instant Apps are resting', people: 2, action: 'try-again', fix: 'Add credit at that service.', after: 'It tries again every 30 minutes and starts by itself.', link: { href: 'https://dashboard.composio.dev' } });
+    expect(stop).toMatchObject({ key: 'instant', title: 'Instant Apps are resting', people: 2, action: 'try-again', fix: 'Add credit at that service.', after: 'It tries again every 5 minutes and starts by itself.', link: { href: 'https://dashboard.composio.dev' } });
     expect(stop.retryAt).not.toBeNull();
   });
 
@@ -126,6 +126,20 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect((await tellings())[0].text).toContain('Instant Apps are resting.');
   });
 
+  it('an empty balance is tried again after 5 minutes, and stays on the page, with when it began, until a run works', async () => {
+    await pauseInstant('provider_empty');
+    const began = (await getInstantPause()).at;
+    expect((await readStops(later(4)))[0].title).toBe('Instant Apps are resting');
+    const [tried] = await readStops(later(6));
+    expect(tried).toMatchObject({ title: 'Instant Apps are being tried again', since: began });
+    // Still empty: the run that tried it stops it again, and it is the same stop
+    await pauseInstant('provider_empty');
+    expect((await readStops())[0]).toMatchObject({ title: 'Instant Apps are resting', since: began });
+    // A quiet day after a try, it is no longer said
+    await resumeInstant();
+    expect(await readStops(later(25 * 60))).toEqual([]);
+  });
+
   it('a stop that changes its reason is told again, and what was not yet said of the old one is dropped', async () => {
     await pauseInstant('provider_empty');
     await announceStops();
@@ -158,7 +172,9 @@ run('what stopped, and what an admin’s Brick tells them', () => {
   it('Try again now starts what stopped itself, and leaves what a person stopped', async () => {
     await pauseInstant('provider_empty');
     const answer = await (await stopsPost(request('/api/admin/stops', { method: 'POST', body: { key: 'instant', action: 'try-again' } }))).json();
-    expect(answer.stops).toEqual([]);
+    expect((await getInstantPause()).paused).toBe(false);
+    // Tried, but nothing has run yet: not called working
+    expect(answer.stops).toMatchObject([{ key: 'instant', title: 'Instant Apps are being tried again', action: null }]);
     await pauseInstant('manual');
     const held = await (await stopsPost(request('/api/admin/stops', { method: 'POST', body: { key: 'instant', action: 'try-again' } }))).json();
     expect(held.stops).toMatchObject([{ key: 'instant', action: 'start-again' }]);

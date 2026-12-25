@@ -42,7 +42,7 @@ async function exposure(): Promise<{ usedMicros: number } | null> {
 
 async function stopNow(limits: InstantLimits) {
   const pause = await getInstantPause();
-  return { ...pause, retryAt: instantRetryAt(pause, limits.pauseWindowMinutes) };
+  return { ...pause, retryAt: instantRetryAt(pause, limits) };
 }
 
 async function answer() {

@@ -78,23 +78,46 @@ async function failureWords(pause: InstantPause, windowMinutes: number): Promise
   return `${count} of ${Math.max(done, count)} runs failed${count > 1 ? ', most of them ' : ': '}${app}. Universe stopped sending work.`;
 }
 
+/**
+ * Back after an empty balance with no run yet to show it was filled: still said, so the page never calls it working on a try
+ * that has not happened. It goes once a run works, or after a quiet day.
+ */
+async function unproven(pause: InstantPause, now: Date): Promise<Stop | null> {
+  if (!pause.emptySince || !pause.resumedAt || now.getTime() - Date.parse(pause.resumedAt) >= 24 * 60 * 60_000) return null;
+  if ((await prisma.instantRun.count({ where: { state: 'succeeded', finishedAt: { gte: new Date(pause.resumedAt) } } })) > 0) return null;
+  return {
+    key: 'instant',
+    why: 'provider_empty',
+    since: pause.emptySince,
+    people: await peopleStopped('instant', pause.emptySince),
+    title: 'Instant Apps are being tried again',
+    cause: 'The service they run on last said its account is out of credit, and nothing has run since.',
+    fix: 'Add credit at that service, if you have not yet.',
+    after: 'The next run tries it. They show as working once one does.',
+    retryAt: null,
+    link: SERVICE_ACCOUNT,
+    action: null,
+  };
+}
+
 async function instantStop(now: Date): Promise<Stop | null> {
   const pause = await instantPauseNow(now);
-  if (!pause.paused) return null;
+  if (!pause.paused) return unproven(pause, now);
   const base = { key: 'instant' as const, why: pause.reason ?? 'unknown', since: pause.at, people: await peopleStopped('instant', pause.at) };
   if (pause.reason === 'manual') return { ...base, ...BY_HAND, title: 'Instant Apps are stopped', cause: 'Someone stopped them by hand, before the Pause buttons were removed.' };
   if (pause.reason === 'unreadable') {
     return { ...base, title: 'Instant Apps are resting', cause: 'Universe could not read whether they are stopped, so nothing runs.', fix: 'Nothing for you to do.', after: 'It clears when the database answers again.', retryAt: null, link: null, action: null };
   }
-  const window = (await getInstantLimits()).pauseWindowMinutes;
-  const stop = { ...base, title: 'Instant Apps are resting', retryAt: instantRetryAt(pause, window), action: 'try-again' as const };
+  const limits = await getInstantLimits();
+  const window = limits.pauseWindowMinutes;
+  const stop = { ...base, since: pause.since ?? pause.at, people: await peopleStopped('instant', pause.since ?? pause.at), title: 'Instant Apps are resting', retryAt: instantRetryAt(pause, limits), action: 'try-again' as const };
   switch (pause.reason) {
     case 'provider_empty':
       return {
         ...stop,
         cause: 'The service they run on says its account is out of credit.',
         fix: 'Add credit at that service.',
-        after: `It tries again every ${minutesWords(window)} and starts by itself.`,
+        after: `It tries again every ${minutesWords(limits.emptyRetryMinutes)} and starts by itself.`,
         link: SERVICE_ACCOUNT,
       };
     case 'price_over_top':

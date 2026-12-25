@@ -47,11 +47,11 @@ run('Instant comes back by itself', () => {
     await prisma.$disconnect();
   });
 
-  it.each(['failure_rate', 'provider_empty'])('stays stopped for the whole window after %s, then the next ask lifts it, counting only runs from then', async (reason) => {
+  it.each([['failure_rate', 30], ['provider_empty', 5]] as const)('stays stopped for its whole wait after %s (%i minutes), then the next ask lifts it, counting only runs from then', async (reason, wait) => {
     await pauseInstant(reason);
     const { adapter, asked } = prices(() => 'as_listed');
-    expect(await instantPauseNow(later(29), adapter)).toMatchObject({ paused: true, reason });
-    const back = later(31);
+    expect(await instantPauseNow(later(wait - 1), adapter)).toMatchObject({ paused: true, reason });
+    const back = later(wait + 1);
     expect(await instantPauseNow(back, adapter)).toMatchObject({ paused: false, resumedAt: back.toISOString() });
     expect(asked).not.toHaveBeenCalled();
   });

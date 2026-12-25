@@ -370,9 +370,11 @@ export interface InstantLimits {
   chargeWaitMinutes: number;
   /** How long failures are read over for the pause check, in minutes. */
   pauseWindowMinutes: number;
+  /** How long after the service’s balance ran out before Instant is tried again, in minutes. */
+  emptyRetryMinutes: number;
 }
 
-export const INSTANT_LIMITS_RECOMMENDED = { sentWaitMinutes: 5, unclearWaitMinutes: 30, unreachableWaitMinutes: 1_440, chargeWaitMinutes: 60, pauseWindowMinutes: 60 };
+export const INSTANT_LIMITS_RECOMMENDED = { sentWaitMinutes: 5, unclearWaitMinutes: 30, unreachableWaitMinutes: 1_440, chargeWaitMinutes: 60, pauseWindowMinutes: 60, emptyRetryMinutes: 5 };
 
 export const INSTANT_LIMITS_EMPTY: InstantLimits = {
   maxRunMicros: null,
@@ -403,6 +405,7 @@ export const INSTANT_LIMIT_LABELS: Record<keyof InstantLimits, { label: string; 
   unreachableWaitMinutes: { label: 'How long to wait when Composio’s log cannot be reached', hint: 'Minutes, from when the run went out. After that the person’s hold is given back (they are never charged for it later), the cost is ours, and the Costs report says it was released unconfirmed. A run is never charged once it is a day old, whatever this says.', unit: 'minutes' },
   chargeWaitMinutes: { label: 'Wait for Composio’s charge', hint: 'Minutes. After that the top price stands as an estimate until the monthly check.', unit: 'minutes' },
   pauseWindowMinutes: { label: 'Failure window and wait before trying again', hint: 'Minutes of recent runs the failure check reads. After Instant stops itself, it waits this long, then tries again, and longer each time it has to stop again.', unit: 'minutes' },
+  emptyRetryMinutes: { label: 'Wait before trying again when the balance ran out', hint: 'Minutes. A try while the balance is still empty is refused and costs nothing.', unit: 'minutes' },
 };
 
 export const INSTANT_LIMIT_RANGES: Record<keyof InstantLimits, { min: number; max: number }> = {
@@ -422,6 +425,7 @@ export const INSTANT_LIMIT_RANGES: Record<keyof InstantLimits, { min: number; ma
   unreachableWaitMinutes: { min: 60, max: 43_200 },
   chargeWaitMinutes: { min: 1, max: 10_080 },
   pauseWindowMinutes: { min: 1, max: 10_080 },
+  emptyRetryMinutes: { min: 1, max: 1_440 },
 };
 
 /** The settings a run cannot start without. */

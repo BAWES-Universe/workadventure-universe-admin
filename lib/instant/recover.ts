@@ -2,26 +2,30 @@ import { getAdapter } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { checkPriceDrift } from '@/lib/instant/drift';
 import { claimInstantRetry, getInstantLimits, getInstantPause, handStopToPriceFault, isPriceFault, resumeInstant, type InstantPause } from '@/lib/instant/state';
-import { instantListedPrices } from '@/lib/instant/values';
+import { instantListedPrices, type InstantLimits } from '@/lib/instant/values';
 
 const DAY_MINUTES = 24 * 60;
 
+type Waits = Pick<InstantLimits, 'pauseWindowMinutes' | 'emptyRetryMinutes'>;
+
 /**
- * How long this stop waits: the failure window (a Limits value). Over-price runs and too many failures may happen again as soon as
- * it is back, so each such stop in a row doubles the wait, up to a day (or the window, when that is longer). A price-list stop that
- * takes over from one keeps that longer wait. An empty provider balance always waits one window: a run then costs nothing.
+ * How long this stop waits (both are Limits values). An empty provider balance has its own short wait: a try then costs nothing.
+ * Over-price runs and too many failures may happen again as soon as it is back, so each such stop in a row doubles the failure
+ * window, up to a day (or the window, when that is longer). A price-list stop that takes over from one keeps that longer wait.
  */
-export function instantWaitMinutes(pause: InstantPause, windowMinutes: number): number {
-  if (!isPriceFault(pause.reason) && pause.reason !== 'failure_rate') return windowMinutes;
-  return Math.min(windowMinutes * 2 ** Math.max(0, (pause.strikes ?? 1) - 1), Math.max(windowMinutes, DAY_MINUTES));
+export function instantWaitMinutes(pause: InstantPause, waits: Waits): number {
+  if (pause.reason === 'provider_empty') return waits.emptyRetryMinutes;
+  const window = waits.pauseWindowMinutes;
+  if (!isPriceFault(pause.reason) && pause.reason !== 'failure_rate') return window;
+  return Math.min(window * 2 ** Math.max(0, (pause.strikes ?? 1) - 1), Math.max(window, DAY_MINUTES));
 }
 
 /** When a stopped Instant is next tried: after that wait, from the stop or from the last try. */
-export function instantRetryAt(pause: InstantPause, waitMinutes: number): string | null {
+export function instantRetryAt(pause: InstantPause, waits: Waits): string | null {
   if (!pause.paused) return null;
   if (pause.retryAt) return pause.retryAt;
   const at = pause.at ? Date.parse(pause.at) : NaN;
-  return Number.isNaN(at) ? null : new Date(at + instantWaitMinutes(pause, waitMinutes) * 60_000).toISOString();
+  return Number.isNaN(at) ? null : new Date(at + instantWaitMinutes(pause, waits) * 60_000).toISOString();
 }
 
 /** Every listed price can be read and none is higher than the table's. False when it cannot be told. */
@@ -56,12 +60,13 @@ export async function instantPauseNow(now: Date = new Date(), adapter: ReadyMade
   const pause = await getInstantPause();
   // `unreadable`: there is nothing to lift, and the next read says where it really stands. `manual`: a person made it, a person lifts it
   if (!pause.paused || pause.reason === 'unreadable' || pause.reason === 'manual') return pause;
-  const window = (await getInstantLimits()).pauseWindowMinutes;
-  const due = instantRetryAt(pause, window);
+  const limits = await getInstantLimits();
+  const due = instantRetryAt(pause, limits);
+  // A check that does not lift a stop spends nothing, so the next one is a plain wait later, not a doubled one
+  const again = pause.reason === 'provider_empty' ? limits.emptyRetryMinutes : limits.pauseWindowMinutes;
   if (!asked && due && now.getTime() < Date.parse(due)) return pause;
   try {
-    // The longer wait is from the stop; a check that does not lift it spends nothing, so the next one is a plain window later
-    if (!(await claimInstantRetry(pause, now, window))) return getInstantPause();
+    if (!(await claimInstantRetry(pause, now, again))) return getInstantPause();
     if (isPriceFault(pause.reason)) {
       if (!(await pricesCheckOut(adapter))) return getInstantPause();
     }

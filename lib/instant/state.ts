@@ -65,6 +65,10 @@ export interface InstantPause {
   /** How many stops in a row were for over-price runs or too many failures, and when the last was counted: each one doubles the wait. */
   strikes?: number;
   struckAt?: string | null;
+  /** While stopped: when this run of empty-balance stops began, when tries in between have run nothing. */
+  since?: string | null;
+  /** While back after an empty balance: when it first ran out. Nothing has shown the balance is filled until a run works. */
+  emptySince?: string | null;
 }
 
 /** A stop this long after the last counted one is the first again. */
@@ -80,8 +84,8 @@ export async function getInstantPause(db: SettingsDb = prisma): Promise<InstantP
   try {
     const row = await db.appSetting.findUnique({ where: { key: STATE_KEY } });
     const value = isRecord(row?.value) ? row.value : {};
-    if (value.paused !== true) return { paused: false, reason: null, at: null, resumedAt: typeof value.resumedAt === 'string' ? value.resumedAt : null, ...struck(value) };
-    return { paused: true, reason: typeof value.reason === 'string' ? value.reason : 'unknown', at: typeof value.at === 'string' ? value.at : null, retryAt: typeof value.retryAt === 'string' ? value.retryAt : null, ...struck(value) };
+    if (value.paused !== true) return { paused: false, reason: null, at: null, resumedAt: typeof value.resumedAt === 'string' ? value.resumedAt : null, ...(typeof value.emptySince === 'string' ? { emptySince: value.emptySince } : {}), ...struck(value) };
+    return { paused: true, reason: typeof value.reason === 'string' ? value.reason : 'unknown', at: typeof value.at === 'string' ? value.at : null, retryAt: typeof value.retryAt === 'string' ? value.retryAt : null, ...(typeof value.since === 'string' ? { since: value.since } : {}), ...struck(value) };
   } catch (error) {
     // A pause that cannot be read is a pause: nothing runs on a guess
     console.error('[Instant] Could not read the pause:', error instanceof Error ? error.message : 'unknown');
@@ -113,7 +117,9 @@ export async function pauseInstant(reason: string, userId: string | null = null,
       const same = before > 0 && ((current.paused && current.reason === reason) || (!!ranAt && ranAt.getTime() <= Date.parse(current.struckAt as string)));
       count = same ? struck(current) : { strikes: before + 1, struckAt: at.toISOString() };
     }
-    const state = { paused: true, reason, at: at.toISOString(), ...count };
+    // An empty balance that no run has disproved since the last try is the same stop, and keeps when it began
+    const still = reason === 'provider_empty' && !current.paused && current.emptySince && current.resumedAt && (await tx.instantRun.count({ where: { state: 'succeeded', finishedAt: { gte: new Date(current.resumedAt) } } })) === 0;
+    const state = { paused: true, reason, at: at.toISOString(), ...(still ? { since: current.emptySince as string } : {}), ...count };
     const value = state as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     console.error(`[Instant] Paused: ${reason}`);
@@ -131,7 +137,7 @@ export async function claimInstantRetry(pause: InstantPause, now: Date, waitMinu
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('instant:state'))`;
     const current = await getInstantPause(tx);
     if (!current.paused || current.at !== pause.at || current.reason !== pause.reason || (current.retryAt ?? null) !== (pause.retryAt ?? null)) return false;
-    const value = { paused: true, reason: current.reason, at: current.at, retryAt: new Date(now.getTime() + waitMinutes * 60_000).toISOString(), ...struck(current) } as Prisma.InputJsonValue;
+    const value = { paused: true, reason: current.reason, at: current.at, retryAt: new Date(now.getTime() + waitMinutes * 60_000).toISOString(), ...(current.since ? { since: current.since } : {}), ...struck(current) } as Prisma.InputJsonValue;
     await tx.appSetting.update({ where: { key: STATE_KEY }, data: { value } });
     return true;
   });
@@ -162,7 +168,8 @@ export async function resumeInstant(userId: string | null = null, only?: Instant
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('instant:state'))`;
     const current = await getInstantPause(tx);
     if (only && (!current.paused || current.at !== only.at || current.reason !== only.reason)) return current;
-    const state = { paused: false, resumedAt: now.toISOString(), ...struck(current) };
+    const emptySince = current.paused ? (current.reason === 'provider_empty' ? (current.since ?? current.at) : null) : current.emptySince;
+    const state = { paused: false, resumedAt: now.toISOString(), ...(emptySince ? { emptySince } : {}), ...struck(current) };
     const value = state as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     return { reason: null, at: null, ...state };
