@@ -5447,7 +5447,7 @@ model LimitStop {
   day      DateTime @db.Date
   personId String   @map("person_id")
   botId    String   @map("bot_id")
-  // apps (connected ready-made Apps) | speech (audio heard and voice spoken on Universe AI)
+  // apps (connected ready-made Apps) | speech (audio heard and voice spoken on Universe AI) | replies (a person’s Universe AI replies) | computer (computer time)
   product  String   @db.VarChar(10)
   // The App for apps; empty for speech
   item     String   @db.VarChar(60)

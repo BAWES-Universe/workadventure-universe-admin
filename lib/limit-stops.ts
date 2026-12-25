@@ -9,12 +9,12 @@ export type LimitStopReason = 'person' | 'month' | 'not_set';
  * cannot be written, the use is still turned away and the log line below is what is left.
  */
 export async function recordLimitStop(
-  input: { product: 'apps' | 'speech'; item?: string | null; personId: string | null; botId: string | null; reason: LimitStopReason },
+  input: { product: 'apps' | 'speech' | 'replies' | 'computer'; item?: string | null; personId: string | null; botId: string | null; reason: LimitStopReason },
   now: Date = new Date(),
 ): Promise<void> {
   const item = (input.item ?? '').slice(0, 60);
   // No ids of the person or their Brick in the logs: the page has them
-  console.warn(`[LimitStop] A monthly limit turned a use away: product=${input.product} item=${item || 'none'} reason=${input.reason}`);
+  console.warn(`[LimitStop] A limit turned a use away: product=${input.product} item=${item || 'none'} reason=${input.reason}`);
   try {
     // The Brick is waiting for its answer: a slow database never holds it for long over a count
     await prisma.$transaction(

@@ -3,7 +3,7 @@
 // The sheets of the Grants page (spec v3 sections 2, 2a, 7a and 11): Universe AI replies, a default for Instant Apps or computers,
 // an exception, and "Give credit". Each shows the three-part preview before anything is saved, and each save is one request.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/choice';
@@ -34,7 +34,7 @@ const inDays = (days: number) => new Date(Date.now() + days * 86_400_000);
 
 // ---- Universe AI replies ----
 
-export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose: Done; onSaved: Done; ai: { signedIn: number; guest: number; windowHours: number } }) {
+export function AiSheet({ open, onClose, onSaved, ai, note }: { open: boolean; onClose: Done; onSaved: Done; ai: { signedIn: number; guest: number; windowHours: number }; note?: ReactNode }) {
   const { addToast } = useToast();
   const [signedIn, setSignedIn] = useState(String(ai.signedIn));
   const [guest, setGuest] = useState(String(ai.guest));
@@ -90,6 +90,7 @@ export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose
             </div>
           ))}
         </div>
+        {note}
         <SheetButtons go="Save" disabled={!valid} saving={saving} onCancel={onClose} />
       </form>
     </FormSheet>
@@ -100,7 +101,7 @@ export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose
 
 type StartsOn = 'next' | 'now';
 
-export function DefaultSheet({ category, view, onClose, onSaved }: { category: MoneyCategory | null; view: MoneyDefaultView | null; onClose: Done; onSaved: Done }) {
+export function DefaultSheet({ category, view, onClose, onSaved, note }: { category: MoneyCategory | null; view: MoneyDefaultView | null; onClose: Done; onSaved: Done; note?: ReactNode }) {
   const { addToast } = useToast();
   const [amount, setAmount] = useState('');
   const [interval, setInterval] = useState<Interval>('once');
@@ -204,6 +205,7 @@ export function DefaultSheet({ category, view, onClose, onSaved }: { category: M
             </Group>
           )}
           {request && <Preview request={request} preview={preview} loading={loading} />}
+          {note}
           <SheetButtons go="Save" disabled={!ready} saving={saving} onCancel={onClose} />
         </form>
       )}
