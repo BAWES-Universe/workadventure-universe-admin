@@ -24,6 +24,7 @@ model User {
   // Relations
   ownedUniverses    Universe[]        @relation("UniverseOwner")
   passedUniverses   Universe[]        @relation("UniversePreviousOwner")
+  addedEmojis       UniverseEmoji[]   @relation("UniverseEmojiAddedBy")
   worldMemberships  WorldMember[]
   bans              Ban[]             @relation("BannedUser")
   bannedBy          Ban[]             @relation("BannedBy")
@@ -519,6 +520,7 @@ model Universe {
   libraryItems  LibraryItem[]
   libraryShelves LibraryShelf[]
   ownershipOffer OwnershipOffer?
+  emojis        UniverseEmoji[]
 
   @@map("universes")
 }
@@ -662,6 +664,28 @@ model WorldMember {
   @@index([worldId])
   @@index([userId])
   @@map("world_members")
+}
+
+// A universe's own emojis. Members add them (the ADD_EMOJIS permission); guests use them too. The picture is re-encoded
+// by Orbit before it is stored, in the bucket artifacts live in. When a row goes (removed, or with its universe) the
+// database lists its file in artifact_retired_files, and the sweep takes it out of the bucket. lib/emoji-service.ts
+// keeps every rule.
+model UniverseEmoji {
+  id         String   @id @default(uuid())
+  universeId String   @map("universe_id")
+  name       String   @db.VarChar(32)
+  animated   Boolean  @default(false)
+  fileKey    String   @map("file_key") @db.VarChar(255)
+  sizeBytes  Int      @map("size_bytes")
+  addedById  String?  @map("added_by_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  universe Universe @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  addedBy  User?    @relation("UniverseEmojiAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@unique([universeId, name])
+  @@index([addedById])
+  @@map("universe_emojis")
 }
 
 // Roles (#314). One list per universe, Discord style. Each role's permissions are one number, its bits fixed in
