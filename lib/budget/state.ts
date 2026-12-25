@@ -5,9 +5,12 @@ import { INSTANT_ROUTE, sureOf, type Sure } from '@/lib/meter-costs';
 import { monthOf, type MeterSettings } from '@/lib/meter-values';
 import { getAppLimitPace, getAppUseReport } from '@/lib/app-use-report';
 import { USUAL_CALL_ROOM_MICROS, envelopeIn } from '@/lib/meter-allowance';
+import { rolloutThisMonth } from '@/lib/credit-funding';
+import { exposureIn } from '@/lib/instant/executor';
+import { getInstantLimitsStrict } from '@/lib/instant/state';
 import { servedVoiceLimits } from '@/lib/voice-limits';
 import { TOP_UP_URLS, accountOf, readBalance, servicesInUse, type FetchLike, type Service, type Source } from './providers';
-import { DAY_MS, MIN_FORECAST_DAYS, PACE_DAYS, noOutlook, outlookOf, paceOfReadings, paceOfUse, type ItemId, type Outlook, type Unit, type WarningFacts } from './values';
+import { DAY_MS, MIN_FORECAST_DAYS, PACE_DAYS, noOutlook, outlookOf, paceOfReadings, paceOfUse, shareReached, type ItemId, type Outlook, type ShareItem, type ShareStep, type Unit, type WarningFacts } from './values';
 
 /**
  * The figures behind the Budget page and its warnings: what each paid service has left, how close our own shared limits are, and what
@@ -85,7 +88,61 @@ export interface BudgetState {
   month: MonthState;
   computers: { heldMicros: number; setAsideMicros: number };
   speechSeconds: { used: number; ceiling: number | null };
+  /** The shared monthly limits and how far into each this month is. */
+  shares: ShareRow[];
   settings: MeterSettings;
+}
+
+/** One limit everyone shares, this month. `percent` and `reached` are 100 once there is no room for one more use. */
+export interface ShareRow {
+  item: ShareItem;
+  used: number;
+  ceiling: number;
+  measure: 'usd' | 'seconds';
+  percent: number;
+  reached: ShareStep | 0;
+}
+
+/** Too little left for a call of the usual size: the same test that turns new computer work away. */
+const computersOut = (envelope: { totalMicros: number; reservedMicros: number }, ceiling: number) => envelope.totalMicros - envelope.reservedMicros + USUAL_CALL_ROOM_MICROS > ceiling;
+/** No room for one more spoken reply. */
+const speechOut = (usedSeconds: number, replySeconds: number, ceiling: number) => usedSeconds + replySeconds > ceiling;
+
+function shareRow(item: ShareItem, measure: ShareRow['measure'], used: number, ceiling: number | null, out: boolean): ShareRow[] {
+  // No number yet, or 0 on purpose: nothing to be a share of
+  if (!ceiling) return [];
+  const reached = shareReached(used, ceiling, out || used >= ceiling);
+  return [{ item, used, ceiling, measure, percent: reached === 100 ? 100 : Math.max(0, Math.floor((used * 100) / ceiling)), reached }];
+}
+
+/**
+ * How far into each shared monthly limit this month is: what the 50%, 75% and 100% warnings are read from, and what a page showing
+ * "% used" should read, so the two never disagree. Computers count what is spent, kept and set aside, not the room a running job holds
+ * for the moment. Gifts and extra is the credit given out against the budget for it, and counts as used up once someone due credit has not had it
+ * and what is left is less than one more person is given.
+ */
+export async function sharedLimits(now: Date = new Date()): Promise<ShareRow[]> {
+  const settings = await getMeterSettingsStrict();
+  const [envelope, apps, voice, rollout, instant, instantUsed] = await Promise.all([
+    envelopeIn(prisma, now, settings),
+    getAppUseReport(now),
+    servedVoiceLimits(),
+    rolloutThisMonth(now),
+    getInstantLimitsStrict(),
+    exposureIn(prisma, now),
+  ]);
+  const computers = settings.poolCeilingMicros;
+  const speech = settings.speechCeilingSeconds;
+  // The platform account's own budget, when it has one, is the one giving goes by
+  const gifts = rollout.accountBudgetMicros ?? settings.rolloutBudgetMicros;
+  const giftsOut = gifts !== null && rollout.notGivenPeople > 0 && gifts - rollout.issuedMicros < rollout.perPersonMicros;
+  return [
+    ...shareRow('share_computers', 'usd', Math.max(0, envelope.totalMicros - envelope.reservedMicros), computers, computers !== null && computersOut(envelope, computers)),
+    ...shareRow('share_apps', 'usd', apps.everyone.usedMicros, apps.everyone.limitMicros, apps.everyone.atLimit),
+    ...shareRow('share_speech', 'seconds', apps.speech.usedSeconds, speech, speech !== null && speechOut(apps.speech.usedSeconds, voice.limits.replySeconds, speech)),
+    ...shareRow('share_gifts', 'usd', rollout.issuedMicros, gifts, giftsOut),
+    ...shareRow('share_instant', 'usd', instantUsed, instant.exposureCeilingMicros, false),
+  ];
 }
 
 type Reading = { readAt: Date; ok: boolean; unit: string | null; remaining: bigint | null; capacity: bigint | null; renewsAt: Date | null; refills: boolean; blocked: boolean };
@@ -313,8 +370,7 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
       pace: paceOfUse(computerPace.used, computerPace.firstAt, now),
       unpriced: computerPace.unpriced > 0,
       now,
-      // Too little left for a call of the usual size: the same test that turns new work away
-      out: settings.poolCeilingMicros !== null && envelope.totalMicros - envelope.reservedMicros + USUAL_CALL_ROOM_MICROS > settings.poolCeilingMicros,
+      out: settings.poolCeilingMicros !== null && computersOut(envelope, settings.poolCeilingMicros),
     }),
     limitRow('limit_apps', { used: apps.everyone.usedMicros, counted: apps.everyone.usedMicros, ceiling: apps.everyone.limitMicros, pace: paceOfUse(appPace.used, appPace.firstAt, now), unpriced: appPace.unpriced > 0, now, out: apps.everyone.atLimit }),
     limitRow('limit_speech', {
@@ -323,8 +379,7 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
       ceiling: settings.speechCeilingSeconds,
       pace: paceOfUse(Number(speechRecent._sum.quantity ?? 0), speechFirst?.occurredAt ?? null, now),
       now,
-      // No room for one more spoken reply
-      out: settings.speechCeilingSeconds !== null && apps.speech.usedSeconds + voice.limits.replySeconds > settings.speechCeilingSeconds,
+      out: settings.speechCeilingSeconds !== null && speechOut(apps.speech.usedSeconds, voice.limits.replySeconds, settings.speechCeilingSeconds),
     }),
   ];
   return {
@@ -333,6 +388,7 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
     month,
     computers: { heldMicros: envelope.reservedMicros, setAsideMicros: envelope.keptStorageMicros + envelope.reserveMicros },
     speechSeconds: { used: apps.speech.usedSeconds, ceiling: settings.speechCeilingSeconds },
+    shares: await sharedLimits(now),
     settings,
   };
 }

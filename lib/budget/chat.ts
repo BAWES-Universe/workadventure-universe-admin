@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'crypto';
 import { prisma } from '@/lib/db';
-import { BUDGET_PATH, superAdmins } from './check';
+import { BUDGET_PATH, LIMITS_PATH, superAdmins, toTell } from './check';
 import { warningMessage, type WarningFacts } from './values';
 
 /**
@@ -42,9 +42,9 @@ export async function canBeToldInChat(userId: string): Promise<boolean> {
   return !!user?.matrixChatId && !!(await brickOf(userId));
 }
 
-export function budgetUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+export function pageUrl(path: string, env: NodeJS.ProcessEnv = process.env): string | null {
   const base = (env.NEXT_PUBLIC_API_URL || env.ADMIN_API_URL || '').replace(/\/+$/, '');
-  return base ? `${base}${BUDGET_PATH}` : null;
+  return base ? `${base}${path}` : null;
 }
 
 /** What is waiting to be said. A person with no Brick or no chat address still has the warning on Orbit home. */
@@ -57,15 +57,14 @@ export async function claimMessages(now = new Date()): Promise<BudgetMessage[]> 
     if (!admin.matrixChatId) continue;
     const botId = await brickOf(admin.id);
     if (!botId) continue;
-    for (const warning of open) {
-      const level = warning.urgentAt ? 'urgent' : 'soon';
+    for (const { warning, level } of toTell(open).tell) {
       const key = keyOf(warning.id, level, admin.id);
       await prisma.budgetWarningMessage.createMany({ data: [{ key, warningId: warning.id, userId: admin.id, level }], skipDuplicates: true });
       const claimed = await prisma.budgetWarningMessage.updateMany({
         where: { key, sentAt: null, OR: [{ leasedAt: null }, { leasedAt: { lte: new Date(now.getTime() - LEASE_MS) } }] },
         data: { leasedAt: now, lease },
       });
-      if (claimed.count) out.push({ key, botId, address: admin.matrixChatId, text: warningMessage(warning.facts as unknown as WarningFacts, budgetUrl()) });
+      if (claimed.count) out.push({ key, botId, address: admin.matrixChatId, text: warningMessage(warning.facts as unknown as WarningFacts, pageUrl(level === 'soon' || level === 'urgent' ? BUDGET_PATH : LIMITS_PATH)) });
     }
   }
   return out;

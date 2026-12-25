@@ -11,16 +11,22 @@ import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { GET, PATCH, PUT } from '@/app/api/admin/budget/route';
 import { POST as chatRoute } from '@/app/api/bricks/budget-warnings/route';
-import { checkBudget, superAdmins } from '@/lib/budget/check';
+import { checkBudget, settleShares, superAdmins, tellOnHome } from '@/lib/budget/check';
 import { claimMessages, LEASE_MS, messageSent } from '@/lib/budget/chat';
 import { encryptApiKey } from '@/lib/encryption';
 import { recentChanges } from '@/lib/budget/changes';
-import { readBudgetState } from '@/lib/budget/state';
+import { readBudgetState, sharedLimits, type ShareRow } from '@/lib/budget/state';
 import { accountOf, balanceFrom, servicesInUse, type Service } from '@/lib/budget/providers';
+import { rolloutThisMonth } from '@/lib/credit-funding';
 import { warningBody, type WarningFacts } from '@/lib/budget/values';
 
 const mockUser: { current: { id: string; email: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
+// The real one unless a test says otherwise: the grant rules in a shared test database are not this suite's to set up
+jest.mock('@/lib/credit-funding', () => {
+  const actual = jest.requireActual('@/lib/credit-funding');
+  return { ...actual, rolloutThisMonth: jest.fn(actual.rolloutThisMonth) };
+});
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -53,7 +59,10 @@ run('the Budget page and its warnings', () => {
     await prisma.budgetReading.deleteMany();
     await prisma.meterEvent.deleteMany();
     await prisma.meterReservation.deleteMany();
-    await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'budget-check', 'budget-soniox-key'] } } });
+    await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'instant-limits', 'budget-check', 'budget-soniox-key'] } } });
+    await prisma.creditIssueSkip.deleteMany();
+    await prisma.creditLot.deleteMany({ where: { slotKey: { startsWith: 'gift:budget-test' } } });
+    await prisma.instantRun.deleteMany({ where: { runKey: { startsWith: 'budget-test' } } });
     await prisma.appSetting.upsert({ where: { key: 'budget-warnings' }, create: { key: 'budget-warnings', value: { warnDays: 7, urgentDays: 2 } }, update: { value: { warnDays: 7, urgentDays: 2 } } });
     await prisma.budgetChange.deleteMany();
   };
@@ -264,11 +273,11 @@ run('the Budget page and its warnings', () => {
       } as never,
     });
   const look = (when: Date, services: Service[] = []) => checkBudget({ now: when, force: true, read: (options) => readBudgetState({ ...options, services }) });
-  const openWarnings = async () => (await prisma.budgetWarning.findMany({ where: { closedAt: null } })).map((warning) => `${warning.item}:${warning.urgentAt ? 'urgent' : 'soon'}`);
+  const openWarnings = async () => (await prisma.budgetWarning.findMany({ where: { closedAt: null, NOT: { item: { startsWith: 'share_' } } } })).map((warning) => `${warning.item}:${warning.urgentAt ? 'urgent' : 'soon'}`);
   const say = async (when: Date) => {
     const messages = await claimMessages(when);
     for (const message of messages) await messageSent(message.key, when);
-    return messages.map((message) => message.text.split('\n')[0]);
+    return messages.map((message) => message.text.split('\n')[0]).filter((line) => !line.includes('monthly'));
   };
 
   it('says it again when a topped-up service runs short again', async () => {
@@ -310,7 +319,8 @@ run('the Budget page and its warnings', () => {
     for (let index = -10; index < 0; index++) await used('computer_time', 'computer', null, 3_000_000, from(index));
     await look(from(-0.4));
     expect(await openWarnings()).toEqual(['limit_computers:urgent']);
-    expect(await say(from(-0.4))).toHaveLength(1);
+    // Used up, so the 100% warning is the one that says it
+    expect(await sayAll(from(-0.4))).toEqual(['Computers: monthly budget used up.']);
     await look(april);
     expect(await openWarnings()).toEqual([]);
     const said: string[] = [];
@@ -407,13 +417,14 @@ run('the Budget page and its warnings', () => {
     await meter({ poolCeilingMicros: 30_000_000 });
     for (let index = -8; index < 0; index++) await used('computer_time', 'computer', null, 3_000_000, at(index));
     await look(now);
-    expect(await openNotices(people.quiet.id)).toHaveLength(1);
+    // Days left, and 75% of the budget used
+    expect(await openNotices(people.quiet.id)).toHaveLength(2);
     const admins = process.env.SUPER_ADMINS;
     try {
       process.env.SUPER_ADMINS = people.boss.email;
       await look(at(0.05));
       expect(await openNotices(people.quiet.id)).toHaveLength(0);
-      expect(await openNotices(people.boss.id)).toHaveLength(1);
+      expect(await openNotices(people.boss.id)).toHaveLength(2);
     } finally {
       process.env.SUPER_ADMINS = admins;
     }
@@ -558,6 +569,158 @@ run('the Budget page and its warnings', () => {
     } finally {
       await prisma.voiceProvider.deleteMany({ where: { id: { in: made.map((provider) => provider.id) } } });
       await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: accounts.map((provider) => provider.providerId) } } });
+    }
+  });
+
+  // ---------- "You're told at 50%, 75% and 100%." (the Limits page, 25 Dec) ----------
+
+  const openShares = async () =>
+    (await prisma.budgetWarning.findMany({ where: { closedAt: null, item: { startsWith: 'share_' } }, orderBy: { item: 'asc' } })).map((warning) => `${warning.item}:${(warning.facts as unknown as WarningFacts).share}`);
+  const sayAll = async (when: Date) => {
+    const messages = await claimMessages(when);
+    for (const message of messages) await messageSent(message.key, when);
+    return messages.map((message) => message.text.split('\n')[0].replaceAll('**', '')).sort();
+  };
+  const homeTitles = async () => (await openNotices(people.boss.id)).map((notice) => notice.title).sort();
+  /** Computer work of an hour ago, so there is no pace yet and no days-left warning beside it. */
+  const spend = (dollars: number, when = at(-0.05)) => used('computer_time', 'computer', null, dollars * 1_000_000, when);
+
+  it('tells 50%, 75% and 100% of a shared limit once each, and replaces the step before', async () => {
+    await meter({ poolCeilingMicros: 40_000_000 });
+    await spend(19);
+    await look(now);
+    expect(await openShares()).toEqual([]);
+    expect(await sayAll(now)).toEqual([]);
+
+    await spend(2);
+    await look(at(0.01));
+    await look(at(0.02));
+    expect(await openShares()).toEqual(['share_computers:50']);
+    expect(await homeTitles()).toEqual(['Computers: 50% of the monthly budget used']);
+    const [notice] = await openNotices(people.boss.id);
+    expect(notice.body).toBe('$21.00 of $40.00 used this month. Tap to change the limit.');
+    expect(notice.href).toBe('/admin/ai-providers');
+    expect(await openNotices(people.other.id)).toHaveLength(0);
+    const first = await claimMessages(at(0.02));
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ botId: bossBrick, address: people.boss.matrix });
+    expect(first[0].text).toContain('**Computers: 50% of the monthly budget used.**');
+    expect(first[0].text).toContain('أجهزة الكمبيوتر: استُخدم 50% من ميزانية الشهر');
+    expect(first[0].text).toContain('[Open Limits · افتح الحدود](https://orbit.example.test/admin/ai-providers)');
+    await messageSent(first[0].key, at(0.02));
+
+    await spend(10);
+    await look(at(0.03));
+    expect(await homeTitles()).toEqual(['Computers: 75% of the monthly budget used']);
+    expect(await sayAll(at(0.03))).toEqual(['Computers: 75% of the monthly budget used.']);
+
+    // Used up: said once, by the 100% warning, and not again by the days-left one
+    await spend(9);
+    await look(at(0.04));
+    await look(at(0.05));
+    expect(await openWarnings()).toEqual(['limit_computers:urgent']);
+    expect(await homeTitles()).toEqual(['Computers: monthly budget used up']);
+    expect((await openNotices(people.boss.id))[0].body).toContain('New computer work waits until you raise it, or until 1 April.');
+    expect(await sayAll(at(0.05))).toEqual(['Computers: monthly budget used up.']);
+    expect(await sayAll(at(1))).toEqual([]);
+  });
+
+  it('says one message for the highest step when use jumps past two', async () => {
+    await meter({ poolCeilingMicros: 40_000_000 });
+    await spend(32);
+    await look(now);
+    expect(await openShares()).toEqual(['share_computers:75']);
+    expect(await sayAll(now)).toEqual(['Computers: 75% of the monthly budget used.']);
+  });
+
+  it('starts again under a raised limit, without repeating a step already passed there', async () => {
+    await meter({ poolCeilingMicros: 40_000_000 });
+    await spend(36);
+    await look(now);
+    await sayAll(now);
+    // 36 of 60 is past 50% already: nothing is said, and the old notice goes
+    await meter({ poolCeilingMicros: 60_000_000 });
+    await look(at(0.01));
+    await look(at(0.02));
+    expect(await openShares()).toEqual(['share_computers:50']);
+    expect(await homeTitles()).toEqual([]);
+    expect(await sayAll(at(0.02))).toEqual([]);
+    // The next step under the new number is news
+    await spend(10);
+    await look(at(0.03));
+    expect(await sayAll(at(0.03))).toEqual(['Computers: 75% of the monthly budget used.']);
+    // Raised far enough that nothing is half used: gone, and 50% is said again when it is reached
+    await meter({ poolCeilingMicros: 200_000_000 });
+    await look(at(0.04));
+    expect(await openShares()).toEqual([]);
+    await spend(60);
+    await look(at(0.05));
+    expect(await sayAll(at(0.05))).toEqual(['Computers: 50% of the monthly budget used.']);
+  });
+
+  it('never says a step twice when use only dips, and starts again each month', async () => {
+    const row = (used: number): ShareRow => ({ item: 'share_apps', used: used * 1_000_000, ceiling: 100_000_000, measure: 'usd', percent: used, reached: used >= 100 ? 100 : used >= 75 ? 75 : used >= 50 ? 50 : 0 });
+    const step = async (value: number, when: Date) => {
+      await settleShares([row(value)], when);
+      await tellOnHome();
+      return sayAll(when);
+    };
+    expect(await step(80, now)).toEqual(['Connected Apps: 75% of the monthly limit used.']);
+    expect(await step(70, at(0.01))).toEqual([]);
+    expect(await step(40, at(0.02))).toEqual([]);
+    // The notice still says the figure it was told with
+    expect((await openNotices(people.boss.id))[0].body).toContain('$80.00 of $100.00 used this month.');
+    expect(await step(80, at(0.03))).toEqual([]);
+    expect(await step(60, new Date('2031-04-02T00:00:00.000Z'))).toEqual(['Connected Apps: 50% of the monthly limit used.']);
+    // A limit that was emptied leaves nothing to say
+    await settleShares([], new Date('2031-04-02T01:00:00.000Z'));
+    expect(await openShares()).toEqual([]);
+    expect(await homeTitles()).toEqual([]);
+  });
+
+  it('reads every shared limit: computers, connected Apps, speech, gifts and extra, Instant Apps', async () => {
+    await meter({ poolCeilingMicros: 40_000_000, appUseCeilingMicros: 20_000_000, appUseMemberCeilingMicros: 20_000_000, speechCeilingSeconds: 600, rolloutBudgetMicros: 10_000_000 });
+    await prisma.appSetting.create({ data: { key: 'instant-limits', value: { exposureCeilingMicros: 8_000_000 } } });
+    await spend(10);
+    await used('app_use', 'chat', 'app', 11_000_000, at(-0.05));
+    await used('speech', 'chat', 'universe-ai', 100_000, at(-0.05), { quantity: 480 });
+    await prisma.creditLot.create({ data: { slotKey: `gift:budget-test-${tag}`, subjectKey: `person:${people.other.id}`, periodKey: 'gift', fundingAccountId: 'funding-platform', personId: people.other.id, source: 'gift', amountMicros: BigInt(5_000_000), covers: ['computer'], startsAt: now, issuedAt: at(-0.05) } });
+    await prisma.instantRun.create({ data: { runKey: `budget-test-${tag}`, botId: 'brick-1', personId: people.other.id, toolSlug: 'search', toolkit: 'search', argsHash: 'a'.repeat(64), priceVersion: '1', topMicros: BigInt(8_000_000), holdMicros: BigInt(0), state: 'sent', providerUserId: 'x' } });
+    const rows = await sharedLimits(now);
+    expect(rows.map((row) => `${row.item} ${row.percent} ${row.reached}`)).toEqual(['share_computers 25 0', 'share_apps 55 50', 'share_speech 80 75', 'share_gifts 50 50', 'share_instant 100 100']);
+    await look(now);
+    expect(await sayAll(now)).toEqual([
+      'Connected Apps: 50% of the monthly limit used.',
+      'Gifts and extra: 50% of the monthly limit used.',
+      'Instant Apps: monthly limit used up.',
+      'Speech: 75% of the monthly limit used.',
+    ]);
+    const bodies = (await openNotices(people.boss.id)).map((notice) => notice.body).sort();
+    expect(bodies).toEqual([
+      '$11.00 of $20.00 used this month. Tap to change the limit.',
+      '$5.00 of $10.00 given this month. Tap to change the limit.',
+      '$8.00 of $8.00 used this month. New Instant App runs stop until you raise it, or until 1 April. Tap to change the limit.',
+      '8 of 10 minutes used this month. Tap to change the limit.',
+    ]);
+  });
+
+  it('counts gifts and extra as used up once someone due credit could not be given it', async () => {
+    await meter({ rolloutBudgetMicros: 10_000_000 });
+    const rollout = { issuedMicros: 9_000_000, notGivenPeople: 0, perPersonMicros: 2_000_000, accountBudgetMicros: null };
+    const spy = jest.mocked(rolloutThisMonth);
+    const real = spy.getMockImplementation()!;
+    spy.mockImplementation(async () => rollout);
+    const gifts = async () => (await sharedLimits(now)).find((row) => row.item === 'share_gifts');
+    try {
+      expect(await gifts()).toMatchObject({ percent: 90, reached: 75 });
+      // $1 is left and one more person is given $2, and someone has already gone without
+      rollout.notGivenPeople = 1;
+      expect(await gifts()).toMatchObject({ percent: 100, reached: 100 });
+      // A raised budget funds the next person again
+      rollout.accountBudgetMicros = 20_000_000 as never;
+      expect(await gifts()).toMatchObject({ percent: 45, reached: 0 });
+    } finally {
+      spy.mockImplementation(real);
     }
   });
 

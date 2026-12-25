@@ -169,6 +169,20 @@ export function atMostWords(days: number, lang: Lang = 'en'): string {
   return lang === 'ar' ? `${daysWords(days, lang)} على الأكثر` : `at most ${daysWords(days, lang)}`;
 }
 
+/**
+ * The shares of a shared monthly limit that are told, as the Limits page says: "You're told at 50%, 75% and 100%." Each is told once a
+ * month, beside the days-left warnings above. A warning never stops anything.
+ */
+export const SHARE_STEPS = [50, 75, 100] as const;
+export type ShareStep = (typeof SHARE_STEPS)[number];
+export type ShareItem = 'share_computers' | 'share_apps' | 'share_speech' | 'share_gifts' | 'share_instant';
+
+/** The highest step reached, or 0 below the first one. `out` says there is no room for one more use, whatever the sum says. */
+export function shareReached(used: number, ceiling: number, out: boolean): ShareStep | 0 {
+  if (out) return 100;
+  return [...SHARE_STEPS].reverse().find((step) => used * 100 >= ceiling * step) ?? 0;
+}
+
 /** Everything the page, the home notice and the chat message say a warning with. */
 export interface WarningFacts {
   item: ItemId;
@@ -191,11 +205,18 @@ export interface WarningFacts {
   atMost?: boolean;
   /** Which one, when there is more than one row of the same job. */
   nth?: number;
+  /** Set on a share-of-limit warning: the step reached, and the sum behind it in the limit's own measure. */
+  share?: ShareStep;
+  used?: number;
+  ceiling?: number;
+  measure?: 'usd' | 'seconds';
+  /** Steps up to this one are not said: they had been passed already when the limit was raised. */
+  quiet?: number;
 }
 
 /** Another paid account that is switched on: one row each, told apart by a mark of the provider. */
 export type OtherJob = 'chat_ai_other' | 'speaking_other' | 'listening_other' | 'voice_other';
-export type Job = 'speaking' | 'listening' | 'voice' | 'chat_ai' | 'machines' | 'apps_service' | 'files_service' | 'limit_computers' | 'limit_apps' | 'limit_speech' | OtherJob;
+export type Job = 'speaking' | 'listening' | 'voice' | 'chat_ai' | 'machines' | 'apps_service' | 'files_service' | 'limit_computers' | 'limit_apps' | 'limit_speech' | ShareItem | OtherJob;
 export type ItemId = Exclude<Job, OtherJob> | `${OtherJob}:${string}`;
 
 /** Names are the jobs, never the companies behind them. */
@@ -214,6 +235,11 @@ export const ITEM_NAMES: Record<Job, [string, string]> = {
   limit_computers: ['Computers', 'أجهزة الكمبيوتر'],
   limit_apps: ['Connected Apps', 'التطبيقات المتصلة'],
   limit_speech: ['Speech', 'الكلام'],
+  share_computers: ['Computers', 'أجهزة الكمبيوتر'],
+  share_apps: ['Connected Apps', 'التطبيقات المتصلة'],
+  share_speech: ['Speech', 'الكلام'],
+  share_gifts: ['Gifts and extra', 'الهدايا والإضافي'],
+  share_instant: ['Instant Apps', 'التطبيقات الفورية'],
 };
 
 /** The row's job in words; a second row of the same job is numbered. */
@@ -224,14 +250,45 @@ export function itemName(item: ItemId, nth: number | undefined, lang: Lang = 'en
 
 export function warningTitle(facts: WarningFacts, lang: Lang = 'en'): string {
   const name = itemName(facts.item, facts.nth, lang);
+  if (facts.share) {
+    const computers = facts.item === 'share_computers';
+    const what = lang === 'ar' ? (computers ? 'ميزانية الشهر' : 'الحد الشهري') : computers ? 'monthly budget' : 'monthly limit';
+    if (facts.share === 100) return lang === 'ar' ? `${name}: اكتمل استخدام ${what}` : `${name}: ${what} used up`;
+    return lang === 'ar' ? `${name}: استُخدم ${facts.share}% من ${what}` : `${name}: ${facts.share}% of the ${what} used`;
+  }
   if (facts.blocked) return lang === 'ar' ? `${name}: متوقفة` : `${name}: stopped`;
   if (facts.out || facts.days === null) return lang === 'ar' ? `${name}: نفد الرصيد` : `${name}: used up`;
   return `${name}: ${facts.atMost ? atMostWords(facts.days, lang) : daysWords(facts.days, lang)}`;
 }
 
+/** What stops when each shared limit is used up. */
+const AT_LIMIT: Record<ShareItem, [string, string]> = {
+  share_computers: ['New computer work waits', 'لا يبدأ عمل جديد على أجهزة الكمبيوتر'],
+  share_apps: ['Steps in connected Apps wait', 'تتوقف خطوات التطبيقات المتصلة'],
+  share_speech: ['Speech on Universe AI stops', 'يتوقف الكلام على ذكاء Universe'],
+  share_gifts: ['No more credit is given out', 'لا يُمنح رصيد جديد'],
+  share_instant: ['New Instant App runs stop', 'تتوقف التشغيلات الجديدة للتطبيقات الفورية'],
+};
+
+/** "$50.00 of $100.00 used this month.", or the same in minutes of speech; at 100% also what waits, and until when. */
+function shareBody(facts: WarningFacts, lang: Lang, timeZone?: string): string {
+  const ar = lang === 'ar';
+  const seconds = facts.measure === 'seconds';
+  const amount = (value: number) => (seconds ? Math.floor(value / 60).toLocaleString('en') : usd(value));
+  const used = amount(facts.used ?? 0);
+  const ceiling = seconds ? `${amount(facts.ceiling ?? 0)} ${ar ? 'دقيقة' : 'minutes'}` : amount(facts.ceiling ?? 0);
+  const given = facts.item === 'share_gifts';
+  const sum = ar ? `${given ? 'مُنح' : 'استُخدم'} ${used} من ${ceiling} هذا الشهر.` : `${used} of ${ceiling} ${given ? 'given' : 'used'} this month.`;
+  if (facts.share !== 100) return sum;
+  const what = AT_LIMIT[facts.item as ShareItem][ar ? 1 : 0];
+  const until = facts.resetsAt ? dayWords(new Date(facts.resetsAt), lang, timeZone) : null;
+  return ar ? `${sum} ${what} حتى ترفع الحد${until ? ` أو حتى ${until}` : ''}.` : `${sum} ${what} until you raise it${until ? `, or until ${until}` : ''}.`;
+}
+
 export function warningBody(facts: WarningFacts, lang: Lang = 'en', timeZone?: string): string {
   const day = (iso: string) => dayWords(new Date(iso), lang, timeZone);
   const ar = lang === 'ar';
+  if (facts.share) return shareBody(facts, lang, timeZone);
   if (facts.fix === 'limit') {
     const what = facts.item === 'limit_computers' ? (ar ? 'ميزانية الشهر' : 'monthly budget') : ar ? 'الحد الشهري' : 'monthly limit';
     if (facts.out) {
@@ -255,11 +312,13 @@ export function warningBody(facts: WarningFacts, lang: Lang = 'en', timeZone?: s
 }
 
 /** The warning as the person's own Brick says it in their chat: both languages, and where to act. */
-export function warningMessage(facts: WarningFacts, budgetUrl: string | null): string {
+export function warningMessage(facts: WarningFacts, pageUrl: string | null): string {
   const part = (lang: Lang) => {
     const title = warningTitle(facts, lang);
     const estimate = !facts.out && facts.days !== null ? (lang === 'ar' ? ' هذا تقدير من استخدام الأيام الأخيرة.' : ' This is an estimate from the last days of use.') : '';
     return `**${title}.**\n${warningBody(facts, lang, 'UTC')}${estimate}`;
   };
-  return [part('en'), part('ar'), ...(budgetUrl ? [`[Open Budget · افتح الميزانية](${budgetUrl})`] : [])].join('\n\n');
+  // A share of a limit is acted on at the limit itself
+  const open = facts.share ? 'Open Limits · افتح الحدود' : 'Open Budget · افتح الميزانية';
+  return [part('en'), part('ar'), ...(pageUrl ? [`[${open}](${pageUrl})`] : [])].join('\n\n');
 }

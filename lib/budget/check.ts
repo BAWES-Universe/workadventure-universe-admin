@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { monthOf } from '@/lib/meter-values';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { factsOf, readBudgetState, type BudgetState } from './state';
+import { factsOf, readBudgetState, type BudgetState, type ShareRow } from './state';
 import { levelOf, readWarnSettings, recovered, toppedUp, warningBody, warningTitle, type WarnSettings, type WarningFacts } from './values';
 
 /**
@@ -17,6 +17,8 @@ const CHECK_SETTING = 'budget-check';
 /** The computer sweep runs every minute; the warnings are looked at this often. */
 export const CHECK_EVERY_MS = 15 * 60 * 1000;
 export const BUDGET_PATH = '/admin/ai-providers/costs';
+/** Where a shared limit is changed. */
+export const LIMITS_PATH = '/admin/ai-providers';
 const NOTICE_KIND = 'budget';
 
 export async function getWarnSettings(): Promise<WarnSettings> {
@@ -49,7 +51,28 @@ export async function superAdmins(): Promise<{ id: string; email: string | null;
   return users.filter((user) => isSuperAdmin(user.email));
 }
 
-const noticeKey = (warningId: string, level: 'soon' | 'urgent') => `budget:${warningId}:${level}`;
+/** A step of a warning: 'soon' or 'urgent' by days left, or the share of a limit reached. */
+export type Step = 'soon' | 'urgent' | '50' | '75' | '100';
+const noticeKey = (warningId: string, level: Step) => `budget:${warningId}:${level}`;
+
+/**
+ * Which open warnings are said, and at which step. A share passed before the limit was raised stays quiet. When a limit is used up, the
+ * 100% warning is the one that says so: the days-left warning for the same limit does not say it a second time.
+ */
+export function toTell<T extends { id: string; item: string; urgentAt: Date | null; facts: unknown }>(open: T[]): { tell: { warning: T; level: Step }[]; instead: T[] } {
+  const facts = (warning: T) => warning.facts as unknown as WarningFacts;
+  const usedUp = new Set(open.filter((warning) => facts(warning).share === 100 && (facts(warning).quiet ?? 0) < 100).map((warning) => warning.item));
+  const tell: { warning: T; level: Step }[] = [];
+  const instead: T[] = [];
+  for (const warning of open) {
+    const { share, quiet, out } = facts(warning);
+    if (share) {
+      if (share > (quiet ?? 0)) tell.push({ warning, level: String(share) as Step });
+    } else if (out && usedUp.has(warning.item.replace(/^limit_/, 'share_'))) instead.push(warning);
+    else tell.push({ warning, level: warning.urgentAt ? 'urgent' : 'soon' });
+  }
+  return { tell, instead };
+}
 
 function noticeWords(facts: WarningFacts) {
   return { title: warningTitle(facts), body: `${warningBody(facts, 'en', 'UTC')} ${facts.fix === 'topup' ? 'Tap to top up.' : 'Tap to change the limit.'}` };
@@ -66,6 +89,46 @@ function periodOver(warning: { item: string; openedAt: Date; facts: unknown }, r
   if (warning.item.startsWith('limit_')) return warning.openedAt < monthOf(now).start;
   const before = (warning.facts as unknown as WarningFacts).renewsAt;
   return !!before && new Date(before) <= now && !!row.renewsAt && row.renewsAt !== before;
+}
+
+/**
+ * The 50%, 75% and 100% warnings: one open per shared limit for the month, saying the highest step reached. A limit that is raised starts
+ * again: what is already passed under the new number is kept quiet, and the next step up is said. Use that only dips never says a step twice.
+ */
+export async function settleShares(shares: ShareRow[], now: Date): Promise<void> {
+  const open = await prisma.budgetWarning.findMany({ where: { closedAt: null, item: { startsWith: 'share_' } } });
+  const month = monthOf(now);
+  const create = async (row: ShareRow, share: 50 | 75 | 100, quiet: number) => {
+    const facts: WarningFacts = { item: row.item, fix: 'limit', days: null, out: share === 100, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: null, resetsAt: month.end.toISOString(), share, quiet, used: row.used, ceiling: row.ceiling, measure: row.measure };
+    try {
+      await prisma.budgetWarning.create({ data: { item: row.item, openedAt: now, facts: facts as unknown as Prisma.InputJsonValue } });
+    } catch (error) {
+      // Someone else opened it first
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) throw error;
+    }
+  };
+  for (const warning of open) {
+    // Last month's, or a limit that was emptied or set to 0: nothing left to say
+    if (warning.openedAt < month.start || !shares.some((row) => row.item === warning.item)) await close(warning.id, now);
+  }
+  for (const row of shares) {
+    const current = open.find((warning) => warning.item === row.item && warning.openedAt >= month.start);
+    if (!current) {
+      if (row.reached) await create(row, row.reached, 0);
+      continue;
+    }
+    const before = current.facts as unknown as WarningFacts;
+    const share = before.share ?? 50;
+    if (row.ceiling > (before.ceiling ?? 0) && row.reached < share) {
+      await close(current.id, now);
+      if (row.reached) await create(row, row.reached, row.reached);
+      continue;
+    }
+    // Use that dipped under the step already said leaves its words as they were said
+    if (row.reached < share) continue;
+    const facts: WarningFacts = { ...before, share: row.reached as 50 | 75 | 100, out: row.reached === 100, used: row.used, ceiling: row.ceiling };
+    await prisma.budgetWarning.update({ where: { id: current.id }, data: { facts: facts as unknown as Prisma.InputJsonValue } });
+  }
 }
 
 /** Opens, raises and closes warnings to match the figures. */
@@ -104,17 +167,20 @@ export async function settleWarnings(state: BudgetState, settings: WarnSettings,
     }
   }
   // Something no longer in use has nothing left to warn about
-  for (const warning of open) if (!rows.some((row) => row.item === warning.item)) await close(warning.id, now);
+  // The share-of-limit ones have their own life (`settleShares`)
+  for (const warning of open) if (!warning.item.startsWith('share_') && !rows.some((row) => row.item === warning.item)) await close(warning.id, now);
 }
 
-/** Puts each open warning on every super admin's Orbit home: once when it opens, once more when it turns urgent. */
+/** Puts each open warning on every super admin's Orbit home: once when it opens, once more at each step up. */
 export async function tellOnHome(): Promise<void> {
   const [open, admins] = await Promise.all([prisma.budgetWarning.findMany({ where: { closedAt: null } }), superAdmins()]);
   // Someone who is no longer a super admin stops seeing the figures
   await prisma.userNotice.updateMany({ where: { kind: NOTICE_KIND, dismissedAt: null, userId: { notIn: admins.map((admin) => admin.id) } }, data: { dismissedAt: new Date() } });
-  for (const warning of open) {
-    const level = warning.urgentAt ? 'urgent' : 'soon';
+  const { tell, instead } = toTell(open);
+  for (const warning of instead) await prisma.userNotice.updateMany({ where: { kind: NOTICE_KIND, dedupeKey: { startsWith: `budget:${warning.id}:` }, dismissedAt: null }, data: { dismissedAt: new Date() } });
+  for (const { warning, level } of tell) {
     const words = noticeWords(warning.facts as unknown as WarningFacts);
+    const href = level === 'soon' || level === 'urgent' ? BUDGET_PATH : LIMITS_PATH;
     for (const admin of admins) {
       const dedupeKey = noticeKey(warning.id, level);
       // Looked up first: this runs every quarter of an hour, and adding one that is there already would log a database error each time
@@ -124,8 +190,10 @@ export async function tellOnHome(): Promise<void> {
         if (!there.dismissedAt) await prisma.userNotice.updateMany({ where: { userId: admin.id, dedupeKey, dismissedAt: null }, data: words });
         continue;
       }
-      const fresh = await addNotice({ userId: admin.id, kind: NOTICE_KIND, dedupeKey, href: BUDGET_PATH, ...words });
-      if (fresh && level === 'urgent') await clearNotices(admin.id, NOTICE_KIND, noticeKey(warning.id, 'soon'));
+      const fresh = await addNotice({ userId: admin.id, kind: NOTICE_KIND, dedupeKey, href, ...words });
+      // The step before gives way to this one
+      const earlier: Step[] = level === 'urgent' ? ['soon'] : level === '75' ? ['50'] : level === '100' ? ['50', '75'] : [];
+      if (fresh) for (const step of earlier) await clearNotices(admin.id, NOTICE_KIND, noticeKey(warning.id, step));
     }
   }
 }
@@ -136,6 +204,7 @@ export async function checkBudget(options: { now?: Date; force?: boolean; read?:
   if (!options.force && !(await claimCheck(now))) return false;
   const state = await (options.read ?? readBudgetState)({ now });
   await settleWarnings(state, await getWarnSettings(), now);
+  await settleShares(state.shares, now);
   await tellOnHome();
   return true;
 }
