@@ -74,16 +74,16 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // Read again: the move may have changed the id the picked row is kept under
     const still = await prisma.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
     const pickedAs = still?.userUuid ?? person.userUuid;
-    // Whose the picked row is, taken from that row alone and never changed once known. A save by whoever has the address
-    // since can put their own name on the row, and they were not picked. So the person is their account where the row says
-    // it, and else the row itself: with neither there is nobody to forget, and nothing is written
-    const pickedUserId = person.userId ?? movedAs ?? still?.userId ?? null;
+    // Whose the picked row is, as it was when picked (or as the move above made it), and never changed after. A save by
+    // whoever signs in with the address since can put their name on the row, and they were not picked: a row that names no
+    // account is forgotten as that row, with what names nobody, and never as an account
+    const pickedUserId = person.userId ?? movedAs ?? null;
     const who = storedPlayerId(currentIdOf(pickedAs));
     const history = earlierIdOf(who);
-    // Who the person is: their account and every name it goes by. A row that names no account may get one while this waits
+    // Who the person is: their account, where the picked row named one, and every name it goes by
     const identify = async (tx: Prisma.TransactionClient) => {
       const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
-      const ownerId = pickedUserId ?? now?.userId ?? null;
+      const ownerId = pickedUserId;
       const gone = !now && !ownerId;
       const account = ownerId ? await tx.user.findUnique({ where: { id: ownerId }, select: { email: true, uuid: true } }) : null;
       // Their address too, where the release before #505 may know them by it: what it wrote under it since the move above
@@ -109,8 +109,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // Two accounts that had one address share these ids, and picking one person is never a Forget of the other
       const family = theirs.length > 0 ? await tx.botsMemory.findMany({ where: { botId: id, OR: theirs }, select: { id: true, userUuid: true, userId: true } }) : [];
       // A Forget removed it, or a move put what it held into an account's row: whoever manages picks again from what is there.
-      // Where the move put it into another row that names nobody, that one is still theirs
-      if (gone && family.every((row) => row.userId)) return 'gone' as const;
+      // Where the move put it into another row that names nobody, that one is still theirs. Either way the files of the
+      // picked entry go below: a person's own Forget removes their row and leaves its files
+      const removed = gone && family.every((row) => row.userId);
       // A row set aside is not what the bot server holds under the saved id: where the account with the address has no row
       // under it yet, the id is still theirs
       // The picked row itself goes whoever a save has put on it since, so its id is told to the bot server like any other
@@ -142,6 +143,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // people still named on it
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
       }
+      if (removed) return 'gone' as const;
       // One person, even where the row picked was folded into their other one a moment ago
       return picked.count || Math.min(others.count, 1);
     }, { timeout: 70_000, maxWait: 10_000 });
