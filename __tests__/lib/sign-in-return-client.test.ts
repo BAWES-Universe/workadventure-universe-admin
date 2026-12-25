@@ -196,6 +196,7 @@ describe('finishing a sign-in through an open page', () => {
     answerSignInReturns(send, () => true);
     await turns(window_);
     expect(send).toHaveBeenCalledTimes(1);
+    expect(window_.line.textContent).toBe('Finishing your sign-in…');
     expect(window_.location.replace).toHaveBeenCalledWith('/oauth-popup-callback.html?oauth=success');
   });
 
