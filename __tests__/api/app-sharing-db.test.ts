@@ -366,8 +366,8 @@ run('lending an app to a universe and a universe’s own apps, in a real databas
         const lentRefused = await letGuide(sara, other.id, crowded.id);
         expect(handRefused.status).toBe(422);
         expect(lentRefused.status).toBe(422);
-        expect((await json(handRefused)).error).toBe('Maximum of 2 apps per Brick reached');
-        expect((await json(lentRefused)).error).toBe('Maximum of 2 apps per Brick reached');
+        expect((await json(handRefused)).error).toBe('Maximum of 2 apps per bot reached');
+        expect((await json(lentRefused)).error).toBe('Maximum of 2 apps per bot reached');
         expect(await prisma.botMcpServer.count({ where: { botId: crowded.id } })).toBe(2);
         // Raised again, the same two now fit
         await saveServerLimits({ bricks: { appsPerBot: 3 } }, sara);

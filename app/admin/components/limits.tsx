@@ -602,6 +602,32 @@ export function brickLimits(values: BrickLimits): Limit[] {
       ],
     },
     {
+      id: 'accountUndoDays',
+      label: 'Days a person can keep an account they asked to delete',
+      hint: 'Their Bricks and Apps are off meanwhile. Then everything is erased for good.',
+      unit: 'days',
+      value: values.accountUndoDays,
+      recommended: recommended.accountUndoDays,
+      note: 'A change counts for accounts deleted from now on.',
+      options: [
+        { value: 15, label: '15 days', meaning: 'then erased' },
+        { value: 30, label: '30 days', meaning: 'then erased' },
+      ],
+    },
+    {
+      id: 'accountFileDays',
+      label: 'Days a person’s data file can be downloaded',
+      hint: 'The file with everything about them. It is removed after this.',
+      unit: 'days',
+      value: values.accountFileDays,
+      recommended: recommended.accountFileDays,
+      note: 'A change counts for files made from now on.',
+      options: [
+        { value: 7, label: '7 days', meaning: 'then removed' },
+        { value: 14, label: '14 days', meaning: 'then removed' },
+      ],
+    },
+    {
       id: 'offerAfter',
       label: 'Times a job comes back before Brick suggests a Brick for it',
       hint: 'Brick answers first. When the same kind of job has come back this often, it suggests a Brick just for it, once per topic.',

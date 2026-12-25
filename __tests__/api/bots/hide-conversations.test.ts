@@ -80,13 +80,11 @@ beforeEach(() => {
   db.$transaction.mockReset().mockImplementation(async (steps: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)) =>
     typeof steps === 'function' ? steps(prisma) : Promise.all(steps),
   );
-  // The bot's row is there for a save to hold (botStands)
-  (db.$queryRaw as unknown as jest.Mock).mockReset().mockResolvedValue([{}]);
+  // The bot's row is there for a save to hold (botStands); a save also asks the database what time it is
+  (db.$queryRaw as unknown as jest.Mock).mockReset().mockImplementation(async (sql: TemplateStringsArray) => (String(sql).includes('clock_timestamp') ? [{ now: new Date() }] : [{}]));
   session.mockReset().mockResolvedValue({ id: 'u-sara', email: 'sara@example.com', isSuperAdmin: false });
   manages.mockReset().mockResolvedValue(true);
   botIs(null);
-  // No rows left under an email (#505) in these tests; a save also asks the database what time it is
-  (prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mockReset().mockImplementation(async (sql: TemplateStringsArray) => (String(sql).includes('clock_timestamp') ? [{ now: new Date() }] : []));
   // No Brick in these tests was purged
   db.brickPurge.count.mockResolvedValue(0);
   db.botsConversation.findMany.mockResolvedValue([TRANSCRIPT]);
@@ -421,12 +419,13 @@ describe('Forget', () => {
     botIs(true);
     db.botsMemory.findFirst.mockResolvedValue({ id: 5, userUuid: 'bob@example.com', userId: 'user-bob' });
     db.botsMemory.deleteMany.mockResolvedValue({ count: 1 });
+    db.botsMemory.updateMany.mockResolvedValue({ count: 1 });
     const response = await call(forget, 'POST', { body: { memoryId: 5 } });
     expect(await response.json()).toEqual({ forgotten: 1, everyone: false });
     expect(db.botsMemory.findFirst).toHaveBeenCalledWith({ where: { id: 5, botId: 'bot-1' }, select: { id: true, userUuid: true, userId: true } });
     // Their files with this bot, by the id the bot server named them by and by their account (game #1508)
     expect(db.botFile.deleteMany).toHaveBeenCalledWith({
-      where: { AND: [{ botId: 'bot-1', OR: [{ personRef: 'bob@example.com' }, { ownerId: 'user-bob' }] }, { OR: [{ ownerId: null }, { ownerId: 'user-bob' }] }] },
+      where: { AND: [{ AND: [{ botId: 'bot-1', OR: [{ personRef: 'bob@example.com' }, { ownerId: 'user-bob' }] }, { OR: [{ ownerId: null }, { ownerId: 'user-bob' }] }] }, expect.anything()] },
     });
     expect(db.botMemoryForget.create).toHaveBeenCalledWith({ data: { botId: 'bot-1', userUuid: 'bob@example.com' } });
     // Their memory is emptied with the mark, before the files; the emptied row goes last, so Forget can be pressed again
@@ -435,8 +434,9 @@ describe('Forget', () => {
       data: { memories: expect.anything(), userName: null, emotions: expect.anything(), lastEmotionUpdate: null },
     });
     expect(db.botsMemory.updateMany.mock.invocationCallOrder[0]).toBeLessThan(db.botFile.deleteMany.mock.invocationCallOrder[0]);
-    expect(db.botFile.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(db.botsMemory.deleteMany.mock.invocationCallOrder[0]);
-    expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { id: 5 } });
+    // The picked row is the last to be deleted, after the files, and only while nothing was written to it since
+    expect(db.botsMemory.deleteMany).toHaveBeenLastCalledWith({ where: { id: 5, memories: { equals: expect.anything() }, emotions: { equals: expect.anything() } } });
+    expect(Math.max(...db.botFile.deleteMany.mock.invocationCallOrder)).toBeLessThan(Math.max(...db.botsMemory.deleteMany.mock.invocationCallOrder));
     // And that they were there when someone else's file was put in a chat (game #1993), for this bot's files alone
     // (the first raw call is the per-person lock a Forget takes; this is the seen-by one)
     const raw = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw.mock.calls as [string[], ...unknown[]][];
@@ -450,6 +450,7 @@ describe('Forget', () => {
     botIs(true);
     db.botsMemory.findFirst.mockResolvedValue({ id: 5, userUuid: 'bob@example.com' });
     db.botsMemory.deleteMany.mockResolvedValue({ count: 0 });
+    db.botsMemory.updateMany.mockResolvedValue({ count: 0 });
     const response = await call(forget, 'POST', { body: { memoryId: 5 } });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ forgotten: 0, everyone: false });
@@ -684,7 +685,7 @@ describe('deleting a bot, room, world or universe', () => {
     expect(db.botMemoryItemForget.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMetric.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsTestResult.deleteMany).toHaveBeenCalledWith(where);
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(10);
+    expect(db.$transaction.mock.calls[0][0]).toHaveLength(11);
   });
 
   it('takes nothing if the delete cannot happen', async () => {

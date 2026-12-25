@@ -195,7 +195,7 @@ run('more Bricks, deleting one and Undo, in a real database', () => {
     expect(await listBricks(maya.id)).toEqual([]);
     expect((await listDeletedBricks(maya.id, NOW)).map((card) => card.id)).toEqual([brick.id]);
     expect(await checkBotAccess({ botId: brick.id, action: 'dm', person: { signedIn: true, identifier: maya.email } })).toMatchObject({ allowed: false });
-    expect(await credentialsForBot(brick.id)).toEqual({ status: 404, error: 'Brick not found' });
+    expect(await credentialsForBot(brick.id)).toEqual({ status: 404, error: 'Bot not found' });
 
     expect(await prisma.botActionGrant.findUnique({ where: { id: live.id } })).toMatchObject({ revokedAt: NOW, revokedReason: ENDED_BY_DELETE });
     expect(await prisma.botActionGrant.findUnique({ where: { id: withdrawn.id } })).toMatchObject({ revokedAt: later(-1), revokedReason: 'owner' });

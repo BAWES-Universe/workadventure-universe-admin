@@ -99,6 +99,12 @@ model User {
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
 
+  /// Sessions made before this moment no longer count (a deletion was asked for).
+  sessionsEndedAt DateTime? @map("sessions_ended_at")
+  accountDeletion AccountDeletion?
+  accountFile AccountFile?
+  accountConfirmations AccountConfirmation[]
+
   @@map("users")
 }
 
@@ -752,6 +758,10 @@ model Ban {
   @@index([userId])
   @@index([ipAddress])
   @@index([worldId])
+  /// A one-way code of the sign-in, set when the banned account is erased: the ban returns with the same sign-in.
+  signInCode String? @map("sign_in_code")
+  @@index([signInCode])
+
   @@map("bans")
 }
 
@@ -5454,4 +5464,90 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+/// A sign-in asked again before a person's file or deletion (Orbit #508, #509). Kept for minutes.
+model AccountConfirmation {
+  id           String    @id @default(uuid())
+  userId       String    @map("user_id")
+  purpose      String    @db.VarChar(10)
+  /// Hash of the Orbit session that asked.
+  session      String    @db.VarChar(64)
+  state        String    @unique @db.VarChar(64)
+  nonce        String    @db.VarChar(64)
+  codeVerifier String    @map("code_verifier") @db.VarChar(128)
+  startedAt    DateTime  @default(now()) @map("started_at")
+  confirmedAt  DateTime? @map("confirmed_at")
+  /// Hash of the one-time proof handed to the window that signed in.
+  proofHash    String?   @map("proof_hash") @db.VarChar(64)
+  usedAt       DateTime? @map("used_at")
+  expiresAt    DateTime  @map("expires_at")
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("account_confirmations")
+}
+
+/// A person asked for their account to be deleted. It waits until `dueAt`; "Keep my account" removes the row.
+model AccountDeletion {
+  userId       String    @id @map("user_id")
+  /// What happens to the messages they sent: "keep" (without their name) or "erase".
+  messages     String    @db.VarChar(5)
+  requestedAt  DateTime  @default(now()) @map("requested_at")
+  dueAt        DateTime  @map("due_at")
+  /// "waiting", then "erasing" once the days are over (no way back from there).
+  status       String    @default("waiting") @db.VarChar(8)
+  /// What was switched off at the request, switched back on by "Keep my account".
+  paused       Json
+  attempts     Int       @default(0)
+  nextTryAt    DateTime? @map("next_try_at")
+  /// Why the last try did not finish, in our own words.
+  lastError    String?   @map("last_error") @db.VarChar(200)
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, dueAt])
+  @@map("account_deletions")
+}
+
+/// The file with everything about a person, kept for some days and then removed.
+model AccountFile {
+  userId      String    @id @map("user_id")
+  /// "making", "ready" or "failed".
+  status      String    @db.VarChar(7)
+  storageKey  String?   @map("storage_key") @db.VarChar(255)
+  bytes       BigInt?
+  requestedAt DateTime  @default(now()) @map("requested_at")
+  madeAt      DateTime? @map("made_at")
+  expiresAt   DateTime? @map("expires_at")
+  attempts    Int       @default(0)
+  nextTryAt   DateTime? @map("next_try_at")
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("account_files")
+}
+
+/// Accounts already erased, as one-way codes (no names, no emails), so a restored backup can erase them again.
+model ErasedAccount {
+  code     String   @id @db.VarChar(64)
+  messages String   @db.VarChar(5)
+  erasedAt DateTime @default(now()) @map("erased_at")
+
+  @@map("erased_accounts")
+}
+
+/// Something outside Orbit still to delete for an erased account. Tried until it works.
+model AccountCleanup {
+  id        String    @id @default(uuid())
+  code      String    @db.VarChar(64)
+  kind      String    @db.VarChar(20)
+  payload   Json
+  attempts  Int       @default(0)
+  nextTryAt DateTime  @default(now()) @map("next_try_at")
+  lastError String?   @map("last_error") @db.VarChar(200)
+  createdAt DateTime  @default(now()) @map("created_at")
+  doneAt    DateTime? @map("done_at")
+
+  @@index([doneAt, nextTryAt])
+  @@map("account_cleanups")
 }

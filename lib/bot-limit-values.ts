@@ -66,6 +66,10 @@ export interface FairUsage {
 export interface BrickLimits {
   /** Days a deleted Brick waits before it is gone for good; Undo gives it back until then. */
   undoDays: number;
+  /** Days a person who asked for their account to be deleted can still keep it (Orbit #509). 15 as Discord gives: https://support.discord.com/hc/articles/212500837 */
+  accountUndoDays: number;
+  /** Days the file with everything about a person can be downloaded (Orbit #508). 7 as Google gives: https://support.google.com/accounts/answer/3024190 */
+  accountFileDays: number;
   /** Times the same kind of job has to come back before a Brick suggests a Brick for it. */
   offerAfter: number;
   /** Replies one guest gets from the Brick for guests in each window. Its own allowance, apart from a guest's replies from a host's bots. */
@@ -167,7 +171,7 @@ export const REPLY_LIMITS_RECOMMENDED: ReplyLimits = { reply: 32000, steps: 30, 
 export const ARTIFACT_LIMITS_RECOMMENDED: ArtifactLimits = { size: 2, versions: 0, save: 30, media: 50, mediaFiles: 50 };
 export const FILE_LIMITS_RECOMMENDED: FileLimits = { text: 2_000_000, findable: 0, guestDays: 1 };
 export const FAIR_USAGE_RECOMMENDED: FairUsage = { signedIn: 30, guest: 10, guestPool: 200 };
-export const BRICK_LIMITS_RECOMMENDED: BrickLimits = { undoDays: 7, offerAfter: 3, guestReplies: 10, universePool: 200, visitEndsMinutes: 10, metExpiresDays: 30, itemsPerPerson: 20, shortestRepeat: 30, runsPerDay: 24, longestRun: 10, computerWait: 60, scheduledCardWait: 1_440, snooze: 60, failuresBeforeTelling: 3, goalsShare: 30, appsPerBot: 5, keyFormMinutes: 30, keyTries: 5, keyCallSeconds: 20, keyAnswerKb: 256, keyCallsPlatform: 20_000, checkoutsPerVisitor: 10, checkoutsPerPage: 100, checkoutsPerOwner: 300, checkoutOpenHours: 24, latePaymentHours: 72, paymentCheckSeconds: 5, paymentLooksPerOwner: 2_000, sharedUsesEveryone: 20, sharedUsesPerPerson: 3, sharedTriesPerHour: 60, sharedRetries: 2, sharedJobsAtOnce: 3, sharedJobMinutes: 10, templateList: 10, computerFiles: 5, computerFileMb: 25, coldStorageDays: 14, pausedSignInsHours: 24, computerSteps: 200, newPerHour: 30 };
+export const BRICK_LIMITS_RECOMMENDED: BrickLimits = { undoDays: 7, accountUndoDays: 15, accountFileDays: 7, offerAfter: 3, guestReplies: 10, universePool: 200, visitEndsMinutes: 10, metExpiresDays: 30, itemsPerPerson: 20, shortestRepeat: 30, runsPerDay: 24, longestRun: 10, computerWait: 60, scheduledCardWait: 1_440, snooze: 60, failuresBeforeTelling: 3, goalsShare: 30, appsPerBot: 5, keyFormMinutes: 30, keyTries: 5, keyCallSeconds: 20, keyAnswerKb: 256, keyCallsPlatform: 20_000, checkoutsPerVisitor: 10, checkoutsPerPage: 100, checkoutsPerOwner: 300, checkoutOpenHours: 24, latePaymentHours: 72, paymentCheckSeconds: 5, paymentLooksPerOwner: 2_000, sharedUsesEveryone: 20, sharedUsesPerPerson: 3, sharedTriesPerHour: 60, sharedRetries: 2, sharedJobsAtOnce: 3, sharedJobMinutes: 10, templateList: 10, computerFiles: 5, computerFileMb: 25, coldStorageDays: 14, pausedSignInsHours: 24, computerSteps: 200, newPerHour: 30 };
 /** The fair usage window. Shown on the rows ("every 5 hours"), not a row of its own. */
 export const FAIR_USAGE_WINDOW_HOURS = 5;
 
@@ -226,6 +230,8 @@ const FAIR_USAGE_RANGES: Record<keyof FairUsage, Range> = {
 
 const BRICK_RANGES: Record<keyof BrickLimits, Range> = {
   undoDays: { min: 1, max: 365, whole: true },
+  accountUndoDays: { min: 1, max: 365, whole: true },
+  accountFileDays: { min: 1, max: 365, whole: true },
   // Never 1: a job that came once has not come back
   offerAfter: { min: 2, max: 100, whole: true },
   guestReplies: { min: 1, max: 1_000_000, whole: true },

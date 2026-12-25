@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getViewer, isPrivileged, unauthorizedResponse, forbiddenResponse } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
+import { isSetAsideId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -70,7 +71,8 @@ export async function DELETE(request: NextRequest) {
         const standing = new Set((await tx.bot.findMany({ where: deleteAll ? {} : { id: { in: botIds } }, select: { id: true } })).map((bot) => bot.id));
         const forgets = deleteAll
           ? [...standing].map((botId) => ({ botId, userUuid: null }))
-          : gone.filter((row) => standing.has(row.bot_id)).map((row) => ({ botId: row.bot_id, userUuid: row.user_uuid }));
+          // No bot server holds a row kept as history or set apart, so none is handed its id
+          : gone.filter((row) => standing.has(row.bot_id) && !isSetAsideId(row.user_uuid)).map((row) => ({ botId: row.bot_id, userUuid: row.user_uuid }));
         if (forgets.length > 0) await tx.botMemoryForget.createMany({ data: forgets });
         return { deletedCount: gone.length, botsAffected: botIds.length };
       },

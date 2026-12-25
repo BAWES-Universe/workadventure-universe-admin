@@ -73,8 +73,8 @@ async function rowsOf(botId: string): Promise<number[]> {
 
 const NOTHING = [0, 0, 0, 0, 0, 0];
 
-async function file(botId: string, fileId: string, source = 'person', chatKind = 'dm') {
-  await prisma.botFile.create({ data: { botId, number: ++fileNumber, source, kind: 'document', name: 'notes.txt', chatKind, chatRef: `${chatKind}-1`, bucket: 'chat', fileId } });
+async function file(botId: string, fileId: string, source = 'person', chatKind = 'dm', uploadProven = false) {
+  await prisma.botFile.create({ data: { botId, number: ++fileNumber, source, kind: 'document', name: 'notes.txt', chatKind, chatRef: `${chatKind}-1`, bucket: 'chat', fileId, uploadProven } });
 }
 
 const queuedFor = async (botIds: string[]) => (await prisma.botFileRemoval.findMany({ where: { botId: { in: botIds } } })).map((row) => row.fileId);
@@ -174,12 +174,34 @@ run('bot data goes for good (real database)', () => {
     await prisma.user.delete({ where: { id: someone.id } });
   });
 
+  it('takes a file kept as a link too, and keeps one a list names at the end of its link', async () => {
+    const gone = await newBot();
+    const stays = await newBot();
+    const [alone, listed, shared] = [`${randomUUID()}.png`, `${randomUUID()}.png`, `${randomUUID()}.png`];
+    const linked = (botId: string, fileId: string) =>
+      prisma.botFile.create({ data: { botId, number: ++fileNumber, source: 'person', kind: 'image', name: 'a.png', chatKind: 'dm', chatRef: 'dm-1', url: `https://cdn.test/refs/${fileId}?v=1` } });
+    await linked(gone, alone);
+    await linked(gone, listed);
+    await linked(gone, shared);
+    await linked(stays, shared);
+    // Not an uploader's link: nothing to take out
+    await prisma.botFile.create({ data: { botId: gone, number: ++fileNumber, source: 'person', kind: 'document', name: 'b.pdf', chatKind: 'dm', chatRef: 'dm-1', url: 'https://example.test/report.pdf' } });
+    const someone = await prisma.user.create({ data: { uuid: randomUUID() } });
+    await prisma.nearbySharedItem.create({ data: { userId: someone.id, itemKey: listed, kind: 'link', name: 'a.png', link: `https://cdn.test/refs/${listed}`, senderName: 'Ann', sentAt: new Date() } });
+
+    await deleteWithBotData({ id: gone }, () => prisma.bot.deleteMany({ where: { id: gone } }));
+
+    expect((await prisma.botFileRemoval.findMany({ where: { botId: gone }, select: { bucket: true, fileId: true } }))).toEqual([{ bucket: 'link', fileId: alone }]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: gone } });
+    await prisma.user.delete({ where: { id: someone.id } });
+  });
+
   it.each(['the Brick', 'the room bot'])('takes a nearby file a Brick and a room bot share once both are gone, %s going first', async (first) => {
     const roomBot = await newBot();
     const brick = (await createBrick({ ownerId, name: 'Shared' })).id;
     const shared = `both-kinds-${randomUUID()}`;
-    await file(roomBot, shared, 'person', 'nearby');
-    await file(brick, shared, 'person', 'nearby');
+    await file(roomBot, shared, 'person', 'nearby', true);
+    await file(brick, shared, 'person', 'nearby', true);
     const handedOut = async () => (await pendingFileRemovals()).filter((removal) => removal.fileId === shared).length;
     const dropBrick = async () => {
       await deleteBrick(brick, ownerId, new Date(Date.now() - 30 * DAY));
@@ -316,6 +338,18 @@ run('bot data goes for good (real database)', () => {
     expect(await prisma.botsMemory.count({ where: { botId, userUuid: 'quiet' } })).toBe(1);
   });
 
+  it('hands no bot server the id of a row kept as history or set apart', async () => {
+    const botId = await newBot();
+    const longAgo = new Date(Date.now() - 90 * DAY);
+    await remember(botId, `earlier-${'a'.repeat(32)}`, longAgo);
+    await remember(botId, `apart-${'b'.repeat(32)}-someone`, longAgo);
+
+    await clean('olderThanDays=30');
+
+    expect(await prisma.botsMemory.count({ where: { botId } })).toBe(0);
+    expect(await prisma.botMemoryForget.count({ where: { botId } })).toBe(0);
+  });
+
   it('leaves one Forget of everyone per bot when all memory is deleted, and none for a bot that is gone', async () => {
     const botId = await newBot();
     // Nothing saved yet: the bot server may still hold someone
@@ -337,12 +371,12 @@ run('bot data goes for good (real database)', () => {
     const botId = await newBot();
     await prisma.botMemoryForget.createMany({ data: Array.from({ length: FORGET_BATCH + 1 }, (_, index) => ({ botId, userUuid: `person-${index}` })) });
 
-    const first = forgetNotice(await takeForgets(botId))!;
+    const first = forgetNotice(await takeForgets(botId), { savedIds: true })!;
     expect(first.rows).toHaveLength(FORGET_BATCH);
     expect(first.userUuids).toHaveLength(FORGET_BATCH);
     const report = await reportDropped(request(SERVICE_TOKEN, `/api/bots/memory/${botId}/forgotten`, 'POST', { ids: first.rows.map((row) => row.id) }), params(botId));
 
     expect(report.status).toBe(200);
-    expect(forgetNotice(await takeForgets(botId))!.rows).toHaveLength(1);
+    expect(forgetNotice(await takeForgets(botId), { savedIds: true })!.rows).toHaveLength(1);
   });
 });

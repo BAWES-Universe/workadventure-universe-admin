@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { fileIdsInRows, fileRowsWithCopy, listedFileIds } from '@/lib/brick-files';
 import { FORGET_DONE_KEPT_MS, lockPeople, onDatabaseClock } from '@/lib/bot-memory-person';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
 import { isEmailId, nameForBotServer, storedPlayerId, type BotServerAsker } from './player-id';
@@ -105,17 +106,17 @@ export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(has
 /**
  * The stored files people sent these bots that nobody else still has, so they can leave the uploader with the bots:
  * sent in a direct message, named by nobody's list of what was shared in a nearby chat (game #1424), and in no row that
- * stays. A file sent in a nearby chat was seen by the others there, so it stays. For room bots only, whose files stayed
- * in storage before: deleting a Brick, or one file sent to it, asks for every copy (lib/brick-purge.ts, lib/brick-files.ts), and a copy
- * asked for waits while any bot's list still names it (pendingFileRemovals).
+ * stays. A file sent in a nearby chat was seen by the others there, so it stays. Also one kept as a link. For room bots only,
+ * whose files stayed in storage before: deleting a Brick, or one file sent to it, asks for the sender's copy whatever nearby
+ * lists say (lib/brick-purge.ts, lib/brick-files.ts), and a copy asked for waits while any file row still names it
+ * (pendingFileRemovals).
  */
 export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
   const ids = Prisma.join(botIds);
-  return Prisma.sql`FROM "bot_files" f
-    WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."bucket" IS NOT NULL AND f."file_id" IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM "nearby_shared_items" n WHERE n."file_id" = f."bucket" || '/' || f."file_id")
-      AND NOT EXISTS (SELECT 1 FROM "bot_files" o WHERE o."bucket" = f."bucket" AND o."file_id" = f."file_id"
-        AND (o."bot_id" NOT IN (${ids}) OR o."chat_kind" <> 'dm'))`;
+  const stays = Prisma.sql`NOT ("bot_id" IN (${ids}) AND "chat_kind" = 'dm')`;
+  return Prisma.sql`FROM ${fileRowsWithCopy()} f
+    WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."file_id" IS NOT NULL
+      AND f."file_id" NOT IN (SELECT "id" FROM (${listedFileIds()} UNION ALL ${fileIdsInRows(stays)}) AS "named" WHERE "id" IS NOT NULL)`;
 }
 
 /**
@@ -127,11 +128,8 @@ export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
  *
  * `botsWhere` picks the bots that go with it, `remove` is the delete itself.
  *
- * Nothing in Orbit deletes an account today. When something does, it goes through here too: the database takes the
- * account's universes (with their room bots) and its Bricks (game #1992, `{ ownerId }`) with it, and their chats
- * and memory would stay behind as above.
- * It must also call forgetReportWordsOf (lib/brick-reports.ts) with the account's User.uuid (the game's id for the person, never User.id):
- * the words that person sent with notes to the Universe team.
+ * Erasing an account (lib/account/erase.ts) goes through here for its universes, and purges its Bricks one by one: the
+ * database takes both with the account, and their chats and memory would stay behind as above.
  */
 export async function deleteWithBotData<T>(botsWhere: Prisma.BotWhereInput, remove: () => Prisma.PrismaPromise<T>): Promise<T> {
   const bots = await prisma.bot.findMany({ where: botsWhere, select: { id: true } });
@@ -326,5 +324,4 @@ export function forgetNotice(
   // Everyone first: it covers the rest
   const rows = [...named.filter((row) => row.userUuid === null), ...named.filter((row) => row.userUuid !== null)].slice(0, FORGET_BATCH);
   return { everyone: forgetting.everyone, userUuids: [...new Set(rows.flatMap((row) => (row.userUuid === null ? [] : [row.userUuid])))], rows };
-}
 }

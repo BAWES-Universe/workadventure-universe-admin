@@ -1,3 +1,4 @@
+import { GONE } from '@/lib/account/ids';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { buildPlayUri } from '@/lib/utils';
@@ -151,6 +152,8 @@ export async function playerNames(worldId: string, people: { userId: string | nu
   const byUser = new Map(users.map((user) => [user.id, user]));
   const byUuid = new Map(visits.map((visit) => [visit.userUuid, visit.userName]));
   return (person: { userId: string | null; uuid: string }) => {
+    // Cut out of the report when their account was erased (lib/account/ids.ts)
+    if (!person.userId && person.uuid.startsWith('erased-')) return { name: GONE, isGuest: true };
     const user = person.userId ? byUser.get(person.userId) : undefined;
     return {
       name: user?.name || byUuid.get(person.uuid) || 'Guest',
