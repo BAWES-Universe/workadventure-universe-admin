@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server';
 
 const mockUser: { current: { id: string; email?: string | null; isGuest?: boolean } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
-jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => !!email?.startsWith('boss-') }));
+jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => !!email?.startsWith('boss-'), superAdminEmails: () => (process.env.SUPER_ADMINS ?? '').split(',').filter(Boolean) }));
 const mockApp = jest.fn();
 jest.mock('@/lib/mcp/outbound-guard', () => ({ ...jest.requireActual('@/lib/mcp/outbound-guard'), pinnedFetch: (...args: unknown[]) => mockApp(...args) }));
 
@@ -31,6 +31,9 @@ import { checkAppUse, disconnect, removeGrant } from '@/lib/app-connections';
 import { sweepAddedUses } from '@/lib/added-apps/link';
 import { toolPrice } from '@/lib/tool-price';
 import { offeredName } from '@/lib/added-apps/values';
+import { findMcpLink } from '@/lib/mcp/find-link';
+import { tellCodesEnded } from '@/lib/app-codes-ended';
+import { encryptApiKey } from '@/lib/encryption';
 import { createBrick } from '@/lib/brick-create';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -85,7 +88,7 @@ let boss = '';
 let brick = '';
 let appId = '';
 let appKey = '';
-const envBefore = { key: process.env.ENCRYPTION_KEY, service: process.env.BOT_SERVICE_TOKEN, admin: process.env.ADMIN_API_TOKEN, cors: process.env.CORS_ALLOWED_ORIGINS };
+const envBefore = { key: process.env.ENCRYPTION_KEY, service: process.env.BOT_SERVICE_TOKEN, admin: process.env.ADMIN_API_TOKEN, cors: process.env.CORS_ALLOWED_ORIGINS, supers: process.env.SUPER_ADMINS };
 const restore = (name: string, value: string | undefined) => {
   if (value === undefined) delete process.env[name];
   else process.env[name] = value;
@@ -129,6 +132,7 @@ run('Apps added from Orbit, in a real database', () => {
     process.env.BOT_SERVICE_TOKEN = SERVICE;
     process.env.ADMIN_API_TOKEN = ADMIN;
     process.env.CORS_ALLOWED_ORIGINS = ORIGIN;
+    process.env.SUPER_ADMINS = `boss-${tag}@example.test`;
     wireInstantFunds();
     appAnswers();
     boss = (await prisma.user.create({ data: { uuid: `boss-${tag}`, name: 'Boss', email: `boss-${tag}@example.test` }, select: { id: true } })).id;
@@ -149,6 +153,7 @@ run('Apps added from Orbit, in a real database', () => {
     restore('BOT_SERVICE_TOKEN', envBefore.service);
     restore('ADMIN_API_TOKEN', envBefore.admin);
     restore('CORS_ALLOWED_ORIGINS', envBefore.cors);
+    restore('SUPER_ADMINS', envBefore.supers);
     await prisma.appCatalogEntry.deleteMany({ where: { serverUrl: { contains: tag } } });
     await prisma.$disconnect();
   });
@@ -465,6 +470,44 @@ run('Apps added from Orbit, in a real database', () => {
     expect(connection.authConfig).not.toContain(SECRET);
     // Never given to a Brick on its own: it is their account
     expect((await served()).some((one) => one.name === `My image maker ${tag}`)).toBe(false);
+  });
+
+  test('the address of an App on Universe’s key is never given out by looking for its website', async () => {
+    const host = `private-${tag}.example`;
+    const hidden = `https://api.${host}/k/9f2c`;
+    const data = { key: `ours-hidden-${tag}`, name: `Hidden ${tag}`, blurb: 'Hidden', serverUrl: hidden, authType: 'bearer', access: 'universe' };
+    await prisma.appCatalogEntry.create({ data });
+    mockApp.mockImplementation(async (url: string) => (url === hidden ? new Response('', { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } }) : new Response('', { status: 404 })));
+    const found = await findMcpLink(host);
+    expect(found).toEqual({ status: 'not_found', website: host });
+    expect(mockApp.mock.calls.map(([url]) => url)).not.toContain(hidden);
+    // One people reach with their own key is shown, as before
+    await prisma.appCatalogEntry.update({ where: { key: data.key }, data: { access: 'own_key' } });
+    expect(await findMcpLink(host)).toMatchObject({ status: 'found', serverUrl: hidden, foundBy: 'list' });
+    await prisma.appCatalogEntry.delete({ where: { key: data.key } });
+    appAnswers();
+  });
+
+  test('a key inside the address is refused for an App on Universe’s key', async () => {
+    asBoss();
+    const inside = `${ADDRESS}?apiKey=abc123`;
+    const words = { error: 'Take the key out of the address and put it in Universe’s key.' };
+    const checked = await checkAdded(request('/api/admin/added-apps/check', { method: 'POST', body: { serverUrl: inside, access: 'universe' } }));
+    expect([checked.status, await checked.json()]).toEqual([422, words]);
+    const added = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { name: `Inside ${tag}`, blurb: 'Songs', serverUrl: inside, access: 'universe', prices: {} } }));
+    expect([added.status, await added.json()]).toEqual([422, words]);
+    const changed = await changeAdded(request(`/api/admin/added-apps/${appId}`, { method: 'PATCH', body: { serverUrl: `${ADDRESS}#access_token=abc`, key: SECRET } }), params({ id: appId }));
+    expect([changed.status, await changed.json()]).toEqual([422, words]);
+  });
+
+  test('super admins are told when an added App stops accepting the codes typed for it', async () => {
+    const authConfig = encryptApiKey(JSON.stringify({ clientId: `client-${tag}`, clientSecret: 's', authorizeUrl: `https://${HOST}/a`, tokenUrl: `https://${HOST}/t`, byHand: true }));
+    await prisma.appCatalogEntry.create({ data: { key: `ours-signs-${tag}`, name: `Signs ${tag}`, blurb: 'Signs in', serverUrl: ADDRESS, authType: 'oauth', authConfig, access: 'signin' } });
+    await tellCodesEnded(`client-${tag}`);
+    const notice = await prisma.userNotice.findFirstOrThrow({ where: { userId: boss, kind: 'app-codes-ended' } });
+    expect(notice.href).toBe('/admin/ai-providers/apps');
+    await prisma.userNotice.deleteMany({ where: { userId: boss } });
+    await prisma.appCatalogEntry.delete({ where: { key: `ours-signs-${tag}` } });
   });
 
   test('removing a paid App takes it from everyone', async () => {

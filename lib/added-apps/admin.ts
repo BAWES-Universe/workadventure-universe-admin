@@ -6,6 +6,7 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { findSignIn } from '@/lib/mcp/oauth-discovery';
+import { forgetCodesEnded } from '@/lib/app-codes-ended';
 import { prepareSignIn, type PreparedSignIn } from '@/lib/app-own-sign-in';
 import { disconnect } from '@/lib/app-connections';
 import { removeCatalogEntry } from '@/lib/app-catalog';
@@ -121,6 +122,21 @@ function addressProblem(serverUrl: string): string | null {
   return isAllowedServerUrl(serverUrl) ? null : 'That isn’t a public web address. Check it and try again.';
 }
 
+/** A name in an address that says its value is a key: `?apiKey=…`, `#token=…`. */
+const KEY_NAME = /(^|[-_.])(key|sig|auth|pass)$|key$|token|secret|password|passwd|credential|signature|authorization/i;
+
+/** True when an address carries a way in: a name and password before the host, or a key among its parameters. */
+function carriesKey(serverUrl: string): boolean {
+  const url = new URL(serverUrl);
+  const names = [...url.searchParams.keys(), ...new URLSearchParams(url.hash.slice(1)).keys()];
+  return !!url.username || !!url.password || names.some((name) => KEY_NAME.test(name));
+}
+
+/** With Universe's key, the key goes in its own box, where it is encrypted and never shown; never inside the address. */
+function universeAddressProblem(serverUrl: string): string | null {
+  return carriesKey(serverUrl) ? 'Take the key out of the address and put it in Universe’s key.' : null;
+}
+
 const UNREACHED = 'We couldn’t reach it. Check the address is complete.';
 const NOT_MCP = 'This address answered, but it isn’t an MCP server.';
 
@@ -154,7 +170,7 @@ function whyNot(prepared: Exclude<PreparedSignIn, { status: 'ok' }>, name: strin
 
 /** "Reached": what is at the address, before anything is saved. */
 export async function checkApp(input: z.infer<typeof checkSchema>): Promise<CheckOutcome> {
-  const problem = addressProblem(input.serverUrl);
+  const problem = addressProblem(input.serverUrl) ?? (input.access === 'universe' ? universeAddressProblem(input.serverUrl) : null);
   if (problem) return refused(problem);
   if (input.access === 'signin') {
     let found = null;
@@ -211,7 +227,7 @@ const keyFor = (name: string, attempt: number): string => {
 };
 
 export async function addApp(input: z.infer<typeof addSchema>): Promise<SaveOutcome> {
-  const problem = addressProblem(input.serverUrl);
+  const problem = addressProblem(input.serverUrl) ?? (input.access === 'universe' ? universeAddressProblem(input.serverUrl) : null);
   if (problem) return refused(problem);
   const data: Omit<Prisma.AppCatalogEntryCreateInput, 'key'> = {
     name: input.name,
@@ -259,7 +275,7 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
   const serverUrl = input.serverUrl ?? entry.serverUrl;
   const moved = serverUrl !== entry.serverUrl;
   if (moved) {
-    const problem = addressProblem(serverUrl);
+    const problem = addressProblem(serverUrl) ?? (entry.access === 'universe' ? universeAddressProblem(serverUrl) : null);
     if (problem) return refused(problem);
     data.serverUrl = serverUrl;
   }
@@ -301,6 +317,8 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
     if (raised) await askAgain(tx, updated.key);
     return updated;
   });
+  // New codes were saved: what was said about the old ones is over
+  if (input.clientId && entry.key) await forgetCodesEnded(entry.key);
   return { status: 'saved', app: view(saved) };
 }
 
@@ -322,6 +340,7 @@ export async function removeApp(id: string): Promise<boolean> {
   if (!entry) return false;
   const paid = entry.access === 'universe' ? await prisma.appConnection.findMany({ where: { catalogKey: entry.key, source: 'universe' }, select: { id: true, ownerId: true } }) : [];
   if (!(await removeCatalogEntry(id))) return false;
+  if (entry.key) await forgetCodesEnded(entry.key);
   // A new App that later takes the same name is given afresh
   await prisma.addedAppGiven.deleteMany({ where: { entryKey: entry.key } });
   // The entry is gone first, so nothing new can be connected to it while the connections are taken away

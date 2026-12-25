@@ -200,7 +200,12 @@ function remoteOf(entry: unknown, base?: string): string | null {
 }
 
 async function fromList(sites: string[]): Promise<Candidate[]> {
-  const entries = await prisma.appCatalogEntry.findMany({ where: { enabled: true }, select: { name: true, serverUrl: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] });
+  const entries = await prisma.appCatalogEntry.findMany({
+    // An App used with Universe's key keeps its address to Orbit: it is never handed to whoever asks about its website
+    where: { enabled: true, OR: [{ access: null }, { access: { not: 'universe' } }] },
+    select: { name: true, serverUrl: true },
+    orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+  });
   return entries.flatMap((entry) => {
     const address = usable(entry.serverUrl);
     if (!address) return [];

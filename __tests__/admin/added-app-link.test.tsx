@@ -44,7 +44,33 @@ it('shows what it found for a website, and checks nothing until the admin says t
   fireEvent.click(screen.getByTestId('apps-added-use-link'));
   await settle();
   expect((screen.getByTestId('apps-added-address') as HTMLInputElement).value).toBe('https://mcp.songs.example/mcp');
+  // The key waits for its own tap, which names where it goes
+  expect(sent('/api/admin/added-apps/check')).toEqual([]);
+  expect(screen.getByTestId('apps-added-check-key').textContent).toBe('Check the key with mcp.songs.example');
+  fireEvent.click(screen.getByTestId('apps-added-check-key'));
+  await settle();
   expect(sent('/api/admin/added-apps/check')).toEqual([{ serverUrl: 'https://mcp.songs.example/mcp', access: 'universe', key: 'sk-universe' }]);
+});
+
+it('never sends a key by itself, and forgets it when the host changes', async () => {
+  found = { ...website, foundBy: 'given' };
+  fireEvent.click(screen.getByTestId('apps-added-way-universe'));
+  type('apps-added-address', 'https://mcp.songs.example/mcp');
+  await settle();
+  await settle();
+  type('apps-added-key', 'sk-universe');
+  await settle();
+  fireEvent.click(screen.getByTestId('apps-added-check-key'));
+  await settle();
+  const withKey = () => sent('/api/admin/added-apps/check').filter((body) => body.key);
+  expect(withKey()).toHaveLength(1);
+
+  found = { ...website, foundBy: 'given', serverUrl: 'https://mcp.songs.other/mcp' };
+  type('apps-added-address', 'https://mcp.songs.other/mcp');
+  await settle();
+  await settle();
+  expect(withKey()).toHaveLength(1);
+  expect((screen.getByTestId('apps-added-key') as HTMLInputElement).value).toBe('');
 });
 
 it('uses a full MCP link as given, and picks the way from what it asks for', async () => {

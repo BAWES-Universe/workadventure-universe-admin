@@ -17,6 +17,8 @@ interface ByHand {
   key: string;
   name: string;
   developerUrl: string | null;
+  /** An App with its own page; one added by a super admin is changed from the list of Apps instead. */
+  ownPage: boolean;
 }
 
 /** What was kept about a client a super admin typed in, or null for one Orbit registered itself (or none). */
@@ -31,10 +33,13 @@ function byHand(authConfig: string | null): { clientId: string; developerUrl: st
 }
 
 async function appOfClient(clientId: string): Promise<ByHand | null> {
-  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, enabled: true, authConfig: { not: null } }, select: { key: true, name: true, authConfig: true } });
+  const entries = await prisma.appCatalogEntry.findMany({
+    where: { enabled: true, authConfig: { not: null }, OR: [{ ownSignIn: true }, { access: 'signin' }] },
+    select: { key: true, name: true, authConfig: true, ownSignIn: true },
+  });
   for (const entry of entries) {
     const kept = byHand(entry.authConfig);
-    if (entry.key && kept?.clientId === clientId) return { key: entry.key, name: entry.name, developerUrl: kept.developerUrl };
+    if (entry.key && kept?.clientId === clientId) return { key: entry.key, name: entry.name, developerUrl: kept.developerUrl, ownPage: entry.ownSignIn };
   }
   return null;
 }
@@ -54,8 +59,8 @@ export async function tellCodesEnded(clientId: string | null | undefined): Promi
         kind: KIND,
         dedupeKey: dedupeKey(app.key),
         title: `${app.name} stopped accepting Universe’s codes`,
-        body: `People can’t sign in to ${app.name} until new codes are added. Open its page to add them.`,
-        href: `/admin/ai-providers/apps/${encodeURIComponent(app.key)}`,
+        body: `People can’t sign in to ${app.name} until new codes are added. ${app.ownPage ? 'Open its page to add them.' : 'On Apps, edit it and add them under Advanced.'}`,
+        href: app.ownPage ? `/admin/ai-providers/apps/${encodeURIComponent(app.key)}` : '/admin/ai-providers/apps',
       });
     }
   } catch (error) {

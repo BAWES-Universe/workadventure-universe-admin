@@ -14,6 +14,7 @@ export const addedWords = {
   found: (name: string) => `Found ${name}’s MCP link`,
   useLink: 'Use this link',
   useTyped: 'Use the address as typed',
+  checkKey: (host: string) => `Check the key with ${host}`,
   notFound: 'No MCP link on this website',
   notFoundLine: 'The App may not have one yet, or only shows it after you sign in there. Paste the MCP link if you have it.',
   notPublic: 'That isn’t a public web address. Check it and try again.',

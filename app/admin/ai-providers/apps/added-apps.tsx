@@ -170,6 +170,15 @@ function useCheck(address: string, access: AddedAccess, key: string, id: string 
   return [checked, () => setAgain((n) => n + 1)];
 }
 
+/** The host an address goes to, or '' while there is none. */
+function hostOf(address: string): string {
+  try {
+    return new URL(address).host;
+  } catch {
+    return '';
+  }
+}
+
 const ACCESS: AddedAccess[] = ['signin', 'own_key', 'universe'];
 
 /** The sheet: `app` is null to add one. */
@@ -219,7 +228,17 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
   // Editing without touching the address or the key asks nothing of the App: its words and prices can be changed while it is down
   const [recheck, setRecheck] = useState(false);
   const skip = !!app && !moved && !newKey && !recheck;
-  const [checked, checkAgain] = useCheck(address, access, key, app?.id ?? null, skip);
+  // A typed key goes to an address only when the admin taps for it: never by itself while either is still being changed
+  const [sending, setSending] = useState<{ address: string; key: string } | null>(null);
+  const typedKey = access === 'universe' ? key.trim() : '';
+  const sendable = !typedKey || (sending?.address === address && sending.key === typedKey);
+  const [checked, checkAgain] = useCheck(sendable ? address : '', access, sendable ? typedKey : '', app?.id ?? null, skip);
+  // A key tapped for one host is not offered to another: it is typed again
+  useEffect(() => {
+    if (!sending || !address || hostOf(address) === hostOf(sending.address)) return;
+    setKey('');
+    setSending(null);
+  }, [address, sending]);
 
   const fill = link.state === 'website' ? link.found : link.state === 'address' ? link.found : undefined;
   const fillName = fill?.name ?? (link.state === 'address' ? link.name : undefined);
@@ -437,6 +456,11 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
           <div className="grid gap-1.5">
             {field('apps-added-key', words.key, key, setKey, { type: 'password', dir: 'ltr', autoComplete: 'new-password', placeholder: app?.hasKey ? words.keySaved : undefined })}
             <p className="text-xs text-muted-foreground">{words.keyLine}</p>
+            {!!address && !sendable && (
+              <Button variant="outline" className="h-11" onClick={() => setSending({ address, key: typedKey })} data-testid="apps-added-check-key">
+                {words.checkKey(hostOf(address))}
+              </Button>
+            )}
           </div>
           <div className="grid gap-2">
             <h3 className="text-sm font-semibold">{words.price}</h3>
