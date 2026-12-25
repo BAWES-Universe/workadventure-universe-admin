@@ -60,6 +60,11 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
   return null;
 }
 
+/** Which Limit stops a paid use at this price right now, or null. Throws when the books can't be read, so a fault is never told as "used up". */
+export async function appUseStoppedBy(personId: string | null, priceMicros: number, now: Date = new Date()): Promise<'month' | 'person' | 'not_set' | null> {
+  return priceMicros <= 0 ? null : stoppedBy(prisma, personId, priceMicros, now);
+}
+
 /**
  * Whether a paid App step for this person would be let through now, so a job is not sent to an App that the spending stop would refuse
  * (the call itself still takes its room under the lock; this only reads). A free step always fits. A read that fails counts as no room.

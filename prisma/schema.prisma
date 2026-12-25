@@ -1457,6 +1457,10 @@ model BrickWake {
   title     String? @db.VarChar(80)
   does      String? @db.VarChar(160)
   logo      String? @db.VarChar(255)
+  /// Since when App use has been used up for this watch, and whether its owner was told (one line a period).
+  noRoomSince    DateTime? @map("no_room_since")
+  noRoomNoticeAt DateTime? @map("no_room_notice_at")
+  noRoomToldAt   DateTime? @map("no_room_told_at")
   // The provider's id for the subscription (shared by every watch of one account on one event) and the account it was made
   // on; empty while nothing can wake it
   triggerId    String?   @map("trigger_id") @db.VarChar(255)

@@ -25,7 +25,8 @@ import { AdapterError, setAdapterForTests, type ReadyMadeAdapter } from '@/lib/a
 import * as Sentry from '@sentry/nextjs';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { createConnection, grantToBrick } from '@/lib/app-connections';
-import { changeItem, claimDueRuns, finishRun, runReportSchema, listItems } from '@/lib/brick-items';
+import { monthOf } from '@/lib/meter-values';
+import { changeItem, claimDueRuns, claimWork, finishRun, markHeldTold, runReportSchema, listItems } from '@/lib/brick-items';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
@@ -939,6 +940,36 @@ run('an App wakes a Brick, in a real database', () => {
     } finally {
       triggers.remove.mockImplementation(usual);
     }
+  });
+
+  it('tells the owner once when App use is used up, naming what waits and when it returns', async () => {
+    const nora = await person('nora');
+    const first = (await watch(nora)).body.item.id;
+    await watch(nora, { words: 'Another job.' });
+    const boss = await prisma.user.findUniqueOrThrow({ where: { uuid: `boss-${tag}` } });
+    const limit = (micros: number) => saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: micros }, boss.id);
+    const lines = async (now = new Date()) => (await claimWork(now, 200)).held.filter((notice) => notice.apps && notice.userId === nora.uuid);
+
+    expect(await lines()).toEqual([]);
+    await limit(0);
+    for (const item of await prisma.brickItem.findMany({ where: { ownerId: nora.id } })) await reconcileWake(item.id);
+    const now = new Date();
+    const [line, ...more] = await lines(now);
+    expect(more).toEqual([]);
+    expect(line).toMatchObject({ apps: [expect.any(String)], resumesAt: monthOf(now).end.toISOString() });
+    // Handed out: not again at once, again when it was never confirmed, never after it was
+    expect(await lines(now)).toEqual([]);
+    const later1 = new Date(now.getTime() + 24 * 60 * MIN);
+    expect(await lines(later1)).toHaveLength(1);
+    expect(await markHeldTold(line.itemId, line.waitId)).toEqual({ ok: true, told: true });
+    expect(await lines(new Date(later1.getTime() + 24 * 60 * MIN))).toEqual([]);
+
+    // Room again forgets it, so the next time it is used up is told of anew
+    await limit(1_000_000_000);
+    await reconcileWake(first);
+    expect((await itemOf(first)).wake!.noRoomSince).toBeNull();
+    for (const item of await prisma.brickItem.findMany({ where: { ownerId: nora.id } })) await changeItem(nora.id, item.botId, item.id, { action: 'delete' } as never).catch(() => undefined);
+    await prisma.brickItem.deleteMany({ where: { ownerId: nora.id } });
   });
 
   it('does not wake when the App use Limits are used up, then or after the rest, and listens again once there is room', async () => {

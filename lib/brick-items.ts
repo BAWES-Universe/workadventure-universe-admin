@@ -8,7 +8,7 @@ import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
-import { owedAgain, takeWake, type RunWake } from '@/lib/brick-wake-run';
+import { claimAppUsePauses, markAppUsePauseTold, owedAgain, takeWake, type RunWake } from '@/lib/brick-wake-run';
 import { checkpointsOf, historyOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
@@ -807,6 +807,8 @@ export interface HeldNotice {
   resumesAt: string;
   /** Names this wait (when it began): the confirm carries it, so a late confirm from an earlier wait marks nothing. */
   waitId: string;
+  /** Set when what is used up is App use: the Apps that can't wake their Brick meanwhile. One such line an owner, however many watches. */
+  apps?: string[];
 }
 
 /**
@@ -1353,6 +1355,13 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       }
     }
   }
+  if (!kinds || kinds.includes('watch')) {
+    try {
+      for (const { apps, ...pause } of await claimAppUsePauses(now, noticeRetry, limit)) held.push({ ...pause, kind: 'watch', words: apps.join(', '), apps });
+    } catch (error) {
+      console.error('[BrickItems] Could not read which Apps wait for App use:', error instanceof Error ? error.message : 'unknown');
+    }
+  }
   return { runs: out, held, failed };
 }
 
@@ -1609,7 +1618,7 @@ export async function markHeldTold(itemId: string, waitId: string): Promise<{ ok
   if (!item) return { ok: false, status: 404, error: 'Item not found' };
   if (Number.isNaN(since.getTime())) return { ok: true, told: false };
   const { count } = await prisma.brickItem.updateMany({ where: { id: itemId, heldSince: since, heldToldAt: null }, data: { heldToldAt: new Date() } });
-  return { ok: true, told: count > 0 };
+  return { ok: true, told: count > 0 || (await markAppUsePauseTold(itemId, since)) };
 }
 
 /** How a run that said something was to be reported, kept with the delivery: the report's own parts, without the try (the run may be handed out again as another one). */

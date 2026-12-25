@@ -9,7 +9,7 @@ import { connectedState, logosOf } from '@/lib/app-connections';
 import { AdapterError, getAdapter, type TriggerType } from '@/lib/app-adapter';
 import { appEventsUrl, ensureEventAddress } from '@/lib/app-events/secret';
 import { capExemptConnection, resolveOnApp } from '@/lib/provider-apps/resolve';
-import { appUseHasRoom } from '@/lib/app-use-cap';
+import { appUseHasRoom, appUseStoppedBy } from '@/lib/app-use-cap';
 import { TRIGGER_EVENT_MICROS } from '@/lib/composio-rates';
 import { firstDue, isTimeZone, ownZone, readCadence, repeatMinutes } from '@/lib/brick-item-time';
 import { viewOf, type ItemView } from '@/lib/brick-items';
@@ -431,6 +431,14 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
   const able = on && appOn && usable(grant) && account !== null;
   // Each event is paid for: with no room for one, nothing is asked to send
   const room = able && (capExemptConnection(grant.connection!.connectKind) || (await appUseHasRoom(item.ownerId, TRIGGER_EVENT_MICROS, now)));
+
+  // Used up is noted once, so its owner is told once; room again (or a watch that no longer asks) forgets it
+  if (able && !room) {
+    if (!wake.noRoomSince) {
+      const stopped = await appUseStoppedBy(item.ownerId, TRIGGER_EVENT_MICROS, now).catch(() => null);
+      if (stopped === 'month' || stopped === 'person') await prisma.brickWake.update({ where: { itemId }, data: { noRoomSince: now } });
+    }
+  } else if (wake.noRoomSince) await prisma.brickWake.update({ where: { itemId }, data: { noRoomSince: null, noRoomNoticeAt: null, noRoomToldAt: null } });
 
   let arrivedAt = wake.arrivedAt;
   if (able) {
