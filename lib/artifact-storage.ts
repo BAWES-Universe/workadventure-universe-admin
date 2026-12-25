@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectsCommand, CopyObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectsCommand, CopyObjectCommand } from '@aws-sdk/client-s3';
 import { ArtifactError } from '@/lib/artifacts';
 
 /**
@@ -14,6 +14,8 @@ import { ArtifactError } from '@/lib/artifacts';
 export interface ArtifactFiles {
   put(key: string, body: string | Uint8Array, contentType: string): Promise<void>;
   get(key: string): Promise<string>;
+  /** The bucket's own mark of a file's bytes, without reading them. Every file here is put in one piece and a copy keeps it. */
+  etag(key: string): Promise<string>;
   /** A file's bytes, or the part asked for, as they come from the bucket: for the media of a private artifact (game #1994). */
   read(key: string, range?: { start: number; end: number }): Promise<ReadableStream<Uint8Array> | Uint8Array>;
   /** A copy inside the bucket, for media a new version keeps from an older one; nothing passes through Orbit. */
@@ -63,6 +65,12 @@ export const artifactFiles: ArtifactFiles = {
     const found = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
     if (!found.Body) throw new ArtifactError('file_missing', 502, 'The file of this version could not be read.');
     return found.Body.transformToString('utf-8');
+  },
+  async etag(key) {
+    const { s3: s3Client, bucket } = s3();
+    const found = await s3Client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    if (!found.ETag) throw new ArtifactError('file_missing', 502, 'The file could not be read.');
+    return found.ETag;
   },
   async read(key, range) {
     const { s3: s3Client, bucket } = s3();
