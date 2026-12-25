@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { WAITING_FOR, EFFECT_KINDS, FINISH_CAUSES } from '@/lib/computer-values';
 import { beatJob, claimJob, finishJobUnder, getJob, planEffect, recordFinishIntent, releaseJob, renewJob, reportProgressAs, requestHandoverAs, settleEffectAs } from '@/lib/computer';
+import { answerWait } from '@/lib/computer-hands-wait';
 import { SUPERSEDED } from '@/lib/computer-owner';
 import { notesSent, pendingNotes } from '@/lib/computer-job-notes';
 
@@ -21,6 +22,8 @@ const actionSchema = z.discriminatedUnion('action', [
   /** The owner says it is still there (every 30 s, in every state it holds the job), so nobody else may claim it; `release` lets it go at once on a graceful stop. */
   z.object({ action: z.literal('beat'), epoch: epochSchema }),
   z.object({ action: z.literal('release'), epoch: epochSchema }),
+  // A job the Brick does itself started or stopped waiting for its person's answer: that time is not counted
+  z.object({ action: z.literal('wait'), epoch: z.number().int().positive(), waiting: z.boolean() }),
   z.object({ action: z.literal('progress'), epoch: epochSchema, stepDone: z.number().int().min(0), stepTotal: z.number().int().min(1).nullable().optional(), label: z.string().max(200).nullable().optional() }),
   // A renewal is fenced by the EPOCH alone: the handler passes only `epoch` to `renewJob`, and a worker that was replaced answers `stale` because its epoch is no longer the job's. `run` is a compatibility field of the
   // earlier runners: it is accepted and not read, and does not fence anything (CodeRabbit on #1025)
@@ -77,7 +80,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
  * POST /api/bots/:id/computer-jobs/:jobId { action, ... } (game #2000). What a running job tells us, each safe to say twice:
  * `progress` (step n of m), `renew` (keep its room; with `run`, a renewal from a run that was replaced answers `{ ok: false, reason: 'stale', run: 'superseded' }` and holds nothing: answers `{ ok: false, reason }` when the allowance or our room is used up, and the
  * job has then saved and stopped), `handover` (it needs its person before details, a sign-in, an upload, paying or submitting),
- * `finish` (idempotent: a job that is over answers as it ended, nothing is written twice; with `generation`, an older control generation answers HTTP 200 `{ ok: false, reason: 'stale', job }` and does nothing; so does a `run` that is not the job's current one, i.e. a run that was replaced by a prepare of another (the answer then also says `run: 'superseded'`, which a stale generation never does): send `run` with every finish), `finish-intent` (the runner's committed word that the job is to end, kept BEFORE it gives up: first wins; every key of the job ends in the same transaction and no key, prepare, call or turn is allowed for it from then on; the job then shows `finishPending` on GET until a finish ends it, and the sweep completes it after about 2 minutes with what was said; answers HTTP 200 `{ ok: true, already, finishPending }` or `{ ok: false, reason: 'stale' | 'cutoff', job }`: stale = the job is over, was never started, or is on another generation; cutoff = Orbit already decided to end it for its own capacity, which wins; with `basis: 'pool'` (the runner gives up only because the pool refused its calls) a call admitted for the turn it names (the earliest of `turns`), or a later one, of the same run makes it stale too: capacity came back and the work goes on, nothing is written; an admission on an earlier turn never does), `notes-sent` (the runner gave the agent the person's notes up to `through`, the highest `seq` it sent: marked once, only by the job's owner), and `plan-effect` / `settle-effect` for anything it does outside its computer. `plan-effect` is written BEFORE it is
+ * `finish` (idempotent: a job that is over answers as it ended, nothing is written twice; with `generation`, an older control generation answers HTTP 200 `{ ok: false, reason: 'stale', job }` and does nothing; so does a `run` that is not the job's current one, i.e. a run that was replaced by a prepare of another (the answer then also says `run: 'superseded'`, which a stale generation never does): send `run` with every finish), `finish-intent` (the runner's committed word that the job is to end, kept BEFORE it gives up: first wins; every key of the job ends in the same transaction and no key, prepare, call or turn is allowed for it from then on; the job then shows `finishPending` on GET until a finish ends it, and the sweep completes it after about 2 minutes with what was said; answers HTTP 200 `{ ok: true, already, finishPending }` or `{ ok: false, reason: 'stale' | 'cutoff', job }`: stale = the job is over, was never started, or is on another generation; cutoff = Orbit already decided to end it for its own capacity, which wins; with `basis: 'pool'` (the runner gives up only because the pool refused its calls) a call admitted for the turn it names (the earliest of `turns`), or a later one, of the same run makes it stale too: capacity came back and the work goes on, nothing is written; an admission on an earlier turn never does), `notes-sent` (the runner gave the agent the person's notes up to `through`, the highest `seq` it sent: marked once, only by the job's owner), `wait` (a job the Brick does itself started, `waiting: true`, or stopped waiting for its person's answer: that time is not counted), and `plan-effect` / `settle-effect` for anything it does outside its computer. `plan-effect` is written BEFORE it is
  * tried: `look_up` means it was tried before and the outcome is not known, so Brick looks it up and settles it, never repeats it.
  *
  * Auth: service token only.
@@ -149,6 +152,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       case 'plan-effect':
         // A worker that was replaced (another runner claimed the job since) plans nothing: `{ ok: false, reason: 'stale', run: 'superseded' }`, HTTP 200, as everywhere else
         return NextResponse.json(await planEffect(jobId, { key: body.key, kind: body.kind, evidence: body.evidence }, { epoch: body.epoch }));
+      case 'wait':
+        return NextResponse.json(await answerWait(jobId, body.epoch, body.waiting));
       case 'notes-sent': {
         // `{ ok: true, sent }` (sent = how many were marked now; 0 when said again), `{ ok: false, reason: 'stale', run: 'superseded' }` (not the owner: exit), `{ ok: false, reason: 'over' }`
         return NextResponse.json(await notesSent(jobId, { through: body.through, epoch: body.epoch }));

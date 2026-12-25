@@ -30,7 +30,7 @@ import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
 import { revokeJobTokens } from '@/lib/computer-token';
 import { settleRoomIn } from '@/lib/meter-allowance';
 import { pinnedMicrosPerMinute } from '@/lib/spend-rules-values';
-import { costOfSeconds, isOver, type PausedWhy } from '@/lib/computer-values';
+import { costOfSeconds, countedTo, isOver, type PausedWhy } from '@/lib/computer-values';
 import { dropProfile, parkProfile, settlePark, signInsKept } from '@/lib/computer-browser-profile';
 import { grantsPrintIn, tellIn } from '@/lib/computer-tellings';
 import { releaseIfUnheld } from '@/lib/computer-control';
@@ -285,9 +285,9 @@ export async function decidePauseIn(tx: Prisma.TransactionClient, jobId: string,
   if (options.clock) now = options.clock();
   const job = await tx.computerJob.findUniqueOrThrow({
     where: { id: jobId },
-    select: { botId: true, secondsRun: true, secondsBilled: true, stretchStarted: true, reservationKey: true, startedAt: true, pauses: true, firstTurnSentAt: true, agentResponseId: true, awakeProvedAt: true },
+    select: { botId: true, secondsRun: true, secondsBilled: true, stretchStarted: true, reservationKey: true, startedAt: true, pauses: true, firstTurnSentAt: true, agentResponseId: true, awakeProvedAt: true, answerWaitSince: true },
   });
-  const stretch = job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
+  const stretch = job.stretchStarted ? Math.max(0, Math.round((countedTo(job, now).getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
   const counted = job.secondsRun + stretch;
   // Post-0.5.0 B: only the seconds the machine was proved awake. The stretch is one run from its readiness `began` (the hand-overs in between carry it on in `seconds_run`); the proof is the last renewal that read the machine
   // awake, or that readiness itself. Never more than was counted, never less than nothing

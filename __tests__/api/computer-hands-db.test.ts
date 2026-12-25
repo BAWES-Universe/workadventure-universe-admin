@@ -21,9 +21,11 @@ import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests, type ExecResult } from '@/lib/computer-provider';
 import { isFenceCheckCommand } from '@/lib/computer-fence-script';
-import { claimJob, finishJob, giveComputer, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
+import { beatJob, claimJob, finishJob, giveComputer, requestHandoverAs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
 import { HANDS_TELL_GRACE_MS, keepReportTold, reportsToTell } from '@/lib/computer-report';
 import { pauseJob, resumeJob } from '@/lib/computer-job-controls';
+import { authorizeHandsCall, releaseModelCall, settleModelCall } from '@/lib/computer-calls';
+import { answerWait } from '@/lib/computer-hands-wait';
 import { prepareJob, startTurn } from '@/lib/computer-broker';
 import { handStep, type HandAction, type HandStep } from '@/lib/computer-hands';
 import { readRecord, writeRecord } from '@/lib/computer-hands-record';
@@ -270,6 +272,121 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     expect(await offered(later)).toContain(failed.jobId);
     expect(await keepReportTold(failed.jobId, 'failed')).toBe(true);
     expect(await offered(later)).not.toContain(failed.jobId);
+  });
+
+  const jobRow = (jobId: string) => prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } });
+  const after = (from: Date, seconds: number) => new Date(from.getTime() + seconds * 1000);
+
+  it('keeps its time while its owner beats, and lets it lapse when the owner goes silent', async () => {
+    const at = await working();
+    await beatJob(at.jobId, minutes(9), { epoch: at.epoch });
+    await sweepComputers(minutes(9));
+    const renewed = await prisma.meterReservation.findUniqueOrThrow({ where: { reservationKey: (await jobRow(at.jobId)).reservationKey! } });
+    expect(renewed.expiresAt.getTime()).toBeGreaterThan(minutes(18).getTime());
+    expect((await jobRow(at.jobId)).status).toBe('running');
+    // Nobody beats from here on: the room lapses as any worker's does
+    await sweepComputers(minutes(30));
+    expect((await jobRow(at.jobId)).status).toBe('stopped');
+  });
+
+  /** A pause takes the real time, so the stretch is moved back by as long as the test says it has run. */
+  const ranFor = async (jobId: string, seconds: number) => (await prisma.computerJob.update({ where: { id: jobId }, data: { stretchStarted: new Date(Date.now() - seconds * 1000) } })).stretchStarted!;
+
+  it('keeps a long job going past several renewals and counts its time once', async () => {
+    const at = await working();
+    await ranFor(at.jobId, 1500);
+    for (const minute of [9, 18, 27, 36]) {
+      await beatJob(at.jobId, minutes(minute), { epoch: at.epoch });
+      await sweepComputers(minutes(minute));
+      expect((await jobRow(at.jobId)).status).toBe('running');
+    }
+    await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
+    const billed = (await jobRow(at.jobId)).secondsBilled;
+    expect(billed).toBeGreaterThanOrEqual(1500);
+    expect(billed).toBeLessThan(1510);
+    const booked = await prisma.meterEvent.findMany({ where: { jobId: at.jobId } });
+    expect(booked).toHaveLength(1);
+  });
+
+  it('does not count the time it waits for its person’s answer', async () => {
+    const at = await working();
+    const began = await ranFor(at.jobId, 420);
+    expect(await answerWait(at.jobId, at.epoch, true, after(began, 60))).toEqual({ ok: true });
+    // Said again, the wait is still from its first moment
+    await answerWait(at.jobId, at.epoch, true, after(began, 200));
+    await answerWait(at.jobId, at.epoch, false, after(began, 360));
+    await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
+    expect((await jobRow(at.jobId)).secondsBilled).toBe(120);
+  });
+
+  it('counts only up to the question when the job stops while it still waits', async () => {
+    const at = await working();
+    const began = await ranFor(at.jobId, 600);
+    await answerWait(at.jobId, at.epoch, true, after(began, 90));
+    await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
+    expect((await jobRow(at.jobId)).secondsBilled).toBe(90);
+    // Only the job's owner says it waits
+    expect(await answerWait(at.jobId, at.epoch + 5, true, after(began, 700))).toMatchObject({ ok: false, reason: 'stale' });
+  });
+
+  it('counts nothing while the Brick waits for its person to step in, until they answer in words', async () => {
+    const at = await working();
+    const began = await ranFor(at.jobId, 420);
+    await requestHandoverAs(at.jobId, 'signin', after(began, 100), null, { epoch: at.epoch });
+    expect(await jobRow(at.jobId)).toMatchObject({ status: 'waiting', control: 'brick', waitingFor: 'signin', secondsRun: 100 });
+    // A step is not let through while it waits
+    expect(await answerWait(at.jobId, at.epoch, false, after(began, 400))).toEqual({ ok: true });
+    expect(await jobRow(at.jobId)).toMatchObject({ status: 'running', control: 'brick', waitingFor: null, answerWaitSince: null, stretchStarted: after(began, 400) });
+    await pauseJob(at.sara.brickId, at.sara.id, at.jobId);
+    const billed = (await jobRow(at.jobId)).secondsBilled;
+    expect(billed).toBeGreaterThanOrEqual(120);
+    expect(billed).toBeLessThan(130);
+  });
+
+  it('counts the person’s own time on the computer from the moment they take it, and none of the wait before', async () => {
+    const at = await working();
+    const began = await ranFor(at.jobId, 420);
+    await requestHandoverAs(at.jobId, 'signin', after(began, 100), null, { epoch: at.epoch });
+    await takeOver(at.sara.brickId, at.sara.id, after(began, 400));
+    expect(await jobRow(at.jobId)).toMatchObject({ status: 'waiting', control: 'person', secondsRun: 100, answerWaitSince: null, stretchStarted: after(began, 400) });
+  });
+
+  const facts = (personId: string | null, costMicros = 700) => ({ costMicros, basis: 'measured' as const, payer: personId ? { kind: 'person' as const, personId } : { kind: 'universe' as const }, route: personId ? ('own-key' as const) : ('universe-ai' as const) });
+  const call = (jobId: string, epoch: number, callId: string, more: { estimateMicros?: number; payer?: 'universe' | 'own-key' } = {}) => authorizeHandsCall({ jobId, epoch, callId, estimateMicros: 1000, payer: 'universe', route: 'universe-ai:p', ...more });
+
+  it('holds room for each model call of the Brick’s loop, and books what it cost to the person who asked', async () => {
+    const at = await working();
+    expect(await call(at.jobId, at.epoch, 'c1')).toMatchObject({ ok: true, reservedMicros: 1000 });
+    // Asked again it is the same call
+    expect(await call(at.jobId, at.epoch, 'c1')).toMatchObject({ ok: true, reservedMicros: 1000 });
+    expect(await call(at.jobId, at.epoch + 1, 'c2')).toEqual({ ok: false, reason: 'refused' });
+    expect(await settleModelCall(at.jobId, 'c1', facts(null))).toEqual({ ok: true });
+    await settleModelCall(at.jobId, 'c1', facts(null));
+    const events = await prisma.meterEvent.findMany({ where: { jobId: at.jobId, kind: 'model_call' } });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ pool: 'computer', personKey: `person:${at.sara.id}`, payerKind: 'universe' });
+    expect(Number(events[0].costMicros)).toBe(700);
+  });
+
+  it('pauses the job when the person’s month has no room for the next call', async () => {
+    const at = await working();
+    expect(await call(at.jobId, at.epoch, 'big', { estimateMicros: 50_000_000 })).toEqual({ ok: false, reason: 'allowance' });
+    expect(await jobRow(at.jobId)).toMatchObject({ status: 'queued', queuedFor: 'paused', pausedWhy: 'allowance' });
+  });
+
+  it('books a call on the person’s own key with no room taken, and one that was ours against nobody', async () => {
+    const at = await working();
+    expect(await call(at.jobId, at.epoch, 'own', { payer: 'own-key' })).toMatchObject({ ok: true, reservedMicros: null });
+    await settleModelCall(at.jobId, 'own', facts(at.sara.id));
+    expect(await call(at.jobId, at.epoch, 'lost')).toMatchObject({ ok: true });
+    await settleModelCall(at.jobId, 'lost', { ...facts(null), ours: true });
+    expect(await call(at.jobId, at.epoch, 'unsent')).toMatchObject({ ok: true });
+    await releaseModelCall(at.jobId, 'unsent');
+    const events = await prisma.meterEvent.findMany({ where: { jobId: at.jobId, kind: 'model_call' }, orderBy: { eventId: 'asc' } });
+    expect(events.map((event) => [event.eventId.split(':').at(-1), event.personKey, event.payerKind])).toEqual([
+      ['lost', 'unknown', 'universe'],
+      ['own', `person:${at.sara.id}`, 'person'],
+    ]);
   });
 
   it('a paused job works again when it carries on', async () => {

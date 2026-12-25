@@ -116,6 +116,16 @@ export function roomFor(minutes: number, microsPerMinute: number | null): number
   return Math.max(1, Math.ceil(minutes * (microsPerMinute ?? 0)));
 }
 
+/**
+ * Up to when the current stretch of a job counts: now, or the moment a job the Brick does itself started waiting for its person's
+ * answer (a yes, a question). Waiting for an answer is not use of the computer. An `answerWaitSince` from before the stretch began is a
+ * finished wait's leftover and changes nothing.
+ */
+export function countedTo(job: { stretchStarted: Date | null; answerWaitSince?: Date | null }, now: Date): Date {
+  const since = job.answerWaitSince;
+  return since && job.stretchStarted && since >= job.stretchStarted && since < now ? since : now;
+}
+
 /** The longest one cold-storage run (a pack-away, a proof, a drill) may last: a run still open after this long was stopped with its server, and is closed at this length. */
 export const COLD_RUN_MAX_MS = 6 * 60 * 60 * 1000;
 

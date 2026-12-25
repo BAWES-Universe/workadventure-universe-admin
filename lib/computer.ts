@@ -53,6 +53,7 @@ import { cleanEndNote } from '@/lib/computer-report';
 import { hasFinishIntent, hasPoolCutoff, hasTurnAdmitted, lockCutoff, lockRelayReach } from '@/lib/computer-faults';
 import { extendHoldIn } from '@/lib/computer-lease';
 import { epochMatches, leaseUntil, lockJob, lockJobRow, noEndingWhere, ownerWhere, SUPERSEDED, type EpochSaid } from '@/lib/computer-owner';
+import { leaveHandoverWait } from '@/lib/computer-hands-wait';
 import { POOL_BUSY_WORDS } from '@/lib/task-receipt-words';
 import { recordRefundObligationsForBrick, sweepRefundObligations } from '@/lib/computer-refunds';
 import { decidePendingForPurge, decideRunnerFinish, lockPerson, readGiveBackLimits, writeDecision, writeOrbitDecision, markDeliveredLate, noteEffectSettled, sweepGiveBackDecisions, sweepLateEvidence, type Verdict } from '@/lib/computer-giveback';
@@ -65,6 +66,7 @@ import {
   screenHeldByPerson,
   outwardWait,
   costOfSeconds,
+  countedTo,
   givenBackJob,
   type FinishCause,
   isOver,
@@ -3324,7 +3326,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       return;
     }
     const held = job.status === 'running' || job.status === 'waiting';
-    const stretch = held && job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
+    const stretch = held && job.stretchStarted ? Math.max(0, Math.round((countedTo(job, now).getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
     seconds = job.secondsRun + stretch;
     // Post-0.5.0 B, an `unanswered` ending (the sweep's): the machine is read once, as a renewal reads it. Found asleep (a stop that landed late and nothing renewed since), the stretch ends at the last proof of awake and only those
     // seconds are priced, never the time up to this ending. A look that does not answer is priced the same way (second GPT audit, O3, Opus): what a person is charged is only ever what was proved, so an hour of waiting is never billed to them
@@ -3921,13 +3923,16 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   });
   // A job waiting for its person (it asked them to take over, or they did) is not one that went quiet: the worker renews nothing
   // while it waits, so the sweep renews the room for them, a little before it would lapse. If the allowance cannot give more, the job still stops safely.
+  // A job the Brick does itself has no worker that renews: it is renewed here too while its owner still beats (a bot server that
+  // stopped beating renews nothing, and the room lapses as any worker's does). No room left pauses it, as a refused renewal does.
   const soon = await prisma.meterReservation.findMany({
     where: { state: 'held', expiresAt: { gt: now, lte: new Date(now.getTime() + PERSON_RENEW_AHEAD_MS) }, jobId: { not: null }, reservationKey: { startsWith: 'computer:job:' } },
     take: 200,
   });
   for (const reservation of soon) {
     const job = reservation.jobId ? await prisma.computerJob.findUnique({ where: { id: reservation.jobId } }) : null;
-    if (job && job.status === 'waiting' && job.reservationKey === reservation.reservationKey) await renewJob(job.id, now, { epoch: job.ownerEpoch });
+    const beating = !!job && job.hands && job.status === 'running' && !!job.ownerLeaseUntil && job.ownerLeaseUntil > now;
+    if (job && (job.status === 'waiting' || beating) && job.reservationKey === reservation.reservationKey) await renewJob(job.id, now, { epoch: job.ownerEpoch });
   }
   const lapsed = await prisma.meterReservation.findMany({ where: { state: 'held', expiresAt: { lte: now }, jobId: { not: null }, reservationKey: { startsWith: 'computer:job:' } }, take: 200 });
   for (const reservation of lapsed) {
@@ -4248,11 +4253,12 @@ export async function requestHandoverAs(
     let landed = 0;
     if (job.status === 'running') {
       // The stretch so far is counted, and the machine stays awake for them
-      const stretch = job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
+      const stretch = job.stretchStarted ? Math.max(0, Math.round((countedTo(job, now).getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
       const done = await tx.computerJob.updateMany({
         where: { id: jobId, status: 'running', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts },
         // A new wait is one more thing to tell the person, once (the report back); asked again while it waits it is the same wait
-        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
+        // A job the Brick does itself counts nothing from here until the person takes the screen or answers (lib/computer-hands-wait)
+        data: { status: 'waiting', waitingFor, control: 'brick', secondsRun: job.secondsRun + stretch, stretchStarted: job.stretchStarted ? now : null, ...(job.hands ? { answerWaitSince: now } : {}), handoverSeq: { increment: 1 }, leaseVersion: { increment: 1 }, handoverUntold: true, ...readyData, ...outwardData },
       });
       landed = done.count;
     } else if (job.status === 'waiting') {
@@ -4534,6 +4540,7 @@ export async function agentCannotRun(botId: string): Promise<boolean> {
  */
 async function moveJobsToPerson(botId: string, now: Date): Promise<{ changed: number; moved: number }> {
   // The jobs already waiting for the person are theirs first: from here a job that starts sees the person has the machine and waits
+  await leaveHandoverWait(prisma, { botId }, now);
   const changed = await prisma.computerJob.updateMany({ where: { botId, status: 'waiting', control: 'brick' }, data: { control: 'person', leaseVersion: { increment: 1 } } });
   let moved = 0;
   for (let round = 0; round < 5; round++) {
@@ -4541,7 +4548,7 @@ async function moveJobsToPerson(botId: string, now: Date): Promise<{ changed: nu
     if (runningJobs.length === 0) break;
     moved += runningJobs.length;
     for (const running of runningJobs) {
-      const stretch = running.stretchStarted ? Math.max(0, Math.round((now.getTime() - running.stretchStarted.getTime()) / SECOND)) : 0;
+      const stretch = running.stretchStarted ? Math.max(0, Math.round((countedTo(running, now).getTime() - running.stretchStarted.getTime()) / SECOND)) : 0;
       await prisma.computerJob.updateMany({
         where: { id: running.id, status: 'running' },
         data: { status: 'waiting', waitingFor: null, control: 'person', secondsRun: running.secondsRun + stretch, stretchStarted: running.stretchStarted ? now : null, readyWhat: null, readyWhere: null, leaseVersion: { increment: 1 } },
@@ -4817,13 +4824,13 @@ async function wakeForReturn(botId: string): Promise<'up' | 'pending'> {
  * version moves, as every change of a job's billed basis does.
  */
 async function bankStretches(botId: string, now: Date, held: 'brick' | 'person', ref: string): Promise<void> {
-  const running = await prisma.computerJob.findMany({ where: { botId, status: 'running', NOT: { stretchStarted: null } }, select: { id: true, secondsRun: true, stretchStarted: true, awakeProvedAt: true } });
+  const running = await prisma.computerJob.findMany({ where: { botId, status: 'running', NOT: { stretchStarted: null } }, select: { id: true, secondsRun: true, stretchStarted: true, awakeProvedAt: true, answerWaitSince: true } });
   for (const job of running) {
     if (!job.stretchStarted) continue;
     const proof = provedAtOf(job, now)?.getTime() ?? job.stretchStarted.getTime();
     const stop = held === 'person' ? await prisma.computerPowerOp.findFirst({ where: { botId, providerRef: ref, sentAt: { gt: job.stretchStarted } }, orderBy: { sentAt: 'asc' }, select: { sentAt: true } }) : null;
     const cap = Math.min(now.getTime(), Math.max(proof, stop?.sentAt.getTime() ?? 0));
-    const stretch = Math.max(0, Math.round((cap - job.stretchStarted.getTime()) / SECOND));
+    const stretch = Math.max(0, Math.round((Math.min(cap, countedTo(job, now).getTime()) - job.stretchStarted.getTime()) / SECOND));
     await prisma.computerJob.updateMany({ where: { id: job.id, status: 'running', stretchStarted: job.stretchStarted }, data: { secondsRun: job.secondsRun + stretch, stretchStarted: null, awakeProvedAt: new Date(cap), leaseVersion: { increment: 1 } } });
   }
 }
@@ -4834,6 +4841,8 @@ async function bankStretches(botId: string, now: Date, held: 'brick' | 'person',
  * machine answered at `now`, which is also the proof the stretch carries from here).
  */
 async function restartBankedStretches(botId: string, now: Date): Promise<void> {
+  // A job still waiting for its person's answer goes on waiting in the new stretch
+  await prisma.computerJob.updateMany({ where: { botId, status: 'running', stretchStarted: null, prepState: null, NOT: [{ awakeProvedAt: null }, { answerWaitSince: null }] }, data: { stretchStarted: now, answerWaitSince: now, awakeProvedAt: now, leaseVersion: { increment: 1 } } });
   await prisma.computerJob.updateMany({ where: { botId, status: 'running', stretchStarted: null, prepState: null, NOT: { awakeProvedAt: null } }, data: { stretchStarted: now, awakeProvedAt: now, leaseVersion: { increment: 1 } } });
 }
 
