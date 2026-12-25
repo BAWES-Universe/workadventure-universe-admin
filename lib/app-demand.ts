@@ -7,7 +7,8 @@ import { namesOf } from '@/lib/provider-apps/resolve';
 import { readRoute, type AppRouteName } from '@/lib/app-routes';
 import { ownVersionFor, whyNotReady } from '@/lib/app-routes/own-versions';
 import { instantReportingGaps, instantRunsUnsettled } from '@/lib/instant/report';
-import { ownSignInKeys } from '@/lib/app-own-sign-in-read';
+import { canSignInItsOwnWay, ownSignInKeys, ownSignIns } from '@/lib/app-own-sign-in-read';
+import { resolveApp } from '@/lib/provider-apps/resolve';
 
 /**
  * "Apps: use and demand" (spec "Paying for Apps", section 22): which Apps people use, how many people, what each costs us, how
@@ -46,6 +47,10 @@ export interface AppRow {
   byRoute: Record<AppRouteName, { uses: number; costMicros: number | null; unpriced: number }>;
   route: AppRouteName;
   routeVersion: number;
+  /** The App signs people in, so how their accounts connect can be chosen (its own page). */
+  signsIn: boolean;
+  /** Its own sign-in: `true` while new sign-ins use it, `false` when it was picked once and then taken back, `null` when it never was. */
+  ownSignIn: boolean | null;
   routeChangedAt: string | null;
   /** Our own version: whether the App can move to it, why not when it cannot, when it passed its checks, and its top price per tool run. */
   own: { ready: boolean; why: string[]; passedChecksOn: string | null; topPriceMicros: number | null };
@@ -114,7 +119,7 @@ function completenessOf(input: { unpriced: number; estimated: number; notCounted
 
 /** One App's row of the report: its figures for these days (none when it was not used), and what it runs on. */
 async function appRow(key: string, name: string, group: Group | undefined): Promise<AppRow> {
-  const state = await readRoute(key);
+  const [state, listed, mine] = await Promise.all([readRoute(key), resolveApp(key), ownSignIns([key])]);
   const own = ownVersionFor(key);
   const why = whyNotReady(key);
   const composioUses = toNumber(group?.composio_uses);
@@ -136,6 +141,8 @@ async function appRow(key: string, name: string, group: Group | undefined): Prom
     },
     route: state.route,
     routeVersion: state.version,
+    signsIn: !!listed && canSignInItsOwnWay(listed),
+    ownSignIn: mine.get(key)?.on ?? null,
     routeChangedAt: state.changedAt ? state.changedAt.toISOString() : null,
     own: { ready: why.length === 0, why, passedChecksOn: own?.passedChecksOn ?? null, topPriceMicros: own?.topPriceMicros ?? null },
     onOwnVersionAtMostMicros: own && own.topPriceMicros !== null ? composioUses * own.topPriceMicros : null,

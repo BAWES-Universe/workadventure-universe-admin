@@ -6,7 +6,7 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { findSignIn } from '@/lib/mcp/oauth-discovery';
-import { prepareSignIn } from '@/lib/app-own-sign-in';
+import { prepareSignIn, type PreparedSignIn } from '@/lib/app-own-sign-in';
 import { disconnect } from '@/lib/app-connections';
 import { removeCatalogEntry } from '@/lib/app-catalog';
 import { endApprovalsForServers } from '@/lib/bot-actions';
@@ -145,6 +145,13 @@ async function readWithKey(serverUrl: string, secret: string | null): Promise<{ 
 
 const shown = (tool: ListedTool): CheckedAction => ({ name: tool.name, title: tool.title ?? tool.name, description: tool.description });
 
+/** Why the sign-in of an App added here could not be set up. */
+function whyNot(prepared: Exclude<PreparedSignIn, { status: 'ok' }>, name: string, cannot: 'added' | 'used'): string {
+  if (prepared.status === 'refused') return prepared.message;
+  if (prepared.status === 'register') return `${name} needs a Client ID. Add it under Advanced.`;
+  return `Its sign-in page isn’t secure (https), so it can’t be ${cannot}.`;
+}
+
 /** "Reached": what is at the address, before anything is saved. */
 export async function checkApp(input: z.infer<typeof checkSchema>): Promise<CheckOutcome> {
   const problem = addressProblem(input.serverUrl);
@@ -216,7 +223,7 @@ export async function addApp(input: z.infer<typeof addSchema>): Promise<SaveOutc
   };
   if (input.access === 'signin') {
     const prepared = await prepareSignIn(input.name, input.serverUrl, { clientId: input.clientId ?? '', clientSecret: input.clientSecret ?? '', acceptInsecure: false });
-    if (prepared.status !== 'ok') return refused(prepared.status === 'refused' ? prepared.message : 'Its sign-in page isn’t secure (https), so it can’t be added.');
+    if (prepared.status !== 'ok') return refused(whyNot(prepared, input.name, 'added'));
     data.authType = 'oauth';
     data.authConfig = encryptApiKey(prepared.authConfig);
   }
@@ -259,7 +266,7 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
 
   if (entry.access === 'signin' && (moved || input.clientId)) {
     const prepared = await prepareSignIn(input.name ?? entry.name, serverUrl, { clientId: input.clientId ?? '', clientSecret: input.clientSecret ?? '', acceptInsecure: false });
-    if (prepared.status !== 'ok') return refused(prepared.status === 'refused' ? prepared.message : 'Its sign-in page isn’t secure (https), so it can’t be used.');
+    if (prepared.status !== 'ok') return refused(whyNot(prepared, input.name ?? entry.name, 'used'));
     data.authConfig = encryptApiKey(prepared.authConfig);
   }
 

@@ -9,6 +9,8 @@ import { findSignIn, registerClient, type DiscoveryFetch } from '@/lib/mcp/oauth
 import { startOAuth } from '@/lib/mcp/oauth-start';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
+import { forgetCodesEnded } from '@/lib/app-codes-ended';
+import { canSignInItsOwnWay } from '@/lib/app-own-sign-in-read';
 import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/resolve';
 
 /**
@@ -20,10 +22,7 @@ import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/
  * - a person reaches it from the App's own page, never as a second App under "Connect another".
  */
 
-/** GitHub signs in through Universe's own GitHub App, which has its own panel. */
-const NOT_OFFERED = new Set(['github']);
-
-const offered = (app: ResolvedApp | null): app is ResolvedApp => !!app && !NOT_OFFERED.has(app.key) && app.baseConnect !== 'none';
+const offered = (app: ResolvedApp | null): app is ResolvedApp => !!app && canSignInItsOwnWay(app);
 
 export interface OwnSignInView {
   /** False for an App that needs no sign-in, and for GitHub. */
@@ -59,6 +58,8 @@ export type SaveOutcome =
   | { status: 'unknown_app' }
   /** Not https: nothing is saved until the super admin chooses. */
   | { status: 'insecure' }
+  /** The App wants Universe registered there first: a super admin does that once and brings back its Client ID. */
+  | { status: 'register'; developerUrl: string | null; message: string }
   | { status: 'refused'; message: string };
 
 const isSecure = (address: string): boolean => new URL(address).protocol === 'https:';
@@ -66,7 +67,12 @@ const isSecure = (address: string): boolean => new URL(address).protocol === 'ht
 /** Every request is made to the address that was checked, and no redirect is followed. */
 const fetcher: DiscoveryFetch = (url, init) => pinnedFetch(url, init);
 
-export type PreparedSignIn = { status: 'ok'; authConfig: string } | { status: 'insecure' } | { status: 'refused'; message: string };
+export type PreparedSignIn =
+  | { status: 'ok'; authConfig: string }
+  | { status: 'insecure' }
+  /** No client was typed and the App would not register one. */
+  | { status: 'register'; developerUrl: string | null }
+  | { status: 'refused'; message: string };
 
 /**
  * The sign-in setup of an App at an address: found at the address, with the client typed in or one registered there. Used for an App's own
@@ -89,7 +95,7 @@ export async function prepareSignIn(name: string, serverUrl: string, input: { cl
     if (!callbackUrl || validateOAuthCallbackUrl(callbackUrl)) return refused('Orbit’s own address isn’t set up for sign-ins, so nothing can be connected yet.');
     client = await registerClient(serverUrl, found, callbackUrl, fetcher);
   }
-  if (!client) return refused(`${name} needs a Client ID. Add it under Advanced.`);
+  if (!client) return { status: 'register', developerUrl: found.documentationUrl };
 
   const scopes = found.scopesSupported ?? [];
   const authConfig = JSON.stringify({
@@ -100,6 +106,8 @@ export async function prepareSignIn(name: string, serverUrl: string, input: { cl
     scopes: scopes.join(' '),
     scopesSupported: found.scopesSupported,
     ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
+    // Typed in by a super admin: told when the App stops accepting it, with where new ones are made (lib/app-codes-ended.ts)
+    ...(input.clientId ? { byHand: true, developerUrl: found.documentationUrl } : {}),
   });
   const setup = createMcpServerSchema.safeParse({ name, serverUrl, authType: 'oauth', authConfig });
   if (!setup.success) return refused(`The sign-in ${name} described can’t be used. Check the address.`);
@@ -143,6 +151,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   const prepared = await prepareSignIn(app.name, serverUrl, { clientId, clientSecret, acceptInsecure: !!input.acceptInsecure });
   if (prepared.status === 'insecure') return { status: 'insecure' };
   if (prepared.status === 'refused') return refused(prepared.message);
+  if (prepared.status === 'register') return { status: 'register', developerUrl: prepared.developerUrl, message: `${app.name} wants Universe to register first.` };
   const { authConfig } = prepared;
 
   const data = { name: app.name, serverUrl, authType: 'oauth', authConfig: encryptApiKey(authConfig), enabled: true, ownSignIn: true };
@@ -151,6 +160,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     create: { ...data, key: input.key, blurb: (app.blurb || app.name).slice(0, 200) },
     update: data,
   });
+  if (clientId) await forgetCodesEnded(input.key);
   return saved();
 }
 

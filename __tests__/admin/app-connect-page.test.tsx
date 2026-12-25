@@ -1,0 +1,184 @@
+/** @jest-environment jsdom */
+
+import React, { Suspense } from 'react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+
+/** "How should people's accounts connect?", one App's page, built to the approved pictures of 25 Dec. */
+
+const fetchMock = jest.fn();
+jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
+const replace = jest.fn();
+jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
+// The address comes to the page as a promise it reads with `use`: here the key is read at once
+jest.mock('react', () => ({ ...jest.requireActual('react'), use: (value: unknown) => value }));
+
+import AppConnectPage from '@/app/admin/ai-providers/apps/[key]/page';
+import { resolveRoute } from '@/app/admin/config/routes';
+
+const view = (over: Record<string, unknown> = {}) => ({
+  available: true,
+  name: 'Linear',
+  on: false,
+  address: '',
+  hasClient: false,
+  logo: null,
+  connected: 38,
+  uses: 312,
+  actions: 'changes',
+  readyMadeOn: true,
+  codesEnded: null,
+  register: { name: 'Universe', logo: 'https://orbit.example/assets/icon-512x512.png', returnAddress: 'https://orbit.example/api/mcp/oauth/callback' },
+  brick: { name: 'Scout', playUrl: 'https://play.example' },
+  ...over,
+});
+
+const works = { status: 'works', serverUrl: 'https://mcp.linear.app/mcp', checkedAt: '2026-12-25T06:14:00.000Z' };
+
+type Reply = { status?: number; body: unknown };
+/** The page's server: what it reads, what a check says and what a save answers. A save that works changes what is read next. */
+function serve(options: { page?: ReturnType<typeof view>; check?: unknown; put?: (body: Record<string, unknown>) => Reply } = {}) {
+  let page = options.page ?? view();
+  fetchMock.mockImplementation((_url: string, init?: { method?: string; body?: string }) => {
+    const answer = ({ status = 200, body }: Reply) => Promise.resolve({ ok: status < 300, status, json: () => Promise.resolve(body) });
+    if (init?.method === 'POST') return answer({ body: options.check ?? works });
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(init.body ?? '{}') as Record<string, unknown>;
+      const said = options.put?.(body) ?? { body: {} };
+      if ((said.status ?? 200) < 300) page = { ...page, on: !!body.on, address: (body.serverUrl as string | undefined) ?? page.address };
+      return answer(said);
+    }
+    return answer({ body: page });
+  });
+}
+
+const sent = (method: string) => fetchMock.mock.calls.filter(([, init]) => init?.method === method).map(([url, init]) => [url, JSON.parse(init.body)]);
+const open = async () => {
+  render(
+    <Suspense fallback={null}>
+      <AppConnectPage params={{ key: 'linear' } as unknown as Promise<{ key: string }>} />
+    </Suspense>,
+  );
+  await screen.findByTestId('connect-people');
+};
+const click = async (testId: string) => {
+  await act(async () => {
+    fireEvent.click(screen.getByTestId(testId));
+  });
+};
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  replace.mockReset();
+});
+
+describe('How an App’s accounts connect', () => {
+  it('goes back to the Apps, from the bar at the top of Orbit', () => {
+    expect(resolveRoute('/admin/ai-providers/apps/linear')).toEqual(expect.objectContaining({ parent: '/admin/ai-providers/apps', parentTitle: 'Apps' }));
+    expect(resolveRoute('/admin/ai-providers/apps')).toEqual(expect.objectContaining({ title: 'Apps', parent: '/admin/ai-providers' }));
+  });
+
+  it('shows both ways, what each costs Universe, how many have it, and that they keep what they have', async () => {
+    serve({ page: view({ on: true, address: 'https://mcp.linear.app/mcp' }) });
+    await open();
+    expect(screen.getByTestId('connect-people')).toHaveTextContent('38 people use it');
+    expect(screen.getByText('How should people’s Linear accounts connect?')).toBeInTheDocument();
+    expect(screen.getByTestId('connect-straight')).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByTestId('connect-link')).toHaveTextContent('mcp.linear.app/mcp');
+    await waitFor(() => expect(screen.getByTestId('connect-checked')).toHaveTextContent(/^Checked today, /));
+    expect(screen.getByTestId('connect-status')).toHaveTextContent('Working');
+    expect(screen.getByText('Costs Universe nothing')).toBeInTheDocument();
+    expect(screen.getByText('Each use costs Universe a small amount')).toBeInTheDocument();
+    expect(screen.getByTestId('connect-uses')).toHaveTextContent('312 uses this month');
+    expect(screen.getByTestId('connect-keep')).toHaveTextContent('The 38 people already connected keep what they have. This is for new ones, and you can switch back any time.');
+    // No badge that says which to take, and nothing about renewing a secret
+    expect(screen.queryByText(/recommended/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/once a year|expires/i)).not.toBeInTheDocument();
+  });
+
+  it('checks the typed website and, when it works, picks the straight way with the link it found', async () => {
+    serve();
+    await open();
+    expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'true');
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'linear.app' } });
+    await click('connect-use');
+    expect(sent('POST')[0]).toEqual(['/api/admin/apps-sign-in/linear', { address: 'linear.app' }]);
+    await waitFor(() => expect(screen.getByTestId('connect-straight')).toHaveAttribute('aria-checked', 'true'));
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: 'https://mcp.linear.app/mcp' }]]);
+  });
+
+  it('switches back to Composio with one tap', async () => {
+    serve({ page: view({ on: true, address: 'https://mcp.linear.app/mcp' }) });
+    await open();
+    await click('connect-composio');
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
+    await waitFor(() => expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'true'));
+  });
+
+  it.each([
+    ['no_link', 'No MCP link on that website.'],
+    ['no_sign_in', 'We couldn’t find a sign-in at this address.'],
+    ['takes_key', 'asks for a key, not a sign-in'],
+    ['not_public', 'That isn’t a public web address.'],
+  ])('says why an address cannot be used (%s), and saves nothing', async (reason, said) => {
+    serve({ check: { status: 'none', reason } });
+    await open();
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'linear.app' } });
+    await click('connect-use');
+    expect(screen.getByTestId('connect-problem')).toHaveTextContent(said);
+    expect(sent('PUT')).toEqual([]);
+  });
+
+  it('asks before using an address that is not secure', async () => {
+    serve({ check: { ...works, serverUrl: 'http://mcp.linear.app/mcp' }, put: (body) => (body.acceptInsecure ? { body: {} } : { status: 409, body: { code: 'insecure' } }) });
+    await open();
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'http://mcp.linear.app/mcp' } });
+    await click('connect-use');
+    expect(screen.getByTestId('connect-error')).toHaveTextContent('isn’t secure');
+    await click('connect-anyway');
+    expect(sent('PUT')[1]).toEqual(['/api/admin/apps-sign-in/linear', { on: true, serverUrl: 'http://mcp.linear.app/mcp', acceptInsecure: true }]);
+  });
+
+  it('shows how to register first only for an App that wants it, with the Brick or by hand', async () => {
+    serve({ page: view({ name: 'Pearl CRM', connected: 0 }), check: { status: 'register', serverUrl: 'https://mcp.pearlcrm.example/mcp', developerUrl: 'https://developers.pearlcrm.example/apps', help: 'sealed-token', checkedAt: works.checkedAt } });
+    await open();
+    expect(screen.queryByTestId('connect-register')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'pearlcrm.example' } });
+    await click('connect-use');
+    expect(screen.getByText('Pearl CRM wants Universe to register first')).toBeInTheDocument();
+    expect(screen.getByTestId('connect-people')).toHaveTextContent('New App, not connected yet');
+    expect(screen.getByTestId('connect-start')).toHaveTextContent('Start with Scout');
+    expect(screen.getByTestId('connect-start')).toHaveAttribute('href', 'https://play.example/#connectHelp=sealed-token');
+    expect(screen.getByTestId('connect-open')).toHaveAttribute('href', 'https://developers.pearlcrm.example/apps');
+    expect(screen.getByText('developers.pearlcrm.example')).toBeInTheDocument();
+    expect(screen.getByTestId('connect-ends')).toHaveTextContent('Orbit tells you and links back here');
+
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    await click('connect-copy');
+    expect(writeText).toHaveBeenCalledWith('Name: Universe\nLogo: https://orbit.example/assets/icon-512x512.png\nReturn address: https://orbit.example/api/mcp/oauth/callback');
+
+    await click('connect-paste');
+    expect(screen.getByTestId('connect-save-codes')).toBeDisabled();
+    fireEvent.change(screen.getByTestId('connect-client-id'), { target: { value: 'the-id' } });
+    fireEvent.change(screen.getByTestId('connect-client-secret'), { target: { value: 'the-secret' } });
+    await click('connect-save-codes');
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: 'https://mcp.pearlcrm.example/mcp', clientId: 'the-id', clientSecret: 'the-secret' }]]);
+    await waitFor(() => expect(screen.queryByTestId('connect-register')).not.toBeInTheDocument());
+  });
+
+  it('opens at the steps for new codes when the App stopped accepting the ones it had', async () => {
+    serve({ page: view({ on: true, address: 'https://mcp.linear.app/mcp', codesEnded: { developerUrl: null, help: 'sealed-token' } }) });
+    await open();
+    expect(screen.getByText('Linear stopped accepting Universe’s codes')).toBeInTheDocument();
+    expect(screen.getByTestId('connect-people')).toHaveTextContent('38 people use it');
+    await click('connect-keep-composio');
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
+  });
+
+  it('says so for an App people do not connect their own account to, and sends anyone else home', async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) });
+    render(<AppConnectPage params={{ key: 'linear' } as unknown as Promise<{ key: string }>} />);
+    expect(await screen.findByTestId('connect-missing')).toBeInTheDocument();
+  });
+});

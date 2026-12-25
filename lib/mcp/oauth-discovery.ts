@@ -33,6 +33,8 @@ export interface FoundSignIn {
   authMethodsSupported: string[] | null;
   /** Only over https: the sign-in and the client secret are sent there. */
   revocationUrl: string | null;
+  /** The app's page for developers, when its metadata names one (RFC 8414 `service_documentation`). Only https. */
+  documentationUrl: string | null;
   source: 'mcp_401' | 'well_known';
 }
 
@@ -335,7 +337,10 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Pr
   const revocation = (metadata as unknown as { revocation_endpoint?: unknown }).revocation_endpoint;
   const revocationUrl = typeof revocation === 'string' && revocation.startsWith('https://') && isExternalUrl(revocation) ? revocation : null;
 
-  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, revocationUrl, source: metadataSource! };
+  const documentation = (metadata as unknown as { service_documentation?: unknown }).service_documentation;
+  const documentationUrl = typeof documentation === 'string' && documentation.startsWith('https://') && isExternalUrl(documentation) ? documentation : null;
+
+  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, revocationUrl, documentationUrl, source: metadataSource! };
 }
 
 /**

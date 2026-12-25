@@ -27,6 +27,9 @@ function allHttps(serverUrl: string, authConfig: string | null): boolean {
   }
 }
 
+/** Whether an App can be given its own sign-in: one that needs a sign-in. GitHub signs in through Universe's own GitHub App, which has its own panel. */
+export const canSignInItsOwnWay = (app: { key: string; baseConnect: string }): boolean => app.key !== 'github' && app.baseConnect !== 'none';
+
 /** Of these App keys, the ones that have their own sign-in now, or had it (`on: false`). */
 export async function ownSignIns(keys: readonly string[]): Promise<Map<string, OwnSignIn>> {
   if (keys.length === 0) return new Map();

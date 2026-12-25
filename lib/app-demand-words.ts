@@ -98,28 +98,91 @@ export function costTotalNote(cost: CostCompleteness): string | null {
   return null;
 }
 
-/** "New sign-ins use" on an App's sheet: the ready-made way, or the App's own sign-in (lib/app-own-sign-in.ts). */
+/** What an App's sheet says about its own sign-in, which is chosen on the App's page (connectWords). */
 export const signInWords = {
-  title: 'New sign-ins use',
-  readyMade: 'Composio',
-  readyMadeLine: 'The default.',
-  own: (app: string) => `${app}’s own sign-in`,
-  ownLine: 'Pick it when we have the details and it works better than Composio.',
-  address: (app: string) => `${app}’s address`,
-  addressLine: 'Save checks this address and finds the sign-in from it.',
-  advanced: 'Advanced',
-  advancedLine: 'Client ID and secret, optional',
-  clientId: 'Client ID',
-  clientSecret: 'Client secret',
-  onlyIfGiven: (app: string) => `Only if ${app} gave you one`,
-  saved: 'Saved. Leave empty to keep it.',
-  insecure: 'This address isn’t secure. Others could read what is sent to it, including sign-ins.',
-  saveAnyway: 'Save anyway',
   /** Under "Runs on" while the own sign-in is picked: the choice there is for the older connections only. */
   runsOnOnly: (app: string) => `Only for ${app} connections people made before.`,
-  note: (app: string) => `New sign-ins go straight to ${app}, and people see “No Universe fee · uses your own ${app} account”. People who already connected ${app} keep the connection they have. You can move it back any time.`,
+  note: (app: string) => `New sign-ins go straight to ${app}, and people see “No Universe fee. ${app} may charge you.” People who already connected ${app} keep the connection they have. You can move it back any time.`,
   backNote: (app: string) => `New sign-ins use Composio again. People who signed in on ${app}’s own page keep that connection. You can move it back any time.`,
-  failed: 'Could not save the sign-in. Try again.',
+} as const;
+
+/** The page of one App: "How should people's accounts connect?" */
+export const connectWords = {
+  open: 'How people’s accounts connect',
+  people: (n: number) => (n === 0 ? 'Nobody has connected it yet' : n === 1 ? '1 person uses it' : `${n.toLocaleString('en')} people use it`),
+  newApp: 'New App, not connected yet',
+  working: 'Working',
+  notWorking: 'Not working',
+  question: (app: string) => `How should people’s ${app} accounts connect?`,
+  same: (app: string) => `People do the same either way: tap Connect, sign in to their own ${app} once, done.`,
+  straight: (app: string) => `Straight to ${app}`,
+  straightLine: (app: string) => `Uses ${app}’s own MCP link. No company in between.`,
+  costsNothing: 'Costs Universe nothing',
+  nothingToRenew: 'Nothing for you to set up or renew',
+  changes: 'Reads, adds and changes',
+  reads: 'Reads only',
+  composio: 'Through Composio',
+  composioLine: 'The company that connects most of our Apps. For Apps with no MCP link, or when theirs works less well.',
+  eachUse: 'Each use costs Universe a small amount',
+  usesThisMonth: (n: number) => `${n.toLocaleString('en')} ${n === 1 ? 'use' : 'uses'} this month`,
+  noFee: 'No Universe fee for the people using it',
+  checked: (when: string) => `Checked ${when}`,
+  checking: 'Checking…',
+  keep: (n: number) =>
+    n === 0
+      ? 'This is for new connections, and you can switch back any time.'
+      : `${n === 1 ? 'The 1 person already connected keeps what they have' : `The ${n.toLocaleString('en')} people already connected keep what they have`}. This is for new ones, and you can switch back any time.`,
+  linkLabel: (app: string) => `${app}’s website or MCP link`,
+  useLink: 'Check and use it',
+  changeLink: 'Change the link',
+  noLink: (app: string) => `No MCP link on that website. Paste the MCP link from ${app}’s help pages.`,
+  noSignIn: (app: string) => `We couldn’t find a sign-in at this address. Check it in ${app}’s help pages.`,
+  takesKey: (app: string) => `${app}’s link asks for a key, not a sign-in. People can add it with “Add a custom App”.`,
+  notPublic: 'That isn’t a public web address. Check it and try again.',
+  insecure: 'This address isn’t secure. Others could read what is sent to it, including sign-ins.',
+  useAnyway: 'Use it anyway',
+  failed: 'Could not save. Try again.',
+  loadFailed: 'Could not load this App.',
+  tryAgain: 'Try again',
+  notFound: 'People don’t connect their own account to this App.',
+  endedTitle: (app: string) => `${app} stopped accepting Universe’s codes`,
+  endedLine: (app: string) => `New sign-ins to ${app} fail until new codes are added.`,
+
+  registerTitle: (app: string) => `${app} wants Universe to register first`,
+  registerLine: 'A few Apps do. You do it once, for everyone. People still just tap Connect.',
+  brickTitle: (brick: string) => `${brick} can do this with you`,
+  brickLine: (app: string) => `It opens ${app}’s page and fills in the form. You sign in and press Create.`,
+  brickStart: (brick: string) => `Start with ${brick}`,
+  /** Put in the chat with their Brick, unsent. The codes stay on the screen: they are never written into a chat. */
+  askBrick: (given: { app: string; developerUrl: string | null; name: string; logo: string | null; returnAddress: string | null; page: string | null }) =>
+    [
+      `Help me register Universe with ${given.app}, so people can connect their ${given.app} accounts.`,
+      given.developerUrl ? `Open ${given.developerUrl} on your computer and start a new sign-in (OAuth) app.` : `Find ${given.app}’s page for developers, open it on your computer and start a new sign-in (OAuth) app.`,
+      'Fill in the form:',
+      `Name: ${given.name}`,
+      given.logo && `Logo: ${given.logo}`,
+      given.returnAddress && `Return address: ${given.returnAddress}`,
+      'Stop before Create. I’ll sign in and press it myself.',
+      `Don’t write the Client ID or secret in this chat: leave them on the screen and I’ll paste them into Orbit${given.page ? `: ${given.page}` : '.'}`,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  yourself: 'Or do it yourself',
+  openPage: (app: string) => `Open ${app}’s page for developers`,
+  findPage: (app: string) => `It is usually linked from ${app}’s help pages.`,
+  open_: 'Open',
+  pasteThere: 'Paste these there',
+  pasteThereLine: 'Universe’s name, logo and return address',
+  copyAll: 'Copy all',
+  copied: 'Copied',
+  codes: (app: string) => `Paste back the two codes ${app} gives you`,
+  codesLine: (app: string) => `${app} calls them Client ID and Client secret`,
+  paste: 'Paste',
+  clientId: 'Client ID',
+  clientSecret: 'Client secret',
+  save: 'Save',
+  keepReadyMade: 'Keep using Composio for now',
+  ends: (app: string) => `If ${app} ever ends those codes, Orbit tells you and links back here. Nobody has to remember a date.`,
 } as const;
 
 /** The search over every App, used or not. */

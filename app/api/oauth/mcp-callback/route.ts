@@ -7,6 +7,7 @@ import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
+import { tellCodesEnded } from '@/lib/app-codes-ended';
 
 export const runtime = 'nodejs';
 
@@ -447,6 +448,8 @@ async function exchangeCodeForTokens(
     if (!response.ok) {
       const errorText = await response.text().catch(() => '');
       console.error(`[OAuthCallback] Token exchange HTTP ${response.status}: ${errorText}`);
+      // The App no longer accepts the client itself: for codes a super admin typed in, they are told (once)
+      if (/"error"\s*:\s*"invalid_client"/.test(errorText)) await tellCodesEnded(clientId);
       return null;
     }
 
