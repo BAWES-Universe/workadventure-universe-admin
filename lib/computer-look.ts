@@ -169,7 +169,7 @@ async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unk
     let gone: NotNow | null = null;
     const done = await readBesideJob(botId, (stillOn) =>
       // Marked as a look, which a rest or a take-over waits for on whichever server it runs
-      underLookLock(botId, async () => {
+      underLookLock(botId, async (inTime) => {
         // Read again right before the command: the job may have ended, the machine gone to rest or control started to move while the provider was asked
         const [still, holding] = await Promise.all([
           prisma.brickComputer.findUnique({ where: { botId } }),
@@ -178,6 +178,8 @@ async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unk
         if (still?.controlState === 'fencing' || still?.controlState === 'returning') gone = 'changing_hands';
         // A rest that stopped waiting for this look has gone ahead: a command now would wake the computer again
         else if (!stillOn() || !still || still.providerRef !== ref || !still.enabled || still.machine !== 'working' || holding === 0) gone = 'asleep';
+        // Reads that dragged (a full pool) leave too little of the time a rest waits: then nothing goes out
+        if (!gone && !inTime()) gone = 'unreachable';
         return gone ? null : provider.exec(ref, lookCommand(ask), { timeoutMs: LOOK_TIMEOUT_MS });
       }),
     );

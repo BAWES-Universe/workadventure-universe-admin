@@ -23,7 +23,8 @@ import { holdScreenWrites, readBesideJob, resetScreenHomeForTests, untilScreenWr
 import { POST } from '@/app/api/bots/[id]/computer-look/route';
 import { LOOKS_A_MINUTE, resetLooksForTests } from '@/lib/computer-look';
 import { saveMeterSettings } from '@/lib/meter';
-import { underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
+import { resetLookMarksForTests, underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
+import { connect, createServer, type Socket } from 'node:net';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -199,6 +200,12 @@ run('a Brick looks at its own computer, in a real database', () => {
 
   const marks = async () => Number((await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n);
 
+  /** Marks are let go of behind the answer: wait for the database to show it. */
+  const settled = async (count: number) => {
+    for (let tries = 0; (await marks()) !== count && tries < 300; tries++) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await marks()).toBe(count);
+  };
+
   it('any number of fences and looks run at once, none waits for another, and nothing stays held', async () => {
     const before = await marks();
     let inside = 0;
@@ -213,7 +220,7 @@ run('a Brick looks at its own computer, in a real database', () => {
     expect(await marks()).toBeGreaterThan(before);
     open();
     expect(await Promise.all(all)).toEqual(Array(24).fill('done'));
-    expect(await marks()).toBe(before);
+    await settled(before);
   });
 
   it('two looks at once never read each other as a fence', async () => {
@@ -226,10 +233,10 @@ run('a Brick looks at its own computer, in a real database', () => {
     const before = await marks();
     await expect(withLooksHeldOff('no-such-brick', async () => { times++; throw new Error('fence broke'); })).rejects.toThrow('fence broke');
     expect(times).toBe(1);
-    expect(await marks()).toBe(before);
+    await settled(before);
   });
 
-  it('a lost connection lets go of the marks, and the next one is made on a new one', async () => {
+  it('a lost connection takes its live marks again, and leaves none behind', async () => {
     const before = await marks();
     let open!: () => void;
     const gate = new Promise<void>((resolve) => { open = resolve; });
@@ -237,13 +244,63 @@ run('a Brick looks at its own computer, in a real database', () => {
     const running = withLooksHeldOff('lost-brick', async () => { inside = true; await gate; return 'done'; });
     while (!inside) await new Promise((resolve) => setTimeout(resolve, 20));
     await prisma.$queryRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(await marks()).toBe(before);
-    expect(await underLookLock('lost-brick', async () => 'sent')).toBe('sent');
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    // Still fenced, on a new connection
+    expect(await underLookLock('lost-brick', async () => 'sent')).toBe('fenced');
     open();
     expect(await running).toBe('done');
-    expect(await marks()).toBe(before);
+    await settled(before);
+    expect(await underLookLock('lost-brick', async () => 'sent')).toBe('sent');
   });
+
+  it('a connection that stops answering delays nothing for ever, and leaves no mark behind', async () => {
+    const before = await marks();
+    const real = new URL(process.env.DATABASE_URL!);
+    let silent = false;
+    const waiting: (() => void)[] = [];
+    const sockets: Socket[] = [];
+    // Everything goes through to the database until told to be silent: then nothing is passed on, in either direction, and nothing is closed
+    const proxy = createServer((near) => {
+      const far = connect(Number(real.port || 5432), real.hostname);
+      sockets.push(near, far);
+      for (const [from, to] of [[near, far], [far, near]]) {
+        from.on('data', (chunk) => { if (!silent) to.write(chunk); else waiting.push(() => to.write(chunk)); });
+        from.on('error', () => undefined);
+      }
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const direct = process.env.DATABASE_URL;
+    const through = new URL(direct!);
+    through.hostname = '127.0.0.1';
+    through.port = String((proxy.address() as { port: number }).port);
+    try {
+      resetLookMarksForTests();
+      process.env.DATABASE_URL = through.toString();
+      expect(await underLookLock('quiet-brick', async () => 'sent')).toBe('sent');
+      await settled(before);
+
+      // A mark is held when the connection goes quiet: letting go of it does not delay the answer
+      let began = 0;
+      expect(await underLookLock('quiet-brick', async () => { silent = true; began = Date.now(); return 'sent'; })).toBe('sent');
+      expect(Date.now() - began).toBeLessThan(1_000);
+
+      // A fence still starts, and a look says it cannot be marked, in bounded time
+      began = Date.now();
+      expect(await withLooksHeldOff('quiet-brick', async () => 'fenced anyway')).toBe('fenced anyway');
+      await expect(underLookLock('quiet-brick', async () => 'sent')).rejects.toThrow();
+      expect(Date.now() - began).toBeLessThan(20_000);
+
+      silent = false;
+      waiting.length = 0;
+      await settled(before);
+      expect(await underLookLock('quiet-brick', async () => 'sent')).toBe('sent');
+    } finally {
+      process.env.DATABASE_URL = direct;
+      resetLookMarksForTests();
+      sockets.forEach((socket) => socket.destroy());
+      proxy.close();
+    }
+  }, 60_000);
 
   it('a computer the provider says is asleep is not sent a command (a command would wake it)', async () => {
     const khalid = await person('dozed');

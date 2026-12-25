@@ -3172,9 +3172,9 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
  */
 async function keepInventory(botId: string, providerRef: string, provider: Provider): Promise<void> {
   await readBesideJob(botId, async (stillOn) => {
-    const inventory = await underLookLock(botId, async () => {
+    const inventory = await underLookLock(botId, async (inTime) => {
       const row = await prisma.brickComputer.findUnique({ where: { botId } });
-      if (!stillOn() || row?.providerRef !== providerRef || row.machine !== 'working') return null;
+      if (!stillOn() || !inTime() || row?.providerRef !== providerRef || row.machine !== 'working') return null;
       return takeInventory((command) => provider.exec(providerRef, command, { timeoutMs: 15_000 }), new Date());
     });
     if (!inventory || inventory === 'fenced') return;
