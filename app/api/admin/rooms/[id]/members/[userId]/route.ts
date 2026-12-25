@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { accessDetailFor, forbiddenResponse, getViewer, unauthorizedResponse } from '@/lib/access-scope';
+import { accessDetailFor, forbiddenResponse, getViewer, unauthorizedResponse, type Viewer } from '@/lib/access-scope';
 import { accessFor, worldsAllowing } from '@/lib/role-access';
+import { EVERYONE_KEY, MEMBER_KEY } from '@/lib/roles';
+import { seesHiddenRoles } from '@/lib/universe-route';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,6 +14,18 @@ async function mayInvite(user: { id: string }, universeId: string, worldId: stri
   if (!access) return false;
   const worlds = worldsAllowing(access, 'INVITE_AND_REMOVE');
   return worlds === 'all' || (worldId === null ? worlds.length > 0 : worlds.includes(worldId));
+}
+
+/** Role keys this viewer may be told: a hidden badge is only for people who change or give roles, and for yourself. */
+async function shownTags(viewer: Viewer, universeId: string, userId: string, tags: string[]): Promise<string[]> {
+  if (viewer.kind !== 'user' || viewer.user.id === userId || tags.every((tag) => tag === MEMBER_KEY)) return tags;
+  const hidden = await prisma.role.findMany({
+    where: { universeId, showBadge: false, key: { in: tags, notIn: [MEMBER_KEY, EVERYONE_KEY] } },
+    select: { key: true },
+  });
+  if (hidden.length === 0) return tags;
+  const access = await accessFor(prisma, universeId, viewer.user);
+  return access && seesHiddenRoles(access) ? tags : tags.filter((tag) => !hidden.some((role) => role.key === tag));
 }
 
 /**
@@ -59,7 +73,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       status: user.isGuest ? 'guest' : owner ? 'owner' : member ? 'member' : invitation ? 'invited' : 'none',
       // In the universe, through other worlds: the card says they are not in this world, not that they are not in it at all
       inUniverse: !!inUniverse,
-      tags: [...new Set(memberships.flatMap((membership) => membership.tags))],
+      tags: await shownTags(viewer, universeId, userId, [...new Set(memberships.flatMap((membership) => membership.tags))]),
       canInvite: canInvite && !user.isGuest && !owner && !member && !invitation,
     }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {

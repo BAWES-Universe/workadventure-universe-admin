@@ -53,20 +53,20 @@ export function VisitorMembership({ roomId, userId, name, woka, scope = 'room' }
       {membership && (
         <>
           <p role="status" className="text-sm font-semibold">
-            {membership.status === 'owner' ? 'Universe owner' : membership.status === 'member' ? 'Already a member' : membership.status === 'invited' ? 'Invitation pending' : membership.inUniverse && !wholeUniverse ? `Not in ${membership.world.name}` : universeName ? `Not in ${universeName}` : 'Not a member'}
+            {membership.status === 'owner' ? 'Universe owner' : membership.status === 'member' ? `Member of ${placeName}` : membership.status === 'invited' ? 'Invitation pending' : membership.inUniverse && !wholeUniverse ? `Not in ${membership.world.name}` : universeName ? `Not in ${universeName}` : 'Not a member'}
           </p>
           {scope !== 'room' && membership.universeId && (membership.status === 'owner' || membership.status === 'member') ? (
             <MemberPlaces universeId={membership.universeId} userId={userId} fallback={<RolePills roles={membership.tags} />} />
           ) : (
             membership.status === 'member' && <RolePills roles={membership.tags} />
           )}
-          <p className="text-xs text-muted-foreground">
-            {membership.status === 'invited'
-              ? `They become a member of ${universeName ?? placeName} once they accept.`
-              : membership.canInvite
-                ? 'You pick their roles and worlds before the invite goes.'
-                : wholeUniverse ? `Membership applies to ${placeName} and its worlds.` : `Membership applies to ${placeName} and all its rooms.`}
-          </p>
+          {(membership.status === 'invited' || membership.canInvite) && (
+            <p className="text-xs text-muted-foreground">
+              {membership.status === 'invited'
+                ? `They become a member of ${universeName ?? placeName} once they accept.`
+                : 'You pick their roles and worlds before the invite goes.'}
+            </p>
+          )}
           {membership.canInvite && membership.universeId && (
             <Button className="h-11 justify-self-start rounded-full" onClick={() => setInviting(true)}>
               <UserPlus size={16} aria-hidden="true" />Invite as member

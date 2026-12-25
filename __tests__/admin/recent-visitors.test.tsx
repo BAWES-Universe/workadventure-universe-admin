@@ -180,7 +180,7 @@ describe('Recent visitors', () => {
     });
     render(<RecentVisitors scope="room" id="r1" />);
     fireEvent.click(await screen.findByRole('button', { name: 'Omar, 1 minute ago' }));
-    expect(await screen.findByText(status === 'member' ? 'Already a member' : status === 'invited' ? 'Invitation pending' : 'Universe owner')).toBeTruthy();
+    expect(await screen.findByText(status === 'member' ? 'Member of HQ' : status === 'invited' ? 'Invitation pending' : 'Universe owner')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Invite as member' })).toBeNull();
   });
 
@@ -236,11 +236,11 @@ describe('Recent visitors', () => {
       '/api/admin/rooms/r1/members/omar': { world: { id: 'w1', name: 'HQ' }, status: 'member', tags: [], canInvite: false },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(await screen.findByText('Already a member')).toBeTruthy();
+    expect(await screen.findByText('Member of HQ')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByTestId('visitor-sheet')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: 'Omar, 1 minute ago' }));
-    expect(await screen.findByText('Already a member')).toBeTruthy();
+    expect(await screen.findByText('Member of HQ')).toBeTruthy();
     expect(fetchMock.mock.calls.filter(([path]) => path === '/api/admin/rooms/r1/members/omar')).toHaveLength(3);
   });
 
@@ -295,7 +295,8 @@ describe('Recent visitors', () => {
     });
     render(<RecentVisitors scope={scope} id="x1" />);
     fireEvent.click(await screen.findByRole('button', { name: 'Omar, 1 minute ago' }));
-    expect(await screen.findByText('Already a member')).toBeTruthy();
+    expect(await screen.findByText(scope === 'universe' ? 'Member of BAWES' : 'Member of HQ')).toBeTruthy();
+    expect(screen.queryByText(/Membership applies/)).toBeNull();
     expect(fetchMock).toHaveBeenCalledWith(`/api/admin/rooms/r1/members/omar${scope === 'universe' ? '?scope=universe' : ''}`);
   });
 
@@ -307,7 +308,7 @@ describe('Recent visitors', () => {
     render(<RecentVisitors scope="universe" id="u1" />);
     fireEvent.click(await screen.findByRole('button', { name: 'Omar, 1 minute ago' }));
     expect(await screen.findByText('Not in BAWES')).toBeTruthy();
-    expect(screen.getByText('Membership applies to BAWES and its worlds.')).toBeTruthy();
+    expect(screen.queryByText(/Membership applies/)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Invite as member' })).toBeNull();
   });
 

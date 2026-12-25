@@ -9,6 +9,7 @@ const db = {
   worldMember: { findMany: jest.fn() },
   universeMember: { findUnique: jest.fn() },
   membershipInvitation: { findFirst: jest.fn() },
+  role: { findMany: jest.fn() },
 };
 jest.mock('@/lib/db', () => ({
   get prisma() {
@@ -23,6 +24,8 @@ jest.mock('@/lib/access-scope', () => ({
 }));
 const mockWorlds = jest.fn();
 jest.mock('@/lib/role-access', () => ({ accessFor: jest.fn(async () => ({})), worldsAllowing: () => mockWorlds() }));
+const mockSeesHidden = jest.fn();
+jest.mock('@/lib/universe-route', () => ({ seesHiddenRoles: () => mockSeesHidden() }));
 
 async function card(scope?: 'universe') {
   const request = new NextRequest(`http://orbit.test/api/admin/rooms/r1/members/omar${scope ? `?scope=${scope}` : ''}`);
@@ -37,6 +40,15 @@ beforeEach(() => {
   // In another world of the universe, not in the room's.
   db.worldMember.findMany.mockImplementation(async ({ where }: { where: { worldId?: string } }) => (where.worldId ? [] : [{ tags: ['member'] }, { tags: ['member', 'editor'] }]));
   mockWorlds.mockReturnValue(['w2']);
+  db.role.findMany.mockResolvedValue([]);
+  mockSeesHidden.mockReturnValue(false);
+});
+
+it('leaves a hidden-badge role out for someone who does not change or give roles', async () => {
+  db.role.findMany.mockResolvedValue([{ key: 'editor' }]);
+  expect((await card('universe')).tags).toEqual(['member']);
+  mockSeesHidden.mockReturnValue(true);
+  expect((await card('universe')).tags).toEqual(['member', 'editor']);
 });
 
 it('judges a room or world card on that world only', async () => {
