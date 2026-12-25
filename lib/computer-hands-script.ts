@@ -547,10 +547,16 @@ const send = (method, params = {}) => new Promise((resolve, reject) => {
   waiting.set(++id, (m) => (m.error ? reject(new Error(m.error.message)) : resolve(m.result)));
   socket.send(JSON.stringify({ id, method, params }));
 });
-const evaluate = async (expression) => {
-  const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true });
+const evaluate = async (expression, contextId) => {
+  const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true, ...(contextId ? { contextId } : {}) });
   if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
   return r.result.value;
+};
+// A world of the script's own on the same page: what the page's scripts replaced is not replaced here
+const apart = async () => {
+  const { frameTree } = await send("Page.getFrameTree");
+  const { executionContextId } = await send("Page.createIsolatedWorld", { frameId: frameTree.frame.id });
+  return (expression) => evaluate(expression, executionContextId);
 };
 const settle = () => new Promise((r) => setTimeout(r, 1200));
 const read = () => evaluate('document.title + "\\\\n" + location.href + "\\\\n\\\\n" + (document.body?.innerText ?? "").slice(0, 15000)');
@@ -559,10 +565,17 @@ try {
   if (args.action === "open") { await send("Page.navigate", { url: args.url }); await settle(); console.log(await read()); }
   else if (args.action === "text") console.log(await read());
   else if (args.action === "click") {
+    const check = await apart();
     const probe = "(" + ${JSON.stringify(PROBE_CLICK)} + ")";
-    const found = await evaluate(probe + "(" + JSON.stringify("look") + ", " + JSON.stringify(args.selector ?? "") + ", " + JSON.stringify(args.does ?? "") + ")");
+    const ask = (command) => check(probe + "(" + JSON.stringify(command) + ", " + JSON.stringify(args.selector ?? "") + ", " + JSON.stringify(args.does ?? "") + ")");
+    const found = await ask("look");
     if (!found) throw new Error("nothing on the page to click matches " + args.selector);
-    const { at, held } = found;
+    const { at } = found;
+    // The mouse goes there first: what is judged is what the button says with the mouse over it
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
+    await new Promise((r) => setTimeout(r, 250));
+    const { held, moved } = await ask("judge");
+    if (moved) throw new Error("the page moved before the click: look at it again");
     if (held) {
       // Not pressed without the mark of exactly this: the person is asked first
       const mark = createHash("sha256").update(JSON.stringify(held.holds)).digest("hex");
@@ -571,25 +584,24 @@ try {
         process.exit(${HELD_EXIT});
       }
     }
-    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
-    if (!(await evaluate(probe + "(" + JSON.stringify("still") + ")"))) throw new Error("the page moved before the click: look at it again");
     await send("Input.dispatchMouseEvent", { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount: 1 });
     await settle(); console.log(await read());
   } else if (args.action === "type") {
-    if (await evaluate("(" + ${JSON.stringify(SECRET_FIELD)} + ")(" + element + ")")) {
+    const check = await apart();
+    if (await check("(" + ${JSON.stringify(SECRET_FIELD)} + ")(" + element + ")")) {
       console.log("Not typed: a password or card field is typed by the person themselves.");
       process.exit(${SECRET_EXIT});
     }
     // Typed as a keyboard does it, so a page that keeps its own copy of the field (React and the like) sees it
-    const found = await evaluate("(() => { const el = " + element + "; if (!el) return false; el.scrollIntoView({ block: 'center' }); el.focus(); if (el.select) el.select(); else if (el.isContentEditable) getSelection().selectAllChildren(el); else return false; return true; })()");
+    const found = await check("(() => { const el = " + element + "; if (!el) return false; el.scrollIntoView({ block: 'center' }); el.focus(); if (el.select) el.select(); else if (el.isContentEditable) getSelection().selectAllChildren(el); else return false; return true; })()");
     if (!found) throw new Error("no field on the page matches " + args.selector);
     // A line break in a one-line field would send its form
-    const oneLine = await evaluate(element + ".tagName === 'INPUT'");
+    const oneLine = await check(element + ".tagName === 'INPUT'");
     if (args.text) await send("Input.insertText", { text: oneLine ? args.text.replace(/[\\r\\n]+/g, " ") : args.text });
     else for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
     await new Promise((r) => setTimeout(r, 300));
-    const holds = await evaluate("(() => { const el = " + element + "; if (!el) return null; const v = el.value ?? el.innerText ?? ''; return el.type === 'password' ? v.length + ' characters' : JSON.stringify(v.slice(0, 2000)); })()");
+    const holds = await check("(() => { const el = " + element + "; if (!el) return null; const v = el.value ?? el.innerText ?? ''; return el.type === 'password' ? v.length + ' characters' : JSON.stringify(v.slice(0, 2000)); })()");
     console.log(holds === null ? "typed; the field is no longer on the page" : "the field now holds " + holds);
   } else if (args.action === "look") {
     if (args.phone) await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });

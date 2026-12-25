@@ -23,6 +23,10 @@ export const SECRET_FIELD = `(el) => {
 const PAY_WORDS = String.raw`(?<![a-z])(pay|buy|purchase|check[- ]?out|place (the |your |my )?order|complete (the |your |my )?(order|purchase|booking|payment)|order now|subscribe|donate|book now|transfer|withdraw|top ?up|upgrade|bezahlen|kaufen|bestellen|payer|acheter|commander|pagar|comprar|paga|acquista|afrekenen|betalen)(?![a-z])|оплатить|купить|支付|付款|购买|下单|ادفع|شراء|اشتر|اطلب|احجز|اشترك|تبرع|تحويل|حوّل`;
 const SEND_WORDS = String.raw`(?<![a-z])(send|post|publish|submit|confirm|delete|erase|reply|sign ?up|register|unsubscribe|deactivate|remove (the |my |this )?(account|card|member|user|page|project|post|all)|(close|cancel) (the |my )?(account|subscription|order|booking)|senden|löschen|envoyer|supprimer|enviar|eliminar)(?![a-z])|отправить|удалить|发送|删除|提交|أرسل|إرسال|انشر|نشر|تأكيد|أكد|احذف|حذف|سجل|قدم الطلب|إلغاء (الاشتراك|الحساب|الطلب)`;
 const MONEY = String.raw`(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)\s?\d[\d.,]*|\d[\d.,]*\s?(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)`;
+/** What may stand before the word that says what a button does: "Yes, delete", "Proceed to checkout". */
+const LEAD = String.raw`^(?:(?:yes|ok|okay|please|now|and|i agree|i accept|i want to|click (?:here )?to|tap to|proceed (?:to|and)|continue (?:to|and)|go to|نعم)[\s,،.!:&-]*|[^\p{L}\p{N}]+)*`;
+/** A link only opens a page, unless its words begin like this. */
+const LINK_WORDS = String.raw`(?:(?:pay|buy now|place (?:the |your |my )?order|delete|confirm)(?![a-z])|ادفع|احذف|حذف|تأكيد|أكد)`;
 /** What counts down on a page and says nothing of what is agreed to. */
 const TICKING = String.raw`\b\d{1,2}(:\d{2}){1,3}(?!\d)|\b\d+\s*(seconds?|secs?|minutes?|mins?)(?![a-z])|\b\d{10,}(?!\d)`;
 
@@ -55,11 +59,21 @@ export const JUDGE_CLICK = `(found, declared) => {
   const href = el.tagName === "A" ? (el.getAttribute("href") || "").trim() : "";
   // A plain link only opens a page
   const link = !!href && !href.startsWith("#") && !/^javascript:/i.test(href) && !el.hasAttribute("onclick") && el.getAttribute("role") !== "button";
+  // A link that a script turns into a change, or that says it pays or deletes, is not a plain one
+  const acts = link && (["data-method", "hx-post", "hx-put", "hx-delete", "data-hx-post", "data-hx-put", "data-hx-delete"].some((a) => el.hasAttribute(a) && !/^get$/i.test(el.getAttribute(a))) || el.hasAttribute("data-confirm") || el.hasAttribute("hx-confirm"));
+  const begins = link && said.some((name) => new RegExp(${JSON.stringify(LEAD)} + ${JSON.stringify(LINK_WORDS)}, "iu").test(name));
+  // In a longer name the word counts only where it says what the button does: first, last (as German has it) or beside an amount
+  const says = (verbs) => said.some((name) => {
+    if (!new RegExp(verbs, "i").test(name)) return false;
+    if (name.split(/\s+/).length <= 2 || new RegExp(${JSON.stringify(MONEY)}).test(name)) return true;
+    return new RegExp(${JSON.stringify(LEAD)} + "(?:" + verbs + ")", "iu").test(name) || new RegExp("(?:" + verbs + ")[^\\p{L}\\p{N}]*$", "iu").test(name);
+  });
   const pressable = el.matches("button, [role=button], input[type=submit], input[type=button], input[type=image]");
   const cards = Array.from(doc.querySelectorAll("input")).some((i) => /(^|\\s)cc-/.test(i.getAttribute("autocomplete") || "") || /card.?num|cc.?num|cvc|cvv/i.test((i.name || "") + " " + (i.id || "")))
     || Array.from(doc.querySelectorAll("iframe")).some((f) => /stripe|paypal|braintree|adyen|checkout|payment|moyasar|myfatoorah|tap\\.company/i.test(f.getAttribute("src") || "") || /payment/.test(f.getAttribute("allow") || ""));
-  const pays = declared === "pays" || (!link && (new RegExp(${JSON.stringify(PAY_WORDS)}, "i").test(words) || (cards && pressable)));
-  const sends = declared === "sends" || declared === "deletes" || (!link && new RegExp(${JSON.stringify(SEND_WORDS)}, "i").test(words));
+  const paying = new RegExp(${JSON.stringify(PAY_WORDS)}, "i").test(words);
+  const pays = declared === "pays" || (link ? begins && paying : says(${JSON.stringify(PAY_WORDS)}) || (cards && pressable));
+  const sends = declared === "sends" || declared === "deletes" || (link ? acts || begins : says(${JSON.stringify(SEND_WORDS)}));
   const kind = pays ? "pay" : sends ? "send" : submits || declared === "submits" ? "submit" : null;
   if (!kind) return null;
   const view = doc.defaultView;
@@ -82,8 +96,9 @@ export const JUDGE_CLICK = `(found, declared) => {
 }`;
 
 /**
- * `('look', selector, declared) => { at, held } | null` scrolls to what the selector names, finds what really lies where the press
- * would land, and judges that. `('still') => boolean`: the same thing is still there.
+ * `('look', selector) => { at } | null` scrolls to what the selector names and finds what really lies where the press would land.
+ * `('judge', selector, declared) => { held } | { moved: true }`, once the mouse is there: judges it as it is now, words that
+ * changed under the mouse included. Run apart from the page's own scripts, which could otherwise say what they like is there.
  */
 export const PROBE_CLICK = `(command, selector, declared) => {
   const judge = ${JUDGE_CLICK};
@@ -108,22 +123,26 @@ export const PROBE_CLICK = `(command, selector, declared) => {
     }
     return { el, frame: false };
   };
-  if (command === "still") return !!window.__universeHit && lies(window.__universeAt.x, window.__universeAt.y).el === window.__universeHit;
-  const named = document.querySelector(selector);
-  if (!named) return null;
-  named.scrollIntoView({ block: "center", inline: "center" });
-  const box = named.getBoundingClientRect();
-  if (!box.width || !box.height) return null;
-  const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-  const hit = lies(at.x, at.y);
-  if (!hit.el) return null;
-  window.__universeHit = hit.el;
-  window.__universeAt = at;
-  if (!hit.frame) return { at, held: judge(hit.el, declared) };
+  if (command === "look") {
+    const named = document.querySelector(selector);
+    if (!named) return null;
+    named.scrollIntoView({ block: "center", inline: "center" });
+    const box = named.getBoundingClientRect();
+    if (!box.width || !box.height) return null;
+    const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    const hit = lies(at.x, at.y);
+    if (!hit.el) return null;
+    window.__universeHit = hit.el;
+    window.__universeAt = at;
+    return { at };
+  }
+  const hit = window.__universeHit && lies(window.__universeAt.x, window.__universeAt.y);
+  if (!hit || hit.el !== window.__universeHit) return { moved: true };
+  if (!hit.frame) return { held: judge(hit.el, declared) };
   // A frame of another site cannot be read: wallets and card buttons live in such frames
   let from = "another site";
   try { from = new URL(hit.el.src, location.href).origin; } catch (e) {}
-  return { at, held: { kind: declared === "pays" ? "pay" : "submit", what: "something inside a frame from " + from, where: location.origin + location.pathname, total: [], filled: [], holds: [location.href, from] } };
+  return { held: { kind: declared === "pays" ? "pay" : "submit", what: "something inside a frame from " + from, where: location.origin + location.pathname, total: [], filled: [], holds: [location.href, from] } };
 }`;
 
 /** How the browser script says it did not click, and that it did not type. */

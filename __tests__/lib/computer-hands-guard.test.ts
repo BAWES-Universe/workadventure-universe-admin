@@ -35,6 +35,18 @@ describe('a click that pays, sends or deletes is held until the person says yes'
     ['<form><input name="email"><button id="x">Continue</button></form>', 'submit'],
     ['<form><input type="submit" id="x" value="Go"></form>', 'submit'],
     ['<form><button><span id="x">Next</span></button></form>', 'submit'],
+    ['<a id="x" href="/p/1" data-method="delete">Project</a>', 'send'],
+    ['<a id="x" href="/p/1" hx-post="/p/1">Archive</a>', 'send'],
+    ['<a id="x" href="/p/1" data-confirm="Sure?">Archive</a>', 'send'],
+    ['<a id="x" href="/pay">Pay 5 KWD now</a>', 'pay'],
+    ['<a id="x" href="/o">Place your order</a>', 'pay'],
+    ['<a id="x" href="/d">Delete project</a>', 'send'],
+    ['<a id="x" href="/c">Confirm</a>', 'send'],
+    ['<button type="button" id="x">Yes, delete my project</button>', 'send'],
+    ['<button type="button" id="x">Proceed to checkout now</button>', 'pay'],
+    ['<button type="button" id="x">Jetzt kostenpflichtig bestellen</button>', 'pay'],
+    ['<button type="button" id="x">Yearly plan, buy for $40</button>', 'pay'],
+    ['<button type="button" id="x">نعم، احذف هذا المشروع نهائيا</button>', 'send'],
   ])('%s', (html, kind) => expect(on(html)?.kind).toBe(kind));
 
   it.each([
@@ -47,6 +59,10 @@ describe('a click that pays, sends or deletes is held until the person says yes'
     '<a id="x" href="/r">How to register</a>',
     '<a id="x" href="/o">Delivery and order now options</a>',
     '<button type="button" id="x">Apply filters</button>',
+    '<button type="button" id="x">Show bank transfer details</button>',
+    '<button type="button" id="x">Blog post settings</button>',
+    '<a id="x" href="/m">Payment methods</a>',
+    '<a id="x" href="/p/1" data-method="get">Project</a>',
     '<form action="/find"><input name="q" value="cats"><button id="x">Search</button></form>',
   ])('lets through %s', (html) => expect(on(html)).toBeNull());
 
