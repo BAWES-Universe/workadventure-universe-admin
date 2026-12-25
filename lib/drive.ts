@@ -1,3 +1,4 @@
+import * as Sentry from '@sentry/nextjs';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getServerLimits } from '@/lib/bot-limits';
@@ -6,7 +7,7 @@ import { readCopy } from '@/lib/computer-browse';
 import { readFilesList } from '@/lib/computer-files';
 import { driveLimitBytes } from '@/lib/drive-limits';
 import { driveUsage, type DriveParts } from '@/lib/drive-usage';
-import { lockStored, releaseStored, trashSize } from '@/lib/drive-trash';
+import { lockStored, moveToTrash, trashSize } from '@/lib/drive-trash';
 import { openRequestFor } from '@/lib/meter-requests';
 
 /**
@@ -138,39 +139,57 @@ export async function driveSearch(userId: string, query: string | null, now: Dat
   return newestFirst([...files, ...pages], FOUND_MAX);
 }
 
-// Same file twice: rows of one Brick whose content has the same fingerprint. The oldest of them stays.
-const COPIES = (userId: string) => Prisma.sql`
-  SELECT f.id, f.bot_id, f.bucket, f.file_id,
+// Same file twice: rows of one Brick with the same content fingerprint and the same maker, among those the Brick can still find.
+// The newest stays, so the one kept is the one that lasts longest. A copy under another name that someone else saw, and the kept
+// one they did not, is left alone: joining them would show them a name they never saw.
+const copiesOf = (userId: string, since: Date | null) => Prisma.sql`
+  SELECT f.id, f.keep_id, f.bucket, f.file_id,
          -- A copy that opens the very same stored file as the one kept takes no room of its own
          CASE WHEN f.bucket = f.first_bucket AND f.file_id = f.first_file AND f.bucket <> '' THEN 0 ELSE f.size_bytes END AS size_bytes
   FROM (
-    SELECT id, bot_id, bucket, file_id, size_bytes,
-           ROW_NUMBER() OVER (PARTITION BY bot_id, sha256 ORDER BY created_at, id) AS place,
-           FIRST_VALUE(bucket) OVER (PARTITION BY bot_id, sha256 ORDER BY created_at, id) AS first_bucket,
-           FIRST_VALUE(file_id) OVER (PARTITION BY bot_id, sha256 ORDER BY created_at, id) AS first_file
+    SELECT id, bucket, file_id, size_bytes,
+           ROW_NUMBER() OVER same AS place,
+           FIRST_VALUE(id) OVER same AS keep_id,
+           FIRST_VALUE(bucket) OVER same AS first_bucket,
+           FIRST_VALUE(file_id) OVER same AS first_file,
+           name, seen_by, FIRST_VALUE(name) OVER same AS keep_name, FIRST_VALUE(seen_by) OVER same AS keep_seen
     FROM bot_files
     WHERE owner_id = ${userId} AND sha256 IS NOT NULL AND source IN ('bot', 'person') AND expires_at IS NULL
+      AND (${since}::timestamp IS NULL OR created_at >= ${since}::timestamp)
+    WINDOW same AS (PARTITION BY bot_id, sha256, source ORDER BY created_at DESC, id DESC)
   ) f
-  WHERE f.place > 1`;
+  WHERE f.place > 1 AND (f.name = f.keep_name OR f.seen_by <@ f.keep_seen)`;
 
-type Copy = { id: string; bot_id: string; bucket: string | null; file_id: string | null; size_bytes: number | null };
+type Copy = { id: string; keep_id: string; bucket: string | null; file_id: string | null; size_bytes: number | null };
 
-export async function copiesSize(userId: string): Promise<{ bytes: number; count: number }> {
+async function findableSince(now: Date): Promise<Date | null> {
+  const { files } = await getServerLimits();
+  return files.findable > 0 ? new Date(now.getTime() - files.findable * DAY_MS) : null;
+}
+
+export async function copiesSize(userId: string, now: Date = new Date()): Promise<{ bytes: number; count: number }> {
+  const since = await findableSince(now);
   const rows = await prisma.$queryRaw<{ bytes: bigint; count: bigint }[]>`
-    SELECT COALESCE(SUM(GREATEST(c.size_bytes, 0)), 0)::bigint AS bytes, COUNT(*)::bigint AS count FROM (${COPIES(userId)}) c`;
+    SELECT COALESCE(SUM(GREATEST(c.size_bytes, 0)), 0)::bigint AS bytes, COUNT(*)::bigint AS count FROM (${copiesOf(userId, since)}) c`;
   return { bytes: Number(rows[0]?.bytes ?? 0), count: Number(rows[0]?.count ?? 0) };
 }
 
-/** Removes the extra copies for good. The Brick keeps one of each. */
-export async function removeCopies(userId: string): Promise<number> {
-  const copies = await prisma.$queryRaw<Copy[]>(COPIES(userId));
+/**
+ * Moves the extra copies to Deleted files, as any delete does. The one kept is usable everywhere any copy of it was: who saw a
+ * copy is added to who saw it.
+ */
+export async function removeCopies(userId: string, now: Date = new Date()): Promise<number> {
+  const copies = await prisma.$queryRaw<Copy[]>(copiesOf(userId, await findableSince(now)));
   let removed = 0;
   for (const copy of copies) {
     removed += await prisma.$transaction(async (tx) => {
       if (copy.bucket && copy.file_id) await lockStored(tx, copy.bucket, copy.file_id);
-      const { count } = await tx.botFile.deleteMany({ where: { id: copy.id, ownerId: userId } });
-      if (count) await releaseStored(tx, copy.bot_id, copy.bucket, copy.file_id);
-      return count;
+      await tx.$executeRaw`
+        UPDATE "bot_files" k SET "seen_by" = ARRAY(SELECT DISTINCT unnest(k."seen_by" || c."seen_by"))
+        FROM "bot_files" c WHERE k."id" = ${copy.keep_id} AND c."id" = ${copy.id}`;
+      // The one to keep went meanwhile: this one is the last, so it stays
+      if (!(await tx.botFile.count({ where: { id: copy.keep_id, ownerId: userId } }))) return 0;
+      return (await moveToTrash(tx, copy.id, userId, now)) ? 1 : 0;
     });
   }
   return removed;
@@ -203,7 +222,12 @@ export async function leftoversSize(userId: string): Promise<Leftovers> {
   const names = new Map(bricks.map((brick) => [brick.id, brick.name]));
   const found: Leftovers = { bytes: 0, looking: false, bricks: [] };
   for (const { botId } of computers) {
-    const read = await readCopy(botId, LOOK_MS, userId);
+    // One saved copy that cannot be read hides only its own leftovers, never the rest of what can be cleared
+    const read = await readCopy(botId, LOOK_MS, userId).catch((error) => {
+      Sentry.captureException(error, { tags: { area: 'drive', step: 'leftovers' } });
+      return null;
+    });
+    if (!read) continue;
     if (read.state === 'preparing') found.looking = true;
     if (read.state !== 'ready' || read.index.leftovers <= 0) continue;
     found.bytes += read.index.leftovers;

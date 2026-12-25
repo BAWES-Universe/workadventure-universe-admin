@@ -20,8 +20,9 @@ import { addFile, keepFingerprint } from '@/lib/bot-files';
 import { deleteSentFile, listBrickFiles } from '@/lib/brick-files';
 import { getServerLimits, saveServerLimits } from '@/lib/bot-limits';
 import { setCopySourceForTests } from '@/lib/computer-browse';
-import { driveHasRoom } from '@/lib/drive-room';
-import { purgeOldTrash } from '@/lib/drive-trash';
+import { driveRoomCheck } from '@/lib/drive-room';
+import { copiesSize, removeCopies } from '@/lib/drive';
+import { purgeOldTrash, emptyTrash } from '@/lib/drive-trash';
 import { GET as drive } from '@/app/api/bricks/drive/route';
 import { GET as clearable, POST as clear } from '@/app/api/bricks/drive/clear/route';
 import { GET as bin, POST as binAct } from '@/app/api/bricks/drive/trash/route';
@@ -138,9 +139,27 @@ run('the Drive', () => {
     expect((await clear(posted('/clear', {}))).status).toBe(400);
     expect((await clear(posted('/clear', { trash: true, copies: true }))).status).toBe(200);
     const names = (await prisma.botFile.findMany({ where: { botId: brickId }, select: { name: true } })).map((file) => file.name).sort();
-    expect(names).toEqual(['contract.pdf', 'plan.txt', 'unrelated.pdf']);
+    // The newest of the two copies is the one kept
+    expect(names).toEqual(['contract (again).pdf', 'plan.txt', 'unrelated.pdf']);
     expect(await prisma.driveTrash.count({ where: { ownerId: people.sara.id } })).toBe(0);
     expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(2);
+  });
+
+  it('keeps a copy someone else saw under another name, and joins who saw two copies of one name', async () => {
+    const seen = async (id: string, by: string[]) => prisma.botFile.update({ where: { id }, data: { seenBy: by } });
+    const nearby = await sent('sara', brickId, 'private name.pdf', 500, hash('c'));
+    await seen(nearby, [people.sara.uuid, people.omar.uuid]);
+    const newest = await sent('sara', brickId, 'other name.pdf', 500, hash('c'));
+    await seen(newest, [people.sara.uuid]);
+    expect((await copiesSize(people.sara.id)).count).toBe(0);
+    await prisma.botFile.update({ where: { id: nearby }, data: { name: 'other name.pdf' } });
+    expect(await removeCopies(people.sara.id)).toBe(1);
+    expect((await prisma.botFile.findUniqueOrThrow({ where: { id: newest } })).seenBy.sort()).toEqual([people.omar.uuid, people.sara.uuid].sort());
+    // It waits in Deleted files like anything else deleted
+    expect(await prisma.driveTrash.count({ where: { id: nearby } })).toBe(1);
+    await emptyTrash(people.sara.id);
+    await prisma.botFile.deleteMany({ where: { id: newest } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
 
   it('counts leftovers from the saved copy and asks the computer to clear them when it is next on', async () => {
@@ -166,7 +185,7 @@ run('the Drive', () => {
   });
 
   it('refuses a new upload only once the typed amount is full, and Get more is answered by giving space', async () => {
-    expect(await driveHasRoom(people.sara.id, 10 ** 12)).toBe(true);
+    expect(await driveRoomCheck(brickId, people.sara.id, 10 ** 12)).toBeNull();
     await saveServerLimits({ files: { drive: 1 } }, people.root.id);
     expect((await overview('sara')).limit).toBe(1024 ** 3);
     await expect(sent('sara', brickId, 'huge.bin', 1024 ** 3)).rejects.toMatchObject({ code: 'drive_full' });

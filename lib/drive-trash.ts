@@ -131,7 +131,26 @@ export async function emptyTrash(userId: string): Promise<number> {
   }
 }
 
-/** Entries whose 30 days passed. */
+/** Entries whose 30 days passed, and those of an account that is gone. */
 export async function purgeOldTrash(now: Date = new Date()): Promise<number> {
-  return purgeTrash({ deletedAt: { lte: since(now) } });
+  const old = await purgeTrash({ deletedAt: { lte: since(now) } });
+  const orphans = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT t.id FROM drive_trash t WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = t.owner_id) LIMIT ${PURGE_BATCH}`;
+  return old + (orphans.length ? await purgeTrash({ id: { in: orphans.map((row) => row.id) } }) : 0);
+}
+
+const SWEEP_EVERY_MS = 60 * 60_000;
+const SLOT = Symbol.for('universe.drive.trash-sweep');
+const slot = globalThis as unknown as Record<symbol, ReturnType<typeof setInterval> | undefined>;
+
+/** Clears what is due every hour, so it does not wait for someone to use a file. Started once a process; never throws. */
+export function startDriveSweep(): void {
+  if (slot[SLOT]) return;
+  const timer = setInterval(() => {
+    void (async () => {
+      while ((await purgeOldTrash()) >= PURGE_BATCH);
+    })().catch((error) => console.error('[Drive] Could not clear old deleted files:', error instanceof Error ? error.message : 'unknown'));
+  }, SWEEP_EVERY_MS);
+  timer.unref?.();
+  slot[SLOT] = timer;
 }

@@ -38,11 +38,16 @@ export function partOfName(name: string): keyof DriveParts {
 
 type Row = { bot_id: string | null; part: string; name: string | null; bytes: bigint };
 
-export async function driveUsage(userId: string, now: Date = new Date()): Promise<DriveUsage> {
-  const { files } = await getServerLimits();
+export async function driveUsage(
+  userId: string,
+  now: Date = new Date(),
+  // Inside a transaction: its own connection, and the setting already read (a second connection there can leave the pool with none)
+  inside?: { db: Prisma.TransactionClient; findable: number },
+): Promise<DriveUsage> {
+  const findable = inside ? inside.findable : (await getServerLimits()).files.findable;
   // The same "still findable" rule the Files lists use
-  const since = files.findable > 0 ? new Date(now.getTime() - files.findable * DAY_MS) : null;
-  const rows = await prisma.$queryRaw<Row[]>(Prisma.sql`
+  const since = findable > 0 ? new Date(now.getTime() - findable * DAY_MS) : null;
+  const rows = await (inside?.db ?? prisma).$queryRaw<Row[]>(Prisma.sql`
     SELECT bot_id,
            CASE WHEN kind IN ('image', 'audio', 'video') THEN 'media' WHEN kind = 'document' THEN 'documents' ELSE 'other' END AS part,
            NULL::text AS name,
@@ -52,6 +57,8 @@ export async function driveUsage(userId: string, now: Date = new Date()): Promis
       SELECT DISTINCT ON (COALESCE(NULLIF(bucket, '') || '/' || NULLIF(file_id, ''), NULLIF(url, ''), id)) bot_id, kind, size_bytes
       FROM bot_files
       WHERE owner_id = ${userId} AND source IN ('bot', 'person')
+        -- Only on their own Bricks: what they sent to someone else's is not in their Drive, and they could not clear it there
+        AND bot_id IN (SELECT id FROM bots WHERE owner_id = ${userId} AND room_id IS NULL AND deleted_at IS NULL)
         AND (expires_at IS NULL OR expires_at > ${now})
         AND (${since}::timestamp IS NULL OR created_at >= ${since}::timestamp)
       ORDER BY COALESCE(NULLIF(bucket, '') || '/' || NULLIF(file_id, ''), NULLIF(url, ''), id), created_at

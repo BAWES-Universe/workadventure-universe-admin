@@ -415,7 +415,7 @@ export class Agent37ComputerProvider implements ComputerProvider {
    * once, and `universe-up` is run again.
    */
   async clearLeftovers(ref: string): Promise<void> {
-    const done = await this.client.exec(ref, CLEAR_LEFTOVERS_COMMAND, { timeoutMs: 5 * 60_000 });
+    const done = await this.client.exec(ref, CLEAR_LEFTOVERS_COMMAND, { timeoutMs: 2 * 60_000 });
     if (done.exitCode !== 0) throw new Error(`Clearing leftovers ended with ${done.exitCode}`);
   }
 
