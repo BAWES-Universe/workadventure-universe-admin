@@ -25,7 +25,7 @@ import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
 import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
-import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions, CONNECT_ON_PAGE_WORDS, touchesConnectionTools, unreadableBatch, UNREADABLE_BATCH_WORDS } from '@/lib/app-actions/link-guard';
 
 /**
  * Ready-made apps through the adapter (game #2001, step 8). Everything here answers "not there" while the adapter is off (no
@@ -444,11 +444,15 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       return { status: 'done', answer };
     }
     if (touchesSandbox(params.name, params.arguments)) return { status: 'done', answer: sandboxRefusal(input.message.id) };
+    // Nothing on a link starts or waits for a sign-in, alone or inside a batch: nothing runs and nothing is counted
+    if (touchesConnectionTools(params.name, params.arguments)) return { status: 'done', answer: refusalAnswer(input.message.id, CONNECT_ON_PAGE_WORDS) };
     // An action that is Off for this Brick, alone or anywhere in a batch: nothing of the call runs and nothing is counted
     if (judge) {
       const off = offActions(judge, actionsOfCall(params.name, params.arguments));
       if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
     }
+    // Whatever is Off is said above; a batch that cannot be read at all is refused here, since what it would run is not known
+    if (unreadableBatch(params.name, params.arguments)) return { status: 'done', answer: refusalAnswer(input.message.id, UNREADABLE_BATCH_WORDS) };
     // A connection that names no account (an App that needs no sign-in, or one made while it needed none): its link runs only the App's
     // own actions, as a use does (see runReadyMade), alone or in a batch, before anything is counted or sent. The link's two look-ups
     // (finding the App's actions and reading what one takes) reach no account and are what a Brick asks first, so each runs when it is the
@@ -474,7 +478,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       route.provider === 'universe' && route.own
         ? await answerFromOwnVersion(route.own, input.message, callParams, { person: input.ownerId, providerAccountId: connection.providerAccountId, callId: input.callId ?? '' })
         : await adapter.callLink({ url: connection.serverUrl, message: input.message, sessionId: input.sessionId });
-    // The list of tools: the provider's sandbox tools come out (a link made before code jobs may still list them) and the code job tools go in
+    // The list of tools: the provider's sandbox and sign-in tools come out (a link may still list them) and the code job tools go in
     const listed = method === 'tools/list' ? await withCodeJobTools(sent, input.message.id, !(isObject(input.message.params) && typeof (input.message.params as { cursor?: unknown }).cursor === 'string')) : sent;
     // What the App lists and looks up never names an action that is Off for this Brick (a batch's own answer is left as it came)
     const answer = judge && !(callParams && actionsOfCall(callParams.name, callParams.arguments).length > 0) ? withoutOffActions(listed, input.message.id, judge) : listed;
@@ -599,12 +603,14 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   if (!bot || bot.roomId !== null || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
   // The provider's own sandbox is never reached, here as on the link (alone or inside a batch): nothing is counted
   if (touchesSandbox(input.tool, input.arguments)) return { status: 'done', ok: false, data: { error: 'This App does not run code itself.' } };
+  if (touchesConnectionTools(input.tool, input.arguments)) return { status: 'done', ok: false, data: { error: CONNECT_ON_PAGE_WORDS } };
   // An action that is Off for this Brick never runs, and nothing is counted
   const judge = await actionJudgeFor(input.botId, input.connectionId);
   if (judge) {
     const off = offActions(judge, actionsOfCall(input.tool, input.arguments));
     if (off.length > 0) return { status: 'done', ok: false, data: { error: offWords(off, bot.name, connection.name), off: off.map((verdict) => verdict.slug) } };
   }
+  if (unreadableBatch(input.tool, input.arguments)) return { status: 'done', ok: false, data: { error: UNREADABLE_BATCH_WORDS } };
 
   // The route is read once, here, and this run keeps it to the end (a move made meanwhile applies to the next run). Our own version
   // that is not there or not ready is a refusal, never a quiet run on Composio, which could bill a second time.

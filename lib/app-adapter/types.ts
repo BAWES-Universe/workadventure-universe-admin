@@ -185,6 +185,11 @@ export interface ReadyMadeAdapter {
   /** How one App signs in (its key fields, the callback address of a sign-in setup). Null when the provider has no such App. */
   providerAppDetail?(toolkit: string): Promise<ProviderAppDetail | null>;
   /**
+   * Activates the sign-in a person just approved, when the provider waits for us to say who is signed in (its callback
+   * identity check, a setting of the provider project). Refused unless `person` is the one the sign-in was started for.
+   */
+  completeAuth?(input: { person: string; sessionUri: string }): Promise<{ providerAccountId: string | null }>;
+  /**
    * Connects a person to an App with their OWN key: the fields go straight to the provider as typed and are never kept, logged or echoed. Finds
    * or makes the provider's key setup for the App (it holds no secret of Universe's). `active` when the provider took the connection.
    */

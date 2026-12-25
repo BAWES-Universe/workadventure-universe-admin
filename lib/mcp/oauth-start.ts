@@ -23,6 +23,18 @@ export interface OAuthStartInput {
 
 export type OAuthStartResult = { ok: true; authorizeUrl: string } | { ok: false; status: number; error: string };
 
+/** CORS_ALLOWED_ORIGINS as origins: a space or a trailing slash in the setting must not send the return to the wrong site. */
+function configuredOrigins(): string[] {
+  return (process.env.CORS_ALLOWED_ORIGINS || '').split(',').flatMap((entry) => {
+    try {
+      const { origin } = new URL(entry.trim());
+      return origin === 'null' ? [] : [origin];
+    } catch {
+      return [];
+    }
+  });
+}
+
 export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   const { request, oauthConfig, serverUrl, fallbackPath, state } = input;
   if (!oauthConfig.clientId) {
@@ -44,7 +56,7 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   let redirectUrl = searchParams.get('redirectUrl');
   if (redirectUrl) {
     // Validate redirectUrl against allowed origins to prevent open redirect
-    const allowedOrigins = [requestOrigin, ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').filter(Boolean)];
+    const allowedOrigins = [requestOrigin, ...configuredOrigins()];
     const isAllowed = allowedOrigins.some((origin) => {
       try {
         return new URL(redirectUrl!).origin === origin;
@@ -54,7 +66,7 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
     });
     if (!isAllowed) redirectUrl = `${requestOrigin}${fallbackPath}`;
   } else {
-    const origin = process.env.CORS_ALLOWED_ORIGINS?.split(',')[0] || requestOrigin;
+    const origin = configuredOrigins()[0] || requestOrigin;
     redirectUrl = `${origin}${fallbackPath}`;
   }
 

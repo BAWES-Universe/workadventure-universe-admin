@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { GET as oauthStart } from '@/app/api/bots/[id]/mcp-servers/[serverId]/oauth/start/route';
-import { GET as oauthCallback } from '@/app/api/oauth/mcp-callback/route';
+import { returnAndFinish } from '../../helpers/sign-in-return';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { prisma } from '@/lib/db';
 import * as authSession from '@/lib/auth-session';
@@ -76,6 +76,7 @@ const providerConfig = {
 };
 
 const getSessionUser = authSession.getSessionUser as jest.Mock;
+const oauthCallback = (request: NextRequest) => returnAndFinish(request, (userId) => getSessionUser.mockResolvedValue({ id: userId }));
 const findUnique = prisma.botMcpServer.findUnique as jest.Mock;
 // The callback's token write is guarded (`updateMany`); the plain `update` must stay unused,
 // or an unguarded write could come back without any test noticing (#198 review).
@@ -94,6 +95,8 @@ beforeEach(() => {
     CORS_ALLOWED_ORIGINS: ADMIN_BASE,
   };
   getSessionUser.mockResolvedValue({ id: 'user-1' });
+  // Whoever finishes a sign-in is a real account, not a guest
+  (prisma.user.findUnique as jest.Mock).mockResolvedValue({ isGuest: false, email: 'user@example.com' });
   // Starting a sign-in moves the row's generation up; the mocked rows are all at the number the start hands back
   plainUpdate.mockResolvedValue({ signInGeneration: 0 });
   outboundCheck.mockResolvedValue({ allowed: true });
@@ -199,6 +202,7 @@ describe('OAuth token request carries the RFC 8707 resource indicator', () => {
   const stateToken = `enc:${JSON.stringify({
     botId: BOT_ID,
     serverId: SERVER_ID,
+    personId: 'user-1',
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
     redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
@@ -288,6 +292,7 @@ describe('the token resource is bound to the authorization, not re-read from the
   const stateWithResource = `enc:${JSON.stringify({
     botId: BOT_ID,
     serverId: SERVER_ID,
+    personId: 'user-1',
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
     redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
@@ -343,7 +348,7 @@ describe('the token resource is bound to the authorization, not re-read from the
     // and then 401s on its next use.
     expect(fetchMock).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
-    expect(response.status).toBe(307);
+    expect(response.status).toBe(409);
     expect(response.headers.get('location')).toContain('message=server_url_changed');
   });
 
@@ -383,6 +388,7 @@ describe('the code exchange applies the DNS-aware destination check', () => {
   const stateToken = `enc:${JSON.stringify({
     botId: BOT_ID,
     serverId: SERVER_ID,
+    personId: 'user-1',
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
     redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
@@ -418,7 +424,7 @@ describe('the code exchange applies the DNS-aware destination check', () => {
     expect(outboundCheck).toHaveBeenCalledWith(TOKEN_URL);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
-    expect(response.status).toBe(307);
+    expect(response.status).toBe(400);
     expect(response.headers.get('location')).toContain('message=ssrf_blocked');
   });
 
@@ -450,6 +456,7 @@ describe('the login stores its tokens only on the connection it was started for'
   const stateToken = `enc:${JSON.stringify({
     botId: BOT_ID,
     serverId: SERVER_ID,
+    personId: 'user-1',
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
     redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
@@ -539,6 +546,7 @@ describe('a login that keeps losing to concurrent writes', () => {
   const stateToken = `enc:${JSON.stringify({
     botId: BOT_ID,
     serverId: SERVER_ID,
+    personId: 'user-1',
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
     redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
@@ -608,10 +616,7 @@ describe('a fresh sign-in remembers who made it and clears a lost one (game #181
     expect(payload.personId).toBe('user-1');
   });
 
-  it.each([
-    ['that person', { personId: 'user-7' }, 'user-7'],
-    ['no one, when the state names nobody', {}, null],
-  ])('tells the connection it was reconnected by %s once the tokens are stored', async (_label, extra, expected) => {
+  it('tells the connection it was reconnected by that person once the tokens are stored', async () => {
     findUnique.mockResolvedValue({
       id: SERVER_ID,
       botId: BOT_ID,
@@ -627,9 +632,17 @@ describe('a fresh sign-in remembers who made it and clears a lost one (game #181
       json: async () => ({ access_token: 'access-9', refresh_token: 'refresh-9', expires_in: 3600 }),
     }) as unknown as typeof fetch;
 
-    const response = await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=c&state=${encodeURIComponent(state(extra))}`));
+    const response = await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=c&state=${encodeURIComponent(state({ personId: 'user-7' }))}`));
     expect(response.headers.get('location')).toContain('oauth=success');
-    expect(markToolReconnected).toHaveBeenCalledWith(SERVER_ID, expected);
+    expect(markToolReconnected).toHaveBeenCalledWith(SERVER_ID, 'user-7');
+  });
+
+  it('exchanges nothing for a sign-in that names no person: nobody could finish it', async () => {
+    global.fetch = jest.fn() as unknown as typeof fetch;
+    const response = await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=c&state=${encodeURIComponent(state({ personId: undefined }))}`));
+    expect(response.headers.get('location')).toContain('oauth=error');
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('does not touch it when the tokens could not be stored', async () => {

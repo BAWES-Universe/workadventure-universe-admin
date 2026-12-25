@@ -3,7 +3,7 @@
  * without a database. The Gmail rows are the provider's own slugs and tags, read live on 26 Nov 2026.
  */
 import { acceptSorterPick, actionTitle, effectiveSetting, headingFromTags, nameRule, sortAction, stricterHeading, withoutProvider } from '@/lib/app-actions/sort';
-import { actionsOfCall, offActions, offWords, refusalAnswer, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { actionsOfCall, offActions, offWords, refusalAnswer, touchesConnectionTools, unreadableBatch, withoutOffActions } from '@/lib/app-actions/link-guard';
 import type { ActionJudge } from '@/lib/app-actions/grant';
 import type { Heading, Setting } from '@/lib/mcp-tool-policy';
 
@@ -106,6 +106,21 @@ describe('the link’s guard', () => {
     let nested: Record<string, unknown> = { tools: [{ tool_slug: 'GMAIL_DELETE_MESSAGE' }] };
     for (let i = 0; i < 10; i += 1) nested = { tools: [{ tool_slug: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: nested }] };
     expect(actionsOfCall('COMPOSIO_MULTI_EXECUTE_TOOL', nested)).toEqual(['COMPOSIO_MULTI_EXECUTE_TOOL']);
+  });
+
+  it('sees a sign-in step alone or in a batch, in any case and at any depth', () => {
+    expect(touchesConnectionTools('COMPOSIO_MANAGE_CONNECTIONS', {})).toBe(true);
+    expect(touchesConnectionTools(' composio_wait_for_connections ', {})).toBe(true);
+    const inner = { tools: [{ tool_slug: 'Composio_Manage_Connections', arguments: {} }] };
+    expect(touchesConnectionTools('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'GMAIL_FETCH_EMAILS' }, { tool_slug: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: inner }] })).toBe(true);
+    expect(touchesConnectionTools('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'GMAIL_FETCH_EMAILS' }] })).toBe(false);
+    expect(touchesConnectionTools('COMPOSIO_SEARCH_TOOLS', {})).toBe(false);
+    // A batch whose list cannot be read is told apart, at any depth
+    expect(unreadableBatch('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: 'x' })).toBe(true);
+    expect(unreadableBatch('composio_multi_execute_tool', {})).toBe(true);
+    expect(unreadableBatch('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ slug: 'GMAIL_FETCH_EMAILS' }] })).toBe(true);
+    expect(unreadableBatch('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'GMAIL_FETCH_EMAILS' }] })).toBe(false);
+    expect(unreadableBatch('GMAIL_FETCH_EMAILS', {})).toBe(false);
   });
 
   it('names what is off once each, and says nothing ran', () => {
