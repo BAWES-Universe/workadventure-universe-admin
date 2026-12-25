@@ -23,8 +23,9 @@ export async function noteStopped(key: StopKey, personId: string, now: Date = ne
   }
 }
 
-/** How many different people met it since it began. */
+/** How many different people met it since it began. None is claimed for a stop with no start time: the count would take in old stops. */
 export async function peopleStopped(key: StopKey, since: string | null): Promise<number> {
   const at = since ? new Date(since) : null;
-  return prisma.stopSeen.count({ where: { stopKey: key, ...(at && !Number.isNaN(at.getTime()) ? { lastAt: { gte: at } } : {}) } });
+  if (!at || Number.isNaN(at.getTime())) return 0;
+  return prisma.stopSeen.count({ where: { stopKey: key, lastAt: { gte: at } } });
 }

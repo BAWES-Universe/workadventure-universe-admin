@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import { getCapabilityPause } from '@/lib/capability-pause';
-import { isWindingDown } from '@/lib/computer';
+import { isWindingDown, windingDownSince } from '@/lib/computer';
 import { getComputerProvider } from '@/lib/computer-provider';
 import { giveBackOverview } from '@/lib/computer-fault-ops';
 import { instantPauseNow, instantRetryAt } from '@/lib/instant/recover';
@@ -218,13 +218,15 @@ async function appsStop(): Promise<Stop | null> {
 async function computersStop(): Promise<Stop | null> {
   const [pause, winding] = await Promise.all([getCapabilityPause('computers'), isWindingDown()]);
   if (!pause.paused && !winding) return null;
+  // A wind-down on its own began when it was started, not when a Pause was
+  const since = pause.at ?? (await windingDownSince());
   // Jobs in line start by themselves once computers are back; one the person or their month paused does not
   const jobsWaiting = await prisma.computerJob.count({ where: { status: 'queued', OR: [{ queuedFor: null }, { queuedFor: { not: 'paused' } }] } });
   return {
     key: 'computers',
     why: pause.reason ?? 'manual',
-    since: pause.at,
-    people: await peopleStopped('computers', pause.at),
+    since,
+    people: await peopleStopped('computers', since),
     ...(pause.reason === 'unreadable'
       ? { title: 'Brick computers are resting', cause: 'Universe could not read whether they are stopped, so no job starts.', fix: 'Nothing for you to do.', after: 'It clears when the database answers again.', retryAt: null, link: null, action: null }
       : { ...BY_HAND, title: 'Brick computers are stopped', cause: 'Someone stopped them by hand, before the Pause buttons were removed.', jobsWaiting }),

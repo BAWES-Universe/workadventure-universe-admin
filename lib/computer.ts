@@ -4125,6 +4125,12 @@ async function windDownFlag(db: Pick<typeof prisma, 'appSetting'> = prisma): Pro
   return { on: value.on === true, since: typeof value.since === 'string' ? value.since : null, by: typeof value.by === 'string' ? value.by : null };
 }
 
+/** When the wind-down that is on was started; null when none is on. */
+export async function windingDownSince(): Promise<string | null> {
+  const flag = await windDownFlag();
+  return flag.on ? flag.since : null;
+}
+
 /** True while the team's wind-down is on: no computer takes new work, and none is given. */
 export async function isWindingDown(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<boolean> {
   return (await windDownFlag(db)).on;

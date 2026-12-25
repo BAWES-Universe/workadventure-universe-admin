@@ -245,6 +245,15 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect(await heldInstantTools()).toEqual({});
   });
 
+  it('counts who met a stop from when it began, never people from earlier stops', async () => {
+    await noteStopped('computers', people[0], later(-3 * 24 * 60));
+    await noteStopped('computers', people[1], later(1));
+    await prisma.appSetting.create({ data: { key: 'computer-wind-down', value: { on: true, since: new Date().toISOString() } } });
+    expect(await readStops()).toMatchObject([{ key: 'computers', people: 1 }]);
+    await prisma.appSetting.update({ where: { key: 'computer-wind-down' }, data: { value: { on: true } } });
+    expect(await readStops()).toMatchObject([{ key: 'computers', people: 0 }]);
+  });
+
   it('who met a stop goes with their account, and old notices are cleared', async () => {
     const person = await prisma.user.create({ data: { uuid: `gone-${tag}`, email: `gone-${tag}@example.test`, name: 'Gone' } });
     await noteStopped('instant', person.id);
