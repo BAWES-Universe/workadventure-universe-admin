@@ -146,3 +146,17 @@ it.each(['', 'Service Unavailable', '{"error":"rate limit exceeded"}', 'error co
   }
 );
 
+it.each([
+  ['HTTP 503', 'Your session timed out, please sign in'],
+  ['HTTP 503', 'upstream: permission denied'],
+  ['HTTP 503', 'Quota exceeded: this key has no access'],
+  ['HTTP 503', '<html><body>Login required</body></html>'],
+  ['HTTP 503', '<!DOCTYPE html><p>API key inactive</p>'],
+  ['HTTP 503: Login required', ''],
+  ['HTTP 503', '{"error":"access_denied","message":"Service Unavailable"}'],
+])('keeps the saved key when a busy answer also says something about the caller (%s %s)', async (error, errorBody) => {
+  check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error, status: 503, errorBody });
+  expect((await call({ key: 'new' })).body).toMatchObject({ saved: false });
+  expect(db.updateMany).not.toHaveBeenCalled();
+});
+
