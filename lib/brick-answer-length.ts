@@ -7,12 +7,13 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import {
-  ANSWER_TOPIC_MAX,
   answerLengthSchema,
   answerSettingOf,
   answerSettingSchema,
+  answerTopicNameSchema,
   changeAnswerSetting,
   sameAnswerSetting,
+  undoAnswerSetting,
   withAnswerSetting,
   type AnswerSetting,
 } from '@/lib/bot-answer-length';
@@ -22,7 +23,7 @@ export const chatAnswerLengthSchema = z.union([
     .object({
       userId: z.string().trim().min(1).max(255),
       set: z
-        .object({ length: answerLengthSchema, topic: z.string().trim().min(1).max(ANSWER_TOPIC_MAX).optional() })
+        .object({ length: answerLengthSchema, topic: answerTopicNameSchema.optional() })
         .strict(),
     })
     .strict(),
@@ -55,10 +56,9 @@ export async function changeAnswerLengthFromChat(
     let after: AnswerSetting;
     if ('set' in input) after = changeAnswerSetting(before, input.set);
     else {
-      // Already as it was: a second tap, or the same undo asked twice
-      if (sameAnswerSetting(before, input.undo.to)) return { state: 'undone' as const };
-      if (!sameAnswerSetting(before, input.undo.from)) return { state: 'changed' as const };
-      after = input.undo.to;
+      const undone = undoAnswerSetting(before, input.undo.from, input.undo.to);
+      if (undone.state === 'changed') return { state: 'changed' as const };
+      after = undone.after;
     }
     if (!sameAnswerSetting(before, after)) {
       await tx.bot.update({

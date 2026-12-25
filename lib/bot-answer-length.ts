@@ -14,8 +14,14 @@ export const ANSWER_TOPIC_MAX = 40;
 export const ANSWER_TOPICS_MAX = 10;
 
 export const answerLengthSchema = z.enum(ANSWER_LENGTHS);
+/** Counted in characters as a person sees them (and as the bot server cuts it), so a subject with an emoji is not turned down. */
+export const answerTopicNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((topic) => Array.from(topic).length <= ANSWER_TOPIC_MAX, 'Too long');
 export const answerTopicSchema = z
-  .object({ topic: z.string().trim().min(1).max(ANSWER_TOPIC_MAX), length: z.enum(['short', 'full']) })
+  .object({ topic: answerTopicNameSchema, length: z.enum(['short', 'full']) })
   .strict();
 export const answerTopicsSchema = z.array(answerTopicSchema).max(ANSWER_TOPICS_MAX);
 export const answerSettingSchema = z
@@ -77,4 +83,35 @@ export function sameAnswerSetting(a: AnswerSetting, b: AnswerSetting): boolean {
   const flat = (setting: AnswerSetting) =>
     JSON.stringify([setting.length, setting.topics.map((one) => [one.topic, one.length])]);
   return flat(a) === flat(b);
+}
+
+/**
+ * "Undo" on the card of one change (`to` is what was there before it, `from` what it made). Only what that change changed
+ * is put back, so a later wish about another subject stays and does not stop it. `changed` when the thing the card is
+ * about (the choice for everything, else its subject) says something else by now.
+ */
+export function undoAnswerSetting(
+  current: AnswerSetting,
+  from: AnswerSetting,
+  to: AnswerSetting
+): { state: 'undone'; after: AnswerSetting } | { state: 'changed' } {
+  const subject = (setting: AnswerSetting, key: string) =>
+    setting.topics.find((one) => one.topic.toLowerCase() === key);
+  const keys = [...new Set([...from.topics, ...to.topics].map((one) => one.topic.toLowerCase()))];
+  const changed = keys.filter((key) => subject(from, key)?.length !== subject(to, key)?.length);
+  const everything = from.length !== to.length;
+  const holds = (setting: AnswerSetting) =>
+    everything
+      ? current.length === setting.length
+      : changed.every((key) => subject(current, key)?.length === subject(setting, key)?.length);
+  // Already as it was: a second tap, or the same undo asked twice
+  if (holds(to)) return { state: 'undone', after: current };
+  if (!holds(from)) return { state: 'changed' };
+  let topics = current.topics;
+  for (const key of changed) {
+    if (subject(current, key)?.length !== subject(from, key)?.length) continue;
+    const before = subject(to, key);
+    topics = [...topics.filter((one) => one.topic.toLowerCase() !== key), ...(before ? [before] : [])];
+  }
+  return { state: 'undone', after: { length: everything ? to.length : current.length, topics: topics.slice(-ANSWER_TOPICS_MAX) } };
 }
