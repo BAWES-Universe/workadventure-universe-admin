@@ -9,8 +9,9 @@ import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
-import { Safe } from './errors.mjs';
+import { LOCK_REFUSED, Safe } from './errors.mjs';
 import { run } from './exec.mjs';
+import { dropped } from './guard.mjs';
 import { withTempDir } from './lifecycle.mjs';
 import { linesOf } from './lists.mjs';
 
@@ -108,19 +109,23 @@ export async function prune(host, settings, sources, { sealed, whole }, now = ne
   const keep = ['--keep-last', '1', '--keep-daily', String(settings.keepDaily), '--keep-weekly', String(settings.keepWeekly), '--keep-monthly', String(settings.keepMonthly), ...floor];
   const aside = ['--keep-last', '1', '--keep-within', `${Math.max(settings.keepDaily, settings.minimumDays)}d`];
   const forget = (tags, rules) => restic(['forget', '--host', host, '--group-by', 'host', '--tag', tags, ...rules]);
+  // A whole copy that cannot be removed is said, after everything else has been tidied
+  const failed = [];
+  const age = (kind, name) => whole && ageWhole(whole, kind, name, before(settings.wholeDays)).catch((error) => failed.push(error));
   for (const source of sources) {
     for (const kind of KINDS[source.kind]) {
       if (kind === 'dir' && !(await removePartial(host, source.name))) continue;
       await forget(`${kind},name-${source.name},good`, kind.startsWith('keys') ? ['--keep-hourly', '48', ...keep] : keep);
       await forget(`${kind},name-${source.name},held`, aside);
       if (kind === 'dir') await forget(`aside-${kind},name-${source.name}`, ['--keep-last', '1', '--keep-within', `${keptDays(settings)}d`]);
-      if (whole) await ageWhole(whole, kind, source.name, before(settings.wholeDays));
+      await age(kind, source.name);
     }
     if (source.kind === 'bucket') await ageReplaced(host, source.name, sealed, before(keptDays(settings)));
   }
-  if (whole) await ageWhole(whole, 'check', 'lock', before(settings.wholeDays));
+  await age('check', 'lock');
   // Packs are never rewritten, so a lock on the destination can keep young ones from being removed
   if (sources.length) await restic(['prune', '--max-repack-size', '0']);
+  if (failed.length) throw failed[0];
 }
 
 /** The environment of an rclone remote called `sealed:` that encrypts names and contents on their way to `dest`. */
@@ -155,36 +160,56 @@ export async function keepWhole(env, kind, name, takenAt, file, dir) {
   await send(env, kind, name, packed);
 }
 
-/** A folder as one archive. */
-export async function keepWholeFolder(env, name, takenAt, path, dir) {
+/** A folder as one archive. `count` is how many files it had before packing. */
+export async function keepWholeFolder(env, name, takenAt, path, dir, { count, percent }) {
   const packed = join(dir, wholeName(takenAt));
-  // GNU tar ends with 1 when a file changed or went away while it was read: the folder is in use, and the archive is
-  // whole all the same. What could not be read at all ends with 2
+  // GNU tar ends with 1 when a file changed, shrank or went away while it was read, which a folder in use does. What
+  // could not be read at all ends with 2
   await run('tar', ['-czf', packed, '-C', path, '.']).catch((error) => {
     if (!error.message.startsWith('tar exited 1:')) throw error;
   });
+  // So what is in the archive is counted: a folder emptied or rewritten while it was packed must not pass for a copy
+  const listing = join(dir, 'packed');
+  await run('tar', ['-tzf', packed], { stdoutFile: listing });
+  let files = 0;
+  for await (const line of linesOf(listing)) if (line && !line.endsWith('/')) files++;
+  if (dropped(count, files, percent)) throw new Safe(`the folder changed too much while it was packed: ${files} of ${count} files are in the locked copy's archive`);
   await send(env, 'dir', name, packed);
 }
 
-/** Whether the destination refuses to delete a whole copy. Tried on a file of no worth, kept beside them. */
+const refusedByLock = (error) => error.message.endsWith(LOCK_REFUSED);
+
+/**
+ * Whether the destination's lock refuses to delete a whole copy. Tried on a file of no worth, kept beside them. A delete
+ * that fails for any other reason proves nothing and is thrown.
+ */
 export async function lockHolds(env, takenAt) {
-  const folder = wholeFolder('check', 'lock');
-  const file = folderStamp(new Date(takenAt));
-  await run('rclone', ['rcat', `${folder}/${file}`], { env, input: takenAt });
-  // Looked at again rather than trusted: a refused removal need not end in an error
-  await run('rclone', ['deletefile', `${folder}/${file}`], { env }).catch(() => {});
-  return (await run('rclone', ['lsf', '--files-only', folder], { env }).catch(nothingThere)).split('\n').includes(file);
+  const file = `${wholeFolder('check', 'lock')}/${folderStamp(new Date(takenAt))}`;
+  await run('rclone', ['rcat', file], { env, input: takenAt });
+  try {
+    await run('rclone', ['deletefile', file], { env });
+  } catch (error) {
+    if (refusedByLock(error)) return true;
+    throw new Safe(`the lock could not be checked: ${error.message}`);
+  }
+  return false;
 }
 
 /**
  * Removes whole copies made before `cutoff`, never the newest, so a source that has been failing for long keeps its
- * last one. One the lock still holds stays until a later night.
+ * last one. Oldest first: once the lock holds one it holds the newer ones too, and they wait for a later night.
  */
 async function ageWhole(env, kind, name, cutoff) {
   const folder = wholeFolder(kind, name);
   const files = (await run('rclone', ['lsf', '--files-only', folder], { env }).catch(nothingThere)).split('\n').filter(Boolean).sort();
   for (const file of files.slice(0, -1)) {
-    if (file < folderStamp(cutoff)) await run('rclone', ['deletefile', `${folder}/${file}`], { env }).catch(() => {});
+    if (file >= folderStamp(cutoff)) return;
+    try {
+      await run('rclone', ['deletefile', `${folder}/${file}`], { env });
+    } catch (error) {
+      if (refusedByLock(error)) return;
+      throw new Safe(`old whole copies could not be removed: ${error.message}`);
+    }
   }
 }
 

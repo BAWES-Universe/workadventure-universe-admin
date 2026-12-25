@@ -104,7 +104,8 @@ RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
    rule that deletes objects by age. The job removes old copies itself.
 
 Until the lock is in place every nightly run reports `lock` as failed: it writes a small file there and tries to
-delete it.
+delete it, and only the lock's own refusal passes. That cannot tell how long the lock is, so check the rule says 30
+days.
 
 ### What someone who takes over a server can and cannot delete
 
@@ -113,6 +114,9 @@ copy, and every list, is also kept **whole**, one file each, under `locked/`, wh
 deleting or changing it for 30 days. The repository beside it cannot be protected this way: its copies share stored
 pieces, so deleting one old piece can break new copies too. The whole copies take more storage than the repository: a
 full one every night, kept for a month.
+
+Each whole copy is read back after it is written. One that fails this is reported, but the lock keeps it from being
+removed, so a restore may pick it until the next good one. If it will not unpack, give an earlier `--until`.
 
 A source that is failing or held, or a run that cannot open the repository, makes no new whole copy. The last one is
 not removed by the job, but once its 30 days are over the lock no longer protects it.
@@ -141,7 +145,7 @@ node restore.mjs database <name> env:TARGET_DATABASE_URL --locked --until 2026-1
 ```
 
 - **A server was broken into:** add `--locked`, with `--until` a time before the break-in. It reads only the whole
-  copies, so it works with the repository gone, and ignores everything that reached the store after `--until`.
+  copies, so it works with the repository gone, and ignores everything that reached the store, or is named, after `--until`.
   `database`, `dir`, `redis` and `list` take it.
 
 **Before anyone uses what you restored:**

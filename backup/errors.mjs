@@ -4,11 +4,14 @@
 /** An error whose words are ours. */
 export class Safe extends Error {}
 
+/** What a destination's lock answers when asked to delete or change something it holds. */
+export const LOCK_REFUSED = 'a lock on the destination refused it';
+
 const CAUSES = [
   [/no space left on device/i, 'no space left on device'],
   [/wrong password|unable to open (repository )?key|ciphertext verification failed/i, 'wrong password'],
+  [/ObjectLockedByBucketPolicy/i, LOCK_REFUSED],
   [/password authentication failed|NOAUTH|WRONGPASS|AccessDenied|access denied|InvalidAccessKeyId|SignatureDoesNotMatch|403 Forbidden/i, 'sign-in refused'],
-  [/ObjectLockedByBucketPolicy/i, 'a lock on the destination refused it'],
   [/connection refused|could not connect|could not translate host|no route to host|connection reset|network is unreachable|i\/o timeout|server closed the connection/i, 'could not connect'],
   [/server version mismatch/i, 'server version mismatch'],
   [/lock timeout|could not obtain lock|canceling statement due to lock/i, 'lock timeout'],

@@ -74,7 +74,7 @@ async function folder(config, source, settings, { whole }) {
     });
     // The archive is made on the work space: at most the files themselves and a header for each
     await roomFor(result.bytes + 1024 * result.files);
-    await withTempDir((dir) => keepWholeFolder(whole, source.name, takenAt, source.value, dir));
+    await withTempDir((dir) => keepWholeFolder(whole, source.name, takenAt, source.value, dir, { count, percent: settings.dropPercent }));
   }
   return unless(why, takenAt, result);
 }

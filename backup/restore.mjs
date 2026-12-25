@@ -10,7 +10,7 @@
 //   --held             use the newest copy and list even if they were held
 //   --locked           use the whole copies that a lock protects, when the others are gone or cannot be trusted
 //                      (database, dir, redis and list). Needs --until, except for list: what reached the store after
-//                      that time is ignored, whatever its name says
+//                      that time, or is named after it, is ignored
 // An address can be given as env:NAME, to be read from that variable instead of the command line.
 import { once } from 'node:events';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -47,11 +47,13 @@ const wholeCopies = () => wholeRemote(process.env.BACKUP_FILES_DEST, host, proce
 /** The newest whole copy of `kind` before --until and not older than `after`. The repository is not asked at all. */
 async function newestWhole(kind, after) {
   const env = await wholeCopies();
-  // The store's own time of upload. A name can be chosen by whoever holds the key; that time cannot
+  // Both the name and the store's own time of upload: a name can be chosen by whoever holds the key, that time cannot,
+  // and a copy named by a clock that ran ahead must not stand in front of newer ones
   const listed = await run('rclone', ['lsjson', '--files-only', '--use-server-modtime', wholeFolder(kind, name)], { env }).catch(nothingThere);
   const file = JSON.parse(listed || '[]')
-    .filter((found) => found.Name.endsWith('.gz') && Date.parse(found.ModTime) <= until && stampTime(found.Name.slice(0, -3)) >= after)
+    .filter((found) => found.Name.endsWith('.gz') && Date.parse(found.ModTime) <= until)
     .map((found) => found.Name)
+    .filter((name) => stampTime(name.slice(0, -3)) <= until && stampTime(name.slice(0, -3)) >= after)
     .sort()
     .at(-1);
   if (!file) return undefined;
