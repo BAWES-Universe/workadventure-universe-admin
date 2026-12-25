@@ -80,6 +80,11 @@ describe('an encoded & inside a secret', () => {
     );
     expect(clean).toBe('/x?password=[Filtered]&next=1 /x?access%5Ftoken=[Filtered] /x?token=[Filtered] n=%2Fx%3Ftoken%3D[Filtered] n=%2Fx%3Fpass%77ord%3D[Filtered]%26page%3D2');
   });
+
+  it('never takes the name of a secret that is written with a space or quotes', () => {
+    expect(withoutCredentialText('/x?code=ONE%26authorization=Bearer TWOSECRET end')).toBe('/x?code=[Filtered] [Filtered] end');
+    expect(withoutCredentialText('/x?code=ONE%26password="TWO SECRET" end')).toBe('/x?code=[Filtered]"[Filtered]" end');
+  });
 });
 
 describe('the browser', () => {
