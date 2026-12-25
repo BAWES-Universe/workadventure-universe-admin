@@ -4,7 +4,7 @@
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findMany: jest.fn(), findFirst: jest.fn() },
+    room: { findMany: jest.fn(), findFirst: jest.fn(), findUnique: jest.fn() },
     roomAccess: { groupBy: jest.fn() },
     user: { findMany: jest.fn() },
     worldMember: { findMany: jest.fn() },
@@ -14,11 +14,14 @@ jest.mock('@/lib/db', () => ({
   },
 }));
 
+jest.mock('@/lib/brick-visit', () => ({ brickIsHereFor: jest.fn() }));
+
+import { brickIsHereFor } from '@/lib/brick-visit';
 import { prisma } from '@/lib/db';
-import { closedRoomScreen, LOOK_AGAIN_MS, peopleInside, turnAwayThoseInside } from '@/lib/room-turn-away';
+import { closedRoomScreen, LOOK_AGAIN_MS, peopleInside, tellGameRoomRule, turnAwayThoseInside } from '@/lib/room-turn-away';
 
 const db = prisma as unknown as Record<'room' | 'user' | 'worldMember' | 'role' | 'brickHome' | 'brickVisit', { findMany: jest.Mock }> & {
-  room: { findFirst: jest.Mock };
+  room: { findFirst: jest.Mock; findUnique: jest.Mock };
   roomAccess: { groupBy: jest.Mock };
 };
 
@@ -135,15 +138,37 @@ describe('turning away the people inside', () => {
     ]);
   });
 
-  it('sends out the Bricks of people who may no longer enter, although their person is elsewhere', async () => {
+  it('sends out the Bricks the door would no longer let in, although their person is elsewhere', async () => {
     db.brickHome.findMany.mockResolvedValue([
-      { roomId: 'finance', botId: 'omars', placedBy: { uuid: 'u-omar' } },
-      { roomId: 'finance', botId: 'alis', placedBy: { uuid: 'u-ali' } },
+      { roomId: 'finance', botId: 'omars' },
+      { roomId: 'finance', botId: 'alis' },
     ]);
-    db.brickVisit.findMany.mockResolvedValue([{ roomId: 'finance', botId: 'walking', user: { uuid: 'u-omar' } }]);
+    db.brickVisit.findMany.mockResolvedValue([{ roomId: 'finance', botId: 'walking' }]);
+    jest.mocked(brickIsHereFor).mockImplementation(async (botId) => botId === 'alis');
     gameWith(() => []);
     await turnAwayThoseInside({ id: 'finance' });
     expect(sent()).toMatchObject([{ roomUrl: 'https://play.test/@/acme/hq/finance', userUuids: ['bot-omars', 'bot-walking'] }]);
+    expect(brickIsHereFor).toHaveBeenCalledWith('alis', 'https://play.test/@/acme/hq/finance');
+  });
+
+  it('tells the game which roles the room is now open to', async () => {
+    gameWith(() => ['u-ali']);
+    await turnAwayThoseInside({ id: 'finance' });
+    const rules = fetchMock.mock.calls
+      .filter(([url]) => (url as URL).pathname === '/room/rule')
+      .map(([, init]) => JSON.parse((init as RequestInit).body as string));
+    expect(rules).toEqual([{ roomUrl: 'https://play.test/@/acme/hq/finance', openTo: 'admin,accountant' }]);
+  });
+
+  it('tells the game a room opened to everyone again is kept to no roles', async () => {
+    db.room.findUnique.mockResolvedValue({ ...room, isPublic: true, enterRoleIds: [] });
+    gameWith(() => []);
+    await tellGameRoomRule('finance');
+    const rules = fetchMock.mock.calls
+      .filter(([url]) => (url as URL).pathname === '/room/rule')
+      .map(([, init]) => JSON.parse((init as RequestInit).body as string));
+    expect(rules).toEqual([{ roomUrl: 'https://play.test/@/acme/hq/finance', openTo: '' }]);
+    expect(sent()).toEqual([]);
   });
 
   it('looks again shortly after, for somebody who arrived just after the first look', async () => {

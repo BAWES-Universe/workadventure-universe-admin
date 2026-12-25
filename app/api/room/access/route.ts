@@ -13,7 +13,7 @@ import { isLinkableGuestId, linkGuestVisits } from '@/lib/guest-sign-in-link';
 import { adoptGuestChatKeepingIt, finishKeptGuestChats, GuestChatNotKeptError } from '@/lib/guest-brick';
 import { currentOutfit, recordOutfitPick } from '@/lib/user-outfits';
 import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
-import { roomsOpenByRole } from '@/lib/room-entry';
+import { openToKeys, roomsOpenByRole } from '@/lib/room-entry';
 import { closedRoomScreen } from '@/lib/room-turn-away';
 import { canSeeRoom, isRestricted } from '@/lib/room-visibility';
 import { isSuperAdmin } from '@/lib/super-admin';
@@ -662,6 +662,9 @@ export async function GET(request: NextRequest) {
         world: world,
         chatID: chatID || account?.matrixChatId || undefined,
       };
+      // For a room open to chosen roles: the game keeps its name and address from people who hold none of them
+      const roomOpenTo = await openToKeys({ isPublic: entering.isPublic, enterRoleIds: entering.enterRoleIds, world: worldData });
+      if (roomOpenTo) response.roomOpenTo = roomOpenTo;
       
       // Send Discord webhook notification (non-blocking)
       // Ensure we use the user record's name/email if available (prefer user record over request params)

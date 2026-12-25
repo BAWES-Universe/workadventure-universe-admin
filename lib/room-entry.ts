@@ -149,6 +149,28 @@ export async function lockedRoomsOfAccount(
   return isSuperAdmin(user?.email ?? null) ? new Set() : locked;
 }
 
+/**
+ * The keys of the roles that open a restricted room, joined by commas; empty for a room that is not restricted. The
+ * game keeps the room's name and address from people in the world list whose tags hold none of them.
+ */
+export async function openToKeys(room: {
+  isPublic: boolean;
+  enterRoleIds?: string[] | null;
+  world: { universeId: string };
+}): Promise<string> {
+  if (!isRestricted(room)) return '';
+  const roles = await prisma.role.findMany({
+    where: { universeId: room.world.universeId },
+    select: { id: true, key: true, permissions: true },
+  });
+  const opens = roles.filter(
+    (role) =>
+      room.enterRoleIds?.includes(role.id) ||
+      ((parsePermissions(role.permissions) ?? BigInt(0)) & flag('ADMINISTRATOR')) !== BigInt(0),
+  );
+  return [...new Set([ADMIN_KEY, ...opens.map((role) => role.key)])].join(',');
+}
+
 /** Whether their tags there let them edit the world's rooms: the same check the room's own save makes. */
 export async function editsRoomsIn(userId: string, worldId: string): Promise<boolean> {
   return !!(await prisma.worldMember.findFirst({

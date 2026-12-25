@@ -11,7 +11,7 @@ import {
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, isRestricted } from '@/lib/room-visibility';
 import { editsRoomsIn, entryRoles, nextEnterRoleIds, roomsOpenByRole } from '@/lib/room-entry';
-import { turnAwayThoseInside } from '@/lib/room-turn-away';
+import { tellGameRoomRule, turnAwayThoseInside } from '@/lib/room-turn-away';
 
 class MapSwitchError extends Error {}
 
@@ -201,6 +201,8 @@ export async function PATCH(
   let listSaved = false;
   // Set once a change that can close the room is about to be saved
   let closingRoomId: string | null = null;
+  // Set when a room kept to chosen roles is about to be opened to everyone
+  let openedRoomId: string | null = null;
   try {
     // Check if using admin token or session
     const authHeader = request.headers.get('authorization');
@@ -370,6 +372,7 @@ export async function PATCH(
     }
     
     if (updateData.isPublic === false || updateData.enterRoleIds !== undefined) closingRoomId = id;
+    if ((data.isPublic ?? existing.isPublic) && existing.enterRoleIds?.length) openedRoomId = id;
 
     const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
     const play = configuredPlayUrl();
@@ -579,6 +582,7 @@ export async function PATCH(
   } finally {
     // Anyone inside who may no longer enter leaves now. A save that failed leaves the old rule, which turns nobody away.
     if (closingRoomId) await turnAwayThoseInside({ id: closingRoomId });
+    if (openedRoomId) await tellGameRoomRule(openedRoomId);
   }
 }
 

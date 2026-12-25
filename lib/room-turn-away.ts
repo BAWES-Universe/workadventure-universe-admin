@@ -7,7 +7,8 @@ import type { Prisma } from '@prisma/client';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { SHARING_KEYS, shareRoomFromRows } from '@/lib/people-settings';
-import { roomsOpenByRoleFor } from '@/lib/room-entry';
+import { brickIsHereFor } from '@/lib/brick-visit';
+import { openToKeys, roomsOpenByRoleFor } from '@/lib/room-entry';
 import { canSeeRoom, isRestricted, type VisibleRoomRecord } from '@/lib/room-visibility';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { buildPlayUri, parsePlayUri } from '@/lib/utils';
@@ -274,41 +275,70 @@ async function sendOut(game: Game, roomUrl: string, userUuids: string[], screen:
   }
 }
 
-/** A Brick standing or walking in a room, and the person it is there for. */
-type PlacedBrick = { botId: string; ownerUuid: string };
-
 /**
  * The Bricks saved as standing or walking in each of these rooms. The game does not list them among the people, and
  * their person may be elsewhere, so they are read from what is saved.
  */
-async function bricksIn(rooms: ClosedRoom[]): Promise<Map<string, PlacedBrick[]>> {
+async function bricksIn(rooms: ClosedRoom[]): Promise<Map<string, string[]>> {
   const where = { roomId: { in: rooms.map((room) => room.id) } };
   const [homes, visits] = await Promise.all([
-    prisma.brickHome.findMany({ where, select: { roomId: true, botId: true, placedBy: { select: { uuid: true } } } }),
-    prisma.brickVisit.findMany({ where, select: { roomId: true, botId: true, user: { select: { uuid: true } } } }),
+    prisma.brickHome.findMany({ where, select: { roomId: true, botId: true } }),
+    prisma.brickVisit.findMany({ where, select: { roomId: true, botId: true } }),
   ]);
-  const placed = new Map<string, PlacedBrick[]>();
-  const add = (roomId: string, brick: PlacedBrick) => placed.set(roomId, [...(placed.get(roomId) ?? []), brick]);
-  for (const home of homes) add(home.roomId, { botId: home.botId, ownerUuid: home.placedBy.uuid });
-  for (const visit of visits) if (visit.roomId) add(visit.roomId, { botId: visit.botId, ownerUuid: visit.user.uuid });
+  const placed = new Map<string, string[]>();
+  for (const { roomId, botId } of [...homes, ...visits]) {
+    if (roomId) placed.set(roomId, [...new Set([...(placed.get(roomId) ?? []), botId])]);
+  }
   return placed;
 }
 
+/** Tells the game which roles the room at this address is open to, so those who stay are shown accordingly. */
+async function tellRule(game: Game, room: ClosedRoom, roomUrl: string): Promise<void> {
+  const response = await fetch(new URL('/room/rule', game.playUrl), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: game.token },
+    body: JSON.stringify({ roomUrl, openTo: await openToKeys(room) }),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`The game answered ${response.status} to a room's new rule`);
+}
+
 /**
- * Sends out of one room, at one address, those of the people there who may no longer be in it, and the Bricks whose
- * person may not.
+ * Sends out of one room, at one address, those of the people there who may no longer be in it, and the Bricks the door
+ * would no longer let in.
  */
-async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, inside: string[], bricks: PlacedBrick[]): Promise<void> {
+async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, inside: string[], bricks: string[]): Promise<void> {
   const leaving = await whoCannotStay(room, inside);
   for (const member of [true, false]) {
     const people = leaving.filter((person) => person.member === member);
     if (people.length === 0) continue;
     await sendOut(game, roomUrl, people.map((person) => person.userUuid), await closedRoomScreen(room, true, member));
   }
-  if (bricks.length === 0) return;
-  const refused = new Set((await whoCannotStay(room, [...new Set(bricks.map((brick) => brick.ownerUuid))])).map((person) => person.userUuid));
-  const out = [...new Set(bricks.filter((brick) => refused.has(brick.ownerUuid)).map((brick) => `bot-${brick.botId}`))];
+  // Asked as the door asks it, by the room's address today, so a Brick that may be here is never sent out
+  const address = roomUrlOf(game.playUrl, room);
+  const here = await Promise.all(bricks.map((botId) => brickIsHereFor(botId, address)));
+  const out = bricks.filter((_botId, index) => !here[index]).map((botId) => `bot-${botId}`);
   if (out.length > 0) await sendOut(game, roomUrl, out, await closedRoomScreen(room, true, false));
+  // Last, so a game that cannot take it still sends people out
+  await tellRule(game, room, roomUrl);
+}
+
+/**
+ * After a room kept to chosen roles is opened to everyone: tells the game its rule as it now stands, so those inside
+ * are shown by the room's name again. It never fails the change.
+ */
+export async function tellGameRoomRule(roomId: string): Promise<void> {
+  const game = gameAddress();
+  if (!game) return;
+  try {
+    const room = await prisma.room.findUnique({ where: { id: roomId }, select: CLOSED_ROOM_SELECT });
+    if (!room) return;
+    const addresses = (await addressesOf(game.playUrl, [room])).get(room.id) ?? [];
+    await Promise.all(addresses.map((url) => tellRule(game, room, url)));
+  } catch (error) {
+    console.error('Could not tell the game a room is open again:', error);
+    Sentry.captureException(error);
+  }
 }
 
 async function onePass(rooms: ClosedRoom[]): Promise<void> {

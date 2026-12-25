@@ -128,7 +128,7 @@ export async function takeOutBrick(brickId: string, actorId: string): Promise<Ta
  */
 export async function moveBrick(brickId: string, actorId: string, behavior: HomeBehavior): Promise<boolean> {
   const home = await prisma.brickHome.findUnique({ where: { botId: brickId }, select: { roomId: true } });
-  if (!home || !(await canManageBots(actorId, home.roomId))) return false;
+  if (!home || !(await canManageBots(actorId, home.roomId)) || (await isLockedOut(actorId, home.roomId))) return false;
   // The home's row is held while its settings are read, merged and written, so two edits of different keys both stay; and
   // only the room the manager was checked in is written, so a Brick its owner has moved since is left as it is
   return prisma.$transaction(async (tx) => {
