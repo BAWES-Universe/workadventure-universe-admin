@@ -189,8 +189,11 @@ describe('finishing a sign-in through an open page', () => {
     window_.after(2000);
     await turns(window_);
     gone.close();
-    answerSignInReturns(send, () => true);
     window_.after(10000);
+    window_.after(1000);
+    await settle();
+    expect(window_.line.textContent).toContain('Reload your Universe page');
+    answerSignInReturns(send, () => true);
     await turns(window_);
     expect(send).toHaveBeenCalledTimes(1);
     expect(window_.location.replace).toHaveBeenCalledWith('/oauth-popup-callback.html?oauth=success');

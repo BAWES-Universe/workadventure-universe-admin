@@ -140,6 +140,7 @@ function handOver(state: string, code: string): NextResponse {
       if (!state || !code) { line.textContent = startAgain; return; }
       var id = Math.random().toString(36).slice(2) + Date.now().toString(36);
       var chosen = null, done = false, channel = null, giveUp = null, picking = null, offers = [], tried = {}, turn = null;
+      var reload = 'Your sign-in is not finished yet. Reload your Universe page and it finishes. Keep this window open. If you did not start this, close this window.';
       function ask() {
         if (done || chosen) return;
         var waiting = { type: 'universe-sign-in-waiting', id: id };
@@ -158,13 +159,16 @@ function handOver(state: string, code: string): NextResponse {
         // A page takes it only within a few seconds, so one that answers later cannot send it after another has
         best.reply({ type: 'universe-sign-in-return', id: id, page: chosen, state: state, code: code, until: Date.now() + 5000 });
         // A page that never said it got it closed or reloaded first: nothing was sent, so the next one is asked
-        setTimeout(function () {
+        function passOn() {
           if (done || turn !== mine || mine.got) return;
           clearTimeout(giveUp);
           turn = null;
           chosen = null;
+          line.textContent = reload;
           ask();
-        }, 10000);
+        }
+        // Looked at once more a moment later: after the computer slept, this timer can run before its answer is read
+        setTimeout(function () { setTimeout(passOn, 1000); }, 10000);
         // A page that went silent after that may have used the code, so it is not sent again: the App's page shows how it ended
         giveUp = setTimeout(function () {
           if (done || turn !== mine) return;
@@ -212,7 +216,7 @@ function handOver(state: string, code: string): NextResponse {
       ask();
       var asking = setInterval(ask, 2000);
       setTimeout(function () {
-        if (!done && !chosen) line.textContent = 'Your sign-in is not finished yet. Reload your Universe page and it finishes. Keep this window open. If you did not start this, close this window.';
+        if (!done && !chosen) line.textContent = reload;
       }, 6000);
       // The App's code lasts only minutes
       setTimeout(function () {
