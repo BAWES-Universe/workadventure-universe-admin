@@ -1167,6 +1167,16 @@ run('goals and tasks, in a real database', () => {
       expect(await itemRow(goal.id)).toMatchObject({ state: 'on', askKind: 'unsure', askRunId: ended.runId, askKept: 'found' });
     });
 
+    it('asks nothing from a check that began before the owner\u2019s Forget, whichever way it words what it found', async () => {
+      for (const report of [{ ...unsure, askAgain: true }, unsure, { state: 'done' as const, outcome: 'spoke' as const, result: 'Issued', reached: true }]) {
+        const who = await person(`askforgot${Object.keys(report).join('')}`);
+        const goal = await set(who, { kind: 'goal', words: 'Visa', outcome: 'Issued', cadence: { type: 'every', minutes: 60 } });
+        const [one] = (await claimDueRuns(at(HOUR + MIN))).filter((run) => run.itemId === goal.id);
+        await prisma.brickItem.update({ where: { id: goal.id }, data: { recordsClearedAt: at(HOUR + 2 * MIN) } });
+        expect(await finishRun(one.runId, { ...report, attempt: one.attempt }, at(HOUR + 3 * MIN))).toMatchObject({ ok: true, askPerson: null, item: { state: 'on', asking: null } });
+      }
+    });
+
     it('asks only for a goal, only while its run is still the item, and never for a failed run', async () => {
       const who = await person('askonly');
       const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
@@ -1747,6 +1757,42 @@ run('goals and tasks, in a real database', () => {
       } finally {
         await saveServerLimits({ bricks: { runsPerDay: 24 } }, owner.id);
       }
+    });
+
+    it('takes back a run without counting its own calls against it, also when it waits and room returns', async () => {
+      const gsown = await person('gsown');
+      const watch = await set(gsown, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const [first] = mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id) as { itemId: string; runId: string }[];
+      // Its own nine and nine others: with its own counted, the raised share (18) would still be full
+      await usage(gsown, 9, 'task', first.runId);
+      await usage(gsown, 9, 'task');
+      expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
+      expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped' });
+      // Held by the claim, so it waits for its window
+      expect(mineIn(await claimWork(at(HOUR + 31 * MIN), 1000), watch.id)).toEqual([]);
+      await recordGrant({ personId: gsown.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: gsown.id, grantKey: `gsown-${randomUUID()}`, multiplier: 2 });
+      expect(mineIn(await claimWork(at(HOUR + 40 * MIN), 1000), watch.id)).toMatchObject([{ runId: first.runId, attempt: 2 }]);
+    });
+
+    it('only reports a run whose message went out before a late check of its usage, never drops it', async () => {
+      const gssent = await person('gssent');
+      await ownKey(gssent, {});
+      const watch = await set(gssent, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(gssent, 30, 'dm');
+      const [only] = mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id) as { itemId: string; runId: string; attempt: number }[];
+      // The delivery commits between the first look at the run and the locks the admission takes
+      const read = prisma.brickItemRun.findUnique.bind(prisma.brickItemRun);
+      const spy = jest.spyOn(prisma.brickItemRun, 'findUnique').mockImplementationOnce(((args: Parameters<typeof read>[0]) =>
+        read(args).then(async (row) => {
+          await markDelivered(only.runId, 'event-meanwhile', at(HOUR + 3 * MIN), { outcome: 'spoke', result: 'It dropped' });
+          return row;
+        })) as never);
+      try {
+        expect(await checkRun(only.runId, only.attempt, at(HOUR + 3 * MIN), 'universe')).toEqual({ ok: true });
+      } finally {
+        spy.mockRestore();
+      }
+      expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'claimed', deliveredEventId: 'event-meanwhile' });
     });
 
     it('does not take back a run claimed before a Forget: a new one is made', async () => {

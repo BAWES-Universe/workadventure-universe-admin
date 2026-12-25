@@ -409,6 +409,30 @@ run('the grants routes, on the real books', () => {
     expect(await openRequestFor(omar, 'apps')).not.toBeNull();
   });
 
+  it('refuses a gift for picked people with nobody listed in words, not with a server error', async () => {
+    const answer = await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people' }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } });
+    expect(answer.status).toBe(400);
+    expect((await answer.json()).error).toBe('Pick at least one person');
+  });
+
+  it('opens a request again rather than move it to a later gift that is being ended at the same moment', async () => {
+    const omar = await person('Omar');
+    const give = async () => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    const end = (id: string) => call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }));
+    await askForMore(omar, new Date(), 'apps');
+    const first = await give();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const second = await give();
+    const rule = await prisma.grantRule.findFirstOrThrow({ where: { recipients: { some: { userId: omar } } }, orderBy: { createdAt: 'desc' }, select: { programId: true } });
+    expect(second).toContain(rule.programId);
+    // The later gift's end holds its row, not yet saved
+    await prisma.$transaction(async (tx) => {
+      await tx.grantProgram.update({ where: { id: rule.programId }, data: { status: 'ended' } });
+      expect((await end(first)).status).toBe(200);
+    }, { timeout: 20_000 });
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+  });
+
   it('answers what was asked before a gift when a retry finds it saved without the answer, as an earlier Orbit leaves it', async () => {
     const omar = await person('Omar');
     const body = { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' };

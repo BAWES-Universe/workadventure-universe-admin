@@ -101,10 +101,18 @@ export async function reopenRequests(grantKey: string, programId: string, within
   // A later gift to the same person, still active, also answers what this one did without having paid for it: the request moves to that gift,
   // and ending that one asks again in turn
   await within.$executeRaw(Prisma.sql`
-    WITH later AS (
+    WITH held AS (
+      -- Held until the move is kept, so ending one of them waits and then asks again. One being ended or changed right now is passed over
+      -- (waiting for it could wait on each other): the request is then simply open again
+      SELECT id, request_key, created_at FROM grant_programs
+      WHERE kind = 'gift' AND status = 'active' AND id <> ${programId} AND request_key IS NOT NULL
+        AND EXISTS (SELECT 1 FROM grant_rules g JOIN grant_recipients gr ON gr.rule_id = g.id JOIN meter_requests r ON r.person_id = gr.user_id
+          WHERE g.program_id = grant_programs.id AND r.grant_key = ${grantKey} AND r.what = 'apps')
+      FOR SHARE SKIP LOCKED
+    ), later AS (
       SELECT r.id, (array_agg('gift:' || p.request_key ORDER BY p.created_at DESC))[1] AS grant_key
       FROM meter_requests r
-      JOIN grant_programs p ON p.kind = 'gift' AND p.status = 'active' AND p.id <> ${programId} AND p.request_key IS NOT NULL AND p.created_at >= r.created_at
+      JOIN held p ON p.created_at >= r.created_at
       JOIN grant_rules g ON g.program_id = p.id AND g.state = 'current' AND g.recipient_type = 'people' AND 'instant_apps' = ANY(g.covers)
         AND (g.claim_ends_at IS NULL OR g.claim_ends_at > (${now.toISOString()}::timestamptz AT TIME ZONE 'UTC'))
       JOIN grant_recipients gr ON gr.rule_id = g.id AND gr.user_id = r.person_id
