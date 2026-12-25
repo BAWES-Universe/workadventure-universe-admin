@@ -72,7 +72,6 @@ export function NoticesAlert() {
     setReconnectFailed(null);
     // Opened right now, inside the tap, because a browser can refuse a window opened after a wait; it moves to the provider's
     // sign-in page once the start request has answered, and closes if that did not work
-    noteSignInStarted();
     const popup = window.open('', 'oauth-popup', 'width=600,height=700');
     if (!popup) {
       setReconnectFailed(server.id);
@@ -87,6 +86,7 @@ export function NoticesAlert() {
       if (!response.ok) throw new Error('start failed');
       const { authorizeUrl } = (await response.json()) as { authorizeUrl?: string };
       if (!authorizeUrl) throw new Error('no sign-in address');
+      noteSignInStarted(authorizeUrl);
       popup.location.href = authorizeUrl;
       pollRef.current = setInterval(() => {
         if (!popup.closed) return;

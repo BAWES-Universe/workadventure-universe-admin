@@ -19,14 +19,20 @@ class Channel {
   close() { Channel.open = Channel.open.filter((one) => one !== this); }
 }
 
+/** What one browser keeps, shared by its pages. */
+const kept = new Map<string, string>();
+const storage = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) };
+const begunHere = (...states: string[]) => kept.set('universe-sign-ins-begun', JSON.stringify(states.map((state) => ({ at: Date.now(), state }))));
+
 const listeners = new Set<(event: MessageEvent) => void>();
 const realChannel = global.BroadcastChannel;
 beforeAll(() => Object.assign(global, {
   window: { location: { origin: ORIGIN }, addEventListener: (_: string, fn: (event: MessageEvent) => void) => listeners.add(fn), removeEventListener: (_: string, fn: (event: MessageEvent) => void) => listeners.delete(fn) },
   BroadcastChannel: Channel,
+  localStorage: storage,
 }));
 afterAll(() => { delete (global as Record<string, unknown>).window; global.BroadcastChannel = realChannel; });
-beforeEach(() => { Channel.open = []; listeners.clear(); });
+beforeEach(() => { Channel.open = []; listeners.clear(); kept.clear(); begunHere('s'); });
 
 /** Runs the return window's own script, with its timers held so a test fires them by hand. */
 function run(html: string, opener: unknown = null) {
@@ -72,6 +78,7 @@ describe('finishing a sign-in through an open page', () => {
     await settle();
     window_.after(6000);
     expect(window_.line.textContent).toContain('Reload your Universe page');
+    expect(window_.line.textContent).toContain('If you did not start this, close this window.');
     expect(window_.location.replace).not.toHaveBeenCalled();
     const send = jest.fn(async () => new Response('{}', { status: 502 }));
     answerSignInReturns(send, () => true);
@@ -105,7 +112,7 @@ describe('finishing a sign-in through an open page', () => {
     for (let i = 0; i < 5; i += 1) await settle();
   };
 
-  it.each([['another account', 404], ['a sign-in that ran out', 401]])('moves on from a page with %s to the one that can finish', async (_, status) => {
+  it.each([['another account', 404], ['a sign-in that ran out', 401], ['a guest', 403]])('moves on from a page with %s to the one that can finish', async (_, status) => {
     const wrong = jest.fn(async () => new Response('{}', { status }));
     const right = jest.fn(async () => new Response('{}'));
     answerSignInReturns(wrong, () => true);
@@ -131,12 +138,42 @@ describe('finishing a sign-in through an open page', () => {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       second = require('@/lib/sign-in-return-client');
     });
-    second.noteSignInStarted();
+    second.noteSignInStarted('https://app.test/authorize?state=s');
     second.answerSignInReturns(starter, () => true);
     const window_ = run(await page('s'));
     await turns(window_);
     expect(starter).toHaveBeenCalledTimes(1);
     expect(other).not.toHaveBeenCalled();
+  });
+
+  it('asks a page again a little later, since it may have signed in since', async () => {
+    let signedIn = false;
+    const send = jest.fn(async () => new Response('{}', { status: signedIn ? 200 : 401 }));
+    answerSignInReturns(send, () => true);
+    const window_ = run(await page('s'));
+    await turns(window_);
+    expect(window_.location.replace).not.toHaveBeenCalled();
+    signedIn = true;
+    window_.after(10000);
+    window_.after(2000);
+    await turns(window_);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(window_.location.replace).toHaveBeenCalledWith('/oauth-popup-callback.html?oauth=success');
+  });
+
+  it('never finishes a sign-in this browser did not start, or started too long ago', async () => {
+    const send = jest.fn(async () => new Response('{}'));
+    answerSignInReturns(send, () => true);
+    for (const [state, setUp] of [
+      ['someone-elses', () => begunHere('mine')],
+      ['old', () => kept.set('universe-sign-ins-begun', JSON.stringify([{ at: Date.now() - 11 * 60_000, state: 'old' }]))],
+    ] as const) {
+      setUp();
+      const window_ = run(await page(state));
+      await turns(window_);
+      expect(window_.location.replace).toHaveBeenCalledWith(expect.stringContaining('oauth=error'));
+    }
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('gives up after ten minutes, and nothing in the address can break out of the script', async () => {

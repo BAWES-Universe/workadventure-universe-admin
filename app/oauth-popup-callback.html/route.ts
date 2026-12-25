@@ -169,9 +169,12 @@ function handOver(state: string, code: string): NextResponse {
         } else if (answer.type === 'universe-sign-in-finished' && answer.page === chosen) {
           clearTimeout(giveUp);
           if (!answer.ok && answer.again) {
-            tried[chosen] = true;
+            // Asked again shortly: it may have signed in since, or reached a server that was still being replaced
+            var refused = chosen;
+            tried[refused] = true;
+            setTimeout(function () { delete tried[refused]; }, 10000);
             chosen = null;
-            line.textContent = 'Your sign-in is not finished yet. Reload the Universe page you started it from and it finishes. Keep this window open.';
+            line.textContent = 'Your sign-in is not finished yet. Reload the Universe page you started it from and it finishes. Keep this window open. If you did not start this, close this window.';
             ask();
             return;
           }
@@ -190,7 +193,7 @@ function handOver(state: string, code: string): NextResponse {
       ask();
       var asking = setInterval(ask, 2000);
       setTimeout(function () {
-        if (!done && !chosen) line.textContent = 'Your sign-in is not finished yet. Reload your Universe page and it finishes. Keep this window open.';
+        if (!done && !chosen) line.textContent = 'Your sign-in is not finished yet. Reload your Universe page and it finishes. Keep this window open. If you did not start this, close this window.';
       }, 6000);
       // The App's code lasts only minutes
       setTimeout(function () {

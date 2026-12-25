@@ -444,7 +444,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
       const authorizeUrl = data.authorizeUrl;
 
       // Open OAuth popup
-      noteSignInStarted();
+      noteSignInStarted(authorizeUrl);
       const popup = window.open(authorizeUrl, 'oauth-popup', 'width=600,height=700');
       if (!popup) {
         throw new Error('Popup blocked. Please allow popups for this site.');
