@@ -27,7 +27,7 @@ function CheckRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
   return (
     <li>
       <Link href={jobPath(job)} className="flex min-h-[72px] items-center gap-3.5 px-4 py-3.5 hover:bg-foreground/[.03]" data-testid={'decision-job-' + job}>
-        <span className="grid size-11 shrink-0 place-items-center rounded-full bg-primary/15 text-primary" aria-hidden="true">
+        <span className="grid size-11 shrink-0 place-items-center rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300" aria-hidden="true">
           <Icon size={20} />
         </span>
         <span className="grid min-w-0 flex-1 gap-0.5">
@@ -82,8 +82,7 @@ export default function AutomaticChecksPage() {
   const none = !!screen && !JOB_IDS.some((job) => isOn(screen, job));
   return (
     <div className="grid min-w-0 gap-4" dir={dir} lang={lang}>
-      <PageHeader title={w.title} />
-      <p className="text-sm text-muted-foreground">{w.subtitle}</p>
+      <PageHeader title={w.title} context={w.subtitle} />
       {failed && !screen && <LoadError label={w.loadError} retry={reload} />}
       {!screen && !failed && <LoadingRows label={w.title} rows={2} />}
       {screen && (
