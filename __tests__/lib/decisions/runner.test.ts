@@ -272,7 +272,8 @@ describe('H1: a paid answer that was rejected is not asked for again by the retr
     store.now = () => new Date();
     retry.mockResolvedValueOnce([{ id: 'ten', epoch: 2 }, { id: 'nine', epoch: 3 }, { id: 'replaced', epoch: 4 }]);
     await pass();
-    expect(recheckListing.mock.calls.map(([id]) => id)).toEqual(['nine', 'replaced']);
+    expect(recheckListing).toHaveBeenCalledTimes(2);
+    for (const [id, epoch] of [['nine', 3], ['replaced', 4]] as const) expect(recheckListing).toHaveBeenCalledWith(id, undefined, { epoch, reason: 'check_unavailable' });
   });
 
   it('a typed number of retries is the most that was paid for after the first answer', async () => {
