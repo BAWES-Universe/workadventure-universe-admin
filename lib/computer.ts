@@ -3363,8 +3363,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       // What it waited for is kept when nobody answered, so Brick can say which step it waited at; no wait is left to tell about
       endWaitingFor: endedBy === 'unanswered' ? job.waitingFor : null,
       handoverUntold: false,
-      // The person's own Stop, a computer turned off and a Brick deleted are never told: they just did it
-      endToldAt: silentEnding(endedBy) ? now : null,
+      // The person's own Stop, a computer turned off and a Brick deleted are never told: they just did it. A job the Brick did itself and finished is not told either: it delivered it in the chat as it went
+      endToldAt: silentEnding(endedBy) || (job.hands && status === 'done') ? now : null,
       ...(note ? { endNote: note } : {}),
       // A job that finished well and writes files hands them over next: it says so in the SAME write that ends it, so there is no moment when it is over and nothing says its time is
       // still to be added (a sweep that settled its room in that gap would settle too little, and a room's first settlement is the one kept). The hand-over clears it when it is

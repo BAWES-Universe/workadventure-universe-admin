@@ -46,4 +46,28 @@ CREATE INDEX "computer_hand_steps_state_started_at_idx" ON "computer_hand_steps"
 
 ALTER TABLE "computer_hand_steps" ADD CONSTRAINT "computer_hand_steps_job_id_fkey" FOREIGN KEY ("job_id") REFERENCES "computer_jobs"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
+CREATE TABLE "computer_hand_records" (
+    "job_id" TEXT NOT NULL,
+    "n" INTEGER NOT NULL,
+    "at" TIMESTAMP(3) NOT NULL,
+    "kind" VARCHAR(20) NOT NULL,
+    "data" JSONB NOT NULL,
+
+    CONSTRAINT "computer_hand_records_pkey" PRIMARY KEY ("job_id","n")
+);
+
+ALTER TABLE "computer_hand_records" ADD CONSTRAINT "computer_hand_records_job_id_fkey" FOREIGN KEY ("job_id") REFERENCES "computer_jobs"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- The record holds the person's words: it goes in the statement that ends the job, whichever path ends it
+CREATE OR REPLACE FUNCTION "computer_jobs_hand_record_gone"() RETURNS trigger AS $$
+BEGIN
+  DELETE FROM "computer_hand_records" WHERE "job_id" = NEW."id";
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER "computer_jobs_hand_record_gone" AFTER UPDATE ON "computer_jobs" FOR EACH ROW
+  WHEN (NEW."hands" AND NEW."status" IS DISTINCT FROM OLD."status" AND NEW."status" IN ('done', 'stopped', 'failed'))
+  EXECUTE FUNCTION "computer_jobs_hand_record_gone"();
+
 RESET lock_timeout;

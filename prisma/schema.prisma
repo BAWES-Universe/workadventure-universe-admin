@@ -4160,6 +4160,7 @@ model ComputerJob {
 
   bot     Bot              @relation(fields: [botId], references: [id], onDelete: Cascade)
   handSteps ComputerHandStep[]
+  handRecords ComputerHandRecord[]
   effects ComputerEffect[]
   faults  ComputerJobFault[]
   finishIntent ComputerFinishIntent?
@@ -4215,6 +4216,20 @@ model ComputerJobStep {
 
   @@unique([jobId, seq])
   @@map("computer_job_steps")
+}
+
+/// The record of a `hands` job (lib/computer-hands-record): what a bot server that restarts needs to lose nothing. Append only; removed by the database when the job is over.
+model ComputerHandRecord {
+  jobId String   @map("job_id")
+  n     Int
+  at    DateTime
+  kind  String   @db.VarChar(20)
+  data  Json
+
+  job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@id([jobId, n])
+  @@map("computer_hand_records")
 }
 
 /// One step the Brick did on its computer for a `hands` job: the private record of the work, and what makes a repeat of the same step id answer instead of running again. No output is ever on the row.

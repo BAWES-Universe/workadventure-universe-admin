@@ -25,6 +25,7 @@ import { claimJob, finishJob, giveComputer, runnableJobsPage, startJob, stopJobF
 import { pauseJob, resumeJob } from '@/lib/computer-job-controls';
 import { prepareJob, startTurn } from '@/lib/computer-broker';
 import { handStep, type HandAction, type HandStep } from '@/lib/computer-hands';
+import { readRecord, writeRecord } from '@/lib/computer-hands-record';
 import { gateCommand, runCommand } from '@/lib/computer-hands-script';
 import { POST as stepRoute } from '@/app/api/computer/jobs/[jobId]/step/route';
 import { machineDoesSignIns } from '../helpers/working-signins';
@@ -458,5 +459,54 @@ run('the Brick’s own steps on its computer, in a real database and a real shel
     expect(lstatSync(join(home, 'link')).isSymbolicLink()).toBe(true);
     expect(statSync(join(home, 'song.bin')).mode & 0o777).toBe(0o755);
     expect(readdirSync(home).filter((name) => name.includes('universe-part'))).toEqual([]);
+  });
+});
+
+run('the record of a job the Brick does itself', () => {
+  jest.setTimeout(60_000);
+
+  beforeAll(() => {
+    process.env.COMPUTER_PROVIDER = 'fake';
+  });
+  beforeEach(async () => {
+    await wipe();
+    await prisma.brickComputer.deleteMany({ where: { bot: { ownerId: { in: people } } } });
+    fake = new FakeComputerProvider();
+    machineDoesSignIns(fake);
+    setComputerProviderForTests(fake);
+    await saveMeterSettings({ memberAllowanceMicros: 1_000_000, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+  });
+  afterAll(async () => {
+    await wipe();
+    setComputerProviderForTests(null);
+    process.env.COMPUTER_PROVIDER = env;
+    await prisma.user.deleteMany({ where: { id: { in: people } } });
+    await prisma.$disconnect();
+  });
+
+  const entry = (n: number, kind: string, data: Record<string, unknown>) => ({ n, at: Date.now(), kind, data });
+
+  it('is written and read by the job’s owner only, once each, and goes when the job is over', async () => {
+    const { jobId, epoch } = await working();
+    const first = [entry(1, 'message', { id: 'm1', text: 'private words' }), entry(2, 'step', { id: 'e1-s1', what: 'run' })];
+    expect(await writeRecord(jobId, epoch, first)).toEqual({ ok: true });
+    // Written again, it changes nothing
+    expect(await writeRecord(jobId, epoch, [entry(1, 'message', { id: 'm1', text: 'other' })])).toEqual({ ok: true });
+    const read = await readRecord(jobId, epoch);
+    expect(read).toMatchObject({ ok: true, entries: [{ n: 1, kind: 'message', data: { text: 'private words' } }, { n: 2, kind: 'step' }] });
+    expect(await writeRecord(jobId, epoch + 1, first)).toEqual({ ok: false, reason: 'superseded' });
+    expect(await readRecord(jobId, epoch + 1)).toEqual({ ok: false, reason: 'superseded' });
+    await finishJob(jobId, 'done');
+    expect(await prisma.computerHandRecord.count({ where: { jobId } })).toBe(0);
+    expect(await writeRecord(jobId, epoch, first)).toMatchObject({ ok: false });
+    // It was delivered in the chat as it went: no ending message follows
+    expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).endToldAt).not.toBeNull();
+  });
+
+  it('stays through a pause, for whoever carries the job on', async () => {
+    const at = await working();
+    await writeRecord(at.jobId, at.epoch, [entry(1, 'message', { id: 'm1', text: 'keep' })]);
+    await pauseJob(at.sara.brickId, at.sara.id, at.jobId, minutes(1));
+    expect(await prisma.computerHandRecord.count({ where: { jobId: at.jobId } })).toBe(1);
   });
 });
