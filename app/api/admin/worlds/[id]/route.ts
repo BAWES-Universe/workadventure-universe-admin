@@ -8,7 +8,7 @@ import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
-import { isStaleSave, STALE_PAGE } from '@/lib/stale-save';
+import { isStaleSave, staleMessage } from '@/lib/stale-save';
 
 const updateWorldSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -206,7 +206,7 @@ export async function PATCH(
     }
 
     if (!isAdminToken && isStaleSave(data.loaded, existing, { slug: data.slug, isPublic: data.isPublic })) {
-      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
+      return NextResponse.json({ error: staleMessage('world', data.loaded) }, { status: 409 });
     }
     
     if (refusesFeaturedChange(canFeature, data.featured, existing.featured)) {

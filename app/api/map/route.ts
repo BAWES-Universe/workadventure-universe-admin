@@ -244,8 +244,8 @@ export async function GET(request: NextRequest) {
           if (error instanceof WamAddressChanged || (error instanceof Error && 'code' in error && error.code === 'P2025')) {
             return NextResponse.json({
               status: 'error', type: 'error', code: 'ROOM_CHANGED',
-              title: 'Room changed', subtitle: 'Please reload the room.',
-              details: 'This address changed while opening the room.',
+              title: 'Room changed', subtitle: 'This room\u2019s address just changed.',
+              details: 'Still not opening? Ask for the new link.',
             });
           }
           // A refused creation needs a confirmed file before advertising it as ready.

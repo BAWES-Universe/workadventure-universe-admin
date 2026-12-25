@@ -10,8 +10,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { useErrorInView } from '@/app/admin/hooks/use-error-in-view';
+import { SaveError } from '@/app/admin/components/save-error';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -22,7 +22,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { AlertCircle, Loader2, Pencil, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
+import { Loader2, Pencil, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
 import { activityStats } from '@/lib/analytics-peak';
 import { EmptyCard, EntityCard, Figure, Figures, InContext, LoadError, LoadingRows, PageHeader, RolePills, SectionHeader, SettingSwitch, Settings, StatusPill, VisitLine } from '../../components/ds';
 import InviteSheet from '../../components/invite-sheet';
@@ -397,11 +397,7 @@ function WorldDetail({ view }: { view: WorldView }) {
 
       {error && (
         <div ref={errorRef}>
-          <Alert variant="destructive">
-            <AlertCircle className="h-4 w-4" />
-            <AlertTitle>Error</AlertTitle>
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
+          <SaveError error={error} kind="world" />
         </div>
       )}
 

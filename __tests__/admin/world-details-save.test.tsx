@@ -100,3 +100,18 @@ it('keeps the page as old as the form when the refresh after a save fails', asyn
   await waitFor(() => expect(patches).toHaveLength(2));
   expect(patches[1]).toEqual({ name: 'Head office', loaded: { slug: 'hq', isPublic: true } });
 });
+
+it('keeps what was typed and offers a reload when someone else changed the world', async () => {
+  await openEdit();
+  const answer = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (path: string, init?: { method?: string; body?: string }) =>
+    init?.method === 'PATCH'
+      ? { ok: false, status: 409, json: async () => ({ error: 'Someone else changed this world. What you typed is still here. Copy it first, then reload.' }) }
+      : answer(path, init));
+  fireEvent.change(screen.getByDisplayValue('HQ'), { target: { value: 'Head office' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await screen.findByText('Someone else changed this world');
+  screen.getByText('What you typed is still here. Copy it first, then reload.');
+  screen.getByRole('button', { name: 'Reload' });
+  screen.getByDisplayValue('Head office');
+});

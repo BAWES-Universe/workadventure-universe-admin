@@ -10,7 +10,7 @@ import {
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
-import { isStaleSave, STALE_PAGE } from '@/lib/stale-save';
+import { isStaleSave, staleMessage } from '@/lib/stale-save';
 
 class MapSwitchError extends Error {}
 
@@ -274,7 +274,7 @@ export async function PATCH(
     
     // Before the other checks, so a stale page hears that it is stale. The map is checked once it is resolved.
     if (!isAdminToken && isStaleSave(data.loaded, existing, { slug: data.slug, isPublic: data.isPublic })) {
-      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
+      return NextResponse.json({ error: staleMessage('room', data.loaded) }, { status: 409 });
     }
     
     // Check if slug is being changed and already exists
@@ -336,7 +336,7 @@ export async function PATCH(
     // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
     
     if (!isAdminToken && isStaleSave(data.loaded, existing, { mapUrl, templateMapId })) {
-      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
+      return NextResponse.json({ error: staleMessage('room', data.loaded) }, { status: 409 });
     }
     
     const updateData: typeof data = {};

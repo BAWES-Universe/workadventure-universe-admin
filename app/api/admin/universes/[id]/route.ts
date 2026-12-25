@@ -12,7 +12,7 @@ import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
-import { isStaleSave, STALE_PAGE } from '@/lib/stale-save';
+import { isStaleSave, staleMessage } from '@/lib/stale-save';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -243,7 +243,7 @@ export async function PATCH(
       hideBotConversations: data.hideBotConversations,
       allowVisitingBricks: data.allowVisitingBricks,
     })) {
-      return NextResponse.json({ error: STALE_PAGE }, { status: 409 });
+      return NextResponse.json({ error: staleMessage('universe', data.loaded) }, { status: 409 });
     }
 
     if (refusesFeaturedChange(canFeature, data.featured, existing.featured)) {

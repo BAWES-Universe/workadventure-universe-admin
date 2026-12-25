@@ -116,7 +116,9 @@ describe.each(['universe', 'world', 'room'] as Place[])('saving a %s from a stal
     for (const loaded of [undefined, { slug: old[place], isPublic: true }]) {
       const response = await save(place, { name: 'New name', ...change, loaded });
       expect(response.status).toBe(409);
-      expect(await response.json()).toEqual({ error: 'This page is out of date. Reload before saving.' });
+      // Only a page that says what it loaded shows that someone else changed it.
+      const what = loaded ? `Someone else changed this ${place}` : 'This page is out of date';
+      expect(await response.json()).toEqual({ error: `${what}. What you typed is still here. Copy it first, then reload.` });
     }
     expect(db[place].update).not.toHaveBeenCalled();
   });
