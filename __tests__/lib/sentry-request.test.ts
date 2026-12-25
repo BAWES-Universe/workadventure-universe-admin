@@ -184,6 +184,12 @@ describe('addresses and long texts', () => {
     expect(modules).toEqual(['@prisma.client.runtime:library', '@sentry.node.build:x', '[email]:index.ts']);
   });
 
+  it.each(['\\/\\/', '\\\\/\\\\/', '\\u002f\\u002F', '\\x2f\\x2f'])('takes a name and password out of an address written with %s', (slashes) => {
+    const context_line = `const url = "https:${slashes}user:SECRET@host.example.test/a";`;
+    const event = cleanSentryRequest({ exception: { values: [{ stacktrace: { frames: [{ context_line }] } }] } });
+    expect(event.exception.values[0].stacktrace.frames[0].context_line).toBe(`const url = "https:${slashes}host.example.test/a";`);
+  });
+
   it.each([
     ['@sara_example.test:chat.test', '[chat id]'],
     ['https://user:secret@host.example.test/x', 'https://host.example.test/x'],
@@ -277,7 +283,7 @@ describe('who a person is', () => {
     expect(event.request.url).toBe('https://o.test/api/members/[email]/chatId');
   });
 
-  it.each(['a', 'a@', '@a:', '@a.', 'a.', 'a@a.', '@a:a.', '.%40', '@a:[', '%41', '@%2B', '%40%2B', '@%2540', 'a@a.co', '%2B', 'a%40a.co'])('reads a long run of %s quickly', (part) => {
+  it.each(['a', 'a@', '@a:', '@a.', 'a.', 'a@a.', '@a:a.', '.%40', '@a:[', '%41', '@%2B', '%40%2B', '@%2540', 'a@a.co', '%2B', 'a%40a.co', '\\', '\\/', '\\x2f', '\\/\\/a'])('reads a long run of %s quickly', (part) => {
     const text = part.repeat(Math.ceil(100_000 / part.length));
     const started = performance.now();
     withoutPeople(text);

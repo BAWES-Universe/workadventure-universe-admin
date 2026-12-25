@@ -21,6 +21,9 @@ const PIECE = /[^\s"`<>]+/g;
 
 // The name and password written into an address
 const SIGN_IN = /\/\/[^\s/?#"`<>]*@/g;
+// The same with its slashes escaped, as a line of source or a JSON text writes them: \/\/, \u002f, \x2f. A backslash
+// ends the name and password here, so a long run of escapes is read once
+const ESCAPED_SIGN_IN = /((?:\\{1,8}\/|\\u002f|\\x2f){2})[^\s/\\?#"`<>]*@/gi;
 
 // A query or fragment that names a value (?key=). Linear: one try stops at the next mark
 const NAMED_VALUE = /[?#][^?#=]*=/;
@@ -66,9 +69,14 @@ function withoutTail(piece: string): string {
   return cut === Infinity ? piece : piece.slice(0, cut);
 }
 
+// Takes the name and password out of every address
+function withoutSignIn(text: string): string {
+  return text.replace(SIGN_IN, '//').replace(ESCAPED_SIGN_IN, '$1');
+}
+
 /** The same text with the query, fragment and any name and password cut from every address in it. */
 export function withoutQueries(value: string): string {
-  return value.replace(SIGN_IN, '//').replace(PIECE, withoutTail);
+  return withoutSignIn(value).replace(PIECE, withoutTail);
 }
 
 /**
@@ -119,7 +127,7 @@ export function withoutPeople(value: string): string {
 
 /** One address, cut at its first ? or #, without any name and password. */
 function bareAddress(value: string): string {
-  return value.replace(SIGN_IN, '//').split(/[?#]/, 1)[0];
+  return withoutSignIn(value).split(/[?#]/, 1)[0];
 }
 
 // Masked before it is cut: a cut can leave the front of an email or a token with too little after it to be known as one
@@ -158,9 +166,9 @@ function clean(holder: Record<string, unknown>, depth: number, seen: WeakSet<obj
       const text = String(value);
       let cleaned: string;
       if (inStack && key === 'module' && namesTheFile(text, holder.filename)) {
-        cleaned = text.replace(SIGN_IN, '//').split(':').map(withoutPeople).join(':');
+        cleaned = withoutSignIn(text).split(':').map(withoutPeople).join(':');
       } else if (inStack) {
-        cleaned = withoutPeople(text.replace(SIGN_IN, '//'));
+        cleaned = withoutPeople(withoutSignIn(text));
       } else {
         cleaned = withoutPeople(ADDRESS_KEY.test(key) ? bareAddress(text) : withoutQueries(text));
       }
