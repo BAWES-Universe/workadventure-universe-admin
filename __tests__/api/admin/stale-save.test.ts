@@ -64,6 +64,10 @@ const roomRow = {
 
 beforeAll(() => {
   process.env.ADMIN_API_TOKEN = 'test-admin-token';
+  // A developer's own .env must not send these cases to a real map store.
+  delete process.env.PUBLIC_MAP_STORAGE_URL;
+  delete process.env.MAP_STORAGE_API_TOKEN;
+  delete process.env.PLAY_URL;
 });
 
 beforeEach(() => {
@@ -187,6 +191,12 @@ describe('a room on a template map', () => {
     for (const loaded of [undefined, { mapUrl: url, templateMapId: first }]) {
       expect((await save('room', { templateMapId: first, loaded })).status).toBe(409);
     }
+    expect(db.room.update).not.toHaveBeenCalled();
+  });
+
+  it('refuses to take the room off a template the page never saw', async () => {
+    const loaded = { mapUrl: url, templateMapId: first };
+    expect((await save('room', { mapUrl: 'https://maps.example.test/other.tmj', loaded })).status).toBe(409);
     expect(db.room.update).not.toHaveBeenCalled();
   });
 

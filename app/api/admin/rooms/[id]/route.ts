@@ -336,7 +336,9 @@ export async function PATCH(
     }
     // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
     
-    if (!isAdminToken && isStaleSave(data.loaded, existing, { mapUrl, templateMapId })) {
+    // Another map address with no template named takes the room off its template: that is a change to check too.
+    const clearsTemplate = templateMapId === undefined && mapUrl !== undefined && mapUrl !== existing.mapUrl;
+    if (!isAdminToken && isStaleSave(data.loaded, existing, { mapUrl, templateMapId: clearsTemplate ? null : templateMapId })) {
       return NextResponse.json({ error: staleMessage('room', data.loaded) }, { status: 409 });
     }
     
@@ -346,7 +348,7 @@ export async function PATCH(
     if (data.description !== undefined) updateData.description = data.description;
     if (mapUrl !== undefined && mapUrl !== existing.mapUrl) {
       updateData.mapUrl = mapUrl;
-      if (templateMapId === undefined) updateData.templateMapId = null;
+      if (clearsTemplate) updateData.templateMapId = null;
     }
     if (templateMapId !== undefined) {
       updateData.templateMapId = templateMapId;
