@@ -3,6 +3,8 @@ import { prisma } from '@/lib/db';
 import { startOfDay } from '@/lib/app-uses';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { ownFees, personPayer } from '@/lib/app-fees';
+import { appendAppOutcome } from '@/lib/app-use-accounting';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
 
@@ -139,6 +141,7 @@ type ReserveOutcome =
   | { kind: 'gone' };
 
 type Limits = Awaited<ReturnType<typeof getBrickLimits>>;
+class DuplicateSharedUse extends Error {}
 
 /**
  * Takes a place for one try, once. Under one lock for the share: the same call id again is `again` and runs nothing (and counts
@@ -198,7 +201,7 @@ async function reserve(input: { shareId: string; grant: { id: string; botId: str
     await tx.appShareUse.create({ data: { serverId: grant.id, callId, askerKey, toolName: input.tool, status: 'running', createdAt: now } });
     // The books, in the same step. The tool is the owner's, so what it costs is the owner's; the cost of an app added by a link is not
     // known to us, so it is said as not known and paid by someone else, never as free. A repeat of this id writes nothing.
-    await recordMeterEvent(
+    const hold = await recordMeterEvent(
       {
         eventId: `app:${grant.botId}:${callId}`,
         kind: 'app_use',
@@ -210,7 +213,7 @@ async function reserve(input: { shareId: string; grant: { id: string; botId: str
         brick: true,
         payerKind: 'person',
         payerPersonId: input.ownerId,
-        route: 'app',
+        route: 'own-app',
         jobId: null,
         quantity: 1,
         unit: 'use',
@@ -218,11 +221,17 @@ async function reserve(input: { shareId: string; grant: { id: string; botId: str
         basis: 'paid_by_other',
         sourceRef: null,
         // Which tool was asked for, never what it was asked with
-        detail: { shared: true, tool: input.tool },
+        detail: { shared: true, serverId: grant.id, connectionId: grant.connectionId, provider: 'own', tool: input.tool, ...ownFees(personPayer(input.ownerId), personPayer(input.ownerId)) },
       },
       tx,
     );
+    if (!hold.recorded) throw new DuplicateSharedUse();
     return { kind: 'recorded', returns: stringList(job.returns), lastOfDay: everyone + 1 >= share.usesPerDayEveryone ? share.usesPerDayEveryone : null, at: now } as const;
+  }).catch((error: unknown) => {
+    // Different grants have separate locks but share the bot's call id. Roll back the
+    // losing grant's quota before answering as we would for an existing meter event.
+    if (error instanceof DuplicateSharedUse) return { kind: 'again', status: 'unknown', busy: false } as const;
+    throw error;
   });
 }
 
@@ -296,6 +305,21 @@ export type SettleOutcome = (typeof SETTLE_OUTCOMES)[number];
 
 export type SettleResult = { status: 'settled'; now: string } | { status: 'not_found' } | { status: 'conflict'; now: string };
 
+// Before reservations were bound to grants, a shared job could commit its quota
+// even if a different App won the bot-wide event ID. Recognize only the old
+// writers' shapes. None of them identifies the grant for accounting.
+function isLegacyAppEvent(route: string | null, facts: Record<string, unknown>): boolean {
+  if (facts.serverId !== undefined || facts.connectionId !== undefined) return false;
+  if (route === 'key-app') {
+    return facts.shared === undefined && facts.provider === undefined
+      && typeof facts.app === 'string' && typeof facts.operation === 'string' && facts.operation.length > 0;
+  }
+  if (route !== 'app' || typeof facts.tool !== 'string' || !facts.tool) return false;
+  if (facts.shared === true) return facts.provider === undefined;
+  return facts.shared === undefined && (facts.provider === 'composio' || facts.provider === 'universe')
+    && typeof facts.toolkit === 'string' && facts.toolkit.length > 0;
+}
+
 /**
  * Settles a try. `done` keeps the use. `unknown` (a timeout, a lost answer) keeps it too and never gives it back by itself: the
  * try stays counted and is never run again. `failed`, only once the failure is confirmed and anything uncertain is settled, gives
@@ -304,22 +328,41 @@ export type SettleResult = { status: 'settled'; now: string } | { status: 'not_f
 export async function settleSharedUse(botId: string, serverId: string, callId: string, outcome: SettleOutcome): Promise<SettleResult> {
   return prisma.$transaction(async (tx) => {
     // By the Brick's use of the app, not by the share: a job that was on its way when sharing was stopped still settles
-    const grant = await tx.botMcpServer.findFirst({ where: { id: serverId, botId }, select: { id: true } });
+    const grant = await tx.botMcpServer.findFirst({ where: { id: serverId, botId }, select: { id: true, connectionId: true } });
     if (!grant) return { status: 'not_found' } as const;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`app-share:${serverId}`}))`;
     const use = await tx.appShareUse.findUnique({ where: { serverId_callId: { serverId, callId } } });
     if (!use) return { status: 'not_found' } as const;
-    const now = new Date();
     const to = outcome === 'failed' ? 'refunded' : outcome;
-    if (use.status === to) return { status: 'settled', now: use.status } as const;
-    if (outcome === 'failed') {
-      if (use.status === 'done') return { status: 'conflict', now: use.status } as const;
-    } else if (outcome === 'done') {
-      if (use.status === 'refunded') return { status: 'conflict', now: use.status } as const;
-    } else if (use.status !== 'running') {
-      // "Unknown" never overrides a try that is already settled either way
-      return { status: 'settled', now: use.status } as const;
+    const terminal = use.status === 'done' || use.status === 'refunded';
+    if (terminal && outcome !== 'unknown' && to !== use.status) return { status: 'conflict', now: use.status } as const;
+
+    // The call id is unique per server for quota, but per bot in the ledger. An older quota row
+    // can share an id with a different server's hold. Only the original shared grant can settle it.
+    const eventId = `app:${botId}:${callId}`;
+    const hold = await tx.meterEvent.findUnique({ where: { eventId }, select: { botId: true, kind: true, route: true, detail: true } });
+    const facts = hold?.detail as Record<string, unknown> | null;
+    if (hold?.botId !== botId || hold.kind !== 'app_use' || !facts) {
+      return { status: 'conflict', now: use.status } as const;
     }
+
+    // A legacy report can update only the authenticated server's quota.
+    const state = terminal ? use.status : to;
+    if (!isLegacyAppEvent(hold.route, facts)) {
+      if (hold.route !== 'own-app' || facts.shared !== true || facts.provider !== 'own' || facts.serverId !== serverId
+          || !grant.connectionId || facts.connectionId !== grant.connectionId || facts.tool !== use.toolName) {
+        return { status: 'conflict', now: use.status } as const;
+      }
+      // An older server may already have settled quota without finishing the ledger. Repair it
+      // from the stored result under the same lock, even for a late unknown report.
+      const observed = await appendAppOutcome(tx, {
+        eventId, appKey: 'shared', provider: 'own', providerCallId: null,
+        outcome: state === 'done' ? 'ok' : state === 'refunded' ? 'failed' : 'unknown',
+      }, 'report');
+      if (!observed) return { status: 'conflict', now: use.status } as const;
+    }
+    if (use.status === state) return { status: 'settled', now: use.status } as const;
+    const now = new Date();
     await tx.appShareUse.update({ where: { id: use.id }, data: { status: to, settledAt: now } });
     // The day's note ("used up for today") was made when the last use was taken. A use given back, because the job never ran, leaves
     // the day open: that note is taken back (what the owner was told is no longer so), and the next time the day runs out it is made again

@@ -102,7 +102,7 @@ const fake = (list: unknown[] = everything) => {
     connectionStatus: jest.fn(async (): Promise<'active' | 'pending' | 'failed'> => 'active'),
     appLink: jest.fn(async () => ({ url: `https://mcp.example/${tag}/mcp` })),
     callLink: jest.fn(async () => ({ status: 200, contentType: 'application/json', sessionId: null, body: '{}' })),
-    use: jest.fn(async () => ({ ok: true, data: { fine: true }, error: null, providerCallId: 'log_1' })),
+    use: jest.fn(async () => ({ ok: true, data: { fine: true }, error: null, providerCallId: randomUUID() })),
     // Hacker News (an App that needs no sign-in) lists two actions; any other App none
     actions: jest.fn(async (toolkit: string): Promise<{ slug: string; description: string | null; tags: string[]; version: string | null }[]> =>
       toolkit === 'hackernews' ? ['HACKERNEWS_GET_ITEM', 'HACKERNEWS_GET_USER'].map((slug) => ({ slug, description: null, tags: ['readOnlyHint'], version: null })) : []),
@@ -1338,7 +1338,9 @@ run('every App the provider lists, in a real database', () => {
       const own = await runApp(
         serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'HACKERNEWS_GET_USER', arguments: {} }] }, callId: `call-${randomUUID()}` }),
       );
-      expect(await own.json()).toMatchObject({ ok: true });
+      // The provider accepted the batch but supplied no individual outcomes.
+      expect(own.status).toBe(200);
+      expect(await own.json()).toEqual({ code: 'unknown', data: { fine: true } });
       expect(adapter.use).toHaveBeenCalledWith(expect.objectContaining({ tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', noAccount: true }));
       adapter.use.mockClear();
       // The link's own tools inside a batch are not this App's either (its search, its connection steps): refused with the rest

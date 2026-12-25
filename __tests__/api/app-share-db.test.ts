@@ -22,6 +22,12 @@ jest.mock('@/lib/mcp/test-connection', () => ({
 }));
 
 import { prisma } from '@/lib/db';
+import { recordMeterEvent } from '@/lib/meter';
+jest.mock('@/lib/meter', () => {
+  const actual = jest.requireActual('@/lib/meter');
+  return { ...actual, recordMeterEvent: jest.fn(actual.recordMeterEvent) };
+});
+import { finishOwnAppUse } from '@/lib/app-use-accounting';
 import { createBrick } from '@/lib/brick-create';
 import { encryptApiKey } from '@/lib/encryption';
 import { createConnection, grantToBrick, removeGrant, disconnect } from '@/lib/app-connections';
@@ -135,6 +141,9 @@ run('other people asking a Brick for a job from its owner’s app, in a real dat
     await prisma.botMcpServer.deleteMany({ where: { botId: { in: [saraBrick, saraOther] } } });
     await prisma.appConnection.deleteMany({ where: { ownerId: { in: [sara, omar, lena] } } });
     await prisma.userNotice.deleteMany({ where: { userId: { in: [sara, omar, lena] } } });
+    const where = { OR: [saraBrick, saraOther].map((botId) => ({ eventId: { startsWith: `app:${botId}:` } })) };
+    await prisma.appUseResolution.deleteMany({ where });
+    await prisma.appUseOutcome.deleteMany({ where });
     await prisma.meterEvent.deleteMany({ where: { botId: { in: [saraBrick, saraOther] } } });
   });
 
@@ -355,12 +364,49 @@ run('other people asking a Brick for a job from its owner’s app, in a real dat
       await shareSong(app.id);
       expect((await ask(saraBrick, serverId, omarKey(), 'e1')).body.allowed).toBe(true);
       const event = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `app:${saraBrick}:e1` } });
-      expect(event).toMatchObject({ kind: 'app_use', personKey: `person:${omar}`, personId: omar, botId: saraBrick, brick: true, payerKind: 'person', payerPersonId: sara, basis: 'paid_by_other', route: 'app', unit: 'use' });
+      expect(event).toMatchObject({ kind: 'app_use', personKey: `person:${omar}`, personId: omar, botId: saraBrick, brick: true, payerKind: 'person', payerPersonId: sara, basis: 'paid_by_other', route: 'own-app', unit: 'use' });
       expect(event.costMicros).toBeNull();
-      expect(event.detail).toEqual({ shared: true, tool: 'make_song' });
+      expect(event.detail).toMatchObject({
+        shared: true, tool: 'make_song', credential: { kind: 'person', personId: sara },
+        fees: { connector: { micros: 0 }, app: { payer: { personId: sara }, micros: null }, provider: { micros: null }, model: { basis: 'unknown' } },
+      });
+      expect(await finishOwnAppUse({ botId: saraBrick, serverId, callId: 'e1', outcome: 'failed' })).toBe(false);
+      expect((await settle(saraBrick, serverId, 'e1', 'done')).body).toEqual({ status: 'done' });
       // The owner's own chat is the owner's: it counts nothing for the share
       await check(saraBrick, serverId, { requesterKey: saraKey(), callId: 'e2' });
       expect(await prisma.appShareUse.count({ where: { serverId } })).toBe(1);
+    });
+
+    it('rolls back the losing quota when two grants race to record the same bot call', async () => {
+      const grants = [await music(), await music()];
+      for (const { app } of grants) await shareSong(app.id);
+      const callId = randomUUID();
+      // Both transactions must reserve quota before either inserts its event.
+      // Leave the unique insert and transaction rollback to the real database.
+      const actual = jest.requireActual<typeof import('@/lib/meter')>('@/lib/meter').recordMeterEvent;
+      let arrivals = 0;
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => { release = resolve; });
+      jest.mocked(recordMeterEvent).mockImplementation(async (...args) => {
+        if (++arrivals === 2) release();
+        await ready;
+        return actual(...args);
+      });
+      try {
+        const replies = await Promise.all(grants.map(({ serverId }) => ask(saraBrick, serverId, omarKey(), callId).finally(release)));
+        expect(arrivals).toBe(2);
+        expect(replies.map(({ status }) => status)).toEqual([200, 200]);
+        expect(replies.filter(({ body }) => body.allowed)).toHaveLength(1);
+        const winner = replies.findIndex(({ body }) => body.allowed);
+        expect(replies[1 - winner].body).toMatchObject({ allowed: false, reason: 'already_asked', earlier: 'unknown' });
+        const serverId = grants[winner].serverId;
+        expect(await prisma.appShareUse.findMany({ where: { callId }, select: { serverId: true, status: true } })).toEqual([{ serverId, status: 'running' }]);
+        const event = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `app:${saraBrick}:${callId}` } });
+        expect(event.detail).toMatchObject({ shared: true, serverId, connectionId: grants[winner].app.id });
+      } finally {
+        release();
+        jest.mocked(recordMeterEvent).mockImplementation(actual);
+      }
     });
 
     it('never runs a job twice for one call id, however often it is sent, and turns a loop of repeats away (check 31)', async () => {
@@ -515,6 +561,174 @@ run('other people asking a Brick for a job from its owner’s app, in a real dat
   /* ------------------- failures, refunds and the quiet ceilings ------------------- */
 
   describe('a try that fails', () => {
+    it.each([
+      ['done', 'done', 'settle'],
+      ['done', 'unknown', 'settle'],
+      ['refunded', 'failed', 'release'],
+      ['refunded', 'unknown', 'release'],
+    ])('repairs an unknown outcome after an older server recorded %s and a %s report arrives', async (status, report, action) => {
+      const { app, serverId } = await music();
+      await shareSong(app.id);
+      const callId = randomUUID();
+      const where = { eventId: `app:${saraBrick}:${callId}` };
+      expect((await ask(saraBrick, serverId, omarKey(), callId)).body.allowed).toBe(true);
+      expect((await settle(saraBrick, serverId, callId, 'unknown')).body).toEqual({ status: 'unknown' });
+      const original = await prisma.appUseOutcome.findUniqueOrThrow({ where });
+      expect(original.outcome).toBe('unknown');
+      const quota = await prisma.appShareUse.update({
+        where: { serverId_callId: { serverId, callId } },
+        data: { status, settledAt: new Date('2026-01-02T03:04:05Z') },
+      });
+      // A contradictory report must not be accepted as evidence, even when accounting is incomplete.
+      expect((await settle(saraBrick, serverId, callId, status === 'done' ? 'failed' : 'done')).status).toBe(409);
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+      expect((await settle(saraBrick, serverId, callId, report)).body).toEqual({ status });
+      expect((await settle(saraBrick, serverId, callId, report)).body).toEqual({ status });
+      expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action, evidence: 'report' });
+      expect(await prisma.appUseOutcome.findUnique({ where })).toEqual(original);
+      expect(await prisma.appShareUse.findUnique({ where: { id: quota.id } })).toEqual(quota);
+    });
+
+    it('rebuilds missing accounting from a finished quota row without a previous report', async () => {
+      const { app, serverId } = await music();
+      await shareSong(app.id);
+      const callId = randomUUID();
+      const where = { eventId: `app:${saraBrick}:${callId}` };
+      expect((await ask(saraBrick, serverId, omarKey(), callId)).body.allowed).toBe(true);
+      await prisma.appShareUse.update({ where: { serverId_callId: { serverId, callId } }, data: { status: 'done', settledAt: new Date() } });
+      expect((await settle(saraBrick, serverId, callId, 'unknown')).body).toEqual({ status: 'done' });
+      expect(await prisma.appUseOutcome.findUnique({ where })).toMatchObject({ appKey: 'shared', provider: 'own', outcome: 'ok' });
+      expect(await prisma.appUseResolution.findUnique({ where })).toMatchObject({ action: 'settle', evidence: 'report' });
+    });
+
+    it.each([
+      ['done', 'make_song'],
+      ['refunded', 'make_song'],
+      ['done', 'find_songs'],
+      ['refunded', 'find_songs'],
+    ])('settles legacy shared quota as %s without attributing the surviving %s event', async (status, tool) => {
+      const { app, serverId } = await music();
+      await shareSong(app.id, saraBrick, { usesPerDayEveryone: 1, usesPerDayPerson: 1 });
+      const callId = randomUUID();
+      const where = { eventId: `app:${saraBrick}:${callId}` };
+      const askerKey = `person:${omar}`;
+      const quota = await prisma.appShareUse.create({ data: { serverId, callId, askerKey, toolName: 'make_song', status: 'running' } });
+      const competing = tool === quota.toolName ? null : await prisma.appShareUse.create({
+        data: { serverId: (await music()).serverId, callId, askerKey, toolName: tool, status: 'running' },
+      });
+      const hold = await prisma.meterEvent.create({
+        data: {
+          ...where, kind: 'app_use', pool: 'chat', occurredAt: quota.createdAt, personKey: askerKey, personId: omar,
+          botId: saraBrick, brick: true, payerKind: 'person', payerPersonId: sara, route: 'app', quantity: 1,
+          unit: 'use', basis: 'paid_by_other', detail: { shared: true, tool },
+        },
+      });
+      expect((await settle(saraBrick, serverId, callId, 'unknown')).body).toEqual({ status: 'unknown' });
+      expect((await settle(saraBrick, serverId, callId, status === 'done' ? 'done' : 'failed')).body).toEqual({ status });
+      expect((await settle(saraBrick, serverId, callId, 'unknown')).body).toEqual({ status });
+      expect((await settle(saraBrick, serverId, callId, status === 'done' ? 'failed' : 'done')).status).toBe(409);
+      expect((await ask(saraBrick, serverId, omarKey(), randomUUID())).body.allowed).toBe(status === 'refunded');
+      if (competing) expect(await prisma.appShareUse.findUnique({ where: { id: competing.id } })).toEqual(competing);
+      expect(await prisma.meterEvent.findUnique({ where })).toEqual(hold);
+      expect(await prisma.appUseOutcome.findUnique({ where })).toBeNull();
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    });
+
+    it.each([
+      ['composio', 'refunded'],
+      ['universe', 'done'],
+      ['key-app', 'refunded'],
+    ])('settles delayed legacy quota beside a competing %s event as %s without changing its accounting', async (provider, status) => {
+      const { app, serverId } = await music();
+      await shareSong(app.id, saraBrick, { usesPerDayEveryone: 1, usesPerDayPerson: 1 });
+      const callId = randomUUID();
+      const where = { eventId: `app:${saraBrick}:${callId}` };
+      const quota = await prisma.appShareUse.create({
+        data: { serverId, callId, askerKey: `person:${omar}`, toolName: 'make_song', status: 'unknown' },
+      });
+      const keyApp = provider === 'key-app';
+      const hold = await prisma.meterEvent.create({
+        data: {
+          ...where, kind: 'app_use', pool: 'chat', occurredAt: quota.createdAt, personKey: `person:${sara}`, personId: sara,
+          botId: saraBrick, brick: true, quantity: 1, unit: 'use',
+          ...(keyApp ? {
+            route: 'key-app', payerKind: 'person', payerPersonId: sara, basis: 'paid_by_other',
+            detail: { app: 'Music', operation: 'find', heading: 'looksUp', verified: true },
+          } : {
+            route: 'app', payerKind: 'universe', basis: 'estimated',
+            detail: { provider, toolkit: 'music', tool: 'find_songs', kind: 'execution' },
+          }),
+        },
+      });
+      const observation = keyApp ? null : await prisma.appUseOutcome.create({
+        data: { ...where, appKey: 'music', provider, outcome: status === 'done' ? 'failed' : 'ok' },
+      });
+      expect((await settle(saraOther, serverId, callId, 'failed')).status).toBe(404);
+      expect((await settle(saraBrick, serverId, callId, status === 'done' ? 'done' : 'failed')).body).toEqual({ status });
+      expect((await settle(saraBrick, serverId, callId, 'unknown')).body).toEqual({ status });
+      expect((await settle(saraBrick, serverId, callId, status === 'done' ? 'failed' : 'done')).status).toBe(409);
+      expect((await ask(saraBrick, serverId, omarKey(), randomUUID())).body.allowed).toBe(status === 'refunded');
+      expect(await prisma.meterEvent.findUnique({ where })).toEqual(hold);
+      expect(await prisma.appUseOutcome.findUnique({ where })).toEqual(observation);
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    });
+
+    it.each(['missing', 'foreign', 'malformed', 'modern'])('rejects a %s unrelated event as evidence for a quota change', async (kind) => {
+      const { serverId } = await music();
+      const callId = randomUUID();
+      const where = { eventId: `app:${saraBrick}:${callId}` };
+      const quota = await prisma.appShareUse.create({
+        data: { serverId, callId, askerKey: `person:${omar}`, toolName: 'make_song', status: 'running' },
+      });
+      if (kind !== 'missing') {
+        await prisma.meterEvent.create({
+          data: {
+            ...where, kind: 'app_use', pool: 'chat', occurredAt: quota.createdAt, personKey: `person:${sara}`, personId: sara,
+            botId: kind === 'foreign' ? saraOther : saraBrick, brick: true, quantity: 1, unit: 'use',
+            route: 'app', payerKind: 'universe', basis: 'estimated',
+            detail: {
+              provider: 'composio', toolkit: 'music', tool: 'find_songs',
+              ...(kind === 'malformed' ? { shared: true } : {}),
+              ...(kind === 'modern' ? { connectionId: randomUUID() } : {}),
+            },
+          },
+        });
+      }
+      expect((await settle(saraBrick, serverId, callId, 'failed')).status).toBe(409);
+      expect(await prisma.appShareUse.findUnique({ where: { id: quota.id } })).toEqual(quota);
+      expect(await prisma.appUseOutcome.findUnique({ where })).toBeNull();
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    });
+
+    it('still requires the tool to match a grant-bound shared event before refunding quota', async () => {
+      const { app, serverId } = await music();
+      await shareSong(app.id);
+      const callId = randomUUID();
+      const where = { eventId: `app:${saraBrick}:${callId}` };
+      expect((await ask(saraBrick, serverId, omarKey(), callId)).body.allowed).toBe(true);
+      const quota = await prisma.appShareUse.update({ where: { serverId_callId: { serverId, callId } }, data: { toolName: 'find_songs' } });
+      expect((await settle(saraBrick, serverId, callId, 'failed')).status).toBe(409);
+      expect(await prisma.appShareUse.findUnique({ where: { id: quota.id } })).toEqual(quota);
+      expect(await prisma.appUseOutcome.findUnique({ where })).toBeNull();
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    });
+
+    it('never uses a legacy quota row to settle the same call id on another grant', async () => {
+      const { app, serverId } = await music();
+      const other = await music();
+      await shareSong(app.id);
+      const callId = randomUUID();
+      const where = { eventId: `app:${saraBrick}:${callId}` };
+      expect((await ask(saraBrick, serverId, omarKey(), callId)).body.allowed).toBe(true);
+      await prisma.appShareUse.create({
+        data: { serverId: other.serverId, callId, askerKey: `person:${omar}`, toolName: 'make_song', status: 'refunded', settledAt: new Date() },
+      });
+      expect((await settle(saraBrick, other.serverId, callId, 'unknown')).status).toBe(409);
+      expect(await prisma.appUseOutcome.findUnique({ where })).toBeNull();
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+      expect((await settle(saraBrick, serverId, callId, 'done')).body).toEqual({ status: 'done' });
+    });
+
     it('gives the use back only once the failure is confirmed, and its cost stays in the books (check 31)', async () => {
       const { app, serverId } = await music();
       await shareSong(app.id, saraBrick, { usesPerDayEveryone: 1, usesPerDayPerson: 1 });

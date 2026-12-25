@@ -201,6 +201,22 @@ describe('the real adapter speaks the provider as its docs say, against a preten
       expect((await stubborn.callLink({ url: 'https://app.composio.dev/x/mcp', message: { method: 'tools/list' }, sessionId: null })).status).toBe(429);
     });
 
+    it.each(['initialize', 'notifications/initialized'])('honours a rate limit during %s', async (method) => {
+      const adapter = makeLink([linkAnswer(429, '', { 'retry-after': '1' }), linkAnswer(200, '{}')]);
+      const reply = await adapter.callLink({ url: 'https://app.composio.dev/demo/mcp', message: { method }, sessionId: null });
+      expect(reply.status).toBe(200);
+      expect(waits).toEqual([1000]);
+    });
+
+    it('never repeats a tools/call after a rate limit, even with Retry-After', async () => {
+      const adapter = makeLink([linkAnswer(429, '', { 'retry-after': '1' }), linkAnswer(200, '{}')]);
+      const message = { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'DEMO_CREATE' } };
+      const response = await adapter.callLink({ url: 'https://app.composio.dev/demo/mcp', message, sessionId: null });
+      expect(response.status).toBe(429);
+      expect(calls).toHaveLength(1);
+      expect(waits).toEqual([]);
+    });
+
     it('does the same for its own calls', async () => {
       const adapter = makeLink([
         { ok: false, status: 429, headers: { get: () => null }, json: async () => ({}) } as unknown as Response,
@@ -217,6 +233,30 @@ describe('the real adapter speaks the provider as its docs say, against a preten
     expect(result).toEqual({ ok: true, data: { events: [] }, error: null, providerCallId: 'log_9' });
     expect(calls[0].url).toBe('https://backend.composio.dev/api/v3.1/tools/execute/GMAIL_FETCH_EMAILS');
     expect(sent()).toEqual({ user_id: 'p', connected_account_id: 'ca_1', arguments: { n: 1 } });
+  });
+
+  const execution = { person: 'p', toolkit: 'demo', tool: 'DEMO_CREATE', arguments: {}, providerAccountId: 'ca_1', callId: 'c' };
+
+  it('makes one direct attempt and retains the receipt on an inconclusive response', async () => {
+    const adapter = make([answer({ log_id: 'log_2' }, 429), answer({ successful: true })]);
+    expect(await adapter.use(execution)).toEqual({ ok: false, unknown: true, providerCallId: 'log_2', data: null, error: null });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init.redirect).toBe('error');
+  });
+
+  it('keeps unreadable or contradictory answers pending and ignores receipt IDs inside data', async () => {
+    const adapter = make([
+      answer({ successful: 'false', log_id: 'log_3' }),
+      answer({ data: { log_id: 'not-a-receipt' } }),
+      answer({ successful: true, error: 'conflict' }),
+      answer(null),
+      answer({ successful: false, log_id: 'log_4' }),
+    ]);
+    expect(await adapter.use(execution)).toMatchObject({ unknown: true, providerCallId: 'log_3' });
+    for (let i = 0; i < 3; i++) {
+      expect(await adapter.use(execution)).toMatchObject({ ok: false, unknown: true, providerCallId: null });
+    }
+    expect(await adapter.use(execution)).toEqual({ ok: false, providerCallId: 'log_4', data: null, error: null });
   });
 
   it('a provider that says no, or is down, is an error and never a success', async () => {

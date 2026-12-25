@@ -53,8 +53,8 @@ const fake = () => {
     startConnect: jest.fn(async () => ({ redirectUrl: 'https://connect.example/sign-in', providerAccountId: `ca_${tag}`, expiresAt: null })),
     connectionStatus: jest.fn(async (): Promise<'active' | 'pending' | 'failed'> => 'active'),
     appLink: jest.fn(async () => ({ url: `https://mcp.example/${tag}/mcp` })),
-    callLink: jest.fn(async (_input: { url: string; message: Record<string, unknown>; sessionId: string | null }): Promise<LinkAnswer> => ({ status: 200, contentType: 'application/json', sessionId: 'mcp-1', body: '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}' })),
-    use: jest.fn(async () => ({ ok: true, data: { free: ['10:00'] }, error: null, providerCallId: 'log_1' })),
+    callLink: jest.fn(async (input: { url: string; message: Record<string, unknown>; sessionId: string | null }): Promise<LinkAnswer> => ({ status: 200, contentType: 'application/json', sessionId: 'mcp-1', body: JSON.stringify({ jsonrpc: '2.0', id: input.message.id ?? 1, result: { tools: [] } }) })),
+    use: jest.fn(async () => ({ ok: true, data: { free: ['10:00'] }, error: null, providerCallId: `log_${randomUUID()}` })),
   } satisfies ReadyMadeAdapter;
   return adapter;
 };
@@ -105,6 +105,8 @@ run('ready-made apps through the adapter, in a real database', () => {
   const connect = () => connectReadyMadeApp(request('/api/me/apps/ready-made', { method: 'POST', body: { key: KEY } }));
   const useIt = (extra: Record<string, unknown> = {}) =>
     useApp(request('/api/ready-made/use', { method: 'POST', token: SERVICE_TOKEN, body: { botId: saraBrick, serverId: 'whatever', requesterKey: `sara-${tag}`, tool: 'GMAIL_FETCH_EMAILS', arguments: { n: 1 }, callId: `call-${randomUUID()}`, ...extra } }));
+  const link = (serverId: string, extra: Record<string, unknown> = {}) =>
+    linkApp(request('/api/ready-made/link', { method: 'POST', token: SERVICE_TOKEN, body: { botId: saraBrick, serverId, requesterKey: `sara-${tag}`, message: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, ...extra } }));
 
   async function connectedAndGranted() {
     const adapter = fake();
@@ -441,20 +443,99 @@ run('ready-made apps through the adapter, in a real database', () => {
   it('writes the meter before the provider is called, once for each call id, paid by the universe, at the provider’s list price while no price is saved', async () => {
     const { adapter, serverId } = await connectedAndGranted();
     let writtenWhenCalled = 0;
+    const receipt = `log_${randomUUID()}`;
     adapter.use.mockImplementationOnce(async () => {
       writtenWhenCalled = await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } });
-      return { ok: true, data: { free: ['10:00'] }, error: null, providerCallId: 'log_1' };
+      return { ok: true, data: { free: ['10:00'] }, error: null, providerCallId: receipt };
     });
     const callId = `call-${randomUUID()}`;
     const response = await useIt({ serverId, callId });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true, data: { free: ['10:00'] } });
     expect(writtenWhenCalled).toBe(1);
+    expect(await prisma.appUseOutcome.findUnique({ where: { eventId: `app:${saraBrick}:${callId}` } })).toMatchObject({ outcome: 'ok', providerCallId: receipt });
     const events = await prisma.meterEvent.findMany({ where: { personId: sara, kind: 'app_use' } });
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ eventId: `app:${saraBrick}:${callId}`, payerKind: 'universe', route: 'app', unit: 'use', basis: 'estimated', costMicros: BigInt(400), quantity: BigInt(1), botId: saraBrick });
     // The app here has a sign-in setup a super admin chose, so it is priced as our own sign-in: $0.0003, plus $0.0001 for a run outside a session. How it was priced, and which route it took (provider), is written, never what was asked.
-    expect(events[0].detail).toEqual({ toolkit: KEY, tool: 'GMAIL_FETCH_EMAILS', kind: 'execution', provider: 'composio', listMicros: 400, tier: 'own', tierVerified: true, ownAuth: true, executions: 1, sandboxRuns: 0, zdrCalls: 0, directCalls: 1 });
+    expect(events[0].detail).toMatchObject({
+      credential: { kind: 'person', personId: sara },
+      fees: { provider: { payer: { kind: 'universe' }, micros: 400 }, model: { basis: 'unknown' } },
+      toolkit: KEY, tool: 'GMAIL_FETCH_EMAILS', kind: 'execution', provider: 'composio', listMicros: 400, tier: 'own', tierVerified: true, ownAuth: true, executions: 1, sandboxRuns: 0, zdrCalls: 0, directCalls: 1 });
+  });
+
+  it('does not present an inconclusive direct reply as a failure or run the tool again', async () => {
+    const { adapter, serverId } = await connectedAndGranted();
+    const receipt = randomUUID();
+    adapter.use.mockResolvedValueOnce({ ok: false, data: { free: [] }, error: null, providerCallId: receipt, unknown: true } as Awaited<ReturnType<typeof adapter.use>> & { unknown: true });
+    const callId = randomUUID();
+    const response = await useIt({ serverId, callId });
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ code: 'unknown' });
+    const where = { eventId: `app:${saraBrick}:${callId}` };
+    expect(await prisma.appUseOutcome.findUnique({ where })).toMatchObject({ outcome: 'unknown', providerCallId: receipt });
+    expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+    expect((await useIt({ serverId, callId })).status).toBe(409);
+    expect(adapter.use).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { path: 'direct', problem: 'a reused receipt' },
+    { path: 'link', problem: 'a reused receipt' },
+    { path: 'direct', problem: 'a failed observation write' },
+    { path: 'link', problem: 'a failed observation write' },
+  ])('delivers the confirmed $path answer once and keeps the hold pending after $problem', async ({ path, problem }) => {
+    const { adapter, serverId } = await connectedAndGranted();
+    const receipt = randomUUID();
+    const callId = randomUUID();
+    const eventIds = [`app:${saraBrick}:${callId}`];
+    const reused = problem === 'a reused receipt';
+    if (reused) {
+      const earlier = randomUUID();
+      eventIds.push(`app:${saraBrick}:${earlier}`);
+      adapter.use.mockImplementationOnce(async () => ({ ok: false, unknown: true, data: { free: [] }, error: null, providerCallId: receipt }));
+      expect((await useIt({ serverId, callId: earlier })).status).toBe(502);
+      adapter.use.mockClear();
+    }
+
+    const data = { free: ['11:00'] };
+    const message = { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } };
+    const reply = {
+      status: 200, contentType: 'application/json', sessionId: 'mcp-1',
+      body: JSON.stringify({ jsonrpc: '2.0', id: message.id, log_id: receipt, result: { content: [{ type: 'text', text: JSON.stringify(data) }] } }),
+    };
+    const ask = path === 'link' ? link.bind(null, serverId, { message, callId }) : useIt.bind(null, { serverId, callId });
+    // Simulate a persistent outage only after the reservation committed and the provider ran.
+    const transactions = jest.spyOn(prisma, '$transaction');
+    const answered = () => {
+      transactions.mockClear();
+      if (!reused) transactions.mockRejectedValue(new Error('offline'));
+    };
+    try {
+      adapter.use.mockImplementationOnce(async () => {
+        answered();
+        return { ok: true, data, error: null, providerCallId: receipt };
+      });
+      adapter.callLink.mockImplementationOnce(async () => {
+        answered();
+        return reply;
+      });
+      const response = await ask();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(path === 'link' ? reply : { ok: true, data });
+      expect(transactions).toHaveBeenCalled();
+    } finally {
+      transactions.mockRestore();
+    }
+    const where = { eventId: { in: eventIds } };
+    expect(await prisma.meterEvent.count({ where })).toBe(eventIds.length);
+    expect(await prisma.appUseResolution.count({ where })).toBe(0);
+    const observations = await prisma.appUseOutcome.findMany({ where });
+    expect(observations).toHaveLength(reused ? 2 : 0);
+    for (const row of observations) expect(row).toMatchObject({ providerCallId: receipt, outcome: 'unknown' });
+    expect((await ask()).status).toBe(409);
+    expect(adapter.use).toHaveBeenCalledTimes(path === 'link' ? 0 : 1);
+    expect(adapter.callLink).toHaveBeenCalledTimes(path === 'link' ? 1 : 0);
   });
 
   it('writes an estimate from the super admin’s own price once there is one', async () => {
@@ -548,9 +629,6 @@ run('ready-made apps through the adapter, in a real database', () => {
   });
 
   describe('the app link, which only Orbit may call because it needs the provider key', () => {
-    const link = (serverId: string, extra: Record<string, unknown> = {}) =>
-      linkApp(request('/api/ready-made/link', { method: 'POST', token: SERVICE_TOKEN, body: { botId: saraBrick, serverId, requesterKey: `sara-${tag}`, message: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, ...extra } }));
-
     it('sends a listing through, with the link’s own address, and hands back what it said and its session id', async () => {
       const { adapter, serverId } = await connectedAndGranted();
       const response = await link(serverId, { sessionId: 'earlier' });

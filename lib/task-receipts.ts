@@ -35,6 +35,7 @@ import {
 import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, outcomeNote, outcomeTextOf, type NoteFacts } from '@/lib/task-receipt-words';
 import { isOver } from '@/lib/computer-values';
 import { isUnconfirmedRun } from '@/lib/instant/values';
+import { givenBackAgainActivity } from '@/lib/app-use-collisions';
 
 /**
  * One receipt per task (paying spec 3, part O4): the Activity list on the Usage page. A line for each task, and on tap what it used
@@ -554,7 +555,7 @@ async function eventsFor(headers: readonly Header[]): Promise<Map<string, LineEv
   const [rows, opened] = await Promise.all([
     prisma.$queryRaw<Array<{ kind: string; route: string | null; payerKind: string | null; quantity: bigint; costMicros: bigint | null; detail: unknown; jobId: string | null; botId: string | null }>>(Prisma.sql`
     SELECT "kind", "route", "payer_kind" AS "payerKind", "quantity", "cost_micros" AS "costMicros", "detail", "job_id" AS "jobId", "bot_id" AS "botId"
-    FROM meter_events
+    FROM current_meter_events
     WHERE "job_id" = ANY(${keys}::text[])
        OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND "detail"->>'taskKey' = ANY(${keys}::text[]))
        OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND ${runs.length > 0 ? Prisma.sql`"detail"->>'runId' = ANY(${runs}::text[])` : Prisma.sql`FALSE`})`),
@@ -698,7 +699,7 @@ async function receiptsNewest(personId: string, limit: number): Promise<ReceiptR
       AND NOT (
         r."state" = 'refunded' AND COALESCE(r."category", '') = 'apps'
         AND NOT EXISTS (SELECT 1 FROM instant_runs i WHERE i."bot_id" = r."bot_id" AND i."person_id" = r."person_id" AND i."task_key" = r."task_key" AND i."state" <> 'refused')
-        AND NOT EXISTS (SELECT 1 FROM meter_events m WHERE m."bot_id" = r."bot_id" AND (m."kind" <> 'model_call' OR m."cost_micros" IS NULL OR m."cost_micros" > 0) AND (
+        AND NOT EXISTS (SELECT 1 FROM current_meter_events m WHERE m."bot_id" = r."bot_id" AND (m."kind" <> 'model_call' OR m."cost_micros" IS NULL OR m."cost_micros" > 0) AND (
           m."job_id" = r."task_key"
           OR (m."job_id" IS NULL AND m."detail"->>'taskKey' = r."task_key")
           -- A charged use made under the task's run that names no task of its own is shown on a receipt of that run (see eventsFor): never hide it. Uncharged lines (the Brick's own thinking) are not money taken.
@@ -850,5 +851,11 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
     const job: Header['job'] = !over ? null : givenBackJob(jobRow.status, jobRow.endedBy) ? 'returned' : jobRow.status === 'failed' ? 'failed' : jobRow.status === 'stopped' ? 'stopped' : 'worked';
     return itemOf({ ...header, state, job, stoppedBy: jobRow?.status === 'stopped' ? jobRow.endedBy ?? null : null, refund: job === 'returned' ? { returnedMicros: money?.returnedMicros ?? 0, pendingMicros: money?.pendingMicros ?? 0 } : { returnedMicros: 0, pendingMicros: 0 }, deciding: job === 'failed' ? money?.deciding ?? null : null, unreachable: job === 'returned' && money?.unreachable === true, reached: job === 'returned' && money?.reached === true, heldRuns: new Set(header.actions.filter((action) => held.has(action.run)).map((action) => action.run)), releasedRuns: new Map(header.actions.filter((action) => released.has(action.run)).map((action) => [action.run, released.get(action.run) as number] as const)), letGoRuns: new Set(header.actions.filter((action) => letGo.has(action.run)).map((action) => action.run)) }, forHeader, names.get(header.botId) ?? 'Brick', personId);
   });
-  return items.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : -1)).slice(0, limit);
+  // A release that went back on hold because its provider receipt matched a second call: its own dated line, so a status never changes with nothing to read (D12 Add 1).
+  // A line that cannot be read leaves the rest of the list, never the whole of it
+  const givenBackAgain = await givenBackAgainActivity(personId, limit).catch((error): ActivityItem[] => {
+    console.error('[Usage] Could not read the receipts that went back on hold:', error instanceof Error ? error.message : 'unknown');
+    return [];
+  });
+  return [...items, ...givenBackAgain].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : -1)).slice(0, limit);
 }

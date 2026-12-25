@@ -1845,7 +1845,7 @@ model AppKeyCall {
   // sending until the service answered (or could not be reached), then done
   state        String   @default("sending") @db.VarChar(10)
   httpStatus   Int?     @map("http_status")
-  // ok | rejected (the key was refused) | failed (an error answer) | unreachable
+  // ok | rejected (the key was refused) | failed (an error answer) | unreachable | unknown (incomplete answer)
   outcome      String?  @db.VarChar(12)
   createdAt    DateTime @default(now()) @map("created_at")
 
@@ -2009,22 +2009,59 @@ model AppRoute {
   @@map("app_routes")
 }
 
-// How one App run ended, written once beside its meter event (the books are never edited): `ok`, or `failed` (the provider said
-// no, or could not be reached). `provider` is the route the run really took. `refundedMicros` stays empty until a refund of the
-// person's credit is recorded for it; it is never guessed.
+// First response to an App call. An unknown response leaves its meter reservation pending.
+// The provider may repeat a receipt, so matching must check for ambiguity.
 model AppUseOutcome {
   eventId        String   @id @map("event_id") @db.VarChar(255)
   appKey         String   @map("app_key") @db.VarChar(60)
-  // composio | universe
+  // composio | universe | own
   provider       String   @db.VarChar(10)
-  // ok | failed
+  providerCallId String?  @map("provider_call_id") @db.VarChar(255)
+  // ok | failed | unknown
   outcome        String   @db.VarChar(10)
   refundedMicros BigInt?  @map("refunded_micros")
   recordedAt     DateTime @default(now()) @map("recorded_at")
 
   @@index([appKey, recordedAt])
   @@index([recordedAt])
+  @@index([provider, providerCallId])
   @@map("app_use_outcomes")
+}
+
+// An authenticated withdrawal may arrive before the authorization request.
+// Keep only that unique attempt ID. A withdrawal cannot cancel a different attempt.
+model AppUseWithdrawal {
+  attemptId  String   @id @map("attempt_id") @db.Uuid
+  recordedAt DateTime @default(now()) @map("recorded_at")
+
+  @@map("app_use_withdrawals")
+}
+
+// One row for each observation that found its provider receipt already used by another call.
+// A provider receipt id should be unique, so a shared one points to a provider or matching fault.
+// `heldAgainEventIds` are the earlier calls whose release rested on that receipt alone: they go back
+// on hold, and their person is shown a line. `alertedAt` is set once an admin alert was handed to Sentry.
+model AppUseCollision {
+  eventId           String    @id @map("event_id") @db.VarChar(255)
+  provider          String    @db.VarChar(10)
+  otherEventIds     String[]  @map("other_event_ids")
+  heldAgainEventIds String[]  @map("held_again_event_ids")
+  recordedAt        DateTime  @default(now()) @map("recorded_at")
+  alertedAt         DateTime? @map("alerted_at")
+
+  @@index([recordedAt])
+  @@map("app_use_collisions")
+}
+
+// One definitive line per reservation. A release only returns member allowance.
+// Historical failures include timeouts and do not establish a release.
+model AppUseResolution {
+  eventId    String   @id @map("event_id") @db.VarChar(255)
+  action     String   @db.VarChar(10)
+  evidence   String   @db.VarChar(16)
+  recordedAt DateTime @default(now()) @map("recorded_at")
+
+  @@map("app_use_resolutions")
 }
 
 // Brick reports (mock "Brick reports inbox"): a problem many Bricks hit, counted. Notes that read alike (same kind and area, close
@@ -2512,11 +2549,27 @@ model BotReplyLimitHit {
   @@map("bot_reply_limit_hits")
 }
 
+// Serialize corrections under the original event lock. Sequence, not a caller's
+// timestamp, selects the newest committed statement of this one use.
+model InstantMeterCorrection {
+  id         BigInt     @id @default(autoincrement())
+  eventId    String     @map("event_id") @db.VarChar(255)
+  event      MeterEvent @relation(fields: [eventId], references: [eventId], onDelete: Cascade)
+  recordedAt DateTime   @default(now()) @map("recorded_at")
+  costMicros BigInt     @map("cost_micros")
+  basis      String     @db.VarChar(16)
+  detail     Json
+
+  @@index([eventId, id])
+  @@map("instant_meter_corrections")
+}
+
 // The meter's books (game #1998, Brick 7). Our own count of everything that costs money: one row per app use, model call,
 // computer minute, size change and stored byte, written once under an event id, against a person, a Brick and a payer.
 // It runs in shadow first: it records and is compared with today's counts and the provider's figures, and enforces nothing
 // new. No foreign keys on purpose: the books keep what happened after a person, a bot or a Brick is deleted.
 model MeterEvent {
+  instantCorrections InstantMeterCorrection[]
   id            String    @id @default(uuid())
   // What makes a write "once": a retry of the same event finds this row and writes nothing
   eventId       String    @unique @map("event_id") @db.VarChar(255)
