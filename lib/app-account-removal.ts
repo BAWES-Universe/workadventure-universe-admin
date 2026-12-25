@@ -19,7 +19,9 @@ import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
  *
  * A sign-in made inside a chat has no connection row. So a disconnect also lists the person's accounts at that App as they were when
  * they disconnected, and removes those no row names that this server made: one made at a moment it passed a chat's sign-in step on,
- * or older than `recordedSince`.
+ * or older than `recordedSince`. A sign-in step that no account was made near, with an account nobody can explain made after it, is
+ * not guessed at: nothing more is removed for it, the step stays written down, the search stops for a person to look, and it is
+ * reported once.
  *
  * What was made under another address stays written down, stopped as `other_server`, and is reported once.
  *
@@ -102,6 +104,7 @@ async function reportSearch(ownerId: string, toolkit: string, now: Date, attempt
 }
 
 const ANOTHER_ADDRESS = 'Made under another server address; a person has to look';
+const UNMATCHED = 'A chat sign-in step could not be matched to an account; a person has to look';
 
 /** `removed`: gone at the company. `kept`: still named, or not this server's to remove. `waiting`: left for later. `none`: nothing to do. */
 export type RemovalOutcome = 'removed' | 'kept' | 'waiting' | 'none';
@@ -176,7 +179,8 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
     const since = await recordedSince();
     // Only what was there when they disconnected: what they sign in to afterwards is in use
     const upTo = row.createdAt;
-    const chats = await prisma.appChatSignIn.findMany({ where: { ownerId, toolkit, at: { lte: upTo } }, select: { at: true, madeBy: true } });
+    const chats = await prisma.appChatSignIn.findMany({ where: { ownerId, toolkit, at: { lte: upTo } }, select: { id: true, at: true, madeBy: true } });
+    const near = (createdAt: number, at: Date) => Math.abs(createdAt - at.getTime()) <= CLOCK_SKEW;
     const named = new Set(
       (await prisma.appConnection.findMany({ where: { providerAccountId: { in: accounts.map((account) => account.id) } }, select: { providerAccountId: true } })).map((connection) => connection.providerAccountId),
     );
@@ -184,19 +188,30 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
     const known = new Set(
       (await prisma.appAccountRemoval.findMany({ where: { providerAccountId: { in: accounts.map((account) => account.id) } }, select: { providerAccountId: true } })).map((removal) => removal.providerAccountId),
     );
-    found = accounts
-      .filter(({ id, createdAt }) => {
-        if (id === besides || named.has(id) || known.has(id) || createdAt === null || createdAt > upTo.getTime()) return false;
-        if (since && createdAt < since.getTime()) return true;
-        return chats.some((chat) => chat.madeBy === self && Math.abs(createdAt - chat.at.getTime()) <= CLOCK_SKEW);
-      })
+    // There when they disconnected, and named by no connection and no removal
+    const loose = accounts.filter(({ id, createdAt }) => id !== besides && !named.has(id) && !known.has(id) && (createdAt === null || createdAt <= upTo.getTime()));
+    const mine = chats.filter((chat) => chat.madeBy === self);
+    found = loose
+      .filter(({ createdAt }) => createdAt !== null && ((since && createdAt < since.getTime()) || mine.some((chat) => near(createdAt, chat.at))))
       .map((account) => account.id);
+    // Steps passed on here that no account was made near, and accounts left over that could be theirs (made after, or at an unknown
+    // time): the company may have made one late. Nothing more is removed on a guess
+    const unmatched = mine.filter((chat) => !accounts.some(({ createdAt }) => createdAt !== null && near(createdAt, chat.at)));
+    const uncertain = loose.filter(
+      ({ id, createdAt }) => !found.includes(id) && unmatched.some((chat) => createdAt === null || createdAt >= chat.at.getTime() - CLOCK_SKEW),
+    );
     // Written down before the search is forgotten, so a stop here loses nothing
     await prisma.appAccountRemoval.createMany({ data: found.map((providerAccountId) => ({ providerAccountId, madeBy: self, ownerId, toolkit })), skipDuplicates: true });
-    await prisma.appChatSignIn.deleteMany({ where: { ownerId, toolkit, madeBy: self, at: { lte: upTo } } });
+    // What could not be matched stays written down for whoever looks
+    const kept = new Set(uncertain.length > 0 ? unmatched.map((chat) => chat.id) : []);
+    await prisma.appChatSignIn.deleteMany({ where: { id: { in: mine.filter((chat) => !kept.has(chat.id)).map((chat) => chat.id) } } });
     if (chats.some((chat) => chat.madeBy !== self)) {
       await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'other_server' } });
       await reportSearch(ownerId, toolkit, now, row.attempts + 1, ANOTHER_ADDRESS, true);
+    } else if (uncertain.length > 0) {
+      const lastError = `${UNMATCHED}: ${uncertain.map((account) => account.id).join(' ')}`.slice(0, 200);
+      await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'needs_person', lastError } });
+      await reportSearch(ownerId, toolkit, now, row.attempts + 1, UNMATCHED, true);
     } else {
       await prisma.appAccountSearch.deleteMany({ where: asClaimed });
     }

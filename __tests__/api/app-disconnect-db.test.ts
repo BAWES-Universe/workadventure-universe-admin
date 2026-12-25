@@ -402,6 +402,22 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     expect(await prisma.appConnection.count({ where: { id: elsewhere.id } })).toBe(1);
   });
 
+  it('leaves a sign-in it cannot match for a person to look at, and removes nothing on a guess', async () => {
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    await prisma.appChatSignIn.updateMany({ where: { ownerId: sara }, data: { at: later(-30 * MINUTE) } });
+    const connection = await connected(sara, account('button2'));
+    // The company made the chat's account ten minutes after the step: further apart than two clocks explain
+    adapter.listAccounts.mockResolvedValue([{ id: account('late'), createdAt: Date.now() - 20 * MINUTE }]);
+    expect(await disconnect(sara, connection.id)).toBe(204);
+    await runAccountRemovals(later(48 * HOUR));
+    expect(adapter.endConnectedAccount.mock.calls).toEqual([[account('button2')]]);
+    expect(await prisma.appAccountSearch.findMany()).toMatchObject([{ ownerId: sara, toolkit: APP, stopped: 'needs_person', lastError: expect.stringContaining(account('late')) }]);
+    expect(await prisma.appChatSignIn.count({ where: { ownerId: sara } })).toBe(1);
+    expect(reports('account-search')).toBe(1);
+  });
+
   it('keeps what was made under another address on the books, and says so once', async () => {
     const adapter = fake();
     setAdapterForTests(adapter);
