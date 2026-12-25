@@ -7,6 +7,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { pictureKeyFor } from '@/lib/artifact-picture';
+import { retireFiles } from '@/lib/artifact-service';
+import type { ArtifactFiles } from '@/lib/artifact-storage';
 import { prisma } from '@/lib/db';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -65,6 +67,17 @@ run('a card’s picture goes with its page', () => {
     await prisma.artifact.create({ data: { id, makerBotId: `bot-${tag}`, makerName: 'Brick', title: 'Menu', kind: 'page', versions: { create: { number: 1, fileKey, sizeBytes: 1 } } } });
     await prisma.artifact.delete({ where: { id } });
     expect(await prisma.artifactVersion.count({ where: { artifactId: id } })).toBe(0);
+  });
+
+  it('leaves a current page’s picture where it is when its keeping was never settled, and removes one whose page has gone', async () => {
+    const { id, fileKey } = await made('v1-aaaa/index.html');
+    const [current, old] = [pictureKeyFor(fileKey), pictureKeyFor(`artifacts/${id}/v0-gone/index.html`)];
+    await prisma.libraryPendingFile.createMany({ data: [current, old].map((key) => ({ key, notBefore: new Date(Date.now() - 1000) })) });
+    const removed: string[] = [];
+    await retireFiles({ files: { remove: async (keys: string[]) => void removed.push(...keys) } as unknown as ArtifactFiles, now: new Date() });
+    expect(removed).toContain(old);
+    expect(removed).not.toContain(current);
+    expect(await prisma.libraryPendingFile.count({ where: { key: { in: [current, old] } } })).toBe(0);
   });
 
   it('lists nothing for a document, which has no picture', async () => {

@@ -5,7 +5,7 @@ import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
-import { ensurePicture, pictureKeyFor } from '@/lib/artifact-picture';
+import { ensurePicture, PICTURE_KEY, pictureKeyFor } from '@/lib/artifact-picture';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { getServerLimits } from '@/lib/bot-limits';
@@ -1342,6 +1342,19 @@ async function namedByTeamCopies(keys: string[]): Promise<Set<string>> {
   return new Set(rows.map((row) => row.key));
 }
 
+/**
+ * Which of these keys are the pictures of pages as they are now. One whose keeping was never settled is still listed as
+ * pending, and it stays. (A picture's name is worked out from its version's file, so the versions say which these are.)
+ */
+async function picturesOfPages(keys: string[]): Promise<Set<string>> {
+  const pictures = keys.filter((key) => PICTURE_KEY.test(key));
+  if (pictures.length === 0) return new Set();
+  const artifactIds = [...new Set(pictures.map((key) => key.split('/')[1]))];
+  const versions = await prisma.artifactVersion.findMany({ where: { artifactId: { in: artifactIds } }, select: { fileKey: true } });
+  const current = new Set(versions.map((version) => pictureKeyFor(version.fileKey)));
+  return new Set(pictures.filter((key) => current.has(key)));
+}
+
 /** Drops the shared list's rows for these keys, only those a team copy's version still names when the statement runs. */
 export async function forgetNamedRows(keys: string[]): Promise<void> {
   await prisma.$executeRaw`
@@ -1368,7 +1381,8 @@ export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_
     const keys = rows.map((row) => row.key).filter((key) => !named.has(key));
     const pending = await prisma.libraryPendingFile.findMany({ where: { notBefore: { lte: ctx.now } }, orderBy: { notBefore: 'asc' }, take: RETIRE_BATCH });
     const pendingNamed = await namedByTeamCopies(pending.map((row) => row.key));
-    const pendingKeys = pending.map((row) => row.key).filter((key) => !pendingNamed.has(key));
+    const pictured = await picturesOfPages(pending.map((row) => row.key));
+    const pendingKeys = pending.map((row) => row.key).filter((key) => !pendingNamed.has(key) && !pictured.has(key));
     if (rows.length === 0 && pending.length === 0) return;
     try {
       const gone = [...keys, ...pendingKeys];

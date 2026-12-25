@@ -11,6 +11,9 @@ import type { ArtifactKind, MediaFile } from '@/lib/artifacts';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
 import { prisma } from '@/lib/db';
 
+/** What `pictureKeyFor` makes, and nothing else in an artifact's folder does. */
+export const PICTURE_KEY = /^artifacts\/[^/]+\/card-[0-9a-f]{32}\.webp$/;
+
 /**
  * In the artifact's own folder, named by a digest of the version's file. So there is one per file (a version saved before
  * media has no folder of its own), its address does not give away the page's, and no page or media file can meet it.
