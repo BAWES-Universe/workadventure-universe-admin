@@ -1,3 +1,4 @@
+import { isLeaving } from '@/lib/account/leaving-check';
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
@@ -144,6 +145,9 @@ export async function holdCredit(input: HoldInput, now: Date = new Date()): Prom
 
   const existing = await loadHold(prisma, input.holdKey);
   if (existing) return alreadyHeld(existing, input, now);
+  // Nothing new is spent for somebody whose account waits to be deleted (Orbit #509). Asked after the look-up above, so a
+  // retry of a hold already made still finds it and can settle it
+  if (await isLeaving(input.personId)) return { ok: false, reason: 'closed' };
   // A key the books were told to give up before anything was held under it never holds anything (checked again under the key's lock below)
   if (await prisma.creditClosedKey.findUnique({ where: { holdKey: input.holdKey }, select: { holdKey: true } })) return { ok: false, reason: 'closed' };
   if (input.effectKey) {

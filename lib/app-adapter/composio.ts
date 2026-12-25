@@ -639,6 +639,10 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         // Only a clean-up
       }
     },
+    async endConnectedAccount(providerAccountId) {
+      const response = await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(30_000), redirect: 'error' }));
+      return response.ok || response.status === 404;
+    },
     async dropConnectedAccount(providerAccountId) {
       try {
         await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(30_000), redirect: 'error' }));

@@ -19,7 +19,7 @@ jest.mock('@/lib/db', () => ({
 }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn() }));
-jest.mock('@/lib/bot-privacy', () => ({ deleteWithHiddenBotData: (_where: unknown, run: () => unknown) => run() }));
+jest.mock('@/lib/bot-privacy', () => ({ deleteWithBotData: (_where: unknown, run: () => unknown) => run() }));
 jest.mock('@/lib/access-scope', () => ({}));
 
 const play = 'https://play.example.test';

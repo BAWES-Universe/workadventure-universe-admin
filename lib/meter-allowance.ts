@@ -1,3 +1,4 @@
+import { isLeaving } from '@/lib/account/leaving-check';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
@@ -364,6 +365,11 @@ export async function reserveRoom(
 ): Promise<Room> {
   wholeMicros(input.amountMicros, 'amountMicros');
   if (!input.key || input.key.length > 255) throw new RangeError('key is required (up to 255 characters)');
+  // Nothing new is spent for somebody whose account waits to be deleted (Orbit #509). Room already taken under this key is
+  // still found, so a retry can settle it
+  if ((await isLeaving(input.personId)) && !(await prisma.meterReservation.findUnique({ where: { reservationKey: input.key }, select: { reservationKey: true } }))) {
+    return { ok: false, reason: 'allowance', leftMicros: 0 };
+  }
   const room = await reserveRoomOnce(input, asked);
   // The allowance is used up: credit given to this person that has not reached them yet (it is issued when it is first needed) may cover it. Looked for
   // only now, so a step that has room never pays for the look, and asked once more, so a step is never refused for credit that was due

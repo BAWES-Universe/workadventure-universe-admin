@@ -22,6 +22,7 @@ import { Sidebar } from './components/shell/sidebar';
 import { MenuSheet } from './components/shell/menu-sheet';
 import { PageTransition } from './components/shell/page-transition';
 import { preloadWoka } from './components/profile-card';
+import LeavingPage from './components/leaving-page';
 
 function loginRedirect() {
   const redirect = `${window.location.pathname}${window.location.search}`;
@@ -49,6 +50,8 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
   const [failure, setFailure] = useState<{ message: string; request: string } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [view, setView] = useState<OrbitView>('compact');
+  // The day an account that asked to be deleted goes: while it waits, "Keep my account" is all there is to see.
+  const [leaving, setLeaving] = useState<string | null>(null);
   const hasBootstrap = bootstrap !== null;
   // The visit the numbers last answered: until this visit's arrive, a page sees an earlier visit's numbers. A refresh
   // within the visit (the game's, or Try again) keeps them current: they answer this visit already.
@@ -87,9 +90,14 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
       .then(async (response) => {
         if (controller.signal.aborted) return;
         if (response.status === 401) return loginRedirect();
+        if (response.status === 403) {
+          const refused = (await response.json().catch(() => null)) as { leaving?: { dueAt: string } } | null;
+          if (refused?.leaving) return setLeaving(refused.leaving.dueAt);
+        }
         if (!response.ok) throw new Error('Unable to load your Orbit');
         const data = await response.json();
         if (controller.signal.aborted) return;
+        if (data.leaving) return setLeaving(data.leaving.dueAt);
         // Only fresh numbers answer the game's ask; a failed or abandoned load leaves it for the next one.
         if (endpoint === '/api/admin/bootstrap') {
           wantBootstrap.current = false;
@@ -131,6 +139,8 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
   }, [wokaKey]);
 
   if (pathname === '/admin/login') return <main>{children}</main>;
+
+  if (leaving) return <LeavingPage dueAt={leaving} />;
 
   if (!bootstrap) {
     if (error) {

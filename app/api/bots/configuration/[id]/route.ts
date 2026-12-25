@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
+import { deleteWithBotData } from '@/lib/bot-privacy';
 import { canManageThisBot } from '@/lib/bot-permissions';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { validateAccessToken } from '@/lib/oidc';
@@ -11,6 +11,8 @@ import { corsHeaders } from '@/lib/cors';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
 import { isDefaultBrick } from '@/lib/brick-default';
+import { claimBans } from '@/lib/account/bans';
+import { isLeaving } from '@/lib/account/leaving-check';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -78,7 +80,10 @@ async function getUserIdFromRequest(request: NextRequest): Promise<{ userId: str
             isGuest: false,
           },
         });
+        await claimBans(user);
       }
+      // Asked to be deleted (Orbit #509): nothing is done in their name
+      if (await isLeaving(user.id)) return { userId: null, isAdminToken: false, userEmail: null };
       
       return { userId: user.id, isAdminToken: false, userEmail: user.email };
     }
@@ -301,7 +306,7 @@ export async function DELETE(
     }
 
     // Delete bot
-    await deleteWithHiddenBotData({ id: botId }, () => prisma.bot.delete({ where: { id: botId } }));
+    await deleteWithBotData({ id: botId }, () => prisma.bot.delete({ where: { id: botId } }));
 
     // Its tools' sign-in cards on Orbit home go with it (game #1819)
     await syncToolSignInNotices(botId);

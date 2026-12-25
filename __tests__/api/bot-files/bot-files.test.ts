@@ -382,6 +382,50 @@ describe('files in bot chats (game #1508)', () => {
       expect(db.files.map((file) => file.ownerId)).toEqual(['owner']);
       expect(db.parts).toHaveLength(0);
     });
+
+    it('takes the stored file of a guest\'s direct message with it, unless someone else may still open it', async () => {
+      const now = new Date('2026-10-28T10:00:00Z');
+      const later = new Date('2026-10-29T10:00:01Z');
+      const stored = async (who: unknown, fileId: string) => {
+        await addFile(song(who as typeof guest, DM) as Parameters<typeof addFile>[0], { now });
+        Object.assign(db.files[db.files.length - 1], { source: 'person', bucket: 'chat', fileId, url: null });
+      };
+      await stored(guest, 'alone');
+      await stored(guest, 'also-mine');
+      await stored(person('owner'), 'also-mine');
+      await stored(guest, 'on-a-shared-list');
+      db.shared.push('chat/on-a-shared-list');
+      await stored(guest, 'sent-nearby');
+      db.files[db.files.length - 1].chatKind = 'nearby';
+      expect(await pruneGoneFiles({ now: later })).toBe(4);
+      expect(db.removals.map((row) => row.fileId)).toEqual(['alone']);
+    });
+
+    it('takes the stored file also when the days files can be found end before the guest days, or for someone signed in', async () => {
+      const limits = { text: 2_000_000, findable: 30, guestDays: 60 };
+      const added = async (who: unknown, chat: unknown, fileId: string) => {
+        await addFile(song(who as typeof guest, chat as typeof DM) as Parameters<typeof addFile>[0], { now: new Date('2026-09-01T00:00:00Z'), limits });
+        Object.assign(db.files[db.files.length - 1], { source: 'person', bucket: 'chat', fileId, url: null });
+      };
+      await added(guest, DM, 'guests');
+      await added(person('owner'), DM, 'signed-in');
+      // Named by a nearby chat and a direct message, both gone at once: the others there had it, so it stays
+      await added(person('owner'), DM, 'both');
+      await added(person('owner'), DM, 'both');
+      db.files[db.files.length - 1].chatKind = 'nearby';
+      expect(await pruneGoneFiles({ now: new Date('2026-10-05T00:00:00Z'), limits })).toBe(4);
+      expect(db.removals.map((row) => row.fileId).sort()).toEqual(['guests', 'signed-in']);
+    });
+
+    it('takes the stored copy of a direct message file that is refused because the Brick is forgetting them', async () => {
+      (takeForgets as jest.Mock).mockResolvedValueOnce({ everyone: true, userUuids: new Set() });
+      await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: DM as never, uploadProven: true, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000001.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
+      expect(db.removals.map((row) => row.fileId)).toEqual(['00000000-0000-4000-8000-000000000001.mp3']);
+      // A file the Brick only sent on is not the bot server's own upload: it is refused and left where it is
+      (takeForgets as jest.Mock).mockResolvedValueOnce({ everyone: true, userUuids: new Set() });
+      await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: DM as never, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000002.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
+      expect(db.removals).toHaveLength(1);
+    });
   });
 
   describe('how long files can be found', () => {

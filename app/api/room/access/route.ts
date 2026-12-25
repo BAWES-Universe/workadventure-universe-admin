@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { requireAuth, getClientIp } from '@/lib/auth';
@@ -14,12 +13,16 @@ import { adoptGuestChatKeepingIt, finishKeptGuestChats, GuestChatNotKeptError } 
 import { currentOutfit, recordOutfitPick } from '@/lib/user-outfits';
 import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { unverifiedGuestId } from '@/lib/player-id';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
 import { roleLabelsForViewer, type RoleLabel } from '@/lib/room-role-labels';
-import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
+import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRedirectData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
+import { claimBans } from '@/lib/account/bans';
+import { isLeaving } from '@/lib/account/leaving-check';
+import { ownOrigin } from '@/lib/origin-policy';
 
 export async function GET(request: NextRequest) {
   try {
@@ -293,6 +296,10 @@ export async function GET(request: NextRequest) {
         return NextResponse.json(error, { status: 404 });
       }
       
+      // A ban that outlived an earlier account of this sign-in is theirs again (Orbit #509). Asked every time, so one that
+      // failed to be taken up is taken up at the next visit
+      if (user && isAuthenticated) await claimBans(user);
+
       // Check if user is banned (by userId if authenticated, or by IP)
       const ban = await prisma.ban.findFirst({
         where: {
@@ -315,6 +322,13 @@ export async function GET(request: NextRequest) {
         return NextResponse.json(error, { status: 403 });
       }
       
+      // Asked to be deleted (Orbit #509): everything of theirs has stopped, the game too. They are sent to where they can keep
+      // the account. Answered with 200 so the game follows it (it only reads error bodies on success)
+      if (user && isAuthenticated && (await isLeaving(user.id))) {
+        const leaving: ErrorApiRedirectData = { status: "error", type: "redirect", urlToRedirect: `${ownOrigin(request)}/admin/you` };
+        return NextResponse.json(leaving);
+      }
+
       // Get world membership (for any user with User record, not just authenticated; never an account answered as a guest)
       if (account) {
         membership = await prisma.worldMember.findUnique({
@@ -723,9 +737,4 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(errorResponse, { status: 500 });
   }
-}
-
-/** A guest id for someone who sent an account's id without signing in: the same each time, never that account's. */
-function unverifiedGuestId(claimed: string): string {
-  return `unverified-${createHash('sha256').update(claimed).digest('hex').slice(0, 32)}`;
 }

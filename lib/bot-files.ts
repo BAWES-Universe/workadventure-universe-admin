@@ -2,6 +2,8 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { storedPlayerId } from '@/lib/player-id';
+import { deleteFileRows, dropRefusedCopy, UPLOADER_FILE_ID } from '@/lib/brick-files';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
 
@@ -48,7 +50,6 @@ export const MAX_TOOL_NAME_LENGTH = 100;
 export const PROMPT_SEARCH_CHARS = 20_000;
 
 /** What the uploader names a stored file: a UUID, with its extension kept (uploader MimeType.ts, up to 16 characters). */
-const UPLOADER_FILE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-z0-9]{1,16})?$/i;
 const BUCKET_NAME = /^[a-z0-9][a-z0-9._-]{0,254}$/i;
 /** Query parameters of a signed link. Such a link expires, so it is never kept. */
 const SIGNED_LINK_PARAMS = ['x-amz-signature', 'x-amz-credential', 'x-goog-signature', 'signature', 'sig', 'expires', 'se'];
@@ -106,11 +107,26 @@ export interface Who {
 export async function resolvePerson(person: Person): Promise<Who> {
   const identifier = person.identifier?.trim() || null;
   const user = person.signedIn && identifier ? await findUserByIdentifier(identifier) : null;
-  return { userId: user && !user.isGuest ? user.id : null, personRef: identifier };
+  return { userId: user && !user.isGuest ? user.id : null, personRef: identifier ? storedPlayerId(identifier) : null };
+}
+
+/**
+ * Files the release before #505 kept under their email while this one was going out move to the saved id, so they are
+ * still theirs to open and are dropped with a Forget. A failure only leaves them to the next call.
+ */
+async function adoptEarlierFiles(botId: string, identifier: string | null | undefined, personRef: string | null): Promise<void> {
+  const sentAs = identifier?.trim();
+  if (!sentAs || !personRef || sentAs === personRef) return;
+  try {
+    await prisma.$executeRaw`UPDATE "bot_files" SET "person_ref" = CASE WHEN "person_ref" = ${sentAs} THEN ${personRef} ELSE "person_ref" END, "seen_by" = array_replace("seen_by", ${sentAs}, ${personRef}) WHERE "bot_id" = ${botId} AND ("person_ref" = ${sentAs} OR ${sentAs} = ANY("seen_by"))`;
+  } catch (error) {
+    console.error('Error moving earlier files to the saved id:', error instanceof Error ? error.message : 'unknown');
+  }
 }
 
 /** The same gate as artifacts: the bot exists, the person may use it this way, and the bot's chat telemetry switch. */
 export async function passBotGate(call: BotCall): Promise<{ hidden: boolean }> {
+  const identifier = call.person.identifier?.trim();
   const access = await checkBotAccess({
     botId: call.botId,
     action: call.chat.kind === 'dm' ? 'dm' : 'chat',
@@ -118,6 +134,8 @@ export async function passBotGate(call: BotCall): Promise<{ hidden: boolean }> {
   });
   if (!access) throw new BotFileError('bot_not_found', 404, 'No such Brick.');
   if (!access.allowed) throw new BotFileError('not_allowed', 403, access.reason ?? 'This person cannot use this Brick.');
+  // Only for someone let in: nothing of theirs is written for a request that is refused
+  await adoptEarlierFiles(call.botId, identifier, identifier ? storedPlayerId(identifier) : null);
   const privacy = await loadBotPrivacy(call.botId);
   return { hidden: privacy?.hidden === true };
 }
@@ -290,7 +308,7 @@ export function peopleIds(ids: readonly (string | null | undefined)[]): string[]
 export function readersOf(who: Who, call: ForEveryoneHere): string[] | null {
   const others = call.others ?? [];
   if (others.length === 0 || others.length > MAX_PEOPLE_THERE) return null;
-  const ids = [who.personRef, ...others].map((id) => (typeof id === 'string' ? id.trim() : ''));
+  const ids = [who.personRef, ...others].map((id) => (typeof id === 'string' ? storedPlayerId(id.trim()) : ''));
   // Someone the bot server could not name (no id, or its one-character mark in place of one)
   if (ids.some((id) => id.length < 2 || id.length > MAX_PERSON_ID_LENGTH)) return null;
   return [...new Set(ids)];
@@ -298,7 +316,8 @@ export function readersOf(who: Who, call: ForEveryoneHere): string[] | null {
 
 /** Whether everyone who reads the reply was there when the file was put in a chat. */
 export function seenByAll(row: Pick<FileRow, 'seenBy'>, readers: string[] | null): boolean {
-  const seenBy = row.seenBy ?? [];
+  // A reader recorded by email, by the release before #505, is the same reader
+  const seenBy = (row.seenBy ?? []).map(storedPlayerId);
   return readers !== null && readers.length > 0 && readers.every((id) => seenBy.includes(id));
 }
 
@@ -325,6 +344,8 @@ export interface AddInput extends BotCall {
   madePrompt?: string | null;
   lengthSeconds?: number | null;
   pages?: number | null;
+  /** The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender. */
+  uploadProven?: boolean | null;
   /**
    * Everyone else who was in the bubble or meeting room when it was put in the chat (game #1993), by the ids the bot
    * server names people by. Left out or empty: nobody else was there. The person themselves is always counted.
@@ -350,10 +371,14 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const name = cleanLine(input.name, MAX_FILE_NAME_LENGTH);
   if (!name) throw new BotFileError('name_required', 422, 'A file needs a name.');
   const store = checkStore(input.store);
+  const uploadProven = input.uploadProven === true;
   const madeWith = input.source === 'bot' ? cleanLine(input.madeWith, MAX_TOOL_NAME_LENGTH) : null;
   const { hidden } = await passBotGate(input);
   const who = await resolvePerson(input.person);
-  if (await isForgotten(input.botId, who)) throw forgotten();
+  if (await isForgotten(input.botId, who)) {
+    await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source, chatKind: input.chat.kind, uploadProven });
+    throw forgotten();
+  }
 
   const counter = await prisma.botFileCounter.upsert({
     where: { botId: input.botId },
@@ -374,6 +399,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
       bucket: 'bucket' in store ? store.bucket : null,
       fileId: 'fileId' in store ? store.fileId : null,
       url: 'url' in store ? store.url : null,
+      uploadProven,
       line: cleanLine(input.line, MAX_FILE_LINE_LENGTH),
       ...(madeWith ? { madeWith, madePrompt: cleanPrompt(input.madePrompt, limitsOf(ctx).text) } : {}),
       lengthSeconds: input.lengthSeconds ?? null,
@@ -381,14 +407,14 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
       chatKind: input.chat.kind,
       chatRef: input.chat.ref,
       // In a direct message nobody else is ever there, whatever was sent
-      seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]),
+      seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]).map(storedPlayerId),
       expiresAt: who.userId ? null : new Date(ctx.now.getTime() + limitsOf(ctx).guestDays * DAY_MS),
       createdAt: ctx.now,
     },
   });
   // A Forget pressed between the check and the write: take the file out again
   if (await isForgotten(input.botId, who)) {
-    await prisma.botFile.deleteMany({ where: { id: row.id } });
+    await deleteFileRows({ id: row.id });
     throw forgotten();
   }
   pruneSometimes(ctx);
@@ -510,15 +536,17 @@ export function resetFilePruneClock(): void {
   lastPruneAt = 0;
 }
 
-/** Removes guests' files past their day and, when the super admin keeps files for a number of days, older ones. */
+/**
+ * Removes guests' files past their day and, when the super admin keeps files for a number of days, older ones. The stored
+ * copy made for a direct chat goes with its row (lib/brick-files); one sent in a nearby chat stays for the others who were there.
+ */
 export async function pruneGoneFiles(ctx: Context = defaultContext()): Promise<number> {
   const { findable } = limitsOf(ctx);
   const gone: object[] = [{ expiresAt: { lte: ctx.now } }];
   if (findable > 0) gone.push({ createdAt: { lte: new Date(ctx.now.getTime() - findable * DAY_MS) } });
   const rows = await prisma.botFile.findMany({ where: { OR: gone }, select: { id: true }, take: PRUNE_BATCH });
   if (rows.length === 0) return 0;
-  const { count } = await prisma.botFile.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });
-  return count;
+  return deleteFileRows({ id: { in: rows.map((row) => row.id) } });
 }
 
 /** The tidy-up from the add and read paths, once a minute at most, never in the way of the answer. */
