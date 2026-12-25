@@ -4,6 +4,7 @@ import { checkAppUse, type AppUseVerdict } from '@/lib/app-connections';
 import { endedSinceAllowed } from '@/lib/bot-actions';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
 import { reportKeyNoAnswer, reportKeyWorked, reportToolSignIn } from '@/lib/tool-signin';
 import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-direct/definition';
 import { operationViews, headingOf, type KeyAppOperationView } from '@/lib/app-direct/describe';
@@ -100,7 +101,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     const old = await tx.appKeyCall.findMany({ where: { createdAt: { lt: new Date(Date.now() - 2 * DAY_MS) } }, select: { id: true }, take: 100 });
     if (old.length > 0) await tx.appKeyCall.deleteMany({ where: { id: { in: old.map((entry) => entry.id) } } });
     return 'ok' as const;
-  });
+  }, BUSY_WAIT);
   if (taken === 'gone') return { status: 'refused', reason: 'gone' };
   if (taken === 'off') return { status: 'refused', reason: 'off' };
   if (taken === 'changed') return { status: 'changed' };
