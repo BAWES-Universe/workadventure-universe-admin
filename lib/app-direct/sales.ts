@@ -6,19 +6,33 @@ import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from 
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
 import { amountToMinor, definitionOf, listPageJobs, minorToText, valueAt, type JobSummary } from '@/lib/app-direct/pay';
-import { cleanWords, CONTACT_CHARS, itemsOf, linesOf, NOTE_CHARS } from '@/lib/app-direct/items';
+import { BUYER_NAME_CHARS, cleanWords, CONTACT_CHARS, itemsOf, linesOf, NOTE_CHARS } from '@/lib/app-direct/items';
+import { defaultWoka, wokaOutfitsFor } from '@/lib/woka-avatar';
 
 /**
  * The seller's side of a page's sales (item 46): what each page sold, test payments apart, refunds as the payment service shows them, what
- * the seller marked as sent, and how to reach a buyer who chose to say. Universe holds no buyer names, and nothing here moves money:
- * refunds are made in the seller's own payment service.
+ * the seller marked as sent, and who bought (only a buyer who was told the seller sees their name). Nothing here moves money: refunds are
+ * made in the seller's own payment service.
  */
 
 /** How many sales are sent at a time; earlier ones are asked for with `before`. */
 export const SALES_PAGE = 30;
+/** How many of each kind an export holds, newest first: a size of the file, not a limit on selling. */
+export const SALES_EXPORT = 10_000;
 export { CONTACT_CHARS, NOTE_CHARS };
 
 export type SaleState = 'paid' | 'sent' | 'partly_refunded' | 'refunded' | 'checking' | 'cant_confirm';
+export const SALE_FILTERS = ['all', 'tosend', 'sent', 'refunded'] as const;
+export type SaleFilter = (typeof SALE_FILTERS)[number];
+
+/** Only for a buyer who was told, before paying, that the seller sees their name. */
+export interface SaleBuyer {
+  name: string;
+  /** To message them in the game; null for a guest. */
+  chatId: string | null;
+  /** Their avatar's layers, for an account; none for a guest. */
+  woka: string[];
+}
 
 export interface SaleView {
   id: string;
@@ -32,14 +46,31 @@ export interface SaleView {
   /** What the buyer chose to tell the seller. Shown only once the payment is made. */
   note: string | null;
   contact: string | null;
-  /** What was bought, on a page with items. */
-  lines: { name: string; qty: number }[] | null;
+  /** What was bought, on a page with items. `amount` is the line's total. */
+  lines: { name: string; qty: number; amount: string }[] | null;
+  /** The sale's number for this seller. */
+  number: number | null;
+  /** The payment service's own id of the payment, to find it there (for a refund). */
+  ref: string | null;
+  buyer: SaleBuyer | null;
 }
 
 export interface SalesList {
   orders: SaleView[];
   /** Ask with `before` set to this for the ones before these; null when there are none. */
   next: string | null;
+}
+
+export interface SalesTotal {
+  count: number;
+  totals: { currency: string; amount: string }[];
+}
+
+/** Real payments only, without the ones given back in full. */
+export interface SalesStats {
+  today: SalesTotal;
+  week: SalesTotal;
+  toSend: { count: number; oldest: string | null };
 }
 
 export interface Sales {
@@ -50,9 +81,22 @@ export interface Sales {
   test: SalesList;
   /** Whether this page's payment service tells Universe about refunds. */
   refundsReported: boolean;
+  stats: SalesStats;
 }
 
-type SaleRow = { id: string; status: string; amountMinor: number; currency: string; createdAt: Date; paidAt: Date | null; sentAt: Date | null; refundedAt: Date | null; refundPartial: boolean | null; note: string | null; contact: string | null; items?: Prisma.JsonValue };
+export interface SalesAsk {
+  before?: { kind: 'live' | 'test'; time: Date };
+  filter?: SaleFilter;
+  /** A buyer's name, an item or an order number. */
+  q?: string;
+  /** When the seller's day and week began, by their own clock. */
+  today?: Date;
+  week?: Date;
+  /** Everything at once, for the export. */
+  all?: boolean;
+}
+
+type SaleRow = { id: string; status: string; amountMinor: number; currency: string; createdAt: Date; paidAt: Date | null; sentAt: Date | null; refundedAt: Date | null; refundPartial: boolean | null; note: string | null; contact: string | null; items?: Prisma.JsonValue; number?: number | null; providerRef?: string | null; buyerKey?: string | null; buyerName?: string | null };
 
 function stateOfSale(order: SaleRow): SaleState {
   if (order.status === 'pending') return 'checking';
@@ -61,50 +105,116 @@ function stateOfSale(order: SaleRow): SaleState {
   return order.sentAt ? 'sent' : 'paid';
 }
 
-const saleView = (order: SaleRow): SaleView => ({
-  id: order.id,
-  state: stateOfSale(order),
-  sent: !!order.sentAt,
-  amount: minorToText(order.amountMinor, order.currency),
-  currency: order.currency,
-  at: (order.paidAt ?? order.createdAt).toISOString(),
-  note: order.status === 'paid' ? order.note : null,
-  contact: order.status === 'paid' ? order.contact : null,
-  lines: linesOf(order.items)?.map(({ name, qty }) => ({ name, qty })) ?? null,
-});
+const accountOf = (order: SaleRow): string | null => (order.buyerName && order.buyerKey?.startsWith('acct:') ? order.buyerKey.slice('acct:'.length) : null);
+
+type Faces = Map<string, { chatId: string | null; woka: string[] }>;
+
+async function facesOf(rows: SaleRow[]): Promise<Faces> {
+  const ids = [...new Set(rows.flatMap((row) => accountOf(row) ?? []))];
+  if (ids.length === 0) return new Map();
+  const [users, outfits] = await Promise.all([prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, matrixChatId: true } }), wokaOutfitsFor(ids)]);
+  return new Map(users.map((user) => [user.id, { chatId: user.matrixChatId, woka: outfits.get(user.id)?.map((layer) => layer.url) ?? defaultWoka(user.id) }]));
+}
+
+const saleView = (order: SaleRow, faces: Faces): SaleView => {
+  const face = faces.get(accountOf(order) ?? '');
+  return {
+    id: order.id,
+    state: stateOfSale(order),
+    sent: !!order.sentAt,
+    amount: minorToText(order.amountMinor, order.currency),
+    currency: order.currency,
+    at: (order.paidAt ?? order.createdAt).toISOString(),
+    note: order.status === 'paid' ? order.note : null,
+    contact: order.status === 'paid' ? order.contact : null,
+    lines: linesOf(order.items)?.map(({ name, qty, unitMinor }) => ({ name, qty, amount: minorToText(unitMinor * qty, order.currency) })) ?? null,
+    number: order.number ?? null,
+    ref: order.providerRef ?? null,
+    buyer: order.buyerName ? { name: order.buyerName, chatId: face?.chatId ?? null, woka: face?.woka ?? [] } : null,
+  };
+};
+
+/** An order whose money may still be given back: not refunded, or refunded only in part. */
+const NOT_ALL_BACK: Prisma.AppPageOrderWhereInput = { OR: [{ refundedAt: null }, { refundPartial: true }] };
+const LIVE: Prisma.AppPageOrderWhereInput = { OR: [{ mode: null }, { mode: { not: 'test' } }] };
+
+const FILTERS: Record<SaleFilter, Prisma.AppPageOrderWhereInput> = {
+  // A checkout that was started and never paid is not a sale; one still open is being checked
+  all: { status: { in: ['paid', 'pending', 'cant_confirm'] } },
+  tosend: { status: 'paid', sentAt: null, AND: [NOT_ALL_BACK] },
+  sent: { status: 'paid', sentAt: { not: null }, AND: [NOT_ALL_BACK] },
+  refunded: { status: 'paid', refundedAt: { not: null } },
+};
+
+/** The page's orders that match what the seller typed: the buyer's name, an item's name or the order number. */
+async function idsMatching(ownerId: string, artifactId: string, words: string): Promise<string[]> {
+  const like = `%${words.replace(/[\\%_]/g, '\\$&')}%`;
+  const number = Number(/^#?\s*(\d{1,9})$/.exec(words)?.[1] ?? -1);
+  const rows = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT "id" FROM "app_page_orders"
+    WHERE "artifact_id" = ${artifactId} AND "owner_id" = ${ownerId} AND (
+      "buyer_name" ILIKE ${like}
+      OR "number" = ${number}
+      OR EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof("items") = 'array' THEN "items" ELSE '[]'::jsonb END) AS line WHERE line->>'name' ILIKE ${like}))`;
+  return rows.map((row) => row.id);
+}
 
 /**
  * A page's orders are found by the page and its owner, not by the payment job: disconnecting the app removes the job, and the sales of the
  * page are still its sales when it takes payments again.
  */
-async function listOf(ownerId: string, artifactId: string, test: boolean, before?: Date): Promise<SalesList> {
+async function rowsOf(ownerId: string, artifactId: string, test: boolean, ask: SalesAsk, ids: string[] | null): Promise<{ shown: SaleRow[]; next: string | null }> {
+  const size = ask.all ? SALES_EXPORT : SALES_PAGE;
+  const before = ask.before && (ask.before.kind === 'test') === test ? ask.before.time : undefined;
   const rows = await prisma.appPageOrder.findMany({
     where: {
       artifactId,
       ownerId,
-      // A checkout that was started and never paid is not a sale; one still open is being checked
-      status: { in: ['paid', 'pending', 'cant_confirm'] },
-      ...(test ? { mode: 'test' } : { OR: [{ mode: null }, { mode: { not: 'test' } }] }),
+      ...(ids ? { id: { in: ids } } : {}),
       ...(before ? { createdAt: { lt: before } } : {}),
+      AND: [FILTERS[ask.filter ?? 'all'], test ? { mode: 'test' } : LIVE],
     },
     orderBy: { createdAt: 'desc' },
-    take: SALES_PAGE + 1,
+    take: size + 1,
   });
-  const shown = rows.slice(0, SALES_PAGE);
-  return { orders: shown.map(saleView), next: rows.length > SALES_PAGE ? shown[shown.length - 1].createdAt.toISOString() : null };
+  const shown = rows.slice(0, size);
+  return { shown, next: rows.length > size ? shown[shown.length - 1].createdAt.toISOString() : null };
+}
+
+async function statsOf(ownerId: string, artifactId: string, today: Date, week: Date): Promise<SalesStats> {
+  const kept: Prisma.AppPageOrderWhereInput = { artifactId, ownerId, status: 'paid', AND: [LIVE, NOT_ALL_BACK] };
+  const since = async (from: Date): Promise<SalesTotal> => {
+    const sums = await prisma.appPageOrder.groupBy({ by: ['currency'], where: { ...kept, paidAt: { gte: from } }, _count: { _all: true }, _sum: { amountMinor: true } });
+    return {
+      count: sums.reduce((all, one) => all + one._count._all, 0),
+      totals: sums.map((one) => ({ currency: one.currency, amount: minorToText(one._sum.amountMinor ?? 0, one.currency) })),
+    };
+  };
+  const [day, sevenDays, waiting] = await Promise.all([
+    since(today),
+    since(week),
+    prisma.appPageOrder.aggregate({ where: { ...kept, sentAt: null }, _count: { _all: true }, _min: { paidAt: true } }),
+  ]);
+  return { today: day, week: sevenDays, toSend: { count: waiting._count._all, oldest: waiting._min.paidAt?.toISOString() ?? null } };
 }
 
 /** One page's sales, for its owner alone; null when it is not theirs. */
-export async function pageSales(ownerId: string, jobId: string, before?: { kind: 'live' | 'test'; time: Date }): Promise<Sales | null> {
+export async function pageSales(ownerId: string, jobId: string, ask: SalesAsk = {}): Promise<Sales | null> {
   const [page] = await listPageJobs(ownerId, undefined, undefined, jobId);
   if (!page) return null;
-  const [live, test, job] = await Promise.all([
-    listOf(ownerId, page.artifactId, false, before?.kind === 'live' ? before.time : undefined),
-    listOf(ownerId, page.artifactId, true, before?.kind === 'test' ? before.time : undefined),
+  const words = ask.q?.trim().slice(0, BUYER_NAME_CHARS);
+  const ids = words ? await idsMatching(ownerId, page.artifactId, words) : null;
+  const now = Date.now();
+  const [live, test, job, stats] = await Promise.all([
+    rowsOf(ownerId, page.artifactId, false, ask, ids),
+    rowsOf(ownerId, page.artifactId, true, ask, ids),
     prisma.appPageJob.findUnique({ where: { id: jobId }, include: { connection: true } }),
+    statsOf(ownerId, page.artifactId, ask.today ?? new Date(now - 24 * HOUR), ask.week ?? new Date(now - 7 * 24 * HOUR)),
   ]);
+  const faces = await facesOf([...live.shown, ...test.shown]);
+  const list = (part: { shown: SaleRow[]; next: string | null }): SalesList => ({ orders: part.shown.map((row) => saleView(row, faces)), next: part.next });
   const lookup = job?.connection.kind === 'direct' ? definitionOf(job.connection)?.payment?.lookup : undefined;
-  return { page, live, test, refundsReported: !!(lookup?.refundPath || lookup?.refundStates?.length) };
+  return { page, live: list(live), test: list(test), refundsReported: !!(lookup?.refundPath || lookup?.refundStates?.length), stats };
 }
 
 /** The seller marks a paid sale as sent (or takes the mark back). False when it is not a paid sale of theirs. */
@@ -161,9 +271,6 @@ const REFUND_ROWS = 'page-refunds';
 const HOUR = 3_600_000;
 
 class NoRoom extends Error {}
-
-/** An order whose money may still be given back: not refunded, or refunded only in part. */
-const NOT_ALL_BACK: Prisma.AppPageOrderWhereInput = { OR: [{ refundedAt: null }, { refundPartial: true }] };
 /** Not looked at for a refund in the last `spacingSeconds`. */
 const dueForRefundLook = (now: Date, spacingSeconds: number): Prisma.AppPageOrderWhereInput => ({ OR: [{ refundCheckedAt: null }, { refundCheckedAt: { lt: new Date(now.getTime() - spacingSeconds * 1000) } }] });
 

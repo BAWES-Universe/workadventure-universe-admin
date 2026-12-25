@@ -10,7 +10,7 @@ import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-dir
 import { guardedRequest, GuardError, serviceDidNotAnswer, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request';
 import { readKey } from '@/lib/app-direct/connect';
-import { basketLines, cleanWords, CONTACT_CHARS, itemsOf, LARGEST_MINOR, linesOf, linesStand, newItems, NOTE_CHARS, type OrderLine, type PageItem, type Picked } from '@/lib/app-direct/items';
+import { basketLines, cleanWords, CONTACT_CHARS, itemsOf, LARGEST_MINOR, linesOf, linesStand, newItems, NOTE_CHARS, type OrderLine, type PageItem, type Picked, BUYER_NAME_CHARS, FIRST_SALE_NUMBER } from '@/lib/app-direct/items';
 
 /**
  * Payments for pages (game #2044, step 3). A page the owner asked a Brick to make can ask for one fixed amount, or sell a few items at
@@ -423,6 +423,8 @@ export interface StartCheckout {
    * published (anyone who opens it by its link), so a checkout is only made with terms set on that version or an older one.
    */
   seesLatest?: boolean;
+  /** The buyer's name, only from a host that told them the seller sees it. Kept with the order it makes. */
+  buyerName?: string | null;
   /**
    * The version the buyer's open page shows, as the host that drew it says (Orbit's link page, the game's window). Terms set on a newer version
    * than that one are never charged on it: the owner may have published since the page was opened. A new order needs it: a start that does
@@ -475,7 +477,9 @@ function checkoutTerms(job: CheckoutJob | null, seesLatest: boolean, displayed: 
  */
 const NEVER_PAID: Prisma.AppPageOrderWhereInput = { providerRef: null };
 /** What a buyer wrote for the seller, taken off an order. */
-const NO_BUYER_WORDS = { note: null, contact: null };
+const NO_BUYER_WORDS = { note: null, contact: null, buyerName: null };
+/** Where there is anything of the buyer's left on an order. */
+const HAS_BUYER_WORDS: Prisma.AppPageOrderWhereInput[] = [{ note: { not: null } }, { contact: { not: null } }, { buyerName: { not: null } }];
 
 /**
  * Every move an order makes is one guarded write and one line of history, together: the move happens only from the states it names (so two
@@ -586,8 +590,12 @@ export async function startCheckout(input: StartCheckout, deps: GuardDeps = {}):
     } else if (input.basket) return 'price_changed' as const;
     if (amountMinor <= 0 || amountMinor > LARGEST_MINOR) return 'gone' as const;
     if (visitor >= limits.checkoutsPerVisitor || page >= limits.checkoutsPerPage || mine >= limits.checkoutsPerOwner || platform >= limits.keyCallsPlatform) return 'limit' as const;
+    // The seller's own count of sales. Read under the owner's lock above, so two orders never take one number
+    const last = await tx.appPageOrder.aggregate({ where: { ownerId: terms.job.ownerId }, _max: { number: true } });
     const made = await tx.appPageOrder.create({
       data: {
+        number: (last._max.number ?? FIRST_SALE_NUMBER - 1) + 1,
+        buyerName: cleanWords(input.buyerName, BUYER_NAME_CHARS),
         jobId: terms.job.id,
         ownerId: terms.job.ownerId,
         connectionId: terms.connection.id,
@@ -1546,7 +1554,7 @@ export async function sweepPageOrders(now: Date = new Date(), deps: GuardDeps = 
       status: 'not_paid',
       reconciled: true,
       AND: [
-        { OR: [{ note: { not: null } }, { contact: { not: null } }] },
+        { OR: HAS_BUYER_WORDS },
         { OR: [{ closedAt: { lt: new Date(answeredBefore) } }, { closedAt: null, createdAt: { lt: new Date(answeredBefore - limits.checkoutOpenHours * HOUR) } }] },
       ],
     },
@@ -1559,7 +1567,7 @@ export async function sweepPageOrders(now: Date = new Date(), deps: GuardDeps = 
     where: {
       status: { in: ['not_paid', 'cant_confirm'] },
       AND: [
-        { OR: [{ note: { not: null } }, { contact: { not: null } }] },
+        { OR: HAS_BUYER_WORDS },
         { OR: [{ closedAt: { lte: new Date(saidOverBefore) } }, { closedAt: null, createdAt: { lte: new Date(saidOverBefore - limits.checkoutOpenHours * HOUR) } }] },
       ],
     },

@@ -1936,6 +1936,10 @@ model AppPageOrder {
 
   // What was bought from a page with items: [{ id, name, qty, unitMinor }], at the prices of that moment
   items        Json?
+  // The sale's number for its seller: each seller counts from 1001
+  number       Int?
+  // The buyer's name, kept only when the host told the buyer before they paid that the seller sees it
+  buyerName    String?  @map("buyer_name") @db.VarChar(80)
 
   // The seller's and the buyer's own marks on a sale (item 46). `sentAt`: the seller marked it as sent. `refundedAt`: the payment service's
   // own record showed money given back (never set by hand). `note` and `contact`: what the buyer chose to tell the seller, seen by the
@@ -1959,6 +1963,7 @@ model AppPageOrder {
   @@index([visitorHash, createdAt])
   @@index([status, createdAt])
   @@index([reconciled, status, nextLookAt])
+  @@unique([ownerId, number])
   @@map("app_page_orders")
 }
 

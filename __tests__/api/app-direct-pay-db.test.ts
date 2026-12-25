@@ -258,6 +258,67 @@ run('payments for pages, in a real database', () => {
       expect((await salesList(request(`/api/me/apps/pages/${jobId}/sales`), params({ jobId }))).status).toBe(404);
     });
 
+    it('numbers each sale, names only a buyer who was told, and finds it by name, item or number', async () => {
+      gateway({ record: (order) => paidRecord(order, { amount: 6 }) });
+      const { artifactId, jobId } = await shop();
+      expect((await sellOn(jobId)([{ name: 'Cedar lamp', amount: '3' }])).status).toBe(200);
+      await prisma.user.update({ where: { id: omar }, data: { matrixChatId: `@omar-${tag}:chat` } });
+      // The game's window makes these: the person it names, and whether it told them the seller sees their name
+      const order = async (intentId: string, person: Record<string, unknown>, extra: Record<string, unknown>) => {
+        mockUser.current = null;
+        const viewer = { person, inChat: false };
+        const basket = { items: [{ id: 'i1', qty: 2 }], total: 6000, currency: 'KWD' };
+        const response = await gamePay(request(`/api/artifacts/${artifactId}/pay`, { method: 'POST', token: ADMIN_TOKEN, body: { viewer, start: true, intentId, recoveryCode: code, shownVersion: await onLink(artifactId), basket, ...extra } }), params({ id: artifactId }));
+        expect(response.status).toBe(200);
+        const orderId = ((await response.json()) as { orderId: string }).orderId;
+        expect((await settle(orderId))?.status).toBe('paid');
+        await prisma.appPageOrder.update({ where: { id: orderId }, data: { mode: 'live' } });
+        return orderId;
+      };
+      const omarBuys = { signedIn: true, identifier: `omar-${tag}`, name: 'Omar' };
+      const told = await order('wish-told-1', omarBuys, { named: true });
+      const untold = await order('wish-untold-2', omarBuys, {});
+      const guest = await order('wish-guest-3', { signedIn: false, name: 'Dana' }, { named: true });
+
+      const all = (await list(jobId)).body.live.orders as { id: string; number: number; buyer: unknown; lines: unknown; ref: string }[];
+      expect(all.map((sale) => [sale.id, sale.number])).toEqual([[guest, 1003], [untold, 1002], [told, 1001]]);
+      expect(all[2].buyer).toMatchObject({ name: 'Omar', chatId: `@omar-${tag}:chat` });
+      expect(all[1].buyer).toBeNull();
+      expect(all[0].buyer).toEqual({ name: 'Dana', chatId: null, woka: [] });
+      expect(all[0].lines).toEqual([{ name: 'Cedar lamp', qty: 2, amount: '6.000' }]);
+      expect(all[0].ref).toBeTruthy();
+
+      const found = async (query: string) => ((await list(jobId, query)).body.live.orders as { id: string }[]).map((sale) => sale.id);
+      expect(await found('?q=omar')).toEqual([told]);
+      expect(await found('?q=dan')).toEqual([guest]);
+      expect(await found('?q=1002')).toEqual([untold]);
+      expect(await found('?q=%231002')).toEqual([untold]);
+      expect(await found('?q=cedar')).toEqual([guest, untold, told]);
+      // Signs that mean something to the database are only signs here
+      expect(await found('?q=%25')).toEqual([]);
+      expect(await found('?q=_')).toEqual([]);
+
+      expect(await mark(untold, true)).toBe(200);
+      await prisma.appPageOrder.update({ where: { id: guest }, data: { refundedAt: new Date(), refundPartial: false } });
+      expect(await found('?filter=tosend')).toEqual([told]);
+      expect(await found('?filter=sent')).toEqual([untold]);
+      expect(await found('?filter=refunded')).toEqual([guest]);
+
+      // What was given back in full is not counted, and test payments never are
+      const { stats } = (await list(jobId, `?today=${new Date(Date.now() - 3_600_000).toISOString()}`)).body;
+      expect(stats.today).toEqual({ count: 2, totals: [{ currency: 'KWD', amount: '12.000' }] });
+      expect(stats.week).toEqual(stats.today);
+      expect(stats.toSend.count).toBe(1);
+      expect(stats.toSend.oldest).toBeTruthy();
+      expect((await list(jobId, `?today=${new Date(Date.now() + 3_600_000).toISOString()}`)).body.stats.today).toEqual({ count: 0, totals: [] });
+      expect((await list(jobId, '?all=1')).body.live).toMatchObject({ next: null });
+
+      // The buyer's name goes with the page, like the rest of what they gave
+      const files = { put: async () => undefined, get: async () => Buffer.alloc(0), remove: async () => undefined } as unknown as ArtifactFiles;
+      await deleteArtifact(artifactId, { person: { signedIn: true, identifier: `sara-${tag}`, name: 'sara' }, inChat: false }, { files, now: new Date() });
+      expect((await prisma.appPageOrder.findUniqueOrThrow({ where: { id: told } })).buyerName).toBeNull();
+    });
+
     it('sells a few items at the owner’s prices: Orbit adds them up, a sold-out one is refused, and the sale keeps its lines', async () => {
       gateway({ record: (order) => paidRecord(order, { amount: 12 }) });
       const { artifactId, jobId } = await shop(false);

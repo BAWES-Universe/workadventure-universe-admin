@@ -10,6 +10,9 @@ export const QTY_MOST = 999;
 /** What a note and a way to reach someone may hold (the columns' own sizes). */
 export const NOTE_CHARS = 500;
 export const CONTACT_CHARS = 200;
+export const BUYER_NAME_CHARS = 80;
+/** A seller's first sale is number 1001. */
+export const FIRST_SALE_NUMBER = 1001;
 
 /** The most a single order can be, in the currency's smallest units: well inside a 32-bit number. */
 export const LARGEST_MINOR = 2_000_000_000;
