@@ -203,13 +203,15 @@ if mode == "restore":
 
 def front(url):
     page = Socket(url)
+    # A page that is stuck answers nothing: it is not waited for long, so the others can still be asked
+    page.sock.settimeout(1.5)
     # Asked from a world of our own: what the page's own JavaScript says about itself is never believed
     frame = page.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
     world = page.send("Page.createIsolatedWorld", {"frameId": frame, "worldName": "universe"})["executionContextId"]
     return page.send("Runtime.evaluate", {"expression": "[document.visibilityState === 'visible', document.hasFocus()]", "contextId": world, "returnByValue": True})["result"]["value"]
 
 def on_screen():
-    """The page in front: the one with the person's focus, else the first one shown. None when that cannot be told."""
+    """The page in front: the one with the person's focus, else the only one shown. None when that cannot be told."""
     pages = [one for one in http("GET", "/json/list") if one.get("type") == "page" and one.get("webSocketDebuggerUrl")]
     shown, silent = [], False
     for one in pages:
@@ -223,16 +225,18 @@ def on_screen():
             return one
         if visible:
             shown.append(one)
-    return shown[0] if shown and not silent else None
+    return shown[0] if len(shown) == 1 and not silent else None
 
 if mode == "go":
     page = on_screen()
     # Only while the phone page is on: a hand back switches it off, and nothing is opened in a browser that is no longer theirs
     if not page or not os.path.exists(running_file):
         sys.exit(1)
-    conn = Events(page["webSocketDebuggerUrl"])
+    # Asked through the browser's own connection: a page that never finishes loading would hold up one of its own
+    conn = connect()
     conn.sock.settimeout(5)
-    asked = conn.post("Page.navigate", {"url": base64.b64decode(sys.argv[4]).decode("utf-8")})
+    session = conn.send("Target.attachToTarget", {"targetId": page["id"], "flatten": True})["sessionId"]
+    asked = conn.post("Page.navigate", {"url": base64.b64decode(sys.argv[4]).decode("utf-8")}, session)
     try:
         while conn.receive().get("id") != asked:
             pass

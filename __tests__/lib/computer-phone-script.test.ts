@@ -38,6 +38,8 @@ class Handler(BaseHTTPRequestHandler):
             pages = [{"type": "page", "id": "T1", "url": "https://bank.example/account?token=private", "webSocketDebuggerUrl": base + "/devtools/page/T1"}]
             if os.path.exists(os.path.join(folder, "popup")):
                 pages.append({"type": "page", "id": "T9", "url": "https://bank-sign-in.bad.example/", "webSocketDebuggerUrl": base + "/devtools/page/T9"})
+            if os.path.exists(os.path.join(folder, "stuck")):
+                pages.insert(0, {"type": "page", "id": "T5", "url": "https://slow.example/", "webSocketDebuggerUrl": base + "/devtools/page/T5"})
             return self.answer(pages)
         accept = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         self.send_response(101)
@@ -84,6 +86,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle_command(self, said):
         method, params, result = said["method"], said.get("params") or {}, {}
         log({"method": method, "params": params, "session": said.get("sessionId")})
+        if self.path.endswith("T5"):
+            return
         if method == "Browser.getVersion":
             result = {"product": "Chrome/141.0.0.0"}
         elif method == "Browser.getWindowForTarget":
@@ -97,12 +101,16 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "Runtime.evaluate" and "hasFocus" in str(params.get("expression")):
             # The truth from a world of our own: a popup in front has the focus. In its own world it lies, saying it is hidden
             front = self.path.endswith("T9") or not os.path.exists(os.path.join(folder, "popup"))
+            if os.path.exists(os.path.join(folder, "nofocus")):
+                front = False
             result = {"result": {"value": [True, front] if params.get("contextId") == 9 else [False, False]}}
         elif method == "Runtime.evaluate":
             result = {"result": {"value": [56, 900]}}
         elif method == "Security.enable":
             refused = os.path.exists(os.path.join(folder, "badcert"))
             self.say({"method": "Security.visibleSecurityStateChanged", "params": {"visibleSecurityState": {"securityState": "insecure-broken" if refused else "secure"}}})
+        elif method == "Target.attachToTarget":
+            result = {"sessionId": "for-" + params["targetId"]}
         elif method == "Target.getTargets":
             result = {"targetInfos": [{"type": "page", "targetId": "T1"}]}
         elif method == "Target.setAutoAttach":
@@ -251,6 +259,21 @@ test('where: the popup in front is named, whatever it says of itself, never the 
   expect(readWhereAnswer(done.status ?? -1, done.stdout)).toEqual({ host: 'bank-sign-in.bad.example', secure: true });
 });
 
+test('where: a page that answers nothing does not hold the others up', () => {
+  writeFileSync(join(folder, 'stuck'), '');
+  const started = Date.now();
+  const done = spawnSync('sh', ['-c', phonePageCommand('where', undefined, places)], { encoding: 'utf8', timeout: 30_000 });
+  expect(readWhereAnswer(done.status ?? -1, done.stdout)).toEqual({ host: 'bank.example', secure: true });
+  expect(Date.now() - started).toBeLessThan(6_000);
+});
+
+test('where: with no page focused and several shown, none is named', () => {
+  writeFileSync(join(folder, 'popup'), '');
+  writeFileSync(join(folder, 'nofocus'), '');
+  const done = spawnSync('sh', ['-c', phonePageCommand('where', undefined, places)], { encoding: 'utf8', timeout: 30_000 });
+  expect(readWhereAnswer(done.status ?? -1, done.stdout)).toBeNull();
+});
+
 test('go: the address opens in the page on screen, whatever it holds, and only while the phone page is on', () => {
   const address = 'https://example.org/a?q="$(touch ' + join(folder, 'planted') + ')"';
   const go = () => {
@@ -262,7 +285,7 @@ test('go: the address opens in the page on screen, whatever it holds, and only w
   expect(sent().some((one) => one.method === 'Page.navigate')).toBe(false);
   expect(run('on').answer).not.toBeNull();
   expect(go()).toBe(true);
-  expect(sent().find((one) => one.method === 'Page.navigate')?.params).toEqual({ url: address });
+  expect(sent().find((one) => one.method === 'Page.navigate')).toMatchObject({ params: { url: address }, session: 'for-T1' });
   expect(existsSync(join(folder, 'planted'))).toBe(false);
 });
 

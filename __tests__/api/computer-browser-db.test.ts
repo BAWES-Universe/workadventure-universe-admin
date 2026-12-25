@@ -217,7 +217,7 @@ run('“Open browser”, in a real database', () => {
 
     await showPhonePage(sara.brickId, sara.id, { width: 390, height: 760 });
     phoneFails = true;
-    await hidePhonePage(sara.brickId, sara.id);
+    expect(await hidePhonePage(sara.brickId, sara.id)).toBe('failed');
     // Not reached: the mark stays, and the hand back asks again
     expect((await computerOf(sara.brickId)).phonePageOn).toBe(true);
     phoneFails = false;

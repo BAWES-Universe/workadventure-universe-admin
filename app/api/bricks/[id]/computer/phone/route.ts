@@ -34,9 +34,11 @@ export const POST = (request: NextRequest, { params }: { params: Promise<{ id: s
     return brickJson(request, { page: shown });
   });
 
-/** DELETE /api/bricks/:id/computer/phone - back to the computer's own layout ("Whole screen"). */
+/** DELETE /api/bricks/:id/computer/phone - back to the computer's own layout ("Whole screen"). 409 when the browser could not be asked, so it may still be a phone page. */
 export const DELETE = (request: NextRequest, { params }: { params: Promise<{ id: string }> }) =>
   asOwner(request, params, async (id, ownerId) => {
     const done = await hidePhonePage(id, ownerId);
-    return done === 'not_found' ? notFound(request) : brickJson(request, { off: true });
+    if (done === 'not_found') return notFound(request);
+    if (done === 'failed') return brickJson(request, { error: 'The computer layout could not be put back.' }, 409);
+    return brickJson(request, { off: true });
   });

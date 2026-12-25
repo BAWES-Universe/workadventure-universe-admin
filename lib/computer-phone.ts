@@ -52,19 +52,21 @@ export async function openAddress(botId: string, address: string): Promise<boole
  * that does not get through leaves the mark, so the next call asks again; the program on the computer also leaves on its own.
  *
  * `unmarked`: send it whatever the mark says, for a page that may have been switched on after another caller cleared the mark.
+ * False when the browser may still be a phone page.
  */
-export async function endPhonePage(botId: string, unmarked = false): Promise<void> {
+export async function endPhonePage(botId: string, unmarked = false): Promise<boolean> {
   const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { phonePageOn: true } });
-  if (!row?.phonePageOn && !unmarked) return;
+  if (!row?.phonePageOn && !unmarked) return true;
   const machine = await awakeMachine(botId);
   if (machine) {
     try {
       const done = await machine.provider.exec(machine.ref, phonePageCommand('off'), { timeoutMs: OFF_MS });
-      if (readPhonePageAnswer('off', done.exitCode, done.stdout) !== 'off') return;
+      if (readPhonePageAnswer('off', done.exitCode, done.stdout) !== 'off') return false;
     } catch (error) {
       console.error('[Computer] Could not put the computer layout back:', error instanceof Error ? error.message : 'unknown');
-      return;
+      return false;
     }
   }
   await prisma.brickComputer.updateMany({ where: { botId }, data: { phonePageOn: false } });
+  return true;
 }

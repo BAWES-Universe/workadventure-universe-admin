@@ -5201,10 +5201,9 @@ export async function openPageAddress(botId: string, ownerId: string, address: s
 }
 
 /** The owner asked for the computer's own layout again ("Whole screen"). */
-export async function hidePhonePage(botId: string, ownerId: string): Promise<'off' | 'not_found'> {
+export async function hidePhonePage(botId: string, ownerId: string): Promise<'off' | 'not_found' | 'failed'> {
   if (!(await brickOf(botId, ownerId))) return 'not_found';
-  await endPhonePage(botId);
-  return 'off';
+  return (await endPhonePage(botId)) ? 'off' : 'failed';
 }
 
 /**
