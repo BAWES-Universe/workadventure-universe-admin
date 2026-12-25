@@ -456,6 +456,14 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       expect(db.bot.update).toHaveBeenCalledTimes(1);
     });
 
+    it('answers 409, and writes nothing, when what the save expected to replace changed before the second go', async () => {
+      const held = { behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-2', ai_model: null, name: 'Chef' };
+      db.$queryRaw.mockResolvedValueOnce([held]).mockResolvedValue([{ ...held, name: 'Baker' }]);
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1', expected: { name: 'Chef' } } }), params());
+      expect(response.status).toBe(409);
+      expect(db.bot.update).not.toHaveBeenCalled();
+    });
+
     it('goes round once more when the database ends the save as the loser of a deadlock, and not for any other error', async () => {
       (lockKeysOfRun as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('Raw query failed. Code: `40P01`. Message: `deadlock detected`'), { code: 'P2010' }));
       db.bot.findUnique.mockResolvedValue({ ...brick, aiProviderRef: 'key-2' });

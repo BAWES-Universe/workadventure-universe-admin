@@ -40,6 +40,8 @@ let savedVoiceLimits: Row | null;
 const fakeDb = () => {
   const db = {
     $transaction: async (fn: (tx: unknown) => unknown) => fn(db),
+    // The Brick's row, held while its voice is published or turned on
+    $queryRaw: async () => [{ voice_revision: bot.voiceRevision ?? null }],
     bot: {
       findUnique: async ({ where, select }: { where: { id: string }; select?: Row }) => {
         if (where.id !== bot.id) return null;
@@ -282,6 +284,32 @@ describe('publishing', () => {
     expect(revisions.map((r) => [r.number, r.profile.expression])).toEqual([[1, 'expressive'], [2, 'restrained']]);
   });
 
+  it('publishes what the page shows, whatever another page saved as the draft meanwhile, and turns on only that version', async () => {
+    const other = { ...FINISHED, expression: 'restrained', speech: { ...FINISHED.speech, voiceId: 'omar', voiceName: 'Omar' } };
+    await call(putDraft, 'PUT', FINISHED);
+    await call(putDraft, 'PUT', other);
+    const response = await call(publish, 'POST', { basedOn: null, profile: FINISHED });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ published: 1, revision: 1 });
+    expect(revisions[0].profile).toEqual(FINISHED);
+    // Another save stands after it: turning on the first is refused, not turned into turning on the other
+    expect((await call(publish, 'POST', { basedOn: 1 })).status).toBe(200);
+    const stale = await call(putVoice, 'PUT', { enabled: true, revision: 1 });
+    expect(stale.status).toBe(409);
+    expect(bot.voiceEnabled).toBeFalsy();
+    expect((await call(putVoice, 'PUT', { enabled: true, revision: 2 })).status).toBe(200);
+    expect((await call(publish, 'POST', { profile: { recognition: FINISHED.recognition } })).status).toBe(400);
+  });
+
+  it('keeps a page left open over an older voice from bringing it back', async () => {
+    await call(putDraft, 'PUT', FINISHED);
+    expect((await call(publish, 'POST', { basedOn: null })).status).toBe(200);
+    const stale = await call(publish, 'POST', { basedOn: null });
+    expect(stale.status).toBe(409);
+    expect((await stale.json()).error).toBe('Its voice changed meanwhile. Look again and try again.');
+    expect((await call(publish, 'POST', { basedOn: 1 })).status).toBe(200);
+  });
+
   it('says so when someone published at the same moment', async () => {
     await call(putDraft, 'PUT', FINISHED);
     const revisionTable = (prisma as unknown as { botVoiceRevision: { findFirst: () => Promise<unknown> } }).botVoiceRevision;
@@ -413,6 +441,8 @@ describe('a bot that speaks on a key its maker lent', () => {
     arrange();
     const response = await saveAndPublish();
     expect(response.status).toBe(409);
+    // The same when the page sends the profile with the publish instead of saving it first
+    expect((await call(publish, 'POST', { profile: FINISHED })).status).toBe(409);
     expect(revisions).toHaveLength(0);
     expect(bot.voiceRevision).toBeNull();
   });
