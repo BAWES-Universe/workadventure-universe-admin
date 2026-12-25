@@ -3,11 +3,24 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { safeWamExists, createWamFile, getWamUrl, getWamPath } from '@/lib/map-storage';
+import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
+import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
 export const runtime = 'nodejs';
+
+// A burst of visitors can all see the same 404. Let them wait outside the database
+// pool. The conditional PUT is still required across processes and for late requests.
+const pendingCreates = new Map<string, Promise<{ isPublic?: boolean }>>();
+
+function createOnce(key: string, create: () => Promise<{ isPublic?: boolean }>) {
+  const pending = pendingCreates.get(key);
+  if (pending) return pending;
+  const started = create().finally(() => pendingCreates.delete(key));
+  pendingCreates.set(key, started);
+  return started;
+}
 
 /**
  * Returns the base start map configuration
@@ -78,7 +91,7 @@ function getSignInBootstrap(request: NextRequest): MapDetailsData {
     showPoweredBy: false,
     backgroundColor: "#14121E",
     primaryColor: "#4056F6",
-    backgroundSceneImage: `${baseUrl}/assets/background-1920x1080.png`,
+    backgroundSceneImage: `${baseUrl}/assets/background-blur-960.webp`,
     errorSceneLogo: `${baseUrl}/assets/logo-300x250.svg`,
     loadingLogo: `${baseUrl}/assets/loading-logo.png`,
     loginSceneLogo: `${baseUrl}/assets/logo-300x150.svg`,
@@ -139,7 +152,7 @@ export async function GET(request: NextRequest) {
     
     try {
       // Step 1: Parse playUri to extract universe/world/room/domain
-      const { universe: universeSlug, world: worldSlug, room: roomSlug, domain } = parsePlayUri(playUri);
+      const { universe: universeSlug, world: worldSlug, room: roomSlug } = parsePlayUri(playUri);
       
       // Step 2: Query database for room with map configuration
       const roomData = await prisma.room.findFirst({
@@ -186,62 +199,71 @@ export async function GET(request: NextRequest) {
       // Step 4-6: Prepare map-storage paths and check/create WAM file
       const publicMapStorageUrl = process.env.PUBLIC_MAP_STORAGE_URL;
       const mapStorageApiToken = process.env.MAP_STORAGE_API_TOKEN;
-      const playUrl = process.env.PLAY_URL;
+      const playUrl = configuredPlayUrl();
       
       // Always recompute wamUrl from current environment variable when map-storage is configured
       // Don't trust stored database value as PUBLIC_MAP_STORAGE_URL may have changed
       let wamUrl: string | undefined = undefined;
       
       // Only proceed with WAM creation if map-storage is configured
-      if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
-        const wamPath = getWamPath(domain, universeSlug, worldSlug, roomSlug);
-        const computedWamUrl = getWamUrl(domain, universeSlug, worldSlug, roomSlug, publicMapStorageUrl);
-        
-        // Check if WAM exists using dual-check guard (cache + direct HEAD)
-        // This prevents false cache misses from overwriting existing WAM files
-        const wamExists = await safeWamExists(publicMapStorageUrl, wamPath, mapStorageApiToken);
-        
-        // If WAM doesn't exist and mapUrl exists, create WAM via PUT
-        if (!wamExists && roomData.mapUrl) {
-          try {
-            await createWamFile(
-              publicMapStorageUrl,
-              wamPath,
-              roomData.mapUrl, // External TMJ URL
-              mapStorageApiToken,
-              playUrl
+      if (![universeSlug, worldSlug, roomSlug].every(validWamSegment)) {
+        // Older parent slugs can be valid room names but invalid storage keys.
+        console.warn('Opening the base map because the room address is unsupported by map-storage', roomData.id);
+      } else if (publicMapStorageUrl && mapStorageApiToken && playUrl) {
+        const addresses = roomWamAddresses(
+          publicMapStorageUrl, new URL(playUrl).hostname, universeSlug, worldSlug, roomSlug, roomData.wamUrl
+        );
+        // Keep the address even when storage is down. Never initialize on an uncertain read.
+        wamUrl = addresses[0].url;
+        try {
+          const existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
+          if (!existing) {
+            const created = await createOnce(`${roomData.id}:${wamUrl}`, () =>
+              createWamFile(prisma, roomData, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl)
             );
-            
-            // Update room with wamUrl in database
-            await prisma.room.update({
-              where: { id: roomData.id },
-              data: { wamUrl: computedWamUrl } as any,
-            });
-            
-            wamUrl = computedWamUrl;
-          } catch (wamError) {
-            // Log error but continue with mapUrl as fallback
-            console.error('Failed to create WAM file, using mapUrl as fallback:', wamError);
-          }
-        } else if (wamExists) {
-          // WAM exists, always use computed URL (don't trust stored database value)
-          wamUrl = computedWamUrl;
-          
-          // Update database if stored URL is different (to keep it in sync)
-          if (roomData.wamUrl !== computedWamUrl) {
-            try {
-              await prisma.room.update({
-                where: { id: roomData.id },
-                data: { wamUrl: computedWamUrl } as any,
-              });
-            } catch (updateError) {
-              // Log but don't fail - the URL is correct for this request
-              console.warn('Failed to update wamUrl in database:', updateError);
+            // The new file carries the current selection. If the room was made private while this visit
+            // waited, answer as for a private room, not from the visibility read before.
+            if (isPublicRoom && created.isPublic === false) {
+              if (!(authToken && (await validateAccessToken(authToken)))) {
+                return NextResponse.json(getSignInBootstrap(request));
+              }
+              roomData.isPublic = false;
             }
+          } else {
+            wamUrl = existing.url;
           }
+          if (existing && roomData.wamUrl !== wamUrl) {
+            await prisma.room.update({
+              where: discoveryBinding(roomData, existing.url, universeSlug, worldSlug, existing.url !== addresses[0].url),
+              data: { wamUrl },
+            });
+          }
+        } catch (error) {
+          if (error instanceof WamAddressChanged || (error instanceof Error && 'code' in error && error.code === 'P2025')) {
+            return NextResponse.json({
+              status: 'error', type: 'error', code: 'ROOM_CHANGED',
+              title: 'Room changed', subtitle: 'Please reload the room.',
+              details: 'This address changed while opening the room.',
+            }, { status: 409 });
+          }
+          // A refused creation needs a confirmed file before advertising it as ready.
+          if (error instanceof WamCreationRejected) {
+            const unavailable: ErrorApiData = {
+              status: 'error', type: 'error', code: 'WAM_NOT_READY',
+              title: 'Room not ready', subtitle: 'Please try again.',
+              details: 'The room map could not be created.',
+            };
+            return NextResponse.json(unavailable, { status: 503 });
+          }
+          // Orbit's own settings and the storage behind them are checked here, on real visits.
+          reportRoomStorage(
+            'Could not sync a room with map-storage. Check that PUBLIC_MAP_STORAGE_URL does not redirect, the token and the service.',
+            `${universeSlug}/${worldSlug}/${roomSlug}`,
+            { error: String(error), cause: String((error as Error)?.cause ?? '') }
+          );
         }
       }
-      
+
       // Step 7: Return MapDetailsData with wamUrl prioritized over mapUrl
       const editable = wamUrl !== undefined && wamUrl.includes('map-storage');
       const group = `${roomData.world.universe.slug}/${roomData.world.slug}`;
@@ -328,7 +350,7 @@ export async function GET(request: NextRequest) {
         // exact colour; it also tints the login, avatar and camera-setup screens behind their background image.
         backgroundColor: "#14121E",
         primaryColor: "#4056F6",
-        backgroundSceneImage: `${baseUrl}/assets/background-1920x1080.png`,
+        backgroundSceneImage: `${baseUrl}/assets/background-blur-960.webp`,
         errorSceneLogo: `${baseUrl}/assets/logo-300x250.svg`,
         loadingLogo: `${baseUrl}/assets/loading-logo.png`,
         loginSceneLogo: `${baseUrl}/assets/logo-300x150.svg`,

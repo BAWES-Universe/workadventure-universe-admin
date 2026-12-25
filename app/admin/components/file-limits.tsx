@@ -23,13 +23,12 @@ const why = {
 } satisfies Record<string, Copy>;
 const labels: Record<FileLimit, [string, string, Explanation]> = {
   personFileMb: ['Person to person', 'من شخص إلى شخص', 'upload'],
-  brickFileMb: ['To a Brick or bot', 'إلى بريك أو بوت', 'upload'],
+  brickFileMb: ['To a Brick', 'إلى بريك', 'upload'],
   broadcastAudioMb: ['Broadcast audio', 'صوت البث', 'broadcast'],
   filesPerSend: ['Files per message', 'الملفات في الرسالة', 'group'],
   forwardChats: ['Chats per forward', 'المحادثات في كل إعادة توجيه', 'forward'],
   forwardNoteChars: ['Characters in a forwarding note', 'أحرف ملاحظة إعادة التوجيه', 'forward'],
   forwardFiles: ['Files per forward', 'الملفات في كل إعادة توجيه', 'forward'],
-  htmlPageMb: ['HTML page', 'صفحة HTML', 'preview'],
   textPreviewMb: ['Text and code', 'النص والكود', 'preview'],
   previewMb: ['Overall preview', 'المعاينة العامة', 'preview'],
   codeChars: ['Highlighted characters', 'أحرف الكود الملوّنة', 'layout'],
@@ -58,7 +57,7 @@ const labels: Record<FileLimit, [string, string, Explanation]> = {
 };
 const sections: { title: Copy; fields: FileLimit[] }[] = [
   { title: ['Sending', 'الإرسال'], fields: ['personFileMb', 'brickFileMb', 'filesPerSend', 'forwardChats', 'forwardFiles', 'forwardNoteChars', 'broadcastAudioMb'] },
-  { title: ['Previews', 'المعاينات'], fields: ['htmlPageMb', 'textPreviewMb', 'previewMb', 'wordMb', 'sheetMb', 'waveformMb', 'codeChars', 'codeLines', 'tableRows', 'tableColumns', 'cellChars'] },
+  { title: ['Previews', 'المعاينات'], fields: ['textPreviewMb', 'previewMb', 'wordMb', 'sheetMb', 'waveformMb', 'codeChars', 'codeLines', 'tableRows', 'tableColumns', 'cellChars'] },
   { title: ['Bricks', 'البريكات'], fields: ['brickReadMb', 'brickImageMb', 'brickMakeMb', 'brickSendMb', 'computerInputMb', 'brickMakeCells', 'brickMakeTabs', 'brickSheetRows', 'brickSheetColumns', 'brickSheetLinks', 'brickSheetCellChars', 'brickSheetTabs'] },
   { title: ['Guests', 'الضيوف'], fields: ['guestFileMb', 'guestTurnMb', 'guestFiles'] },
 ];

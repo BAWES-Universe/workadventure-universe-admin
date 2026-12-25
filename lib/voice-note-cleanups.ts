@@ -118,7 +118,7 @@ export async function settleVoiceNoteCleanup(id: string, input: { status?: unkno
   // Only the bot server holding the job now: the same hold it was handed, still pending
   const held = { id: job.id, state: 'pending', leaseUntil: lease };
   const fenced = (count: number) => {
-    if (count === 0) throw new VoiceNoteCleanupError('Another bot server has this cleanup now', 409);
+    if (count === 0) throw new VoiceNoteCleanupError('Another Brick server has this cleanup now', 409);
   };
 
   if (typeof status === 'number' && ((status >= 200 && status < 300) || status === 404)) {

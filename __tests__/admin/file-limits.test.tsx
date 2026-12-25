@@ -30,9 +30,9 @@ it('warns above default, blocks above transport, confirms only a saved response'
   fireEvent.click(screen.getByRole('button', { name: /To a Brick/ }));
   expect(input.getAttribute('value')).toBe('10');
   fireEvent.click(screen.getByRole('button', { name: 'Previews' }));
-  expect(input.getAttribute('value')).toBe('10');
-  fireEvent.click(screen.getByRole('button', { name: /Text and code/ }));
   expect(input.getAttribute('value')).toBe('1');
+  fireEvent.click(screen.getByRole('button', { name: /Document/ }));
+  expect(input.getAttribute('value')).toBe('30');
 });
 
 it('retries a failed settings read in Arabic without assuming a default or making a write', async () => {

@@ -59,7 +59,7 @@ db('file limits on a throwaway database', () => {
     expect(stranger.headers.get('Vary')).toBe('Origin');
     expect(stranger.headers.get('Cache-Control')).toContain('no-store');
     expect((await getPublic()).headers.get('Access-Control-Allow-Origin')).toBeNull();
-    expect((await (await read()).json()).values).toMatchObject({ personFileMb: 20, brickFileMb: 10, htmlPageMb: 10, textPreviewMb: 1 });
+    expect((await (await read()).json()).values).toMatchObject({ personFileMb: 20, brickFileMb: 10, textPreviewMb: 1 });
   });
 
   it('requires owner permission for the admin view and mutation', async () => {
@@ -70,9 +70,9 @@ db('file limits on a throwaway database', () => {
   });
 
   it('accepts higher values within the reader budget and preserves concurrent edits', async () => {
-    const updates = await Promise.all([write({ key: 'htmlPageMb', value: 30 }), write({ key: 'personFileMb', value: 50 })]);
+    const updates = await Promise.all([write({ key: 'textPreviewMb', value: 30 }), write({ key: 'personFileMb', value: 50 })]);
     expect(updates.map(r => r.status)).toEqual([200, 200]);
-    expect(await (await getPublic()).json()).toEqual({ values: { ...FILE_DEFAULTS, htmlPageMb: 30, personFileMb: 50 } });
+    expect(await (await getPublic()).json()).toEqual({ values: { ...FILE_DEFAULTS, textPreviewMb: 30, personFileMb: 50 } });
   });
 
   it('rejects extra fields, inherited keys, invalid types and attempts to exceed the media service bound', async () => {

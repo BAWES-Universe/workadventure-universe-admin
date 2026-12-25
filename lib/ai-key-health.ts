@@ -101,10 +101,10 @@ async function tellOwner(key: KeyRow, since: Date, reason: DownReason) {
           : `${info?.label ?? 'It'} stopped answering.`;
   const meanwhile =
     key.ifDown === 'stop'
-      ? 'Bots on it are resting until it’s back.'
+      ? 'Bricks on it are resting until it’s back.'
       : own
-        ? 'Bots on it reply on Universe AI until it’s back, so their conversations leave your computer meanwhile.'
-        : 'Bots on it reply on Universe AI until it’s back.';
+        ? 'Bricks on it reply on Universe AI until it’s back, so their conversations leave your computer meanwhile.'
+        : 'Bricks on it reply on Universe AI until it’s back.';
   try {
     await addNotice({
       userId: key.ownerId,
@@ -112,7 +112,7 @@ async function tellOwner(key: KeyRow, since: Date, reason: DownReason) {
       dedupeKey: `${noticePrefix(key.providerId)}${since.toISOString()}`,
       title: `${key.name} is down`,
       badge: 'Down',
-      body: `${what} ${meanwhile} Universe checks again, at most every 5 minutes, whenever a bot needs it, and switches back as soon as the key answers.`,
+      body: `${what} ${meanwhile} Universe checks again, at most every 5 minutes, whenever a Brick needs it, and switches back as soon as the key answers.`,
       href: '/admin/you/ai-keys',
     });
   } catch (error) {

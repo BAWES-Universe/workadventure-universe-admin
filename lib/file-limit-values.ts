@@ -2,7 +2,7 @@
 export const FILE_DEFAULTS = {
   personFileMb: 20, brickFileMb: 10, filesPerSend: 10,
   forwardChats: 5, forwardNoteChars: 1000, forwardFiles: 10, broadcastAudioMb: 10,
-  htmlPageMb: 10, textPreviewMb: 1, previewMb: 100, codeChars: 300_000, codeLines: 10_000,
+  textPreviewMb: 1, previewMb: 100, codeChars: 300_000, codeLines: 10_000,
   tableRows: 1000, tableColumns: 100, wordMb: 30, sheetMb: 30, cellChars: 1024, waveformMb: 10,
   brickReadMb: 25, brickImageMb: 25, brickMakeMb: 8, brickMakeCells: 250_000,
   brickMakeTabs: 50, brickSendMb: 50, guestFileMb: 15, guestTurnMb: 40, guestFiles: 10,
@@ -18,7 +18,7 @@ export const FILE_KEYS = Object.keys(FILE_DEFAULTS) as FileLimit[];
 export const FILE_CEILINGS: FileValues = {
   ...FILE_DEFAULTS,
   personFileMb: 50, brickFileMb: 50,
-  htmlPageMb: FILE_DEFAULTS.previewMb, textPreviewMb: FILE_DEFAULTS.previewMb,
+  textPreviewMb: FILE_DEFAULTS.previewMb,
   wordMb: FILE_DEFAULTS.previewMb, sheetMb: FILE_DEFAULTS.previewMb,
   brickMakeMb: 10,
 };
