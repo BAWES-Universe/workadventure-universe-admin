@@ -859,4 +859,46 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await key.marks()).toEqual(['mine']);
     await expect(prisma.userNotice.count({ where: { dedupeKey: { startsWith: `model:${key.providerId}:mine:` } } })).resolves.toBe(1);
   });
+
+  const erred = { ok: false, reason: 'unreachable', status: 500, message: 'server error' };
+
+  it('a server error from the only model that may work leaves the key as it is', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'p1', 'p2', 'p3', 'p4'], (model) => (model === 'mine' ? erred : broke));
+    await brickOn(key.providerId, 'mine');
+    await checkAndRecord(await key.read(), { afterReply: true });
+    expect(await key.read()).toMatchObject({ downSince: null });
+  });
+
+  it('a server error from a model already marked holds nothing up', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'p1'], (model) => (model === 'mine' ? erred : broke));
+    await brickOn(key.providerId, 'mine');
+    await markModels(await key.read(), { refused: ['mine'] });
+    await checkAndRecord(await key.read(), { afterReply: true });
+    expect(await key.read()).toMatchObject({ downReason: 'credit' });
+  });
+
+  it('the fifth 402 in a row leaves the key as it is while another model is only busy', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'paid-1'], (model) => (model === 'mine' ? busy : model === 'paid-1' ? broke : ok));
+    await brickOn(key.providerId, 'mine');
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 4 } });
+    (probeChat as jest.Mock).mockImplementation(async ({ model }: { model: string }) => (model === 'mine' ? busy : broke));
+    await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
+    expect(await key.read()).toMatchObject({ downSince: null, refusedInARow: 0 });
+  });
+
+  it('a gone model with no model list leaves the key Working while the other Brick’s model is only busy', async () => {
+    const key = await listedKey('sara', ['gpt-x'], (model) => (model === 'mine' ? gone : busy));
+    (probeModels as jest.Mock).mockResolvedValue({ ok: false, noList: true, reason: 'other', message: 'no list' });
+    const bot = await brickOn(key.providerId, 'mine');
+    await brickOn(key.providerId, 'other');
+    await recordReply(key.providerId, { ok: false, status: 404 }, bot, undefined, undefined, { sentModel: 'mine' });
+    expect(await key.read()).toMatchObject({ downSince: null });
+  });
+
+  it('a lend naming very many models adds only a few of those no Brick is on', async () => {
+    const key = await listedKey('sara', ['gpt-x'], () => broke);
+    await roomBotOn(key.providerId, 'gpt-x');
+    await prisma.aiKeyLend.updateMany({ where: { providerId: key.providerId }, data: { models: ['gpt-x', ...Array.from({ length: 200 }, (_, i) => `n${i}`)] } });
+    expect((await botModels(await key.read(), 'lmstudio')).length).toBeLessThanOrEqual(21);
+  });
 });

@@ -93,6 +93,8 @@ export async function answeringBeforeDown(
   suggested: string | undefined,
   facts: ModelFactsById = {},
   ask?: (model: string) => Promise<ChatResult>,
+  /** Already marked Not working: a busy or failing answer from it holds nothing up. */
+  marked: (model: string) => boolean = () => false,
 ): Promise<Answering> {
   const asked = new Map<string, Promise<ChatResult>>();
   let first: Answering | null = null;
@@ -108,5 +110,12 @@ export async function answeringBeforeDown(
     hint = undefined;
     round = inUse.filter((model) => !asked.has(model)).slice(0, ANSWER_TRIES);
   }
-  return unsure ?? first ?? { ok: false, message: 'No model answered.', reason: 'other' };
+  const verdict = unsure ?? first ?? { ok: false as const, message: 'No model answered.', reason: 'other' as const };
+  if (verdict.ok || verdict.momentary || verdict.reason === 'busy' || verdict.reason === 'unreachable') return verdict;
+  // Others refused, but a model that may well work answered with a server error: the refusals are not the last word
+  for (const [model, answer] of asked) {
+    const chat = await answer;
+    if (!chat.ok && (chat.reason === 'busy' || chat.reason === 'unreachable') && !marked(model)) return { ok: false, message: chat.message, reason: 'busy', momentary: true };
+  }
+  return verdict;
 }

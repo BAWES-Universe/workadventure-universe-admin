@@ -322,7 +322,7 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
   // ...and one Down for credit, a reply as long as its Bricks ask for: a provider holds that much credit back before it answers
   const full = key.downSince && key.downReason === 'credit' ? await replySizeOnKey(key) : NORMAL_REPLY_TOKENS;
   const ask = async (model: string, how: { withTool?: boolean; noList?: boolean }) => {
-    if (until !== undefined && Date.now() >= until) return { ok: false as const, reason: 'busy' as const, message: `${info.label} is busy right now. Try again in a moment.` };
+    if (until !== undefined && Date.now() >= until) return { ok: false as const, reason: 'busy' as const, message: `${info.label} didn’t answer. Try again in a moment.` };
     const input = { kind: info.kind, address, apiKey, model, ...how };
     const output = modelFactsOf({ settings: key.settings, model: key.model ?? null }, model).output ?? (models.ok ? models.facts?.[model]?.output : undefined);
     const wanted = Math.max(NORMAL_REPLY_TOKENS, Math.min(full, output ?? full));
@@ -332,7 +332,7 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
   };
   // Among the others, a model is asked the way a bot asks: with a tool
   const firstOf = (next: { candidates: string[]; suggested: string | undefined; facts: ModelFacts | Record<string, ModelFacts> | undefined }, inUse: string[]) =>
-    answeringBeforeDown({ kind: info.kind, address, apiKey, withTool: true, ...size }, next.candidates, inUse, next.suggested, next.facts as Record<string, ModelFacts> | undefined, (model) => ask(model, { withTool: true }));
+    answeringBeforeDown({ kind: info.kind, address, apiKey, withTool: true, ...size }, next.candidates, inUse, next.suggested, next.facts as Record<string, ModelFacts> | undefined, (model) => ask(model, { withTool: true }), (model) => isRefusedModel(key.settings, model));
   // A reply on a Working key was refused: the model it was sent on is asked itself first, as another model's answer says nothing about it
   const model = sent && !key.downSince ? cleanModelId(sent, info.kind) : null;
   if (model && model !== (key.model ? cleanModelId(key.model, info.kind) : null)) {
@@ -718,7 +718,13 @@ export async function recordReply(
     // A key low on credit can pass the short check while its real replies keep getting a 402
     else if ((await countRefusedReply(key, run)) >= REFUSED_IN_A_ROW_TO_DOWN) {
       // Unless the run is one model's: it has no credit when asked alone, and another of the key's models replies
-      if (sent && (!botId || (await mayRunOn(key, botId))) && (await isItThisModel(key, sent, { credit: true, run: 'refusedInARow' })) === 'alone') return;
+      const whose = sent && (!botId || (await mayRunOn(key, botId))) ? await isItThisModel(key, sent, { credit: true, run: 'refusedInARow' }) : 'key';
+      if (whose === 'alone') return;
+      // Another model could not say: the run starts again, so it is asked after as many more
+      if (whose === 'unsure') {
+        await prisma.botsAiProvider.updateMany({ where: { providerId, downSince: null, ...keyConfigWhere(key) }, data: { refusedInARow: 0 } });
+        return;
+      }
       await markDown(key, 'credit', new Date(), { refusedInARow: { gte: REFUSED_IN_A_ROW_TO_DOWN } });
       return;
     }
@@ -751,7 +757,7 @@ export async function recordReply(
     const decided = verdict.down === 'model' && botId ? await moveBotOffGoneModel(key, botId, assignment, sent) : false;
     if (decided === true) return;
     // The model that was missing now says no credit: that can be its own, when another of the key's models replies
-    if (decided === 'credit' && sent && (await isItThisModel(key, sent, { credit: true, trustReplies: true })) === 'alone') return;
+    if (decided === 'credit' && sent && ['alone', 'unsure'].includes(await isItThisModel(key, sent, { credit: true, trustReplies: true }))) return;
     // The model is gone and the key could not be moved off it (a provider with no model list): another model in use answering
     // shows the key works, so only that model is Not working
     if (!decided && verdict.down === 'model' && botId && (await otherModelAnswers(key, botId, sent))) return;
@@ -780,8 +786,8 @@ export async function recordReply(
   await markDown(key, 'errors');
 }
 
-/** Whose the failures are: that model's alone (it is marked), nobody's yet (it answers when asked), or the whole key's. */
-type ModelVerdict = 'alone' | 'answers' | 'key';
+/** Whose the failures are: that model's alone (it is marked), nobody's yet (it answers when asked, or another could not say), or the whole key's. */
+type ModelVerdict = 'alone' | 'answers' | 'unsure' | 'key';
 type ModelQuestion = {
   /** The replies themselves are proof enough: the model is not asked alone first. */
   trustReplies?: boolean;
@@ -803,10 +809,10 @@ function isItThisModel(key: KeyRow, sent: string, question: ModelQuestion): Prom
   return answer;
 }
 
-/** Whether another model in use answers on this key: then the failing one alone is marked Not working. */
+/** Whether another model in use answers on this key (the failing one alone is then marked Not working), or could not say just now. */
 async function otherModelAnswers(key: KeyRow, botId: string, sent: string | undefined): Promise<boolean> {
   const failing = sent ?? (await prisma.bot.findUnique({ where: { id: botId }, select: { aiModel: true } }))?.aiModel ?? key.model;
-  return !!failing && (await isItThisModel(key, failing, { trustReplies: true })) === 'alone';
+  return !!failing && (await isItThisModel(key, failing, { trustReplies: true })) !== 'key';
 }
 
 /**
@@ -837,8 +843,9 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
     if (own.ok || own.reason === 'request' || (credit && own.reason !== 'credit')) return 'answers';
   }
   const check = key.model ? cleanModelId(key.model, info.kind) : null;
-  const found = await answeringBeforeDown({ kind: info.kind, address, apiKey, withTool: true }, others, used, check && others.includes(check) ? check : info.suggestedModel, models.ok ? models.facts : {});
-  if (!found.ok) return 'key';
+  const found = await answeringBeforeDown({ kind: info.kind, address, apiKey, withTool: true }, others, used, check && others.includes(check) ? check : info.suggestedModel, models.ok ? models.facts : {}, undefined, (model) => isRefusedModel(key.settings, model));
+  // Busy or a server error says nothing about the key. A run of failed replies is different: a provider that stopped answering is Down
+  if (!found.ok) return run !== 'failedReplies' && (found.reason === 'busy' || found.reason === 'unreachable') ? 'unsure' : 'key';
   if (run) {
     const now = await prisma.botsAiProvider.findFirst({ where: { providerId: key.providerId }, select: { failedReplies: true, refusedInARow: true } });
     // A reply worked while this was asked: nothing is marked on older word

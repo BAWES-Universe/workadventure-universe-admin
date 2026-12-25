@@ -3,6 +3,9 @@ import { cleanModelId } from '@/lib/ai-key-models';
 import { checkKeyForBot, type KeyForBot } from '@/lib/ai-key-pay';
 import { canCallTools, lendModels, modelFactsOf, servedModel, wantedModel } from '@/lib/ai-key-model-list';
 
+/** Models only a lend names, with no bot on or picking them: fallbacks, so no more than this many are asked. */
+const LEND_NAMES_ASKED = 20;
+
 /**
  * Every model the live Bricks and room bots on this key may be answered with, the owner's and, on a lent key, anyone's the
  * lend lets in: what a key is asked about before it is judged. The models they reply on now come first, then the ones they
@@ -56,5 +59,6 @@ export async function botModels(key: { providerId: string; ownerId: string | nul
       for (const model of add.others) named.add(model);
     }
   }
-  return [...new Set([...now, ...picked, ...named])];
+  const spare = [...named].filter((model) => !now.has(model) && !picked.has(model)).slice(0, LEND_NAMES_ASKED);
+  return [...new Set([...now, ...picked, ...spare])];
 }
