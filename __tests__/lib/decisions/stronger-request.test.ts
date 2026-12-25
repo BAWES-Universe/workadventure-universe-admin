@@ -4,6 +4,8 @@ import type { DecisionInput } from '@/lib/decisions/types';
 
 const provider = jest.fn();
 const book = jest.fn<Promise<void>, [unknown]>(async () => {});
+const inMinute = jest.fn(async () => 0);
+jest.mock('@/lib/db', () => ({ prisma: { meterEvent: { count: () => inMinute() } } }));
 jest.mock('@/lib/universe-ai', () => ({ resolveUniverseAiProvider: () => provider() }));
 jest.mock('@/lib/meter', () => ({ recordMeterEvent: (event: unknown) => book(event) }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: () => 'made-up-key' }));
@@ -25,6 +27,7 @@ it('asks an OpenAI-style provider at its chat address, and reads an answer in a 
   expect(sent(request).url).toBe('https://api.deepseek.com/chat/completions');
   expect(sent(request).init.headers).toMatchObject({ Authorization: 'Bearer made-up-key' });
   expect(JSON.parse(String(sent(request).init.body)).messages[1]).toMatchObject({ role: 'user', content: expect.stringContaining('A word game.') });
+  expect(JSON.parse(String(sent(request).init.body))).toMatchObject({ max_tokens: 8000 });
   expect(book).toHaveBeenCalledWith(expect.objectContaining({ costMicros: null, basis: 'unknown', payerKind: 'universe', route: 'discover-check' }));
 });
 
@@ -40,6 +43,22 @@ it('is a failure, with no words from the company, when the company refuses or an
   provider.mockResolvedValue({ type: 'openai', apiKeyEncrypted: 'x', model: 'm' });
   expect(await askUniverseAi(input, null, answers({ error: 'secret words' }, 500))).toMatchObject({ status: 'failed', error: { code: 'provider_http_500' } });
   expect(await askUniverseAi(input, null, answers({ choices: [{ message: { content: 'I think it is fine' } }] }))).toMatchObject({ status: 'failed', error: { code: 'bad_schema' } });
+});
+
+it('names the reply limit as OpenAI wants it', async () => {
+  provider.mockResolvedValue({ type: 'openai', apiKeyEncrypted: 'x', model: 'gpt' });
+  const request = answers({ choices: [{ message: { content: verdict } }] });
+  await askUniverseAi(input, null, request);
+  expect(JSON.parse(String(sent(request).init.body))).toMatchObject({ max_completion_tokens: 8000 });
+});
+
+it('stops at the calls a minute, without sending or booking', async () => {
+  provider.mockResolvedValue({ type: 'openai', apiKeyEncrypted: 'x', model: 'm' });
+  inMinute.mockResolvedValueOnce(600);
+  const request = answers({});
+  expect(await askUniverseAi(input, null, request)).toMatchObject({ status: 'failed', error: { code: 'minute_limit' } });
+  expect(request).not.toHaveBeenCalled();
+  expect(book).not.toHaveBeenCalled();
 });
 
 it('is not asked when there is no Universe AI to ask', async () => {

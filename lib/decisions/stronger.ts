@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { recordMeterEvent } from '@/lib/meter';
+import { VOICE_CALLS_PER_MINUTE } from '@/lib/meter-values';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { AdapterError, CHECK_TIMEOUT_MS, failureResult, normalizeAnswer, normalizeUsage } from './adapters';
 import { checkAsk, checkBody } from './ask';
@@ -17,20 +19,27 @@ import type { CheckCalibration, DecisionAdapter, DecisionInput, NormalizedResult
 export type AskStronger = (input: DecisionInput, calibration: CheckCalibration | null) => Promise<NormalizedResult | null>;
 
 const MAX_REPLY_BYTES = 256 * 1024;
+/** Room for a model that thinks before it answers (DeepSeek does unless told not to: https://api-docs.deepseek.com/guides/thinking_mode/), and an end to a reply that runs away. */
+const MAX_OUTPUT_TOKENS = 8_000;
+/** A guard against a bug, like voice's (lib/voice-spend.ts): no more calls than this in one clock minute. */
+const CALLS_PER_MINUTE = VOICE_CALLS_PER_MINUTE;
 const NAME = 'Universe AI';
+const EVENT_PREFIX = 'decision-stronger:';
 
 type Provider = NonNullable<Awaited<ReturnType<typeof resolveUniverseAiProvider>>>;
 
 /** The chat address and headers, as the bot server builds them for the same provider (#703). Null: nothing to call. */
-function callOf(provider: Provider): { url: string; headers: Record<string, string>; anthropic: boolean } | null {
+function callOf(provider: Provider): { url: string; headers: Record<string, string>; anthropic: boolean; limitField: 'max_tokens' | 'max_completion_tokens' } | null {
   const key = provider.apiKeyEncrypted ? decryptApiKey(provider.apiKeyEncrypted) : '';
   const base = (provider.endpoint ?? '').replace(/\/+$/, '');
   if (provider.type === 'anthropic') {
-    return key ? { url: 'https://api.anthropic.com/v1/messages', headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, anthropic: true } : null;
+    return key ? { url: 'https://api.anthropic.com/v1/messages', headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, anthropic: true, limitField: 'max_tokens' } : null;
   }
-  if (provider.type === 'lmstudio') return base ? { url: base + '/v1/chat/completions', headers: {}, anthropic: false } : null;
+  if (provider.type === 'lmstudio') return base ? { url: base + '/v1/chat/completions', headers: {}, anthropic: false, limitField: 'max_tokens' } : null;
   if (provider.type === 'deepseek' && !base) return null;
-  return { url: (base || 'https://api.openai.com/v1') + '/chat/completions', headers: key ? { Authorization: 'Bearer ' + key } : {}, anthropic: false };
+  const url = (base || 'https://api.openai.com/v1') + '/chat/completions';
+  // OpenAI's newer models refuse `max_tokens` (lib/ai-key-kinds.ts)
+  return { url, headers: key ? { Authorization: 'Bearer ' + key } : {}, anthropic: false, limitField: url.startsWith('https://api.openai.com/') ? 'max_completion_tokens' : 'max_tokens' };
 }
 
 /** The reply's words, without the code fence some models put around JSON. */
@@ -48,14 +57,17 @@ export async function askUniverseAi(input: DecisionInput, calibration: CheckCali
     const call = provider?.model ? callOf(provider) : null;
     if (!provider?.model || !call) return null;
     route = { provider: NAME, model: provider.model };
+    const minute = new Date(Math.floor(started / 60_000) * 60_000);
+    const inMinute = await prisma.meterEvent.count({ where: { occurredAt: { gte: minute }, eventId: { startsWith: EVENT_PREFIX } } });
+    if (inMinute >= CALLS_PER_MINUTE) throw new AdapterError('minute_limit', true);
     const ask = checkAsk(input, false);
     const messages = [{ role: 'user', content: ask.state }];
     const body = call.anthropic
       ? { model: provider.model, max_tokens: ask.maxOutputTokens, system: ask.chatInstructions, messages }
-      : { model: provider.model, stream: false, messages: [{ role: 'system', content: ask.chatInstructions }, ...messages] };
+      : { model: provider.model, stream: false, [call.limitField]: MAX_OUTPUT_TOKENS, messages: [{ role: 'system', content: ask.chatInstructions }, ...messages] };
     // Booked before it is sent, with no price (an unknown price is never written as 0)
     await recordMeterEvent({
-      eventId: `decision-stronger:${randomUUID()}`,
+      eventId: EVENT_PREFIX + randomUUID(),
       kind: 'model_call', pool: 'chat', occurredAt: new Date(),
       personKey: 'unknown', personId: null, botId: null, brick: null,
       payerKind: 'universe', payerPersonId: null,

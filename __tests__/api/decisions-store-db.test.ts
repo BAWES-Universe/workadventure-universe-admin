@@ -289,7 +289,15 @@ run('Universe AI Decisions on the Prisma store', () => {
     await add('selftest', { passed: false });
     expect(await store.lastSelfTest('voice-check', revisionId)).toMatchObject({ passed: false, finished: true });
     await add('selftest', { passed: null });
+    expect(await store.lastSelfTest('voice-check', revisionId)).toMatchObject({ passed: false, finished: false, doubt: false });
+    for (let run = 0; run < 12; run += 1) await add('selftest', { passed: null });
     expect(await store.lastSelfTest('voice-check', revisionId)).toMatchObject({ passed: false, finished: false });
+    await add('selftest', { passed: true });
+    await add('selftest', { passed: null, doubt: true });
+    expect(await store.lastSelfTest('voice-check', revisionId)).toMatchObject({ passed: true, finished: false, doubt: true });
+    expect(await store.countStandInMisses('discover-check', `l:${tag}`)).toBe(0);
+    await store.addLog({ jobId: 'j', slot: 'discover-check', revisionId, mode: 'live', subjectRef: `l:${tag}`, verdict: 'wait', reasonCode: 'stand_in_undecided', provider: 'Universe AI', model: 'm', usage: null, latencyMs: 1, errorCode: null, usedFallback: false });
+    expect(await store.countStandInMisses('discover-check', `l:${tag}`)).toBe(1);
     await add('stood_in', { why: 'slow' });
     const listed = await store.listEvents('voice-check', 50);
     expect(listed.filter((event) => event.revisionId === revisionId)).toEqual([]);

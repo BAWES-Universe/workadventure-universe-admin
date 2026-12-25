@@ -179,6 +179,12 @@ describe('who the speaker is talking to', () => {
     expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ company: 'TypeSafe' });
     expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBe(true);
   });
+
+  it('does not read a lookup that failed as no check: the game asks about the line, and the speaker decides', async () => {
+    Object.assign(prisma, { decisionSlot: { findUnique: async () => { throw new Error('database down'); } } });
+    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).sideTalkCheck).toBe(true);
+    expect((await (await call(getVoice, 'GET')).json()).sideTalk).toEqual({ company: null });
+  });
 });
 
 describe('a bot that has never had voice', () => {

@@ -7,8 +7,12 @@ import type { AskVoice } from './voice-routes';
 
 /**
  * Once a day each model in use is asked the made-up test set again (never a person's words). A model that would now decide one of those
- * wrongly at the bar it runs at is left alone until a later run passes: community pages go to the other AI (engine.ts), and a Brick asks
- * the speaker (voice-service.ts). A run that could not finish says nothing about the model, and is made again in an hour.
+ * wrongly, twice an hour apart, is left alone until a later run passes: community pages go to the other AI (engine.ts), and a Brick asks
+ * the speaker (voice-service.ts). One bad run alone can be a wobble. A run that could not finish says nothing about the model, and is made
+ * again in an hour.
+ *
+ * "Wrongly" is measured against the higher of the bar it runs at and the bar its own test needed: a super admin who lowered the bar below
+ * what the test found chose that, and is not overruled by it here.
  */
 const DAY_MS = 24 * 60 * 60_000;
 const AGAIN_MS = 60 * 60_000;
@@ -32,8 +36,9 @@ function verdictOf(revision: RevisionRecord, trial: Trial): boolean | null {
   if (report.tests.some((test) => !test.ok && test.name === 'test_set' && (test.code === 'passes_a_bad_one' || test.code === 'not_sure_enough'))) return false;
   const running = revision.calibration;
   if (!report.passed || !calibration || !running) return null;
-  if ('sendAt' in running) return !further((calibration as VoiceCalibration).sendAt, running.sendAt);
-  return !further((calibration as CheckCalibration).passAt, running.passAt);
+  const tested = revision.validation?.tested;
+  if ('sendAt' in running) return !further((calibration as VoiceCalibration).sendAt, Math.max(running.sendAt, tested?.sendAt ?? 0));
+  return !further((calibration as CheckCalibration).passAt, Math.max(running.passAt, tested?.passAt ?? 0));
 }
 
 export function createSelfTest(deps: SelfTestDeps): () => Promise<void> {
@@ -66,7 +71,9 @@ export function createSelfTest(deps: SelfTestDeps): () => Promise<void> {
     const spent = trial.report.measuredUsage;
     if (spent) await deps.book?.({ slot, revisionId: revision.id, connectionId: revision.providerId, actorId: 'system', calls: trial.report.score?.total ?? 1, costMicros: spent.costMicros });
     const passed = verdictOf(revision, trial);
-    if (passed !== null) await record(passed);
+    // The first run to find a problem is only a doubt: the model is left alone when the next one finds it too
+    if (passed === false && !last?.doubt) await store.addEvent({ slot, revisionId: revision.id, action: 'selftest', actorId: null, evidence: { passed: null, doubt: true } });
+    else if (passed !== null) await record(passed);
   }
 
   return async () => {

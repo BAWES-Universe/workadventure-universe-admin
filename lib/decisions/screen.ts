@@ -5,7 +5,7 @@ import { VOICE_CALLS_PER_MINUTE } from '@/lib/meter-values';
 import { TERMS_CHECKED } from './companies';
 import { listConnections, targetOf, type ConnectionView } from './connections';
 import type { SlotView } from './config';
-import type { StandInWhy } from './engine';
+import { STAND_IN_MISS, type StandInWhy } from './engine';
 import { decisionConfig } from './index';
 import type { JobId } from './jobs';
 import { ceilingOf } from './setup';
@@ -23,6 +23,8 @@ export interface DecisionScreen {
   unsureToday: Partial<Record<DecisionSlotId, number>>;
   /** What Universe did by itself about a check that got slow or wrong, in the last two days: at most one of each. */
   fixed: FixedNote[];
+  /** The company behind Universe AI, which gets a community page too when the model is unsure or down. Null: there is none. */
+  standIn: string | null;
   /** Voice checks in a minute: the typed number, or the standard one. */
   voicePerMinute: { value: number; typed: boolean };
   termsChecked: string;
@@ -111,10 +113,10 @@ async function voiceNote(since: Date): Promise<Note | null> {
   return wrong && (!note || wrong.from > note.from) ? wrong : note;
 }
 
-async function fixedNotes(now: Date): Promise<FixedNote[]> {
+async function fixedNotes(now: Date, standIn: string | null): Promise<FixedNote[]> {
   const since = new Date(now.getTime() - NOTE_MS);
   const [community, voice] = await Promise.all([communityNote(since), voiceNote(since)]);
-  const moved = !!community && !!(await resolveUniverseAiProvider().catch(() => null));
+  const moved = !!community && standIn !== null;
   const out = (job: JobId, note: Note | null, other: boolean): FixedNote[] =>
     note ? [{ job, why: note.why, from: note.from.toISOString(), back: note.back?.toISOString() ?? null, moved: other }] : [];
   return [...out('community', community, moved), ...out('voice', voice, false)];
@@ -132,16 +134,17 @@ async function testCeilings(connections: ConnectionView[]): Promise<DecisionScre
 
 export async function decisionScreen(now: Date = new Date()): Promise<DecisionScreen> {
   const midnight = new Date(Math.floor(now.getTime() / 86_400_000) * 86_400_000);
+  const standIn = (await resolveUniverseAiProvider().catch(() => null))?.name ?? null;
   const [slots, connections, meter, voiceToday, discoverToday, pictureToday, voiceUnsure, discoverUnsure, fixed] = await Promise.all([
     decisionConfig.views(),
     listConnections(),
     getMeterSettings(),
     prisma.voiceDecisionLog.count({ where: { createdAt: { gte: midnight } } }),
-    prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', createdAt: { gte: midnight } } }),
+    prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', reasonCode: { not: STAND_IN_MISS }, createdAt: { gte: midnight } } }),
     prisma.decisionLog.count({ where: { slot: 'picture-check', mode: 'live', createdAt: { gte: midnight } } }),
     prisma.voiceDecisionLog.count({ where: { reason: 'uncertain', createdAt: { gte: midnight } } }),
     prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', usedFallback: true, createdAt: { gte: midnight } } }),
-    fixedNotes(now),
+    fixedNotes(now, standIn),
   ]);
   return {
     slots,
@@ -150,6 +153,7 @@ export async function decisionScreen(now: Date = new Date()): Promise<DecisionSc
     today: { 'voice-check': voiceToday, 'discover-check': discoverToday, 'picture-check': pictureToday },
     unsureToday: { 'voice-check': voiceUnsure, 'discover-check': discoverUnsure },
     fixed,
+    standIn,
     voicePerMinute: { value: meter.voiceCallsPerMinute ?? VOICE_CALLS_PER_MINUTE, typed: meter.voiceCallsPerMinute !== null },
     termsChecked: TERMS_CHECKED,
   };

@@ -12,7 +12,7 @@ jest.mock('@/lib/db', () => ({
   },
 }));
 jest.mock('@/lib/meter', () => ({ getMeterSettings: async () => ({ voiceCallsPerMinute: null }) }));
-jest.mock('@/lib/universe-ai', () => ({ resolveUniverseAiProvider: async () => ({ model: 'm' }) }));
+jest.mock('@/lib/universe-ai', () => ({ resolveUniverseAiProvider: async () => ({ model: 'm', name: 'DeepSeek' }) }));
 jest.mock('@/lib/decisions/connections', () => ({ listConnections: async () => [], targetOf: async () => null }));
 jest.mock('@/lib/decisions/index', () => ({ decisionConfig: { views: async () => [] } }));
 jest.mock('@/lib/decisions/setup', () => ({ ceilingOf: () => null }));

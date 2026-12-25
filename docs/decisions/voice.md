@@ -20,7 +20,7 @@ content logging, second route or cross-route retries.
 
 There is no per-Brick setting: while a model is in use, a line spoken to any Brick in a group is checked for being
 meant for it. The bot server reads that as `sideTalkCheck` from `GET /api/bots/:id/voice/active` and only then calls `POST /api/voice/addressed`.
-Without a model it reads false and voice works as it did before. `GET /api/bots/:id/voice` names the company the words go to.
+A lookup that fails reads true, so a line is asked about and never posted unchecked for that reason. Without a model it reads false and voice works as it did before. `GET /api/bots/:id/voice` names the company the words go to.
 
 ## Calibration and timing
 

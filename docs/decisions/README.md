@@ -24,12 +24,17 @@ Nothing on the page needs doing once a model is in use.
 - **Slow or down.** A community page the model cannot answer goes to Universe AI at once. Only a clear answer decides there; anything else
   leaves the page waiting and tried again. The model is asked first again for the next page.
 - **Wrong.** Once a day each model in use is asked the made-up test set again (`lib/decisions/health.ts`), which costs a test's worth. One that
-  would now pass a bad item at the bar it runs at is left alone until a later run passes: pages go to Universe AI or wait, and a Brick asks the
-  speaker. A run that could not finish says nothing and is made again in an hour.
+  would now get a bad item through, on two runs an hour apart, is left alone until a later run passes: pages go to Universe AI or wait, and a
+  Brick asks the speaker. It is measured against the higher of the bar it runs at and the bar its own test needed. A run that could not finish
+  says nothing and is made again in an hour.
+- **What the stand-in may cost.** Universe AI is asked for live pages only, never for a model that is only being watched. A call in the model's
+  place that does not decide is counted on the page: after the first and the retries (below) it is not asked about that page again, and the page
+  waits for its own model. No more than 600 calls in a clock minute, as for voice, and each reply is bounded at 8,000 tokens.
 - **Told afterwards.** The page says what was fixed in the last 48 hours. No one is asked anything.
 
 Voice never goes to Universe AI: what people say in a room goes only to the decision model, and when that is unsure or down the speaker is asked.
-Universe AI has not been tried on the made-up set for pages, and what it charges is not told to Orbit (booked with no price).
+Universe AI has not been tried on the made-up set for pages, and what it charges is not told to Orbit (booked with no price). The check's page in
+Orbit ("What it may see") names the company behind it.
 
 ## The contract with the listing side (SubjectGate)
 

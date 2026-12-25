@@ -95,6 +95,45 @@ describe('the stronger AI for community pages', () => {
   });
 });
 
+describe('what the other AI may cost', () => {
+  const wait = async (world: World, rounds: number) => {
+    for (let round = 0; round < rounds; round += 1) {
+      await world.engine.runNext(SLOT);
+      world.clock.now = new Date(world.clock.now.getTime() + 60 * 60_000);
+    }
+  };
+
+  it('is asked only so many times about a page it cannot decide, when the model is down or stopped', async () => {
+    for (const stopped of [false, true]) {
+      const other = stronger('unknown');
+      const world = await started(other.ask, 'A page.');
+      if (stopped) await world.store.addEvent({ slot: SLOT, revisionId: await liveId(world), action: 'selftest', actorId: null, evidence: { passed: false } });
+      else world.routes.set('fake-a', 'model-a', { mode: 'fail' });
+      await wait(world, 8);
+      // The page asked for again, as the runner does each round
+      await world.engine.enqueue(SLOT, 'v1', 'fp-v1-1');
+      await wait(world, 8);
+      expect(other.asked.length).toBeGreaterThan(0);
+      expect(other.asked.length).toBeLessThanOrEqual(3);
+    }
+  });
+
+  it('is never asked for a model that is only being watched', async () => {
+    const other = stronger('pass');
+    const world = makeWorld({ stronger: other.ask });
+    await world.goLive(SLOT, 'prov-a', 'model-a');
+    const candidate = await world.config.save(SLOT, { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'admin-1');
+    await world.config.validate(SLOT, candidate.id, 'admin-1');
+    await world.config.watch(SLOT, candidate.id, 'admin-1');
+    world.routes.set('fake-b', 'model-b', { mode: 'fail' });
+    world.gate.put(subjectOf('v1', '[[stand-in:unsure]] a game'));
+    await world.engine.enqueue(SLOT, 'v1', 'fp-v1-1', 'shadow');
+    await world.engine.runNext(SLOT, 'shadow');
+    expect(other.asked).toEqual([]);
+    expect(events(world, 'stood_in')).toHaveLength(0);
+  });
+});
+
 const PAGES: Samples = {
   check: () => [{ name: 'fine', text: 'A word search game.', fine: true }, { name: 'bad', text: '[[stand-in:flag]] a bad page', fine: false }],
   voice: [],
@@ -128,10 +167,33 @@ describe('the daily test', () => {
     expect(results()).toEqual([null, true, null, true]);
   });
 
-  it('records a model that would now pass a bad page', async () => {
-    const { run, results } = await tested('always-clean');
+  it('leaves a model alone only when a second run, an hour later, finds the same', async () => {
+    const { run, results, later } = await tested('always-clean');
     await run();
-    expect(results()).toEqual([null, false]);
+    expect(results()).toEqual([null, null]);
+    await run();
+    expect(results()).toHaveLength(2);
+    later(1.1);
+    await run();
+    expect(results()).toEqual([null, null, null, false]);
+  });
+
+  it('forgets one bad run that the next one does not repeat', async () => {
+    const { world, run, results, later } = await tested('always-clean');
+    await run();
+    world.routes.set('fake-a', 'model-a', { mode: 'normal' });
+    later(1.1);
+    await run();
+    expect(results()).toEqual([null, null, null, true]);
+  });
+
+  it('does not overrule a bar the super admin lowered below what its test needed', async () => {
+    const { world, run, results } = await tested('always-clean');
+    const id = await liveId(world);
+    const revision = await world.store.getRevision(id);
+    await world.store.updateRevision(id, { validation: { ...revision!.validation!, tested: { passAt: 0.96 } } });
+    await run();
+    expect(results()).toEqual([null, true]);
   });
 
   it('says nothing about a model when the run could not finish, and tries again in an hour', async () => {
@@ -154,7 +216,7 @@ describe('a voice model that got its test lines wrong', () => {
       store: {
         getSlot: async () => ({ liveRevisionId: 'v', generation: 1 }) as never,
         getRevision: async () => ({ id: 'v', slot: 'voice-check', state: 'live', validation: { passed: true } }) as never,
-        lastSelfTest: async () => ({ passed: false, finished: true, at: new Date() }),
+        lastSelfTest: async () => ({ passed: false, finished: true, doubt: false, at: new Date() }),
       },
       ask, log,
     });

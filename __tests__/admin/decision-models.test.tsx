@@ -192,6 +192,13 @@ describe('a job’s page', () => {
     await waitFor(() => expect(posted()).toEqual([['/api/admin/decisions', 'POST', { action: 'use', revisions: [{ slot: 'voice-check', revisionId: 'next' }] }]]));
   });
 
+  it('names the company behind Universe AI, which gets a page too when the model is unsure', async () => {
+    params.job = 'community';
+    answer(data({ standIn: 'DeepSeek', slots: slots({ 'discover-check': { live: revision({ id: 'live' }) } }) }));
+    render(<DecisionJobPage />);
+    expect(await screen.findByText('When the model is unsure or down, the same also goes to DeepSeek, behind your Universe AI.')).toBeTruthy();
+  });
+
   it('asks a second time before a community pages model may see real pages', async () => {
     params.job = 'community';
     answer(data({ slots: slots({ 'discover-check': { candidate: revision({ id: 'next' }) } }) }));

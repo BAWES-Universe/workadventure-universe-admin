@@ -33,6 +33,9 @@ export const MAX_TEXT_CHARS = 100_000;
 export const MAX_MEDIA_ITEMS = 10;
 export const MAX_REF_CHARS = 120;
 
+/** The log's word for a call to the other AI, in the model's place, that did not decide. */
+export const STAND_IN_MISS = 'stand_in_undecided';
+
 /** Why the stronger AI decided in the model's place. */
 export type StandInWhy = 'slow' | 'down' | 'wrong';
 
@@ -269,6 +272,19 @@ export function createEngine(deps: EngineDeps) {
     }
   }
 
+  /**
+   * The other AI is paid for too. Once it was asked this many times about a subject without deciding (the first time and the retries), it is
+   * not asked about that subject again: the page waits for its own model. A count that cannot be read stops it too.
+   */
+  async function mayStandIn(job: Pick<JobRecord, 'slot' | 'subjectRef'>): Promise<boolean> {
+    try {
+      const { paidRejectRetries } = await store.getSpend(job.slot);
+      return (await store.countStandInMisses(job.slot, job.subjectRef)) <= (paidRejectRetries ?? PAID_RETRIES);
+    } catch {
+      return false;
+    }
+  }
+
   /** A rejected answer was paid for. Another is asked for only while fewer were paid for and rejected than the number of retries (typed, or the standard one). */
   async function mayAskAgain(job: Pick<JobRecord, 'slot' | 'subjectRef'>): Promise<boolean> {
     try {
@@ -429,15 +445,21 @@ export function createEngine(deps: EngineDeps) {
       const before = await stillAllowed(null);
       if ('kind' in before) return before;
       // A community page with no second model of its own has Universe AI: for an answer the model is unsure of, and in its place
-      // when the model cannot answer, or got its made-up test pages wrong
-      const stronger = job.slot === 'discover-check' && !second ? deps.stronger : undefined;
+      // when the model cannot answer, or got its made-up test pages wrong. A model only being watched never has it: its answers change
+      // nothing, and the page was not sent to Universe AI for that
+      const stronger = job.slot === 'discover-check' && job.mode === 'live' && !second ? deps.stronger : undefined;
       const askStronger = () => stronger!(input, (revision.calibration && 'passAt' in revision.calibration ? revision.calibration : null) as CheckCalibration | null);
-      const wrong = !!stronger && job.mode === 'live' && (await store.lastSelfTest(job.slot, revision.id))?.passed === false;
+      const wrong = !!stronger && (await store.lastSelfTest(job.slot, revision.id))?.passed === false;
       let stoodIn = false;
       const standIn = async (why: StandInWhy): Promise<boolean> => {
+        if (!(await mayStandIn(job))) return false;
         const answer = await askStronger();
-        // Only a clear answer decides in the model's place: anything else leaves the check to be tried again
-        if (!answer || (answer.status !== 'answered' && answer.status !== 'rejected')) return false;
+        if (!answer) return false;
+        // Only a clear answer decides in the model's place: anything else leaves the check to be tried again, and is counted
+        if (answer.status !== 'answered' && answer.status !== 'rejected') {
+          if (answer.error?.code !== 'minute_limit') await record(job, revision.id, { verdict: 'wait', reasonCode: STAND_IN_MISS, result: answer });
+          return false;
+        }
         primary = answer;
         stoodIn = true;
         await store.addEvent({ slot: job.slot, revisionId: revision.id, action: 'stood_in', actorId: null, evidence: { why } });

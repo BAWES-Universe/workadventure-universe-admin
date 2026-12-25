@@ -127,11 +127,14 @@ export interface DecisionStore {
   /** Jobs of a slot still pinned to a revision that just stopped being the one they should run on. */
   listPinned(slot: DecisionSlotId, revisionId: string, statuses: JobStatus[]): Promise<JobRecord[]>;
   addLog(entry: DecisionLogEntry): Promise<void>;
+  /** How many times the other AI was asked about this subject, in its model's place, and did not decide. */
+  countStandInMisses(slot: DecisionSlotId, subjectRef: string): Promise<number>;
   /**
    * The daily test of a setting on the made-up set (null: never run). `passed` is what the last finished run said (null: none finished),
-   * `finished` is whether the latest one did, and `at` is when the latest one was tried.
+   * `finished` is whether the latest one did, `at` is when the latest one was tried, and `doubt` is true when a run since the last finished
+   * one found a problem that a second run has not confirmed yet.
    */
-  lastSelfTest(slot: DecisionSlotId, revisionId: string): Promise<{ passed: boolean | null; finished: boolean; at: Date } | null>;
+  lastSelfTest(slot: DecisionSlotId, revisionId: string): Promise<{ passed: boolean | null; finished: boolean; doubt: boolean; at: Date } | null>;
 
   /** What a slot has spent, and how often a rejected paid answer is asked for again (null: nothing typed, the standard number). */
   getSpend(slot: DecisionSlotId): Promise<SpendRecord>;

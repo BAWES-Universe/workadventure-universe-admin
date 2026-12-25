@@ -221,6 +221,7 @@ export async function validateWithFallback(
     } else if (report.passed) {
       report.tests.push({ name: 'test_set', ok: true, code: 'ok' });
       calibration = { reportId: 'test-' + report.at, passAt, ...(secondPassAt !== null && { secondPassAt }) };
+      report.tested = { passAt };
     }
   }
   // Never show an unproven provider declaration or partial image coverage as verified.
@@ -286,6 +287,7 @@ export async function validateVoiceRoute(
   report.score = scoreOf({ ...result, right: answered.filter(({ addressed, score }) => (addressed ? score >= sure : score <= hundredths(1 - sure))).length });
   if (spending.measured) report.measuredUsage = spending.measured;
   report.tests.push({ name: 'test_set', ok: true, code: 'ok' });
+  report.tested = { sendAt: sure };
   const deadlineMs = Math.min(VOICE_DEADLINE.max, Math.max(VOICE_DEADLINE.min, longest * 2));
   return { report, capabilities: { text: true }, calibration: { reportId: 'test-' + report.at, clearAt: hundredths(1 - sure), sendAt: sure, deadlineMs } };
 }

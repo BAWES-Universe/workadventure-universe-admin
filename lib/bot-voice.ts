@@ -277,10 +277,10 @@ const revisionView = (row: { number: number; profile: Prisma.JsonValue; note: st
 });
 
 /**
- * The name of the company whose model checks who a spoken line is for, or null when no voice check is in use. A lookup that fails is read
- * as no check: the Brick's voice keeps working.
+ * The name of the company whose model checks who a spoken line is for, null when no voice check is in use, or undefined when that could not
+ * be read. Not knowing is not "no check": the game then asks Orbit about the line, and a check that cannot be made asks the speaker.
  */
-async function voiceCheckCompany(): Promise<string | null> {
+async function voiceCheckCompany(): Promise<string | null | undefined> {
   try {
     const slot = await prisma.decisionSlot.findUnique({ where: { slot: 'voice-check' }, select: { liveRevisionId: true } });
     if (!slot?.liveRevisionId) return null;
@@ -291,7 +291,7 @@ async function voiceCheckCompany(): Promise<string | null> {
     return companyOf(connection.company)?.name || new URL(connection.url).host;
   } catch {
     console.warn('[BotVoice] voice_check_lookup_failed');
-    return null;
+    return undefined;
   }
 }
 
@@ -331,7 +331,7 @@ export async function readBotVoice(botId: string) {
     enabled: bot.voiceEnabled,
     // Who a group's spoken lines go to, to be checked for being meant for this Brick (null: no check is in use). It is not a setting:
     // while a check is in use, every Brick in a group is checked
-    sideTalk: { company: await voiceCheckCompany() },
+    sideTalk: { company: (await voiceCheckCompany()) ?? null },
     universeAllows: room ? room.world.universe.allowVoiceBots : true,
     ...(await payersOf(parsed?.success ? parsed.data : null)),
     serverProviderIds: await serverProvidersIn(parsed?.success ? parsed.data : null),

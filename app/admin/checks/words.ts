@@ -155,6 +155,7 @@ const en = {
     other: 'The test stopped.',
   } as Record<string, string>,
   sees: 'What it may see',
+  alsoSent: (company: string) => `When the model is unsure or down, the same also goes to ${company}, behind your Universe AI.`,
   sent: (company: string) => `Sent to ${company}`,
   sentGeneric: 'Sent to the company',
   voiceSent: [
@@ -317,6 +318,7 @@ const ar: Words = {
     other: 'توقف الاختبار.',
   },
   sees: 'ما يمكنه رؤيته',
+  alsoSent: (company) => `عندما يكون النموذج غير متأكد أو متوقفًا، يُرسَل الشيء نفسه أيضًا إلى ${company} الذي يقوم عليه Universe AI.`,
   sent: (company) => `ما يُرسَل إلى ${company}`,
   sentGeneric: 'ما يُرسَل إلى الشركة',
   voiceSent: [

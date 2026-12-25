@@ -168,6 +168,8 @@ export interface ValidationReport {
   at: string;
   /** One line per test: name, ok, a short code. No content. */
   tests: Array<{ name: string; ok: boolean; code: string }>;
+  /** The bar this test found the model needs. A later "How sure it must be" leaves it as it was (health.ts). */
+  tested?: { passAt?: number; sendAt?: number };
 }
 
 export interface SlotRecord {
