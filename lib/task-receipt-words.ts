@@ -26,6 +26,7 @@ export const STOPPED_WORDS = {
   allowance: 'Stopped: your computer time ran out',
   person: 'Stopped by you',
   pool: 'Stopped: our computers were busy',
+  updated: 'Stopped by our update',
 } as const;
 export const STOPPED_AT_RULE = STOPPED_WORDS.rule;
 
@@ -80,7 +81,7 @@ export function dollars(micros: number): string {
 
 /** The headline of a receipt for how it came to end: "Stopped at your spending rule", "$0.03 refund pending", and the plain words for the rest. */
 export function outcomeTextOf(outcome: ActivityOutcome, facts: { stoppedBy?: string | null; refundPendingMicros?: number; givenBack?: boolean } = {}): string {
-  if (outcome === 'stopped' && facts.stoppedBy === 'pool') return facts.givenBack ? `${STOPPED_WORDS.pool}, and its time was given back` : STOPPED_WORDS.pool;
+  if (outcome === 'stopped' && (facts.stoppedBy === 'pool' || facts.stoppedBy === 'updated')) return facts.givenBack ? `${STOPPED_WORDS[facts.stoppedBy]}, and its time was given back` : STOPPED_WORDS[facts.stoppedBy];
   if (outcome === 'stopped' && (facts.stoppedBy === 'rule' || facts.stoppedBy === 'allowance' || facts.stoppedBy === 'person')) return STOPPED_WORDS[facts.stoppedBy];
   if (outcome === 'refund_pending' && facts.refundPendingMicros !== undefined && facts.refundPendingMicros > 0) return `${dollars(facts.refundPendingMicros)} refund pending`;
   return OUTCOME_WORDS[outcome];

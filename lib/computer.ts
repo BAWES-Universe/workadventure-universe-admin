@@ -5475,6 +5475,24 @@ function readCursor(cursor: string | null | undefined): { startedAt: Date; id: s
 }
 
 /**
+ * Jobs an agent turn was working (or had in line) when the Brick began to do its work itself (lib/computer-hands). The bot server that
+ * works that way runs no agent, so each is stopped, its files stay on the computer, and the person is told where it stands (`moved`).
+ * One whose person holds the screen is left until they hand it back, and one whose ending is already on record is finished as that.
+ * Asked with every sweep of such a server, so one an older server started meanwhile is moved too. Those in line go first, so ending
+ * a job never starts another of these.
+ */
+export async function moveOldJobs(now: Date = new Date(), batch: number = SWEEP_BATCH): Promise<number> {
+  const old = await prisma.computerJob.findMany({ where: { hands: false, status: { in: ['queued', 'running', 'waiting'] }, control: 'brick', finishIntent: { is: null } }, select: { id: true }, orderBy: [{ status: 'asc' }, { createdAt: 'asc' }], take: batch });
+  let moved = 0;
+  for (const { id } of old) {
+    const report: EndReport = {};
+    await endJob(id, 'stopped', 'updated', now, false, undefined, true, null, false, { brick: true }, report);
+    if (report.ended) moved += 1;
+  }
+  return moved;
+}
+
+/**
  * Jobs running under Brick's hands now (not waiting for their person, not in the person's hands), oldest first and then by id, a page at a
  * time: the runner asks for each page after the one it has, so no running job stays out of its sight however many there are. A cursor
  * that is not understood starts from the beginning.

@@ -21,8 +21,8 @@ import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests, type ExecResult } from '@/lib/computer-provider';
 import { isFenceCheckCommand } from '@/lib/computer-fence-script';
-import { beatJob, claimJob, computerView, finishJob, giveComputer, requestHandoverAs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
-import { HANDS_TELL_GRACE_MS, keepReportTold, reportsToTell } from '@/lib/computer-report';
+import { beatJob, claimJob, computerView, finishJob, giveComputer, moveOldJobs, requestHandoverAs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
+import { HANDS_TELL_GRACE_MS, keepReportTold, OPT_IN_KINDS, reportsToTell } from '@/lib/computer-report';
 import { pauseJob, resumeJob } from '@/lib/computer-job-controls';
 import { authorizeHandsCall, releaseModelCall, settleModelCall } from '@/lib/computer-calls';
 import { tellingsToTell } from '@/lib/computer-tellings';
@@ -32,6 +32,8 @@ import { handStep, type HandAction, type HandStep } from '@/lib/computer-hands';
 import { readRecord, writeRecord } from '@/lib/computer-hands-record';
 import { gateCommand, runCommand } from '@/lib/computer-hands-script';
 import { POST as stepRoute } from '@/app/api/computer/jobs/[jobId]/step/route';
+import { POST as sweepRoute } from '@/app/api/computer/sweep/route';
+import { POST as reportsRoute } from '@/app/api/computer/jobs/reports/route';
 import { machineDoesSignIns } from '../helpers/working-signins';
 
 const run = process.env.ROLES_DB_TEST === 'yes' && process.platform === 'linux' ? describe : describe.skip;
@@ -758,5 +760,79 @@ run('the record of a job the Brick does itself', () => {
     await writeRecord(at.jobId, at.epoch, [entry(1, 'message', { id: 'm1', text: 'keep' })]);
     await pauseJob(at.sara.brickId, at.sara.id, at.jobId, minutes(1));
     expect(await prisma.computerHandRecord.count({ where: { jobId: at.jobId } })).toBe(1);
+  });
+});
+
+run('moving a job from an agent to the Brick that does its own work', () => {
+  jest.setTimeout(60_000);
+
+  beforeAll(() => {
+    process.env.COMPUTER_PROVIDER = 'fake';
+    process.env.BOT_SERVICE_TOKEN = process.env.BOT_SERVICE_TOKEN || 'service-secret-for-tickets';
+  });
+  beforeEach(async () => {
+    await wipe();
+    fake = new FakeComputerProvider();
+    machineDoesSignIns(fake);
+    const usual = fake.execAnswer;
+    fake.execAnswer = async (command) => (isFenceCheckCommand(command) ? { stdout: 'remaining=0\n' } : usual(command));
+    setComputerProviderForTests(fake);
+    await saveMeterSettings({ memberAllowanceMicros: 1_000_000, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+  });
+  afterAll(async () => {
+    await wipe();
+    setComputerProviderForTests(null);
+    process.env.COMPUTER_PROVIDER = env;
+  });
+
+  const ask = (accepts: string[]) => reportsToTell(50, new Date(Date.now() + 2 * 60 * 60_000), { accepts });
+
+  it('stops what an agent was working or had in line, leaves the Brick’s own, and tells only a reader that knows the word', async () => {
+    const old = await working('omar', false);
+    const inLine = await startJob({ botId: old.sara.brickId, personId: old.sara.id, title: 'In line' }, NOW);
+    if (!inLine.ok) throw new Error('the second job was not made');
+    expect(inLine.job.status).toBe('queued');
+    const mine = await working('nora', true);
+
+    const response = await sweepRoute(new NextRequest('http://orbit.test/api/computer/sweep', { method: 'POST', headers: { 'x-computer-hands': '1' } }));
+    expect(response.status).toBe(200);
+
+    const rows = await prisma.computerJob.findMany({ where: { id: { in: [old.jobId, inLine.job.id, mine.jobId] } }, select: { id: true, status: true, endedBy: true, startedAt: true } });
+    const of = (id: string) => rows.find((row) => row.id === id);
+    expect(of(old.jobId)).toMatchObject({ status: 'stopped', endedBy: 'updated' });
+    // Never put on the machine on the way: it was ended where it stood
+    expect(of(inLine.job.id)).toMatchObject({ status: 'stopped', endedBy: 'updated', startedAt: null });
+    expect(of(mine.jobId)).toMatchObject({ status: 'running', endedBy: null });
+
+    const theirs = [old.jobId, inLine.job.id];
+    expect((await ask([])).filter((report) => theirs.includes(report.jobId))).toEqual([]);
+    const told = (await ask(['moved'])).filter((report) => theirs.includes(report.jobId));
+    expect(told.map((report) => [report.jobId, report.kind]).sort()).toEqual(theirs.map((id) => [id, 'moved']).sort());
+
+    const confirmed = await reportsRoute(new NextRequest('http://orbit.test/api/computer/jobs/reports', { method: 'POST', body: JSON.stringify({ jobId: old.jobId, kind: 'moved' }) }));
+    expect(confirmed.status).toBe(200);
+    expect((await ask(['moved'])).map((report) => report.jobId)).not.toContain(old.jobId);
+  });
+
+  it('moves nothing for a server that does not say it works the jobs itself', async () => {
+    const old = await working('omar', false);
+    await sweepRoute(new NextRequest('http://orbit.test/api/computer/sweep', { method: 'POST' }));
+    expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: old.jobId } })).toMatchObject({ status: 'running' });
+  });
+
+  it('leaves a job alone while its person has the screen', async () => {
+    const old = await working('omar', false);
+    await takeOver(old.sara.brickId, old.sara.id);
+    expect(await moveOldJobs()).toBe(0);
+    expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: old.jobId } })).not.toMatchObject({ status: 'stopped' });
+  });
+
+  it('takes the confirmation of every kind it offers', async () => {
+    const at = await working('omar', true);
+    for (const kind of OPT_IN_KINDS) {
+      if (kind === 'screen_yours' || kind === 'late') continue;
+      const answered = await reportsRoute(new NextRequest('http://orbit.test/api/computer/jobs/reports', { method: 'POST', body: JSON.stringify({ jobId: at.jobId, kind, seq: 1 }) }));
+      expect([kind, answered.status === 400]).toEqual([kind, false]);
+    }
   });
 });

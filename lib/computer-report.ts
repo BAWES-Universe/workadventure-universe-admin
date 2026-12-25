@@ -26,15 +26,16 @@ import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, ma
  * no effect of that kind is on record.
  */
 
-export type ReportKind = 'done' | 'failed' | 'needs' | 'unanswered' | 'month' | 'rule' | 'late' | TellingKind;
+export type ReportKind = 'done' | 'failed' | 'needs' | 'unanswered' | 'month' | 'rule' | 'late' | 'moved' | TellingKind;
 
 /**
  * Kinds a reader must say it understands before it is sent one (a reader that does not, an older game, is never sent them). `paused`, `carried_on` and `can_carry_on` are about a job the person's month or a limit
  * paused (lib/computer-tellings): each said once, under its own number (`seq`), confirmed by that number.
  */
-export type OptInKind = 'late' | 'screen_yours' | TellingKind;
+export type OptInKind = 'late' | 'screen_yours' | 'moved' | TellingKind;
 /** `screen_yours` is no kind of report: a reader that says it understands it is also told a wait whose screen is already the person's (`screenYours`), and says what to do on that screen. An older reader keeps today's behaviour: it is told a wait only while Brick holds the screen. */
-export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', ...TELLING_KINDS];
+/** `moved`: a job an agent was working when the Brick began to do its work itself was stopped (`moveOldJobs`). */
+export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', 'moved', ...TELLING_KINDS];
 
 export interface ReportEffect {
   kind: string;
@@ -195,6 +196,7 @@ function whereOf(kind: string, evidence: string | null): string | null {
 export function kindOfEnding(status: string, endedBy: string | null): ReportKind | null {
   if (silentEnding(endedBy)) return null;
   if (status === 'done') return 'done';
+  if (endedBy === 'updated') return 'moved';
   if (endedBy === 'allowance') return 'month';
   if (endedBy === 'unanswered') return 'unanswered';
   if (endedBy === 'rule') return 'rule';
@@ -592,8 +594,10 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
         // A job the Brick does itself (lib/computer-hands) says its own ending: finished work is never reported, and any other ending only when the
         // bot server has not said it (and kept it told) for a while, as when it was down at the time
         { OR: [{ hands: false }, { hands: true, status: { not: 'done' }, endedAt: { lte: new Date(now.getTime() - HANDS_TELL_GRACE_MS) } }] },
-        { OR: [{ startedAt: { not: null } }, { endedBy: 'rule', endedAt: { lte: new Date(now.getTime() - NEVER_STARTED_GRACE_MS) } }] },
-        { OR: [{ endedBy: null }, { endedBy: { notIn: ['person', 'off', 'deleted'] } }] },
+        // ...and when it was stopped to move it to the way the Brick works now: a job still in line is told too
+        { OR: [{ startedAt: { not: null } }, { endedBy: 'updated' }, { endedBy: 'rule', endedAt: { lte: new Date(now.getTime() - NEVER_STARTED_GRACE_MS) } }] },
+        // A reader that does not know `moved` is never offered it, and it stays to be told
+        { OR: [{ endedBy: null }, { endedBy: { notIn: ['person', 'off', 'deleted', ...(options.accepts?.includes('moved') ? [] : ['updated'])] } }] },
         {
           OR: [
             { endClosedAt: { not: null } },

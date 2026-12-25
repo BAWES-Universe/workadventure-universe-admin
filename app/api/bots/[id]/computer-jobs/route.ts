@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { ackStart, canonicalStartKey, computerView, earlierUnconfirmedStart, refuseAttempt, registerStart, retireStartKey, startAnsweredBefore, startJob, startKeyHasJob, startedJobFor, storedStartAnswer, type Registration } from '@/lib/computer';
+import { HANDS_HEADER } from '@/lib/computer-hands';
 import { ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { startStateOf } from '@/lib/computer-values';
 import { ownerSpendAllowed } from '@/lib/spend-rules';
@@ -27,7 +28,6 @@ const startKeySchema = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
 // Orbit decides from its own record whether the new job carries on in that job's conversation (lib/computer-continue); a header that is no job id is refused like a bad key
 const CONTINUES_HEADER = 'x-computer-continues';
 // The Brick that chats does this job itself, with the computer as its own tools (lib/computer-hands): `X-Computer-Hands: 1`, a header like the others. Without it an agent turn works the job
-const HANDS_HEADER = 'x-computer-hands';
 const jobIdSchema = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
 
 // The game confirms it has the answer of a start (an `action` of the same URL, so the start's own body stays strict): `{ action: 'start-ack', userId, isGuest?, attempt }`

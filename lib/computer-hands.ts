@@ -41,6 +41,9 @@ import {
 } from '@/lib/computer-hands-script';
 import { killed } from '@/lib/computer-hands-cut';
 
+/** Sent by a bot server whose Bricks do the work on their computer themselves: on a start, and with its sweep. */
+export const HANDS_HEADER = 'x-computer-hands';
+
 /** The most one command may be: it travels inside one shell argument, encoded. */
 export const COMMAND_MOST = 60_000;
 /** The most one step may write (a larger file is sent in several steps, so one request stays short), and one piece of a file that is read. */

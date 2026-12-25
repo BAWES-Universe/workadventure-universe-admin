@@ -36,7 +36,7 @@ export type QueuedFor = (typeof QUEUED_FOR)[number];
 export const NOT_PAUSED = { OR: [{ queuedFor: null }, { queuedFor: { not: 'paused' } }] };
 
 /** Why a job stopped before it finished. `unanswered`: it waited for a person to take over and nobody did within the wait a super admin set. `rule`: a rule the person said in chat (no more than $1 a month, only my own accounts) did not let it take more room. */
-export const ENDED_BY = ['person', 'allowance', 'pool', 'off', 'deleted', 'error', 'unanswered', 'rule'] as const;
+export const ENDED_BY = ['person', 'allowance', 'pool', 'off', 'deleted', 'error', 'unanswered', 'rule', 'updated'] as const;
 export type EndedBy = (typeof ENDED_BY)[number];
 
 /**
@@ -50,10 +50,11 @@ export type FinishCause = (typeof FINISH_CAUSES)[number];
 /**
  * A job that ended on our side, so none of what it ran is the person's: Orbit itself saw it break (the machine would not start or could
  * not be reached, the worker was lost and its room lapsed) or the runner said the cause was ours. Those are written `ended_by = 'error'`. A job our own pool or envelope cut off mid-run (`ended_by = 'pool'`) is ours too, and kept as `pool` so the person is told it was our computers that were busy.
+ * So is a job we stopped to move it to the way the Brick works now (`updated`, `moveOldJobs`).
  * A failure the runner reports without that cause (the agent gave up, the turn cap) is `failed` with no ending, and is the person's.
  * The books and Activity both ask this, so the two cannot disagree.
  */
-export const givenBackJob = (status: string, endedBy: string | null | undefined): boolean => (status === 'failed' || status === 'stopped') && (endedBy === 'error' || endedBy === 'pool');
+export const givenBackJob = (status: string, endedBy: string | null | undefined): boolean => (status === 'failed' || status === 'stopped') && (endedBy === 'error' || endedBy === 'pool' || endedBy === 'updated');
 
 /**
  * "Try again" of an ended job carries on in that job's agent conversation (piece 8) only after an ending that was not the person's own doing: a failure that was ours (`error`), our pool or envelope

@@ -594,6 +594,9 @@ async function eventsFor(headers: readonly Header[]): Promise<Map<string, LineEv
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** A stop that was our doing, not the person's: it reads as stopped, also when its time was given back. */
+const stoppedByUs = (stoppedBy: string | null): boolean => stoppedBy === 'pool' || stoppedBy === 'updated';
+
 /**
  * How a task reads at the time of reading. A computer job that ran is a step of the task, read from the job's own record (so a receipt that
  * was settled before this existed, or before the job's last word, is still put right):
@@ -606,13 +609,13 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 function outcomeOfHeader(header: Header): ActivityOutcome {
   // Nothing was taken: refunded, or (when nobody could confirm an action) said as that, never as a failure
   // (a job our own pool cut off, whose time was given back, is still a stopped job: said as that, with its time given back)
-  if (header.state === 'refunded') return header.outcome === 'unconfirmed' ? 'unconfirmed' : header.job === 'returned' && header.stoppedBy === 'pool' ? 'stopped' : 'refunded';
+  if (header.state === 'refunded') return header.outcome === 'unconfirmed' ? 'unconfirmed' : header.job === 'returned' && stoppedByUs(header.stoppedBy) ? 'stopped' : 'refunded';
   const pending = header.refund.pendingMicros > 0;
   if (header.job !== null) {
     const outcome = outcomeOfActions([...header.actions.map((action) => action.outcome), header.job === 'worked' ? 'worked' : 'failed']);
     if (outcome === 'refunded' || outcome === 'unconfirmed') {
       // Nothing was verified. A cost given back is the books' to say: refunded only once they acknowledged it, and never while Orbit is still deciding
-      if (header.job === 'returned') return pending ? 'refund_pending' : header.stoppedBy === 'pool' && outcome === 'refunded' ? 'stopped' : outcome === 'refunded' ? 'failed' : outcome;
+      if (header.job === 'returned') return pending ? 'refund_pending' : stoppedByUs(header.stoppedBy) && outcome === 'refunded' ? 'stopped' : outcome === 'refunded' ? 'failed' : outcome;
       if (header.job === 'stopped') return 'stopped';
       return header.deciding !== null ? 'deciding' : 'failed';
     }
