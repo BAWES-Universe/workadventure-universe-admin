@@ -7,9 +7,10 @@ import { PUT } from '@/app/api/bots/[id]/mcp-servers/[serverId]/sign-in/route';
 import * as signIn from '@/lib/tool-signin';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
-jest.mock('@/lib/tool-signin', () => ({ reportToolSignIn: jest.fn() }));
+jest.mock('@/lib/tool-signin', () => ({ reportToolSignIn: jest.fn(), noteToolWorked: jest.fn() }));
 
 const report = signIn.reportToolSignIn as jest.Mock;
+const worked = signIn.noteToolWorked as jest.Mock;
 const params = { params: Promise.resolve({ id: 'bot-1', serverId: 'srv-1' }) };
 const call = (body: unknown, token?: string) =>
   PUT(
@@ -67,5 +68,20 @@ describe('reporting a tool sign-in', () => {
   it('is a 500 that is reported when saving fails', async () => {
     report.mockRejectedValue(new Error('db down'));
     expect((await call({ state: 'ok' }, 'bot-server-token')).status).toBe(500);
+  });
+});
+
+describe('a real call', () => {
+  it('that was refused is passed on as one', async () => {
+    report.mockResolvedValue({ changed: true });
+    await call({ state: 'expired', status: 401, onCall: true }, 'bot-server-token');
+    expect(report).toHaveBeenCalledWith('bot-1', 'srv-1', expect.objectContaining({ state: 'expired', onCall: true }));
+  });
+
+  it('that worked is kept, not reported as a reconnect', async () => {
+    worked.mockResolvedValue({ changed: false });
+    expect((await call({ state: 'ok', used: true }, 'bot-server-token')).status).toBe(200);
+    expect(worked).toHaveBeenCalledWith('bot-1', 'srv-1', undefined);
+    expect(report).not.toHaveBeenCalled();
   });
 });

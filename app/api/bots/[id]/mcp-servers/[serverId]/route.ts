@@ -1,6 +1,7 @@
 import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { Prisma } from '@prisma/client';
 import { getSessionUser } from '@/lib/auth-session';
 import { markToolReconnected, syncToolSignInNotices } from '@/lib/tool-signin';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
@@ -417,6 +418,19 @@ export async function PATCH(
       }
     }
 
+    // What was found with the old key, address or headers says nothing about the new ones: the page shows "not checked" until a Test or a use
+    const headersChanged =
+      validatedData.headers !== undefined && JSON.stringify(Object.entries(validatedData.headers).sort()) !== JSON.stringify(Object.entries((existing.headers as Record<string, string> | null) ?? {}).sort());
+    const newKeyOrToken = effectiveAuthType !== 'oauth' && !!validatedData.authConfig;
+    const movedOrSignInChanged =
+      (validatedData.serverUrl !== undefined && validatedData.serverUrl !== existing.serverUrl) ||
+      (validatedData.authType !== undefined && validatedData.authType !== existing.authType);
+    if (newKeyOrToken || movedOrSignInChanged || headersChanged) {
+      updateData.lastTestResult = Prisma.DbNull;
+      updateData.lastTestedAt = null;
+      updateData.lastWorkedAt = null;
+    }
+
     let updated;
     if (mergedFrom !== null) {
       // The merge started from the stored config as it was read, tokens included. A token
@@ -463,10 +477,6 @@ export async function PATCH(
     // A new key or token is a new connection: remember who made it and clear a lost sign-in at once (game #1819). So is
     // pointing the tool at another address or turning its sign-in off: what failed was the old one. A save that only
     // changes settings (a name, headers, an OAuth scope) keeps the connection, so it is not one.
-    const newKeyOrToken = effectiveAuthType !== 'oauth' && !!validatedData.authConfig;
-    const movedOrSignInChanged =
-      (validatedData.serverUrl !== undefined && validatedData.serverUrl !== existing.serverUrl) ||
-      (validatedData.authType !== undefined && validatedData.authType !== existing.authType);
     if (newKeyOrToken || movedOrSignInChanged) {
       await markToolReconnected(serverId, userId);
     }

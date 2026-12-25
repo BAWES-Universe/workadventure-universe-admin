@@ -6,7 +6,8 @@ import { getSessionUser } from '@/lib/auth-session';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
 import { managesConnection } from '@/lib/app-team-access';
 import { ensureFreshOAuthConfig } from '@/lib/mcp/oauth-refresh';
-import { testMcpConnection } from '@/lib/mcp/test-connection';
+import { checkMcpApp, type CheckedResult } from '@/lib/mcp/check-app';
+import { recordCheck, storedResult } from '@/lib/mcp/record-check';
 import { corsHeaders } from '@/lib/cors';
 import { WITH_CONNECTION, effectiveServer } from '@/lib/app-connections';
 
@@ -48,8 +49,8 @@ async function getAuthorizedBot(botId: string, actorUserId: string): Promise<{ i
 
 /**
  * POST /api/bots/[id]/mcp-servers/[serverId]/test
- * Test connection to an MCP server. Calls tools/list on the server
- * with the stored auth credentials (decrypted server-side only).
+ * Test an app: whether it answers, and whether it accepts what this App sends (lib/mcp/check-app.ts), with the stored
+ * credentials (decrypted server-side only). What it finds is kept where the bot server keeps what it sees.
  * Gated by canManageBotMcpServers (room bot manager or super admin).
  */
 export async function POST(
@@ -113,6 +114,7 @@ export async function POST(
     // expired is tested — and reported — on a live token, and a connection that
     // cannot be renewed reports that, instead of failing with a bare 401 that says
     // nothing about the fix.
+    const startedAt = new Date();
     let authConfigForTest = server.authConfig;
     let reconnectReason: string | null = null;
     if (server.authType === 'oauth' && server.authConfig) {
@@ -128,7 +130,7 @@ export async function POST(
       }
     }
 
-    const result = row.connection?.source === 'ready_made'
+    const result: CheckedResult = row.connection?.source === 'ready_made'
       ? // A ready-made app's link needs the provider key, which only Orbit holds: tested through the adapter
         await testReadyMade(row.connection)
       : row.connection?.source === 'github'
@@ -141,43 +143,29 @@ export async function POST(
           toolNames: [] as string[],
           error: `Reconnect required: ${reconnectReason}`,
         }
-      : await testMcpConnection({
+      : await checkMcpApp({
           serverUrl: server.serverUrl,
           authType: server.authType,
           authConfig: authConfigForTest,
           headers: server.headers as Record<string, string> | null,
+          keyHeader: server.keyHeader,
         });
 
-    // Persist test result to DB (fire-and-forget — non-blocking)
-    try {
-      await prisma.botMcpServer.update({
-        where: { id: serverId },
-        data: {
-          lastTestedAt: new Date(),
-          lastTestResult: {
-            success: result.success,
-            toolCount: result.toolCount,
-            toolNames: result.toolNames,
-            ...(result.incomplete ? { incomplete: true } : {}),
-            ...(result.note ? { note: result.note } : {}),
-            error: result.error || null,
-            // Captured from the failure path (#186) so a stored result names the
-            // cause instead of only the status text.
-            status: result.status ?? null,
-            statusText: result.statusText ?? null,
-            errorCode: result.errorCode ?? null,
-            wwwAuthenticate: result.wwwAuthenticate ?? null,
-            errorBody: result.errorBody ?? null,
-          },
-        },
-      });
-    } catch (dbError) {
-      console.error('Failed to persist MCP test result:', dbError);
-      // Don't fail the request — the test already completed
+    // A key or address saved while this ran was not what was tested: nothing of it is kept
+    const now = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { serverUrl: true, authType: true, authConfig: true, keyHeader: true } });
+    const stale = !now || now.serverUrl !== row.serverUrl || now.authType !== row.authType || now.keyHeader !== row.keyHeader || (row.authType !== 'oauth' && now.authConfig !== row.authConfig);
+    if (!stale) {
+      await recordCheck(botId, serverId, result, startedAt);
+      try {
+        await prisma.botMcpServer.update({ where: { id: serverId }, data: { lastTestedAt: new Date(), lastTestResult: storedResult(result) } });
+      } catch (dbError) {
+        console.error('Failed to persist MCP test result:', dbError);
+        // Don't fail the request — the test already completed
+      }
     }
 
     // The field shapes are for the owner's "what others may ask for" page only (lib/app-share-owner.ts), not for this answer
-    return NextResponse.json({ ...result, tools: undefined }, { headers: corsHeaders(request) });
+    return NextResponse.json({ ...result, tools: undefined, probe: undefined, called: undefined }, { headers: corsHeaders(request) });
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders(request) });

@@ -1,0 +1,109 @@
+/**
+ * Whether an app accepts what an App sends, not only whether its address answers. The pretend app behaves as Google's Stitch did when
+ * probed on 25 Dec 2026: it opens a session and lists its tools to anyone, and only a call is turned away without the right key under
+ * the header Google reads.
+ */
+jest.mock('@/lib/mcp/outbound-guard', () => ({
+  ...jest.requireActual('@/lib/mcp/outbound-guard'),
+  isAllowedServerIp: jest.fn(async () => ({ allowed: true })),
+  pinnedFetch: jest.fn(async (url: string, init?: RequestInit) => global.fetch(url, init)),
+}));
+jest.mock('@/lib/encryption', () => ({ decryptApiKey: (value: string) => value.replace(/^enc:/, '') }));
+
+import { checkMcpApp } from '@/lib/mcp/check-app';
+
+const fetchBefore = global.fetch;
+afterEach(() => {
+  global.fetch = fetchBefore;
+});
+
+const TOOLS = [
+  { name: 'delete_project', annotations: { destructiveHint: true } },
+  { name: 'get_screen', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: { id: {} }, required: ['id'] } },
+  { name: 'list_projects', annotations: { readOnlyHint: true } },
+];
+
+type Sent = { headers: Record<string, string>; method: string; tool?: string };
+function app(options: { listNeedsKey?: boolean; callNeedsKey?: boolean; header?: string; tools?: unknown[] } = {}) {
+  const { listNeedsKey = false, callNeedsKey = true, header = 'X-Goog-Api-Key', tools = TOOLS } = options;
+  const sent: Sent[] = [];
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  global.fetch = jest.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === 'DELETE') return new Response(null, { status: 200 });
+    const message = JSON.parse(String(init?.body));
+    const headers = { ...(init?.headers as Record<string, string>) };
+    sent.push({ headers, method: message.method, tool: message.params?.name });
+    const known = headers[header] === 'good-key';
+    if (message.method === 'initialize') return listNeedsKey && !known ? reply({ error: 'no' }, 401) : reply({ jsonrpc: '2.0', id: 'init', result: {} });
+    if (message.method === 'tools/list') return reply({ jsonrpc: '2.0', id: '1', result: { tools } });
+    if (message.method === 'tools/call') {
+      if (callNeedsKey && !known) return reply({ jsonrpc: '2.0', id: 'call', result: { isError: true, content: [{ type: 'text', text: 'Request is missing required authentication credential.' }] } }, 401);
+      return reply({ jsonrpc: '2.0', id: 'call', result: { content: [] } });
+    }
+    return new Response(null, { status: 202 });
+  }) as unknown as typeof fetch;
+  return sent;
+}
+
+const STITCH = { serverUrl: 'https://stitch.googleapis.com/mcp', authType: 'api-key', authConfig: 'enc:good-key' };
+const calls = (sent: Sent[]) => sent.filter((one) => one.method === 'tools/call').map((one) => one.tool);
+
+describe('checkMcpApp', () => {
+  it('sends a key for a Google address under the header Google reads, and finds it accepted by one call that only reads', async () => {
+    const sent = app();
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'accepted', toolCount: 3 });
+    // The one that needs nothing typed in and changes nothing, never another
+    expect(new Set(calls(sent))).toEqual(new Set(['list_projects']));
+    // The look without the key sends none
+    expect(sent.some((one) => one.method === 'tools/list' && !one.headers['X-Goog-Api-Key'])).toBe(true);
+    expect(sent.every((one) => !one.headers['X-API-Key'])).toBe(true);
+  });
+
+  it('says refused, not connected, when the list opens and the call is turned away', async () => {
+    app();
+    const result = await checkMcpApp({ ...STITCH, keyHeader: 'X-API-Key' });
+    expect(result).toMatchObject({ success: false, check: 'refused', status: 401, toolCount: 3, error: 'The app refused the key' });
+    expect(result.errorBody).toContain('missing required authentication credential');
+  });
+
+  it('keeps the key out of what the app said', async () => {
+    app({ header: 'X-Other' });
+    const result = await checkMcpApp({ ...STITCH, authConfig: 'enc:secret-key-123' });
+    expect(JSON.stringify(result)).not.toContain('secret-key-123');
+  });
+
+  it('finds the key accepted from the list alone when the list itself needs it, without calling anything', async () => {
+    const sent = app({ listNeedsKey: true });
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'accepted' });
+    expect(calls(sent)).toEqual([]);
+  });
+
+  it('says refused when the door turns the key away', async () => {
+    app({ listNeedsKey: true });
+    expect(await checkMcpApp({ ...STITCH, authConfig: 'enc:wrong' })).toMatchObject({ success: false, check: 'refused', status: 401 });
+  });
+
+  it('cannot tell when the list is open and nothing only reads: nothing is called', async () => {
+    const sent = app({ tools: [TOOLS[0], TOOLS[1], { name: 'search', inputSchema: {} }] });
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'unchecked' });
+    expect(calls(sent)).toEqual([]);
+  });
+
+  it('cannot tell when the call works for anyone too', async () => {
+    app({ callNeedsKey: false });
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'unchecked' });
+  });
+
+  it('has nothing to check for an app that is sent no sign-in', async () => {
+    const sent = app();
+    expect(await checkMcpApp({ serverUrl: STITCH.serverUrl, authType: 'none', authConfig: null })).toMatchObject({ success: true, check: 'not-needed' });
+    expect(calls(sent)).toEqual([]);
+  });
+
+  it('leaves a header the person set for the key in place of the saved one', async () => {
+    const sent = app();
+    await checkMcpApp({ ...STITCH, authConfig: 'enc:old', headers: { 'x-goog-api-key': 'good-key' } });
+    expect(sent[0].headers['x-goog-api-key']).toBe('good-key');
+    expect(sent[0].headers['X-Goog-Api-Key']).toBeUndefined();
+  });
+});

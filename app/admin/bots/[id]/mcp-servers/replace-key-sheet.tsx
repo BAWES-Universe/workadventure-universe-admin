@@ -1,0 +1,175 @@
+'use client';
+
+import { useState } from 'react';
+import { CircleAlert, CircleCheck, KeyRound, Loader2, X } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { cn } from '@/lib/utils';
+import { DEFAULT_KEY_HEADER, GOOGLE_KEY_HEADER, isGoogleApi } from '@/lib/mcp/key-header';
+import type { McpServer } from './app-card';
+import type { AppCardWords } from './app-card-words';
+
+type Outcome = 'refused' | 'accepted' | 'cant-tell' | 'silent' | null;
+
+const same = (a: string, b: string) => a.trim().toLowerCase() === b.toLowerCase();
+
+const FIELD = 'h-[52px] rounded-2xl px-4 text-base';
+
+/**
+ * Replace the key of a Brick's own app, without removing the app: the new key (and the header it goes under) is checked first, and one
+ * the app refuses is not saved. The key box may stay empty to keep the saved key and change only the header name.
+ */
+export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { botId: string; server: McpServer; words: AppCardWords; arabic: boolean; onClose: (changed: boolean) => void }) {
+  const apiKey = server.authType === 'api-key';
+  const start = server.keyHeader || DEFAULT_KEY_HEADER;
+  const [key, setKey] = useState('');
+  const [header, setHeader] = useState(start);
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<Outcome>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [typedKeyRefused, setTypedKeyRefused] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  const google = apiKey && isGoogleApi(server.serverUrl);
+  const suggest = google && !same(header, GOOGLE_KEY_HEADER);
+  const changed = !!key.trim() || (apiKey && !!header.trim() && !same(header, start));
+  const finished = outcome === 'accepted' || outcome === 'cant-tell' || outcome === 'silent';
+
+  const edit = (set: (value: string) => void) => (value: string) => {
+    set(value);
+    setOutcome(null);
+    setError(null);
+  };
+
+  async function save() {
+    setBusy(true);
+    setOutcome(null);
+    setError(null);
+    try {
+      const { authenticatedFetch } = await import('@/lib/client-auth');
+      const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers/${server.id}/key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...(key.trim() ? { key: key.trim() } : {}), ...(apiKey ? { header: header.trim() } : {}) }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data) {
+        setError(data?.error ?? words.saveFailed);
+        return;
+      }
+      if (data.saved) setSaved(true);
+      if (!data.saved || data.check === 'refused') {
+        setTypedKeyRefused(!data.saved && !!key.trim());
+        setOutcome('refused');
+      } else if (data.check === 'accepted') setOutcome('accepted');
+      else setOutcome(data.success ? 'cant-tell' : 'silent');
+    } catch {
+      setError(words.saveFailed);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && !busy && onClose(saved)}>
+      <DialogContent dir={arabic ? 'rtl' : undefined} lang={arabic ? 'ar' : undefined} className="content-start gap-0 sm:max-w-[430px]">
+        <div className="flex items-center justify-between gap-3">
+          <DialogTitle className="text-xl">{words.replaceKey}</DialogTitle>
+          <button type="button" aria-label={words.close} onClick={() => onClose(saved)} disabled={busy} className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-muted hover:bg-muted/70">
+            <X className="h-5 w-5" aria-hidden="true" />
+          </button>
+        </div>
+        <DialogDescription className="text-[15px]">
+          <bdi>{server.name}</bdi>
+        </DialogDescription>
+
+        <form
+          className="grid min-w-0"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (changed && !busy && !finished) void save();
+          }}
+        >
+          <Label htmlFor="replace-key" className="mb-2 mt-5 text-[15px] font-semibold">
+            {words.newKey}
+          </Label>
+          <div className="relative">
+            <KeyRound className="absolute start-4 top-[17px] h-[18px] w-[18px] text-muted-foreground" aria-hidden="true" />
+            <Input id="replace-key" type="password" autoComplete="off" dir="ltr" className={cn(FIELD, 'ps-11')} placeholder={words.pasteKey} value={key} onChange={(event) => edit(setKey)(event.target.value)} />
+          </div>
+          <p className="mt-2 text-sm leading-snug text-muted-foreground">{words.findKey}</p>
+
+          {apiKey && (
+            <>
+              <Label htmlFor="replace-header" className="mb-2 mt-5 text-[15px] font-semibold">
+                {words.headerName}
+              </Label>
+              <Input id="replace-header" autoComplete="off" spellCheck={false} dir="ltr" className={FIELD} value={header} onChange={(event) => edit(setHeader)(event.target.value)} />
+              {suggest ? (
+                <div className="mt-2.5 flex items-center justify-between gap-3 rounded-2xl border border-primary/40 bg-primary/10 py-2.5 pe-2.5 ps-4 text-sm leading-snug">
+                  <span>
+                    {words.googleUses} <b className="whitespace-nowrap">{GOOGLE_KEY_HEADER}</b>.
+                  </span>
+                  <Button type="button" variant="outline" size="sm" className="h-11 shrink-0" onClick={() => edit(setHeader)(GOOGLE_KEY_HEADER)}>
+                    {words.useIt}
+                  </Button>
+                </div>
+              ) : (
+                google && <p className="mt-2 text-sm leading-snug text-muted-foreground">{words.googleName}</p>
+              )}
+            </>
+          )}
+
+          {outcome === 'refused' && (
+            <div role="alert" className="mt-5 flex gap-3 rounded-2xl border border-red-500/45 bg-red-500/10 p-4">
+              <CircleAlert className="mt-0.5 h-5 w-5 shrink-0 text-red-600 dark:text-red-300" aria-hidden="true" />
+              <div>
+                <p className="text-[15px] font-semibold">{words.refusedTitle}</p>
+                <p className="mt-1 text-sm leading-snug">
+                  {suggest ? words.refusedHeader(server.name) : words.refusedKey(server.name)}
+                  {typedKeyRefused ? ` ${words.oldKeyKept}` : ''}
+                </p>
+              </div>
+            </div>
+          )}
+          {outcome === 'accepted' && (
+            <div role="status" className="mt-5 flex gap-3 rounded-2xl border border-green-500/45 bg-green-500/10 p-4">
+              <CircleCheck className="mt-0.5 h-5 w-5 shrink-0 text-green-600 dark:text-green-300" aria-hidden="true" />
+              <div>
+                <p className="text-[15px] font-semibold">{words.acceptedTitle}</p>
+                <p className="mt-1 text-sm leading-snug">{words.acceptedLine(server.name)}</p>
+              </div>
+            </div>
+          )}
+          {(outcome === 'cant-tell' || outcome === 'silent') && (
+            <div role="status" className="mt-5 flex gap-3 rounded-2xl border border-amber-500/45 bg-amber-500/10 p-4">
+              <CircleAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden="true" />
+              <div>
+                <p className="text-[15px] font-semibold">{words.uncheckedTitle}</p>
+                <p className="mt-1 text-sm leading-snug">{outcome === 'silent' ? words.uncheckedSilent(server.name) : words.cantTell(server.name)}</p>
+              </div>
+            </div>
+          )}
+          {error && (
+            <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">
+              {error}
+            </p>
+          )}
+
+          {finished ? (
+            <Button type="button" className="mt-5 h-[52px] text-base" onClick={() => onClose(true)}>
+              {words.done}
+            </Button>
+          ) : (
+            <Button type="submit" className="mt-5 h-[52px] text-base" disabled={!changed || busy}>
+              {busy && <Loader2 className="animate-spin" aria-hidden="true" />}
+              {busy ? words.checking : words.saveAndCheck}
+            </Button>
+          )}
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -1,0 +1,79 @@
+import type { McpTestResult } from '@/lib/mcp/test-result';
+import type { AppCheck } from '@/lib/mcp/check-app';
+
+/**
+ * The one thing a custom App's card says about it. Pure: the card only draws it.
+ *
+ * There is one answer, from the strongest and latest evidence. A refusal or silence the bot server or a Test saw comes first, then a
+ * real call that worked. A list of tools on its own never makes a key App "working": some apps show their list to anyone.
+ */
+
+export type AppStatusKind =
+  | 'off'
+  | 'working'
+  | 'refused'
+  | 'signin-expired'
+  | 'signin-needed'
+  | 'not-signed-in'
+  | 'signed-in'
+  | 'unchecked'
+  | 'not-answering'
+  | 'failed'
+  | 'not-tested';
+
+export interface AppStatus {
+  kind: AppStatusKind;
+  /** When it was seen, for the states that say since when. */
+  at: string | null;
+  /** For `unchecked`: a Test ran and could not tell (otherwise none has checked it yet). */
+  tested?: boolean;
+}
+
+export type CardTestResult = McpTestResult & { check?: AppCheck };
+
+export interface AppFacts {
+  enabled: boolean;
+  authType: string;
+  hasHeaders?: boolean;
+  oauthConnected?: boolean;
+  oauthReconnectRequired?: boolean;
+  signInLostAt?: string | null;
+  noAnswerAt?: string | null;
+  lastWorkedAt?: string | null;
+  reconnectedAt?: string | null;
+  lastTestedAt?: string | null;
+  lastTestResult?: CardTestResult | null;
+}
+
+const time = (iso: string | null | undefined): number => (iso ? Date.parse(iso) || 0 : 0);
+
+export function appStatus(app: AppFacts): AppStatus {
+  const signsIn = app.authType === 'oauth';
+  const sendsNothing = app.authType === 'none' && !app.hasHeaders;
+  const lost = (at: string | null): AppStatus => ({ kind: signsIn ? 'signin-expired' : sendsNothing ? 'signin-needed' : 'refused', at });
+
+  if (!app.enabled) return { kind: 'off', at: null };
+  if (app.signInLostAt) return lost(app.signInLostAt);
+  if (app.noAnswerAt) return { kind: 'not-answering', at: app.noAnswerAt };
+  if (signsIn && !app.oauthConnected) return { kind: app.oauthReconnectRequired ? 'signin-expired' : 'not-signed-in', at: null };
+
+  // A Test from before the key or sign-in was last made again says nothing about this one
+  const testedAt = time(app.lastTestedAt);
+  const test = app.lastTestResult && !(time(app.reconnectedAt) > testedAt) ? app.lastTestResult : null;
+  const workedAt = time(app.lastWorkedAt);
+
+  if (test && !test.success && testedAt >= workedAt) {
+    if (test.check === 'refused' || test.status === 401 || test.status === 403) return lost(app.lastTestedAt ?? null);
+    const silent = (test.status ?? 0) >= 500 || /timed out|couldn’t reach/i.test(test.error ?? '');
+    return { kind: silent ? 'not-answering' : 'failed', at: app.lastTestedAt ?? null };
+  }
+  if (app.lastWorkedAt) return { kind: 'working', at: app.lastWorkedAt };
+  if (test?.success) {
+    if (test.check === 'accepted' || test.check === 'not-needed' || sendsNothing) return { kind: 'working', at: app.lastTestedAt ?? null };
+    if (signsIn) return { kind: 'signed-in', at: null };
+    return { kind: 'unchecked', at: null, tested: test.check === 'unchecked' };
+  }
+  if (signsIn) return { kind: 'signed-in', at: null };
+  if (sendsNothing) return { kind: 'not-tested', at: null };
+  return { kind: 'unchecked', at: null, tested: false };
+}

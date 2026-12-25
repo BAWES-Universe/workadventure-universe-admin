@@ -1,0 +1,76 @@
+/** @jest-environment jsdom */
+/** A custom App's card says one thing, and its key is replaced without removing the App. */
+import '@testing-library/jest-dom';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { AppCard, type McpServer } from '@/app/admin/bots/[id]/mcp-servers/app-card';
+import { ar, en } from '@/app/admin/bots/[id]/mcp-servers/app-card-words';
+import { ReplaceKeySheet } from '@/app/admin/bots/[id]/mcp-servers/replace-key-sheet';
+import { authenticatedFetch } from '@/lib/client-auth';
+
+jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: jest.fn() }));
+const fetcher = authenticatedFetch as jest.Mock;
+
+const STITCH: McpServer = {
+  id: 's1', botId: 'b1', name: 'Stitch', serverUrl: 'https://stitch.googleapis.com/mcp', authType: 'api-key', enabled: true, keyHeader: 'X-API-Key',
+  lastTestedAt: '2026-12-25T10:00:00.000Z', lastTestResult: { success: true, toolCount: 2, toolNames: ['list_projects', 'get_screen'] },
+  createdAt: '', updatedAt: '',
+};
+const noop = () => {};
+const card = (server: McpServer, arabic = false, onReplaceKey = noop) =>
+  render(<AppCard server={server} words={arabic ? ar : en} arabic={arabic} testing={false} testBroke={false} signingIn={false} onTest={noop} onToggle={noop} onDelete={noop} onReplaceKey={onReplaceKey} onSignIn={noop} />);
+
+beforeEach(() => jest.clearAllMocks());
+
+it('says refused and nothing that contradicts it, with what to check', () => {
+  const replace = jest.fn();
+  card({ ...STITCH, signInLostAt: new Date().toISOString() }, false, replace);
+  expect(screen.getByTestId('app-status')).toHaveTextContent('Key refused');
+  expect(screen.getByTestId('app-card')).not.toHaveTextContent(/Connected|Sign-in|Working/);
+  expect(screen.getByTestId('app-what-to-check')).toHaveTextContent('Google apps look for X-Goog-Api-Key. This one is set to X-API-Key.');
+  fireEvent.click(screen.getByRole('button', { name: 'Replace key' }));
+  expect(replace).toHaveBeenCalledTimes(1);
+});
+
+it('does not say working from a list alone', () => {
+  card(STITCH);
+  expect(screen.getByTestId('app-status')).toHaveTextContent('Key not checked');
+  expect(screen.getByText('2 things it can do')).toBeInTheDocument();
+});
+
+it('says working once a call was accepted', () => {
+  card({ ...STITCH, lastWorkedAt: new Date().toISOString() });
+  expect(screen.getByTestId('app-status')).toHaveTextContent('Working');
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent('accepted this Brick’s key');
+});
+
+it('offers no key replacement for an app lent to the Brick', () => {
+  card({ ...STITCH, connectionId: 'c1', signInLostAt: new Date().toISOString() });
+  expect(screen.queryByRole('button', { name: 'Replace key' })).not.toBeInTheDocument();
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent('on the app’s own page');
+});
+
+it('reads right to left in Arabic', () => {
+  card({ ...STITCH, signInLostAt: new Date().toISOString() }, true);
+  expect(screen.getByTestId('app-card')).toHaveAttribute('dir', 'rtl');
+  expect(screen.getByTestId('app-status')).toHaveTextContent('المفتاح مرفوض');
+});
+
+it('checks a new key before saving, says refused, then accepted after the header is changed', async () => {
+  fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ saved: false, check: 'refused', success: false }) });
+  const closed = jest.fn();
+  render(<ReplaceKeySheet botId="b1" server={STITCH} words={en} arabic={false} onClose={closed} />);
+  const save = screen.getByRole('button', { name: 'Save and check' });
+  expect(save).toBeDisabled();
+  fireEvent.change(screen.getByLabelText('New key'), { target: { value: 'secret' } });
+  fireEvent.click(save);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Stitch didn’t accept it. Change the header name above, then check again. The key you had is still saved.');
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ key: 'secret', header: 'X-API-Key' });
+
+  fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ saved: true, check: 'accepted', success: true }) });
+  fireEvent.click(screen.getByRole('button', { name: 'Use it' }));
+  expect(screen.getByLabelText('Header name')).toHaveValue('X-Goog-Api-Key');
+  fireEvent.click(screen.getByRole('button', { name: 'Save and check' }));
+  expect(await screen.findByRole('status')).toHaveTextContent('Your Brick can use Stitch now.');
+  fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+  await waitFor(() => expect(closed).toHaveBeenCalledWith(true));
+});

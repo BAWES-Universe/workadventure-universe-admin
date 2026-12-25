@@ -5,8 +5,8 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { canManageBotMcpServers, preloadBotRules } from '@/lib/bot-permissions';
-import { describeToolSignIn, type ToolSignInNoticeData } from '@/lib/tool-signin-words';
-import { dropOrphanedToolSignInNotices, markToolReconnected, reportToolSignIn, syncToolSignInNotices } from '@/lib/tool-signin';
+import { describeToolSignIn, toolSignInHref, type ToolSignInNoticeData } from '@/lib/tool-signin-words';
+import { dropOrphanedToolSignInNotices, markToolReconnected, noteToolWorked, reportToolSignIn, syncToolSignInNotices } from '@/lib/tool-signin';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 // Who still manages a bot's tools is the tools page's own rule; here it is a switch
@@ -58,6 +58,31 @@ beforeEach(() => {
 const data = (servers: ToolSignInNoticeData['servers']): ToolSignInNoticeData => ({ botId: 'bot-1', bot: 'Tavily Researcher', universe: 'autonode-labs', servers });
 const at = (iso: string) => ({ id: 'x', name: 'x', kind: 'oauth' as const, at: iso });
 
+/** A failure counts only when it is newer than the last reconnect and the last call that worked */
+const newerThan = (when: Date) => ({ AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: when } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: when } }] }] });
+
+describe('a real call', () => {
+  it('that was refused is marked as one, also on a mark made when the app was opened', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T1, status: 401, onCall: true });
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].data.signInLostOnCall).toBe(true);
+    expect(db.botMcpServer.updateMany.mock.calls[1][0]).toEqual({ where: { id: 's1', botId: 'bot-1', signInLostAt: { not: null } }, data: { signInLostOnCall: true } });
+  });
+
+  it('that worked is kept, and marks nothing as connected again on an app that was never down', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ connectionId: null, signInLostAt: null, noAnswerAt: null, connection: null });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 1 });
+    expect(await noteToolWorked('bot-1', 's1', T2)).toEqual({ changed: false });
+    expect(db.botMcpServer.updateMany.mock.calls).toEqual([[{ where: { id: 's1', botId: 'bot-1', OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: T2 } }] }, data: { lastWorkedAt: T2 } }]]);
+  });
+
+  it('is a 404 for a bot with no such server', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue(null);
+    expect(await noteToolWorked('bot-1', 'nope')).toBeNull();
+  });
+});
+
 describe('the words of the card', () => {
   it('names one tool, says what the bot does meanwhile and writes the time with the clock it is given', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily' }]), () => '12:54 PM');
@@ -77,17 +102,33 @@ describe('the words of the card', () => {
     expect(describeToolSignIn(data(servers)).body).toContain('Both stopped accepting this Brick’s sign-in. Until');
   });
 
-  it('calls a rejected key a key, and sends the person to the bot’s page to paste a new one', () => {
+  it('calls a refused key a key, and says a tap replaces it', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }]), () => '12:54 PM');
-    expect(words.badge).toBe('Key rejected');
-    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this Brick’s API key at 12:54 PM. Tap to open this Brick’s apps page, remove it there and add it again with a new key.');
+    expect(words).toEqual({ title: 'Tavily Researcher can’t use Tavily', badge: 'Key refused', body: 'In autonode-labs. Tavily refused this Brick’s key at 12:54 PM. Tap to replace it.' });
+  });
+
+  it('writes the refused key in Arabic for a reader whose language is Arabic', () => {
+    const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }]), () => '12:54', true);
+    expect(words.badge).toBe('المفتاح مرفوض');
+    expect(words.body).toContain('رفض Tavily مفتاح');
+  });
+
+  it('counts two refused keys together', () => {
+    const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }, { ...at(T2.toISOString()), id: 'y', name: 'Attio', kind: 'key' }]));
+    expect(words.body).toBe('In autonode-labs. Both refused this Brick’s key. Tap to replace them.');
+  });
+
+  it('sends the key of an app lent to the Brick to the game’s Apps, where it is replaced', () => {
+    const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key', shared: true }]));
+    expect(words.body).toBe('In autonode-labs. Tavily refused this Brick’s key. In the game, open Chat, then Bricks, then Apps, and tap Replace key.');
+    expect(toolSignInHref(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key', shared: true }]))).toBeNull();
   });
 });
 
 describe('the words when a key app is mixed with the bot’s own connections', () => {
   it('tells a key app to be replaced in Apps, and the key connection as before, without calling the key app this bot’s', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }, { ...at(T2.toISOString()), id: 'y', name: 'Stripe', kind: 'direct' }]), () => '12:54 PM');
-    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this Brick’s API key at 12:54 PM. Tap to open this Brick’s apps page, remove it there and add it again with a new key. Stripe stopped accepting your key: in the game, open Chat, then Bricks, then Apps, and tap Replace key.');
+    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this Brick’s key at 12:54 PM. Tap to replace the key of Tavily. Stripe stopped accepting your key: in the game, open Chat, then Bricks, then Apps, and tap Replace key.');
     expect(words.body).not.toMatch(/Stripe stopped accepting this (bot|Brick)/);
   });
 
@@ -102,14 +143,15 @@ describe('the words when a key app is mixed with the bot’s own connections', (
 describe('the words for a server with no sign-in at all', () => {
   it('is not called a key, and the hint is for the apps page', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Open', kind: 'open' }]), () => '12:54 PM');
-    expect(words.badge).not.toBe('Key rejected');
+    expect(words.badge).toBe('Sign-in needed');
     expect(words.body).not.toMatch(/API key/);
     expect(words.body).toMatch(/apps page/);
   });
 
-  it('names the apps page for the ones that need a new key when the card is mixed', () => {
+  it('says which key to replace when the card is mixed', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }, { ...at(T2.toISOString()), id: 'y', name: 'Attio', kind: 'oauth' }]), () => '12:54 PM');
-    expect(words.body).toContain('where the ones that need a new key can be removed and added again');
+    expect(words.body).toContain('stopped accepting this Brick’s sign-in or key');
+    expect(words.body).toContain('Tap to replace the key of Tavily.');
   });
 });
 
@@ -129,8 +171,8 @@ describe('the bot server’s report', () => {
     expect(await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T1, status: 401 })).toEqual({ changed: true });
     expect(await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T2, status: 401 })).toEqual({ changed: false });
     expect(db.botMcpServer.updateMany.mock.calls[0][0]).toEqual({
-      where: { id: 's1', botId: 'bot-1', signInLostAt: null, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: T1 } }] },
-      data: { signInLostAt: T1, signInLostStatus: 401, noAnswerAt: null, noticesPendingAt: expect.any(Date) },
+      where: { id: 's1', botId: 'bot-1', signInLostAt: null, ...newerThan(T1) },
+      data: { signInLostAt: T1, signInLostStatus: 401, signInLostOnCall: false, noAnswerAt: null, noticesPendingAt: expect.any(Date) },
     });
     expect(addNotice).toHaveBeenCalledTimes(1);
   });
@@ -140,7 +182,7 @@ describe('the bot server’s report', () => {
     // The database finds no row: its reconnectedAt is later than the failure
     db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
     expect(await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T1, status: 401 })).toEqual({ changed: false });
-    expect(db.botMcpServer.updateMany.mock.calls[0][0].where.OR).toEqual([{ reconnectedAt: null }, { reconnectedAt: { lt: T1 } }]);
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].where.AND).toEqual(newerThan(T1).AND);
     expect(addNotice).not.toHaveBeenCalled();
     expect(db.$transaction).not.toHaveBeenCalled();
   });
@@ -164,7 +206,7 @@ describe('the bot server’s report', () => {
       botId: 'bot-1',
       signInLostAt: null,
       noAnswerAt: null,
-      OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: T1 } }],
+      ...newerThan(T1),
     });
     // The time of the last reconnect stays: a late "expired" from before it must still be turned away
     expect(db.botMcpServer.updateMany.mock.calls[0][0].data).toEqual({ noAnswerAt: T1 });
@@ -217,7 +259,7 @@ describe('the bot server’s report', () => {
     });
     // The failure from before it (T1) is refused by the same rule that guards a reconnect
     await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T1 });
-    expect(db.botMcpServer.updateMany.mock.calls[3][0].where.OR).toEqual([{ reconnectedAt: null }, { reconnectedAt: { lt: T1 } }]);
+    expect(db.botMcpServer.updateMany.mock.calls[3][0].where.AND).toEqual(newerThan(T1).AND);
   });
 });
 
@@ -282,7 +324,7 @@ describe('the card on Orbit home', () => {
   it('leads to the bot’s page when a key has to be pasted', async () => {
     db.botMcpServer.findMany.mockResolvedValue([{ ...tavily, authType: 'bearer' }]);
     await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
-    expect(created()).toEqual(expect.objectContaining({ badge: 'Key rejected', href: '/admin/bots/bot-1/mcp-servers' }));
+    expect(created()).toEqual(expect.objectContaining({ badge: 'Key refused', href: '/admin/bots/bot-1/mcp-servers?replace=s1' }));
   });
 
   it('keeps the card for the one still down when the other comes back', async () => {
@@ -398,7 +440,9 @@ describe('reconnecting', () => {
     db.botMcpServer.findUnique.mockResolvedValue({ botId: 'bot-1', signInLostAt: null, noAnswerAt: null });
     await markToolReconnected('s1', 'sara');
     const stamp = db.botMcpServer.update.mock.calls[0][0].data;
-    expect(Object.keys(stamp)).toEqual(['reconnectedAt']);
+    // A new key is not known to work until it is used
+    expect(Object.keys(stamp)).toEqual(['lastWorkedAt', 'reconnectedAt']);
+    expect(stamp.lastWorkedAt).toBeNull();
     expect(stamp.reconnectedAt).toBeInstanceOf(Date);
     expect(db.botMcpServer.update.mock.calls[1][0].data).toEqual({ connectedById: 'sara' });
     expect(db.userNotice.findMany).not.toHaveBeenCalled();

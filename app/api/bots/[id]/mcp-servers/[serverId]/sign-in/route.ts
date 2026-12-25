@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import * as Sentry from '@sentry/nextjs';
 import { corsHeaders } from '@/lib/cors';
-import { reportToolSignIn } from '@/lib/tool-signin';
+import { noteToolWorked, reportToolSignIn } from '@/lib/tool-signin';
 
 export const runtime = 'nodejs';
 
@@ -16,12 +16,17 @@ const reportSchema = z.object({
   state: z.enum(['expired', 'no-answer', 'ok']),
   at: z.string().datetime({ offset: true }).optional(),
   status: z.union([z.literal(401), z.literal(403)]).nullish(),
+  // "expired" met on a real call, not only when the app was opened
+  onCall: z.boolean().optional(),
+  // "ok" seen on a real call: the key or sign-in was accepted
+  used: z.boolean().optional(),
 });
 
 /**
  * PUT /api/bots/:id/mcp-servers/:serverId/sign-in
  * The bot server tells Orbit what it saw when a bot really used this tool server (game #1819). Body:
- * { state: "expired" | "no-answer" | "ok", at?: ISO time it saw it, status?: 401 | 403 (expired only) }.
+ * { state: "expired" | "no-answer" | "ok", at?: ISO time it saw it, status?: 401 | 403 (expired only),
+ *   onCall?: true when a real call was refused (expired only), used?: true when a real call worked (ok only) }.
  * "expired" is a refused sign-in: Orbit keeps the first time as "since" and tells the person who connected it, once. "no-answer"
  * is a timeout or server error, shown as "Didn't answer" with no notice. "ok" clears both. A repeat changes nothing.
  * Answers { changed } (true only when what is stored moved), 404 when the bot has no such server, 400 for a bad body.
@@ -38,11 +43,11 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     const parsed = reportSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
 
-    const outcome = await reportToolSignIn(id, serverId, {
-      state: parsed.data.state,
-      at: parsed.data.at ? new Date(parsed.data.at) : undefined,
-      status: parsed.data.status ?? null,
-    });
+    const at = parsed.data.at ? new Date(parsed.data.at) : undefined;
+    const outcome =
+      parsed.data.state === 'ok' && parsed.data.used
+        ? await noteToolWorked(id, serverId, at)
+        : await reportToolSignIn(id, serverId, { state: parsed.data.state, at, status: parsed.data.status ?? null, onCall: parsed.data.onCall });
     if (!outcome) return json(request, { error: 'App not found' }, 404);
     return json(request, outcome);
   } catch (error) {

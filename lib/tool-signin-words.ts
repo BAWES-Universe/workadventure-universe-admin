@@ -8,14 +8,55 @@ export interface ToolSignInNoticeData {
   botId: string;
   bot: string;
   universe: string | null;
-  /** direct: a key app (game #2044) whose key the service stopped accepting, replaced in Apps. oauth: reconnect from the card; key: a key or token that was rejected; open: a connection with no sign-in that the tool server now wants one for. */
-  servers: { id: string; name: string; kind: 'oauth' | 'key' | 'open' | 'direct'; at: string }[];
+  /** direct: a key app (game #2044) whose key the service stopped accepting, replaced in Apps. oauth: reconnect from the card; key: a key or token that was rejected (`shared`: of an app lent to the Brick, replaced on its own page in Apps); open: a connection with no sign-in that the tool server now wants one for. */
+  servers: { id: string; name: string; kind: 'oauth' | 'key' | 'open' | 'direct'; at: string; shared?: boolean }[];
 }
 
 const listOf = (names: string[]) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
 
-/** The words of the notice. Without `formatTime` it leaves the times out (the stored text); the page passes the viewer's clock. */
-export function describeToolSignIn(data: ToolSignInNoticeData, formatTime?: (iso: string) => string) {
+const IN_GAME = 'In the game, open Chat, then Bricks, then Apps, and tap Replace key.';
+
+/** Where a tap on a notice about refused keys goes: the Brick's Apps page, with that app's Replace key box open when there is just one. */
+export function toolSignInHref(data: ToolSignInNoticeData): string | null {
+  const here = data.servers.filter((server) => (server.kind === 'key' && !server.shared) || server.kind === 'open');
+  if (here.length === 0) return null;
+  const page = `/admin/bots/${data.botId}/mcp-servers`;
+  return here.length === 1 && here[0].kind === 'key' ? `${page}?replace=${here[0].id}` : page;
+}
+
+/** Every server here refused a key the person can replace: the notice says just that, in the reader's language. */
+function refusedKeys(data: ToolSignInNoticeData, formatTime: ((iso: string) => string) | undefined, arabic: boolean) {
+  const { servers } = data;
+  const names = servers.map((server) => server.name);
+  const one = servers.length === 1;
+  const shared = servers.every((server) => server.shared);
+  const at = one && formatTime ? formatTime(servers[0].at) : null;
+  if (arabic) {
+    const list = names.join(' و');
+    return {
+      title: `${data.bot} لا يستطيع استخدام ${list}`,
+      badge: 'المفتاح مرفوض',
+      body: `${data.universe ? `في ${data.universe}. ` : ''}رفض ${list} مفتاح هذا الـBrick${at ? ` الساعة ${at}` : ''}. ${
+        shared ? 'في اللعبة، افتح المحادثة ثم Bricks ثم التطبيقات واضغط «استبدال المفتاح».' : one ? 'اضغط لاستبداله.' : 'اضغط لاستبدال المفاتيح.'
+      }`,
+    };
+  }
+  const times = !one && formatTime ? ` (${listOf(servers.map((server) => formatTime(server.at)))})` : '';
+  const what = one
+    ? `${names[0]} refused this Brick’s key${at ? ` at ${at}` : ''}.`
+    : `${servers.length === 2 ? 'Both' : `All ${servers.length}`} refused this Brick’s key${times}.`;
+  return {
+    title: `${data.bot} can’t use ${listOf(names)}`,
+    badge: 'Key refused',
+    body: `${data.universe ? `In ${data.universe}. ` : ''}${what} ${shared ? IN_GAME : one ? 'Tap to replace it.' : 'Tap to replace them.'}`,
+  };
+}
+
+/**
+ * The words of the notice. Without `formatTime` it leaves the times out (the stored text); the page passes the viewer's clock, and
+ * whether the reader's language is Arabic (only the refused-key words are written in it).
+ */
+export function describeToolSignIn(data: ToolSignInNoticeData, formatTime?: (iso: string) => string, arabic = false) {
   const { servers } = data;
   const names = servers.map((server) => server.name);
   // Key apps (game #2044) are fixed in Apps with one Replace key, for every Brick at once: the words are about the person's key, not "this bot's"
@@ -28,30 +69,37 @@ export function describeToolSignIn(data: ToolSignInNoticeData, formatTime?: (iso
       body: `${data.universe ? `In ${data.universe}. ` : ''}${servers.length === 1 ? `${names[0]} stopped accepting your key${when}.` : `${listOf(names)} stopped accepting your keys.`} Your Bricks carry on without ${servers.length === 1 ? 'it' : 'them'}. In the game, open Chat, then Bricks, then Apps, and tap Replace key.`,
     };
   }
+  // Keys alone, and all of them replaced in one place (this Brick's page, or the game's Apps for one lent to it)
+  if (!direct.length && servers.every((server) => server.kind === 'key') && servers.every((server) => !!server.shared === !!servers[0].shared)) {
+    return refusedKeys(data, formatTime, arabic);
+  }
   // A mix: the connections of the bot are told as before, and the key apps get their own sentence (they are never removed and added again)
   const rest = servers.filter((server) => server.kind !== 'direct');
   const directNote = direct.length ? ` ${listOf(direct.map((server) => server.name))} ${direct.length === 1 ? 'stopped accepting your key' : 'stopped accepting your keys'}: in the game, open Chat, then Bricks, then Apps, and tap Replace key.` : '';
-  // The tools page can only change a connection by adding it again, so everything that is not an OAuth sign-in leads there
-  const keysOnly = rest.every((server) => server.kind !== 'oauth');
-  const anyKey = rest.some((server) => server.kind !== 'oauth');
-  const allKeys = rest.every((server) => server.kind === 'key');
-  const restNames = rest.map((server) => server.name);
-  const what = allKeys ? 'API key' : 'sign-in';
+  // A key is replaced on the Brick's page. A lent app's key is replaced on its own page, and an app that now wants a sign-in is added again
+  const replaceHere = rest.filter((server) => server.kind === 'key' && !server.shared);
+  const lentKeys = rest.filter((server) => server.kind === 'key' && server.shared);
+  const open = rest.filter((server) => server.kind === 'open');
+  const signIns = rest.filter((server) => server.kind === 'oauth');
   const times = formatTime ? rest.map((server) => formatTime(server.at)) : [];
   const where = data.universe ? `In ${data.universe}. ` : '';
   const one = rest.length === 1;
+  const restNames = rest.map((server) => server.name);
+  const keys = replaceHere.length + lentKeys.length;
+  const what = keys === 0 ? 'sign-in' : keys === rest.length ? 'key' : 'sign-in or key';
   const stopped = one
     ? `${restNames[0]} stopped accepting this Brick’s ${what}${formatTime ? ` at ${times[0]}` : ''}.`
     : `${rest.length === 2 ? 'Both' : `All ${rest.length}`} stopped accepting this Brick’s ${what}${formatTime ? ` (${listOf(times)})` : ''}.`;
-  const meanwhile = keysOnly
-    ? 'Tap to open this Brick’s apps page, remove it there and add it again with a new key.'
-    : one
-      ? 'Until it’s reconnected, this Brick answers without its apps and tells people who ask for them.'
-      : 'Until they’re reconnected, this Brick answers without them and tells people who ask.';
-  const keyHint = anyKey && !keysOnly ? ' Tap to open this Brick’s apps page, where the ones that need a new key can be removed and added again.' : '';
+  const next: string[] = [];
+  if (signIns.length === rest.length) {
+    next.push(one ? 'Until it’s reconnected, this Brick answers without its apps and tells people who ask for them.' : 'Until they’re reconnected, this Brick answers without them and tells people who ask.');
+  }
+  if (replaceHere.length) next.push(one && !direct.length ? 'Tap to replace it.' : `Tap to replace the key of ${listOf(replaceHere.map((server) => server.name))}.`);
+  if (lentKeys.length) next.push(`For ${listOf(lentKeys.map((server) => server.name))}: ${IN_GAME}`);
+  if (open.length) next.push(`${listOf(open.map((server) => server.name))} now ${open.length === 1 ? 'asks' : 'ask'} for a sign-in: delete ${open.length === 1 ? 'it' : 'them'} on this Brick’s apps page and add ${open.length === 1 ? 'it' : 'them'} again with one.`);
   return {
     title: `${data.bot} can’t use ${listOf(names)}`,
-    badge: allKeys ? 'Key rejected' : 'Sign-in expired',
-    body: `${where}${stopped} ${meanwhile}${keyHint}${directNote}`,
+    badge: signIns.length ? 'Sign-in expired' : open.length === rest.length ? 'Sign-in needed' : keys === rest.length ? 'Key refused' : 'Not working',
+    body: `${where}${stopped} ${next.join(' ')}${directNote}`,
   };
 }

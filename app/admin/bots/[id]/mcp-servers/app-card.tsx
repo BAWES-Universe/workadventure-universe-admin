@@ -1,0 +1,302 @@
+'use client';
+
+import { ChevronRight, ExternalLink, KeyRound, Loader2, LogIn, TestTube, Trash2 } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
+import { cn } from '@/lib/utils';
+import { appStatus, type AppStatus, type AppStatusKind, type CardTestResult } from '@/lib/mcp/app-status';
+import { GOOGLE_KEY_HEADER, isGoogleApi } from '@/lib/mcp/key-header';
+import type { AppCardWords } from './app-card-words';
+
+export interface McpServer {
+  id: string;
+  botId: string;
+  name: string;
+  serverUrl: string;
+  authType: string;
+  oauthConnected?: boolean;
+  /** True when refreshing is impossible and only a human re-authorization can fix it. */
+  oauthReconnectRequired?: boolean;
+  oauthReconnectReason?: string | null;
+  /** Access-token expiry (ISO). Absent for non-OAuth and for configs predating expiry capture. */
+  oauthExpiresAt?: string | null;
+  enabled: boolean;
+  headers?: Record<string, string> | null;
+  /** The header an API key is sent under */
+  keyHeader?: string;
+  /** Set for an app lent to this Brick: its key is changed on the app's own page */
+  connectionId?: string | null;
+  lastTestedAt?: string | null;
+  lastTestResult?: CardTestResult | null;
+  /** What the bot server saw when it really used the server (game #1819) */
+  signInLostAt?: string | null;
+  noAnswerAt?: string | null;
+  reconnectedAt?: string | null;
+  lastWorkedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A key or token a person typed, on the Brick's own app: it can be replaced here. */
+export const hasOwnKey = (server: McpServer) => (server.authType === 'api-key' || server.authType === 'bearer') && !server.connectionId;
+
+/** The time today; the day too when it was not today. */
+export function when(iso: string, arabic: boolean, now = new Date()): string {
+  const date = new Date(iso);
+  const locale = arabic ? 'ar' : [];
+  const time = date.toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' });
+  return date.toDateString() === now.toDateString() ? time : `${date.toLocaleDateString(locale, { day: 'numeric', month: 'short' })}, ${time}`;
+}
+
+const TONE: Record<AppStatusKind, 'green' | 'red' | 'amber' | 'quiet'> = {
+  working: 'green',
+  refused: 'red',
+  'signin-expired': 'red',
+  failed: 'red',
+  'not-answering': 'amber',
+  'signin-needed': 'amber',
+  'not-signed-in': 'amber',
+  unchecked: 'amber',
+  'signed-in': 'quiet',
+  'not-tested': 'quiet',
+  off: 'quiet',
+};
+const PILL = {
+  green: ['border-green-600/40 bg-green-500/10 text-green-700 dark:text-green-300', 'bg-green-500'],
+  red: ['border-red-600/45 bg-red-500/10 text-red-700 dark:text-red-300', 'bg-red-500'],
+  amber: ['border-amber-600/45 bg-amber-500/10 text-amber-700 dark:text-amber-300', 'bg-amber-500'],
+  quiet: ['border-border bg-muted/50 text-muted-foreground', 'bg-muted-foreground'],
+} as const;
+/** The states that began at a moment worth saying */
+const SINCE = new Set<AppStatusKind>(['refused', 'signin-expired', 'not-answering']);
+
+function line(server: McpServer, status: AppStatus, words: AppCardWords, arabic: boolean): string {
+  const name = server.name;
+  switch (status.kind) {
+    case 'off':
+      return words.offLine;
+    case 'working':
+      if (server.authType === 'none' && !Object.keys(server.headers ?? {}).length) return words.answersNoKey(name);
+      if (!status.at) return words.answersNoKey(name);
+      return server.authType === 'oauth' ? words.signInAccepted(name, when(status.at, arabic)) : words.keyAccepted(name, when(status.at, arabic));
+    case 'refused':
+      return server.connectionId ? words.refusedShared(name) : words.refused(name);
+    case 'signin-expired':
+      return words.expired(name);
+    case 'signin-needed':
+      return words.needsSignIn(name);
+    case 'not-signed-in':
+      return words.notSignedIn(name);
+    case 'signed-in':
+      return words.signedIn(name);
+    case 'unchecked':
+      return status.tested ? words.cantTell(name) : words.pressTestKey;
+    case 'not-answering':
+      return words.notAnswering(name);
+    case 'failed':
+      return words.failed(name);
+    case 'not-tested':
+      return words.pressTest;
+  }
+}
+
+function Fold({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <details className="group min-w-0">
+      <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="h-4 w-4 shrink-0 transition-transform group-open:rotate-90 rtl:rotate-180 rtl:group-open:rotate-90" aria-hidden="true" />
+        {title}
+      </summary>
+      <div className="min-w-0 pb-2 ps-6 text-sm text-muted-foreground">{children}</div>
+    </details>
+  );
+}
+
+export function AppCard({
+  server,
+  words,
+  arabic,
+  testing,
+  testBroke,
+  signingIn,
+  onTest,
+  onToggle,
+  onDelete,
+  onReplaceKey,
+  onSignIn,
+}: {
+  server: McpServer;
+  words: AppCardWords;
+  arabic: boolean;
+  testing: boolean;
+  testBroke: boolean;
+  signingIn: boolean;
+  onTest: () => void;
+  onToggle: () => void;
+  onDelete: () => void;
+  onReplaceKey: () => void;
+  onSignIn: () => void;
+}) {
+  const status = appStatus({
+    ...server,
+    hasHeaders: Object.keys(server.headers ?? {}).length > 0,
+  });
+  const [pill, dot] = PILL[TONE[status.kind]];
+  const test = server.lastTestResult;
+  const ownKey = hasOwnKey(server);
+  const refused = status.kind === 'refused';
+  const needsSignIn = server.authType === 'oauth' && (status.kind === 'signin-expired' || status.kind === 'not-signed-in');
+  const header = server.keyHeader;
+  const said = test && !test.success ? test.errorBody || test.error : null;
+  const names = test?.toolNames ?? [];
+
+  return (
+    <article dir={arabic ? 'rtl' : undefined} lang={arabic ? 'ar' : undefined} className="grid min-w-0 gap-4 rounded-2xl border bg-card p-4 sm:p-5" data-testid="app-card">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <h3 className="orbit-display text-lg font-semibold [overflow-wrap:anywhere]">
+              <bdi>{server.name}</bdi>
+            </h3>
+            <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-[13px] font-semibold', pill)} data-testid="app-status">
+              <i className={cn('h-2 w-2 rounded-full', dot)} aria-hidden="true" />
+              {words.status[status.kind]}
+              {SINCE.has(status.kind) && status.at ? ` · ${when(status.at, arabic)}` : ''}
+            </span>
+          </div>
+          {server.serverUrl && (
+            <a
+              href={server.serverUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              dir="ltr"
+              className="inline-flex max-w-full items-center gap-1 text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+            >
+              <span className="truncate">{server.serverUrl}</span>
+              <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+            </a>
+          )}
+        </div>
+        <label className="flex min-h-11 shrink-0 items-center gap-2 text-sm">
+          <Switch aria-label={words.switchLabel(server.name)} checked={server.enabled} onCheckedChange={onToggle} />
+          {server.enabled ? words.on : words.off}
+        </label>
+      </div>
+
+      <p className="max-w-2xl text-[15px] leading-relaxed" data-testid="app-status-line">
+        {line(server, status, words, arabic)}
+      </p>
+      {status.kind === 'failed' && test?.error && <p className="-mt-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">{test.error}</p>}
+      {server.authType === 'oauth' && server.oauthReconnectRequired && server.oauthReconnectReason && (
+        <p className="-mt-2 text-sm text-amber-700 dark:text-amber-300">{server.oauthReconnectReason}</p>
+      )}
+
+      {needsSignIn && (
+        <div>
+          <Button className="h-11 px-5 max-sm:w-full" onClick={onSignIn} disabled={signingIn}>
+            {signingIn ? <Loader2 className="animate-spin" aria-hidden="true" /> : <LogIn aria-hidden="true" />}
+            {status.kind === 'signin-expired' ? words.reconnect : words.connect}
+          </Button>
+        </div>
+      )}
+
+      {refused && ownKey && (
+        <>
+          <div>
+            <Button className="h-11 px-5 max-sm:w-full" onClick={onReplaceKey}>
+              <KeyRound aria-hidden="true" /> {words.replaceKey}
+            </Button>
+          </div>
+          <div className="max-w-2xl rounded-xl border bg-background/50 px-4 pb-1 pt-3.5" data-testid="app-what-to-check">
+            <p className="text-sm font-semibold">{words.whatToCheck}</p>
+            <ol className="mt-2 grid list-inside list-decimal gap-2 text-sm leading-relaxed text-muted-foreground marker:font-semibold marker:text-foreground">
+              <li>
+                <b className="font-semibold text-foreground">{words.checkKey}</b> {words.checkKeyHow}
+              </li>
+              {server.authType === 'api-key' && header && (
+                <li>
+                  <b className="font-semibold text-foreground">{words.checkHeader}</b>{' '}
+                  {isGoogleApi(server.serverUrl) && header.toLowerCase() !== GOOGLE_KEY_HEADER.toLowerCase()
+                    ? words.googleLooksFor(GOOGLE_KEY_HEADER, header)
+                    : words.headerSetTo(header)}
+                </li>
+              )}
+            </ol>
+            {said ? (
+              <div className="mt-2 border-t">
+                <Fold title={words.appSaid}>
+                  <pre dir="ltr" className="whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]">
+                    {said}
+                  </pre>
+                </Fold>
+              </div>
+            ) : (
+              <div className="pb-2.5" />
+            )}
+          </div>
+        </>
+      )}
+
+      {names.length > 0 && (
+        <div className="-my-2 min-w-0">
+          <Fold title={words.things(test?.toolCount ?? names.length, !!test?.incomplete)}>
+            <span dir="ltr" className="block [overflow-wrap:anywhere]">
+              {names.join(', ')}
+            </span>
+          </Fold>
+        </div>
+      )}
+
+      {testBroke && (
+        <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+          {words.testBroke}
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2 border-t pt-4">
+        <Button variant="outline" className="h-11" onClick={onTest} disabled={testing}>
+          {testing ? <Loader2 className="animate-spin" aria-hidden="true" /> : <TestTube aria-hidden="true" />}
+          {testing ? words.testing : words.test}
+        </Button>
+        {ownKey && !refused && (
+          <Button variant="outline" className="h-11" onClick={onReplaceKey}>
+            <KeyRound aria-hidden="true" /> {words.replaceKey}
+          </Button>
+        )}
+        <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <Button variant="ghost" className="h-11 text-destructive hover:text-destructive" aria-label={`Delete ${server.name}`}>
+              <Trash2 aria-hidden="true" />
+              {words.delete}
+            </Button>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Delete app</AlertDialogTitle>
+              <AlertDialogDescription>
+                Are you sure you want to delete &ldquo;{server.name}&rdquo;? This action cannot be undone. The Brick will lose access to this app.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={onDelete}>
+                Delete
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </div>
+    </article>
+  );
+}

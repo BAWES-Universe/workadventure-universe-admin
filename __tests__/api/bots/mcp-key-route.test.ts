@@ -1,0 +1,94 @@
+/**
+ * POST /api/bots/:id/mcp-servers/:serverId/key: replacing a Brick's own key. Checked first; a refused key leaves the saved one.
+ */
+import { NextRequest } from 'next/server';
+import { POST } from '@/app/api/bots/[id]/mcp-servers/[serverId]/key/route';
+import { prisma } from '@/lib/db';
+import { checkMcpApp } from '@/lib/mcp/check-app';
+import { markToolReconnected } from '@/lib/tool-signin';
+import { recordCheck } from '@/lib/mcp/record-check';
+
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
+jest.mock('@/lib/bot-permissions', () => ({ canManageBotMcpServers: jest.fn() }));
+jest.mock('@/lib/encryption', () => ({ encryptApiKey: (value: string) => `enc:${value}`, decryptApiKey: (value: string) => value.replace(/^enc:/, '') }));
+jest.mock('@/lib/mcp/check-app', () => ({ checkMcpApp: jest.fn() }));
+jest.mock('@/lib/mcp/record-check', () => ({ recordCheck: jest.fn(), storedResult: jest.fn(() => ({ kept: true })) }));
+jest.mock('@/lib/tool-signin', () => ({ markToolReconnected: jest.fn() }));
+jest.mock('@/lib/db', () => ({ prisma: { botMcpServer: { findUnique: jest.fn(), updateMany: jest.fn(), update: jest.fn() } } }));
+
+const db = prisma.botMcpServer as unknown as Record<'findUnique' | 'updateMany' | 'update', jest.Mock>;
+const check = checkMcpApp as jest.Mock;
+const ROW = { id: 's1', botId: 'b1', connectionId: null, serverUrl: 'https://stitch.googleapis.com/mcp', authType: 'api-key', authConfig: 'enc:old', headers: null as Record<string, string> | null, keyHeader: 'X-API-Key' as string | null };
+const call = async (body: unknown, token = 'token') => {
+  const response = await POST(
+    new NextRequest('http://localhost/api/bots/b1/mcp-servers/s1/key', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+    { params: Promise.resolve({ id: 'b1', serverId: 's1' }) },
+  );
+  return { status: response.status, body: await response.json() };
+};
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  process.env.ADMIN_API_TOKEN = 'token';
+  db.findUnique.mockResolvedValue(ROW);
+  db.updateMany.mockResolvedValue({ count: 1 });
+  check.mockResolvedValue({ success: true, check: 'accepted', toolCount: 18, toolNames: [] });
+});
+
+it('saves a key the app accepts, under the header chosen, and records it', async () => {
+  const { body } = await call({ key: 'new', header: 'X-Goog-Api-Key' });
+  expect(body).toMatchObject({ saved: true, check: 'accepted' });
+  expect(check).toHaveBeenCalledWith(expect.objectContaining({ authConfig: 'enc:new', keyHeader: null }));
+  // Google's own name is not stored: it keeps following the address
+  expect(db.updateMany.mock.calls[0][0].data).toEqual({ authConfig: 'enc:new', keyHeader: null });
+  expect(db.updateMany.mock.calls[0][0].where).toMatchObject({ authConfig: 'enc:old', keyHeader: 'X-API-Key' });
+  expect(markToolReconnected).toHaveBeenCalledWith('s1', null);
+  expect(recordCheck).toHaveBeenCalled();
+});
+
+it('does not save a key the app refuses: the one in use stays', async () => {
+  check.mockResolvedValue({ success: false, check: 'refused', toolCount: 18, toolNames: [], status: 401 });
+  const { body } = await call({ key: 'wrong' });
+  expect(body).toMatchObject({ saved: false, check: 'refused', status: 401 });
+  expect(db.updateMany).not.toHaveBeenCalled();
+  expect(markToolReconnected).not.toHaveBeenCalled();
+  expect(recordCheck).not.toHaveBeenCalled();
+});
+
+it('keeps the saved key when only the header name changes', async () => {
+  await call({ header: 'X-Goog-Api-Key' });
+  expect(db.updateMany.mock.calls[0][0].data).toEqual({ authConfig: 'enc:old', keyHeader: null });
+});
+
+it('saves a key that cannot be checked and says so', async () => {
+  check.mockResolvedValue({ success: true, check: 'unchecked', toolCount: 2, toolNames: [] });
+  expect((await call({ key: 'new' })).body).toMatchObject({ saved: true, check: 'unchecked' });
+  expect(db.updateMany).toHaveBeenCalled();
+});
+
+it('takes away an extra header of the same name, which would be sent in the key’s place', async () => {
+  db.findUnique.mockResolvedValue({ ...ROW, headers: { 'x-goog-api-key': 'stale', 'X-Tenant': '1' } });
+  await call({ key: 'new', header: 'X-Goog-Api-Key' });
+  expect(db.updateMany.mock.calls[0][0].data.headers).toEqual({ 'X-Tenant': '1' });
+});
+
+it('turns away a header name the request itself uses, and a key that cannot be sent', async () => {
+  expect((await call({ key: 'new', header: 'Cookie' })).status).toBe(400);
+  expect((await call({ key: 'ne—w' })).status).toBe(400);
+  expect(check).not.toHaveBeenCalled();
+});
+
+it('is not for an app lent to the Brick, an app with no key, or a stranger', async () => {
+  db.findUnique.mockResolvedValue({ ...ROW, connectionId: 'c1' });
+  expect((await call({ key: 'new' })).status).toBe(409);
+  db.findUnique.mockResolvedValue({ ...ROW, authType: 'oauth' });
+  expect((await call({ key: 'new' })).status).toBe(400);
+  expect((await call({ key: 'new' }, 'wrong')).status).toBe(401);
+});
+
+it('says so when the app was changed while the key was being checked', async () => {
+  db.updateMany.mockResolvedValue({ count: 0 });
+  expect((await call({ key: 'new' })).status).toBe(409);
+  expect(markToolReconnected).not.toHaveBeenCalled();
+});

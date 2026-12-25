@@ -16,8 +16,9 @@ function visibleWords(source: string) {
 
 describe('one name: Apps (#2001, I1)', () => {
   const pages = ['app/admin/bots/[id]/mcp-servers/page.tsx', 'app/admin/bots/mcp-servers/page.tsx'];
+  const card = ['app/admin/bots/[id]/mcp-servers/app-card.tsx', 'app/admin/bots/[id]/mcp-servers/app-card-words.ts', 'app/admin/bots/[id]/mcp-servers/replace-key-sheet.tsx'];
 
-  it.each(pages)('%s never says MCP server, tool server or connector to a person', (page) => {
+  it.each([...pages, ...card])('%s never says MCP server, tool server or connector to a person', (page) => {
     const words = visibleWords(read(page));
     expect(words).not.toMatch(/MCP servers?\b/);
     expect(words).not.toMatch(/tool servers?/i);
@@ -46,7 +47,7 @@ describe('one name: Apps (#2001, I1)', () => {
 
   it('the lost sign-in notice says apps, never tools', () => {
     const notice = describeToolSignIn({ botId: 'b', bot: 'Brick', universe: null, servers: [{ id: 's', name: 'Tavily', kind: 'key', at: '2026-11-12T00:00:00Z' }] });
-    expect(notice.body).toContain('apps page');
+    expect(notice.body).toContain('Tap to replace it.');
     expect(notice.body).not.toMatch(/\btools?\b/i);
   });
 });
