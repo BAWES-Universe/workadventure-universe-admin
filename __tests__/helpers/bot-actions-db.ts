@@ -154,4 +154,6 @@ export const fakePrisma: any = {
   botActionGrant: grants,
   // No rollback here: each rule under test is one conditional update, which is what the tests check.
   $transaction: async (run: (tx: any) => Promise<unknown>) => run(fakePrisma),
+  // The only raw queries are the holds on an App's row (rows of this stand-in are never held)
+  $queryRaw: async () => [],
 };

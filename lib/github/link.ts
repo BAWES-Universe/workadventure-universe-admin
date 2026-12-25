@@ -7,7 +7,7 @@ import { gitHubToken, GITHUB_SOURCE } from '@/lib/github/connection';
 import { checkWorkflows, GITHUB_TOOLS, isGitHubTool, repoOfCall, runGitHubTool, takesOneRepo, WORKFLOW_TOOLS, type ToolResult, type WorkflowPins } from '@/lib/github/tools';
 import { CHANGE_WORKFLOWS } from '@/lib/github/actions';
 import { WORKFLOW_WORDS } from '@/lib/github/workflow-change';
-import { digestOf } from '@/lib/bot-actions';
+import { digestOf, endedSinceClaim, ENDED_SINCE_WORDS } from '@/lib/bot-actions';
 import type { ActionJudge } from '@/lib/app-actions/grant';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { offWords, refusalAnswer } from '@/lib/app-actions/link-guard';
@@ -258,6 +258,8 @@ export async function linkGitHub(
       if (token.status === 'reconnect') {
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
       }
+      // The last step before anything is kept or sent, after the token was read: a card ended since it was claimed sends nothing
+      if (await endedSinceClaim(input.botId, input.callId)) return { status: 'done', answer: refusalAnswer(id, ENDED_SINCE_WORDS) };
       if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, callId: input.callId, tool: params.name }))) {
         return { status: 'already_asked' };
       }

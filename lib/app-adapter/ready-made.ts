@@ -26,7 +26,7 @@ import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
 import { readAccountAfterSignIn } from '@/lib/app-account';
-import { endApprovalsForSignIn } from '@/lib/bot-actions';
+import { endApprovalsForSignIn, endedSinceClaim, ENDED_SINCE_WORDS } from '@/lib/bot-actions';
 import { inOneWrite } from '@/lib/in-one-write';
 import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
@@ -274,9 +274,13 @@ async function restartIfNotSignedIn(
   if (connectKind === 'none') {
     if (existing.providerConfirmedAt && !existing.signInLostAt) return { id: existing.id, redirectUrl: null, created: false };
     const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
-    await db.appConnection.update({
-      where: { id: existing.id },
-      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind, accountAddress: null, accountCheckedAt: null },
+    await inOneWrite(db, async (tx) => {
+      await tx.appConnection.update({
+        where: { id: existing.id },
+        data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind, accountAddress: null, accountCheckedAt: null },
+      });
+      // It had an account and now names none: what was approved for that account ends
+      if (existing.providerAccountId) await endApprovalsForSignIn(tx, { connectionId: existing.id });
     });
     return { id: existing.id, redirectUrl: null, created: false };
   }
@@ -472,6 +476,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
         return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
       }
     }
+    // The last step before anything is counted or sent, after the account was read: a card ended since it was claimed sends nothing
+    if (await endedSinceClaim(input.botId, input.callId)) return { status: 'done', answer: refusalAnswer(input.message.id, ENDED_SINCE_WORDS) };
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
@@ -638,6 +644,9 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     await signInNowNeeded(connection);
     return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
   }
+
+  // The last step before anything is counted or sent, after the account was read: a card ended since it was claimed sends nothing
+  if (await endedSinceClaim(input.botId, input.callId)) return { status: 'done', ok: false, data: { error: ENDED_SINCE_WORDS } };
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };

@@ -10,6 +10,16 @@ import { prisma } from '@/lib/db';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
+    // Each write is its own step with the row held; what a new token ends is tested on a real database (app-approvals-races-db)
+    $transaction: jest.fn(async (run: (tx: unknown) => Promise<unknown>) =>
+      run({
+        ...jest.requireMock('@/lib/db').prisma,
+        $queryRaw: jest.fn(async () => []),
+        botActionRequest: { findMany: jest.fn(async () => []) },
+        botActionGrant: { updateMany: jest.fn(async () => ({ count: 0 })) },
+        botActionAttempt: { updateMany: jest.fn(async () => ({ count: 0 })) },
+      }),
+    ),
     botMcpServer: {
       findUnique: jest.fn(),
       update: jest.fn(),

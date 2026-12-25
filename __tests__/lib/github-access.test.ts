@@ -14,8 +14,14 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(async (run: (tx: unknown) => Promise<unknown>) => {
       const { prisma } = jest.requireMock('@/lib/db');
-      return run({ ...prisma, $queryRaw: jest.fn(async () => (connectionHeld ? [{ one: 1 }] : [])) });
+      // The raw reads are the connection's row, and the account a repository key belongs to
+      const $queryRaw = jest.fn(async (parts: TemplateStringsArray, connectionId: string, repo: string) =>
+        parts[0].includes('github_repo_keys') ? [{ login: keys.get(`${connectionId}|${repo}`)?.login ?? null }] : connectionHeld ? [{ one: 1 }] : [],
+      );
+      return run({ ...prisma, $queryRaw });
     }),
+    // No Brick uses the connection here, so there is nothing approved to end
+    botMcpServer: { findMany: jest.fn(async () => []) },
     appConnection: {
       findFirst: jest.fn(async () => connectionRow),
       findUnique: jest.fn(async () => connectionRow),

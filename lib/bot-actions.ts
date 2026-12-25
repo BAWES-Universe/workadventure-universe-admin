@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { z } from 'zod';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
@@ -43,7 +43,7 @@ export type ActionHeading = (typeof HEADINGS)[number];
 export const STATUSES = ['waiting', 'approved', 'running', 'done', 'failed', 'couldntConfirm', 'closed'] as const;
 export type ActionStatus = (typeof STATUSES)[number];
 
-export const CLOSED_REASONS = ['declined', 'superseded', 'expired', 'stale', 'cancelled', 'revoked'] as const;
+export const CLOSED_REASONS = ['declined', 'superseded', 'expired', 'stale', 'cancelled', 'revoked', 'signed_in_again'] as const;
 export type ClosedReason = (typeof CLOSED_REASONS)[number];
 
 export const DECISIONS = ['approve', 'approveAndRemember', 'decline'] as const;
@@ -175,6 +175,29 @@ async function load(db: Db, botId: string, id: string): Promise<RequestRow> {
   const row = await db.botActionRequest.findFirst({ where: { id, botId }, include: { attempts: true } });
   if (!row) throw new BotActionError(404, 'not_found', 'No such action');
   return row;
+}
+
+/* ---------------------------------- holding --------------------------------- */
+
+/*
+ * A card and a remembered approval name an App by the Brick's row for it (`connectionRef`). Whatever acts on one holds that row, shared, until
+ * its own write commits; whatever ends them holds it for itself first. So each waits for the other: nothing is saved, claimed or answered beside
+ * a new sign-in that is being written. Everyone takes the App's row BEFORE any card or approval, so two of them never wait for each other.
+ */
+
+async function holdApp(db: Db, botId: string, connectionRef: string | null): Promise<void> {
+  if (connectionRef) await db.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE "id" = ${connectionRef} AND "bot_id" = ${botId} FOR SHARE`;
+}
+
+/** The request as it is once its App is held: read again, since an end of approvals that was waited for may have closed it. */
+async function loadHeld(db: Db, botId: string, id: string): Promise<RequestRow> {
+  await holdApp(db, botId, (await load(db, botId, id)).connectionRef);
+  return load(db, botId, id);
+}
+
+/** For an end of approvals: the Apps' rows, always in the same order. */
+async function holdToEnd(db: Db, rows: Prisma.Sql): Promise<void> {
+  await db.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE ${rows} ORDER BY "id" FOR NO KEY UPDATE`;
 }
 
 /**
@@ -327,24 +350,28 @@ export async function createRequest(
   }
 
   try {
-    const row = await prisma.botActionRequest.create({
-      data: {
-        botId,
-        proposalKey: input.proposalKey,
-        requesterKey: input.requesterKey,
-        conversationKey: input.conversationKey,
-        connectionRef,
-        toolName: input.toolName,
-        heading: input.heading,
-        toolFingerprint: input.toolFingerprint,
-        policyRevision: input.policyRevision,
-        arguments: encryptApiKey(encoded),
-        argumentsDigest: digest,
-        rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
-        coversWorkflows: input.coversWorkflows === true,
-        reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
-      },
-      include: { attempts: true },
+    const row = await prisma.$transaction(async (tx) => {
+      // Not beside a new sign-in being saved: a card saved before it commits would be asked under the old one and run under the new
+      await holdApp(tx, botId, connectionRef);
+      return tx.botActionRequest.create({
+        data: {
+          botId,
+          proposalKey: input.proposalKey,
+          requesterKey: input.requesterKey,
+          conversationKey: input.conversationKey,
+          connectionRef,
+          toolName: input.toolName,
+          heading: input.heading,
+          toolFingerprint: input.toolFingerprint,
+          policyRevision: input.policyRevision,
+          arguments: encryptApiKey(encoded),
+          argumentsDigest: digest,
+          rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
+          coversWorkflows: input.coversWorkflows === true,
+          reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
+        },
+        include: { attempts: true },
+      });
     });
     return { action: toView(row), created: true };
   } catch (error) {
@@ -400,7 +427,7 @@ export async function decide(
   now: Date = new Date(),
 ): Promise<DecideResult> {
   return prisma.$transaction(async (tx) => {
-    const row = await load(tx, botId, id);
+    const row = await loadHeld(tx, botId, id);
     if (row.requesterKey !== input.actorKey) {
       throw new BotActionError(403, 'not_requester', 'Only the person who asked can answer');
     }
@@ -582,7 +609,7 @@ export async function claim(
   now: Date = new Date(),
 ): Promise<ClaimResult> {
   return prisma.$transaction(async (tx) => {
-    const row = await load(tx, botId, id);
+    const row = await loadHeld(tx, botId, id);
     if (await closeIfLapsed(tx, row, now)) return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     if (row.status !== 'approved') return { claimed: false as const, reason: row.status as ActionStatus, action: toView(row) };
     // A step of a goal or task starts only while that goal or task is going: paused, done or deleted (or its Brick switched off) since the
@@ -629,7 +656,7 @@ export async function finishAttempt(
   now: Date = new Date(),
 ): Promise<ActionView> {
   return prisma.$transaction(async (tx) => {
-    const row = await load(tx, botId, id);
+    const row = await loadHeld(tx, botId, id);
     const attempt = row.attempts.find((a) => a.id === input.attemptId);
     if (!attempt) throw new BotActionError(404, 'attempt_not_found', 'No such attempt');
     if (row.status !== 'running' || attempt.state !== 'claimed') {
@@ -643,6 +670,8 @@ export async function finishAttempt(
     if (marked.count !== 1) throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
 
     const lapsed = !row.startBy || row.startBy <= now;
+    // What it was approved for ended while it ran (`endWhat`): not sent means not sent again
+    const ended = ENDED_WHILE_RUNNING.find((reason) => reason === attempt.outcomeClass);
     const next: Prisma.BotActionRequestUncheckedUpdateManyInput =
       input.outcome === 'succeeded'
         ? { status: 'done', finishedAt: now }
@@ -650,8 +679,8 @@ export async function finishAttempt(
           ? { status: 'failed', finishedAt: now }
           : input.outcome === 'uncertain'
             ? { status: 'couldntConfirm' }
-            : lapsed
-              ? { status: 'closed', closedReason: 'stale', finishedAt: now }
+            : ended || lapsed
+              ? { status: 'closed', closedReason: ended ?? 'stale', finishedAt: now }
               : { status: 'approved' };
     if (!(await move(tx, row, ['running'], next, input.outcome === 'notSent' ? 'unsent' : 'finish', null))) {
       throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
@@ -738,21 +767,25 @@ export async function findGrant(
   now: Date = new Date(),
 ): Promise<{ grantId: string; scope: RememberScope } | null> {
   if (input.heading === 'deletesOrSends') return null;
-  const candidates = await prisma.botActionGrant.findMany({
-    where: {
-      botId,
-      requesterKey: input.requesterKey,
-      conversationKey: input.conversationKey,
-      connectionRef: input.connectionRef ?? null,
-      toolName: input.toolName,
-      heading: input.heading,
-      toolFingerprint: input.toolFingerprint,
-      policyRevision: input.policyRevision,
-      revokedAt: null,
-      idleExpiresAt: { gt: now },
-      absoluteExpiresAt: { gt: now },
-    },
-    orderBy: { createdAt: 'desc' },
+  const candidates = await prisma.$transaction(async (tx) => {
+    // A new sign-in being saved is waited for: no approval of the old one is answered beside it
+    await holdApp(tx, botId, input.connectionRef ?? null);
+    return tx.botActionGrant.findMany({
+      where: {
+        botId,
+        requesterKey: input.requesterKey,
+        conversationKey: input.conversationKey,
+        connectionRef: input.connectionRef ?? null,
+        toolName: input.toolName,
+        heading: input.heading,
+        toolFingerprint: input.toolFingerprint,
+        policyRevision: input.policyRevision,
+        revokedAt: null,
+        idleExpiresAt: { gt: now },
+        absoluteExpiresAt: { gt: now },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
   });
   for (const grant of candidates) {
     const scope = rememberScopeSchema.safeParse(grant.scope);
@@ -826,6 +859,34 @@ export async function revokeGrants(
 /** Why a Brick's remembered approvals ended when its owner deleted it (game #1996). Not a reason the bot server sends. */
 export const ENDED_BY_DELETE = 'brick_deleted';
 
+/** Why a remembered approval ended when the app it was for was taken away from a Brick or disconnected (game #2001). */
+export const ENDED_BY_APP_REMOVED = 'app_removed';
+
+/** Why a remembered approval or a card ended when the App it is for was signed in again, or given another key. */
+export const ENDED_BY_SIGN_IN = 'signed_in_again';
+
+/** What a run that was already started is marked with (its attempt's `outcomeClass`, until it finishes) when what it was approved for ends. */
+const ENDED_WHILE_RUNNING = ['revoked', ENDED_BY_SIGN_IN] as const;
+
+/**
+ * Ends what `where` covers, inside the caller's transaction, the Apps' rows already held. Cards that wait or were approved and not started are
+ * closed FIRST and remembered approvals revoked after: a tap that got its card before it was closed has saved its "allow more" by then, so it
+ * is revoked too. A run already started keeps its own record, and is marked: the last step before a send refuses it (`endedSinceClaim`), and if
+ * it was not sent it is not tried again (`finishAttempt`).
+ */
+async function endWhat(
+  db: Db,
+  where: { botId: string } | { connectionRef: { in: string[] } },
+  closedReason: (typeof ENDED_WHILE_RUNNING)[number],
+  grantReason: string,
+  now: Date,
+): Promise<{ grants: number; requests: number }> {
+  const requests = await closeOpenCards(db, where, closedReason, 'revoke', now);
+  const grants = await db.botActionGrant.updateMany({ where: { ...where, revokedAt: null }, data: { revokedAt: now, revokedReason: grantReason } });
+  await db.botActionAttempt.updateMany({ where: { state: 'claimed', request: { ...where, status: 'running' } }, data: { outcomeClass: closedReason } });
+  return { grants: grants.count, requests };
+}
+
 /**
  * Everything a bot was allowed ends now (game #1996, a Brick its owner deletes): every remembered approval of it is
  * revoked, and every card of it that waits, or was approved and has not started, is closed. None of them comes back when
@@ -833,12 +894,9 @@ export const ENDED_BY_DELETE = 'brick_deleted';
  * record, so an action whose outcome is not known is never sent a second time (see BotActionAttempt).
  */
 export async function endAllApprovals(db: Db, botId: string, now: Date = new Date()): Promise<{ grants: number; requests: number }> {
-  const grants = await db.botActionGrant.updateMany({ where: { botId, revokedAt: null }, data: { revokedAt: now, revokedReason: ENDED_BY_DELETE } });
-  return { grants: grants.count, requests: await closeOpenCards(db, { botId }, 'revoked', 'revoke', now) };
+  await holdToEnd(db, Prisma.sql`"bot_id" = ${botId}`);
+  return endWhat(db, { botId }, 'revoked', ENDED_BY_DELETE, now);
 }
-
-/** Why a remembered approval ended when the app it was for was taken away from a Brick or disconnected (game #2001). */
-export const ENDED_BY_APP_REMOVED = 'app_removed';
 
 /**
  * An app that a Brick used is taken away from it, or disconnected (game #2001): every remembered approval for it ends, and every
@@ -848,20 +906,8 @@ export const ENDED_BY_APP_REMOVED = 'app_removed';
  */
 export async function endApprovalsForServers(db: Db, serverIds: string[], now: Date = new Date()): Promise<{ grants: number; requests: number }> {
   if (serverIds.length === 0) return { grants: 0, requests: 0 };
-  const grants = await db.botActionGrant.updateMany({ where: { connectionRef: { in: serverIds }, revokedAt: null }, data: { revokedAt: now, revokedReason: ENDED_BY_APP_REMOVED } });
-  return { grants: grants.count, requests: await closeOpenCards(db, { connectionRef: { in: serverIds } }, 'revoked', 'revoke', now) };
-}
-
-/** Why a remembered approval or a card ended when the App it is for was signed in again, or given another key. */
-export const ENDED_BY_SIGN_IN = 'signed_in_again';
-
-/** Whether anything approved or waiting is tied to this connection, so that a new sign-in has something to end. */
-export async function hasApprovalsFor(db: Db, connectionId: string): Promise<boolean> {
-  const serverIds = (await db.botMcpServer.findMany({ where: { connectionId }, select: { id: true } })).map((row) => row.id);
-  if (serverIds.length === 0) return false;
-  const where = { connectionRef: { in: serverIds } };
-  if (await db.botActionGrant.findFirst({ where: { ...where, revokedAt: null }, select: { id: true } })) return true;
-  return !!(await db.botActionRequest.findFirst({ where: { ...where, status: { in: ['waiting', 'approved', 'running'] } }, select: { id: true } }));
+  await holdToEnd(db, Prisma.sql`"id" IN (${Prisma.join(serverIds)})`);
+  return endWhat(db, { connectionRef: { in: serverIds } }, 'revoked', ENDED_BY_APP_REMOVED, now);
 }
 
 /**
@@ -873,12 +919,27 @@ export async function hasApprovalsFor(db: Db, connectionId: string): Promise<boo
 export async function endApprovalsForSignIn(db: Db, target: { connectionId: string } | { serverId: string }, now: Date = new Date()): Promise<void> {
   const serverIds = 'serverId' in target ? [target.serverId] : (await db.botMcpServer.findMany({ where: { connectionId: target.connectionId }, select: { id: true } })).map((row) => row.id);
   if (serverIds.length === 0) return;
-  const where = { connectionRef: { in: serverIds } };
-  await db.botActionGrant.updateMany({ where: { ...where, revokedAt: null }, data: { revokedAt: now, revokedReason: ENDED_BY_SIGN_IN } });
-  await closeOpenCards(db, where, ENDED_BY_SIGN_IN, 'revoke', now);
-  // One already started keeps its own record, but its time to start is over: if it turns out not to have been sent, it is not tried again
-  await db.botActionRequest.updateMany({ where: { ...where, status: 'running' }, data: { startBy: now } });
+  await holdToEnd(db, Prisma.sql`"id" IN (${Prisma.join(serverIds)})`);
+  await endWhat(db, { connectionRef: { in: serverIds } }, ENDED_BY_SIGN_IN, ENDED_BY_SIGN_IN, now);
 }
+
+/**
+ * Whether what this call was claimed for ended since the claim (a new sign-in, another key, the App taken away). Asked at the last server step
+ * before a send, AFTER the credential it would use was read, so a sign-in saved later cannot be the one used. `callId` is the attempt's id,
+ * sometimes with more after a colon (one call reaching several Apps, or tried again); a call that came from no card is never ended.
+ */
+export async function endedSinceClaim(botId: string, callId: string): Promise<boolean> {
+  const id = callId.split(':')[0];
+  const attempt = await prisma.botActionAttempt.findFirst({ where: { id, request: { botId } }, select: { request: { select: { connectionRef: true } } } });
+  if (!attempt) return false;
+  return prisma.$transaction(async (tx) => {
+    await holdApp(tx, botId, attempt.request.connectionRef);
+    return !!(await tx.botActionAttempt.findFirst({ where: { id, state: 'claimed', outcomeClass: { in: [...ENDED_WHILE_RUNNING] } }, select: { id: true } }));
+  });
+}
+
+/** What the Brick is told when a send is refused for that. */
+export const ENDED_SINCE_WORDS = 'Nothing was sent: this App was signed in again, or changed, after the person approved it. Ask them again.';
 
 /** One remembered approval that is still alive, as the bot's Approvals page lists it ("Allowed more right now"). */
 export interface ActiveGrantView {

@@ -7,7 +7,7 @@ import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { endApprovalsForServers } from '@/lib/bot-actions';
+import { endApprovalsForServers, endedSinceClaim } from '@/lib/bot-actions';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
 import { botUniverseId, recordUse } from '@/lib/app-uses';
@@ -140,6 +140,8 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     include: { connection: true, bot: { select: { roomId: true, ownerId: true, deletedAt: true } } },
   });
   if (!row) return null;
+  // A card whose App was signed in again, or changed, after it was claimed: nothing is sent, and nothing is counted
+  if (input.callId && (await endedSinceClaim(botId, input.callId))) return { allowed: false, reason: 'gone', viaConnection: !!row.connectionId };
   if (!row.connectionId) return { allowed: row.enabled, ...(row.enabled ? {} : { reason: 'off' as const }), viaConnection: false };
   const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });
   const connection = row.connection;

@@ -16,6 +16,11 @@ jest.mock('@/lib/db', () => ({
     // No key for one repository unless a test saves one
     gitHubRepoKey: { findUnique: jest.fn(async () => null), deleteMany: jest.fn(async () => ({ count: 0 })), count: jest.fn(async () => 0) },
     bot: { findUnique: jest.fn(async () => ({ roomId: null, ownerId: 'o', name: 'Nudge' })) },
+    // Forgetting a refused key is one step; no Brick uses the connection here, so there is nothing approved to end
+    $transaction: jest.fn(async (run: (tx: unknown) => Promise<unknown>) => run({ ...jest.requireMock('@/lib/db').prisma, $queryRaw: jest.fn(async () => []) })),
+    botMcpServer: { findMany: jest.fn(async () => []) },
+    // No call here came from a card
+    botActionAttempt: { findFirst: jest.fn(async () => null) },
     meterEvent: {
       deleteMany: jest.fn(async ({ where }: { where: { eventId: string } }) => ({ count: written.delete(where.eventId) ? 1 : 0 })),
     },

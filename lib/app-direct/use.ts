@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { checkAppUse, type AppUseVerdict } from '@/lib/app-connections';
+import { endedSinceClaim } from '@/lib/bot-actions';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
 import { reportKeyNoAnswer, reportKeyWorked, reportToolSignIn } from '@/lib/tool-signin';
@@ -104,6 +105,11 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
   // The key was replaced while this call was being set up: build it again once with the new key, never send the old one
   if (taken === 'stale') return again ? { status: 'refused', reason: 'gone' } : runKeyApp(input, deps, true);
   if (taken === 'again') return { status: 'already_asked' };
+  // The last step before the send, after the key was read: a card ended since it was claimed (another key saved) sends nothing
+  if (await endedSinceClaim(input.botId, input.callId)) {
+    await finish(input, 'failed', null);
+    return { status: 'refused', reason: 'gone' };
+  }
 
   // The books: one logical use, paid for by the person (their own key, their own bill at the service), never a cost to Universe
   await recordMeterEvent({

@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
-import { endApprovalsForSignIn, hasApprovalsFor } from '@/lib/bot-actions';
+import { endApprovalsForSignIn } from '@/lib/bot-actions';
 import { inOneWrite } from '@/lib/in-one-write';
 
 /**
@@ -31,13 +31,11 @@ export async function confirmReadyMade(
       data: { providerConfirmedAt: now },
     });
   // The new sign-in is the one in use from here: what was asked while it was still open at the provider ends (lib/bot-actions.ts)
-  const marked = !(await hasApprovalsFor(db, connection.id))
-    ? await confirm(db)
-    : await inOneWrite(db, async (tx) => {
-        const written = await confirm(tx);
-        if (written.count > 0) await endApprovalsForSignIn(tx, { connectionId: connection.id });
-        return written;
-      });
+  const marked = await inOneWrite(db, async (tx) => {
+    const written = await confirm(tx);
+    if (written.count > 0) await endApprovalsForSignIn(tx, { connectionId: connection.id });
+    return written;
+  });
   if (marked.count > 0) return now;
   // Nothing changed: an overlapping call may have confirmed this same sign-in a moment ago, which is as good as having done it
   const again = await db.appConnection.findUnique({ where: { id: connection.id }, select: { providerAccountId: true, providerConfirmedAt: true } });
