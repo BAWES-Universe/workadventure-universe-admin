@@ -92,17 +92,18 @@ export async function answerRequestsOfMany(personIds: readonly string[], grantKe
 }
 
 /**
- * A gift was ended: a request it answered is open again for anyone it has written no credit for. Not one they have asked again since,
- * nor one a shared amount already holds credit for.
+ * A gift was ended: an Instant Apps request it answered (the only kind a gift answers) is open again for anyone it has written no credit
+ * for. Not one they have asked again since, one other credit for Apps has met since, nor one a shared amount already holds credit for.
+ * One lock query and one update, however many there are.
  */
 export async function reopenRequests(grantKey: string, programId: string, within: Prisma.TransactionClient): Promise<void> {
-  const answered = await within.meterRequest.findMany({ where: { grantKey }, select: { personId: true, what: true }, orderBy: { personId: 'asc' } });
-  for (const { personId, what } of answered) {
-    await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
-    if (await within.creditLot.findFirst({ where: { programId, OR: [{ personId }, { personId: null }] }, select: { id: true } })) continue;
-    if (await within.meterRequest.findFirst({ where: { personId, what, answeredAt: null }, select: { id: true } })) continue;
-    await within.meterRequest.updateMany({ where: { grantKey, personId, what }, data: { answeredAt: null, grantKey: null } });
-  }
+  await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('meter_request:' || one.person_id || ':apps')) FROM (SELECT person_id FROM meter_requests WHERE grant_key = ${grantKey} AND what = 'apps' ORDER BY person_id) AS one`);
+  await within.$executeRaw(Prisma.sql`
+    UPDATE meter_requests AS r SET answered_at = NULL, grant_key = NULL
+    WHERE r.grant_key = ${grantKey} AND r.what = 'apps'
+      AND NOT EXISTS (SELECT 1 FROM credit_lots l WHERE l.program_id = ${programId} AND (l.person_id = r.person_id OR l.person_id IS NULL))
+      AND NOT EXISTS (SELECT 1 FROM meter_requests o WHERE o.person_id = r.person_id AND o.what = r.what AND o.id <> r.id AND o.created_at > r.created_at)
+      AND NOT EXISTS (SELECT 1 FROM credit_lots l WHERE l.person_id = r.person_id AND 'instant_apps' = ANY(l.covers) AND l.issued_at >= r.answered_at)`);
 }
 
 /** The two team views name the Brick from its owner’s current list, never from words supplied by the caller. */

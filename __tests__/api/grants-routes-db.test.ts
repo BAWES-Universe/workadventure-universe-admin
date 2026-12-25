@@ -370,6 +370,30 @@ run('the grants routes, on the real books', () => {
     expect(await openRequestFor(noor, 'apps')).toBeNull();
   });
 
+  it('does not open an old request again when a later gift or a later request has met it', async () => {
+    const omar = await person('Omar');
+    const give = async () => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    const end = (id: string) => call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }));
+    await askForMore(omar, new Date(), 'apps');
+    const first = await give();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await askForMore(omar, new Date(), 'apps');
+    await give();
+    expect((await end(first)).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+    // Nor one that other Apps credit, written after the answer, has met
+    const noor = await person('Noor');
+    await askForMore(noor, new Date(), 'apps');
+    const forNoor = async () => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [noor] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    const unused = await forNoor();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await forNoor();
+    await ensureIssued(noor);
+    await prisma.creditLot.deleteMany({ where: { programId: unused } });
+    expect((await end(unused)).status).toBe(200);
+    expect(await openRequestFor(noor, 'apps')).toBeNull();
+  });
+
   it('saves an exception for people you pick, one rule for each category, and ends it', async () => {
     const [omar, noor] = [await person('Omar'), await person('Noor')];
     const saved = await call(postException, '/x', { method: 'POST', body: { audience: { kind: 'people', userIds: [omar, noor] }, instant_apps: { mode: 'own', amountMicros: 10 * MILLION, interval: 'monthly' }, computers: { mode: 'none' } } });
