@@ -244,7 +244,7 @@ describe('every setup', () => {
         const sent = hook({ request: { url: '/api/x?token=QUERYSECRET', headers: { ...HEADERS } }, contexts: { trace: { data: attributes() } } });
         expect(JSON.stringify(sent)).not.toMatch(PRIVATE);
         const deeper = hook({
-          message: 'the sink refused Bearer abcdefgh12345678',
+          message: new String('the sink refused Bearer abcdefgh12345678, then bEARER abcdefgh12345678'),
           extra: { job: { config: [{ apiKey: 'KEYSECRET', password: 'PASSSECRET' }] } },
           breadcrumbs: [{ category: 'fetch', data: { method: 'POST', body: 'BODYSECRET', requestBody: 'BODYSECRET', response_body: 'BODYSECRET' } }],
         });
