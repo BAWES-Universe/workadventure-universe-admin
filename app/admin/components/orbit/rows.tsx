@@ -37,8 +37,8 @@ function peopleNow(live: LiveView | null | undefined) {
     const uuids = listed.get(id) ?? new Set<string>();
     for (const person of place.people) if (!person.you) uuids.add(person.uuid);
     listed.set(id, uuids);
-    // Guests have no name to tell them apart, so each one counts.
-    unnamed.set(id, (unnamed.get(id) ?? 0) + place.guests);
+    // Nothing tells the unnamed apart, so each one counts.
+    unnamed.set(id, (unnamed.get(id) ?? 0) + place.unnamed);
   }
   const universes = new Map([...listed].map(([id, uuids]) => [id, uuids.size + (unnamed.get(id) ?? 0)]));
   return { rooms, universes, hereRooms };

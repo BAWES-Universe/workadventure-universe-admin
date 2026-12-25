@@ -4,15 +4,12 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { listAiKeys } from '@/lib/ai-keys';
 import { MAX_AI_KEYS } from '@/lib/ai-key-kinds';
-import { KEY_CHARACTERS, KEY_LOOKS_WRONG, allowKeyAttempt, keyTarget, loadModels, modelCaps, probeChat, refusedTinyRequest, type ProbeFailure } from '@/lib/ai-key-models';
+import { KEY_CHARACTERS, KEY_LOOKS_WRONG, allowKeyAttempt, keyTarget, lastFourOf, loadModels, modelCaps, probeChat, refusedTinyRequest, type ProbeFailure } from '@/lib/ai-key-models';
 import { canCallTools, noToolsWords, toolModels } from '@/lib/ai-key-model-list';
 import { encryptApiKey } from '@/lib/encryption';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 
 export const runtime = 'nodejs';
-
-/** The shortest key whose last four characters are kept to recognise it by. */
-const MIN_KEY_FOR_LAST4 = 12;
 
 const respond = (request: NextRequest, body: unknown, status = 200) => meRespond(request, body, status, 'GET, POST, OPTIONS');
 
@@ -179,8 +176,7 @@ export async function POST(request: NextRequest) {
         enabled: true,
         endpoint,
         apiKeyEncrypted: apiKey ? encryptApiKey(apiKey) : null,
-        // Only a long key keeps its last four in plain text: for a short one (an own server's "1234"), four is most of the key
-        apiKeyLast4: apiKey.length >= MIN_KEY_FOR_LAST4 ? apiKey.slice(-4) : null,
+        apiKeyLast4: lastFourOf(apiKey),
         model,
         temperature: 0.7,
         maxTokens: 500,

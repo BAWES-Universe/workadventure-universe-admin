@@ -29,6 +29,13 @@ export function notifyFriendAccepted(to: { id: string }, from: { uuid: string; n
   );
 }
 
+/** "Ali · wants to chat", to the person asked. What they wrote is not in it: it comes from someone they don't know. */
+export function notifyChatRequest(to: { id: string }, from: { uuid: string; name: string | null }) {
+  inBackground(
+    sendPushOnceADay(to.id, 'friendRequests', { title: someone(from.name), body: 'wants to chat', tag: `chat-request:${from.uuid}` }),
+  );
+}
+
 /** "BAWES · You're invited to become a member", to the person invited. */
 export function notifyInvitation(to: { id: string }, universe: { id: string; name: string }) {
   inBackground(

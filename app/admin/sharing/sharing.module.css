@@ -10,6 +10,11 @@
 .line > div:first-child { flex: 1 1 0; min-width: 0; }
 .q { margin: 0; font-size: 16px; font-weight: 700; }
 .hint { margin: 0; font-size: 13px; color: hsl(var(--muted-foreground)); }
+/* On a phone the choice goes under its question: "Friends and people in your universes" leaves no room beside it. */
+@media (max-width: 559px) {
+  .line { flex-direction: column; align-items: stretch; }
+  .line > div:first-child { flex: none; }
+}
 /* The dropdown, copied from the game's device list (USelect): a rounded field with a chevron, and a list that opens
    under it with the chosen row outlined in violet and a check. Dark is the game's own values; light borrows the tints. */
 .pickWrap { position: relative; flex: none; min-width: 134px; }

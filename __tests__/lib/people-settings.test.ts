@@ -2,6 +2,8 @@ import {
   DEFAULT_PEOPLE_SETTINGS,
   isValidPeopleSetting,
   peopleSettingsFromRows,
+  ROOM_AUDIENCES,
+  seenFromOutside,
   sharePassportFromRows,
   shareRoomFromRows,
 } from '@/lib/people-settings';
@@ -37,8 +39,8 @@ describe('people settings', () => {
 });
 
 describe('sharing', () => {
-  it('is Everyone until someone chooses otherwise, for the room and for the passport', () => {
-    expect(shareRoomFromRows([])).toBe('everyone');
+  it('is friends and people of the same universes for the room until someone chooses, and Everyone for the passport', () => {
+    expect(shareRoomFromRows([])).toBe('members');
     expect(sharePassportFromRows([])).toBe('everyone');
   });
 
@@ -51,12 +53,26 @@ describe('sharing', () => {
   it('reads either old switch, when off, as No one', () => {
     expect(shareRoomFromRows([{ key: 'people.hideLocation', value: true }])).toBe('nobody');
     expect(shareRoomFromRows([{ key: 'people.friendsSeeLocation', value: false }])).toBe('nobody');
-    expect(shareRoomFromRows([{ key: 'people.hideLocation', value: false }, { key: 'people.friendsSeeLocation', value: true }])).toBe('everyone');
+    expect(shareRoomFromRows([{ key: 'people.hideLocation', value: false }, { key: 'people.friendsSeeLocation', value: true }])).toBe('members');
   });
 
-  it('ignores a stored value that is not one of the three', () => {
-    expect(shareRoomFromRows([{ key: 'people.shareRoom', value: 'strangers' }])).toBe('everyone');
+  it('ignores a stored value that is not one of the choices', () => {
+    expect(shareRoomFromRows([{ key: 'people.shareRoom', value: 'strangers' }])).toBe('members');
+    expect(isAllowedPreferenceValue('people.shareRoom', 'members')).toBe(true);
+    expect(isAllowedPreferenceValue('people.sharePassport', 'members')).toBe(false);
     expect(sharePassportFromRows([{ key: 'people.sharePassport', value: 3 }])).toBe('everyone');
+  });
+
+  it('names someone to a stranger only if they chose Everyone, and never counts who hides', () => {
+    const stranger = { friend: false, known: false };
+    const member = { friend: false, known: true };
+    const friend = { friend: true, known: true };
+    expect(ROOM_AUDIENCES.map((choice) => [choice, seenFromOutside(choice, stranger), seenFromOutside(choice, member), seenFromOutside(choice, friend)])).toEqual([
+      ['everyone', 'named', 'named', 'named'],
+      ['members', 'counted', 'named', 'named'],
+      ['friends', 'hidden', 'hidden', 'named'],
+      ['nobody', 'hidden', 'hidden', 'hidden'],
+    ]);
   });
 
   it('turns the friends switch into the room choice, so the game and Orbit agree', () => {

@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { act, render, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 
 const GAME = 'https://play.example.test';
 const mockPush = jest.fn();
@@ -19,7 +19,7 @@ jest.mock('@/lib/client-auth', () => ({
   authenticatedFetch: (url: string, options?: RequestInit) => mockFetch(url, options),
 }));
 
-import OrbitBridge, { inviteInGame, messageInGame, openArtifactInGame, openArtifactsListInGame, useGameCapability } from '@/app/admin/components/orbit-bridge';
+import OrbitBridge, { inviteInGame, messageInGame, openArtifactInGame, openArtifactsListInGame, useGameCapability, useGameHasTabs } from '@/app/admin/components/orbit-bridge';
 import { ProfileLinks } from '@/app/admin/components/profile-card';
 
 const revision = 'rev-aaaaaaaaaaaaaaaa';
@@ -68,6 +68,22 @@ describe('OrbitBridge', () => {
     expect(posted).toContainEqual({ type: 'orbit-history', version: 1, roomRevision: revision, step: 1 });
     act(() => window.history.pushState({}, '', '/admin/bots/1'));
     expect(posted).toContainEqual({ type: 'orbit-history', version: 1, roomRevision: revision, step: 2 });
+  });
+
+  it('knows the game has You and Space as tabs only once the game says so', () => {
+    function Probe() {
+      return <span data-testid="tabs">{String(useGameHasTabs())}</span>;
+    }
+    render(
+      <>
+        <OrbitBridge onRefresh={jest.fn()} />
+        <Probe />
+      </>,
+    );
+    init();
+    expect(screen.getByTestId('tabs').textContent).toBe('false');
+    fromGame({ type: 'orbit-bridge-init', version: 1, roomRevision: revision, capabilities: ['navigate', 'tabs'] });
+    expect(screen.getByTestId('tabs').textContent).toBe('true');
   });
 
   it('answers not-ready to a request before the game said which visit it is', () => {

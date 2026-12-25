@@ -62,8 +62,10 @@ jest.mock('@/app/admin/components/shell/attention-badge', () => ({
   announceAttentionChanged: () => undefined,
 }));
 let mockOnRefresh: (() => void) | null = null;
+let mockGameHasTabs = false;
 jest.mock('@/app/admin/components/orbit-bridge', () => ({
   __esModule: true,
+  useGameHasTabs: () => mockGameHasTabs,
   default: ({ onRefresh }: { onRefresh: () => void }) => {
     mockOnRefresh = onRefresh;
     return null;
@@ -104,6 +106,7 @@ const endTask = () => act(() => new Promise<void>((resolve) => setTimeout(resolv
 
 describe('AdminShell', () => {
   beforeEach(() => {
+    mockGameHasTabs = false;
     mockPathname = '/admin';
     pendingResponses = [];
     mockAuthenticatedFetch.mockClear();
@@ -535,6 +538,14 @@ describe('AdminShell', () => {
     fireEvent.click(screen.getByTestId('sidebar-find'));
     const menu = await screen.findByRole('dialog');
     expect(menu.textContent).toContain('Your universes');
+  });
+
+  it('leaves You and Space to a game that has them as tabs, and keeps the Menu', async () => {
+    mockGameHasTabs = true;
+    await renderShell();
+    expect(screen.queryByRole('navigation', { name: 'Orbit' })).toBeNull();
+    expect(screen.queryByRole('navigation', { name: 'Orbit sections' })).toBeNull();
+    expect(screen.getAllByRole('button', { name: /menu/i }).length).toBeGreaterThan(0);
   });
 
   it('keeps the section you came from lit on a universe, world or room, and gives it back on Back', async () => {

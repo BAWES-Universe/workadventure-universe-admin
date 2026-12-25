@@ -27,6 +27,7 @@ import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText } from './key-tex
 import { RefusingActions, refusingText } from './refusing';
 import { VoiceKeyCard } from './voice-key-card';
 import { ChangeSpeechAddress } from './change-speech-address';
+import { ReplaceKey } from './replace-key';
 import { repliesInText, type VoiceLent } from './voice-key-text';
 import { VoiceModelPicker } from '../../components/ds/voice-model-picker';
 import { isVoiceKey, useVoiceKeys } from '../../hooks/use-voice-keys';
@@ -140,6 +141,8 @@ export default function AiKeysPage() {
   const [failure, setFailure] = useState<string | null>(null);
   const [lending, setLending] = useState<{ key: AnyKey; universeId?: string } | null>(null);
   const [editing, setEditing] = useState<AiKeySummary | null>(null);
+  // The key a new one is put in place of
+  const [replacing, setReplacing] = useState<AiKeySummary | null>(null);
   // The own speech server whose address is being changed (game #1874)
   const [movingSpeech, setMovingSpeech] = useState<VoiceKeySummary | null>(null);
   const [pulling, setPulling] = useState<{ key: AnyKey; lent: AnyLent } | null>(null);
@@ -148,6 +151,18 @@ export default function AiKeysPage() {
   const [loadingModels, setLoadingModels] = useState<ReadonlySet<string>>(new Set());
   const [saving, setSaving] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
+
+  // `?replace=<key>` (the game's "Put in a new key") opens that form at once. The address drops the ask, so Back or a reload doesn't open it again.
+  const savedKeys = textResult.status === 'ready' ? textResult.items : undefined;
+  useEffect(() => {
+    if (!savedKeys) return;
+    const url = new URL(window.location.href);
+    const asked = url.searchParams.get('replace');
+    if (!asked) return;
+    url.searchParams.delete('replace');
+    window.history.replaceState(null, '', url);
+    setReplacing(savedKeys.find((key) => key.id === asked) ?? null);
+  }, [savedKeys]);
 
   async function revoke(key: AnyKey) {
     setBusy(true);
@@ -457,6 +472,12 @@ export default function AiKeysPage() {
                 {checking === key.id ? 'Checking…' : 'Check now'}
               </Button>
             )}
+            {(key.address === null || key.last4 !== null) && (
+              <Button variant="outline" className="h-11 w-fit px-5" onClick={() => setReplacing(key)}>
+                <KeyRound aria-hidden="true" />
+                Replace key
+              </Button>
+            )}
             <Button variant="outline" className="h-11 w-fit px-5" onClick={() => setLending({ key })}>
               <Plus aria-hidden="true" />
               Lend to a universe
@@ -610,6 +631,16 @@ export default function AiKeysPage() {
           setEditing(null);
           retry();
           addToast({ description: `${key.name} now uses the new address`, variant: 'success', duration: 2500 });
+        }}
+      />
+
+      <ReplaceKey
+        target={replacing}
+        onClose={() => setReplacing(null)}
+        onSaved={(key) => {
+          setReplacing(null);
+          retry();
+          addToast({ description: `${key.name} uses the new key`, variant: 'success', duration: 2500 });
         }}
       />
 

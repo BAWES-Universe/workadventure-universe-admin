@@ -55,6 +55,11 @@ export function useGameCapability(capability: string): boolean {
   );
 }
 
+/** Whether the game around Orbit has the tabs Chats, Space, Map, Discover and You, so Orbit needs no bar with You and Space. */
+export function useGameHasTabs(): boolean {
+  return useGameCapability('tabs');
+}
+
 function postToGame(
   build: (
     roomRevision: string,

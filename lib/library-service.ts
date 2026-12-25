@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
+import { recordTeamCopy } from '@/lib/daily-publishing/events';
 import { prisma } from '@/lib/db';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles } from '@/lib/artifact-storage';
@@ -60,6 +61,7 @@ import {
   type LibraryAccess,
   type LibraryRights,
 } from '@/lib/library';
+import { wokaTexturesForMany } from '@/lib/woka-avatar';
 
 /**
  * The team Library (rules in lib/library.ts). A team copy is an independent copy of ONE exact version of an artifact, owned by
@@ -199,6 +201,22 @@ export function libraryPassLifeMs(): number {
 
 // ---- Who is in a Library ------------------------------------------------------------------------------------------
 
+// Fail closed: ANY active ban that has not run out keeps someone out, whether it is from this Universe, from one of its worlds, or
+// from everywhere. Bans are made per world (/api/ban, world safety) and do not take the membership away, so a world ban is the
+// ban that actually happens; waiting for a Universe-wide one would let a banned member keep the Library.
+export async function shutOut(universeId: string, userId: string, now: Date): Promise<boolean> {
+  const banned = await prisma.ban.findFirst({
+    where: {
+      userId,
+      isActive: true,
+      OR: [{ universeId }, { world: { universeId } }, { universeId: null, worldId: null }],
+      AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }],
+    },
+    select: { id: true },
+  });
+  return Boolean(banned);
+}
+
 /**
  * Is this person in the Library of this Universe right now, and what may they do there? Null for everyone else, with no
  * word on why (a guest, someone outside, someone removed, someone banned): the answer is the same.
@@ -215,19 +233,7 @@ export async function libraryAccess(universeId: string, userId: string | null | 
     prisma.user.findUnique({ where: { id: userId }, select: { isGuest: true } }),
   ]);
   if (!universe || !user || user.isGuest) return null;
-  // Fail closed: ANY active ban that has not run out keeps someone out, whether it is from this Universe, from one of its worlds, or
-  // from everywhere. Bans are made per world (/api/ban, world safety) and do not take the membership away, so a world ban is the
-  // ban that actually happens; waiting for a Universe-wide one would let a banned member keep the Library.
-  const banned = await prisma.ban.findFirst({
-    where: {
-      userId,
-      isActive: true,
-      OR: [{ universeId }, { world: { universeId } }, { universeId: null, worldId: null }],
-      AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }],
-    },
-    select: { id: true },
-  });
-  if (banned) return null;
+  if (await shutOut(universeId, userId, now)) return null;
   const owner = universe.ownerId === userId;
   const member = await prisma.universeMember.findUnique({
     where: { universeId_userId: { universeId, userId } },
@@ -238,13 +244,13 @@ export async function libraryAccess(universeId: string, userId: string | null | 
   return { universeId, userId, owner, add: true, organize: mayOrganize(owner, roles), manage: mayManage(owner, roles) };
 }
 
-interface Who {
+export interface Who {
   id: string;
   name: string;
 }
 
 /** The account a call names: signed in, not a guest. Null otherwise. */
-async function resolveUser(person: Person): Promise<Who | null> {
+export async function resolveUser(person: Person): Promise<Who | null> {
   if (!person.signedIn || !person.identifier) return null;
   const user = await findUserByIdentifier(person.identifier);
   if (!user || user.isGuest) return null;
@@ -252,7 +258,7 @@ async function resolveUser(person: Person): Promise<Who | null> {
 }
 
 /** The person and their place in this Universe's Library, or the one answer for everything else. */
-async function requireMember(universeId: string, person: Person, now: Date): Promise<{ who: Who; access: LibraryAccess }> {
+export async function requireMember(universeId: string, person: Person, now: Date): Promise<{ who: Who; access: LibraryAccess }> {
   const who = await resolveUser(person);
   const access = who ? await libraryAccess(universeId, who.id, now) : null;
   if (!who || !access) throw notFound();
@@ -272,7 +278,7 @@ type ItemRow = Prisma.LibraryItemGetPayload<{ include: { shelfItems: { select: {
 const ITEM_INCLUDE = { shelfItems: { select: { shelfId: true } } } as const;
 
 /** An item as a member of its Universe may see it, with their place there. Never what a non-member may. */
-async function loadForMember(itemId: string, person: Person, now: Date): Promise<{ item: ItemRow; who: Who; access: LibraryAccess }> {
+export async function loadForMember(itemId: string, person: Person, now: Date): Promise<{ item: ItemRow; who: Who; access: LibraryAccess }> {
   const item = await prisma.libraryItem.findUnique({ where: { id: itemId }, include: ITEM_INCLUDE });
   if (!item) throw notFound();
   const { who, access } = await requireMember(item.universeId, person, now);
@@ -289,12 +295,18 @@ export interface LibraryItemView {
   /** The Brick that made it, and the person who added it, by the names they had then. Credit stays when they leave. */
   makerName: string;
   addedByName: string;
+  /** Their avatar as it is now, bottom layer first; left out where there is none. */
+  addedByWoka?: string[];
   latestVersion: number;
   createdAt: string;
   updatedAt: string;
   /** Only the owner and Administrators are ever shown a withdrawn item. */
   withdrawn: boolean;
   shelfIds: string[];
+  /** The person looking added it themselves (they may update it). */
+  mine?: boolean;
+  /** How many members reported it to the team. Only those who arrange or manage the Library are told. */
+  reports?: number;
 }
 
 function viewOf(item: ItemRow): LibraryItemView {
@@ -311,6 +323,27 @@ function viewOf(item: ItemRow): LibraryItemView {
     withdrawn: item.withdrawnAt !== null,
     shelfIds: item.shelfItems.map((row) => row.shelfId),
   };
+}
+
+/** The views of a page as this person sees them: which they added, and (arrangers and managers only) what was reported. */
+async function viewsFor(rows: ItemRow[], access: LibraryAccess): Promise<LibraryItemView[]> {
+  const reports =
+    (access.organize || access.manage) && rows.length > 0
+      ? await prisma.libraryReport.groupBy({ by: ['itemId'], where: { itemId: { in: rows.map((row) => row.id) } }, _count: { _all: true } })
+      : [];
+  const counted = new Map(reports.map((row) => [row.itemId, row._count._all]));
+  const adders = [...new Set(rows.flatMap((row) => row.addedById ?? []))];
+  // A Library is never missing for want of an avatar.
+  const wokas = adders.length > 0 ? await wokaTexturesForMany(adders).catch(() => new Map<string, { url: string }[]>()) : new Map<string, { url: string }[]>();
+  return rows.map((row) => {
+    const woka = row.addedById ? wokas.get(row.addedById) : undefined;
+    return {
+      ...viewOf(row),
+      mine: row.addedById === access.userId,
+      ...(woka?.length ? { addedByWoka: woka.map((layer) => layer.url) } : {}),
+      ...(counted.has(row.id) ? { reports: counted.get(row.id) } : {}),
+    };
+  });
 }
 
 type VersionRow = Prisma.LibraryItemVersionGetPayload<object>;
@@ -426,6 +459,8 @@ export interface AddInput {
   version?: number | null;
   /** Put it on this shelf as it is added: needs Organize. */
   shelfId?: string | null;
+  /** The person's IANA zone, for the daily publishing record. */
+  timeZone?: string;
 }
 
 /**
@@ -433,7 +468,7 @@ export interface AddInput {
  * version's page and its media is carried: not the other versions, no draft, no later version, no secret, no payment or
  * dependency grant, and nothing about how the artifact is shared (their personal shares stay theirs, revocable, and separate).
  */
-export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView; version: LibraryVersionView; you: LibraryRights }> {
+export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext()): Promise<LibraryWritten> {
   const { files, now } = ctx;
   // A guest hears this before anything about the Universe, so the answer tells them nothing about it
   const who = await resolveUser(input.person);
@@ -467,6 +502,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const fileKey = libraryFileKey(input.universeId, itemId, 1, kind);
   const media = placeMedia(fileKey, { keep: mediaOf(row), add: [] });
   let created: ItemRow & { versions: VersionRow[] };
+  let day = { dayEarned: false, localDate: '' };
   try {
     created = await storing(files, fileKey, kind, content, media, () =>
       // The Library's size and its shelf are looked at and written under one lock, so a crowd adding at once cannot pass the limits
@@ -480,7 +516,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           if (placed._count._all >= MAX_SHELF_ITEMS) throw new ArtifactError('shelf_full', 409, `A shelf shows up to ${MAX_SHELF_ITEMS} items.`);
           position = (placed._max.position ?? -1) + 1;
         }
-        return tx.libraryItem.create({
+        const item = await tx.libraryItem.create({
           data: {
             id: itemId,
             universeId: input.universeId,
@@ -509,6 +545,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           },
           include: { ...ITEM_INCLUDE, versions: true },
         });
+        day = await recordTeamCopy(tx, { userId: who.id, artifactId: source.id, now, timeZone: input.timeZone }, { teamId: input.universeId, teamCopyId: itemId, teamCopyVersion: 1, sourceVersion: row.number });
+        return item;
       }),
       { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(input.universeId, fileKey)) },
     );
@@ -522,7 +560,16 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     }
     throw error;
   }
-  return { item: viewOf(created), version: versionViewOf(created.versions[0]), you: rightsOf(access) };
+  return { item: viewOf(created), version: versionViewOf(created.versions[0]), you: rightsOf(access), ...day };
+}
+
+/** What Add and Update answer: the copy, and whether giving it completed the person's daily publishing day (and which day). */
+export interface LibraryWritten {
+  item: LibraryItemView;
+  version: LibraryVersionView;
+  you: LibraryRights;
+  dayEarned: boolean;
+  localDate: string;
 }
 
 export interface UpdateInput {
@@ -535,6 +582,8 @@ export interface UpdateInput {
    * update is made only if that is still the latest, so what is confirmed is the exact change that was previewed.
    */
   teamVersion?: number | null;
+  /** The person's IANA zone, for the daily publishing record. */
+  timeZone?: string;
 }
 
 /**
@@ -542,7 +591,7 @@ export interface UpdateInput {
  * automatic: the original can change, and the team copy does not follow it. Nobody else updates it: only the person who gave
  * it, from their own artifact, while they are still in the Library.
  */
-export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView; version: LibraryVersionView; you: LibraryRights }> {
+export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultContext()): Promise<LibraryWritten> {
   const { files, now } = ctx;
   const { item, who, access } = await loadForMember(input.itemId, input.person, now);
   if (item.withdrawnAt) throw notFound();
@@ -590,12 +639,13 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           mediaKeys: media.files.map((file) => file.key),
         },
       });
+      const day = await recordTeamCopy(tx, { userId: who.id, artifactId: source.id, now, timeZone: input.timeZone }, { teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next, sourceVersion: row.number });
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
-      return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
+      return { version, day, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
     }),
     { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(item.universeId, fileKey)) },
   );
-  return { item: viewOf(made.item), version: versionViewOf(made.version), you: rightsOf(access) };
+  return { item: viewOf(made.item), version: versionViewOf(made.version), you: rightsOf(access), ...made.day };
 }
 
 // ---- What can be done with a version: a read-only look ----------------------------------------------------------------
@@ -754,7 +804,8 @@ export async function openTeamCopy(itemId: string, person: Person, version?: num
     url = passAddress(token, row.number, kind);
     urlExpiresAt = expiresAt.toISOString();
   }
-  return { item: viewOf(item), version: { ...versionViewOf(row), url, ...(urlExpiresAt ? { urlExpiresAt } : {}), content }, you: rightsOf(access) };
+  const [view] = await viewsFor([item], access);
+  return { item: view, version: { ...versionViewOf(row), url, ...(urlExpiresAt ? { urlExpiresAt } : {}), content }, you: rightsOf(access) };
 }
 
 /** The versions of a team copy, newest first. Members only, like everything else. */
@@ -821,7 +872,7 @@ export async function listTeamLibrary(input: ListInput, ctx: Context = defaultCo
     rows = await prisma.libraryItem.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], skip: offset, take: LIBRARY_PAGE_SIZE + 1, include: ITEM_INCLUDE });
   }
   const more = rows.length > LIBRARY_PAGE_SIZE;
-  return { items: rows.slice(0, LIBRARY_PAGE_SIZE).map(viewOf), next: more ? offset + LIBRARY_PAGE_SIZE : null, you: rightsOf(access) };
+  return { items: await viewsFor(rows.slice(0, LIBRARY_PAGE_SIZE), access), next: more ? offset + LIBRARY_PAGE_SIZE : null, you: rightsOf(access) };
 }
 
 // ---- A Brick reading for a member ---------------------------------------------------------------------------------

@@ -3,9 +3,11 @@ import { GET, OPTIONS } from '@/app/api/me/notices/route';
 import { DELETE } from '@/app/api/me/notices/[id]/route';
 import { getSessionUser } from '@/lib/auth-session';
 import { dismissNotice, openNotices } from '@/lib/notices';
+import { noticeFixes } from '@/lib/notice-fixes';
 import { dropOrphanedToolSignInNotices } from '@/lib/tool-signin';
 
 jest.mock('@/lib/tool-signin', () => ({ dropOrphanedToolSignInNotices: jest.fn() }));
+jest.mock('@/lib/notice-fixes', () => ({ noticeFixes: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/notices', () => ({ openNotices: jest.fn(), dismissNotice: jest.fn() }));
 
@@ -18,6 +20,7 @@ const del = (id = 'n1', headers: Record<string, string> = {}) =>
 beforeEach(() => {
   jest.clearAllMocks();
   (getSessionUser as jest.Mock).mockResolvedValue(alice);
+  (noticeFixes as jest.Mock).mockResolvedValue(new Map());
 });
 
 describe('GET /api/me/notices', () => {
@@ -33,8 +36,16 @@ describe('GET /api/me/notices', () => {
     expect(response.headers.get('Cache-Control')).toBe('no-store');
     expect(openNotices).toHaveBeenCalledWith('user-a');
     expect(await response.json()).toEqual({
-      notices: [{ id: 'n1', kind: 'ai-key-down', title: 'My LM Studio is down', body: 'Guide and Nora reply on Universe AI.', badge: 'Down', href: '/admin/you/ai-keys', createdAt: '2026-10-19T11:00:00.000Z' }],
+      notices: [{ id: 'n1', kind: 'ai-key-down', title: 'My LM Studio is down', body: 'Guide and Nora reply on Universe AI.', badge: 'Down', href: '/admin/you/ai-keys', fix: null, createdAt: '2026-10-19T11:00:00.000Z' }],
     });
+  });
+
+  it('says beside each what the game needs to fix it', async () => {
+    const fix = { kind: 'ai-key', id: 'key-1', name: 'My LM Studio', reason: 'rejected', ifDown: 'stop', since: '2026-10-19T11:00:00.000Z' };
+    (openNotices as jest.Mock).mockResolvedValue([row]);
+    (noticeFixes as jest.Mock).mockResolvedValue(new Map([['n1', fix]]));
+    expect((await (await get()).json()).notices[0].fix).toEqual(fix);
+    expect(noticeFixes).toHaveBeenCalledWith('user-a', [row]);
   });
 
   it('takes down cards about deleted bots first, and hands a card its data (game #1819)', async () => {

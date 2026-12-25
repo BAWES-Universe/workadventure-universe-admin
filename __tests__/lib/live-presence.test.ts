@@ -6,9 +6,11 @@ jest.mock('@/lib/db', () => ({
     room: { findMany: jest.fn() },
     worldMember: { findMany: jest.fn() },
     user: { findMany: jest.fn() },
-    friendship: { findMany: jest.fn() },
   },
 }));
+
+const mockStanding = jest.fn();
+jest.mock('@/lib/contact', () => ({ standingWith: (...args: unknown[]) => mockStanding(...args) }));
 
 import { prisma } from '@/lib/db';
 import type { SessionUser } from '@/lib/auth-session';
@@ -46,6 +48,12 @@ const ROOMS = [
   },
 ];
 
+/** How the viewer stands with people, by account id. A friend is known, and may be written to and asked over. */
+function standing({ friends = [], members = [], blocked = [] }: { friends?: string[]; members?: string[]; blocked?: string[] }) {
+  const known = new Set([...friends, ...members]);
+  mockStanding.mockResolvedValue({ friends: new Set(friends), known, reachable: known, invitable: known, blocked: new Set(blocked) });
+}
+
 const viewer: SessionUser = { id: 'u-me', uuid: 'me', email: null, name: 'Me', tags: [], isSuperAdmin: false };
 
 function snapshot(): PresenceSnapshot {
@@ -66,7 +74,8 @@ beforeEach(() => {
   process.env.PLAY_URL = PLAY;
   db.room.findMany.mockResolvedValue(ROOMS);
   db.worldMember.findMany.mockResolvedValue([]);
-  db.friendship.findMany.mockResolvedValue([]);
+  // The viewer and the others are in one universe, unless a test says otherwise.
+  standing({ members: ['u-sara', 'u-hidden', 'u-omar'] });
   db.user.findMany.mockImplementation(({ where }: { where: { uuid: { in: string[] } } }) =>
     Promise.resolve(
       [
@@ -94,7 +103,7 @@ describe('buildLiveView', () => {
   it('counts people and guests, the bots apart, but not someone who hides where they are', async () => {
     const [lobby] = (await buildLiveView(snapshot(), viewer)).places;
     // Me, Sara and 2 guests, then a bot apart; the hidden person is in neither the faces nor the count.
-    expect(lobby).toMatchObject({ count: 4, guests: 2, bots: 1, here: true, playPath: '/@/acme/office/lobby' });
+    expect(lobby).toMatchObject({ count: 4, unnamed: 2, bots: 1, here: true, playPath: '/@/acme/office/lobby' });
     expect(lobby.people.map((person) => person.uuid)).toEqual(['sara', 'me']);
   });
 
@@ -102,7 +111,7 @@ describe('buildLiveView', () => {
     const view = await buildLiveView(snapshot(), viewer);
     expect(view.places.map((place) => place.name)).not.toContain('Workshop');
     expect(view.botRooms).toHaveLength(1);
-    expect(view.botRooms[0]).toMatchObject({ name: 'Workshop', count: 0, guests: 0, bots: 3, here: false });
+    expect(view.botRooms[0]).toMatchObject({ name: 'Workshop', count: 0, unnamed: 0, bots: 3, here: false });
   });
 
   it('still honours the older "hide where I am" switch', async () => {
@@ -121,27 +130,51 @@ describe('buildLiveView', () => {
       { id: 'u-sara', uuid: 'sara', name: 'Sara', preferences: [{ key: 'people.shareRoom', value: 'friends' }] },
       { id: 'u-hidden', uuid: 'hidden', name: 'Hidden', preferences: [{ key: 'people.shareRoom', value: 'friends' }] },
     ]);
-    db.friendship.findMany.mockResolvedValue([{ user1Id: 'u-me', user2Id: 'u-sara' }]);
+    standing({ friends: ['u-sara'], members: ['u-hidden'] });
     const view = await buildLiveView(snapshot(), viewer);
     expect(view.people.map((person) => person.name)).toEqual(['Sara']);
     const [lobby] = view.places;
-    // Me, Sara and 2 guests; the friends-only stranger is in neither the faces nor the count.
+    // Me, Sara and 2 guests; the friends-only member is in neither the faces nor the count.
     expect(lobby.count).toBe(4);
   });
 
+  it('only counts strangers, except the ones who chose Everyone', async () => {
+    standing({});
+    db.user.findMany.mockResolvedValue([
+      { id: 'u-me', uuid: 'me', name: 'Me', preferences: [] },
+      { id: 'u-sara', uuid: 'sara', name: 'Sara', preferences: [] },
+      { id: 'u-hidden', uuid: 'hidden', name: 'Open', preferences: [{ key: 'people.shareRoom', value: 'everyone' }] },
+    ]);
+    const view = await buildLiveView(snapshot(), viewer);
+    // Me, the open one, Sara by number only, and 2 guests.
+    expect(view.places[0]).toMatchObject({ count: 5, unnamed: 3 });
+    expect(view.people.map((person) => [person.name, person.known])).toEqual([['Open', false]]);
+    expect(JSON.stringify(view)).not.toContain('sara');
+  });
+
+  it('counts someone with a block between you, by number only, whatever they chose', async () => {
+    standing({ blocked: ['u-hidden'] });
+    db.user.findMany.mockResolvedValue([{ id: 'u-hidden', uuid: 'hidden', name: 'Blocked', preferences: [{ key: 'people.shareRoom', value: 'everyone' }] }]);
+    const view = await buildLiveView(snapshot(), viewer);
+    expect(view.people).toEqual([]);
+    expect(view.places[0].unnamed).toBe(3);
+  });
+
+  it('says of each how you stand with them, and nothing of yourself', async () => {
+    const all = new Set(['u-sara']);
+    mockStanding.mockResolvedValue({ friends: new Set(), known: all, reachable: new Set(), invitable: new Set(), blocked: new Set() });
+    const [lobby] = (await buildLiveView(snapshot(), viewer)).places;
+    expect(lobby.people.map(({ uuid, friend, known, reachable, invitable }) => [uuid, friend, known, reachable, invitable])).toEqual([
+      ['sara', false, true, false, false],
+      ['me', false, false, false, false],
+    ]);
+    expect(mockStanding).toHaveBeenCalledWith('u-me', expect.arrayContaining(['u-sara']));
+  });
+
   it('marks the people who are your friends, whoever they share with', async () => {
-    db.friendship.findMany.mockResolvedValue([{ user1Id: 'u-sara', user2Id: 'u-me' }]);
+    standing({ friends: ['u-sara'] });
     const view = await buildLiveView(snapshot(), viewer);
     expect(view.people.map((person) => [person.name, person.friend])).toEqual([['Sara', true]]);
-    const [lobby] = view.places;
-    expect(lobby.people.map((person) => [person.uuid, person.friend])).toEqual([
-      ['sara', true],
-      ['me', false],
-    ]);
-    // Asked about everyone else in view, not only those who share with friends.
-    const where = db.friendship.findMany.mock.calls[0][0].where;
-    expect(where.OR[0].user2Id.in).toEqual(expect.arrayContaining(['u-sara']));
-    expect(where.OR[0].user2Id.in).not.toContain('u-me');
   });
 
   it('always shows you to yourself, even when you share with no one', async () => {

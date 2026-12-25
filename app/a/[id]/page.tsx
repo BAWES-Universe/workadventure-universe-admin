@@ -1,60 +1,19 @@
 import type { Metadata } from 'next';
-import { cache } from 'react';
-import * as Sentry from '@sentry/nextjs';
-import { LinkNotAvailable, PublicArtifact } from '@/components/public-artifact';
-import { measurePublicPage } from '@/lib/artifact-analytics/public';
-import { artifactKindName } from '@/lib/artifact-labels';
-import { ArtifactError } from '@/lib/artifacts';
-import { openByLink, type PublicView } from '@/lib/artifact-service';
-import { getPlayOrigin } from '@/lib/origin-policy';
+import { publicArtifactElement, publicArtifactMetadata } from '@/lib/public-artifact-page';
 
 /** Never kept: the moment the owner switches the link off, this address stops showing it. */
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-const PRIVATE: Pick<Metadata, 'robots' | 'referrer'> = { robots: { index: false, follow: false }, referrer: 'no-referrer' };
-
 /**
  * /a/:id — the page "Anyone with the link" opens (Orbit #650, #711). No sign-in: the latest version filling the window,
  * view only, and a small floating "Made with Universe" pill. Not shared by link, run out, deleted or never there: "This
- * link is not available".
- */
-const load = cache(async (id: string): Promise<PublicView | 'gone' | 'broken'> => {
-  try {
-    return await openByLink(id);
-  } catch (error) {
-    if (error instanceof ArtifactError && error.code === 'not_found') return 'gone';
-    // Never the content: only that it broke
-    Sentry.captureException(error, { tags: { area: 'artifacts', route: 'GET /a/:id' } });
-    console.error('Error in GET /a/:id:', error instanceof Error ? error.message : 'unknown');
-    return 'broken';
-  }
-});
-
-/**
- * What a pasted link previews as (Orbit #712): the artifact's name and "Page by Laura", no content and no image. Only an
- * artifact shared by link gets them, which is what anyone with the address sees anyway; every other link keeps the plain
- * "Universe", so a preview never tells that an artifact is there.
+ * link is not available". A query such as ?v= changes nothing here (a Discover card names its version in the path, see /a/:id/v/:version).
  */
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
-  const { id } = await params;
-  const found = await load(id);
-  if (typeof found !== 'object') return { title: 'Universe', ...PRIVATE };
-  const description = `${artifactKindName(found.kind)} by ${found.makerName}`;
-  return {
-    title: found.title,
-    description,
-    openGraph: { title: found.title, description },
-    ...PRIVATE,
-  };
+  return publicArtifactMetadata((await params).id);
 }
 
 export default async function PublicArtifactPage({ params }: { params: Promise<{ id: string }> }) {
-  const { id } = await params;
-  const universeUrl = getPlayOrigin();
-  const found = await load(id);
-  const opening = await measurePublicPage(id, typeof found === 'object' ? found.version : found);
-  if (found === 'gone') return <LinkNotAvailable universeUrl={universeUrl} />;
-  if (found === 'broken') return <LinkNotAvailable universeUrl={universeUrl} tryAgain />;
-  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} opening={opening} />;
+  return publicArtifactElement((await params).id);
 }

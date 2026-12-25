@@ -44,6 +44,10 @@ export function keyTarget(input: KeyTargetInput): { ok: true; target: KeyTarget 
   return { ok: true, target: { info, endpoint: typedEndpoint(info, origin), modelsUrl: `${origin}/v1/models`, region: null } };
 }
 
+/** The shortest key whose last four characters are kept to recognise it by: for a short one (an own server's "1234"), four is most of the key. */
+const MIN_KEY_FOR_LAST4 = 12;
+export const lastFourOf = (apiKey: string): string | null => (apiKey.length >= MIN_KEY_FOR_LAST4 ? apiKey.slice(-4) : null);
+
 /** What a key may be made of (visible ASCII, no spaces): anything else cannot go in an Authorization header. */
 export const KEY_CHARACTERS = /^[\x21-\x7e]{1,512}$/;
 export const KEY_LOOKS_WRONG = 'That key doesn’t look right. Paste it again.';

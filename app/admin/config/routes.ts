@@ -90,6 +90,7 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/bots/[id]/mcp-servers', title: 'Brick apps', parent: '/admin/bots/[id]' },
   { pattern: '/admin/brick-reports', title: 'Brick reports', parent: '/admin' },
   { pattern: '/admin/discover/cases', title: 'Pages on Discover', parent: '/admin' },
+  { pattern: '/admin/library-reports', title: 'Library reports', parent: '/admin' },
   { pattern: '/admin/brick-reports/[id]', title: 'Brick reports', parent: '/admin/brick-reports' },
   { pattern: '/admin/ai-providers', title: 'Universe AI', parent: '/admin' },
   // The one-time setup of Universe's GitHub App (game #2041): a super admin opens it once and presses Create on GitHub
@@ -101,6 +102,7 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/ai-providers/voice/[id]', title: 'Voice provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/[id]', title: 'Provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/[id]/edit', title: 'Edit provider', parent: '/admin/ai-providers/[id]' },
+  { pattern: '/admin/discover/collections', title: 'Collections on Discover', parent: '/admin' },
 
   { pattern: '/admin/login', title: 'Sign in', parent: null },
 ];

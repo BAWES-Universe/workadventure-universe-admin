@@ -31,6 +31,9 @@ const person = (name: string, extra: Partial<LivePlace['people'][number]> = {}) 
   woka: [],
   you: false,
   friend: false,
+  known: false,
+  reachable: false,
+  invitable: false,
   ...extra,
 });
 const place = (
@@ -46,7 +49,7 @@ const place = (
   universe,
   playPath: `/@/x/hq/${roomId}`,
   count: people.length,
-  guests: 0,
+  unnamed: 0,
   bots: 0,
   people,
   here: false,
@@ -124,7 +127,7 @@ describe('Live now', () => {
 
   describe('Friends chip', () => {
     const dana = person('Dana', { friend: true });
-    const lounge = place('lounge', 'Lounge', FUN, [person('Stranger'), dana, person('Omar', { friend: true })], { count: 5, guests: 2 });
+    const lounge = place('lounge', 'Lounge', FUN, [person('Stranger'), dana, person('Omar', { friend: true })], { count: 5, unnamed: 2 });
     const friendsView: LiveView = {
       available: true,
       generatedAt: 1,
@@ -249,10 +252,10 @@ describe('Sharing', () => {
       Promise.resolve({ ok: true, json: async () => (init?.method === 'PUT' ? {} : { preferences }) }),
     );
 
-  it('starts at Everyone for both lines when nothing was ever chosen', async () => {
+  it('starts at friends and people of your universes for the room, and at Everyone for the passport', async () => {
     answer({});
     render(<SharingSettings />);
-    await waitFor(() => expect(within(screen.getByTestId('share-room')).getByText('Everyone')).toBeTruthy());
+    await waitFor(() => expect(within(screen.getByTestId('share-room')).getByText('Friends and people in your universes')).toBeTruthy());
     expect(within(screen.getByTestId('share-passport')).getByText('Everyone')).toBeTruthy();
   });
 

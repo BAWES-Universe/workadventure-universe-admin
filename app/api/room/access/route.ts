@@ -19,6 +19,7 @@ import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
 import { roleLabelsForViewer, type RoleLabel } from '@/lib/room-role-labels';
+import { roomSharingOf, type RoomSharing } from '@/lib/room-sharing';
 import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
 
 export async function GET(request: NextRequest) {
@@ -38,6 +39,10 @@ export async function GET(request: NextRequest) {
     const name = searchParams.get('name') || searchParams.get('username');
     // Sent once, right after someone signs in, when the game checked it is the guest id their device used before.
     const previousGuestUuid = searchParams.get('previousGuestUuid');
+    // The game asks twice for one entry: on page load (/me) and again on join. Only the join is a visit, so the game
+    // sends recordVisit=0 on the first ask and no visit or Discord note is made for it (game #1233). Anything else,
+    // including an older game that never sends it, records as before.
+    const recordVisit = searchParams.get('recordVisit') !== '0';
     
     // Extract characterTextureIds - handle both characterTextureIds and characterTextureIds[]
     // WorkAdventure may send as characterTextureIds[]=value1&characterTextureIds[]=value2
@@ -570,7 +575,7 @@ export async function GET(request: NextRequest) {
       
       // Bots join rooms through this same check. Their joins are reconnects, not visits, so they aren't recorded.
       // (The Discord notification below still goes out as before.)
-      if (!isBotIdentifier(finalUuid)) {
+      if (recordVisit && !isBotIdentifier(finalUuid)) {
         await prisma.roomAccess.create({
           data: {
             userUuid: visitorUuid,
@@ -618,6 +623,19 @@ export async function GET(request: NextRequest) {
         permissions = permissionsFromTags(verifiedTags);
       }
 
+      // Who may see from outside that they are in this room, which the game asks of everyone who isn't in it: their own
+      // choice, the universes they belong to, and whom they blocked. A Brick is always seen. If it can't be read, nobody
+      // outside sees them, which is the cautious answer.
+      let sharing: RoomSharing | undefined;
+      if (!isBotIdentifier(finalUuid)) {
+        try {
+          sharing = await roomSharingOf(verifiedUserId);
+        } catch (error) {
+          Sentry.captureException(error);
+          sharing = { shareRoom: 'nobody', universes: [], hiddenFrom: [] };
+        }
+      }
+
       // What the game calls each role, for the badge next to people. Badges are a nicety: entering never fails over them.
       let roleLabels: RoleLabel[] = [];
       try {
@@ -654,6 +672,7 @@ export async function GET(request: NextRequest) {
         roles: roleLabels,
         world: world,
         chatID: chatID || account?.matrixChatId || undefined,
+        sharing,
       };
       
       // Send Discord webhook notification (non-blocking)
@@ -671,21 +690,23 @@ export async function GET(request: NextRequest) {
       // Ensure membership tags are passed correctly
       const webhookTags = membershipTags;
       
-      notifyRoomAccess({
-        userName: webhookUserName,
-        userEmail: webhookUserEmail,
-        userUuid: visitorUuid,
-        isGuest: webhookIsGuest,
-        tags: webhookTags,
-        playUri: playUri,
-        universe: universe,
-        world: world,
-        room: room,
-        ipAddress: ipAddress,
-      }).catch((error) => {
-        // Log but don't fail the request if webhook fails
-        console.error('Failed to send Discord webhook:', error);
-      });
+      if (recordVisit) {
+        notifyRoomAccess({
+          userName: webhookUserName,
+          userEmail: webhookUserEmail,
+          userUuid: visitorUuid,
+          isGuest: webhookIsGuest,
+          tags: webhookTags,
+          playUri: playUri,
+          universe: universe,
+          world: world,
+          room: room,
+          ipAddress: ipAddress,
+        }).catch((error) => {
+          // Log but don't fail the request if webhook fails
+          console.error('Failed to send Discord webhook:', error);
+        });
+      }
       
       return NextResponse.json(response);
     } catch (parseError) {

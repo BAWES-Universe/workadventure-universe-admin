@@ -19,6 +19,8 @@ export const db = {
   passes: [] as Row[],
   /** Files listed to be removed from the bucket. */
   retired: [] as Row[],
+  /** The daily publishing record (lib/daily-publishing/record.ts). Its day rules have their own tests against a real database. */
+  publications: [] as Row[],
   /** Make the next version insert fail, to see that its file does not stay behind. */
   failNextVersionCreate: false,
   /** Make a copy inside the bucket fail when the file it copies from has this in its key. */
@@ -42,6 +44,7 @@ export const db = {
     this.files.clear();
     this.passes.length = 0;
     this.retired.length = 0;
+    this.publications.length = 0;
     this.failNextVersionCreate = false;
     this.failCopyOf = null;
     this.failRemove = false;
@@ -261,8 +264,20 @@ const client: Row = {
   },
   // The Library's own list of files whose write may not land: only the team Library writes it, and its tests use a real database
   libraryPendingFile: { createMany: async () => ({ count: 0 }), findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
-  // Holding a row is all the service asks of a query written out by hand
-  $queryRaw: async () => [],
+  // Holding a row is all the service asks of a query written out by hand; the publishing record also reads the saved time zone
+  $queryRaw: async (parts: TemplateStringsArray) => (parts?.join?.('').includes('daily_publishers') ? [{ timeZone: 'UTC' }] : []),
+  dailyPublisher: { update: async () => null },
+  dailyPublication: {
+    findUnique: async ({ where }: Row) => db.publications.find((row) => row.userId === where.userId_requestId.userId && row.requestId === where.userId_requestId.requestId) ?? null,
+    findMany: async ({ where }: Row) => db.publications.filter((row) => matches(row, where)),
+    findFirst: async ({ where }: Row) => db.publications.find((row) => matches(row, where)) ?? null,
+    create: async ({ data }: Row) => {
+      const row = { id: nextId(), ...data };
+      db.publications.push(row);
+      return row;
+    },
+  },
+  dailyProfilePin: { deleteMany: async () => ({ count: 0 }) },
   // The advisory lock Discover takes before it moves a listing, and "no Discover setting for this artifact": nothing to move
   // (the listing rules have their own tests against a real database: __tests__/api/discover-listing-db.test.ts)
   $executeRaw: async () => 0,
@@ -272,7 +287,7 @@ const client: Row = {
     const how = db.nextSteps.shift();
     if (how === 'down') throw new Error('the database cannot be reached');
     const copyOf = (rows: Row[]) => rows.map((row) => ({ ...row }));
-    const before = { artifacts: copyOf(db.artifacts), versions: copyOf(db.versions), passes: copyOf(db.passes), retired: copyOf(db.retired) };
+    const before = { artifacts: copyOf(db.artifacts), versions: copyOf(db.versions), passes: copyOf(db.passes), retired: copyOf(db.retired), publications: copyOf(db.publications) };
     try {
       const result = await fn(client);
       if (how === 'undone') throw new Error('the step ran out of time as it ended');

@@ -1635,7 +1635,7 @@ export function voiceKeyLimitsLine(values: VoiceKeyLimitValues): string {
   return `${changed ? 'Yours' : 'Recommended'}: turns up to ${shown(rows[0])}, replies up to ${shown(rows[1])}`;
 }
 
-async function sendLimits(url: string, body: unknown): Promise<{ ok: true; data: unknown } | { ok: false; error: string }> {
+export async function sendLimits(url: string, body: unknown): Promise<{ ok: true; data: unknown } | { ok: false; error: string }> {
   try {
     const { authenticatedFetch } = await import('@/lib/client-auth');
     const response = await authenticatedFetch(url, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

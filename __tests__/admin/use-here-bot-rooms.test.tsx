@@ -14,7 +14,7 @@ const botsOnly: LivePlace = {
   universe: { id: 'u-1', name: 'Acme' },
   playPath: '/@/acme/office/workshop',
   count: 0,
-  guests: 0,
+  unnamed: 0,
   bots: 21,
   people: [],
   here: false,

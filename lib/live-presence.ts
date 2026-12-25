@@ -2,16 +2,17 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import type { SessionUser } from '@/lib/auth-session';
 import { memberWorldIdsOf } from '@/lib/access-scope';
+import { standingWith } from '@/lib/contact';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { parsePlayUri } from '@/lib/utils';
-import { HIDE_LOCATION_KEY, SHARING_KEYS, shareRoomFromRows } from '@/lib/people-settings';
+import { HIDE_LOCATION_KEY, SHARING_KEYS, seenFromOutside, shareRoomFromRows } from '@/lib/people-settings';
 
 /**
  * Live now: who is in Universe right now and where, read from the game server's live directory (the pusher's
  * `GET /presence`) and narrowed to what one person may see. Only rooms they could enter; a private world's people only
- * for its members; anyone who shares their room with no one is left out, from the counts too, and anyone who shares it
- * with friends only shows to their friends. Counts are of people (those listed and guests); bots are counted apart, and a
- * room with only bots in it is left out, as in the Discord report (#594).
+ * for its members. Who is named, only counted or left out is each person's own choice (seenFromOutside in
+ * lib/people-settings.ts): someone who chose nothing is named to friends and people of their universes, and is one in the
+ * count for anyone else. Bots are counted apart, and a room with only bots in it is left out, as in the Discord report (#594).
  */
 
 export { HIDE_LOCATION_KEY };
@@ -42,6 +43,14 @@ export interface LivePerson {
   you: boolean;
   /** Whether they are the viewer's friend (accepted); what the Friends chip on Live now filters by. */
   friend: boolean;
+  /** A friend, or someone in a universe with the viewer. Anyone else is named only because they share their room with everyone. */
+  known: boolean;
+  /** Whether the viewer may write to them without asking first (lib/contact.ts). */
+  reachable: boolean;
+  /** Whether the viewer may ask them over. */
+  invitable: boolean;
+  /** Where to write to them. Told only of the ones you may write to. */
+  chatId?: string;
 }
 
 export interface LivePlace {
@@ -51,9 +60,10 @@ export interface LivePlace {
   universe: { id: string; name: string };
   /** Where the game goes: `/@/universe/world/room`. */
   playPath: string;
-  /** The people counted: those listed and guests. Bots are apart, in `bots`. */
+  /** The people counted: those listed, and the unnamed. Bots are apart, in `bots`. */
   count: number;
-  guests: number;
+  /** Counted and not listed: guests, and people who don't share their name with the viewer. */
+  unnamed: number;
   bots: number;
   people: LivePerson[];
   here: boolean;
@@ -212,35 +222,26 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
   const people = uuids.size
     ? await prisma.user.findMany({
         where: { uuid: { in: [...uuids] }, isGuest: false },
-        select: { id: true, uuid: true, name: true, preferences: { where: { key: { in: [...SHARING_KEYS] } }, select: { key: true, value: true } } },
+        select: { id: true, uuid: true, name: true, matrixChatId: true, preferences: { where: { key: { in: [...SHARING_KEYS] } }, select: { key: true, value: true } } },
       })
     : [];
-  // Which of them are the viewer's friends: decides who shares with friends only, and what the Friends chip shows.
-  const others = people.filter((person) => person.uuid !== viewer.uuid).map((person) => person.id);
-  const friendIds = new Set(
-    others.length === 0 || !viewer.id
-      ? []
-      : (
-          await prisma.friendship.findMany({
-            where: {
-              status: 'accepted',
-              OR: [
-                { user1Id: viewer.id, user2Id: { in: others } },
-                { user2Id: viewer.id, user1Id: { in: others } },
-              ],
-            },
-            select: { user1Id: true, user2Id: true },
-          })
-        ).map((row) => (row.user1Id === viewer.id ? row.user2Id : row.user1Id)),
-  );
+  const { friends, known, reachable, invitable, blocked } = await standingWith(viewer.id, people.map((person) => person.id));
   const snapshotByUuid = new Map(snapshot.users.map((user) => [user.uuid, user]));
   const shown = new Map<string, LivePerson>();
+  const counted = new Set<string>();
   for (const person of people) {
-    const share = shareRoomFromRows(person.preferences);
-    const you = person.uuid === viewer.uuid;
-    if (!you && (share === 'nobody' || (share === 'friends' && !friendIds.has(person.id)))) continue;
     const live = snapshotByUuid.get(person.uuid);
     if (!live) continue;
+    const you = person.uuid === viewer.uuid;
+    if (!you) {
+      const as = seenFromOutside(shareRoomFromRows(person.preferences), { friend: friends.has(person.id), known: known.has(person.id) });
+      if (as === 'hidden') continue;
+      // Someone who blocked you, or whom you blocked, is nobody you know.
+      if (as === 'counted' || blocked.has(person.id)) {
+        counted.add(person.uuid);
+        continue;
+      }
+    }
     shown.set(person.uuid, {
       uuid: person.uuid,
       userId: person.id,
@@ -248,7 +249,11 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
       status: live.status,
       woka: wokaLayers(live.woka, base),
       you,
-      friend: !you && friendIds.has(person.id),
+      friend: friends.has(person.id),
+      known: known.has(person.id),
+      reachable: reachable.has(person.id),
+      invitable: invitable.has(person.id),
+      ...(reachable.has(person.id) && person.matrixChatId ? { chatId: person.matrixChatId } : {}),
     });
   }
 
@@ -257,9 +262,11 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
   const latest = new Map<string, { since: number; place: LivePlace }>();
   for (const room of visibleRooms) {
     const key = slugKey(room.world.universe.slug, room.world.slug, room.slug);
-    const entries = (usersByKey.get(key) ?? []).filter((entry) => shown.has(entry.uuid));
+    const there = usersByKey.get(key) ?? [];
+    const entries = there.filter((entry) => shown.has(entry.uuid));
     const visitors = visitorsByKey.get(key) ?? { guests: 0, bots: 0 };
-    const count = entries.length + visitors.guests;
+    const unnamed = visitors.guests + there.filter((entry) => counted.has(entry.uuid)).length;
+    const count = entries.length + unnamed;
     if (count === 0 && visitors.bots === 0) continue;
     const place: LivePlace = {
       roomId: room.id,
@@ -269,7 +276,7 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
       // Each slug encoded, so the game reads back the same three, whatever characters they hold.
       playPath: `/@/${[room.world.universe.slug, room.world.slug, room.slug].map(encodeURIComponent).join('/')}`,
       count,
-      guests: visitors.guests,
+      unnamed,
       bots: visitors.bots,
       // Most recent arrivals first, so the faces change as people come in.
       people: [...entries].sort((a, b) => b.since - a.since).map((entry) => shown.get(entry.uuid)!),

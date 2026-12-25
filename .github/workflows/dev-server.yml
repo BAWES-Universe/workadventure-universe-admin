@@ -7,6 +7,7 @@ name: Dev server
 # - Push to a labelled PR: it is rebuilt and dev follows.
 # - Remove the label, merge or close the PR: dev returns to the latest develop build.
 # - Run it by hand (Actions > Dev server > Run workflow) to put any branch of this repo on dev.
+#   Give an image tag as well to switch dev to an image that is already built, with no new build.
 #
 # The game repo has the same workflow and switches only the dev game apps, so a game PR and an
 # Orbit PR can be on dev at the same time. Orbit PR migrations apply to the dev database. PRs from forks are ignored.
@@ -20,6 +21,10 @@ on:
         description: Branch to put on dev (develop returns dev to the default)
         required: true
         default: develop
+      tag:
+        description: Image tag already in GHCR to switch to without building (for example <branch>-<sha7>); empty builds the branch
+        required: false
+        default: ''
 
 # One run per PR at a time; a newer push to the same PR waits and replaces any older queued run.
 # Never cancel a running one: it may be part-way through switching dev's apps.
@@ -37,7 +42,9 @@ env:
 jobs:
   decide:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.tag == '') ||
+      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       pull-requests: write
@@ -175,5 +182,21 @@ jobs:
       pr: ${{ needs.decide.outputs.pr }}
       sha: ${{ needs.build.outputs.sha }}
       mode: ${{ needs.decide.outputs.mode }}
+    secrets:
+      DEV_COOLIFY_TOKEN: ${{ secrets.DEV_COOLIFY_TOKEN }}
+
+  # An image that is already built, named by hand: this one job switches dev to it, without a place in the runner
+  # queue for each of the two jobs above. The switch itself refuses a production tag, and checks that the image
+  # exists before it changes anything.
+  switch-to-tag:
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: write
+    uses: ./.github/workflows/dev-server-switch.yml
+    with:
+      tag: ${{ inputs.tag }}
+      mode: manual
     secrets:
       DEV_COOLIFY_TOKEN: ${{ secrets.DEV_COOLIFY_TOKEN }}

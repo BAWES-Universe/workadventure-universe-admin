@@ -14,8 +14,8 @@ import { DoorEnterIcon } from './door-enter-icon';
 import styles from './live.module.css';
 
 /**
- * Live now: the rooms with people in them right now, and who is where. Only rooms you could enter, only people who
- * share where they are. Left out entirely while the game can't say, rather than claiming nobody is online.
+ * Live now: the rooms with people in them right now, and who is where. Only rooms you could enter, by name only people who
+ * share their room with you. Left out entirely while the game can't say, rather than claiming nobody is online.
  */
 
 const STATUS_LABEL: Record<LiveStatus, string> = { online: 'Online', busy: 'Busy', away: 'Away' };
@@ -191,7 +191,7 @@ function Note() {
     <p className={styles.note}>
       <EyeOff size={13} aria-hidden="true" />
       <span>
-        Only people who share where they are, in rooms you can enter.{' '}
+        Names show for people who share their room with you. Everyone else is only counted.{' '}
         <Link href="/admin/sharing">Sharing</Link>
       </span>
     </p>
@@ -322,7 +322,7 @@ export function LiveNowView({ view, layout }: { view: LiveView; layout: Layout }
         action={layout === 'all' ? null : { href: '/admin/live#people', label: 'See all' }}
       />
       {people.length === 0 ? (
-        <p className={styles.empty}>Only guests and Bricks here right now.</p>
+        <p className={styles.empty}>Nobody you know is in a room right now.</p>
       ) : (
         <ul className={styles.people} id={layout === 'all' ? 'people' : undefined}>
           {people.slice(0, peopleLimit).map((person) => (

@@ -1,20 +1,23 @@
 import { prisma } from '@/lib/db';
-import { decryptApiKey } from '@/lib/encryption';
+import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, type ModelFactsById } from '@/lib/ai-key-models';
+import { cleanModelId, keyTarget, lastFourOf, modelCaps, probeChat, probeModels, refusedTinyRequest, type ModelFactsById } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
 
 /**
- * Changing where a saved key points, or which model it uses (#374). The row stays the same row, so its lends and the
+ * Changing where a saved key points, which model it uses (#374), or the key itself when its provider stopped accepting the
+ * old one. The row stays the same row, so its lends and the
  * bots on it stay (a bot still on the old model moves to the new one with it): a free cloudflared tunnel gets a new address every time it restarts, and revoking the key
- * to add it again would have lost them. Nothing is saved until the new address answers the model list with the saved
- * key, the model is on it, and one tiny chat reply from that model comes back.
+ * to add it again would have lost them. Nothing is saved until the provider answers the model list with the key (the new
+ * one, else the saved one), the model is on it, and one tiny chat reply from that model comes back.
  */
 export interface KeyEditInput {
   address?: unknown;
   model?: unknown;
+  /** The new key, already trimmed and checked for characters a key can't have. */
+  apiKey?: string;
 }
 
 export type KeyEditResult =
@@ -104,12 +107,13 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (typedAddress && !canMoveAddress(info)) return { ok: false, status: 400, message: `${info.label} can’t be moved to another address.` };
   const typedModel = typeof input.model === 'string' ? input.model.trim() : null;
   if (typedModel !== null && (!typedModel || typedModel.length > 255)) return { ok: false, status: 400, message: 'Pick a model first.' };
-  if (!typedAddress && typedModel === null) return { ok: false, status: 400, message: 'Nothing to change.' };
+  const typedKey = input.apiKey || null;
+  if (!typedAddress && typedModel === null && !typedKey) return { ok: false, status: 400, message: 'Nothing to change.' };
 
   const address = addressToTry(typedAddress, key.endpoint);
   const target = keyTarget({ kind: info.kind, address });
   if (!target.ok) return { ok: false, status: 400, message: target.message };
-  const apiKey = savedApiKey(key);
+  const apiKey = typedKey ?? savedApiKey(key);
 
   const probed = await probeModels({ kind: info.kind, address, apiKey });
   if (!probed.ok && !probed.noList) return { ok: false, status: 400, message: probed.message };
@@ -176,6 +180,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
       where: { providerId: id, ownerId, ...(typedModel === null ? { model: key.model } : {}) },
       data: {
         endpoint: target.target.endpoint,
+        ...(typedKey ? { apiKeyEncrypted: encryptApiKey(typedKey), apiKeyLast4: lastFourOf(typedKey) } : {}),
         model,
         tested: true,
         testedAt: new Date(),
