@@ -74,7 +74,7 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
         dedupeKey: `${modelNoticePrefix(key.providerId, model)}${at}`,
         title: `${model} isn’t working on ${key.name ?? 'your key'}`,
         badge: 'Not working',
-        body: `${label} refuses this model on your key. Bricks set to it use another model meanwhile, if one is allowed. Universe asks it again, at most every 5 minutes, and switches back when it answers.`,
+        body: `${label} doesn’t answer with this model on your key. Bricks set to it use another model meanwhile, if one is allowed. Universe asks it again, at most every 5 minutes, and switches back when it answers.`,
         href: '/admin/you/ai-keys',
       });
     }
@@ -83,34 +83,69 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
   }
 }
 
-/** Whether this model answers one tiny reply now. */
-async function answers(key: MarkedKey, model: string): Promise<boolean> {
+/** What the provider says to one tiny reply of this model now; null when the key can't be used to ask. */
+async function ask(key: MarkedKey, model: string) {
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
-  if (!info) return false;
+  if (!info) return null;
   let apiKey: string | undefined;
   try {
     apiKey = key.apiKeyEncrypted ? decryptApiKey(key.apiKeyEncrypted) : undefined;
   } catch {
-    return false;
+    return null;
   }
-  const chat = await probeChat({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, withTool: true });
-  return chat.ok || chat.reason === 'request';
+  return await probeChat({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, withTool: true });
+}
+
+export async function answers(key: MarkedKey, model: string): Promise<boolean> {
+  const chat = await ask(key, model);
+  return !!chat && (chat.ok || chat.reason === 'request');
+}
+
+/** A marked model that may work again: its mark comes off only if it answers now. */
+export async function askModelNow(key: MarkedKey, model: string): Promise<void> {
+  if (await answers(key, model)) await markModels(key, { answered: [model] });
+}
+
+/** When each model was last asked on a report's word, so one model is asked at most once in RECHECK_MS. */
+const askedOnReport = new Map<string, number>();
+
+/** A refused reply on a model while the key's one check is already taken: that model is asked by itself, and marked if refused. */
+export async function askSentModelIfDue(key: MarkedKey, model: string, now = new Date()): Promise<void> {
+  const id = `${key.providerId}|${model}`;
+  if (now.getTime() - (askedOnReport.get(id) ?? 0) < RECHECK_MS) return;
+  askedOnReport.set(id, now.getTime());
+  const chat = await ask(key, model);
+  if (chat && !chat.ok && (chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403))) await markModels(key, { refused: [model] });
+}
+
+/** The models a live Brick on the key, or a lend of it, could be served: the check model, their picks and what lends name. */
+async function neededModels(key: MarkedKey & { model?: string | null }): Promise<Set<string>> {
+  const [bricks, lends] = await Promise.all([
+    prisma.bot.findMany({ where: { aiProviderRef: key.providerId, deletedAt: null }, select: { aiModel: true } }),
+    prisma.aiKeyLend.findMany({ where: { providerId: key.providerId }, select: { models: true } }),
+  ]);
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  const named = [key.model, ...bricks.map((brick) => brick.aiModel), ...lends.flatMap((lend) => (Array.isArray(lend.models) ? lend.models : []))];
+  return new Set(named.filter((model): model is string => typeof model === 'string').map((model) => (kind ? cleanModelId(model, kind) : model)));
 }
 
 /**
  * Asks the key's refused models again while a Brick needs the key, each at most once in RECHECK_MS (claimed with the row held, so
- * many requests make one call), the same rhythm a Down key is checked at. A model comes back only by answering itself. Never
- * throws: the Brick is served meanwhile whatever happens here.
+ * many requests make one call), the same rhythm a Down key is checked at. Only a model some Brick or lend names is asked. A
+ * model comes back only by answering itself. Never throws: the Brick is served meanwhile whatever happens here.
  */
-export async function askRefusedModelsIfDue(key: MarkedKey, now = new Date()): Promise<void> {
-  for (const [model, last] of Object.entries(refusedModels(key.settings))) {
-    if (now.getTime() - Date.parse(last) < RECHECK_MS) continue;
-    try {
+export async function askRefusedModelsIfDue(key: MarkedKey & { model?: string | null }, now = new Date()): Promise<void> {
+  const due = Object.entries(refusedModels(key.settings)).filter(([, last]) => now.getTime() - Date.parse(last) >= RECHECK_MS);
+  if (due.length === 0) return;
+  try {
+    const needed = await neededModels(key);
+    for (const [model, last] of due) {
+      if (!needed.has(model)) continue;
       const claimed = await changeMarks(key, (marks) => (marks[model] === last ? { ...marks, [model]: now.toISOString() } : null));
-      if (claimed && (await answers(key, model))) await markModels(key, { answered: [model] });
-    } catch (error) {
-      console.error('[AiKeys] Could not ask a refused model again:', error instanceof Error ? error.message : 'unknown');
+      if (claimed) await askModelNow(key, model);
     }
+  } catch (error) {
+    console.error('[AiKeys] Could not ask a refused model again:', error instanceof Error ? error.message : 'unknown');
   }
 }
 

@@ -114,7 +114,7 @@ describe('recordReply: a missing model is about one bot (#575)', () => {
     db.findFirst.mockResolvedValue({ ...hosted, model: 'deepseek-v4-flash', failedReplies: 0 });
     (moveBotOffGoneModel as jest.Mock).mockResolvedValue(true);
     await recordReply('key-1', { ok: false, status: 404 }, 'b1');
-    expect(moveBotOffGoneModel).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'key-1' }), 'b1', undefined);
+    expect(moveBotOffGoneModel).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'key-1' }), 'b1', undefined, undefined);
     expect(db.updateMany).not.toHaveBeenCalled();
     expect(notice).not.toHaveBeenCalled();
   });
@@ -123,7 +123,7 @@ describe('recordReply: a missing model is about one bot (#575)', () => {
     db.findFirst.mockResolvedValue({ ...hosted, model: 'deepseek-v4-flash', failedReplies: 0 });
     (moveBotOffGoneModel as jest.Mock).mockResolvedValue(true);
     await recordReply('key-1', { ok: false, status: 404 }, 'b1', 'deepseek-v4-flash', 5);
-    expect(moveBotOffGoneModel).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'key-1' }), 'b1', 5);
+    expect(moveBotOffGoneModel).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'key-1' }), 'b1', 5, 'deepseek-v4-flash');
   });
 
   it('marks the key Down for its model as before when that can’t be decided', async () => {
@@ -1395,6 +1395,31 @@ describe('recheckIfDue', () => {
 });
 
 describe('health is kept for each model', () => {
+  const answering = (working: string) => chat.mockImplementation(async ({ model }: { model: string }) => (model === working ? { ok: true } : { ok: false, reason: 'busy', message: 'busy' }));
+
+  it('two failed replies on one model mark that model alone while another answers, and the key stays Working', async () => {
+    const row = { ...hosted, model: 'deepseek-v4-flash', failedReplies: 1, refusedInARow: 0 };
+    db.findFirst.mockResolvedValue(row);
+    db.findUnique.mockResolvedValue(row);
+    db.update.mockResolvedValue({ failedReplies: 2 });
+    probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
+    answering('deepseek-v4-flash');
+    await recordReply('key-1', { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'deepseek-v4-pro' });
+    expect(db.updateMany.mock.calls.some(([args]) => args.data.downSince)).toBe(false);
+    expect(db.updateMany.mock.calls.some(([args]) => args.data.settings?.refusedModels?.['deepseek-v4-pro'])).toBe(true);
+  });
+
+  it('no credit on one model alone asks the check model, and marks only the one that failed', async () => {
+    chat.mockResolvedValueOnce({ ok: false, reason: 'credit', status: 402, message: 'no credit' }).mockResolvedValue({ ok: true });
+    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true, sent: 'deepseek-v4-pro' })).toEqual({ ok: true, refused: ['deepseek-v4-pro'] });
+  });
+
+  it('a Down key whose check model turns the test down moves to another that replies', async () => {
+    probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
+    chat.mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' }).mockResolvedValue({ ok: true });
+    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash', downSince: new Date('2026-12-25T00:00:00.000Z') })).toMatchObject({ ok: true, checkModel: 'deepseek-v4-pro' });
+  });
+
   const lent: KeyRow = { ...hosted, model: 'deepseek-v4-flash' };
   const forbidden = { ok: false, reason: 'rejected', status: 403, message: 'DeepSeek rejected it.' };
   beforeEach(() => probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} }));
@@ -1443,6 +1468,7 @@ describe('health is kept for each model', () => {
     const marked = { ...lent, settings: { kind: 'deepseek', refusedModels: { 'deepseek-v4-pro': '2026-12-25T00:00:00.000Z' } }, failedReplies: 0, refusedInARow: 0 };
     db.findFirst.mockResolvedValue(marked);
     db.findUnique.mockResolvedValue(marked);
+    chat.mockResolvedValue({ ok: true });
     await recordReply('key-1', { ok: true }, 'bot-1', undefined, undefined, { sentModel: 'deepseek-v4-pro' });
     expect(db.updateMany.mock.calls.at(-1)?.[0].data.settings).toEqual({ kind: 'deepseek' });
     db.updateMany.mockClear();

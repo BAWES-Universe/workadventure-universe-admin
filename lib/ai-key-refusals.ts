@@ -101,10 +101,16 @@ export async function replaceCheckModelFollowing(
   only: Prisma.BotsAiProviderWhereInput = {},
 ): Promise<{ count: number; followers: FollowingBrick[] }> {
   return prisma.$transaction(async (tx) => {
-    const saved = await tx.botsAiProvider.updateMany({
-      where: { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null, ...keyConfigWhere(key), ...only },
-      data: { model, ...data },
-    });
+    const where = { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null, ...keyConfigWhere(key), ...only };
+    // The row is held, then the models marked on it now are carried into the settings written: one marked meanwhile is not lost
+    const held = await tx.botsAiProvider.updateMany({ where, data: { refusedInARow: { increment: 0 } } });
+    let settings = data.settings;
+    if (held.count > 0 && settings) {
+      const row = await tx.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
+      const marks = (row?.settings as Record<string, unknown> | null)?.refusedModels;
+      if (marks) settings = { ...(settings as Record<string, unknown>), refusedModels: marks } as Prisma.InputJsonValue;
+    }
+    const saved = await tx.botsAiProvider.updateMany({ where, data: { model, ...data, ...(settings ? { settings } : {}) } });
     // A check that leaves the model as it was changes nobody's choice
     const followers = saved.count > 0 && (key.model ?? null) !== model ? await forgetFollowersOfCheckModel(tx, key) : [];
     return { count: saved.count, followers };

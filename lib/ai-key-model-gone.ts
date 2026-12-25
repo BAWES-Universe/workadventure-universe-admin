@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKindInfo } from '@/lib/ai-key-kinds';
 import { decryptApiKey } from '@/lib/encryption';
 import { ANSWER_TRIES, firstAnswering } from '@/lib/ai-key-answering';
-import { probeChat, type ModelFactsById, type ProbeFailure } from '@/lib/ai-key-models';
+import { cleanModelId, probeChat, type ModelFactsById, type ProbeFailure } from '@/lib/ai-key-models';
 import { addNotice } from '@/lib/notices';
 import { moveBotsOffKey } from '@/lib/ai-key-lend';
 import { allowedModels, forgetKeyModels, isRefusedModel, keyModels, lendModels, modelFactsOf, servedModel, type KeyForModels } from '@/lib/ai-key-model-list';
@@ -32,15 +32,15 @@ import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, 
  * than are asked): then the reply's failure counts against the key as before. When asking showed the key itself refused or
  * out of credit, that is returned instead, so the key is marked Down for what really went wrong.
  */
-export function moveBotOffGoneModel(key: KeyForModels & { ownerId: string | null; name: string }, botId: string, assignment?: number): Promise<GoneVerdict> {
+export function moveBotOffGoneModel(key: KeyForModels & { ownerId: string | null; name: string }, botId: string, assignment?: number, sent?: string): Promise<GoneVerdict> {
   // Replies in flight at once report the same 404: they share one answer, so the provider is asked once, not once each (a report of another choice of the Brick's is another decision)
-  const id = `${key.providerId}|${botId}|${assignment ?? ''}`;
+  const id = `${key.providerId}|${botId}|${assignment ?? ''}|${sent ?? ''}`;
   const running = deciding.get(id);
   if (running) return running;
   // Other bots on the key deciding at the same time share what each model answered, so no model is asked twice for them
   const shared = sharedAnswers(sharedId(key));
   shared.users += 1;
-  const decided = decide(key, botId, shared.asked, assignment).finally(() => {
+  const decided = decide(key, botId, shared.asked, assignment, sent).finally(() => {
     deciding.delete(id);
     shared.users -= 1;
     if (shared.users === 0 && answers.get(sharedId(key)) === shared) answers.delete(sharedId(key));
@@ -96,7 +96,7 @@ function sharedAnswers(id: string) {
   return fresh;
 }
 
-async function decide(key: KeyForModels & { ownerId: string | null; name: string }, botId: string, asked: Map<string, ChatAnswer>, assignment?: number): Promise<GoneVerdict> {
+async function decide(key: KeyForModels & { ownerId: string | null; name: string }, botId: string, asked: Map<string, ChatAnswer>, assignment?: number, sent?: string): Promise<GoneVerdict> {
   if (!key.ownerId) return false;
   const bot = await prisma.bot.findUnique({
     where: { id: botId },
@@ -116,7 +116,13 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       : null;
   const lend = await readLend();
   // The model the reply was asked of: the bot's own, or the one its lend falls back to
-  const gone = servedModel(bot, key, lend);
+  const own = servedModel(bot, key, lend);
+  // The report names the model the reply went out on. It is not the Brick's own when someone else was served another (a lend
+  // narrows what a visitor gets): that model is the one asked and marked, and the Brick's choice stays
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  const clean = (model: string) => (kind ? cleanModelId(model, kind) : model);
+  const elses = !!sent && (!own || clean(sent) !== clean(own));
+  const gone = elses ? clean(sent as string) : own;
   if (!gone) return false;
   // One 404 is not the last word: the model is asked once more first. It answers now (a reply sent before the bot moved to
   // it, a passing hiccup): nothing moves and the failure counts as any other. No clear answer: nothing changes, and the
@@ -131,10 +137,13 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     if (again === 'answers') return 'count';
     if (again !== 'gone') return true;
     // It stays refused until it answers: nobody else is offered it, or served it, meanwhile
-    await markModels(key, { refused: [gone] }, { quiet: true });
+    await markModels(key, { refused: [gone] }, { quiet: !elses });
+  } else if (elses) {
+    await markModels(key, { refused: [gone] });
   }
   const list = await keyModels(key, { fresh: true });
-  if (!list.ok || !list.listed) return false;
+  // Another's model is that model's failure whether or not the list says more: nothing is counted against the key
+  if (!list.ok || !list.listed) return elses;
   // A model the provider still lists but that won't answer is that model's failure only, the key's check model too: the
   // bot moves off it the same as off a gone one, and the key gets another check model when one answers
   const listed = list.models.includes(gone);
@@ -158,6 +167,8 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       }
     }
   }
+
+  if (elses) return true;
 
   // A bot is never moved to a model the provider says calls no tools: its replies there would fail the same way
   const allowed = allowedModels(list.models, lend).filter((model) => model !== gone && list.facts[model]?.tools !== false && !isRefusedModel(key.settings, model));
@@ -276,7 +287,8 @@ async function askAbout(key: KeyForModels, model: string, asked: Map<string, Cha
   // the reply's failure counts like any other. It is no verdict on the key as a whole and does not prove the model gone, so nothing is marked Down and nothing moves.
   // ...but busy or not answering there is a moment, the same as on the chat route: nothing is decided, and the next report asks again
   if (reply.viaResponses && reply.reason !== 'busy' && reply.reason !== 'unreachable') return 'answers';
-  if (reply.reason === 'gone') return 'gone';
+  // A 403 is this one model's refusal, not the key's, the same as Add key reads it
+  if (reply.reason === 'gone' || (reply.reason === 'rejected' && reply.status === 403)) return 'gone';
   // Any other error (a timeout, a conflict) says nothing sure about the model
   return reply.reason === 'rejected' || reply.reason === 'credit' ? reply.reason : 'unsure';
 }
@@ -298,7 +310,9 @@ function answeringPicker(key: KeyForModels, info: AiKeyKindInfo | null, facts: M
     const suggested = info?.suggestedModel;
     if (!info || !readable) return { answered: false, why: 'rejected' };
     const found = await firstAnswering({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, withTool: true }, models, suggested, asked, facts);
-    return found.ok ? { model: found.model, answered: true } : { answered: false, why: found.reason };
+    if (found.ok) return { model: found.model, answered: true };
+    // None answering with a 403 is those models' refusal, not the key's
+    return { answered: false, why: found.reason === 'rejected' && found.status === 403 ? 'gone' : found.reason };
   };
 }
 

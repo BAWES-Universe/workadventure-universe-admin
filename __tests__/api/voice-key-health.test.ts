@@ -315,7 +315,8 @@ describe('what the bot server reports', () => {
     expect(rows[0]).toMatchObject({ failedSpeech: 0, failedRecognition: 0, downSince: null });
     expect(await (await call({ ok: false, status: 404 }, 'speech')).json()).toMatchObject({ status: 'working' });
     expect(await (await call({ ok: false, status: 404 }, 'recognition')).json()).toMatchObject({ status: 'down', downReason: 'model' });
-    expect(rows[0]).toMatchObject({ downPart: null });
+    // Only the job whose model is gone: speaking goes on
+    expect(rows[0]).toMatchObject({ downPart: 'recognition' });
   });
 
   it('counts a refused call once: a check that fails after it is not an error to the reporter', async () => {

@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
@@ -133,7 +134,9 @@ async function rememberFacts(key: KeyForModels, facts: ModelFactsById, modelCoun
     const row = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true, endpoint: true, model: true } });
     if (!row || row.endpoint !== key.endpoint) return;
     const settings = { ...(isRecord(row.settings) ? row.settings : {}), modelFacts: slim, modelCount };
-    await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: row.model }, data: { settings } });
+    // Written only over the settings just read: a model marked meanwhile is never lost
+    const unchanged = { equals: (row.settings ?? Prisma.DbNull) as Prisma.InputJsonValue };
+    await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: row.model, settings: unchanged }, data: { settings } });
     key.settings = settings;
   } catch (error) {
     console.error('[AiKeys] Could not keep the model facts:', error instanceof Error ? error.message : 'unknown');
@@ -220,8 +223,8 @@ function wantedModel(bot: { aiModel: string | null }, key: ServedKey, lend: stri
 function workingModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
   const wanted = wantedModel(bot, key, lend);
   if (wanted && !isRefusedModel(key.settings, wanted)) return wanted;
-  const listed = isRecord(key.settings) && isRecord(key.settings.modelFacts) ? Object.keys(key.settings.modelFacts) : [];
-  const others = (lend ?? [key.model, ...listed]).filter(
+  // With no lend the check model is the only other one: it has answered a real request, a listed one may never have been asked
+  const others = (lend ?? [key.model]).filter(
     (model): model is string => !!model && !isRefusedModel(key.settings, model) && canCallTools(modelFactsOf({ settings: key.settings, model: key.model }, model)),
   );
   return others.length > 0 ? firstForBots(others, key) : null;

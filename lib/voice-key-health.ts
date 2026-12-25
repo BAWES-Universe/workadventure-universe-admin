@@ -173,21 +173,25 @@ export async function reportVoiceKeyCall(
   } else {
     // A speech call's 404 is the voice that bot named (the voice is chosen per bot), not the key: it never takes the key Down
     const verdict: ReplyVerdict = part === 'speech' && outcome.status === 404 && !outcome.rejected ? { counts: false } : judgeFailedReply(outcome.status, outcome.rejected);
+    // Written on the key as it was read, so an edit that lands meanwhile is never marked for what the old one did
+    const asRead = { adapter: key.adapter, apiKeyEncrypted: key.apiKeyEncrypted, endpoint: key.endpoint, region: key.region };
     if (verdict.counts && verdict.down) {
-      await markDown(id, verdict.down, null, now);
+      // A missing model is that job's alone (each job has its own model): the other job goes on
+      const only = verdict.down === 'model' ? part : null;
+      await markDown(id, verdict.down, only, now, asRead);
       // Already Down: a failed try starts the wait again, and a clearer reason replaces a vaguer one
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: { not: null } }, data: { downReason: verdict.down, downPart: null, healthCheckedAt: now } });
+      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: { not: null }, ...(only ? { downPart: only } : {}) }, data: { downReason: verdict.down, downPart: only, healthCheckedAt: now } });
     } else if (verdict.counts) {
       // A failed try restarts the wait only for the job the key is Down for (or a key turned away whole): the other job
       // failing now and then does not push that job's next try back
       await prisma.voiceProvider.updateMany({
-        where: { ...personal(id), downSince: { not: null }, OR: [{ downPart: null }, { downPart: part }] },
+        where: { ...personal(id), ...asRead, downSince: { not: null }, OR: [{ downPart: null }, { downPart: part }] },
         data: { healthCheckedAt: now },
       });
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), downSince: null }, data: { [counter(part)]: { increment: 1 } } });
+      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null }, data: { [counter(part)]: { increment: 1 } } });
       const after = await prisma.voiceProvider.findUnique({ where: { id }, select: { failedRecognition: true, failedSpeech: true, downSince: true } });
       const failed = after ? (part === 'recognition' ? after.failedRecognition : after.failedSpeech) : 0;
-      if (after && !after.downSince && failed >= FAILED_REPLIES_TO_DOWN) await markDown(id, 'errors', part, now);
+      if (after && !after.downSince && failed >= FAILED_REPLIES_TO_DOWN) await markDown(id, 'errors', part, now, asRead);
     }
   }
   try {

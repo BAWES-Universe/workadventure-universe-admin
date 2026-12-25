@@ -1,12 +1,12 @@
 import { prisma } from '@/lib/db';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { probeChat } from '@/lib/ai-key-models';
-import { askRefusedModelsIfDue, askRefusedModelsNow, markModels } from '@/lib/ai-key-model-marks';
+import { askRefusedModelsIfDue, askRefusedModelsNow, askSentModelIfDue, markModels } from '@/lib/ai-key-model-marks';
 import { isRefusedModel, noModelWorks, servedModel } from '@/lib/ai-key-model-list';
 
 /** Health is kept for each model of a key: a refused one is never served or offered on the strength of another. */
 
-jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findUnique: jest.fn(), updateMany: jest.fn() }, $transaction: jest.fn() } }));
+jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findUnique: jest.fn(), updateMany: jest.fn() }, bot: { findMany: jest.fn() }, aiKeyLend: { findMany: jest.fn() }, $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeChat: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn((value: string) => value.replace('enc:', '')) }));
@@ -28,6 +28,8 @@ beforeEach(() => {
     if (data.settings) stored = data.settings;
     return { count: 1 };
   });
+  (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: 'gpt-a' }]);
+  (prisma.aiKeyLend.findMany as jest.Mock).mockResolvedValue([{ models: ['gpt-b'] }]);
 });
 
 const marked = () => Object.keys((stored.refusedModels as Record<string, string> | undefined) ?? {});
@@ -74,6 +76,21 @@ describe('asking a refused model again', () => {
     expect((stored.refusedModels as Record<string, string>)['gpt-a']).toBe(at.toISOString());
   });
 
+  it('asks nothing for a model no Brick or lend names', async () => {
+    (prisma.bot.findMany as jest.Mock).mockResolvedValue([{ aiModel: null }]);
+    (prisma.aiKeyLend.findMany as jest.Mock).mockResolvedValue([]);
+    await askRefusedModelsIfDue(read(), at);
+    expect(chat).not.toHaveBeenCalled();
+  });
+
+  it('asks a second refused model by itself once in 5 minutes, and marks it', async () => {
+    chat.mockResolvedValue({ ok: false, reason: 'rejected', status: 403, message: 'no' });
+    await askSentModelIfDue(key, 'gpt-z', at);
+    await askSentModelIfDue(key, 'gpt-z', at);
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(marked()).toContain('gpt-z');
+  });
+
   it('asks every one for “Check now”', async () => {
     chat.mockResolvedValue({ ok: true });
     await askRefusedModelsNow(read());
@@ -87,8 +104,11 @@ describe('the model a Brick is served', () => {
 
   it('is never a refused one while another it may use works', () => {
     expect(servedModel({ aiModel: null }, withMarks(), null)).toBe('gpt-a');
-    expect(servedModel({ aiModel: null }, withMarks('gpt-a'), null)).toBe('gpt-b');
     expect(servedModel({ aiModel: 'gpt-c' }, withMarks('gpt-c'), null)).toBe('gpt-a');
+  });
+
+  it('is never a listed model nobody asked: with the check model refused and no lend, the key can’t serve it', () => {
+    expect(noModelWorks({ aiModel: null }, withMarks('gpt-a'), null)).toBe(true);
   });
 
   it('stays inside the lend: with every lent model refused the key can’t serve it, whatever its other models do', () => {

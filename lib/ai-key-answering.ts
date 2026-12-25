@@ -4,7 +4,7 @@ import { probeChat, type ModelFactsById, type ProbeFailure } from '@/lib/ai-key-
 export const ANSWER_TRIES = 4;
 
 type ChatResult = Awaited<ReturnType<typeof probeChat>>;
-export type Answering = { ok: true; model: string } | { ok: false; message: string; reason: ProbeFailure };
+export type Answering = { ok: true; model: string } | { ok: false; message: string; reason: ProbeFailure; status?: number };
 
 /**
  * The first of a key's listed models that answers one tiny reply, the provider's suggested model first (#575). A list can
@@ -67,5 +67,6 @@ export async function firstAnswering(
   }
   if (refusedRequest && !credit) return { ok: true, model: refusedRequest };
   const why = credit ?? momentary ?? perModel ?? last ?? { message: 'No model answered.', reason: 'other' as const };
-  return { ok: false, message: why.message, reason: why.reason };
+  const status = 'status' in why ? (why as { status?: number }).status : undefined;
+  return { ok: false, message: why.message, reason: why.reason, ...(status === undefined ? {} : { status }) };
 }

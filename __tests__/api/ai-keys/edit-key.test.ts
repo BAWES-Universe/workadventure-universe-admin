@@ -475,7 +475,7 @@ describe('POST /api/me/ai-keys/:id/models', () => {
     db.botsAiProvider.findUnique.mockResolvedValue({ settings: { kind: 'openai' }, endpoint: older.endpoint });
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4.1', 'gpt-5-mini'], facts: {} });
     await models('key-9', {});
-    expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-9', ownerId: { not: null }, endpoint: older.endpoint }, data: { settings: { kind: 'openai', modelFacts: {}, modelCount: 2 } } });
+    expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-9', ownerId: { not: null }, endpoint: older.endpoint, settings: { equals: expect.anything() } }, data: { settings: { kind: 'openai', modelFacts: {}, modelCount: 2 } } });
   });
 
   it('lists only the models that can call tools, at the saved address and a new one (#706)', async () => {

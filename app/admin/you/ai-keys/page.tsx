@@ -366,7 +366,7 @@ export default function AiKeysPage() {
           )}
           {key.status !== 'down' && (key.notWorking?.length ?? 0) > 0 && (
             <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
-              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} refuses {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Bricks set to {key.notWorking.length === 1 ? 'it' : 'them'} use another allowed model until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}.
+              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Bricks set to {key.notWorking.length === 1 ? 'it' : 'them'} use another allowed model until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}.
             </p>
           )}
           {isRefusing(key) && (

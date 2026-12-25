@@ -159,7 +159,7 @@ run('a key\'s refused replies, in a real database', () => {
     expect((await read()).downSince).not.toBeNull();
   });
 
-  it('a check overtaken by a reply that works replaces no model either', async () => {
+  it('a check overtaken by a reply that works asks a refused check model again: it stays if it answers, else the tested one takes over', async () => {
     const sara = await person('sara');
     const providerId = await keyOf(sara.id);
     await prisma.botsAiProvider.update({ where: { providerId }, data: { settings: { kind: 'lmstudio' }, endpoint: 'https://lm.example.test', model: 'gpt-x' } });
@@ -167,9 +167,20 @@ run('a key\'s refused replies, in a real database', () => {
     (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockImplementationOnce(async () => {
       await recordReply(providerId, { ok: true });
       return { ok: true };
-    });
+    }).mockResolvedValueOnce({ ok: true });
     await recordReply(providerId, { ok: false, status: 403 });
-    expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ model: 'gpt-x', downSince: null, checkClaim: null });
+    const kept = await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
+    expect(kept).toMatchObject({ model: 'gpt-x', downSince: null, checkClaim: null });
+    expect((kept.settings as { refusedModels?: unknown }).refusedModels).toBeUndefined();
+    // Still gone when asked again: the model the check tested takes over, so nothing untested is served meanwhile
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { healthCheckedAt: null } });
+    (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockImplementationOnce(async () => {
+      await recordReply(providerId, { ok: true });
+      return { ok: true };
+    }).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' });
+    await recordReply(providerId, { ok: false, status: 403 });
+    expect(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).toMatchObject({ model: 'gpt-y', downSince: null });
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { model: 'gpt-x', settings: { kind: 'lmstudio' } } });
     // A check whose claim stands does replace a model that went
     await prisma.botsAiProvider.update({ where: { providerId }, data: { healthCheckedAt: null } });
     (probeChat as jest.Mock).mockResolvedValueOnce({ ok: false, reason: 'gone', message: 'gone' }).mockResolvedValueOnce({ ok: true });
