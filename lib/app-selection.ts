@@ -9,7 +9,8 @@ type Grant = BotMcpServer & { connection: AppConnection | null; tools?: { headin
 type Db = Pick<Prisma.TransactionClient, 'appSetting' | 'bot' | 'botMcpServer' | 'appRoute'>;
 
 const preferences = z.object({
-  picks: z.array(z.object({ serverId: z.string(), members: z.array(z.string()), binding: z.string() })),
+  picks: z.array(z.object({ serverId: z.string(), members: z.array(z.string()), binding: z.string(), switchedFrom: z.string().optional() })),
+  separate: z.array(z.object({ binding: z.string(), others: z.array(z.string()) })).default([]),
 });
 type Preferences = z.infer<typeof preferences>;
 
@@ -42,6 +43,10 @@ function candidate(row: Grant, paused: boolean) {
   const quick = app?.source === 'ready_made';
   const name = app?.name || row.name;
   const account = app?.connectKind === 'none' ? 'No account needed' : 'Account or workspace unresolved';
+  // A provider connection id can prove reuse of one credential within its own namespace.
+  // Different ids (or matching names, domains or email hints) do not prove different workspaces.
+  const verified = quick && app.providerAccountId && app.providerConfirmedAt
+    ? digest([app.providerToolkit, app.providerAccountId]) : null;
   const payer = !quick ? 'No Universe connector fee · your App plan still applies'
     : app.connectKind === 'key' ? 'Universe pays the connector fee outside your allowance · your App plan still applies'
     : app.connectKind == null ? 'Universe pays the connector fee · allowance use unknown'
@@ -53,18 +58,25 @@ function candidate(row: Grant, paused: boolean) {
   const authType = app?.authType ?? row.authType;
   return {
     serverId: row.id, connectionId: row.connectionId, name, key: app?.providerToolkit ?? app?.catalogKey,
-    serverUrl: app?.serverUrl ?? row.serverUrl, quick, access, account, payer, failure,
+    serverUrl: app?.serverUrl ?? row.serverUrl, quick, access, account, payer, failure, verified,
+    kind: !app ? 'Added on this Brick' : app.kind === 'direct' || app.connectKind === 'key' ? 'Personal key'
+      : app.source === 'listed' ? 'Listed connection' : quick ? 'Quick connect' : 'Own connection',
+    since: row.createdAt.toISOString(),
     can: abilities(row),
     signIn: quick ? 'quick' as const : authType === 'oauth' ? 'signIn' as const : authType === 'none' ? 'link' as const : 'key' as const,
     signedInAt: app?.reconnectedAt ?? app?.providerConfirmedAt ?? app?.createdAt ?? row.reconnectedAt ?? row.createdAt ?? null,
-    // Another account or another payer cannot inherit a previous pick. Changing what the Brick may do, or signing in again to
+    // Another account, address or payer cannot inherit a previous pick. Changing what the Brick may do, or signing in again to
     // the same connection, leaves the pick as it is. No credentials are stored in the event.
-    binding: digest([row.id, row.connectionId, app?.providerAccountId, app?.source, app?.connectKind, payer]),
+    binding: digest([row.id, row.connectionId, app?.providerAccountId, app?.source, app?.connectKind, app?.serverUrl ?? row.serverUrl, payer]),
   } as const;
 }
 
 type Candidate = ReturnType<typeof candidate>;
-const matches = (a: Candidate, b: Candidate) => a === b || sameApp(a, b) || sameApp(b, a);
+type AppHint = Pick<Candidate, 'quick' | 'key' | 'name' | 'serverUrl'>;
+const matches = (a: AppHint, b: AppHint) => {
+  if (a.quick && b.quick && a.key && b.key) return a.key === b.key;
+  return sameApp(a, b) || sameApp(b, a) || (!!a.key && a.key === b.key);
+};
 
 /** The one to suggest: the one that can do more, and between equals the person's own sign-in. */
 function bestOf(group: Candidate[]) {
@@ -92,9 +104,18 @@ function resolve(candidates: Candidate[], saved: Preferences) {
       }
     }
   }
+  // The owner can distinguish unresolved accounts. The assertion concerns exactly
+  // the grants on their card. A replaced credential cannot inherit the assertion.
   return groups.flatMap((group) => {
+    const separate = group.filter((one) => saved.separate.some((marked) =>
+      marked.binding === one.binding && group.every((other) => other === one || marked.others.includes(other.binding)),
+    ));
+    const unresolved = group.filter((one) => !separate.includes(one));
+    return [...separate.map((one) => [one]), ...(unresolved.length ? [unresolved] : [])];
+  }).flatMap((group) => {
     const members = group.map((one) => one.serverId);
-    const picks = saved.picks.filter((pick) => pick.members.some((id) => members.includes(id)));
+    const picks = saved.picks.filter((pick) => members.includes(pick.serverId) ||
+      (!candidates.some((one) => one.serverId === pick.serverId) && pick.members.some((id) => members.includes(id))));
     const pick = picks[0];
     const selected = pick ? group.find((one) => one.serverId === pick.serverId) : group.find((one) => !one.quick) ?? group[0];
     const changed = !!pick && (picks.length !== 1 || pick.binding !== selected?.binding);
@@ -103,7 +124,15 @@ function resolve(candidates: Candidate[], saved: Preferences) {
     const several = group.filter(inUse).length > 1;
     const best = bestOf(group);
     return group.map((one) => ({
-      ...one, members, selected: inUse(one), several, picked: !!pick && !changed, best: one.serverId === best.serverId, why: best.why,
+      ...one, members, selected: inUse(one), several, explicit: !!pick && one === selected,
+      picked: !!pick && !changed, best: one.serverId === best.serverId, why: best.why,
+      account: saved.separate.some((marked) => marked.binding === one.binding && members.length === 1)
+        ? 'Separate account, confirmed by you'
+        : group.length > 1 && one.verified && group.every((other) => other.verified === one.verified)
+          ? 'Same connected account' : one.account,
+      canSeparate: !!selected && !inUse(one) && !changed && !one.failure && group.every((other) => other === one || !one.verified || other.verified !== one.verified),
+      offer: !!one.key && one.quick && one === selected && !changed && !one.failure && group.some((other) => !other.quick && !other.failure),
+      removeFromBrick: !changed && !selected?.quick && one.quick && pick?.switchedFrom === one.serverId ? one.connectionId : null,
       ownCopyServerId: one.quick && selected && !selected.quick ? selected.serverId : null,
       failure: one.failure ?? (changed && (!selected || one === selected) ? 'changed' as const : null),
     }));
@@ -121,7 +150,7 @@ async function snapshot(botId: string, ownerId: string | undefined, db: Db) {
     }),
     lastEvent(routeStream(botId, bot.ownerId), db),
   ]);
-  const saved = event ? preferences.parse(event.value) : { picks: [] };
+  const saved = event ? preferences.parse(event.value) : { picks: [], separate: [] };
   const toolkits = rows.flatMap(({ connection }) => connection?.source === 'ready_made' && connection.providerToolkit ? [connection.providerToolkit] : []);
   const paused = toolkits.length > 0 && !!await providerPause(db);
   // A provider-wide pause follows the execution route, even for keyed quick connect.
@@ -165,9 +194,10 @@ export async function choicesForOwner(botId: string, ownerId: string) {
   if (!state) return null;
   return {
     botId, name: state.name, revision: state.revision,
-    choices: state.routes.map(({ serverId, connectionId, name, quick, selected, several, access, account, payer, failure, members, picked, best, why, can, signIn, signedInAt }) => ({
+    choices: state.routes.map(({ serverId, connectionId, name, quick, selected, several, explicit, access, account, payer, failure, kind, since, canSeparate, offer, removeFromBrick, members, picked, best, why, can, signIn, signedInAt }) => ({
+      kind, since, canSeparate, offer, removeFromBrick,
       serverId, connectionId, name, route: quick ? 'Quick connect' : 'Own connection', selected, access, account, payer,
-      issue: failure ? words[failure] : null, canChoose: failure === 'changed' || ((!selected || several) && !failure),
+      issue: failure ? words[failure] : null, canChoose: failure === 'changed' || ((!selected || !explicit && (quick || several)) && !failure),
       // Choices of one App share a group: the game asks "which sign-in" only where a group has two
       group: members[0], quick, picked, best, why: best ? why : null, can, signIn, signedInAt: signedInAt?.toISOString() ?? null,
     })),
@@ -175,17 +205,33 @@ export async function choicesForOwner(botId: string, ownerId: string) {
 }
 
 export type OwnerChoices = NonNullable<Awaited<ReturnType<typeof choicesForOwner>>>;
-export const pickSchema = z.object({ botId: z.string().min(1), serverId: z.string().min(1), revision: z.string() }).strict();
+export const pickSchema = z.object({ botId: z.string().min(1), serverId: z.string().min(1), revision: z.string(), action: z.enum(['choose', 'separate', 'showSwitch']).optional() }).strict();
 
 /** Only an enabled, existing grant can be selected. This never grants access, resumes a job or replays a write. */
-export function pickConnection(ownerId: string, input: z.infer<typeof pickSchema>) {
+export async function pickConnection(ownerId: string, input: z.infer<typeof pickSchema>) {
+  if (input.action === 'showSwitch') {
+    const state = await selectionForBrick(input.botId, ownerId);
+    const offer = state?.routes.find((one) => one.serverId === input.serverId && one.offer);
+    if (!offer?.key || state?.revision !== input.revision) return false;
+    // One presentation per person and App, even with two open pages or multiple Bricks.
+    return appendEvent('app-switch:' + digest([ownerId, offer.key]) + ':', ownerId, async (prior) => prior ? null : { shown: true });
+  }
   return appendEvent(routeStream(input.botId, ownerId), ownerId, async (_, tx) => {
     const state = await snapshot(input.botId, ownerId, tx);
     if (!state || state.revision !== input.revision) return null;
     const choice = state.routes.find((one) => one.serverId === input.serverId);
     if (!choice || (choice.failure && choice.failure !== 'changed')) return null;
     const { serverId, binding, members } = choice;
-    const previous = state.saved.picks.filter((pick) => !pick.members.some((id) => members.includes(id)));
-    return { picks: [...previous, { serverId, binding, members }] };
+    if (input.action === 'separate') {
+      if (!choice.canSeparate) return null;
+      const others = state.routes.filter((one) => one !== choice && (members.includes(one.serverId) || matches(one, choice))).map((one) => one.binding);
+      if (!others.length) return null;
+      return { ...state.saved, separate: [...state.saved.separate, { binding, others }] };
+    }
+    const previous = state.saved.picks.filter((pick) => !members.includes(pick.serverId) &&
+      (state.routes.some((one) => one.serverId === pick.serverId) || !pick.members.some((id) => members.includes(id))));
+    const old = state.routes.find((one) => one.selected && one.quick && members.includes(one.serverId));
+    const switchedFrom = old && !choice.quick ? { switchedFrom: old.serverId } : {};
+    return { ...state.saved, picks: [...previous, { serverId, binding, members, ...switchedFrom }] };
   });
 }

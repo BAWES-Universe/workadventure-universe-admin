@@ -1,3 +1,4 @@
+import { brickApps } from '@/lib/instant/asker';
 import { prisma } from '@/lib/db';
 import { askWhich, choicesForOwner, pickConnection, selectionForBrick } from '@/lib/app-selection';
 import { providerPause, reportProviderLimit, resumeProvider } from '@/lib/app-route-events';
@@ -16,7 +17,7 @@ jest.mock('@/lib/db', () => ({
 
 const events: { key: string; value: unknown; updatedAt: Date }[] = [];
 const grant = (id: string, quick = false) => ({
-  id, name: 'Example', connectionId: id + '-connection', enabled: true, policyRevision: 1,
+  id, createdAt: new Date(), name: 'Example', connectionId: id + '-connection', enabled: true, policyRevision: 1,
   lookUpSetting: 'rightAway', makeSetting: 'off', changeSetting: 'asksFirst', deleteSendSetting: 'off',
   connection: {
     name: 'Example', serverUrl: 'https://example.test/mcp?secret=private', authType: 'none',
@@ -88,6 +89,43 @@ it('pauses keyed quick connect, preserves independent grants and requires the cu
   expect(await resumeProvider('admin', alert!.revision)).toBe(true);
   expect(await providerPause()).toBeNull();
   expect(events).toHaveLength(2);
+});
+
+it('resolves a direct grant and an unresolved quick account only after an explicit owner choice', async () => {
+  const direct = { id: 'direct', name: 'Tavily', connectionId: null, connection: null, createdAt: new Date(), authType: 'none', serverUrl: 'https://tavily.example.test/mcp' };
+  const hosted = grant('quick', true);
+  hosted.connection.name = 'Tavily';
+  hosted.connection.providerToolkit = 'tavily';
+  (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([hosted, direct]);
+  expect((await card()).choices.map((one) => one.account)).toEqual(['Account or workspace unresolved', 'Account or workspace unresolved']);
+  expect((await card()).choices.map((one) => one.selected)).toEqual([false, true]);
+  expect(await brickApps('brick')).toEqual(new Set(['exa']));
+  expect(await pickConnection('owner', await choice('quick'))).toBe(true);
+  expect((await card()).choices.map((one) => one.selected)).toEqual([true, false]);
+  expect(await brickApps('brick')).toEqual(new Set(['exa']));
+  expect(await pickConnection('owner', { ...await choice('direct'), action: 'separate' })).toBe(true);
+  expect((await card()).choices.map((one) => one.selected)).toEqual([true, true]);
+  hosted.connection.providerAccountId = 'changed';
+  expect((await card()).choices.filter((one) => one.selected && !one.issue)).toHaveLength(0);
+});
+
+it('offers a switch once for this person and App and limits removal to the previous grant', async () => {
+  own.connection.signInLostAt = null;
+  expect(await pickConnection('owner', await choice('quick'))).toBe(true);
+  const show = { ...await choice('quick'), action: 'showSwitch' as const };
+  expect(await pickConnection('owner', show)).toBe(true);
+  expect(await pickConnection('owner', show)).toBe(false);
+  expect((await card()).choices[0].selected).toBe(true);
+  expect(await pickConnection('owner', await choice('own'))).toBe(true);
+  expect((await card()).choices[0]).toMatchObject({ selected: false, removeFromBrick: quick.connectionId });
+});
+
+it('does not split the same verified provider credential into two accounts', async () => {
+  (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([quick, grant('duplicate', true)]);
+  const choices = (await card()).choices;
+  expect(choices.map((one) => one.selected)).toEqual([true, false]);
+  expect(choices[1]).toMatchObject({ account: 'Same connected account', canSeparate: false });
+  expect(await pickConnection('owner', { ...await choice('duplicate'), action: 'separate' })).toBe(false);
 });
 
 it('records a shared account refusal without replaying a tool or treating a temporary 429 as exhaustion', async () => {

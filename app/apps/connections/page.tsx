@@ -10,6 +10,7 @@ export default function ConnectionsPage() {
   const [card, setCard] = useState<OwnerChoices | null>(null);
   const [bricks, setBricks] = useState<{ id: string; name: string }[]>([]);
   const [message, setMessage] = useState('');
+  const [offers, setOffers] = useState<string[]>([]);
   const [busy, setBusy] = useState(true);
 
   async function read() {
@@ -25,15 +26,31 @@ export default function ConnectionsPage() {
     void read().catch(() => setMessage('Sign in as the Brick owner to check connections.')).finally(() => setBusy(false));
   }, []);
 
-  async function pick(serverId: string) {
+  useEffect(() => {
+    if (!card) return;
+    for (const { serverId, offer } of card.choices) {
+      if (!offer) continue;
+      void authenticatedFetch(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ botId: card.botId, serverId, revision: card.revision, action: 'showSwitch' }),
+      }).then(async (response) => {
+        if (response.ok && (await response.json()).show) setOffers((old) => [...old, serverId]);
+      }).catch(() => undefined);
+    }
+  }, [card]);
+
+  async function pick(serverId: string, action: 'choose' | 'separate' = 'choose', remove?: string | null) {
     if (!card || busy) return;
     setBusy(true);
     try {
-      const response = await authenticatedFetch(endpoint, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ botId: card.botId, revision: card.revision, serverId }),
-      });
-      setMessage(response.ok ? 'Connection saved. Review the last step before asking again.' : 'The choice changed. Review it again.');
+      const response = remove
+        ? await authenticatedFetch('/api/me/apps/' + encodeURIComponent(remove) + '/bricks/' + encodeURIComponent(card.botId), { method: 'DELETE' })
+        : await authenticatedFetch(endpoint, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ botId: card.botId, revision: card.revision, serverId, action }),
+        });
+      setOffers([]);
+      setMessage(response.ok ? (remove ? 'Disconnected on this Brick only.' : 'Connection saved. Review the last step before asking again.') : 'The choice changed. Review it again.');
       await read();
     } catch {
       setCard(null);
@@ -54,10 +71,16 @@ export default function ConnectionsPage() {
         <section key={choice.serverId} className="grid gap-2 rounded-xl border p-4">
           <h2 className="font-semibold">{choice.name} · {choice.route}{choice.selected && ' · Selected'}</h2>
           {choice.issue && <p role="alert" className="font-medium">{choice.issue}</p>}
+          {choice.offer && offers.includes(choice.serverId) && (
+            <p className="rounded-lg bg-muted p-3">No Universe connector fee option available. Move to {choice.name}’s own connection? Compare access below before choosing.</p>
+          )}
+          <p>{choice.kind} · Added {new Date(choice.since).toLocaleDateString()}</p>
           <p>{choice.account}</p>
           <p>{choice.access}</p>
           <p>{choice.payer}</p>
           {choice.canChoose && <button className="justify-self-start rounded-lg border px-3 py-2 font-medium" disabled={busy} onClick={() => void pick(choice.serverId)}>Choose this connection</button>}
+          {choice.canSeparate && <button className="justify-self-start underline" disabled={busy} onClick={() => void pick(choice.serverId, 'separate')}>This is a different account. Use both.</button>}
+          {choice.removeFromBrick && <button className="justify-self-start underline" disabled={busy} onClick={() => void pick(choice.serverId, 'choose', choice.removeFromBrick)}>Disconnect quick connect on this Brick</button>}
         </section>
       ))}
     </main>
