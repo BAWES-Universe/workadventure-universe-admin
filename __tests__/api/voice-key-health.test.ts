@@ -269,6 +269,26 @@ describe('what the bot server reports', () => {
       expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 2 });
     });
 
+    it('does not add up refusals days apart when no check was ever made for them', async () => {
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(1), async () => false);
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, new Date(at(1).getTime() + 2 * 24 * 60 * 60_000), async () => false);
+      expect(rows[0]).toMatchObject({ downSince: null, refusedSpeech: 1 });
+    });
+
+    it('counts refusals of the job still served while the key is Down for the other, and then takes the whole key Down', async () => {
+      rows[0] = row({ downSince: at(0), downReason: 'errors', downPart: 'recognition' });
+      for (let n = 1; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(n));
+      expect(rows[0]).toMatchObject({ downPart: 'recognition', refusedSpeech: REFUSED_IN_A_ROW_TO_DOWN - 1 });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(8));
+      expect(rows[0]).toMatchObject({ downSince: at(0), downPart: null, downReason: 'credit' });
+    });
+
+    it('ends the served job’s refusals when it works while the key is Down for the other', async () => {
+      rows[0] = row({ downSince: at(0), downReason: 'errors', downPart: 'recognition', refusedSpeech: 3 });
+      await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(1));
+      expect(rows[0]).toMatchObject({ downSince: at(0), downPart: 'recognition', refusedSpeech: 0 });
+    });
+
     it('holds a check that is out for half a minute only, and waits the usual time once it is over', async () => {
       let during: Date | null = null;
       jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {

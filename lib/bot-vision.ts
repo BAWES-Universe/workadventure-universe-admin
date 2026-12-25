@@ -3,7 +3,8 @@ import { prisma } from '@/lib/db';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { checkKeyForBot, KEY_FOR_BOT_TEXT, type BotForKey } from '@/lib/ai-key-pay';
 import { isRefusedModel } from '@/lib/ai-key-model-list';
-import { recheckIfDue } from '@/lib/ai-key-health';
+import { checkAndRecord, recheckIfDue } from '@/lib/ai-key-health';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
 import { resolveVisionSupport } from '@/lib/vision-models';
 import { UNIVERSE_AI_MISSING, resolveUniverseAiProvider } from '@/lib/universe-ai';
 
@@ -89,6 +90,8 @@ export async function usableVisionKey(
   if (options.mainKeyOwnerId && options.mainKeyOwnerId !== key.ownerId) return { ok: false, problem: 'other-owner', key };
   const verdict = await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot });
   if (!verdict.ok) return { ok: false, problem: verdict.reason, key };
+  // A key used only for images may be asked for by nothing else: a refused picture model is asked again from here
+  if (options.recheck && isRefusedModel(key.settings, pick.model)) void askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { replaceOnly: true }));
   // A model the lend there leaves out (#575) is not one this bot may use, for images either
   if (!keyVisionModels(key).includes(pick.model) || (verdict.lendModels && !verdict.lendModels.includes(pick.model))) return { ok: false, problem: 'no-model', key };
   if (key.downSince) {

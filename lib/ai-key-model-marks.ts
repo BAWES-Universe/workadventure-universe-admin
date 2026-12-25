@@ -44,7 +44,8 @@ async function changeMarks(key: MarkedKey, change: (marks: Record<string, string
 export async function markModels(
   key: MarkedKey,
   { refused = [], answered = [], unpaid = [] }: { refused?: string[]; answered?: string[]; unpaid?: string[] },
-  { quiet = false, onReplies = false }: { quiet?: boolean; onReplies?: boolean } = {},
+  /** `since`: an answer takes off only the mark that was there when it was asked (null: none), never a later one. */
+  { quiet = false, onReplies = false, since }: { quiet?: boolean; onReplies?: boolean; since?: string | null } = {},
 ): Promise<void> {
   if (refused.length === 0 && answered.length === 0) return;
   // Kept under the id the provider is asked with, whichever name the caller holds
@@ -57,7 +58,7 @@ export async function markModels(
   let cleared: string[] = [];
   const written = await changeMarks(key, (marks, settings) => {
     added = refused.filter((model) => !marks[model]);
-    back = answered.filter((model) => marks[model]);
+    back = answered.filter((model) => marks[model] && (since === undefined || marks[model] === since));
     if (refused.length === 0 && back.length === 0) return null;
     const tripped = trippedModels(settings);
     if (onReplies) {
@@ -105,16 +106,26 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
   const label = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.label ?? 'The provider';
   try {
     for (const model of back) await clearNotices(ownerId, NOTICE_KIND, modelNoticePrefix(key.providerId, model));
-    for (const model of added) {
-      await addNotice({
+    const tell = (model: string, stamp: string) =>
+      addNotice({
         userId: ownerId,
         kind: NOTICE_KIND,
-        dedupeKey: `${modelNoticePrefix(key.providerId, model)}${at}`,
+        dedupeKey: `${modelNoticePrefix(key.providerId, model)}${stamp}`,
         title: `${model} isn’t working on ${key.name ?? 'your key'}`,
         badge: 'Not working',
         body: `${unpaid.includes(model) ? `${label} says there isn’t enough credit for this model on your key.` : `${label} doesn’t answer with this model on your key.`} Bricks set to it use another model if one is allowed, and otherwise Universe AI or rest, as you chose. Universe asks it again, at most every 5 minutes, and switches back when it answers.`,
         href: '/admin/you/ai-keys',
       });
+    for (const model of added) await tell(model, at);
+    // The notices are written after the marks, so a change that landed in between is put right from the marks as they are now
+    for (const model of added) {
+      if ((await markedSince(key, model)) === null) await clearNotices(ownerId, NOTICE_KIND, modelNoticePrefix(key.providerId, model));
+    }
+    for (const model of back) {
+      const stamp = await markedSince(key, model);
+      if (stamp === null) continue;
+      const open = await prisma.userNotice.findFirst({ where: { userId: ownerId, kind: NOTICE_KIND, dedupeKey: { startsWith: modelNoticePrefix(key.providerId, model) }, dismissedAt: null }, select: { id: true } });
+      if (!open) await tell(model, `${stamp}:again`);
     }
   } catch (error) {
     console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
@@ -122,7 +133,7 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
 }
 
 /** What the provider says to one tiny reply of this model now; null when the key can't be used to ask. */
-async function ask(key: MarkedKey, model: string) {
+async function ask(key: MarkedKey, model: string, until?: number) {
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
   if (!info) return null;
   let apiKey: string | undefined;
@@ -131,17 +142,26 @@ async function ask(key: MarkedKey, model: string) {
   } catch {
     return null;
   }
-  return await probeChat({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, withTool: true });
+  const clock = until === undefined ? {} : { timeoutMs: until - Date.now(), startedAt: Date.now() };
+  return await probeChat({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, withTool: true, ...clock });
 }
 
-export async function answers(key: MarkedKey, model: string): Promise<boolean> {
-  const chat = await ask(key, model);
+export async function answers(key: MarkedKey, model: string, until?: number): Promise<boolean> {
+  const chat = await ask(key, model, until);
   return !!chat && (chat.ok || chat.reason === 'request');
 }
 
 /** A marked model that may work again: its mark comes off only if it answers now. */
-export async function askModelNow(key: MarkedKey, model: string): Promise<void> {
-  if (await answers(key, model)) await markModels(key, { answered: [model] });
+export async function askModelNow(key: MarkedKey, model: string, until?: number): Promise<void> {
+  const since = await markedSince(key, model);
+  if (await answers(key, model, until)) await markModels(key, { answered: [model] }, { since });
+}
+
+/** When the model was marked, as the key's row says now; null with no mark. */
+async function markedSince(key: MarkedKey, model: string): Promise<string | null> {
+  const row = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  return refusedModels(row?.settings)[kind ? cleanModelId(model, kind) : model] ?? null;
 }
 
 /** When each model was last asked on a report's word, so one model is asked at most once in RECHECK_MS. */
@@ -203,7 +223,7 @@ export async function askRefusedModelsIfDue(key: MarkedKey & { model?: string | 
       const claimed = await changeMarks(key, (marks) => (marks[model] === last ? { ...marks, [model]: now.toISOString() } : null));
       if (!claimed) continue;
       const chat = await ask(key, model);
-      if (chat && (chat.ok || chat.reason === 'request')) await markModels(key, { answered: [model] });
+      if (chat && (chat.ok || chat.reason === 'request')) await markModels(key, { answered: [model] }, { since: now.toISOString() });
       // The check model is still gone or refused: a check looks for one that replies to take its place
       else if (chat && !chat.ok && (chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403)) && isCheckModel(key, model)) await findReplacement?.();
     }
@@ -217,6 +237,6 @@ export async function askRefusedModelsNow(key: MarkedKey, until = Infinity): Pro
   for (const model of Object.keys(refusedModels(key.settings))) {
     // A person is waiting: the ones left are asked by the next check
     if (Date.now() >= until) return;
-    if (await answers(key, model)) await markModels(key, { answered: [model] });
+    await askModelNow(key, model, Number.isFinite(until) ? until : undefined);
   }
 }

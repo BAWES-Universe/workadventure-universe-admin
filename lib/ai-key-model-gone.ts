@@ -34,7 +34,7 @@ import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, 
  */
 export function moveBotOffGoneModel(key: KeyForModels & { ownerId: string | null; name: string }, botId: string, assignment?: number, sent?: string): Promise<GoneVerdict> {
   // Replies in flight at once report the same 404: they share one answer, so the provider is asked once, not once each (a report of another choice of the Brick's is another decision)
-  const id = `${key.providerId}|${botId}|${assignment ?? ''}|${sent ?? ''}`;
+  const id = `${sharedId(key)}|${botId}|${assignment ?? ''}|${sent ?? ''}`;
   const running = deciding.get(id);
   if (running) return running;
   // Other bots on the key deciding at the same time share what each model answered, so no model is asked twice for them

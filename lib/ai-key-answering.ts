@@ -99,23 +99,30 @@ export async function answeringBeforeDown(
   const asked = new Map<string, Promise<ChatResult>>();
   let first: Answering | null = null;
   let unsure: Answering | null = null;
+  // Refusals are not the last word while a model that may well work only gave a server error, was busy or did not answer
+  const settled = async (verdict: Answering): Promise<Answering> => {
+    if (verdict.ok) return verdict;
+    let unanswered: string | null = null;
+    let refused = false;
+    for (const [model, answer] of asked) {
+      const chat = await answer;
+      if (chat.ok) continue;
+      if (chat.reason !== 'busy' && chat.reason !== 'unreachable') refused = true;
+      else if (!marked(model)) unanswered ??= chat.message;
+    }
+    return refused && unanswered !== null ? { ok: false, message: unanswered, reason: 'busy', momentary: true } : verdict;
+  };
   let hint = candidates.length > 0 ? suggested : undefined;
   let round = candidates.length > 0 ? candidates : inUse.slice(0, ANSWER_TRIES);
   while (round.length > 0) {
     const next = await firstAnswering(target, round, hint, asked, facts, ask);
     if (next.ok) return next;
     if (next.momentary) unsure ??= next;
-    else if (!oneModels(next)) return next;
+    // A refused key speaks for itself; busy or no answer ends the search without undoing what is unsure
+    else if (!oneModels(next)) return next.reason === 'rejected' ? next : settled(next);
     else first ??= next;
     hint = undefined;
     round = inUse.filter((model) => !asked.has(model)).slice(0, ANSWER_TRIES);
   }
-  const verdict = unsure ?? first ?? { ok: false as const, message: 'No model answered.', reason: 'other' as const };
-  if (verdict.ok || verdict.momentary || verdict.reason === 'busy' || verdict.reason === 'unreachable') return verdict;
-  // Others refused, but a model that may well work answered with a server error: the refusals are not the last word
-  for (const [model, answer] of asked) {
-    const chat = await answer;
-    if (!chat.ok && (chat.reason === 'busy' || chat.reason === 'unreachable') && !marked(model)) return { ok: false, message: chat.message, reason: 'busy', momentary: true };
-  }
-  return verdict;
+  return settled(unsure ?? first ?? { ok: false, message: 'No model answered.', reason: 'other' });
 }

@@ -107,8 +107,14 @@ export async function replaceCheckModelFollowing(
     let settings = data.settings;
     if (held.count > 0 && settings) {
       const row = await tx.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
-      const marks = (row?.settings as Record<string, unknown> | null)?.refusedModels;
-      if (marks) settings = { ...(settings as Record<string, unknown>), refusedModels: marks } as Prisma.InputJsonValue;
+      const now = (row?.settings ?? {}) as Record<string, unknown>;
+      const next = { ...(settings as Record<string, unknown>) };
+      // What the row remembers of single models is newer than the copy the caller read, a mark taken off included
+      for (const field of ['refusedModels', 'tripped', 'failedOn', 'askedFrom']) {
+        if (now[field] === undefined) delete next[field];
+        else next[field] = now[field];
+      }
+      settings = next as Prisma.InputJsonValue;
     }
     const saved = await tx.botsAiProvider.updateMany({ where, data: { model, ...data, ...(settings ? { settings } : {}) } });
     // A check that leaves the model as it was changes nobody's choice

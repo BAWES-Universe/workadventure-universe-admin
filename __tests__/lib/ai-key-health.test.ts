@@ -705,8 +705,10 @@ describe('recordReply', () => {
       db.findFirst.mockResolvedValue(withModel());
       await recordReply('key-1', { ok: false, status: 403 }, 'bot-1');
       expect(probe).not.toHaveBeenCalled();
-      // The run of refusals is named; no check is claimed
-      expect(db.updateMany.mock.calls.filter(([write]) => write.data.healthCheckedAt && write.data.refusedInARow !== 0)).toHaveLength(0);
+      // The run of refusals is named; no check is claimed. The one time written says when the refusal was, and leaves a check due
+      const times = db.updateMany.mock.calls.filter(([write]) => write.data.healthCheckedAt && write.data.refusedInARow !== 0).map(([write]) => write.data.healthCheckedAt as Date);
+      expect(times).toHaveLength(1);
+      expect(Date.now() - times[0].getTime()).toBeGreaterThanOrEqual(5 * 60_000);
     });
 
     it('writes nothing more when newer state overtook the check before it ended', async () => {

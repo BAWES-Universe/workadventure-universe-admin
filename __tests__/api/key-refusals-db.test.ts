@@ -22,10 +22,12 @@ import { purgeBrick } from '@/lib/brick-purge';
 import { checkAndRecord, checkKey, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
-import { askRefusedModelsIfDue, markModels } from '@/lib/ai-key-model-marks';
+import { askModelNow, askRefusedModelsIfDue, markModels } from '@/lib/ai-key-model-marks';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+import { replaceCheckModelFollowing } from '@/lib/ai-key-refusals';
+import { usableVisionKey } from '@/lib/bot-vision';
 import { botModels } from '@/lib/ai-key-bot-models';
 
 const tag = randomUUID().slice(0, 8);
@@ -900,5 +902,58 @@ run('a key\'s refused replies, in a real database', () => {
     await roomBotOn(key.providerId, 'gpt-x');
     await prisma.aiKeyLend.updateMany({ where: { providerId: key.providerId }, data: { models: ['gpt-x', ...Array.from({ length: 200 }, (_, i) => `n${i}`)] } });
     expect((await botModels(await key.read(), 'lmstudio')).length).toBeLessThanOrEqual(21);
+  });
+
+  it('an answer takes off only the mark it was asked about, never one set since', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'p1'], () => ok);
+    await markModels(await key.read(), { refused: ['p1'] });
+    const before = await key.read();
+    (probeChat as jest.Mock).mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await markModels(before, { refused: ['p1'] });
+      return ok;
+    });
+    await askModelNow(before, 'p1');
+    expect(await key.marks()).toEqual(['p1']);
+  });
+
+  it('a mark taken off while a new check model was chosen stays off', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'p1'], () => ok);
+    await markModels(await key.read(), { refused: ['p1'] });
+    const stale = await key.read();
+    await markModels(stale, { answered: ['p1'] });
+    await replaceCheckModelFollowing(stale, 'p1', { settings: stale.settings as never });
+    expect(await key.marks()).toEqual([]);
+  });
+
+  it('gives each request of a check a person waits for only the time that is left', async () => {
+    const key = await listedKey('sara', ['gpt-x'], () => ok);
+    (probeChat as jest.Mock).mockClear();
+    await checkAndRecord(await key.read(), { afterReply: true, until: Date.now() + 10_000 });
+    const [input] = (probeChat as jest.Mock).mock.calls[0] as [{ timeoutMs: number; startedAt: number }];
+    expect(input.timeoutMs).toBeLessThanOrEqual(10_000);
+    expect(input.startedAt).toBeGreaterThan(Date.now() - 10_000);
+  });
+
+  it('takes the mark off a marked model that answers for a key with no check model', async () => {
+    const key = await listedKey('sara', ['p1'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: null } });
+    await brickOn(key.providerId, 'mine');
+    await markModels(await key.read(), { refused: ['mine'] });
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { downSince: new Date(), downReason: 'stopped' } });
+    await checkAndRecord(await key.read());
+    expect(await key.marks()).toEqual([]);
+  });
+
+  it('asks a refused picture model again when a Brick wants to see with it', async () => {
+    const key = await listedKey('sara', ['gpt-x'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { supportsVision: true } });
+    const botId = await brickOn(key.providerId, 'gpt-x');
+    const read = await key.read();
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { settings: { ...(read.settings as object), refusedModels: { 'gpt-x': new Date(Date.now() - 60 * 60_000).toISOString() } } } });
+    const bot = await prisma.bot.findUniqueOrThrow({ where: { id: botId }, select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true } });
+    await expect(usableVisionKey({ choice: 'another', keyId: key.providerId, model: 'gpt-x' }, bot, { recheck: true })).resolves.toMatchObject({ ok: false, problem: 'no-model' });
+    for (let i = 0; i < 100 && (await key.marks()).length > 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await key.marks()).toEqual([]);
   });
 });

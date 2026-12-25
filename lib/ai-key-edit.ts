@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
@@ -192,7 +193,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
         // The edited key starts its run of refused replies again
         refusedInARow: 0,
         checkClaim: null,
-        ...(probed.ok ? { settings } : {}),
+        settings: settings as Prisma.InputJsonValue,
         ...(onList ? { supportsVision: caps.vision ?? null } : {}),
       },
     });
@@ -226,12 +227,10 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
   // The marks went with the old settings, so the notices about single models go too
-  if (probed.ok) {
-    try {
-      await clearNotices(ownerId, 'ai-key-down', modelNoticePrefix(id));
-    } catch (error) {
-      console.error('[AiKeys] Could not clear the model notices:', error instanceof Error ? error.message : 'unknown');
-    }
+  try {
+    await clearNotices(ownerId, 'ai-key-down', modelNoticePrefix(id));
+  } catch (error) {
+    console.error('[AiKeys] Could not clear the model notices:', error instanceof Error ? error.message : 'unknown');
   }
   // It just answered a real chat call, so a key that was Down is Working again
   if (key.downSince) await markWorking({ providerId: key.providerId, ownerId });

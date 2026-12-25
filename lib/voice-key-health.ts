@@ -120,7 +120,12 @@ async function checkRefusedCall(id: string, part: VoicePart, row: SavedKey, stat
   try {
     // Down only while the run is still long enough, decided in that statement: a call that worked meanwhile has ended it
     if (await markDown(id, status === 402 ? 'credit' : 'errors', part, now, { ...asRead, [run]: { gte: REFUSED_IN_A_ROW_TO_DOWN } })) return;
-    if (!claim || !(await mayCheck())) return;
+    if (!claim) return;
+    if (!(await mayCheck())) {
+      // No check times this run, so the refusal itself says when the last one was: a check stays due
+      await prisma.voiceProvider.updateMany({ where: { ...working, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: overdue(now) } }] }, data: { healthCheckedAt: overdue(now) } });
+      return;
+    }
     const held = { at: heldStamp(now) };
     const claimed = await prisma.voiceProvider.updateMany({
       where: { ...working, checkClaim: claim, OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }] },
@@ -167,6 +172,9 @@ export async function reportVoiceKeyCall(
           where: { ...personal(id), ...asRead, downSince: key.downSince, downPart: key.downPart },
           data: { downSince: null, downReason: null, downPart: null, ...NO_RUNS, healthCheckedAt: now },
         });
+      } else {
+        // The key stays Down for the other job; this one's refusals in a row are over
+        await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: { not: null }, [refusals(part)]: { gt: 0 } }, data: { [refusals(part)]: 0 } });
       }
     } else {
       // Only this job's failures and refusals in a row are over. A check still out, for either job, was asked about a key that has
@@ -175,6 +183,15 @@ export async function reportVoiceKeyCall(
     }
   } else if (!key.downSince && (outcome.status === 402 || outcome.status === 403)) {
     await checkRefusedCall(id, part, key, outcome.status, now, mayCheck);
+  } else if (key.downSince && key.downPart && key.downPart !== part && (outcome.status === 402 || outcome.status === 403)) {
+    // Down for the other job while this one is still served: its refusals count too, and a long enough run takes the whole key Down
+    const asRead = { adapter: key.adapter, apiKeyEncrypted: key.apiKeyEncrypted, endpoint: key.endpoint, region: key.region };
+    const other = { ...personal(id), ...asRead, downSince: { not: null }, downPart: key.downPart };
+    await prisma.voiceProvider.updateMany({ where: other, data: { [refusals(part)]: { increment: 1 } } });
+    await prisma.voiceProvider.updateMany({
+      where: { ...other, [refusals(part)]: { gte: REFUSED_IN_A_ROW_TO_DOWN } },
+      data: { downPart: null, downReason: outcome.status === 402 ? 'credit' : 'errors', ...NO_RUNS, healthCheckedAt: now },
+    });
   } else if (key.downSince && (outcome.status === 402 || outcome.status === 403)) {
     // A Down key's try that got one starts its wait again, and a 402 says why it is Down now. It does not take the whole key
     // Down: the other job working would then mark it Working, though the job it is Down for still fails

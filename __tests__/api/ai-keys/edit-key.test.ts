@@ -69,7 +69,8 @@ describe('a key whose provider has no model list (#456)', () => {
   it('saves a typed model after one tiny reply, leaving the saved model facts alone', async () => {
     expect(await editSavedKey('maker', 'key-3', { model: 'new-model' })).toMatchObject({ ok: true, model: 'new-model' });
     expect(probeChat).toHaveBeenCalledWith(expect.objectContaining({ model: 'new-model' }));
-    expect(db.botsAiProvider.updateMany.mock.calls[0][0].data).not.toHaveProperty('settings');
+    // What was remembered of single models goes with the edit; the saved model facts stay
+    expect(db.botsAiProvider.updateMany.mock.calls[0][0].data.settings).toEqual({ kind: 'groq' });
   });
 
   it('does not save a typed model the provider refuses, even with a 400', async () => {
