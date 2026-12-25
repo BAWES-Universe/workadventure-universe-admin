@@ -5,9 +5,9 @@ import { PUT as share } from '@/app/api/artifacts/[id]/share/route';
 import { DELETE as remove } from '@/app/api/artifacts/[id]/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
-import { forgetPictures, pictureDocument, takePicture } from '@/lib/artifact-picture';
+import { ensurePicture, forgetPictures, pictureDocument, pictureKeyFor, takePicture } from '@/lib/artifact-picture';
 import { resetPruneClock } from '@/lib/artifact-service';
-import { addBot, addUser, db } from '../../helpers/artifacts-db';
+import { addBot, addUser, db, fakeFiles, fakePrisma } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
@@ -54,7 +54,8 @@ async function makePage(kind = 'page'): Promise<string> {
 }
 
 const ask = (id: string, who = 'owner', inChat = true) => call(pictureRoute, { viewer: viewer(who, inChat) }, { id, number: '1' });
-const pictures = () => [...db.files.keys()].filter((key) => key.endsWith('/.card.webp'));
+const PICTURE = /\/card-[0-9a-f]{32}\.webp$/;
+const pictures = () => [...db.files.keys()].filter((key) => PICTURE.test(key));
 
 describe('the picture of a page', () => {
   let service: jest.SpyInstance;
@@ -85,7 +86,7 @@ describe('the picture of a page', () => {
     const id = await makePage();
     const [first, second] = await Promise.all([ask(id), ask(id, 'friend')]);
     expect(first.status).toBe(200);
-    expect(first.body).toEqual({ createdAt: expect.any(String), picture: expect.stringMatching(/\/\.card\.webp$/) });
+    expect(first.body).toEqual({ createdAt: expect.any(String), picture: expect.stringMatching(PICTURE) });
     expect(second.body.picture).toBe(first.body.picture);
     expect((await ask(id)).body.picture).toBe(first.body.picture);
 
@@ -163,6 +164,62 @@ describe('the picture of a page', () => {
     expect(page).toContain("default-src 'none'");
     expect(page).toContain("connect-src 'none'");
     expect(pictureDocument('<svg/>', 'svg')).not.toContain('script-src');
+  });
+
+  it('has its own address for every version, one saved before pages had folders too, and it does not give the page’s away', () => {
+    const [first, second] = [pictureKeyFor('artifacts/a1/v1-aaaa.html'), pictureKeyFor('artifacts/a1/v2-bbbb.html')];
+    expect(first).not.toBe(second);
+    expect(first).toMatch(/^artifacts\/a1\/card-[0-9a-f]{32}\.webp$/);
+    const inFolder = pictureKeyFor('artifacts/a1/v3-0123456789abcdef/index.html');
+    expect(inFolder).toMatch(PICTURE);
+    expect(inFolder).not.toContain('0123456789abcdef');
+  });
+
+  it('draws two at once and one of any one owner’s, and turns a long line away without holding it against the page', async () => {
+    const held: (() => void)[] = [];
+    service.mockImplementation(() => new Promise<Response>((done) => held.push(() => done(new Response(Uint8Array.from([9]))))));
+    const draw = (name: string, owner: string) => {
+      const fileKey = `artifacts/${name}/v1-aaaa.html`;
+      db.files.set(fileKey, '<p>x</p>');
+      if (!db.versions.some((version) => version.fileKey === fileKey)) db.versions.push({ fileKey } as (typeof db.versions)[number]);
+      return ensurePicture(fakeFiles, fileKey, 'page', [], owner);
+    };
+    const settle = () => new Promise((done) => setTimeout(done, 10));
+
+    const mine = Array.from({ length: 7 }, (_, n) => draw(`m${n}`, 'me'));
+    const theirs = draw('t0', 'them');
+    await settle();
+    // One of mine and theirs are being drawn; five of mine wait, and the seventh was turned away at once
+    expect(service).toHaveBeenCalledTimes(2);
+    expect(await mine[6]).toBe(false);
+    for (let n = 0; n < 10; n++) {
+      held.splice(0).forEach((finish) => finish());
+      await settle();
+    }
+    expect(await Promise.all([...mine.slice(0, 6), theirs])).toEqual(Array(7).fill(true));
+
+    const again = draw('m6', 'me');
+    await settle();
+    held.splice(0).forEach((finish) => finish());
+    expect(await again).toBe(true);
+  });
+
+  it('does not keep a picture it cannot account for', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const listed = jest.spyOn(fakePrisma.libraryPendingFile, 'createMany');
+    jest.spyOn(fakePrisma.artifactVersion, 'count').mockRejectedValueOnce(new Error('the database went away'));
+    const id = await makePage();
+    expect((await ask(id)).body.picture).toBeNull();
+    expect(pictures()).toEqual([]);
+    expect(listed.mock.calls[0][0]).toEqual(expect.objectContaining({ data: [expect.objectContaining({ key: expect.stringMatching(PICTURE) })] }));
+  });
+
+  it('is not kept when the service answers with more than a picture could be', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const id = await makePage();
+    service.mockImplementation(async () => new Response(new Uint8Array(2 * 1024 * 1024 + 1)));
+    expect((await ask(id)).body.picture).toBeNull();
+    expect(pictures()).toEqual([]);
   });
 
   it('signs in to a service that asks for it, keeping the password out of the address', async () => {

@@ -6,12 +6,19 @@
  * ARTIFACT_PICTURES_URL is the address of that service (`http://name:password@host:3000` when it asks for a sign-in).
  * Without it cards have no picture and nothing else changes. docs/artifact-pictures.md says how it is to be run.
  */
-import { mediaKeyFor, type ArtifactKind, type MediaFile } from '@/lib/artifacts';
+import { createHash } from 'node:crypto';
+import type { ArtifactKind, MediaFile } from '@/lib/artifacts';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
 import { prisma } from '@/lib/db';
 
-/** A media name cannot begin with a dot, so no page's own file is ever written over. */
-export const pictureKeyFor = (fileKey: string): string => mediaKeyFor(fileKey, '.card.webp');
+/**
+ * In the artifact's own folder, named by a digest of the version's file. So there is one per file (a version saved before
+ * media has no folder of its own), its address does not give away the page's, and no page or media file can meet it.
+ */
+export function pictureKeyFor(fileKey: string): string {
+  const [root, artifact] = fileKey.split('/');
+  return `${root}/${artifact}/card-${createHash('sha256').update(fileKey).digest('hex').slice(0, 32)}.webp`;
+}
 
 /** A document has no picture: its card is its title. */
 const PICTURED: readonly ArtifactKind[] = ['app', 'page', 'svg'];
@@ -29,6 +36,18 @@ const SETTLED = "performance.now() > 1500 && location.protocol === 'file:' && lo
 const GIVE_UP_AFTER_MS = 15_000;
 /** The pictures beside the page that are sent along; what is over this is left out of the picture. */
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+/** Far more than a picture of this size ever is. */
+const MAX_PICTURE_BYTES = 2 * 1024 * 1024;
+const BUCKET_GIVES_UP_AFTER_MS = 10_000;
+/** How long a picture whose keeping was never settled stays before the pass that removes old files takes it. */
+const UNSETTLED_FOR_MS = 60 * 60_000;
+/**
+ * As many at once as the picture service draws (--chromium-max-concurrency), and one of any one owner's, so a person whose
+ * pages never settle holds up only their own. A card that finds the line full asks again another time.
+ */
+const AT_ONCE = 2;
+const WAITING_AT_MOST = 40;
+const WAITING_PER_OWNER = 5;
 /** A page that could not be pictured is not tried again for a while. */
 const TRY_AGAIN_AFTER_MS = 10 * 60_000;
 const REMEMBERED = 5000;
@@ -80,12 +99,70 @@ export async function takePicture(service: string, document: string, images: { n
   const { address, headers } = reach(service);
   const response = await fetch(`${address}/forms/chromium/screenshot/html`, { method: 'POST', headers, body: form, signal: AbortSignal.timeout(GIVE_UP_AFTER_MS) });
   if (!response.ok) throw new Error(`The picture service answered ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
+  return readUpTo(response, MAX_PICTURE_BYTES);
+}
+
+async function readUpTo(response: Response, most: number): Promise<Uint8Array> {
+  const parts: Uint8Array[] = [];
+  let bytes = 0;
+  const reader = response.body!.getReader();
+  for (let part = await reader.read(); !part.done; part = await reader.read()) {
+    bytes += part.value.byteLength;
+    if (bytes > most) {
+      await reader.cancel();
+      throw new Error('The picture service answered with too much');
+    }
+    parts.push(part.value);
+  }
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+/** A bucket that does not answer must not hold a place in the line for good. */
+function soon<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The bucket took too long')), BUCKET_GIVES_UP_AFTER_MS);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+class Busy extends Error {}
+
+let drawing = 0;
+const drawingFor = new Set<string>();
+const line: { owner: string; go: () => void }[] = [];
+
+function moveUp(): void {
+  for (let at = 0; drawing < AT_ONCE && at < line.length; ) {
+    if (drawingFor.has(line[at].owner)) {
+      at++;
+      continue;
+    }
+    const [first] = line.splice(at, 1);
+    drawing++;
+    drawingFor.add(first.owner);
+    first.go();
+  }
+}
+
+async function inTurn<T>(owner: string, work: () => Promise<T>): Promise<T> {
+  if (line.length >= WAITING_AT_MOST || line.filter((waiting) => waiting.owner === owner).length >= WAITING_PER_OWNER) throw new Busy();
+  await new Promise<void>((go) => {
+    line.push({ owner, go });
+    moveUp();
+  });
+  try {
+    return await work();
+  } finally {
+    drawing--;
+    drawingFor.delete(owner);
+    moveUp();
+  }
 }
 
 async function stored(files: ArtifactFiles, key: string): Promise<boolean> {
   try {
-    const first = await files.read(key, { start: 0, end: 0 });
+    const first = await soon(files.read(key, { start: 0, end: 0 }));
     if (first instanceof ReadableStream) await first.cancel();
     return true;
   } catch {
@@ -94,13 +171,11 @@ async function stored(files: ArtifactFiles, key: string): Promise<boolean> {
 }
 
 async function bytesOf(files: ArtifactFiles, key: string): Promise<Uint8Array> {
-  const body = await files.read(key);
-  return body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer());
+  return soon(files.read(key).then(async (body) => (body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer()))));
 }
 
-async function make(files: ArtifactFiles, service: string, fileKey: string, kind: ArtifactKind, media: MediaFile[]): Promise<boolean> {
+async function take(files: ArtifactFiles, service: string, fileKey: string, kind: ArtifactKind, media: MediaFile[]): Promise<boolean> {
   const key = pictureKeyFor(fileKey);
-  if (await stored(files, key)) return true;
   const images: { name: string; body: Uint8Array }[] = [];
   let bytes = 0;
   for (const file of media) {
@@ -108,14 +183,34 @@ async function make(files: ArtifactFiles, service: string, fileKey: string, kind
     bytes += file.sizeBytes;
     images.push({ name: file.name, body: await bytesOf(files, file.key) });
   }
-  const picture = await takePicture(service, pictureDocument(await files.get(fileKey), kind), images);
-  await files.put(key, picture, 'image/webp');
-  // Deleted, or moved to a new address ("Just you", unpublished), while it was being made: the picture goes too
-  if ((await prisma.artifactVersion.count({ where: { fileKey } })) === 0) {
-    await files.remove([key]);
-    return false;
+  const picture = await takePicture(service, pictureDocument(await soon(files.get(fileKey)), kind), images);
+  // Listed before it is stored: if anything below fails, or Orbit stops half way, the pass that removes old files takes it
+  await prisma.libraryPendingFile.deleteMany({ where: { key } });
+  await prisma.libraryPendingFile.createMany({ data: [{ key, notBefore: new Date(Date.now() + UNSETTLED_FOR_MS) }], skipDuplicates: true });
+  try {
+    await soon(files.put(key, picture, 'image/webp'));
+    // Deleted, or moved to a new address ("Just you", unpublished), while it was being made: the picture goes too
+    if ((await prisma.artifactVersion.count({ where: { fileKey } })) === 0) {
+      await files.remove([key]);
+      return false;
+    }
+    await prisma.libraryPendingFile.deleteMany({ where: { key } });
+  } catch (error) {
+    // Its row stays, so whatever did land is removed even if this does not manage it
+    await files.remove([key]).catch(() => undefined);
+    throw error;
   }
   return true;
+}
+
+async function make(files: ArtifactFiles, service: string, fileKey: string, kind: ArtifactKind, media: MediaFile[], owner: string): Promise<boolean> {
+  const key = pictureKeyFor(fileKey);
+  if (await stored(files, key)) {
+    // It is this version's picture: nothing is to take it away, even if Orbit stopped before saying so
+    await prisma.libraryPendingFile.deleteMany({ where: { key } });
+    return true;
+  }
+  return inTurn(owner, () => take(files, service, fileKey, kind, media));
 }
 
 /** What is being made or has been answered, so that a card seen by many at once is pictured once. */
@@ -123,13 +218,18 @@ const known = new Map<string, { at: number; made: Promise<boolean> }>();
 const failed = new WeakSet<Promise<boolean>>();
 
 /** Whether this version has a picture, taking it first if it has none yet. */
-export function ensurePicture(files: ArtifactFiles, fileKey: string, kind: ArtifactKind, media: MediaFile[]): Promise<boolean> {
+export function ensurePicture(files: ArtifactFiles, fileKey: string, kind: ArtifactKind, media: MediaFile[], owner: string): Promise<boolean> {
   const service = serviceAddress();
   if (!service || !PICTURED.includes(kind)) return Promise.resolve(false);
   const before = known.get(fileKey);
   if (before && !(failed.has(before.made) && Date.now() - before.at > TRY_AGAIN_AFTER_MS)) return before.made;
-  const made: Promise<boolean> = make(files, service, fileKey, kind, media)
+  const made: Promise<boolean> = make(files, service, fileKey, kind, media, owner)
     .catch((error: unknown) => {
+      // The line was full: nothing is wrong with the page, so the next ask tries it
+      if (error instanceof Busy) {
+        known.delete(fileKey);
+        return false;
+      }
       // Never the file's key: it is the address the page is served from
       console.error('Could not picture a page for its card:', error instanceof Error ? error.message : 'unknown');
       return false;

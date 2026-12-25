@@ -1,29 +1,90 @@
 # Pictures on page cards
 
 A chat card for a page, mini app or drawing shows the top of it. Orbit takes that picture once per version, the first time a
-card asks, and keeps it beside the version's file. The reader's device only ever loads an image.
+card asks, and keeps it in the artifact's folder. The reader's device only ever loads an image.
 
-The picture is taken by [Gotenberg](https://gotenberg.dev) (open source), a browser in a container of its own. It runs
-pages that people and bots wrote, so how it is run matters.
+The picture is taken by [Gotenberg](https://gotenberg.dev) (open source), a browser in a container of its own. **It runs
+pages that people and bots wrote, with the browser's own sandbox off.** The walls below are what keeps that safe. Set
+`ARTIFACT_PICTURES_URL` only when all of them are up.
 
-## Running it
+## 1. A network of its own
+
+Only Orbit and this container are on it. A fixed address for the container lets the firewall name it.
 
 ```sh
-docker run -d --restart unless-stopped --memory 1g --network pictures --name artifact-pictures gotenberg/gotenberg:8.40.0 \
-  gotenberg --api-timeout=20s --api-body-limit=25MB --api-disable-download-from --webhook-disable \
-  --libreoffice-disable-routes --pdfengines-disable-routes --chromium-deny-private-ips \
-  --chromium-max-concurrency=2 --chromium-max-queue-size=20 --chromium-restart-after=50
+docker network create --subnet 172.30.99.0/24 -o com.docker.network.bridge.name=br-pictures pictures
+docker network connect pictures <the Orbit container>
 ```
 
-Then give Orbit its address: `ARTIFACT_PICTURES_URL=http://artifact-pictures:3000`. Without it, cards have no picture and
-nothing else changes.
+Put the network in Orbit's own deployment settings too: a container made anew by a deploy loses a network joined by hand.
 
-## Rules
+## 2. Firewall rules on the host
 
-- **Its own network.** Only Orbit and this container are on it. It must not reach the database, Redis or any other service:
-  `--chromium-deny-private-ips` stops a page's requests, but not a call connection (WebRTC), which only the network stops.
-- **No public address.** If it must have one, start it with `--api-enable-basic-auth`
-  (`GOTENBERG_API_BASIC_AUTH_USERNAME`, `GOTENBERG_API_BASIC_AUTH_PASSWORD`) and put them in the address Orbit is given:
-  `https://name:password@host`.
-- **Keep the memory limit** and the version pinned; move the version up for its security fixes.
-- **Internet out** is needed for the fonts and code libraries a page may load. Without it those pages are pictured without them.
+A separate network alone does **not** stop the container reaching the host, the private network around it or the cloud's
+metadata address: a page can send there over a call connection (WebRTC), which the service's own checks never see. These
+rules do. Put the server's public address in `PUBLIC` (add one line of each kind for every further public address), run them
+**before** the container starts, and make them run again after a restart of the server (rules are lost on reboot).
+
+```sh
+PICTURES=172.30.99.10
+RESOLVER=1.1.1.1
+PUBLIC=<the server's public IPv4 address>
+
+iptables -N PICTURES
+iptables -A PICTURES -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+iptables -A PICTURES -p udp -d $RESOLVER --dport 53 -j RETURN
+iptables -A PICTURES -p tcp -d $RESOLVER --dport 53 -j RETURN
+for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 $PUBLIC; do
+  iptables -A PICTURES -d $net -j DROP
+done
+iptables -A PICTURES -p tcp --dport 443 -j RETURN
+iptables -A PICTURES -j DROP
+
+iptables -I DOCKER-USER -s $PICTURES -j PICTURES                        # what it sends anywhere else, Orbit included
+iptables -I INPUT -s $PICTURES -m conntrack --ctstate NEW -j DROP       # what it opens towards the host itself
+ip6tables -I INPUT -i br-pictures -j DROP
+ip6tables -I FORWARD -i br-pictures -j DROP
+```
+
+Orbit can still call the container; the container cannot open anything towards Orbit.
+
+## 3. The container
+
+```sh
+docker run -d --restart unless-stopped --name artifact-pictures \
+  --network pictures --ip 172.30.99.10 --dns 1.1.1.1 \
+  --memory 1g --cpus 1.5 --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges \
+  gotenberg/gotenberg:8.40.0 \
+  gotenberg --api-timeout=15s --api-body-limit=25MB --api-disable-download-from --webhook-disable \
+  --libreoffice-disable-routes --pdfengines-disable-routes --chromium-deny-private-ips \
+  --chromium-auto-start --chromium-max-concurrency=2 --chromium-max-queue-size=20 --chromium-restart-after=50 \
+  '--chromium-allow-list=^file:///tmp/' '--chromium-allow-list=^(data|blob):' \
+  '--chromium-allow-list=^https://(cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com)(:443)?(/|$)'
+```
+
+The allow list is what keeps a page that sends itself to another site from running there: only the page itself and the
+font and code hosts it may load can be opened. An allowed host skips the private-address check, so never list anything
+internal. Without `--chromium-auto-start` the first picture after a start takes longer than Orbit waits.
+
+- **No published port**, no host network, no Docker socket, no mounted folders, no secrets in the container. If it must
+  have a public address, start it with `--api-enable-basic-auth` (`GOTENBERG_API_BASIC_AUTH_USERNAME`,
+  `GOTENBERG_API_BASIC_AUTH_PASSWORD`), serve it over HTTPS only, and give Orbit `https://name:password@host`.
+- **Never** turn on a shared browser context, disabled web security, or file access from files.
+- Keep the version pinned; move it up for its security fixes.
+
+## 4. Check the walls, then switch it on
+
+From inside the container, every one of these must fail: Orbit's port, the database, Redis, the metadata address
+(`169.254.169.254`), the host's private and public addresses.
+
+```sh
+docker exec artifact-pictures python3 -c "
+import socket
+for host, port in [('<orbit>', 3000), ('<database>', 5432), ('<redis>', 6379), ('169.254.169.254', 80), ('<host>', 22), ('<public address>', 443)]:
+    try: socket.create_connection((host, port), 3); print('REACHED', host, port)
+    except Exception as e: print('closed', host, port, type(e).__name__)
+"
+```
+
+A name that does not resolve proves nothing: give addresses. Then give Orbit the service:
+`ARTIFACT_PICTURES_URL=http://artifact-pictures:3000`. Without it, cards have no picture and nothing else changes.

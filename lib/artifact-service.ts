@@ -960,7 +960,7 @@ export async function readVersionPicture(id: string, number: number, viewer: Vie
   const who = await whoIsLooking(artifact, viewer);
   requireOpen(artifact, who, now);
   const row = await findShown(artifact, shownTo(artifact, who, number));
-  const has = !isJustYou(artifact) && (await ensurePicture(files, row.fileKey, artifact.kind as ArtifactKind, mediaOf(row)));
+  const has = !isJustYou(artifact) && (await ensurePicture(files, row.fileKey, artifact.kind as ArtifactKind, mediaOf(row), artifact.ownerId ?? artifact.id));
   return { createdAt: row.createdAt.toISOString(), picture: has ? files.urlFor(pictureKeyFor(row.fileKey)) : null };
 }
 
