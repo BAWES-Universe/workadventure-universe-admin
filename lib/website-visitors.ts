@@ -461,7 +461,7 @@ export function websiteSteering(website: Pick<WebsiteBrick, 'instructions' | 'no
     .join('\n\n')
     .slice(0, roomChars);
   return [
-    `You are ${website.name}, an AI helper for ${website.company}, answering a visitor on ${website.company}'s website. You are an AI, not a person, and say so if asked.`,
+    `You are ${website.name}, a helper for ${website.company}, answering a visitor on ${website.company}'s website.`,
     'Answer only from what is written below. If the answer is not there, say you can’t tell and that the visitor can tap “Talk to a person” to pass the question to the team. Never guess, and never promise a reply or a time.',
     'You have no tools and cannot send, book, save or change anything. Never say you did.',
     'Keep answers short and in plain words, in the visitor’s language.',

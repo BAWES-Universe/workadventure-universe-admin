@@ -37,8 +37,8 @@
       privacy: possessive + ' privacy notice',
       how: 'How Bricks work',
       howText:
-        'A Brick is an AI helper in Universe. ' + company + ' set this one up and chose what it may use to answer. It can make mistakes, and it can’t send, book or change anything. To reach a person, tap “Talk to a person”.',
-      hello: 'Hi, I’m ' + brick + ', the AI helper for ' + company + '. Ask me a question.',
+        'A Brick is a helper in Universe. ' + company + ' set this one up and chose what it may use to answer. It can’t send, book or change anything. To reach a person, tap “Talk to a person”.',
+      hello: 'Hi, I’m ' + brick + ', the helper for ' + company + '. Ask me a question.',
       before: 'Before you start',
       notPerson: 'You’re talking to an AI Brick, not a person. You can ask for a person at any time.',
       receive: company + ' and Universe receive what you write here.',
@@ -125,8 +125,8 @@
       privacy: 'إشعار خصوصية ' + company,
       how: 'كيف تعمل الـBricks',
       howText:
-        'الـBrick مساعد بالذكاء الاصطناعي على Universe. أعدّت ' + company + ' هذا المساعد واختارت ما يستخدمه للإجابة. قد يخطئ، ولا يستطيع إرسال شيء أو حجزه أو تغييره. للتحدث مع شخص اضغط «تحدّث مع شخص».',
-      hello: 'مرحبًا، أنا ' + brick + '، المساعد الذكي لـ ' + company + '. اسألني ما تريد.',
+        'الـBrick مساعد على Universe. أعدّت ' + company + ' هذا المساعد واختارت ما يستخدمه للإجابة. لا يستطيع إرسال شيء أو حجزه أو تغييره. للتحدث مع شخص اضغط «تحدّث مع شخص».',
+      hello: 'مرحبًا، أنا ' + brick + '، مساعد ' + company + '. اسألني ما تريد.',
       before: 'قبل أن تبدأ',
       notPerson: 'أنت تتحدث مع Brick يعمل بالذكاء الاصطناعي، وليس مع شخص. يمكنك طلب التحدث مع شخص في أي وقت.',
       receive: 'تستقبل ' + company + ' وUniverse ما تكتبه هنا.',
