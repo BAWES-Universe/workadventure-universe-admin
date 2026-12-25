@@ -143,4 +143,18 @@ describe('room details page save', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument());
     expect(patches).toEqual([]);
   });
+
+  it('brings the same error into view again on the next press', async () => {
+    const scroll = jest.fn();
+    Element.prototype.scrollIntoView = scroll;
+    // A custom map with no address: the page refuses before it sends anything.
+    await openEditor();
+    fireEvent.change(screen.getByDisplayValue(room.mapUrl), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await screen.findByText('Map URL is required when using custom map');
+    expect(scroll).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(scroll).toHaveBeenCalledTimes(2));
+    expect(patches).toEqual([]);
+  });
 });

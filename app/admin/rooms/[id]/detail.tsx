@@ -103,7 +103,8 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const errorRef = useErrorInView(error);
+  const [saveAttempt, setSaveAttempt] = useState(0);
+  const errorRef = useErrorInView(error, saveAttempt);
   const [addressError, setAddressError] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [analytics, setAnalytics] = useState<any>(null);
@@ -305,6 +306,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
 
   async function handleSave() {
     setSaving(true);
+    setSaveAttempt((attempts) => attempts + 1);
     setError(null);
     setAddressError(null);
 
