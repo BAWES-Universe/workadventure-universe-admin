@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  */
-import { drawList, findMissing, MapReadError, parseMap } from '@/lib/map-picture';
+import { drawList, extent, fileName, findMissing, MapReadError, parseMap } from '@/lib/map-picture';
 
 const URL_ = 'https://maps.example.com/rooms/library.tmj';
 const map = (extra: object = {}) => ({
@@ -53,5 +53,17 @@ describe('reading a map', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
     expect(await findMissing(['https://x/a.png', 'https://x/gone.png'])).toEqual(['https://x/gone.png']);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('a large or oddly named map', () => {
+  it('names a file with a stray % in it', () => {
+    expect(fileName('https://x/maps/my%20tiles.png')).toBe('my tiles.png');
+    expect(fileName('https://x/maps/100%.png')).toBe('100%.png');
+  });
+
+  it('finds the edges of an endless map with more tiles than one call takes', () => {
+    const cells = Array.from({ length: 300_000 }, (_, index) => ({ x: (index - 2) * 32, bottom: 64 }));
+    expect(extent(cells, { tilewidth: 32, tileheight: 32 })).toEqual({ left: -64, top: 0, right: 299_998 * 32, bottom: 64 });
   });
 });

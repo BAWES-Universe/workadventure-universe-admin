@@ -55,11 +55,14 @@ export async function GET(request: NextRequest) {
             id: true,
             slug: true,
             name: true,
+            isActive: true,
+            visibility: true,
             category: {
               select: {
                 id: true,
                 slug: true,
                 name: true,
+                isActive: true,
               },
             },
           },
@@ -68,15 +71,6 @@ export async function GET(request: NextRequest) {
         _count: {
           select: { rooms: hidden ? { where: notSystemRoom(hidden) } : true },
         },
-        // ?rooms=1 names them too, for "See the rooms"
-        ...(searchParams.get('rooms') === '1' && {
-          rooms: {
-            where: hidden ? notSystemRoom(hidden) : undefined,
-            select: { id: true, name: true, world: { select: { name: true, universe: { select: { name: true } } } } },
-            orderBy: { name: 'asc' as const },
-            take: 100,
-          },
-        }),
       },
       orderBy: [
         { template: { category: { order: 'asc' } } },

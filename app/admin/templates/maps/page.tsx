@@ -16,6 +16,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { MapPicture } from '@/components/templates/MapGallery';
 import { AddMapDialog, type MapTemplateChoice } from '@/components/templates/AddMapDialog';
+import { RoomsOnMap } from '@/components/templates/RoomsOnMap';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { listMaps, mapLine, type ListedMap, type MapRow } from '@/lib/map-list';
 import { fileName, findMissing, readMap } from '@/lib/map-picture';
@@ -31,7 +32,7 @@ interface Template {
   id: string;
   isActive: boolean;
   visibility: string;
-  category: { id: string; name: string };
+  category: { id: string; name: string; isActive?: boolean };
 }
 
 export default function PickableMapsPage() {
@@ -60,14 +61,14 @@ export default function PickableMapsPage() {
       if (!me.ok) return router.push('/admin/login');
       if (!(await me.json()).user?.isSuperAdmin) return replacePage('/admin/templates');
       const [maps, templates] = await Promise.all([
-        authenticatedFetch('/api/admin/templates/maps?rooms=1'),
+        authenticatedFetch('/api/admin/templates/maps'),
         authenticatedFetch('/api/admin/templates'),
       ]);
       if (!maps.ok || !templates.ok) throw new Error('Failed to load the maps');
       // A map is added to a category through one of its templates: the first that is listed.
       const found = new Map<string, MapTemplateChoice>();
       for (const template of ((await templates.json()).templates ?? []) as Template[]) {
-        if (template.isActive && template.visibility === 'public' && !found.has(template.category.id)) {
+        if (template.isActive && template.visibility === 'public' && template.category.isActive !== false && !found.has(template.category.id)) {
           found.set(template.category.id, { templateId: template.id, category: template.category.name });
         }
       }
@@ -283,7 +284,7 @@ export default function PickableMapsPage() {
                   variant="outline"
                   className="h-11 shrink-0 rounded-full"
                   aria-label={`${map.shown ? 'Hide' : 'Show'} ${map.name}`}
-                  disabled={busy !== null}
+                  disabled={busy !== null || !!map.blocked}
                   onClick={() => void setShown(map, !map.shown)}
                 >
                   {map.shown ? 'Hide' : 'Show'}
@@ -342,26 +343,7 @@ export default function PickableMapsPage() {
         </SheetContent>
       </Sheet>
 
-      <Dialog open={!!roomsOf} onOpenChange={(open) => !open && setRoomsOf(null)}>
-        <DialogContent className="max-h-[80dvh] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>Rooms on {roomsOf?.name}</DialogTitle>
-            <DialogDescription>They keep it, whether it is shown or hidden.</DialogDescription>
-          </DialogHeader>
-          <ul className="grid gap-1">
-            {roomsOf?.rooms.map((room) => (
-              <li key={room.id}>
-                <Link href={`/admin/rooms/${room.id}`} className="block rounded-lg px-3 py-2 hover:bg-muted">
-                  <span className="block font-semibold [overflow-wrap:anywhere]">{room.name}</span>
-                  <span className="block text-sm text-muted-foreground [overflow-wrap:anywhere]">
-                    {room.world.universe.name} › {room.world.name}
-                  </span>
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </DialogContent>
-      </Dialog>
+      <RoomsOnMap map={roomsOf} onClose={() => setRoomsOf(null)} />
 
       <Dialog open={goingBack} onOpenChange={setGoingBack}>
         <DialogContent>

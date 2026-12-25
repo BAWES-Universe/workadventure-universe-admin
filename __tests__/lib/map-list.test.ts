@@ -45,4 +45,23 @@ describe('maps people can pick', () => {
       ['auditorium', 'Learn. Not used yet', ['auditorium']],
     ]);
   });
+
+  it('does not call a map shown while its category or template keeps it out, and shows the entry that can be', () => {
+    const off = { id: 't', name: 'T', category: { name: 'Learn', isActive: false } };
+    const hidden = { id: 't', name: 'T', isActive: true, visibility: 'private', category: { name: 'Learn' } };
+    const maps = listMaps(
+      [
+        row('a', 'https://x/a.tmj', { template: off }),
+        row('b', 'https://x/b.tmj', { template: hidden, _count: { rooms: 1 } }),
+        row('c-blocked', 'https://x/c.tmj', { template: off }),
+        row('c', 'https://x/c.tmj', { isActive: false }),
+      ],
+      NOW,
+    );
+    expect(maps.map((map) => [map.shown, map.blocked, mapLine(map), map.show])).toEqual([
+      [false, 'Its category is switched off', 'Its category is switched off', 'a'],
+      [false, 'Its template is not public', 'Its template is not public. Used in 1 room', 'b'],
+      [false, null, 'Not used', 'c'],
+    ]);
+  });
 });

@@ -21,6 +21,12 @@ export interface MapTemplateChoice {
   category: string;
 }
 
+/** A key for the map among its template's: the time on the end keeps it apart, so a long name is what gets cut. */
+function mapSlug(title: string) {
+  const suffix = `-${Date.now().toString(36)}`;
+  return `${(addressFromName(title) || 'map').slice(0, 100 - suffix.length)}${suffix}`;
+}
+
 type Step =
   | { at: 'address'; problem?: string }
   | { at: 'checking' }
@@ -103,7 +109,7 @@ export function AddMapDialog({
         body: JSON.stringify({
           templateId: template,
           // The key only has to differ from the template's other maps.
-          slug: `${addressFromName(title) || 'map'}-${Date.now().toString(36)}`.slice(0, 100),
+          slug: mapSlug(title),
           name: title,
           mapUrl: address.trim(),
           previewImageUrl,
@@ -145,7 +151,8 @@ export function AddMapDialog({
   );
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    // Stays open while saving, so that an earlier save cannot close or clear a later map.
+    <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Add a map</DialogTitle>
@@ -161,6 +168,8 @@ export function AddMapDialog({
             else void check();
           }}
         >
+          {/* Nothing changes under a save that is on its way. */}
+          <fieldset disabled={saving} className="contents">
           <div className="grid gap-2">
             <Label htmlFor="add-map-address">Map address</Label>
             <Input
@@ -226,6 +235,7 @@ export function AddMapDialog({
               )}
             </div>
           )}
+          </fieldset>
         </form>
       </DialogContent>
     </Dialog>

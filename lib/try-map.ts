@@ -5,16 +5,38 @@
  * The address is /@/universe/world/_try-<map>-<person>, or _check-… for a super admin looking from the list of maps
  * (which may be hidden). The person part is made from their account, so the address lets nobody else in.
  */
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { prisma } from './db';
+import { isSuperAdmin } from './super-admin';
 
 export type TryFrom = 'try' | 'check';
 
 const TRY_SLUG = /^_(try|check)-([A-Za-z0-9-]{1,64})-([0-9a-f]{16})$/;
 
-export const tryTag = (userId: string) => createHash('sha256').update(`walk-through:${userId}`).digest('hex').slice(0, 16);
+/**
+ * The person part of an address. A 'check' one opens a hidden map, so it is signed with a key only Orbit holds: the game
+ * server, which shows no sign-in, can then tell that Orbit issued it to a super admin and nobody made it up.
+ */
+export const tryTag = (from: TryFrom, mapId: string, userId: string) =>
+  (from === 'check'
+    ? createHmac('sha256', process.env.ENCRYPTION_KEY ?? 'universe-walk-through').update(`walk-through:check:${mapId}:${userId}`)
+    : createHash('sha256').update(`walk-through:${userId}`)
+  )
+    .digest('hex')
+    .slice(0, 16);
 
-export const tryRoomSlug = (from: TryFrom, mapId: string, userId: string) => `_${from}-${mapId}-${tryTag(userId)}`;
+export const tryRoomSlug = (from: TryFrom, mapId: string, userId: string) => `_${from}-${mapId}-${tryTag(from, mapId, userId)}`;
+
+/** Whether Orbit issued this 'check' address to somebody who is a super admin now. */
+export async function isSuperAdminsAddress({ mapId, who }: { mapId: string; who: string }) {
+  const emails = (process.env.SUPER_ADMINS ?? '').split(',').map((email) => email.trim()).filter(Boolean);
+  if (!emails.length) return false;
+  const users = await prisma.user.findMany({
+    where: { OR: emails.map((email) => ({ email: { equals: email, mode: 'insensitive' as const } })) },
+    select: { id: true, email: true },
+  });
+  return users.some((user) => isSuperAdmin(user.email) && tryTag('check', mapId, user.id) === who);
+}
 
 export function parseTryRoom(slug: string): { from: TryFrom; mapId: string; who: string } | null {
   const match = TRY_SLUG.exec(slug);

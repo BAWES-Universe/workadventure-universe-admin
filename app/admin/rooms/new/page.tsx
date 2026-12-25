@@ -241,6 +241,8 @@ function NewRoomPageContent() {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/admin/templates/maps/${mapId}`);
       const map = response.ok ? (await response.json()).map : null;
+      // Another map was picked while this one was on its way: that one stays.
+      if (requestedMapId.current !== mapId) return;
       if (!map) throw new Error('That map is no longer listed');
       setSelectedMapId(map.id);
       setSelectedMapUrl(map.mapUrl);
@@ -254,6 +256,7 @@ function NewRoomPageContent() {
       }));
     } catch (err) {
       console.error('Failed to load template map:', err);
+      if (requestedMapId.current !== mapId) return;
       // Without the map there is nothing to create from: forget it, so "Pick a map" opens.
       setSelectedMapId(null);
       setFormData(prev => (prev.templateMapId === mapId ? { ...prev, templateMapId: null, mapUrl: '' } : prev));

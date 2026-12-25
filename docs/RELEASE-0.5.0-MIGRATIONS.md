@@ -47,6 +47,7 @@ already ran part of the 0.5.0 work (development, staging): there they run agains
 | `20261216130000_cold_first_return_guard` | One `BEFORE UPDATE OF machine` trigger on `brick_computers`; no column or row changes (see the paragraph below the table) |
 | `20261216140000_discover_retirement_events` | Two statement-level `AFTER DELETE` triggers (on `discover_listings` and `discover_items`) that write the retirement lines of the Discover log; no column or row changes (see the paragraph below the table) |
 | `20261216150000_computer_files_save_began_at` | Adds one nullable column `brick_computers.files_save_began_at` (no default, no rewrite, no row changes); a save written by an older Orbit leaves it empty (see the paragraph below the table) |
+| `20261223120000_real_template_maps` | Adds one nullable column `room_template_maps.tagline`. In the room template list: new pictures, short lines and names for maps still as seeded, the real maps added, the placeholder entries they replace switched off (the four on the outside test map also get one name, line and picture), and the categories renamed and reordered where still as seeded. What an admin changed stays; no room row is touched |
 
 Three migrations build an index and say so in their own header: `20261119090001` and `20261119090002` use `CREATE INDEX CONCURRENTLY` (one statement each, so
 Prisma runs them outside a transaction and checkouts in flight are never blocked), and `20261119230000_ai_usage_report_key` builds a **non-concurrent** unique

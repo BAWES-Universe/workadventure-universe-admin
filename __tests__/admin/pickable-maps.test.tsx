@@ -5,7 +5,11 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import PickableMapsPage from '@/app/admin/templates/maps/page';
 import { WorkAdventureContext } from '@/app/admin/workadventure-context';
 
-jest.mock('next/navigation', () => ({ useRouter: () => ({ push: jest.fn(), replace: jest.fn() }) }));
+jest.mock('next/navigation', () => {
+  // One router, as Next gives: a new one on every render would make the page load again and again.
+  const router = { push: jest.fn(), replace: jest.fn() };
+  return { useRouter: () => router };
+});
 const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
 jest.mock('@/lib/map-picture', () => ({
@@ -32,7 +36,7 @@ const room = { id: 'r1', name: 'Lobby', world: { name: 'HQ', universe: { name: '
 const ROWS = [
   row('olive', 'Olive Academy'),
   row('broken', 'Old Draft'),
-  row('standard', 'Green ring in space', { ...ring, _count: { rooms: 1 }, rooms: [room] }),
+  row('standard', 'Green ring in space', { ...ring, _count: { rooms: 1 } }),
   row('lounge', 'Green ring in space', ring),
 ];
 const ok = (body: unknown) => Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
@@ -41,8 +45,12 @@ beforeEach(() => {
   fetchMock.mockReset();
   fetchMock.mockImplementation((url: string) => {
     if (url === '/api/auth/me') return ok({ user: { isSuperAdmin: true } });
-    if (url.startsWith('/api/admin/templates/maps?')) return ok({ maps: ROWS });
+    if (url === '/api/admin/templates/maps') return ok({ maps: ROWS });
     if (url === '/api/admin/templates') return ok({ templates: [] });
+    // The rooms of the line's entries, two pages of them.
+    if (url.startsWith('/api/admin/templates/maps/rooms?')) {
+      return ok({ rooms: url.endsWith('skip=0') ? [room] : [{ ...room, id: 'r2', name: 'Library' }], total: 2 });
+    }
     return ok({});
   });
 });
@@ -56,7 +64,13 @@ describe('Maps people can pick', () => {
     const look = screen.getAllByText('1 room uses it and keeps it')[0];
     expect(look).toBeTruthy();
     fireEvent.click(screen.getAllByRole('button', { name: 'See the rooms' })[0]);
-    expect(within(await screen.findByRole('dialog', { name: 'Rooms on Green ring in space' })).getByText('Lobby')).toBeTruthy();
+    const rooms = within(await screen.findByRole('dialog', { name: 'Rooms on Green ring in space' }));
+    expect(await rooms.findByText('Lobby')).toBeTruthy();
+    fireEvent.click(rooms.getByRole('button', { name: 'Show more (1 left)' }));
+    expect(await rooms.findByText('Library')).toBeTruthy();
+    expect(rooms.getByText('Lobby')).toBeTruthy();
+    expect(rooms.queryByRole('button', { name: /Show more/ })).toBeNull();
+    expect(fetchMock).toHaveBeenCalledWith('/api/admin/templates/maps/rooms?maps=standard%2Clounge&skip=1');
   });
 
   it('hides a map with one tap, and shows a retired one again as a single entry', async () => {
@@ -73,7 +87,7 @@ describe('Maps people can pick', () => {
   it('moves the rooms of the old map back after asking', async () => {
     fetchMock.mockImplementation((url: string) => {
       if (url === '/api/auth/me') return ok({ user: { isSuperAdmin: true } });
-      if (url.startsWith('/api/admin/templates/maps?')) {
+      if (url === '/api/admin/templates/maps') {
         const own = 'https://bawes-universe.github.io/universe-maps/templates/green-ring/space.tmj';
         return ok({ maps: ROWS.map((map) => (map.mapUrl === ring.mapUrl ? { ...map, mapUrl: own } : map)) });
       }
@@ -93,7 +107,7 @@ describe('Maps people can pick', () => {
   it('walks a super admin through a map, hidden or not, when inside the game', async () => {
     fetchMock.mockImplementation((url: string) => {
       if (url === '/api/auth/me') return ok({ user: { isSuperAdmin: true } });
-      if (url.startsWith('/api/admin/templates/maps?')) return ok({ maps: ROWS });
+      if (url === '/api/admin/templates/maps') return ok({ maps: ROWS });
       if (url === '/api/templates/gallery/try') return ok({ path: '/@/u/w/_check-standard-0123456789abcdef' });
       return ok({ templates: [] });
     });

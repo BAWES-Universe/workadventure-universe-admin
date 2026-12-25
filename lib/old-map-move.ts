@@ -12,9 +12,10 @@
  */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import type { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from './db';
-import { lockRoomParents, patchWamMapUrl, readStoredWam, storageKeepsEdits } from './map-storage';
+import { checkWamExistsDirect, lockRoomParents, patchWamMapUrl, readStoredWam, storageKeepsEdits } from './map-storage';
 import { OLD_MAP, OWN_MAP } from './old-map';
 import { configuredPlayUrl, findSwitchTarget, roomWamAddresses } from './room-wam';
 
@@ -22,23 +23,48 @@ export { OLD_MAP, OWN_MAP };
 /** The reviewed copy (universe-maps #30). Another file at that address is not the copy, and nothing moves onto it. */
 export const OWN_MAP_SHA256 = 'd1b234b20d67b4beecbe85873093ffd92c1146c8af69555c823db99cbafb162a';
 export const MOVE_KEY = 'old-map-move';
+/** A room that was being made while the move ran can reach the database this long after it. */
+const LATE_MS = 60_000;
 
 export interface MoveRecord {
-  /** 'moved' once all are on the copy; 'back' once somebody put them back, which keeps them there. */
-  state: 'moved' | 'back';
+  /**
+   * 'moving' from before the first change until every room is on the copy, then 'moved'. 'returning' while somebody
+   * puts them back, then 'back', which keeps them there.
+   */
+  state: 'moving' | 'moved' | 'returning' | 'back';
+  /** When the move began, and when this state was written. */
+  since: string;
   at: string;
   rooms: string[];
 }
 
-export async function moveRecord(): Promise<MoveRecord | null> {
-  const row = await prisma.appSetting.findUnique({ where: { key: MOVE_KEY } });
+type Db = Prisma.TransactionClient;
+
+/**
+ * The record and every room switch are read and written under this lock, so that Orbit servers starting side by side and
+ * the way back take turns. Held until the transaction ends.
+ */
+const lock = (tx: Db) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${MOVE_KEY}, 0))`;
+
+export async function moveRecord(db: Db = prisma): Promise<MoveRecord | null> {
+  const row = await db.appSetting.findUnique({ where: { key: MOVE_KEY } });
   return (row?.value as unknown as MoveRecord | undefined) ?? null;
 }
 
-async function saveRecord(record: MoveRecord) {
-  const value = { ...record };
-  await prisma.appSetting.upsert({ where: { key: MOVE_KEY }, create: { key: MOVE_KEY, value }, update: { value } });
+/** Writes the record, and whatever goes with it, from what it says at this moment. Null from `change` leaves all alone. */
+async function updateRecord(change: (record: MoveRecord | null, tx: Db) => Promise<Omit<MoveRecord, 'at'> | null>) {
+  return prisma.$transaction(async (tx) => {
+    await lock(tx);
+    const next = await change(await moveRecord(tx), tx);
+    if (!next) return null;
+    const value = { ...next, at: new Date().toISOString() };
+    await tx.appSetting.upsert({ where: { key: MOVE_KEY }, create: { key: MOVE_KEY, value }, update: { value } });
+    return value;
+  });
 }
+
+/** Still being moved onto the copy: nobody has asked for the rooms back. */
+const forwards = (record: MoveRecord | null) => record?.state === 'moving' || record?.state === 'moved';
 
 async function bytes(url: string): Promise<Buffer | null> {
   try {
@@ -101,105 +127,176 @@ interface MovingRoom {
   world: { slug: string; universe: { slug: string } };
 }
 
-/**
- * One room from one map to the other, like a switch in its settings: the row and the room's saved file together, or
- * neither. False when the room has since been given another map, which is left alone.
- */
-async function switchRoom(room: MovingRoom, from: string, to: string): Promise<boolean> {
+/** The room's file says what its row says, after a switch that did not go through. */
+async function reconcile(roomId: string, path: string) {
   const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
-  const play = configuredPlayUrl();
-  return prisma.$transaction(
+  await prisma.$transaction(
     async (tx) => {
-      const deadline = Date.now() + 19_000;
-      const changed = await tx.room.updateMany({ where: { id: room.id, mapUrl: from, slug: room.slug, worldId: room.worldId }, data: { mapUrl: to } });
-      if (!changed.count) return false;
-      if (!storage || !token || !play) return true; // Without map storage the game opens the row's link.
-      const { world } = room;
-      if (!(await lockRoomParents(tx, room.worldId, world.universe.slug, world.slug))) throw new Error('The world address changed while moving');
-      const addresses = roomWamAddresses(storage, new URL(play).hostname, world.universe.slug, world.slug, room.slug, room.wamUrl);
-      const target = await findSwitchTarget(storage, token, addresses, deadline);
-      if (!target) return true; // Never visited: the first visit makes its file with the new link.
-      const before = (await readStoredWam(target.url, token, deadline)) as Record<string, unknown>;
-      if (!(await patchWamMapUrl(storage, target.path, to, token, deadline))) return true;
-      const after = (await readStoredWam(target.url, token, deadline)) as Record<string, unknown>;
-      if (!isDeepStrictEqual(besidesTheLink(after), besidesTheLink(before)) || after.mapUrl !== to) {
-        // Something else changed the file in the same moment. Put the link back and try again another time.
-        await patchWamMapUrl(storage, target.path, from, token, deadline);
-        throw new Error('The room’s file did not read the same after the move');
-      }
-      return true;
+      await lock(tx);
+      // Locks the row, so that a switch in the room's settings cannot slip between the read and the write.
+      const [row] = await tx.$queryRaw<{ map_url: string | null }[]>`SELECT map_url FROM rooms WHERE id = ${roomId} FOR UPDATE`;
+      if (row?.map_url) await patchWamMapUrl(storage as string, path, row.map_url, token as string, Date.now() + 15_000);
     },
     { timeout: 20_000 },
   );
 }
 
-/** The four old entries: these names on the old map, whatever their templates are called. */
-async function oldEntries(mapUrl: string) {
+/**
+ * One room from one map to the other, like a switch in its settings: the row and the room's saved file together, or
+ * neither. False when the room has since been given another map, or the move has been turned around: it is left alone.
+ */
+async function switchRoom(room: MovingRoom, from: string, to: string): Promise<boolean> {
+  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
+  const play = configuredPlayUrl();
+  // Set once the file may have been written.
+  let written: string | null = null;
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        await lock(tx);
+        const record = await moveRecord(tx);
+        if (to === OWN_MAP ? !forwards(record) : record?.state !== 'returning') return false;
+        const deadline = Date.now() + 19_000;
+        const changed = await tx.room.updateMany({ where: { id: room.id, mapUrl: from, slug: room.slug, worldId: room.worldId }, data: { mapUrl: to } });
+        if (!changed.count) return false;
+        if (!storage || !token || !play) return true; // Without map storage the game opens the row's link.
+        const { world } = room;
+        if (!(await lockRoomParents(tx, room.worldId, world.universe.slug, world.slug))) throw new Error('The world address changed while moving');
+        const addresses = roomWamAddresses(storage, new URL(play).hostname, world.universe.slug, world.slug, room.slug, room.wamUrl);
+        const target = await findSwitchTarget(storage, token, addresses, deadline);
+        // Never visited: there is no file to change, and the first visit makes it with the new link.
+        if (!target || !(await checkWamExistsDirect(storage, target.path, token, deadline))) return true;
+        const before = (await readStoredWam(target.url, token, deadline)) as Record<string, unknown>;
+        written = target.path;
+        if (!(await patchWamMapUrl(storage, target.path, to, token, deadline))) return true;
+        const after = (await readStoredWam(target.url, token, deadline)) as Record<string, unknown>;
+        // Something else changed the file in the same moment: leave the room as it was and try again another time.
+        if (!isDeepStrictEqual(besidesTheLink(after), besidesTheLink(before)) || after.mapUrl !== to) {
+          throw new Error('The room’s file did not read the same after the move');
+        }
+        return true;
+      },
+      { timeout: 20_000 },
+    );
+  } catch (error) {
+    if (written) {
+      await reconcile(room.id, written).catch((failure) => {
+        console.error('[OldMap] Could not put a room’s file in step with its row; the next try does:', room.id, failure);
+        Sentry.captureException(failure, { extra: { roomId: room.id } });
+      });
+    }
+    throw error;
+  }
+}
+
+/** The four old entries: these names on either map, whatever their templates are called. */
+async function oldEntries() {
   return prisma.roomTemplateMap.findMany({
-    where: { mapUrl, slug: { in: ['standard', 'support-desk', 'lounge', 'classroom'] } },
-    select: { id: true },
+    where: { mapUrl: { in: [OLD_MAP, OWN_MAP] }, slug: { in: ['standard', 'support-desk', 'lounge', 'classroom'] } },
+    select: { id: true, mapUrl: true },
   });
 }
 
 /** `moved` is set when some rooms did move before it could not go on. */
 export type MoveResult = { done: true; rooms: number } | { done: false; why: string; moved?: number };
 
-/** Moves every room of the four old entries onto our copy. Safe to run again: it does what is left. */
+async function switchRooms(rooms: MovingRoom[], from: string, to: string) {
+  let switched = 0;
+  let failed = 0;
+  for (const room of rooms) {
+    try {
+      if (await switchRoom(room, from, to)) switched += 1;
+    } catch (error) {
+      // One room that will not go must not keep the others back.
+      failed += 1;
+      console.error('[OldMap] Could not move a room; it stays where it was for now:', room.id, error);
+      Sentry.captureException(error, { extra: { roomId: room.id } });
+    }
+  }
+  return { switched, failed };
+}
+
+/** Moves every room of the four old entries onto our copy. Safe to run again, and beside itself: it does what is left. */
 export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResult> {
-  if (await moveRecord()) return { done: true, rooms: 0 };
-  const entries = await oldEntries(OLD_MAP);
-  if (!entries.length) return { done: true, rooms: 0 };
+  const start = await moveRecord();
+  if (start && !forwards(start)) return { done: true, rooms: 0 };
+  const entries = await oldEntries();
+  const onOld = entries.filter((entry) => entry.mapUrl === OLD_MAP);
+  if (!entries.length || (!start && !onOld.length)) return { done: true, rooms: 0 };
   const ids = entries.map((entry) => entry.id);
-  const rooms = await prisma.room.findMany({ where: { templateMapId: { in: ids }, mapUrl: OLD_MAP }, select: roomsSelect });
+
+  // Once all are moved, only a room that was being made while the move ran is still picked up: a room somebody has
+  // since pointed at the old page again is their choice.
+  const late: Prisma.RoomWhereInput =
+    start?.state === 'moved'
+      ? {
+          id: { notIn: start.rooms },
+          createdAt: { gte: new Date(Date.parse(start.since) - LATE_MS), lte: new Date(Date.parse(start.at) + LATE_MS) },
+        }
+      : {};
+  const left = () => prisma.room.findMany({ where: { ...late, templateMapId: { in: ids }, mapUrl: OLD_MAP }, select: roomsSelect });
+
+  const rooms = await left();
+  if (start?.state === 'moved' && !rooms.length) return { done: true, rooms: 0 };
   const problem = await copyProblem(sha256);
   if (problem) return { done: false, why: problem };
   const unsafe = rooms.length ? await storageProblem() : null;
   if (unsafe) return { done: false, why: unsafe };
 
-  const moved: string[] = [];
+  const since = start?.since ?? new Date().toISOString();
+  // Written before anything changes, so that an Orbit that stops part way goes on next time and can still move them
+  // back. New rooms open the copy from here on.
+  const begin = (found: MovingRoom[]) =>
+    updateRecord(async (record, tx) => {
+      if (record && !forwards(record)) return null;
+      await tx.roomTemplateMap.updateMany({ where: { id: { in: onOld.map((entry) => entry.id) }, mapUrl: OLD_MAP }, data: { mapUrl: OWN_MAP } });
+      return {
+        state: record?.state ?? 'moving',
+        since: record?.since ?? since,
+        rooms: [...new Set([...(record?.rooms ?? []), ...found.map((room) => room.id)])],
+      };
+    });
+
+  let switched = 0;
   let failed = 0;
-  for (const room of rooms) {
-    try {
-      if (await switchRoom(room, OLD_MAP, OWN_MAP)) moved.push(room.id);
-    } catch (error) {
-      failed += 1;
-      console.error('[OldMap] Could not move a room; it stays on the old map for now:', room.id, error);
-      Sentry.captureException(error, { extra: { roomId: room.id } });
-    }
+  // Twice: a room can be made from one of these entries while the others are moving.
+  for (const found of [rooms, null]) {
+    const batch = found ?? (await left());
+    if (found === null && !batch.length) break;
+    if (!(await begin(batch))) return { done: true, rooms: switched }; // Turned around meanwhile.
+    const result = await switchRooms(batch, OLD_MAP, OWN_MAP);
+    switched += result.switched;
+    failed += result.failed;
+    if (result.failed) break;
   }
-  if (failed) return { done: false, why: `${failed} of ${rooms.length} rooms could not be moved` };
-  await prisma.roomTemplateMap.updateMany({ where: { id: { in: ids }, mapUrl: OLD_MAP }, data: { mapUrl: OWN_MAP } });
-  // Rooms moved by an earlier, partly failed run are on the copy already and belong in the record too.
-  const all = await prisma.room.findMany({ where: { templateMapId: { in: ids }, mapUrl: OWN_MAP }, select: { id: true } });
-  await saveRecord({ state: 'moved', at: new Date().toISOString(), rooms: all.map((room) => room.id) });
-  console.info(`[OldMap] ${all.length} rooms now open our own copy of the old map`);
-  return { done: true, rooms: moved.length };
+  if (failed) return { done: false, why: `${failed} of ${switched + failed} rooms could not be moved` };
+  const done = await updateRecord(async (record) => (record && forwards(record) ? { ...record, state: 'moved' } : null));
+  if (done) console.info(`[OldMap] ${done.rooms.length} rooms now open our own copy of the old map`);
+  return { done: true, rooms: switched };
 }
 
 /** The way back: the same rooms onto the old page again, and they stay there. */
 export async function moveOldMapRoomsBack(): Promise<MoveResult> {
+  const nothing: MoveResult = { done: false, why: 'there is nothing to move back' };
   const record = await moveRecord();
-  if (record?.state !== 'moved') return { done: false, why: 'there is nothing to move back' };
-  const rooms = await prisma.room.findMany({ where: { id: { in: record.rooms }, mapUrl: OWN_MAP }, select: roomsSelect });
-  const problem = rooms.length ? await storageProblem() : null;
+  if (!record || record.state === 'back') return nothing;
+  const onCopy = (ids: string[]) => prisma.room.findMany({ where: { id: { in: ids }, mapUrl: OWN_MAP }, select: roomsSelect });
+  const problem = (await onCopy(record.rooms)).length ? await storageProblem() : null;
   if (problem) return { done: false, why: problem };
-  let back = 0;
-  let failed = 0;
-  for (const room of rooms) {
-    try {
-      if (await switchRoom(room, OWN_MAP, OLD_MAP)) back += 1;
-    } catch (error) {
-      // One room that will not go must not keep the others on the copy.
-      failed += 1;
-      console.error('[OldMap] Could not move a room back:', room.id, error);
-      Sentry.captureException(error, { extra: { roomId: room.id } });
-    }
-  }
-  if (failed) return { done: false, why: `${failed} of ${rooms.length} rooms could not be moved back`, moved: back };
-  const entries = await oldEntries(OWN_MAP);
-  await prisma.roomTemplateMap.updateMany({ where: { id: { in: entries.map((entry) => entry.id) } }, data: { mapUrl: OLD_MAP } });
-  await saveRecord({ ...record, state: 'back', at: new Date().toISOString() });
-  return { done: true, rooms: back };
+
+  // From here the move onto the copy stops, also one that is running on another server.
+  const turned = await updateRecord(async (now) => (now && now.state !== 'back' ? { ...now, state: 'returning' } : null));
+  if (!turned) return nothing;
+  const rooms = await onCopy(turned.rooms);
+  const { switched, failed } = await switchRooms(rooms, OWN_MAP, OLD_MAP);
+  if (failed) return { done: false, why: `${failed} of ${rooms.length} rooms could not be moved back`, moved: switched };
+  await updateRecord(async (now, tx) => {
+    if (!now) return null;
+    const entries = await oldEntries();
+    await tx.roomTemplateMap.updateMany({ where: { id: { in: entries.map((entry) => entry.id) } }, data: { mapUrl: OLD_MAP } });
+    return { ...now, state: 'back' };
+  });
+  return { done: true, rooms: switched };
 }
 
 const AGAIN_MS = 10 * 60 * 1000;

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/map/route';
 import { prisma } from '@/lib/db';
@@ -6,7 +7,7 @@ import { validateAccessToken } from '@/lib/oidc';
 import { tryRoomSlug } from '@/lib/try-map';
 
 jest.mock('@/lib/db', () => ({
-  prisma: { room: { findFirst: jest.fn(), update: jest.fn() }, roomTemplateMap: { findFirst: jest.fn() } },
+  prisma: { room: { findFirst: jest.fn(), update: jest.fn() }, roomTemplateMap: { findFirst: jest.fn() }, user: { findMany: jest.fn() } },
 }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 // Only 'oidc-token' is a real sign-in; any other token is made up
@@ -86,6 +87,8 @@ describe('map details of members-only rooms', () => {
       expect(json.group).toBe('secret-universe/secret-world');
       expect(json.authenticationMandatory).toBe(true);
       expect(validateAccessToken).not.toHaveBeenCalled();
+      // Only what it runs the room on: no name of the room, its world, universe or owner.
+      expect(Object.keys(json).sort()).toEqual(['authenticationMandatory', 'editable', 'group', 'policy', 'wamUrl']);
     });
 
     it('knows the game server released before it said so, and no other caller for it', async () => {
@@ -143,6 +146,11 @@ describe('map details of members-only rooms', () => {
     });
   });
 
+  it('tells the game server about a public room what it tells anybody', async () => {
+    (prisma.room.findFirst as jest.Mock).mockResolvedValue(room({}));
+    expect((await (await call(undefined, true)).json()).roomName).toBe('Secret Room');
+  });
+
   it('keeps showing a public room to everyone, signed in or not', async () => {
     (prisma.room.findFirst as jest.Mock).mockResolvedValue(room({}));
     const json = await (await call()).json();
@@ -190,6 +198,24 @@ describe('"Walk through it first": an address with no room behind it', () => {
     const json = await (await GET(new NextRequest(url))).json();
     expect(json.mapUrl).toBe('https://x/tea.tmj');
     expect(json.wamUrl).toBeUndefined();
+  });
+
+  it('opens a hidden map for the game server only at an address Orbit gave a super admin', async () => {
+    process.env.SUPER_ADMINS = 'Root@Example.test';
+    (prisma.user.findMany as jest.Mock).mockResolvedValue([{ id: 'u-root', email: 'root@example.test' }]);
+    const ask = async (slug: string) => {
+      const url = new URL('http://localhost:3333/api/map');
+      url.searchParams.set('playUri', `https://play.example.test/@/secret-universe/secret-world/${slug}`);
+      url.searchParams.set('forGameServer', '1');
+      return (await (await GET(new NextRequest(url))).json()).mapUrl;
+    };
+    expect(await ask(tryRoomSlug('check', 'map-1', 'u-root'))).toBe('https://x/tea.tmj');
+    // Made up: somebody else's, another map's, or worked out without Orbit's key.
+    const unsigned = createHash('sha256').update('walk-through:u-root').digest('hex').slice(0, 16);
+    for (const slug of [tryRoomSlug('check', 'map-1', 'u-other'), tryRoomSlug('check', 'map-2', 'u-root').replace('map-2', 'map-1'), `_check-map-1-${unsigned}`]) {
+      expect(await ask(slug)).toBe('https://start.example.test/office.tmj');
+    }
+    delete process.env.SUPER_ADMINS;
   });
 
   it('tells somebody who has not signed in nothing about the map', async () => {

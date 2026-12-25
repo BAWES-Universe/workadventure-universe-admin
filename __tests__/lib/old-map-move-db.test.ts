@@ -23,13 +23,20 @@ const COPY = JSON.stringify({ tilesets: [{ image: 'a.png' }], properties: [{ nam
 const files = new Map<string, Record<string, unknown>>();
 const pathOf = (url: string) => new URL(url).pathname.slice(1);
 let breakFile: string | null = null;
+// A file whose read fails once its link is no longer the one given: the change went in, the confirmation did not.
+let breakReadBack: string | null = null;
+let breakReadBackOn = '';
 let storageReady = true;
 jest.mock('@/lib/map-storage', () => ({
   ...jest.requireActual('@/lib/map-storage'),
   storageKeepsEdits: jest.fn(async () => storageReady),
   checkWamExistsDirect: jest.fn(async (_storage: string, path: string) => files.has(path)),
   // As a real read does: parsed afresh, with this realm’s own objects.
-  readStoredWam: jest.fn(async (url: string) => (files.has(pathOf(url)) ? JSON.parse(JSON.stringify(files.get(pathOf(url)))) : undefined)),
+  readStoredWam: jest.fn(async (url: string) => {
+    if (!files.has(pathOf(url))) throw new Error('Map confirmation failed (HTTP 404)');
+    if (breakReadBack === pathOf(url) && files.get(pathOf(url))?.mapUrl !== breakReadBackOn) throw new Error('Map confirmation failed (HTTP 503)');
+    return JSON.parse(JSON.stringify(files.get(pathOf(url))));
+  }),
   patchWamMapUrl: jest.fn(async (_storage: string, path: string, mapUrl: string) => {
     if (!files.has(path)) return false;
     if (path === breakFile) throw new Error('storage is down');
@@ -130,7 +137,19 @@ run('moving the rooms off the outside map', () => {
     breakFile = null;
     expect(await roomMaps()).toMatchObject({ visited: OLD, new: OWN });
     expect(files.get(wam('visited'))).toEqual({ mapUrl: OLD, areas: [{ id: 'kept' }] });
-    expect(await lib.moveRecord()).toBeNull();
+    // Written down before anything changed: an Orbit that stops here goes on, or is turned around.
+    expect(await lib.moveRecord()).toMatchObject({ state: 'moving', rooms: expect.arrayContaining(['r1', 'r2']) });
+  });
+
+  it('puts the file back when the change went in and could not be confirmed', async () => {
+    publish();
+    breakReadBack = wam('visited');
+    breakReadBackOn = OLD;
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect(await lib.moveOldMapRooms(sha())).toEqual({ done: false, why: '1 of 1 rooms could not be moved' });
+    breakReadBack = null;
+    expect((await roomMaps()).visited).toBe(OLD);
+    expect(files.get(wam('visited'))).toMatchObject({ mapUrl: OLD, areas: [{ id: 'kept' }] });
   });
 
   it('moves the rooms made from the old entries, changing only the link in each room’s file', async () => {
@@ -142,6 +161,18 @@ run('moving the rooms off the outside map', () => {
     expect((await rows(`SELECT DISTINCT map_url FROM room_template_maps WHERE id IN ('std', 'lounge')`))).toEqual([{ map_url: OWN }]);
     expect((await lib.moveRecord())?.rooms.sort()).toEqual(['r1', 'r2']);
     expect(await lib.moveOldMapRooms(sha())).toEqual({ done: true, rooms: 0 });
+  });
+
+  it('picks up a room that was being made while the move ran, and no room pointed back by hand', async () => {
+    publish();
+    await (db as Throwaway).client.query(`
+      INSERT INTO rooms (id, world_id, slug, name, map_url, template_map_id, updated_at) VALUES ('r5', 'w', 'late', 'Late', '${OLD}', 'std', now());
+      UPDATE rooms SET map_url = '${OLD}' WHERE id = 'r2';
+    `);
+    expect(await lib.moveOldMapRooms(sha())).toEqual({ done: true, rooms: 1 });
+    expect(await roomMaps()).toMatchObject({ late: OWN, new: OLD });
+    expect(await lib.moveRecord()).toMatchObject({ state: 'moved', rooms: expect.arrayContaining(['r5']) });
+    await (db as Throwaway).client.query(`UPDATE rooms SET map_url = '${OWN}' WHERE id = 'r2'; DELETE FROM rooms WHERE id = 'r5'`);
   });
 
   it('moves them back, and keeps them there', async () => {
@@ -162,5 +193,40 @@ run('moving the rooms off the outside map', () => {
     expect(await lib.moveOldMapRooms(sha())).toEqual({ done: true, rooms: 0 });
     expect(await roomMaps()).toMatchObject({ visited: OLD, new: OLD });
     expect(await lib.moveOldMapRoomsBack()).toEqual({ done: false, why: 'there is nothing to move back' });
+  });
+
+  it('takes turns: a way back taken while another server is moving rooms is not undone by it', async () => {
+    publish();
+    await (db as Throwaway).client.query(`
+      DELETE FROM app_settings WHERE key = 'old-map-move';
+      UPDATE rooms SET map_url = '${OLD}' WHERE id IN ('r1', 'r2');
+      UPDATE room_template_maps SET map_url = '${OLD}' WHERE id IN ('std', 'lounge');
+    `);
+    files.set(wam('visited'), { mapUrl: OLD, areas: [{ id: 'kept' }] });
+    const [first, second] = await Promise.all([lib.moveOldMapRooms(sha()), lib.moveOldMapRooms(sha())]);
+    expect([first.done, second.done]).toEqual([true, true]);
+    expect((first.done ? first.rooms : 0) + (second.done ? second.rooms : 0)).toBe(2);
+    expect(await lib.moveRecord()).toMatchObject({ state: 'moved' });
+
+    await (db as Throwaway).client.query(`
+      DELETE FROM app_settings WHERE key = 'old-map-move';
+      UPDATE rooms SET map_url = '${OLD}' WHERE id IN ('r1', 'r2');
+      UPDATE room_template_maps SET map_url = '${OLD}' WHERE id IN ('std', 'lounge');
+    `);
+    files.set(wam('visited'), { mapUrl: OLD, areas: [{ id: 'kept' }] });
+    const patch = (await import('@/lib/map-storage')).patchWamMapUrl as jest.Mock;
+    const real = patch.getMockImplementation() as (...args: unknown[]) => Promise<boolean>;
+    let back: Promise<unknown> | undefined;
+    // The way back is asked for while the first room is still being switched.
+    patch.mockImplementationOnce(async (...args: unknown[]) => {
+      back = lib.moveOldMapRoomsBack();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return real(...args);
+    });
+    await lib.moveOldMapRooms(sha());
+    await back;
+    expect(await roomMaps()).toMatchObject({ visited: OLD, new: OLD });
+    expect(files.get(wam('visited'))).toMatchObject({ mapUrl: OLD, areas: [{ id: 'kept' }] });
+    expect(await lib.moveRecord()).toMatchObject({ state: 'back' });
   });
 });

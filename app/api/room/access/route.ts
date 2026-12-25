@@ -285,7 +285,7 @@ export async function GET(request: NextRequest) {
       // then a members-only room of this world that is nowhere written down.
       let walkingThrough = false;
       const tried = !roomData ? parseTryRoom(room) : null;
-      if (tried && user && isAuthenticated && !unverifiedAccount && tried.who === tryTag(user.id)) {
+      if (tried && user && isAuthenticated && !unverifiedAccount && tried.who === tryTag(tried.from, tried.mapId, user.id)) {
         if (await findTryMap(tried.mapId, tried.from, isSuperAdmin(user.email))) {
           roomData = { id: `walk-through:${room}`, isPublic: false };
           walkingThrough = true;

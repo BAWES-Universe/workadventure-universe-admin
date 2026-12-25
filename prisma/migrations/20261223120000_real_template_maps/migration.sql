@@ -77,13 +77,7 @@ ON CONFLICT ("template_id", "slug") DO NOTHING
 RETURNING "template_id"
 )
 UPDATE "room_template_maps" AS old
-SET "is_active" = false, "updated_at" = now(),
-  -- The four entries on the outside map are one map: it says what it looks like and what it was listed as.
-  "name" = CASE WHEN old."map_url" = 'https://bozbyte.github.io/boz-test/space.tmj' THEN 'Green ring in space' ELSE old."name" END,
-  "description" = CASE WHEN old."map_url" = 'https://bozbyte.github.io/boz-test/space.tmj'
-    THEN 'Was listed as Standard, Support Desk, Lounge and Classroom.' ELSE old."description" END,
-  "preview_image_url" = CASE WHEN old."map_url" = 'https://bozbyte.github.io/boz-test/space.tmj'
-    THEN 'https://bawes-universe.github.io/universe-maps/templates/previews/green-ring.jpg' ELSE old."preview_image_url" END
+SET "is_active" = false, "updated_at" = now()
 FROM target
 WHERE old."template_id" = target.template_id
   AND old."slug" = ANY (target.placeholders)
@@ -91,6 +85,25 @@ WHERE old."template_id" = target.template_id
   AND old."map_url" IN (
     'https://bawes-universe.github.io/universe-maps/universe-empty.tmj',
     'https://bozbyte.github.io/boz-test/space.tmj');
+
+-- The four entries on the outside map are one map: it says what it looks like and what it was listed as. Each of the
+-- name, the words and the picture changes only where it is still the seeded one.
+UPDATE "room_template_maps" AS old
+SET
+  "name" = CASE WHEN old."name" = seeded.name THEN 'Green ring in space' ELSE old."name" END,
+  "description" = CASE WHEN old."description" IS NULL OR old."description" = seeded.description
+    THEN 'Was listed as Standard, Support Desk, Lounge and Classroom.' ELSE old."description" END,
+  "preview_image_url" = CASE WHEN old."preview_image_url" IS NULL
+      OR old."preview_image_url" = 'https://bawes-universe.github.io/universe-maps/universe-empty.png'
+    THEN 'https://bawes-universe.github.io/universe-maps/templates/previews/green-ring.jpg' ELSE old."preview_image_url" END,
+  "updated_at" = now()
+FROM (VALUES
+  ('standard', 'Work Room — Standard', 'Balanced layout with desk clusters and ops wall.'),
+  ('support-desk', 'Work Room — Support Desk', 'Front-facing desk layout for handling traffic.'),
+  ('lounge', 'Social Room — Lounge', 'Open lounge with informal seating.'),
+  ('classroom', 'Knowledge Room — Classroom', 'Presentation-oriented classroom layout.')
+) AS seeded(slug, name, description)
+WHERE old."slug" = seeded.slug AND old."map_url" = 'https://bozbyte.github.io/boz-test/space.tmj' AND NOT old."is_active";
 
 -- 4. The names and short lines the picture shows, for the maps that were already listed.
 UPDATE "room_template_maps" SET "name" = 'Empty Room', "tagline" = 'Build it yourself', "updated_at" = now()

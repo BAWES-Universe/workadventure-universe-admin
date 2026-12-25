@@ -50,6 +50,8 @@ run('the template maps after the upgrade', () => {
       UPDATE room_template_maps SET name = 'Empty Room — Default' WHERE id = 'd';
       UPDATE room_template_maps SET name = 'Empty Room — Wide' WHERE id = 'wide';
       UPDATE room_template_maps SET name = 'Event Room — Auditorium' WHERE id = 'a';
+      UPDATE room_template_maps SET name = 'Work Room — Standard', description = 'Balanced layout with desk clusters and ops wall.' WHERE id = 'w1';
+      UPDATE room_template_maps SET name = 'Our lounge', description = 'Words an admin wrote.', preview_image_url = '${MAPS}ours.png' WHERE id = 's';
     `);
     const all = deploy(db);
     expect({ status: all.status, tail: all.out.slice(-200) }).toEqual({ status: 0, tail: expect.stringContaining('All migrations have been successfully applied') });
@@ -77,9 +79,13 @@ run('the template maps after the upgrade', () => {
     });
     expect((await rows(`SELECT tagline FROM room_template_maps WHERE slug = 'tea-garden'`))[0].tagline).toBe('Tables by the water');
     // The four old entries on the outside map are one map under one name; a map an admin pointed elsewhere keeps its own.
-    for (const id of ['w1', 's']) {
-      expect(await map(id)).toMatchObject({ name: 'Green ring in space', preview_image_url: `${MAPS}templates/previews/green-ring.jpg` });
-    }
+    expect(await map('w1')).toMatchObject({
+      name: 'Green ring in space',
+      description: 'Was listed as Standard, Support Desk, Lounge and Classroom.',
+      preview_image_url: `${MAPS}templates/previews/green-ring.jpg`,
+    });
+    // What an admin changed on one of them stays.
+    expect(await map('s')).toMatchObject({ is_active: false, name: 'Our lounge', description: 'Words an admin wrote.', preview_image_url: `${MAPS}ours.png` });
     expect((await map('w2')).name).toBe('support-desk');
   });
 

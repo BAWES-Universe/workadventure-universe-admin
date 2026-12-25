@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { findTryMap, parseTryRoom } from '@/lib/try-map';
+import { findTryMap, isSuperAdminsAddress, parseTryRoom } from '@/lib/try-map';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
@@ -103,7 +103,9 @@ function getSignInBootstrap(request: NextRequest): MapDetailsData {
 
 /**
  * The game server asking what it is to run, not a visitor: it sends no player's token and needs the room's map and file
- * to save what people build. Who may enter is decided at /api/room/access. Only holders of the admin token get here.
+ * to save what people build. Who may enter is decided at /api/room/access. Only holders of the admin token get here,
+ * and they read every room through /api/admin/rooms already. For a room a visitor would have to sign in for, the answer
+ * carries only what the game server runs on (gameServerDetails): no name of the room, its world, universe or owner.
  *
  * It says so with `forGameServer=1`. The one released before it did (Orbit goes out first, and a game can be rolled
  * back) says nothing, but is the one caller that asks for plain JSON and names no language: the server that asks for
@@ -116,6 +118,12 @@ function isGameServer(request: NextRequest, searchParams: URLSearchParams): bool
     !request.headers.has('accept-language') &&
     ['authToken', 'accessToken', 'userId'].every((name) => !searchParams.has(name))
   );
+}
+
+/** What the game server runs a room on: where its map or file is, whether it saves, and its group. */
+function gameServerDetails(room: Pick<MapDetailsData, 'mapUrl' | 'wamUrl' | 'editable' | 'group'>): MapDetailsData {
+  const { mapUrl, wamUrl, editable, group } = room;
+  return { ...(wamUrl ? { wamUrl } : { mapUrl }), editable, group, authenticationMandatory: true, policy: 'private' };
 }
 
 export async function GET(request: NextRequest) {
@@ -209,8 +217,13 @@ export async function GET(request: NextRequest) {
       if (tried) {
         const viewer = !forGameServer && authToken ? await validateAccessToken(authToken) : null;
         if (!forGameServer && !viewer) return NextResponse.json(getSignInBootstrap(request));
-        const map = await findTryMap(tried.mapId, tried.from, forGameServer || isSuperAdmin(viewer?.email ?? null));
+        // The game server has no viewer: a hidden map opens for it only at an address Orbit gave a super admin.
+        const mayCheck = forGameServer
+          ? tried.from === 'check' && (await isSuperAdminsAddress(tried))
+          : isSuperAdmin(viewer?.email ?? null);
+        const map = await findTryMap(tried.mapId, tried.from, mayCheck);
         if (!map) return NextResponse.json(getBaseStartMap(authToken));
+        if (forGameServer) return NextResponse.json(gameServerDetails({ mapUrl: map.mapUrl, editable: false, group: null }));
         const look = getSignInBootstrap(request);
         return NextResponse.json({
           ...look,
@@ -310,6 +323,11 @@ export async function GET(request: NextRequest) {
       // Check if user is authenticated (if authToken/accessToken is provided)
       const isAuthenticated = !!authToken;
       
+      // Read again: the room may have been made private while this visit waited.
+      if (forGameServer && !(roomData.isPublic && roomData.world.isPublic && roomData.world.universe.isPublic)) {
+        return NextResponse.json(gameServerDetails({ mapUrl: roomData.mapUrl, wamUrl, editable, group }));
+      }
+
       // Get universe owner name for author field. Never the owner's email: it is not theirs to publish.
       const universeOwner = roomData.world.universe.owner;
       const authorName = universeOwner?.name || "Universe";

@@ -35,7 +35,7 @@ it('gives an address in the chosen world, made for this person', async () => {
   expect(status).toBe(200);
   const [, , universe, world, room] = body.path.split('/').map(decodeURIComponent);
   expect([universe, world]).toEqual(['bawes', 'h q']);
-  expect(parseTryRoom(room)).toEqual({ from: 'try', mapId: 'map-1', who: tryTag('u-1') });
+  expect(parseTryRoom(room)).toEqual({ from: 'try', mapId: 'map-1', who: tryTag('try', 'map-1', 'u-1') });
   // Only a world this person may make rooms in.
   expect(db.world.findFirst.mock.calls[0][0].where).toMatchObject({ id: 'w', OR: expect.any(Array) });
 });

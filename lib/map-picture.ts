@@ -87,10 +87,13 @@ export function parseMap(data: unknown, mapUrl: string): ReadMap {
   return { map, name: typeof mapName === 'string' && mapName.trim() ? mapName.trim() : null, images: [...images] };
 }
 
+/** A file that has not come by now is not coming: the check goes on to the next. */
+const WAIT_MS = 30_000;
+
 export async function readMap(mapUrl: string): Promise<ReadMap> {
   let data: unknown;
   try {
-    const response = await fetch(mapUrl, { credentials: 'omit', cache: 'no-store' });
+    const response = await fetch(mapUrl, { credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(WAIT_MS) });
     if (!response.ok) throw new Error(String(response.status));
     data = await response.json();
   } catch {
@@ -101,8 +104,8 @@ export async function readMap(mapUrl: string): Promise<ReadMap> {
 
 async function loads(url: string, again = true): Promise<boolean> {
   try {
-    let response = await fetch(url, { method: 'HEAD', credentials: 'omit', cache: 'no-store' });
-    if (response.status === 405 || response.status === 501) response = await fetch(url, { credentials: 'omit' });
+    let response = await fetch(url, { method: 'HEAD', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(WAIT_MS) });
+    if (response.status === 405 || response.status === 501) response = await fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(WAIT_MS) });
     if (response.ok || !again) return response.ok;
   } catch {
     if (!again) return false;
@@ -124,7 +127,14 @@ export async function findMissing(urls: string[], atOnce = 8): Promise<string[]>
 }
 
 /** The last part of an address, for telling a person which file it is. */
-export const fileName = (url: string) => decodeURIComponent(new URL(url).pathname.split('/').pop() || url);
+export function fileName(url: string) {
+  const last = new URL(url).pathname.split('/').pop() || url;
+  try {
+    return decodeURIComponent(last);
+  } catch {
+    return last; // A name with a stray % in it.
+  }
+}
 
 async function decode(data: number[] | string, compression?: string): Promise<number[]> {
   if (typeof data !== 'string') return data;
@@ -223,14 +233,35 @@ export async function drawList({ map }: Pick<ReadMap, 'map'>, mapUrl: string): P
 function loadImage(url: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const image = new Image();
+    const done = (result: HTMLImageElement | null) => {
+      clearTimeout(timer);
+      image.onload = image.onerror = null;
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      done(null);
+      image.src = '';
+    }, WAIT_MS);
     image.crossOrigin = 'anonymous';
-    image.onload = () => resolve(image);
-    image.onerror = () => resolve(null);
+    image.onload = () => done(image);
+    image.onerror = () => done(null);
     image.src = url;
   });
 }
 
 export const PICTURE = { width: 1280, height: 800 };
+
+/** Where an endless map has tiles. One at a time: a large one has more than a single call can take. */
+export function extent(cells: { x: number; bottom: number }[], { tilewidth, tileheight }: Pick<TmjMap, 'tilewidth' | 'tileheight'>) {
+  const edges = { left: 0, top: 0, right: 1, bottom: 1 };
+  for (const cell of cells) {
+    edges.left = Math.min(edges.left, cell.x);
+    edges.top = Math.min(edges.top, cell.bottom - tileheight);
+    edges.right = Math.max(edges.right, cell.x + tilewidth);
+    edges.bottom = Math.max(edges.bottom, cell.bottom);
+  }
+  return edges;
+}
 
 /** The whole map as one 16:10 picture, and the files that did not load while drawing it. */
 export async function drawMapPicture(read: ReadMap, mapUrl: string): Promise<{ picture: Blob | null; missing: string[] }> {
@@ -252,10 +283,9 @@ export async function drawMapPicture(read: ReadMap, mapUrl: string): Promise<{ p
   const { map } = read;
   const cells = draws.filter((draw): draw is Draw & { bottom: number } => draw.bottom !== undefined);
   // A finite map is its grid; an endless one is wherever something was drawn.
-  const left = map.infinite ? Math.min(0, ...cells.map((draw) => draw.x)) : 0;
-  const top = map.infinite ? Math.min(0, ...cells.map((draw) => draw.bottom - map.tileheight)) : 0;
-  const right = map.infinite ? Math.max(1, ...cells.map((draw) => draw.x + map.tilewidth)) : map.width * map.tilewidth;
-  const bottom = map.infinite ? Math.max(1, ...cells.map((draw) => draw.bottom)) : map.height * map.tileheight;
+  const { left, top, right, bottom } = map.infinite
+    ? extent(cells, map)
+    : { left: 0, top: 0, right: map.width * map.tilewidth, bottom: map.height * map.tileheight };
   const shrink = Math.min(1, 6144 / Math.max(right - left, bottom - top));
 
   const whole = document.createElement('canvas');
