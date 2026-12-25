@@ -1282,7 +1282,13 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       AND (i."kind" = 'reminder' OR NOT COALESCE(${PAID_BY_UNIVERSE_SQL}, false) OR (
         SELECT count(*) FROM "brick_item_runs" r JOIN "brick_items" j ON j."id" = r."item_id"
         WHERE j."owner_id" = i."owner_id" AND j."kind" <> 'reminder' AND r."universe_ai" AND r."state" <> 'queued' AND NOT (r."state" = 'dropped' AND r."attempts" = 0) AND r."claimed_at" > ${new Date(now.getTime() - DAY)}
-      ) < ${limits.runsPerDay})
+      ) < ${limits.runsPerDay}
+      -- One whose run of today was refused for usage goes on as that run, which is in the count already
+      OR EXISTS (
+        SELECT 1 FROM "brick_item_runs" back WHERE back."item_id" = i."id" AND back."revision" = i."revision" AND back."state" = 'dropped' AND back."universe_ai"
+          AND back."error" IN (${NO_USAGE}, ${NO_ROOM}) AND back."delivered_event_id" IS NULL AND back."claimed_at" > ${new Date(now.getTime() - DAY)}
+          AND (i."records_cleared_at" IS NULL OR back."claimed_at" > i."records_cleared_at")
+      ))
     ORDER BY i."next_due_at" ASC, i."id" ASC
     LIMIT ${roomLeft(limit, worked)}`);
   for (const { id } of due) {
@@ -1346,17 +1352,18 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // There is room: the wait is over, whether or not this check goes on to run (the runs a day below can still hold it back)
         if (item.heldSince !== null) await tx.brickItem.update({ where: { id }, data: NOT_HELD });
 
+        // A try that ran out of time and was then refused for usage may have sent its message without saying so: the check is taken back as that
+        // same run, so it carries the same chat transaction and is never said twice. A new try, so the old one can no longer report.
+        const lost = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: false, itemReminder: false }, orderBy: { claimedAt: 'desc' } });
+        const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM) && lost.finishedAt && (lost.attempts > 1 || lost.leaseUntil <= lost.finishedAt) && (!item.recordsClearedAt || lost.claimedAt > item.recordsClearedAt) ? lost : null;
         // Runs a day: what Universe AI runs for watches, schedules and goals together, per person. A reminder is fixed text with no AI and never uses
         // them, and a Brick on the person's own key is never limited by them.
-        if (item.kind !== 'reminder' && onUniverse) {
+        const counted = !!takeBack?.universeAi && takeBack.claimedAt.getTime() > now.getTime() - DAY;
+        if (item.kind !== 'reminder' && onUniverse && !counted) {
           const today = await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
           if (today >= limits.runsPerDay) return null;
         }
 
-        // A try that ran out of time and was then refused for usage may have sent its message without saying so: the check is taken back as that
-        // same run, so it carries the same chat transaction and is never said twice. A new try, so the old one can no longer report.
-        const lost = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: false, itemReminder: false }, orderBy: { claimedAt: 'desc' } });
-        const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM) && lost.finishedAt && (lost.attempts > 1 || lost.leaseUntil <= lost.finishedAt) ? lost : null;
         if (takeBack) await tx.brickItemRun.update({ where: { id: takeBack.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 }, universeAi: takeBack.universeAi || onUniverse, late: takeBack.late || (reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE), fresh: takeBack.fresh || (!reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE) } });
         // The run, once per item and due time: the unique pair is the backstop under the row lock
         const made = takeBack ? [{ id: takeBack.id }] : await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
@@ -1684,7 +1691,8 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // also over an earlier question nobody answered: a found outcome is never left unsaid while the goal goes on checking
     const again = report.askAgain && (!item.askToldAt || now.getTime() - item.askToldAt.getTime() >= ASK_AGAIN_MS);
     const kept = keptKinds(item);
-    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && (again || !kept.includes(report.ask))) {
+    // A found outcome waits out the day since the last question, whatever it is asked as; a plain question only needs a kind not answered yet
+    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && (report.askAgain ? again : !kept.includes(report.ask))) {
       // A found question that is still unsaid after a day (its send failed) no longer keeps a plain one back
       const holds = !report.askAgain && kept.includes(FOUND) && !!item.askRunId && now.getTime() - ((await tx.brickItemRun.findUnique({ where: { id: item.askRunId }, select: { finishedAt: true } }))?.finishedAt?.getTime() ?? 0) < FOUND_HOLDS;
       if (!item.askKind || (item.askKind === report.ask && !item.askToldAt && !holds) || (again && !kept.includes(FOUND))) {
@@ -1728,6 +1736,19 @@ function canKeep(item: Pick<ItemRow, 'kind' | 'state' | 'recordsClearedAt'>, run
 }
 
 /**
+ * A try that ran out of time was refused for usage and then said it had sent its message: the run is open again, on a new lease, to be
+ * reported. Its item no longer waits to be checked for it.
+ */
+async function reopenSent(tx: Prisma.TransactionClient, runId: string, item: Pick<ItemRow, 'id' | 'state' | 'revision' | 'regularDueAt'>, leaseUntil: Date): Promise<void> {
+  const run = await tx.brickItemRun.findUniqueOrThrow({ where: { id: runId }, select: { state: true, error: true, revision: true, manual: true } });
+  if (run.state !== 'dropped' || (run.error !== NO_USAGE && run.error !== NO_ROOM)) return;
+  await tx.brickItemRun.update({ where: { id: runId }, data: { state: 'claimed', error: null, finishedAt: null, leaseUntil } });
+  if (!run.manual && item.state === 'on' && item.revision === run.revision && item.regularDueAt) {
+    await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: item.regularDueAt, regularDueAt: null, ...NOT_HELD } });
+  }
+}
+
+/**
  * The run's message went out: keep where it went, once, right after it was sent and before the run is reported. A run that is
  * handed out again (its server stopped between the send and the report) is given this event id and does not send again. The
  * first one stands; the same id twice is fine; a different one is refused so a second send shows up instead of hiding.
@@ -1735,6 +1756,7 @@ function canKeep(item: Pick<ItemRow, 'kind' | 'state' | 'recordsClearedAt'>, run
 export async function markDelivered(runId: string, eventId: string, now: Date = new Date(), report?: DeliveredReport): Promise<{ ok: true; eventId: string; first: boolean } | { ok: false; status: 404 | 409; error: string }> {
   const found = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { itemId: true, claimedAt: true } });
   if (!found) return { ok: false, status: 404, error: 'Run not found' };
+  const limits = await getBrickLimits();
   // Serialize the report copy with Forget and disconnect, but commit the mark independently of the optional record write.
   const first = await prisma.$transaction(async (tx) => {
     const item = await lockedItem(tx, { id: found.itemId });
@@ -1756,6 +1778,7 @@ export async function markDelivered(runId: string, eventId: string, now: Date = 
       where: { id: runId, deliveredEventId: null },
       data: { deliveredEventId: eventId, deliveredAt: now, ...(copy ? { deliveredReport: saved, deliveredMore: moreAs } : {}) },
     });
+    if (count > 0) await reopenSent(tx, runId, item, new Date(now.getTime() + limits.longestRun * MINUTE));
     return count > 0;
   });
   if (first && report?.raised?.length) {

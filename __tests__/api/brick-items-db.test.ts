@@ -1112,6 +1112,17 @@ run('goals and tasks, in a real database', () => {
       expect(await changeItem(who.brickId, goal.id, { userId: who.uuid, action: 'done' }, at(5 * HOUR))).toMatchObject({ ok: true, item: { state: 'done', result: 'Your visa is issued.' } });
     });
 
+    it('holds a found question to the day whatever it is asked as', async () => {
+      const { who, goal } = await newGoal('asktwice');
+      const found = { ...unsure, result: 'Your visa is issued.', askAgain: true };
+      await markAsked((await check(goal, 1, unsure)).runId);
+      await changeItem(who.brickId, goal.id, { userId: who.uuid, action: 'keep' }, at(HOUR + 5 * MIN));
+      await prisma.brickItem.update({ where: { id: goal.id }, data: { askToldAt: at(HOUR) } });
+      expect((await check(goal, 2, { ...found, ask: 'date_passed' })).askPerson).toBeNull();
+      // A plain question about the date was never asked, and still is
+      expect((await check(goal, 3, { ...unsure, ask: 'date_passed' })).askPerson).toBe('date_passed');
+    });
+
     it('keep going before the question was confirmed still counts the day from the answer', async () => {
       const { who, goal } = await newGoal('askearly');
       await check(goal, 1, unsure);
@@ -1658,6 +1669,47 @@ run('goals and tasks, in a real database', () => {
       // Hours later: it says it is late, by the time it was first due
       await wakeWaitingItems(gssame.id, at(3 * HOUR));
       expect(mineIn(await claimWork(at(3 * HOUR + MIN), 1000), watch.id)).toMatchObject([{ runId: first.runId, attempt: 2, fresh: true }]);
+    });
+
+    /** A watch whose run of today was refused for usage, with usage given back afterwards. */
+    const refused = async (name: string) => {
+      const owner = await person(name);
+      const watch = await set(owner, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const [first] = mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id) as { itemId: string; runId: string; attempt: number }[];
+      await usage(owner, 30, 'dm');
+      expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
+      const giveBack = async () => {
+        await recordGrant({ personId: owner.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: owner.id, grantKey: `${name}-${randomUUID()}`, noLimit: true });
+        await wakeWaitingItems(owner.id, at(3 * HOUR));
+      };
+      return { owner, watch, first, giveBack };
+    };
+
+    it('takes such a run back at the runs a day, since it is in that count already', async () => {
+      const { owner, watch, first, giveBack } = await refused('gsfull');
+      await saveServerLimits({ bricks: { runsPerDay: 1 } }, owner.id);
+      try {
+        await giveBack();
+        expect(mineIn(await claimWork(at(3 * HOUR + MIN), 1000), watch.id)).toMatchObject([{ runId: first.runId, attempt: 2 }]);
+      } finally {
+        await saveServerLimits({ bricks: { runsPerDay: 24 } }, owner.id);
+      }
+    });
+
+    it('does not take back a run claimed before a Forget: a new one is made', async () => {
+      const { watch, first, giveBack } = await refused('gsforgot');
+      await prisma.brickItem.update({ where: { id: watch.id }, data: { recordsClearedAt: at(2 * HOUR) } });
+      await giveBack();
+      const [again] = mineIn(await claimWork(at(3 * HOUR + MIN), 1000), watch.id) as unknown as { runId: string; attempt: number }[];
+      expect(again.runId).not.toBe(first.runId);
+      expect(again.attempt).toBe(1);
+    });
+
+    it('opens a run again when its message is heard to have gone out after it was refused, so it can be reported', async () => {
+      const { watch, first } = await refused('gsheard');
+      expect(await markDelivered(first.runId, 'event-late', at(HOUR + 31 * MIN), { outcome: 'spoke', result: 'It dropped' })).toMatchObject({ ok: true, first: true });
+      expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'claimed', error: null });
+      expect(await finishRun(first.runId, runReportSchema.parse({ state: 'done', attempt: first.attempt, outcome: 'spoke', result: 'It dropped' }), at(HOUR + 32 * MIN))).toMatchObject({ ok: true, applied: true, item: { state: 'done', result: 'It dropped' } });
     });
 
     it('stops saying there is no usage when more was given past the runs a day, with the check already due', async () => {

@@ -536,6 +536,8 @@ export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gi
   // Made by an earlier try (perhaps by an Orbit from before gifts answered requests): what was asked before it was made is answered by it
   if (gift.replayed && asked.length > 0) {
     await prisma.$transaction(async (tx) => {
+      // Held until the answer is kept: ending the gift changes this row, so it waits, and then opens what was answered here
+      await tx.$queryRaw`SELECT 1 FROM "grant_programs" WHERE "id" = ${gift.programId} FOR SHARE`;
       const made = await tx.grantProgram.findUnique({ where: { id: gift.programId }, select: { status: true, createdAt: true } });
       if (made?.status === 'active') await answerRequestsOfMany(asked, grantKey, made.createdAt, 'apps', tx);
     });

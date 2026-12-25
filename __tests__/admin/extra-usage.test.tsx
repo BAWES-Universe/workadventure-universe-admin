@@ -398,6 +398,36 @@ describe('an ask for Instant Apps is answered with Apps credit', () => {
     expect(sent).toMatchObject({ audience: { kind: 'people', userIds: ['sara'] }, scope: 'apps', amountMicros: 3_000_000 });
   });
 
+  it('keeps that key when reading the person again fails', async () => {
+    const posts: string[] = [];
+    let reads = 0;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/admin/grants/gifts') {
+        posts.push(JSON.parse(String(init?.body)).grantKey);
+        return Promise.reject(new Error('offline'));
+      }
+      if (url.startsWith('/api/admin/users/') && ++reads === 2) return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) });
+      const numbers = { people: 1, ownRules: 0, laterToo: false, amountMicros: 3_000_000, interval: 'once', shared: false, mostNowMicros: 3_000_000, noLifetimeMax: false, already: [], budget: { budgetMicros: 100_000_000, roomMicros: 90_000_000 } };
+      const body = url === '/api/admin/grants/preview' ? { numbers, clash: null } : usage({ appsAsked: { at } });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    });
+    render(<ExtraUsage userId="sara" name="Sara" />);
+    const give = async () => {
+      fireEvent.click(await screen.findByText('Give Apps credit'));
+      fireEvent.change(await screen.findByLabelText('Gift amount'), { target: { value: '3' } });
+      await waitFor(() => expect((screen.getByTestId('grants-save') as HTMLButtonElement).disabled).toBe(false));
+      const sent = posts.length;
+      fireEvent.click(screen.getByTestId('grants-save'));
+      await waitFor(() => expect(posts.length).toBe(sent + 1));
+      await waitFor(() => expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    };
+    await give();
+    fireEvent.click(await screen.findByRole('button', { name: /try again/i }));
+    await give();
+    expect(posts[1]).toBe(posts[0]);
+  });
+
   it('after a save with no answer, reads the person again on closing and gives the same gift under the same key', async () => {
     const posts: string[] = [];
     let reads = 0;

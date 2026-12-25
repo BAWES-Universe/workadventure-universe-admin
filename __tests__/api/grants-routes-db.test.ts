@@ -421,6 +421,35 @@ run('the grants routes, on the real books', () => {
     expect(await openRequestFor(omar, 'apps')).toBeNull();
   });
 
+  it('keeps a request open when its gift is ended while a retry is still answering it', async () => {
+    const omar = await person('Omar');
+    const body = { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' };
+    const give = () => call<any>(postGift, '/x', { method: 'POST', body });
+    await askForMore(omar, new Date(), 'apps');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const id = (await (await give()).json()).id as string;
+    await prisma.meterRequest.updateMany({ where: { personId: omar }, data: { answeredAt: null, grantKey: null } });
+    // The retry has read the gift as active and waits to answer, behind the lock this holds
+    let release!: () => void;
+    const mayFinish = new Promise<void>((resolve) => (release = resolve));
+    let held!: () => void;
+    const isHeld = new Promise<void>((resolve) => (held = resolve));
+    const holder = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${omar}:apps`}))`;
+      held();
+      await mayFinish;
+    });
+    await isHeld;
+    const retrying = give();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const ending = call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    release();
+    await Promise.all([holder, retrying, ending]);
+    expect((await ending).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+  });
+
   it('ends a gift without breaking on an ask saved late, and opens the request of one an earlier Orbit ended', async () => {
     const [omar, noor] = [await person('Omar'), await person('Noor')];
     const give = async (userId: string) => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [userId] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
