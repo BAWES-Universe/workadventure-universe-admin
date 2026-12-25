@@ -359,6 +359,9 @@ describe('every setup', () => {
         });
         expect(JSON.stringify(deeper)).not.toMatch(/abcdefgh12345678|KEYSECRET|PASSSECRET|BODYSECRET/);
         expect(deeper.breadcrumbs[0].data).toEqual({ method: 'POST' });
+        // Noted first and sent later: noting it must not leave half a name or password behind
+        const noted = beforeBreadcrumb({ category: 'fetch', message: "invited o'neil@example.com", data: { url: 'https://mona:FRONT!BACK@o.test/x' } });
+        expect(hook({ breadcrumbs: [noted] }).breadcrumbs).toEqual([{ category: 'fetch', message: 'invited [email]', data: { url: 'https://o.test/x' } }]);
       }
       jest.dontMock('@sentry/nextjs');
     });

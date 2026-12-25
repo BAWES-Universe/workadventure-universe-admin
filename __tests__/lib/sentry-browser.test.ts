@@ -1,5 +1,5 @@
 /** What an error report never carries (lib/sentry-browser.ts for the browser, lib/sentry-credentials.ts for both). */
-import { scrubBrowserEvent, withoutConsoleBreadcrumbs } from '@/lib/sentry-browser';
+import { scrubBrowserEvent } from '@/lib/sentry-browser';
 import { withoutCredentials, withoutCredentialText, withoutQuotedSecrets } from '@/lib/sentry-credentials';
 
 describe('text in an event', () => {
@@ -98,13 +98,19 @@ describe('an encoded & inside a secret', () => {
 });
 
 describe('the browser', () => {
-  it('keeps no console line', () => {
-    expect(withoutConsoleBreadcrumbs({ category: 'console', message: 'hello Mona' })).toBeNull();
-  });
-
-  it('cleans the other breadcrumbs', () => {
-    const crumb = withoutConsoleBreadcrumbs({ category: 'navigation', data: { from: '/login?token=abc', to: '/af/PASSPASS/1/index.html' } });
-    expect(crumb?.data).toEqual({ from: '/login?token=[Filtered]', to: '/af/[pass]/1/index.html' });
+  it('cleans the breadcrumbs with the event', () => {
+    const event = scrubBrowserEvent({
+      breadcrumbs: [
+        { category: 'navigation', data: { from: '/login?token=abc', to: '/af/PASSPASS/1/index.html' } },
+        { category: 'ui.click', message: "invited o'neil@example.com and سارة.k@example.com" },
+        { category: 'fetch', data: { url: 'https://mona:FRONT!BACK@o.test/x' } },
+      ],
+    });
+    expect(event.breadcrumbs).toEqual([
+      { category: 'navigation', data: { from: '/login', to: '/af/[pass]/1/index.html' } },
+      { category: 'ui.click', message: 'invited [email] and [email]' },
+      { category: 'fetch', data: { url: 'https://o.test/x' } },
+    ]);
   });
 
   it('sends no private file pass, token or address with an error', () => {
