@@ -142,6 +142,22 @@ export function inputNameOf(name: string): string {
   return `${kept}${ending}` || 'file';
 }
 
+/**
+ * The name each of a job's files is copied under, by row id. Two files that would take one name on disk (two uploads called `song.mp3`, or `a:b.txt` and `a?b.txt`) never write over each other: the later one is numbered.
+ * `rows` are ALL the job's files in the order they were given (a row is never deleted, so a file's name never moves). What it answers goes to `copyCommand` and `copiedPath`, which both make it safe (`inputNameOf`).
+ */
+export function copyNames(rows: ReadonlyArray<{ id: string; name: string }>): Map<string, string> {
+  const taken = new Set<string>();
+  const names = new Map<string, string>();
+  for (const row of rows) {
+    let name = row.name;
+    for (let number = 2; taken.has(inputNameOf(name)); number++) name = `(${number}) ${cardName(row.name)}`;
+    taken.add(inputNameOf(name));
+    names.set(row.id, name);
+  }
+  return names;
+}
+
 /** A link the computer may fetch: https, no login in it, plain characters only (it is put between quotes in one command), not long. */
 export function linkOk(link: unknown): link is string {
   if (typeof link !== 'string' || link.length > 2048 || !/^https:\/\/[^\s'"\\`$<>|;]+$/.test(link)) return false;

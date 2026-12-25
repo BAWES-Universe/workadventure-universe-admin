@@ -4677,6 +4677,8 @@ model ComputerJobInput {
   failWhy    String?   @map("fail_why") @db.VarChar(20)
   createdAt  DateTime  @default(now()) @map("created_at")
   copiedAt   DateTime? @map("copied_at")
+  // Given to the job after it was made (with what the person told it): a copy of it that fails is told to the job, which goes on, where a failed copy of a file it was started with ends it
+  added      Boolean   @default(false)
 
   job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
 
