@@ -21,9 +21,9 @@ const PIECE = /[^\s"`<>]+/g;
 
 // The name and password written into an address
 const SIGN_IN = /\/\/[^\s/?#"`<>]*@/g;
-// The same with its slashes escaped, as a line of source or a JSON text writes them: \/\/, \u002f, \x2f. A backslash
+// The same with its slashes escaped, as a line of source or a JSON text writes them: \/\/, /\/, \u002f, \x2f. A backslash
 // ends the name and password here, so a long run of escapes is read once
-const ESCAPED_SIGN_IN = /((?:\\{1,8}\/|\\u002f|\\x2f){2})[^\s/\\?#"`<>]*@/gi;
+const ESCAPED_SIGN_IN = /((?:\\{0,8}\/|\\{1,8}(?:u002f|x2f)){2})[^\s/\\?#"`<>]*@/gi;
 
 // A query or fragment that names a value (?key=). Linear: one try stops at the next mark
 const NAMED_VALUE = /[?#][^?#=]*=/;
