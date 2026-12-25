@@ -203,19 +203,22 @@ async function statsOf(ownerId: string, artifactId: string, today: Date, week: D
 }
 
 /**
- * Gives a number to each paid sale of this seller that has none, in the order they were paid: a checkout that was never paid uses
- * none up, and a sale made while an older version was still answering gets one too. Under the lock every order is written under,
- * so two readings never take one number.
+ * Gives a number to each real paid sale of this seller that has none, in the order they were paid: a checkout that was never paid
+ * and a test payment use none up, and a sale made while an older version was still answering gets one too. Under the lock every
+ * order is written under, so two readings never take one number, and in one statement, so many at once are numbered in time.
  */
 async function numberSales(ownerId: string): Promise<void> {
-  const unnumbered = { ownerId, status: 'paid', number: null };
+  const unnumbered: Prisma.AppPageOrderWhereInput = { ownerId, status: 'paid', number: null, AND: [LIVE] };
   if ((await prisma.appPageOrder.count({ where: unnumbered })) === 0) return;
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`page-orders:${ownerId}`}, 0))`;
     const last = await tx.appPageOrder.aggregate({ where: { ownerId }, _max: { number: true } });
-    let next = (last._max.number ?? FIRST_SALE_NUMBER - 1) + 1;
-    const rows = await tx.appPageOrder.findMany({ where: unnumbered, orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }], take: SALES_EXPORT, select: { id: true } });
-    for (const row of rows) await tx.appPageOrder.update({ where: { id: row.id }, data: { number: next++ } });
+    const before = last._max.number ?? FIRST_SALE_NUMBER - 1;
+    await tx.$executeRaw`
+      UPDATE "app_page_orders" AS o SET "number" = counted."number"
+      FROM (SELECT "id", ${before}::int + row_number() OVER (ORDER BY "paid_at", "created_at", "id") AS "number" FROM "app_page_orders"
+        WHERE "owner_id" = ${ownerId} AND "status" = 'paid' AND "number" IS NULL AND "mode" IS DISTINCT FROM 'test') AS counted
+      WHERE o."id" = counted."id"`;
   });
 }
 

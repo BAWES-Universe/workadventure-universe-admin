@@ -316,6 +316,13 @@ run('payments for pages, in a real database', () => {
       expect(listed.find((sale) => sale.id === openCheckout)).toMatchObject({ number: null, buyer: null });
       expect(await found('?q=nadia')).toEqual([]);
 
+      // A test payment takes no number either
+      const trial = await order('wish-test-5', omarBuys, {});
+      await prisma.appPageOrder.update({ where: { id: trial }, data: { mode: 'test' } });
+      await list(jobId);
+      expect((await prisma.appPageOrder.findUniqueOrThrow({ where: { id: trial } })).number).toBeNull();
+      await prisma.appPageOrder.delete({ where: { id: trial } });
+
       // Part of a sale given back is taken off the totals
       await prisma.appPageOrder.update({ where: { id: told }, data: { refundedAt: new Date(), refundPartial: true, refundedMinor: 1500 } });
       expect((await list(jobId, `?today=${new Date(Date.now() - 3_600_000).toISOString()}`)).body.stats.today).toEqual({ count: 2, totals: [{ currency: 'KWD', amount: '10.500' }] });
