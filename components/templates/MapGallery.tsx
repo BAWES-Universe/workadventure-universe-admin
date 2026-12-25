@@ -106,7 +106,7 @@ function Look({ map, onUse, onTry }: { map: GalleryMap; onUse: (map: GalleryMap)
           </li>
           <li className="flex items-center gap-3">
             <Lock className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            Starts with only the people you invite
+            Starts with members only
           </li>
         </ul>
         <div className="grid gap-2">

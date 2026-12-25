@@ -40,7 +40,7 @@ const BASE_ROOM_DRAFT = {
   name: '',
   description: '',
   mapUrl: '',
-  // A new place starts with only the people you invite. Opening it up is the person's own choice.
+  // A new place starts with members only. Opening it up is the person's own choice.
   isPublic: false,
   privateFirst: true,
   addressEdited: false,

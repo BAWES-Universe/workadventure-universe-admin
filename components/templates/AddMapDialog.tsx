@@ -221,7 +221,7 @@ export function AddMapDialog({
               </Button>
               {step.at === 'missing' && (
                 <Button type="button" variant="outline" className="h-12 rounded-full" disabled={saving || !choices.length || !name.trim()} onClick={() => void add(true)}>
-                  Add it hidden
+                  Add it, but don&apos;t show it yet
                 </Button>
               )}
             </div>

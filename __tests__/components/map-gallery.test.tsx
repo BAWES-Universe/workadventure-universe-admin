@@ -31,7 +31,7 @@ describe('Pick a map', () => {
     render(<MapGallery onBack={jest.fn()} onUse={onUse} onOwnMap={jest.fn()} />);
     const look = await screen.findByRole('complementary', { name: 'Selected map' });
     expect(within(look).getByRole('heading', { name: 'Olive Academy' })).toBeTruthy();
-    expect(within(look).getByText('Starts with only the people you invite')).toBeTruthy();
+    expect(within(look).getByText('Starts with members only')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /Tables by the water/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Use Tea Garden' }));
     expect(onUse).toHaveBeenCalledWith(MAPS[1]);
