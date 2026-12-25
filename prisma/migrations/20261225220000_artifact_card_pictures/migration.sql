@@ -6,11 +6,17 @@
 SET lock_timeout = '5s';
 
 CREATE FUNCTION "artifact_retire_picture"() RETURNS trigger AS $$
+DECLARE
+  picture text := split_part(OLD."file_key", '/', 1) || '/' || split_part(OLD."file_key", '/', 2)
+    || '/card-' || left(encode(sha256(convert_to(OLD."file_key", 'UTF8')), 'hex'), 32) || '.webp';
 BEGIN
-  INSERT INTO "artifact_retired_files" ("key")
-    VALUES (split_part(OLD."file_key", '/', 1) || '/' || split_part(OLD."file_key", '/', 2)
-      || '/card-' || left(encode(sha256(convert_to(OLD."file_key", 'UTF8')), 'hex'), 32) || '.webp')
-    ON CONFLICT ("key") DO NOTHING;
+  -- Another version of the page still at this address keeps its picture. A name too long for the list was never taken
+  -- (Orbit lists a picture before it stores one), and must not stop the delete
+  IF length(picture) <= 255
+    AND NOT EXISTS (SELECT 1 FROM "artifact_versions" WHERE "artifact_id" = OLD."artifact_id" AND "file_key" = OLD."file_key")
+  THEN
+    INSERT INTO "artifact_retired_files" ("key") VALUES (picture) ON CONFLICT ("key") DO NOTHING;
+  END IF;
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;

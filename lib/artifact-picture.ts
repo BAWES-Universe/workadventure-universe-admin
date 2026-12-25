@@ -177,6 +177,21 @@ async function bytesOf(files: ArtifactFiles, key: string): Promise<Uint8Array> {
   return soon(files.read(key).then(async (body) => (body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer()))));
 }
 
+/** What is being made or has been answered, so that a card seen by many at once is pictured once. */
+const known = new Map<string, { at: number; made: Promise<boolean> }>();
+const failed = new WeakSet<Promise<boolean>>();
+
+/**
+ * Its row goes: it is a version's picture, to be kept. When that cannot be said now, what was answered is forgotten, so
+ * the next ask finds the picture and says it.
+ */
+function settle(key: string, fileKey: string): Promise<void> {
+  return soon(prisma.libraryPendingFile.deleteMany({ where: { key } })).then(
+    () => undefined,
+    () => void known.delete(fileKey),
+  );
+}
+
 async function take(files: ArtifactFiles, service: string, fileKey: string, kind: ArtifactKind, media: MediaFile[]): Promise<boolean> {
   const key = pictureKeyFor(fileKey);
   const images: { name: string; body: Uint8Array }[] = [];
@@ -200,18 +215,21 @@ async function take(files: ArtifactFiles, service: string, fileKey: string, kind
       await soon(files.remove([key]));
       return false;
     }
-    await soon(prisma.libraryPendingFile.deleteMany({ where: { key } }));
   } catch (error) {
-    // A write that was given up on may still land, after the removal below: looked at again when it does
+    // A write that was given up on may still land, after the removal below: looked at again when it does. A page that is
+    // still there keeps it
     written
       .then(async () => {
-        if (await gone()) await files.remove([key]);
+        if (await gone()) return files.remove([key]);
+        await settle(key, fileKey);
+        known.delete(fileKey);
       })
       .catch(() => undefined);
     // Its row stays, so whatever did land is removed even if this does not manage it
     await soon(files.remove([key])).catch(() => undefined);
     throw error;
   }
+  await settle(key, fileKey);
   return true;
 }
 
@@ -219,15 +237,12 @@ async function make(files: ArtifactFiles, service: string, fileKey: string, kind
   const key = pictureKeyFor(fileKey);
   if (await stored(files, key)) {
     // It is this version's picture: nothing is to take it away, even if Orbit stopped before saying so
-    await soon(prisma.libraryPendingFile.deleteMany({ where: { key } }));
+    await settle(key, fileKey);
     return true;
   }
   return inTurn(owner, () => take(files, service, fileKey, kind, media));
 }
 
-/** What is being made or has been answered, so that a card seen by many at once is pictured once. */
-const known = new Map<string, { at: number; made: Promise<boolean> }>();
-const failed = new WeakSet<Promise<boolean>>();
 
 /** Whether this version has a picture, taking it first if it has none yet. */
 export function ensurePicture(files: ArtifactFiles, fileKey: string, kind: ArtifactKind, media: MediaFile[], owner: string): Promise<boolean> {

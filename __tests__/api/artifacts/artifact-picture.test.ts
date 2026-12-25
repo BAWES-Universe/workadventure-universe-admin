@@ -257,6 +257,45 @@ describe('the picture of a page', () => {
     expect(pictures()).toEqual([]);
   });
 
+  it('keeps a picture whose write lands late while its page is still there, and finds it at the next ask', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const fileKey = lonePage('slow-bucket');
+    let land: () => void = () => undefined;
+    jest.spyOn(fakeFiles, 'put').mockImplementationOnce(
+      (key, body) =>
+        new Promise<void>((done) => {
+          land = () => {
+            db.files.set(key, body);
+            done();
+          };
+        }),
+    );
+
+    jest.useFakeTimers();
+    const asked = ensurePicture(fakeFiles, fileKey, 'page', [], 'me');
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(await asked).toBe(false);
+    jest.useRealTimers();
+
+    land();
+    await new Promise((done) => setTimeout(done, 10));
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
+    expect(service).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a finished picture when only saying so fails, and says so at the next ask', async () => {
+    const fileKey = lonePage('unsaid');
+    const unlist = jest.spyOn(fakePrisma.libraryPendingFile, 'deleteMany');
+    unlist.mockResolvedValueOnce({ count: 0 }).mockRejectedValueOnce(new Error('the database went away'));
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
+    expect(pictures()).toHaveLength(1);
+    expect(unlist).toHaveBeenCalledTimes(2);
+
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
+    expect(unlist).toHaveBeenCalledTimes(3);
+    expect(service).toHaveBeenCalledTimes(1);
+  });
+
   it('gives its place in the line back when the bucket never answers a removal', async () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const [first, second] = [lonePage('stuck'), lonePage('next')];

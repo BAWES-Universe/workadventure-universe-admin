@@ -47,6 +47,26 @@ run('a card’s picture goes with its page', () => {
     expect(await listed(id)).toEqual([pictureKeyFor(fileKey)]);
   });
 
+  it('keeps the picture while another version of the page is at the same address', async () => {
+    const { id, fileKey } = await made('v1-aaaa/index.html');
+    await prisma.artifactVersion.create({ data: { artifactId: id, number: 2, fileKey, sizeBytes: 1 } });
+    await prisma.artifactVersion.deleteMany({ where: { artifactId: id, number: 2 } });
+    expect(await listed(id)).toEqual([]);
+
+    await prisma.artifact.delete({ where: { id } });
+    expect(await listed(id)).toEqual([pictureKeyFor(fileKey)]);
+  });
+
+  it('never stops a delete over a name too long for the list', async () => {
+    const id = randomUUID();
+    ids.push(id);
+    // As long as a file’s address may be, nearly all of it before the second slash: its picture’s name would not fit
+    const fileKey = `artifacts/${'a'.repeat(240)}/x.h`;
+    await prisma.artifact.create({ data: { id, makerBotId: `bot-${tag}`, makerName: 'Brick', title: 'Menu', kind: 'page', versions: { create: { number: 1, fileKey, sizeBytes: 1 } } } });
+    await prisma.artifact.delete({ where: { id } });
+    expect(await prisma.artifactVersion.count({ where: { artifactId: id } })).toBe(0);
+  });
+
   it('lists nothing for a document, which has no picture', async () => {
     const { id } = await made('v1-aaaa/index.md', 'markdown');
     await prisma.artifact.delete({ where: { id } });
