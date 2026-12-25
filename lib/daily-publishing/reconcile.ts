@@ -89,9 +89,9 @@ function candidatesOf(db: Prisma.TransactionClient, userId: string): Promise<Can
  * Every identity a piece of work may be kept under. Normally only its own. While a restore or a copy could not be compared (a
  * file could not be read), it is counted together with what it reads as a repeat of, both ways, so neither counts as new again.
  */
-export async function mayBeSame(db: Prisma.TransactionClient, userId: string, work: string): Promise<string[]> {
+export async function mayBeSame(db: Prisma.TransactionClient, userId: string, ...starts: string[]): Promise<string[]> {
   const links = (await candidatesOf(db, userId)).filter(alike).map((row) => [row.id, row.sourceWorkId ?? row.sourceId]);
-  const works = new Set([work]);
+  const works = new Set(starts);
   for (let size = 0; size < works.size; ) {
     size = works.size;
     for (const [later, earlier] of links) if (works.has(later) || works.has(earlier)) works.add(later).add(earlier);

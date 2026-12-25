@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { publishArtifact, setSharing } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
 import { reconcileWork } from '@/lib/daily-publishing/reconcile';
+import { recordPublish, wasShown } from '@/lib/daily-publishing/record';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -279,6 +280,27 @@ run('the work identity of versions made before it was kept', () => {
 
     expect(await works([source.rows[1]])).toEqual([null]);
     expect(await prisma.dailyPublication.findFirstOrThrow({ where: { userId: owner } })).toMatchObject({ personal: false, dayEarned: false });
+  });
+
+  it('finds what a team already holds whichever way the two versions are asked about', async () => {
+    const owner = await person();
+    const universe = await prisma.universe.create({ data: { slug: `work-${randomUUID().slice(0, 8)}`, name: 'Team', ownerId: owner } });
+    universes.push(universe.id);
+    const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
+    const item = await prisma.libraryItem.create({ data: { universeId: universe.id, title: 'Page', kind: 'page', makerBotId: 'bot', makerName: 'Scout', addedById: owner, addedByName: 'Maker', sourceArtifactId: source.id } });
+    // Given by the earlier Orbit during the rollout, so it names no work
+    await prisma.libraryItemVersion.create({ data: { itemId: item.id, number: 1, title: 'Page', sourceVersion: 2, addedById: owner, addedByName: 'Maker', fileKey: `l/${item.id}`, sizeBytes: 5 } });
+
+    expect(await wasShown(prisma, owner, source.id, 1)).toBe(true);
+
+    // The restore is given its identity between a request reading it and writing its record
+    await prisma.libraryItemVersion.updateMany({ where: { itemId: item.id }, data: { workId: source.rows[0] } });
+    await prisma.artifactVersion.update({ where: { id: source.rows[1] }, data: { workId: source.rows[0] } });
+    const record = await prisma.$transaction((tx) => recordPublish(tx, {
+      userId: owner, requestId: 'late', artifactId: source.id, version: 2, workId: source.rows[1], trigger: 'person', action: 'publish',
+      destination: 'library', teamId: universe.id, teamCopyId: item.id, teamCopyVersion: 2, previouslyPublished: false, succeededAt: new Date(),
+    }));
+    expect(record).toMatchObject({ team: false, teamDayEarned: false });
   });
 
   it('keeps a new receipt for a publication after a withdrawal, and one for the same publication asked twice', async () => {

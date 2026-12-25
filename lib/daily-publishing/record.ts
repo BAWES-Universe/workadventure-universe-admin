@@ -44,13 +44,17 @@ export async function workOf(db: Db, artifactId: string, version: number): Promi
   return row ? (row.workId ?? row.id) : `${artifactId}:${version}`;
 }
 
+/** The version rows that hold one of these identities, and what was seen of each. */
+const versionsOf = (db: Db, works: string[]) =>
+  db.artifactVersion.findMany({ where: { OR: [{ id: { in: works } }, { workId: { in: works } }] }, select: { artifactId: true, number: true, publishedAt: true, shownBefore: true } });
+
 /**
  * The team revisions that hold this work. One written while the upgrade was rolling out carries no identity, so it is still
- * found by the page and version it was copied from.
+ * found by the page and version it was copied from: the one asked about, or any other that holds the same work.
  */
-const holding = (works: string[], artifactId: string, version: number): Prisma.LibraryItemVersionWhereInput[] => [
+const holding = (works: string[], from: { artifactId: string; number: number }[]): Prisma.LibraryItemVersionWhereInput[] => [
   { workId: { in: works } },
-  { workId: null, sourceVersion: version, item: { sourceArtifactId: artifactId } },
+  ...from.map((one) => ({ workId: null, sourceVersion: one.number, item: { sourceArtifactId: one.artifactId } })),
 ];
 
 /**
@@ -59,11 +63,11 @@ const holding = (works: string[], artifactId: string, version: number): Prisma.L
  */
 export async function wasShown(db: Db, userId: string, artifactId: string, version: number): Promise<boolean> {
   const works = await mayBeSame(db, userId, await workOf(db, artifactId, version));
-  const rows = await db.artifactVersion.findMany({ where: { OR: [{ id: { in: works } }, { workId: { in: works } }] }, select: { publishedAt: true, shownBefore: true } });
+  const rows = await versionsOf(db, works);
   if (rows.some((row) => Boolean(row.publishedAt) || row.shownBefore === true)) return true;
   // The record and the Library revisions both outlive a deleted page
   return Boolean(await db.dailyPublication.findFirst({ where: { userId, workId: { in: works }, action: 'publish' }, select: { userId: true } })) ||
-    Boolean(await db.libraryItemVersion.findFirst({ where: { addedById: userId, OR: holding(works, artifactId, version) }, select: { id: true } }));
+    Boolean(await db.libraryItemVersion.findFirst({ where: { addedById: userId, OR: holding(works, [{ artifactId, number: version }, ...rows]) }, select: { id: true } }));
 }
 
 /** The zone a Game sends with an action: one it cannot mean is dropped, never a reason to refuse the action. */
@@ -110,7 +114,8 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   const creditable = action === 'publish';
   // A restored or copied version of work that was already recorded is that work again
   const workId = event.workId ?? (await workOf(tx, artifactId, version));
-  const works = creditable ? await mayBeSame(tx, userId, workId) : [];
+  // Also what the version holds now: it may have been given its identity while the action was copying its files
+  const works = creditable ? await mayBeSame(tx, userId, workId, await workOf(tx, artifactId, version)) : [];
   const history = creditable ? await tx.dailyPublication.findMany({
     where: { userId, workId: { in: works }, action: 'publish' },
     select: { teamId: true },
@@ -120,7 +125,7 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   if (team && teamId !== null) {
     // Given to this team before the record existed. The revision being recorded is already written, so it is left out
     team = !(await tx.libraryItemVersion.findFirst({
-      where: { addedById: userId, item: { universeId: teamId }, OR: holding(works, artifactId, version), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
+      where: { addedById: userId, item: { universeId: teamId }, OR: holding(works, [{ artifactId, number: version }, ...(await versionsOf(tx, works))]), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
       select: { id: true },
     }));
   }
