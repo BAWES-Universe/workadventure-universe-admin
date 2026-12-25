@@ -3,9 +3,10 @@ import { GET } from '@/app/api/map/route';
 import { prisma } from '@/lib/db';
 import { checkWamExistsDirect, safeWamExists, createWamFile } from '@/lib/map-storage';
 import { validateAccessToken } from '@/lib/oidc';
+import { tryRoomSlug } from '@/lib/try-map';
 
 jest.mock('@/lib/db', () => ({
-  prisma: { room: { findFirst: jest.fn(), update: jest.fn() } },
+  prisma: { room: { findFirst: jest.fn(), update: jest.fn() }, roomTemplateMap: { findFirst: jest.fn() } },
 }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 // Only 'oidc-token' is a real sign-in; any other token is made up
@@ -130,5 +131,40 @@ describe('map details of members-only rooms', () => {
     const json = await (await call()).json();
     expect(JSON.stringify(json)).not.toContain('olivia@example.test');
     expect(json.metatags.author).toBe('Universe');
+  });
+});
+
+describe('"Walk through it first": an address with no room behind it', () => {
+  const tried = `https://play.example.test/@/u/w/${tryRoomSlug('try', 'map-1', 'u-1')}`;
+  const open = async (accessToken?: string) => {
+    const url = new URL('http://localhost:3333/api/map');
+    url.searchParams.set('playUri', tried);
+    if (accessToken) url.searchParams.set('accessToken', accessToken);
+    return (await GET(new NextRequest(url))).json();
+  };
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (prisma.room.findFirst as jest.Mock).mockResolvedValue(null);
+    (prisma.roomTemplateMap.findFirst as jest.Mock).mockResolvedValue({ id: 'map-1', name: 'Tea Garden', mapUrl: 'https://x/tea.tmj' });
+  });
+
+  it('opens the listed map by its own link, with no room file and nothing to edit', async () => {
+    const details = await open('oidc-token');
+    expect(details).toMatchObject({ mapUrl: 'https://x/tea.tmj', roomName: 'Tea Garden', editable: false, authenticationMandatory: true, group: null });
+    expect(details.wamUrl).toBeUndefined();
+    expect(createWamFile).not.toHaveBeenCalled();
+    expect(prisma.room.update).not.toHaveBeenCalled();
+  });
+
+  it('tells somebody who has not signed in nothing about the map', async () => {
+    const details = await open('made-up');
+    expect(details.authenticationMandatory).toBe(true);
+    expect(JSON.stringify(details)).not.toContain('tea');
+    expect(prisma.roomTemplateMap.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('is the start map once the map is off the list', async () => {
+    (prisma.roomTemplateMap.findFirst as jest.Mock).mockResolvedValue(null);
+    expect((await open('oidc-token')).mapUrl).not.toContain('tea');
   });
 });

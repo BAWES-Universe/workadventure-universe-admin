@@ -3,6 +3,7 @@
  */
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import PickableMapsPage from '@/app/admin/templates/maps/page';
+import { WorkAdventureContext } from '@/app/admin/workadventure-context';
 
 jest.mock('next/navigation', () => ({ useRouter: () => ({ push: jest.fn(), replace: jest.fn() }) }));
 const fetchMock = jest.fn();
@@ -87,5 +88,25 @@ describe('Maps people can pick', () => {
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith('/api/admin/templates/maps/old-map', { method: 'DELETE' }),
     );
+  });
+
+  it('walks a super admin through a map, hidden or not, when inside the game', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/auth/me') return ok({ user: { isSuperAdmin: true } });
+      if (url.startsWith('/api/admin/templates/maps?')) return ok({ maps: ROWS });
+      if (url === '/api/templates/gallery/try') return ok({ path: '/@/u/w/_check-standard-0123456789abcdef' });
+      return ok({ templates: [] });
+    });
+    const navigateToRoom = jest.fn(async () => undefined);
+    render(
+      <WorkAdventureContext.Provider value={{ wa: {} as never, isReady: true, isLoading: false, error: null, navigateToRoom }}>
+        <PickableMapsPage />
+      </WorkAdventureContext.Provider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /Green ring in space Used in 1 room/ }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Walk through it' })[0]);
+    await waitFor(() => expect(navigateToRoom).toHaveBeenCalledWith('/@/u/w/_check-standard-0123456789abcdef'));
+    const [, init] = fetchMock.mock.calls.find(([url]) => url === '/api/templates/gallery/try')!;
+    expect(JSON.parse(init.body)).toEqual({ mapId: 'standard', from: 'check' });
   });
 });

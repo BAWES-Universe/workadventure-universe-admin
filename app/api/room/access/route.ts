@@ -15,6 +15,7 @@ import { currentOutfit, recordOutfitPick } from '@/lib/user-outfits';
 import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { findTryMap, parseTryRoom, tryTag } from '@/lib/try-map';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
@@ -274,12 +275,22 @@ export async function GET(request: NextRequest) {
         return NextResponse.json(error, { status: 404 });
       }
       
-      const roomData = await prisma.room.findFirst({
+      let roomData: { id: string; isPublic: boolean } | null = await prisma.room.findFirst({
         where: {
           slug: room,
           worldId: worldData.id,
         },
       });
+      // "Walk through it first": no room is behind the address. Only the person it was made for gets in, and it is
+      // then a members-only room of this world that is nowhere written down.
+      let walkingThrough = false;
+      const tried = !roomData ? parseTryRoom(room) : null;
+      if (tried && user && isAuthenticated && !unverifiedAccount && tried.who === tryTag(user.id)) {
+        if (await findTryMap(tried.mapId, tried.from, isSuperAdmin(user.email))) {
+          roomData = { id: `walk-through:${room}`, isPublic: false };
+          walkingThrough = true;
+        }
+      }
       
       if (!roomData) {
         const error: ErrorApiData = {
@@ -570,7 +581,7 @@ export async function GET(request: NextRequest) {
       
       // Bots join rooms through this same check. Their joins are reconnects, not visits, so they aren't recorded.
       // (The Discord notification below still goes out as before.)
-      if (!isBotIdentifier(finalUuid)) {
+      if (!isBotIdentifier(finalUuid) && !walkingThrough) {
         await prisma.roomAccess.create({
           data: {
             userUuid: visitorUuid,
@@ -671,21 +682,23 @@ export async function GET(request: NextRequest) {
       // Ensure membership tags are passed correctly
       const webhookTags = membershipTags;
       
-      notifyRoomAccess({
-        userName: webhookUserName,
-        userEmail: webhookUserEmail,
-        userUuid: visitorUuid,
-        isGuest: webhookIsGuest,
-        tags: webhookTags,
-        playUri: playUri,
-        universe: universe,
-        world: world,
-        room: room,
-        ipAddress: ipAddress,
-      }).catch((error) => {
-        // Log but don't fail the request if webhook fails
-        console.error('Failed to send Discord webhook:', error);
-      });
+      if (!walkingThrough) {
+        notifyRoomAccess({
+          userName: webhookUserName,
+          userEmail: webhookUserEmail,
+          userUuid: visitorUuid,
+          isGuest: webhookIsGuest,
+          tags: webhookTags,
+          playUri: playUri,
+          universe: universe,
+          world: world,
+          room: room,
+          ipAddress: ipAddress,
+        }).catch((error) => {
+          // Log but don't fail the request if webhook fails
+          console.error('Failed to send Discord webhook:', error);
+        });
+      }
       
       return NextResponse.json(response);
     } catch (parseError) {

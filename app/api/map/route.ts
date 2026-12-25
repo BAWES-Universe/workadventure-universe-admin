@@ -3,6 +3,8 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
+import { findTryMap, parseTryRoom } from '@/lib/try-map';
+import { isSuperAdmin } from '@/lib/super-admin';
 import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
@@ -183,6 +185,25 @@ export async function GET(request: NextRequest) {
         },
       });
       
+      // "Walk through it first": an address with no room behind it opens one listed map, without a room file, so there is
+      // nothing to edit or keep. A real room of that address comes first. Who may enter is decided at /api/room/access.
+      const tried = !roomData ? parseTryRoom(roomSlug) : null;
+      if (tried) {
+        const viewer = authToken ? await validateAccessToken(authToken) : null;
+        if (!viewer) return NextResponse.json(getSignInBootstrap(request));
+        const map = await findTryMap(tried.mapId, tried.from, isSuperAdmin(viewer.email ?? null));
+        if (!map) return NextResponse.json(getBaseStartMap(authToken));
+        const look = getSignInBootstrap(request);
+        return NextResponse.json({
+          ...look,
+          mapUrl: map.mapUrl,
+          roomName: map.name,
+          metatags: { ...look.metatags, title: `Universe | Trying ${map.name}`, description: 'Only you are here. Nothing is saved.' },
+          modules: ['admin-api', 'teleport'],
+          metadata: { modules: ['admin-api'] },
+        });
+      }
+
       // Step 3: If room not found or no mapUrl, return base start map
       if (!roomData || !roomData.mapUrl) {
         return NextResponse.json(getBaseStartMap(authToken));

@@ -20,6 +20,7 @@ import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { listMaps, mapLine, type ListedMap, type MapRow } from '@/lib/map-list';
 import { fileName, findMissing, readMap } from '@/lib/map-picture';
 import { OWN_MAP } from '@/lib/old-map';
+import { useWalkThrough } from '@/components/templates/use-walk-through';
 import { cn } from '@/lib/utils';
 import { LoadError, LoadingRows } from '../../components/ds';
 
@@ -46,6 +47,7 @@ export default function PickableMapsPage() {
   const [adding, setAdding] = useState(false);
   const [roomsOf, setRoomsOf] = useState<ListedMap | null>(null);
   const [goingBack, setGoingBack] = useState(false);
+  const walk = useWalkThrough();
   const [busy, setBusy] = useState<string | null>(null);
   const [health, setHealth] = useState<Record<string, Health>>({});
   const checked = useRef(new Set<string>());
@@ -191,6 +193,21 @@ export default function PickableMapsPage() {
             </li>
           </ul>
           <div className="flex flex-wrap gap-2">
+            {walk && (
+              <Button
+                type="button"
+                variant="outline"
+                className="h-11 flex-1 rounded-full"
+                onClick={() => {
+                  setProblem(null);
+                  walk(map.key, { from: 'check' }).catch((error) =>
+                    setProblem(error instanceof Error ? error.message : 'That map could not be opened. Try again.'),
+                  );
+                }}
+              >
+                Walk through it
+              </Button>
+            )}
             <Button type="button" variant="outline" className="h-11 flex-1 rounded-full" disabled={!map.roomCount} onClick={() => setRoomsOf(map)}>
               See the rooms
             </Button>

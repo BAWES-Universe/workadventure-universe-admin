@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef, Suspense, useMemo, useCallback } from 'react';
+import { useState, useEffect, useRef, Suspense, useMemo, useCallback, type ReactNode } from 'react';
 import { DraftNotice } from '../../components/draft-notice';
 import { useDraft } from '../../hooks/use-draft';
 import { EmptyCard, InContext, KindIcon, LoadError, LoadingRows, PageHeader, Place, SectionHeader, SettingSwitch, Settings } from '../../components/ds';
@@ -14,6 +14,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { AlertCircle, Loader2 } from 'lucide-react';
+import { useWalkThrough, WALKED_FROM_KEY } from '@/components/templates/use-walk-through';
 import { MapGallery, MapPicture, type GalleryMap } from '@/components/templates/MapGallery';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 
@@ -81,7 +82,9 @@ function NewRoomPageContent() {
 
   // "Pick a map" opens by itself when the world is already settled and there is no map yet; after that, or once a
   // world has been picked here from several, only when asked for.
-  const [gallery, setGallery] = useState<'auto' | 'open' | 'closed'>('auto');
+  // "Back to maps", after walking through one, opens it again.
+  const [gallery, setGallery] = useState<'auto' | 'open' | 'closed'>(searchParams.get('pick') ? 'open' : 'auto');
+  const walk = useWalkThrough();
   const [selectedMapId, setSelectedMapId] = useState<string | null>(templateMapIdParam);
   const [, setSelectedMapUrl] = useState<string | null>(null);
   const [selectedMapPreviewImageUrl, setSelectedMapPreviewImageUrl] = useState<string | null>(null);
@@ -280,6 +283,19 @@ function NewRoomPageContent() {
     setGallery('open');
   }
 
+  function walkThrough(map: GalleryMap) {
+    try {
+      sessionStorage.setItem(WALKED_FROM_KEY, worldIdParam ?? '');
+    } catch {
+      // Without tab storage, coming back asks for the world again.
+    }
+    setError(null);
+    walk?.(map.id, { worldId: formData.worldId }).catch((cause) => {
+      setGallery('closed');
+      setError(cause instanceof Error ? cause.message : 'That map could not be opened. Try again.');
+    });
+  }
+
   function useOwnMap() {
     setGallery('closed');
     clearMap();
@@ -362,7 +378,14 @@ function NewRoomPageContent() {
 
   const noMap = useTemplate && !formData.templateMapId && !selectedMapId;
   if (worldKnown && (gallery === 'open' || (gallery === 'auto' && !picking && formData.worldId && noMap))) {
-    return <MapGallery onBack={() => setGallery('closed')} onUse={handleUseMap} onOwnMap={useOwnMap} />;
+    return (
+      <MapGallery
+        onBack={() => setGallery('closed')}
+        onUse={handleUseMap}
+        onOwnMap={useOwnMap}
+        onTry={walk && formData.worldId ? walkThrough : undefined}
+      />
+    );
   }
 
   return (
@@ -617,6 +640,27 @@ function WorldChoice({
   );
 }
 
+/** Coming back from a walk-through: the same form as before, in the world its address named. */
+function AfterWalking({ children }: { children: ReactNode }) {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const walked = searchParams.get('walked') !== null && !searchParams.get('worldId');
+  useEffect(() => {
+    if (!walked) return;
+    let worldId = '';
+    try {
+      worldId = sessionStorage.getItem(WALKED_FROM_KEY) ?? '';
+    } catch {
+      // Nothing kept: the page asks for the world.
+    }
+    const params = new URLSearchParams(searchParams.toString());
+    if (worldId) params.set('worldId', worldId);
+    else params.delete('walked');
+    router.replace(`/admin/rooms/new?${params}`);
+  }, [walked, router, searchParams]);
+  return walked ? null : <>{children}</>;
+}
+
 export default function NewRoomPage() {
   return (
     <Suspense fallback={
@@ -626,7 +670,9 @@ export default function NewRoomPage() {
         </div>
       </div>
     }>
-      <NewRoomPageContent />
+      <AfterWalking>
+        <NewRoomPageContent />
+      </AfterWalking>
     </Suspense>
   );
 }
