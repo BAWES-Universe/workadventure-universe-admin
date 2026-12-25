@@ -1,13 +1,23 @@
 import type { AddedAccess } from '@/lib/added-apps/values';
 
-/** The words of "Added by us" on the super admin's Apps page, as the picture Khalid said yes to (23 Dec) has them. */
+/** The words of "Added by us" on the super admin's Apps page, as the pictures Khalid said yes to have them (23 Dec; the address box 25 Dec). */
 export const addedWords = {
   label: 'the Apps you added',
   title: 'Added by us',
   add: 'Add an App',
   edit: 'Edit',
   everyone: 'Everyone’s Bricks can offer it.',
-  address: 'Server address (MCP)',
+  address: 'App website or MCP link',
+  addressExample: 'linear.app',
+  either: 'With a website, Universe looks for the MCP link and shows it to you before using it.',
+  looking: 'Looking for its MCP link…',
+  found: (name: string) => `Found ${name}’s MCP link`,
+  useLink: 'Use this link',
+  useTyped: 'Use the address as typed',
+  notFound: 'No MCP link on this website',
+  notFoundLine: 'The App may not have one yet, or only shows it after you sign in there. Paste the MCP link if you have it.',
+  notPublic: 'That isn’t a public web address. Check it and try again.',
+  lookFailed: 'We couldn’t look. Try again.',
   checking: 'Checking the address…',
   checkFailed: 'We couldn’t check it. Try again.',
   checkAgain: 'Check again',

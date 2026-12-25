@@ -12,6 +12,7 @@ import styles from '../../components/ds/ds.module.css';
 import { addedWords as words } from '@/lib/added-apps/words';
 import type { AddedAccess } from '@/lib/added-apps/values';
 import type { AddedAppView, CheckedAction } from '@/lib/added-apps/admin';
+import type { FindLinkResult } from '@/lib/mcp/find-link';
 
 /** "Added by us": the Apps a super admin added from here, and the sheet that adds, changes and removes one (lib/added-apps). */
 
@@ -78,6 +79,62 @@ const asTyped = (value: number) => (value === 0 ? '0' : (value / 1_000_000).toFi
 
 type Checked = { state: 'idle' } | { state: 'checking' } | { state: 'reached'; actions: CheckedAction[]; signIn: boolean; needsKey: boolean } | { state: 'refused'; message: string };
 
+type Found = Extract<FindLinkResult, { status: 'found' }>;
+type Link =
+  | { state: 'idle' | 'looking' | 'not_found' | 'refused' | 'failed' }
+  /** A link to use as it is: typed as a link, or found for a website and confirmed. */
+  | { state: 'address'; address: string; found?: Found; name?: string }
+  /** Found for a website: nothing is checked until it is confirmed. */
+  | { state: 'website'; found: Found };
+
+/**
+ * The MCP link for what is typed. A link typed as one is used as given; one found for a website has to be confirmed first, so that
+ * Universe's key only ever goes to an address the person has seen. `known` is the address already saved or confirmed.
+ */
+function useLink(typed: string, known: string): [Link, () => void] {
+  const [answer, setAnswer] = useState<{ for: string; link: Link }>({ for: '', link: { state: 'idle' } });
+  const [again, setAgain] = useState(0);
+  const latest = useRef(0);
+  const text = typed.trim();
+  const settled = !!text && text === known;
+  // Something with a dot in it and no spaces: anything less is still being typed
+  const looks = /^\S+\.\S{2,}$/.test(text);
+  useEffect(() => {
+    const mine = ++latest.current;
+    if (settled || !looks) return;
+    setAnswer({ for: text, link: { state: 'looking' } });
+    const timer = setTimeout(async () => {
+      let link: Link = { state: 'failed' };
+      try {
+        const { authenticatedFetch } = await import('@/lib/client-auth');
+        const response = await authenticatedFetch('/api/admin/added-apps/find-link', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ address: text }),
+        });
+        const found = response.ok ? ((await response.json()) as FindLinkResult) : null;
+        if (found?.status === 'found') link = found.foundBy === 'given' ? { state: 'address', address: found.serverUrl, found } : { state: 'website', found };
+        else if (found?.status === 'unknown') link = { state: 'address', address: found.serverUrl, name: found.name };
+        else if (found) link = { state: found.status };
+      } catch {
+        // Said as a search that failed
+      }
+      if (mine === latest.current) setAnswer({ for: text, link });
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [text, settled, looks, again]);
+  const link: Link = settled ? { state: 'address', address: text } : !looks ? { state: 'idle' } : answer.for === text ? answer.link : { state: 'looking' };
+  return [link, () => setAgain((n) => n + 1)];
+}
+
+/** What was typed, as a link of its own to use: only when it was written as one, with https:// or a path. */
+function asLink(typed: string): string | null {
+  const text = typed.trim();
+  const full = /^https?:\/\//i.test(text);
+  if (!full && !/^[^/\s]+\/[^\s]+$/.test(text)) return null;
+  return full ? text : `https://${text}`;
+}
+
 /** What is at the address: asked a moment after the address, the way people use it or the key was last changed. */
 function useCheck(address: string, access: AddedAccess, key: string, id: string | null, skip: boolean): [Checked, () => void] {
   const [checked, setChecked] = useState<Checked>({ state: 'idle' });
@@ -142,6 +199,12 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
   const [company, setCompany] = useState(app?.company ?? '');
   const [blurb, setBlurb] = useState(app?.blurb ?? '');
   const [access, setAccess] = useState<AddedAccess>(app && app.access !== 'none' ? app.access : 'signin');
+  // The way people use it is filled in from what the address says, until the admin picks one
+  const picked = useRef(!!app);
+  const filledName = useRef('');
+  const [known, setKnown] = useState(app?.serverUrl ?? '');
+  const [link, lookAgain] = useLink(serverUrl, known);
+  const address = link.state === 'address' ? link.address : '';
   const [key, setKey] = useState('');
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
@@ -156,13 +219,41 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
   // Editing without touching the address or the key asks nothing of the App: its words and prices can be changed while it is down
   const [recheck, setRecheck] = useState(false);
   const skip = !!app && !moved && !newKey && !recheck;
-  const [checked, checkAgain] = useCheck(serverUrl, access, key, app?.id ?? null, skip);
+  const [checked, checkAgain] = useCheck(address, access, key, app?.id ?? null, skip);
+
+  const fill = link.state === 'website' ? link.found : link.state === 'address' ? link.found : undefined;
+  const fillName = fill?.name ?? (link.state === 'address' ? link.name : undefined);
+  const fillAuth = fill?.auth;
+  useEffect(() => {
+    if (app) return;
+    if (fillName) {
+      // What the admin typed stays; a name filled in here follows the address
+      const before = filledName.current;
+      const next = fillName.slice(0, 60);
+      filledName.current = next;
+      setName((now) => (!now || now === before ? next : now));
+    }
+    if (fillAuth && !picked.current) setAccess(fillAuth === 'signIn' ? 'signin' : 'own_key');
+  }, [app, fillName, fillAuth]);
+  // A website with no link takes back the name filled in for the one before
+  useEffect(() => {
+    if (app || link.state !== 'not_found') return;
+    const before = filledName.current;
+    setName((now) => (now === before ? '' : now));
+  }, [app, link.state]);
+
+  const confirm = (chosen: string) => {
+    setKnown(chosen);
+    setServerUrl(chosen);
+  };
+  // A link of its own that the search did not take for one (an unusual path, a plain refusal) can still be used, on the admin's word
+  const typedLink = link.state === 'website' || link.state === 'not_found' || link.state === 'failed' ? asLink(serverUrl) : null;
 
   const actions: { name: string; title: string }[] = access !== 'universe' ? [] : checked.state === 'reached' ? checked.actions : skip ? (app?.actions ?? []) : [];
   const priced = actions.map((action) => [action.name, micros(prices[action.name] ?? '0')] as const);
   const badPrice = priced.some(([, price]) => price === null);
   const reached = skip || checked.state === 'reached';
-  const ready = !!name.trim() && !!blurb.trim() && !!serverUrl.trim() && reached && !badPrice && (access !== 'universe' || actions.length > 0);
+  const ready = !!name.trim() && !!blurb.trim() && !!address && reached && !badPrice && (access !== 'universe' || actions.length > 0);
 
   const send = async (path: string, init: RequestInit): Promise<boolean> => {
     const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -182,7 +273,7 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
         name: name.trim(),
         company: company.trim(),
         blurb: blurb.trim(),
-        serverUrl: serverUrl.trim(),
+        serverUrl: address,
         ...(access === 'universe' ? { ...(newKey ? { key: key.trim() } : {}), prices: set } : {}),
         ...(access === 'signin' && clientId.trim() ? { clientId: clientId.trim(), clientSecret: clientSecret.trim() || undefined } : {}),
       };
@@ -234,7 +325,49 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
 
       <div className="grid gap-1.5">
         {/* An address reads left to right in every language */}
-        {field('apps-added-address', words.address, serverUrl, setServerUrl, { type: 'url', dir: 'ltr', placeholder: 'https://' })}
+        {field('apps-added-address', words.address, serverUrl, setServerUrl, { inputMode: 'url', autoCapitalize: 'none', spellCheck: false, dir: 'ltr', placeholder: words.addressExample })}
+        {link.state === 'idle' && <p className="text-xs text-muted-foreground">{words.either}</p>}
+        <div role="status" data-testid="apps-added-link">
+          {link.state === 'looking' && <p className="text-xs text-muted-foreground">{words.looking}</p>}
+          {link.state === 'refused' && <p className="text-xs text-destructive">{words.notPublic}</p>}
+          {link.state === 'failed' && <p className="text-xs text-destructive">{words.lookFailed}</p>}
+          {link.state === 'not_found' && (
+            <div className="grid gap-1 rounded-2xl border bg-card p-3">
+              <p className="text-sm font-semibold">{words.notFound}</p>
+              <p className="text-xs text-muted-foreground">{words.notFoundLine}</p>
+            </div>
+          )}
+          {link.state === 'website' && (
+            <div className="grid gap-3 rounded-2xl border bg-card p-3" data-testid="apps-added-found">
+              <p className="flex items-center gap-1 text-sm font-semibold">
+                <Check size={14} aria-hidden="true" />
+                {words.found(link.found.name)}
+              </p>
+              <div className="flex items-center gap-3">
+                {link.found.logo && (
+                  // eslint-disable-next-line @next/next/no-img-element -- Orbit's own copy of the App's logo, already small
+                  <img src={link.found.logo} alt="" width={40} height={40} className="size-10 flex-none rounded-lg bg-white p-1" />
+                )}
+                <p className="min-w-0 break-all text-sm" dir="ltr">
+                  {link.found.serverUrl}
+                </p>
+              </div>
+              <Button className="h-11" onClick={() => confirm(link.found.serverUrl)} data-testid="apps-added-use-link">
+                {words.useLink}
+              </Button>
+            </div>
+          )}
+        </div>
+        {typedLink && (
+          <button type="button" className="min-h-11 justify-self-start text-sm font-semibold text-primary" onClick={() => confirm(typedLink)} data-testid="apps-added-use-typed">
+            {words.useTyped}
+          </button>
+        )}
+        {link.state === 'failed' && (
+          <button type="button" className="min-h-11 justify-self-start text-sm font-semibold text-primary" onClick={lookAgain}>
+            {words.checkAgain}
+          </button>
+        )}
         <p className="text-xs text-muted-foreground" role="status" data-testid="apps-added-checked">
           {checked.state === 'checking' && words.checking}
           {checked.state === 'reached' && (
@@ -272,7 +405,11 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
             title={words.ways[way]}
             description={way === 'universe' ? words.nothingToConnect : undefined}
             disabled={!!app && access !== way}
-            onClick={() => !app && setAccess(way)}
+            onClick={() => {
+              if (app) return;
+              picked.current = true;
+              setAccess(way);
+            }}
             data-testid={`apps-added-way-${way}`}
           />
         ))}

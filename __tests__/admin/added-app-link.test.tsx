@@ -1,0 +1,79 @@
+/** @jest-environment jsdom */
+
+import React from 'react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+
+/** "Add an App": "App website or MCP link". Universe's key only goes to an address the admin has seen. */
+
+const fetchMock = jest.fn();
+jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
+
+import { AddedAppSheet } from '@/app/admin/ai-providers/apps/added-apps';
+
+const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+let found: unknown;
+const sent = (path: string) => fetchMock.mock.calls.filter(([url]) => url === path).map(([, init]) => JSON.parse((init as { body: string }).body));
+const settle = () => act(async () => jest.advanceTimersByTimeAsync(800));
+const type = (testId: string, value: string) => fireEvent.change(screen.getByTestId(testId), { target: { value } });
+
+beforeEach(() => {
+  jest.useFakeTimers();
+  fetchMock.mockReset();
+  fetchMock.mockImplementation((path: string) =>
+    path.endsWith('/find-link') ? ok(found) : ok({ status: 'reached', actions: [{ name: 'song', title: 'Make a song', description: '' }], signIn: false, needsKey: false }),
+  );
+  render(<AddedAppSheet open app={null} onClose={jest.fn()} onSaved={jest.fn()} />);
+});
+afterEach(() => jest.useRealTimers());
+
+const website = { status: 'found', serverUrl: 'https://mcp.songs.example/mcp', auth: 'key', name: 'Songs', logo: null, foundBy: 'registry' };
+
+it('shows what it found for a website, and checks nothing until the admin says to use it', async () => {
+  found = website;
+  fireEvent.click(screen.getByTestId('apps-added-way-universe'));
+  type('apps-added-key', 'sk-universe');
+  type('apps-added-address', 'songs.example');
+  await settle();
+  await settle();
+  expect(sent('/api/admin/added-apps/find-link')).toEqual([{ address: 'songs.example' }]);
+  expect(screen.getByTestId('apps-added-found').textContent).toContain('https://mcp.songs.example/mcp');
+  expect(sent('/api/admin/added-apps/check')).toEqual([]);
+  expect((screen.getByTestId('apps-added-save') as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByTestId('apps-added-name') as HTMLInputElement).value).toBe('Songs');
+
+  fireEvent.click(screen.getByTestId('apps-added-use-link'));
+  await settle();
+  expect((screen.getByTestId('apps-added-address') as HTMLInputElement).value).toBe('https://mcp.songs.example/mcp');
+  expect(sent('/api/admin/added-apps/check')).toEqual([{ serverUrl: 'https://mcp.songs.example/mcp', access: 'universe', key: 'sk-universe' }]);
+});
+
+it('uses a full MCP link as given, and picks the way from what it asks for', async () => {
+  found = { ...website, foundBy: 'given' };
+  type('apps-added-address', 'mcp.songs.example/mcp');
+  await settle();
+  await settle();
+  expect(screen.queryByTestId('apps-added-found')).toBeNull();
+  expect(screen.getByTestId('apps-added-way-own_key').getAttribute('aria-checked')).toBe('true');
+  expect(sent('/api/admin/added-apps/check').at(-1)).toEqual({ serverUrl: 'https://mcp.songs.example/mcp', access: 'own_key' });
+});
+
+it('says when a website has no link, and checks nothing', async () => {
+  found = { status: 'not_found', website: 'bakery.example' };
+  type('apps-added-address', 'bakery.example');
+  await settle();
+  await settle();
+  expect(screen.getByTestId('apps-added-link').textContent).toContain('No MCP link on this website');
+  expect(screen.queryByTestId('apps-added-use-typed')).toBeNull();
+  expect(sent('/api/admin/added-apps/check')).toEqual([]);
+});
+
+it('still takes a link with an unusual path, once the admin says so', async () => {
+  found = { status: 'not_found', website: 'songs.example' };
+  type('apps-added-address', 'songs.example/api/tools');
+  await settle();
+  await settle();
+  expect(sent('/api/admin/added-apps/check')).toEqual([]);
+  fireEvent.click(screen.getByTestId('apps-added-use-typed'));
+  await settle();
+  expect(sent('/api/admin/added-apps/check').at(-1)).toMatchObject({ serverUrl: 'https://songs.example/api/tools' });
+});
