@@ -1,4 +1,4 @@
-import { answerSettingOf, changeAnswerSetting, startMatchingAnswers, withAnswerSetting } from '@/lib/bot-answer-length';
+import { answerSettingOf, changeAnswerSetting, startMatchingAnswers, undoAnswerSetting, withAnswerSetting } from '@/lib/bot-answer-length';
 import { keepAnswerLength } from '@/lib/bot-config-helpers';
 
 describe('how much a Brick says', () => {
@@ -31,5 +31,23 @@ describe('how much a Brick says', () => {
 
   it('keeps the rest of the config when it is written', () => {
     expect(withAnswerSetting({ moves: 'route', answerLength: 'short', answerTopics: [{ topic: 'x', length: 'full' }] }, { length: null, topics: [] })).toEqual({ moves: 'route' });
+  });
+});
+
+describe('Undo after the choice was changed again on the Brick page', () => {
+  const before = { length: 'match' as const, topics: [{ topic: 'travel', length: 'short' as const }] };
+  // "Short" in chat: the subject said the same as everything, so it was dropped
+  const made = changeAnswerSetting(before, { length: 'short' });
+
+  it('brings back the subject the change dropped, when "Match me" is already picked again', () => {
+    expect(made).toEqual({ length: 'short', topics: [] });
+    expect(undoAnswerSetting({ length: 'match', topics: [] }, made, before)).toEqual({ state: 'undone', after: before });
+  });
+
+  it('keeps a later wish about that subject, and says changed for another choice', () => {
+    const later = { length: 'match' as const, topics: [{ topic: 'travel', length: 'full' as const }] };
+    expect(undoAnswerSetting(later, made, before)).toEqual({ state: 'undone', after: later });
+    expect(undoAnswerSetting({ length: 'full', topics: [] }, made, before)).toEqual({ state: 'changed' });
+    expect(undoAnswerSetting(before, made, before)).toEqual({ state: 'undone', after: before });
   });
 });

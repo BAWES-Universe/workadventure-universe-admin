@@ -100,13 +100,12 @@ export function undoAnswerSetting(
   const keys = [...new Set([...from.topics, ...to.topics].map((one) => one.topic.toLowerCase()))];
   const changed = keys.filter((key) => subject(from, key)?.length !== subject(to, key)?.length);
   const everything = from.length !== to.length;
-  const holds = (setting: AnswerSetting) =>
-    everything
-      ? current.length === setting.length
-      : changed.every((key) => subject(current, key)?.length === subject(setting, key)?.length);
+  const subjectsAre = (setting: AnswerSetting) =>
+    changed.every((key) => subject(current, key)?.length === subject(setting, key)?.length);
   // Already as it was: a second tap, or the same undo asked twice
-  if (holds(to)) return { state: 'undone', after: current };
-  if (!holds(from)) return { state: 'changed' };
+  if ((!everything || current.length === to.length) && subjectsAre(to)) return { state: 'undone', after: current };
+  // The choice for everything may be back already (picked on the Brick page) while a subject this change dropped is not
+  if (everything ? current.length !== from.length && current.length !== to.length : !subjectsAre(from)) return { state: 'changed' };
   let topics = current.topics;
   for (const key of changed) {
     if (subject(current, key)?.length !== subject(from, key)?.length) continue;
