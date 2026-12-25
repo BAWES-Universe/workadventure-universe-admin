@@ -162,6 +162,9 @@ it.each([
   ['authorization: Bearer abcdefgh12345678 end', 'authorization: Bearer [Filtered] end'],
   ['cookie: session=COOKIESECRET; other=TWO', 'cookie: [Filtered]'],
   ['Set-Cookie: sid=COOKIESECRET', 'Set-Cookie: [Filtered]'],
+  ['Authorization: Bot BOTSECRET.Cl2FMQ.Zn', 'Authorization: [Filtered]'],
+  ['authorization: AWS4-HMAC-SHA256 Credential=ID/x, Signature=SIGSECRET', 'authorization: [Filtered]'],
+  ['cookie: a=1; sid="COOKIESECRET"; b=2', 'cookie: [Filtered]'],
   ['the cookie: not found', 'the cookie: not found'],
 ])('leaves nothing of the secret in %s', (message, expected) => {
   expect(withoutCredentials({ message }).message).toBe(expected);

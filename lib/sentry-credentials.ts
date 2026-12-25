@@ -44,9 +44,9 @@ const SECRET_JSON_NUMBER =
 
 /** A header quoted in a message with no quotes of its own: `Authorization: Basic …` or a bare token, `cookie: a=b; c=d`. */
 const AUTHORIZATION_TEXT =
-    /(authorization\s{0,8}[:=]\s{0,8})(?:digest\s+[^\r\n]+|(?:basic|bearer|token|apikey)\s+[\w.~+/=-]+|[\w.~+/=-]{8,})/gi;
+    /(authorization\s{0,8}[:=]\s{0,8})(?:(?:digest|hawk|oauth|aws4-hmac-sha256)\s+[^\r\n]+|(?:basic|bearer|bot|token|apikey|negotiate|ntlm)\s+[\w.~+/=-]+|[\w.~+/=-]{8,})/gi;
 
-const COOKIE_TEXT = /(cookie\s{0,8}:\s{0,8})[^\s;="'\\]{1,128}=[^\r\n"'\\]*/gi;
+const COOKIE_TEXT = /(cookie\s{0,8}:\s{0,8})[^\s;="'\\]{1,128}=(?:[^\r\n"'\\]|(?<==)"[^"\r\n\\,;]*")*/gi;
 
 /** An address needs a domain that ends in letters, so `package@1.2.3` is left alone. */
 const EMAIL = /[\w.+%-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/g;
