@@ -202,6 +202,25 @@ describe('How an App’s accounts connect', () => {
     expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
   });
 
+  it('holds the new codes until the link is checked, and says when sign-ins finish at another site', async () => {
+    let answer: unknown = { status: 'none', reason: 'no_sign_in' };
+    serve({ page: view({ on: true, address: 'https://mcp.linear.app/mcp', codesEnded: { developerUrl: null, help: 'sealed-token' } }) });
+    const served = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) =>
+      init?.method === 'POST' ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(answer) }) : served(url, init));
+    await open();
+    await click('connect-paste');
+    fireEvent.change(screen.getByTestId('connect-client-id'), { target: { value: 'the-id' } });
+    expect(screen.getByTestId('connect-save-codes')).toBeDisabled();
+    expect(screen.getByTestId('connect-codes-problem')).toHaveTextContent('We couldn’t find a sign-in at this address.');
+
+    answer = { ...works, tokenHost: 'codes.elsewhere.example', tokenElsewhere: true };
+    await click('connect-check-again');
+    expect(screen.queryByTestId('connect-codes-problem')).not.toBeInTheDocument();
+    expect(screen.getByTestId('connect-codes-elsewhere')).toHaveTextContent('codes.elsewhere.example');
+    expect(screen.getByTestId('connect-save-codes')).toBeEnabled();
+  });
+
   it('says so for an App people do not connect their own account to, and sends anyone else home', async () => {
     fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) });
     render(<AppConnectPage params={{ key: 'linear' } as unknown as Promise<{ key: string }>} />);

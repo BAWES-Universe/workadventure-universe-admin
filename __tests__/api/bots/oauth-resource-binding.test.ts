@@ -668,11 +668,23 @@ describe('OAuth return names who signed the person in', () => {
     expect(result.to).toContain('sign_in_mismatch');
   });
 
+  it('is not completed when no issuer was kept and the one named is not of the token address’s site', async () => {
+    const result = await back('https://accounts.third.test', providerConfig);
+    expect(result.sent).toBe(0);
+    expect(result.to).toContain('sign_in_mismatch');
+  });
+
+  it('keeps the issuer with the tokens, for the next sign-in', async () => {
+    await back('https://other.test', other);
+    const written = (update.mock.calls[0][0] as { data: { authConfig: string } }).data.authConfig;
+    expect(JSON.parse(written.replace(/^enc:/, ''))).toMatchObject({ issuer: 'https://other.test' });
+  });
+
   it.each([
     ['the one set up, with or without a slash at its end', 'https://other.test/', other],
     ['the site the code is sent to', 'https://id.example.com', { ...providerConfig, issuer: 'https://somewhere.else.test' }],
     ['nothing', null, other],
-    ['anything, when nothing was kept at set-up', 'https://accounts.third.test', providerConfig],
+    ['a company’s other domain, when nothing was kept', 'https://accounts.google.com', { ...providerConfig, tokenUrl: 'https://oauth2.googleapis.com/token' }],
   ])('completes a return that names %s', async (_what, iss, config) => {
     expect((await back(iss, config)).sent).toBe(1);
   });

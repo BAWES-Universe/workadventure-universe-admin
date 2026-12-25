@@ -108,7 +108,9 @@ export async function checkConnectAddress(key: string, typed: string, now: Date 
   const app = await resolveApp(key);
   if (!app) return null;
   let serverUrl = typed.trim();
-  if (!looksLikeALink(serverUrl)) {
+  // The address already saved for this App is a link, however it is written: it is checked as it is, not searched
+  const saved = await prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, serverUrl } });
+  if (!saved && !looksLikeALink(serverUrl)) {
     const link = await findMcpLink(serverUrl);
     if (link.status === 'refused') return { status: 'none', reason: 'not_public' };
     if (link.status === 'not_found') return { status: 'none', reason: 'no_link' };

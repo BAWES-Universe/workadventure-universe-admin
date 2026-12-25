@@ -60,7 +60,7 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
 function appAnswers(options: { register?: boolean; base?: string } = {}) {
   const base = options.base ?? `https://auth.${tag}.example`;
   mockApp.mockImplementation(async (url: string) => {
-    if (url.endsWith('/mcp')) return new Response('', { status: 401, headers: { 'WWW-Authenticate': `Bearer resource_metadata="${base}/resource"` } });
+    if (url.endsWith('/mcp') || url === `https://api.${tag}.example/`) return new Response('', { status: 401, headers: { 'WWW-Authenticate': `Bearer resource_metadata="${base}/resource"` } });
     if (url === `${base}/resource`) return json({ authorization_servers: [base] });
     if (url === `${base}/.well-known/oauth-authorization-server`) {
       return json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, ...(options.register === false ? {} : { registration_endpoint: `${base}/register` }), scopes_supported: ['read', 'offline_access'], token_endpoint_auth_methods_supported: ['none'] });
@@ -231,6 +231,15 @@ run('an App with its own sign-in, in a real database', () => {
     expect(refused.status).toBe(422);
     expect(await entry()).toBeNull();
     expect((await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'very-secret', tokenHost: `auth.${tag}.example` })).status).toBe(200);
+  });
+
+  it('checks a saved link with no path as the link it is, so its new codes can be saved', async () => {
+    appAnswers({ register: false });
+    const root = `https://api.${tag}.example/`;
+    expect((await save({ on: true, serverUrl: root, clientId: 'mine', clientSecret: 'very-secret' })).status).toBe(200);
+    asBoss();
+    const checked = await (await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address: root } }), params({ key: KEY }))).json();
+    expect(checked).toMatchObject({ status: 'works', serverUrl: root, tokenHost: `auth.${tag}.example` });
   });
 
   it('asks to register first when the app registers nobody, and takes the Client ID brought back', async () => {
