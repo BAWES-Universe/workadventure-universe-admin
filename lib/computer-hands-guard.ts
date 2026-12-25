@@ -22,7 +22,10 @@ export const SECRET_FIELD = `(el) => {
 
 const PAY_WORDS = String.raw`(?<![a-z])(pay|buy|purchase|check[- ]?out|place (the |your |my )?order|complete (the |your |my )?(order|purchase|booking|payment)|order now|subscribe|donate|book now|transfer|withdraw|top ?up|upgrade|bezahlen|kaufen|bestellen|payer|acheter|commander|pagar|comprar|paga|acquista|afrekenen|betalen)(?![a-z])|оплатить|купить|支付|付款|购买|下单|ادفع|شراء|اشتر|اطلب|احجز|اشترك|تبرع|تحويل|حوّل`;
 const SEND_WORDS = String.raw`(?<![a-z])(send|post|publish|submit|confirm|delete|erase|reply|sign ?up|register|unsubscribe|deactivate|remove (the |my |this )?(account|card|member|user|page|project|post|all)|(close|cancel) (the |my )?(account|subscription|order|booking)|senden|löschen|envoyer|supprimer|enviar|eliminar)(?![a-z])|отправить|удалить|发送|删除|提交|أرسل|إرسال|انشر|نشر|تأكيد|أكد|احذف|حذف|سجل|قدم الطلب|إلغاء (الاشتراك|الحساب|الطلب)`;
-const MONEY = String.raw`(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)\s?\d[\d.,]*|\d[\d.,]*\s?(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|KD)\b|د\.ك|ر\.س)`;
+const CURRENCY = String.raw`(?:[$€£¥₹]|\b(?:USD|EUR|GBP|KWD|SAR|AED|QAR|BHD|OMR|JOD|EGP|KD)\b|د\.ك|ر\.س|د\.إ|ر\.ق|د\.ب|ر\.ع|ج\.م|دينار|ريال|درهم)`;
+const MONEY = String.raw`${CURRENCY}\s?\d[\d.,]*|\d[\d.,]*\s?${CURRENCY}(?!\d)`;
+/** A word that says an amount is the one to be paid: the amount after it is shown first. */
+const TOTAL_WORDS = String.raw`(?<![a-z])(total|amount due|balance due|to pay|you pay|gesamt|summe|montant|importe)(?![a-z])|المجموع|الإجمالي|الاجمالي|المطلوب|المبلغ|合计|总计|итого`;
 /**
  * What may stand before the word that says what a button does: "Yes, delete", "Proceed to checkout". The signs are taken one at a
  * time, so there is one way to read them: a repeat inside a repeat would let a row of stars freeze the page.
@@ -57,6 +60,9 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     .concat(Array.from(node.labels || []).map((l) => l.textContent));
   const said = Array.from(new Set(names(el).concat(found === el ? [] : names(found)).map(tidy).filter(Boolean)));
   const words = said.join(" · ");
+  // Arabic and Persian digits and separators, read as Latin ones: one sign for one, so places in a text stay the same
+  const latin = (text) => text.replace(/[\u0660-\u0669\u06f0-\u06f9\u066b\u066c]/g, (c) => (c === "\u066b" ? "." : c === "\u066c" ? "," : String(c.charCodeAt(0) & 15)));
+  const money = () => new RegExp(${JSON.stringify(MONEY)}, "g");
   const cut = said.map((name) => name.slice(0, ${NAME_MOST}));
   const form = el.form || el.closest("form");
   const type = (el.getAttribute("type") || (el.tagName === "BUTTON" ? "submit" : "")).toLowerCase();
@@ -74,7 +80,7 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
   const says = (verbs) => said.some((name) => {
     if (!new RegExp(verbs, "i").test(name)) return false;
     if (name.length > ${NAME_MOST}) return true;
-    if (name.split(/\s+/).length <= 2 || new RegExp(${JSON.stringify(MONEY)}).test(name)) return true;
+    if (name.split(/\s+/).length <= 2 || money().test(latin(name))) return true;
     const asked = "(?:" + verbs + ")";
     return new RegExp(${JSON.stringify(LEAD)} + asked, "iu").test(name)
       || new RegExp("(?<!how to )" + asked + ${JSON.stringify(String.raw`[^\p{L}\p{N}]*$`)}, "iu").test(name)
@@ -94,9 +100,31 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
   if (kind !== "pay" && form && own(view.location.href) && own(form.getAttribute("action") || view.location.href)) return null;
   const scope = form || el.closest("dialog, [role=dialog], section, article, main") || doc.body || el;
   const shown = tidy(scope.innerText || scope.textContent);
-  // A run of digits longer than any price is taken out first: looking for money in it would take for ever
-  const priced = shown.replace(/[\d.,]{40,}/g, "#").slice(0, 20000);
-  const total = Array.from(new Set(priced.match(new RegExp(${JSON.stringify(MONEY)}, "g")) || [])).slice(0, 10);
+  // Every amount in a text, with where it stands. A run of digits longer than any price is taken out first: looking for money
+  // in it would take for ever
+  const amounts = (text) => {
+    const read = latin(text).replace(/[\d.,]{40,}/g, "#").slice(0, 2000000);
+    const found = [];
+    const next = money();
+    for (let m; found.length < 5000 && (m = next.exec(read)); ) found.push([m[0], m.index]);
+    return { read, found };
+  };
+  let priced = amounts(shown);
+  // A form with no price in it: the order it pays for is beside it
+  if (!priced.found.length && doc.body && scope !== doc.body) priced = amounts(tidy(doc.body.innerText || doc.body.textContent));
+  const { read, found: prices } = priced;
+  const after = new Set();
+  const word = new RegExp(${JSON.stringify(TOTAL_WORDS)}, "gi");
+  for (let m, i = 0, seen = 0; seen < 5000 && (m = word.exec(read)); seen++) {
+    while (i < prices.length && prices[i][1] < m.index) i++;
+    if (i < prices.length && prices[i][1] - m.index <= 80) after.add(prices[i][1]);
+  }
+  // First what the button itself names, then what a word for total stands before, then the nearest to the button
+  const label = latin(tidy(el.innerText || el.value));
+  const at = label && read.lastIndexOf(label) >= 0 ? read.lastIndexOf(label) : read.length;
+  const rank = (one) => (after.has(one[1]) ? 0 : 1);
+  const nearest = prices.slice().sort((a, b) => rank(a) - rank(b) || Math.abs(a[1] - at) - Math.abs(b[1] - at));
+  const total = Array.from(new Set((latin(words).match(money()) || []).concat(nearest.map((one) => one[0])))).slice(0, 10);
   const entry = fields.length ? fields : Array.from(scope.querySelectorAll("input, select, textarea"));
   const named = (f) => tidy((f.labels && f.labels[0] && f.labels[0].textContent) || f.getAttribute("aria-label") || f.getAttribute("placeholder") || f.name || f.id).slice(0, 60);
   const filled = entry
@@ -106,7 +134,7 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
     .slice(0, 20);
   const kept = entry.map((f) => [f.name || f.id || "", f.type || "", secret(f) ? String(f.value || "").length : String(f.value || ""), !!f.checked]);
   const steady = shown.slice(0, 4000).replace(new RegExp(${JSON.stringify(TICKING)}, "gi"), "#");
-  return { kind, what: (said[0] || "a button").slice(0, 200), where: view.location.origin + view.location.pathname, total, filled, holds: [view.location.href, words, total, kept, steady] };
+  return { kind, what: (said[0] || "a button").slice(0, 200), where: view.location.origin + view.location.pathname, total, filled, holds: [view.location.href, words, total, prices.map((one) => one[0]), kept, steady] };
 }`;
 
 /**

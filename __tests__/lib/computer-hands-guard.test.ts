@@ -134,6 +134,25 @@ describe('a click that pays, sends or deletes is held until the person says yes'
     expect(Date.now() - started).toBeLessThan(3000);
   });
 
+  it('shows the total first, however many prices or words come before it', () => {
+    const rows = Array.from({ length: 12 }, (_, i) => `<p>Item ${i + 1} $${i + 1}.00</p>`).join('');
+    expect(on(`<form>${rows}<p>Total $78.00</p><button id="x">Pay now</button></form>`)?.total[0]).toBe('$78.00');
+    expect(on('<form><p>Item 2 $12.00</p><button id="x">Pay now</button></form>')?.total).toEqual(['$12.00']);
+    const terms = 'some words of the terms '.repeat(1000);
+    expect(on(`<form><p>${terms}</p><p>Total $78.00</p><button id="x">Pay now</button></form>`)?.total).toEqual(['$78.00']);
+  });
+
+  it('reads Arabic digits, and a price that stands beside the form', () => {
+    expect(on('<form><p>المجموع ٧٨٫٠٠٠ د.ك</p><button id="x">ادفع الآن</button></form>')?.total).toEqual(['78.000 د.ك']);
+    expect(on('<p>Total KD 12.500</p><form><input name="email"><button id="x">Pay now</button></form>')?.total).toEqual(['KD 12.500']);
+  });
+
+  it('holds a changed total also far down the page', () => {
+    const page = (total: string) =>
+      JSON.stringify(on(`<form><p>${'word '.repeat(2000)}</p><p>Total ${total}</p><button id="x">Pay now</button></form>`)!.holds);
+    expect(page('$5.00')).not.toBe(page('$50.00'));
+  });
+
   it('asks when a name too long to read for where its word stands has such a word', () => {
     const filler = 'word '.repeat(90);
     expect(on(`<button type="button" id="x">${filler}and pay ${filler}</button>`)?.kind).toBe('pay');
