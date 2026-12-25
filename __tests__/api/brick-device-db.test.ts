@@ -14,7 +14,7 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 import { prisma } from '@/lib/db';
 import { signedText, digestOf } from '@/lib/brick-device/crypto';
 import { approvePairing, cancelPairing, confirmPairing, nameOnDevice, openPairing, pairingState, pairingStatus, sendDigits, startPairing, type Started } from '@/lib/brick-device/pairing';
-import { deviceByToken, issueChallenge, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
+import { deviceByToken, issueChallenge, mintToken, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
 import { changeDevice, disconnectDevice, listDevices, tidyDeviceRows } from '@/lib/brick-device/devices';
 import { speechReserved } from '@/lib/speech-reserved';
 import { claimSpeech, recordSpoken, redeemTicket, startTurn, turnIdOf, turnLive, turnStillOn } from '@/lib/brick-device/turns';
@@ -533,6 +533,36 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       await disconnectDevice(owner.id, silent.deviceId);
       const again = await link(owner, [own], who);
       expect(await ask(again.linked.token, again.linked.seats[0].seat, spoken())).toHaveProperty('ticket');
+    });
+
+    // An Orbit from before talking can run over this database (a roll back): it writes these rows without a word of the yes
+    it('a yes is gone once its link ends, also when an Orbit that knows nothing of it ends the link and links again', async () => {
+      const { own, deviceId } = await talking('nadia');
+      await prisma.brickDeviceSeat.deleteMany({ where: { deviceId } });
+      await prisma.brickDevice.update({ where: { id: deviceId }, data: { revokedAt: new Date(), linkNumber: { increment: 1 } } });
+      await prisma.brickDevice.update({ where: { id: deviceId }, data: { revokedAt: null, linkNumber: { increment: 1 } } });
+      const seat = await prisma.brickDeviceSeat.create({ data: { id: randomUUID(), deviceId, botId: own, place: 0 } });
+      const { token } = await prisma.$transaction((tx) => mintToken(tx, deviceId, new Date()));
+      expect(await ask(token, seat.id, spoken())).toMatchObject({ ok: true, reason: 'no-brick' });
+    });
+
+    it('an approval given again on an earlier screen does not keep the yes of the one before it', async () => {
+      const owner = await person('rami');
+      const own = await brick(owner.id);
+      const who = device();
+      const started = await who.start();
+      await approve(owner, started, [own]);
+      await prisma.brickDevicePairing.updateMany({ where: { publicKey: who.publicKey, state: 'approved' }, data: { state: 'approved', botIds: [own], deviceName: 'Pocket Brick' } });
+      await who.press(started.deviceCode);
+      expect((await prisma.brickDevice.findUniqueOrThrow({ where: { publicKey: who.publicKey } })).speechVersion).toBe(0);
+    });
+
+    it('a Brick taken off the device leaves the yes, and talking goes on with the others', async () => {
+      const owner = await person('huda');
+      const bricks = [await brick(owner.id), await brick(owner.id)];
+      const linked = await link(owner, bricks);
+      await prisma.brickDeviceSeat.delete({ where: { id: linked.linked.seats[1].seat } });
+      expect((await prisma.brickDevice.findUniqueOrThrow({ where: { id: linked.deviceId } })).speechVersion).toBe(1);
     });
 
     it('a turn begun on a link that may not talk is neither handed over, worked on nor spoken', async () => {

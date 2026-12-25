@@ -304,9 +304,11 @@ export async function approvePairing(who: Linker, secret: unknown, botIds: strin
     if (picked.length === 0 || !picked.every((id) => owned.has(id))) return { ok: false as const, status: 400, error: 'Pick from your own Bricks.' };
     const { count } = await tx.brickDevicePairing.updateMany({
       where: { id: found.id, claimedById: who.id, state: { in: ['claimed', 'approved'] }, expiresAt: { gt: now } },
-      data: { state: 'approved', botIds: picked, deviceName: name, speechVersion },
+      data: { state: 'approved', botIds: picked, deviceName: name },
     });
     if (count !== 1) return badCode;
+    // After the pick, never with it: writing the pick clears an earlier yes in the database (migration 254)
+    await tx.brickDevicePairing.update({ where: { id: found.id }, data: { speechVersion } });
     return shownView(tx, await tx.brickDevicePairing.findUniqueOrThrow({ where: { id: found.id } }));
   });
 }

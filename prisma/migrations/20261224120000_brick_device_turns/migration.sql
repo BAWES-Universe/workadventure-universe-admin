@@ -40,4 +40,18 @@ CREATE INDEX "brick_device_turns_created_at_idx" ON "brick_device_turns"("create
 -- CreateIndex
 CREATE UNIQUE INDEX "brick_device_turns_device_id_turn_key" ON "brick_device_turns"("device_id", "turn");
 
+-- A yes to talking ends with its link, whatever ends it. Kept in the database: an Orbit from before talking, run again
+-- after a roll back, writes these rows without a word of the yes, and a later link on a silent screen must not find it
+CREATE FUNCTION "brick_device_link_over"() RETURNS trigger AS $$
+BEGIN
+    NEW."speech_version" := 0;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER "brick_device_link_over"
+    BEFORE UPDATE ON "brick_devices"
+    FOR EACH ROW WHEN (OLD."revoked_at" IS NULL AND NEW."revoked_at" IS NOT NULL)
+    EXECUTE FUNCTION "brick_device_link_over"();
+
 RESET lock_timeout;
