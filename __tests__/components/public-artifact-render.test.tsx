@@ -28,8 +28,8 @@ const say = async (source: Window | null, data: unknown = { universe: DRAWN }) =
 };
 /** The frame loads, and the page in it says it was drawn. */
 const draw = async (frame: HTMLIFrameElement) => {
-  await say(frame.contentWindow);
   fireEvent.load(frame);
+  await say(frame.contentWindow);
 };
 let navigation: string;
 let activationStart: number;
@@ -111,6 +111,21 @@ it.each([
   await say(source(frame), data);
   settle();
   expect(sent).not.toHaveBeenCalled();
+});
+
+it('asks the page that has loaded, and forgets what was said in that window before it', async () => {
+  const { frame } = mount();
+  const asked = jest.fn();
+  frame.contentWindow!.postMessage = asked;
+  // Said by a page that was replaced before it finished loading
+  await say(frame.contentWindow);
+  fireEvent.load(frame);
+  settle();
+  expect(sent).not.toHaveBeenCalled();
+  expect(asked).toHaveBeenCalledWith({ universe: DRAWN + '?' }, '*');
+  await say(frame.contentWindow);
+  settle();
+  expect(sent).toHaveBeenCalledTimes(1);
 });
 
 it.each(['no load', 'hidden', 'offscreen', 'transparent', 'closed', 'error', 'second load', 'hidden during paint', 'pagehide', 'reload', 'prerender', 'activated preload'])('rejects %s', async (scenario) => {

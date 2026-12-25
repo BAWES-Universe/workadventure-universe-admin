@@ -1042,7 +1042,8 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
     const count = await prisma.$transaction(async (tx) => {
-      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope }, data });
+      // The published version too: the record names what this change takes away or brings back
+      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion }, data });
       // Narrower access takes the listing off in the same step (Discover, D13)
       if (written === 1) {
         await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
@@ -1089,10 +1090,15 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
     const destination = destinationOf(artifact);
     const receipt = async (tx: Prisma.TransactionClient) => {
       await keepShown(tx, artifact);
+      // The same publication asked for again keeps its first receipt. After a withdrawal or another version it is a new one
+      const earlier = who.userId === null ? [] : await tx.dailyPublication.findMany({
+        where: { userId: who.userId, artifactId: artifact.id, destination: { in: ['link', 'discover'] }, action: { in: ['publish', 'unpublish', 'share'] } },
+        select: { action: true, version: true, destination: true },
+      });
+      const since = earlier.filter((one) => !(one.action === 'publish' && one.version === row.number && one.destination === destination)).length;
       await recordOwnerAction(tx, who.userId, {
         artifactId: artifact.id, version: row.number, action: 'publish', destination, previouslyPublished, succeededAt: now,
-        // The same publication asked for again keeps its first receipt
-        requestId: `publish:${artifact.id}:${row.number}:${destination}`, timeZone: zoneOf(input.timeZone),
+        requestId: `publish:${artifact.id}:${row.number}:${destination}${since ? `:${since}` : ''}`, timeZone: zoneOf(input.timeZone),
       });
     };
     // An older link that showed every change handed out direct file addresses for every version. Publishing ends that, so those
@@ -1474,9 +1480,11 @@ export async function restoreVersion(id: string, number: number, viewer: Viewer,
           media: media.files as unknown as Prisma.InputJsonValue,
         },
       });
-      // After the version is written: the record names the work it holds
-      if (isOpenByLink(artifact)) {
-        await recordOwnerAction(tx, who.userId, { artifactId: artifact.id, version: next, action: 'restore', destination: destinationOf(artifact), previouslyPublished: true, succeededAt: now });
+      // After the version is written: the record names the work it holds. How it is shared is read with the row held, so
+      // sharing changed a moment ago is what is recorded
+      const current = (await tx.artifact.findUnique({ where: { id: artifact.id } })) ?? artifact;
+      if (isOpenByLink(current)) {
+        await recordOwnerAction(tx, who.userId, { artifactId: artifact.id, version: next, action: 'restore', destination: destinationOf(current), previouslyPublished: true, succeededAt: now });
       }
       return made;
     }),

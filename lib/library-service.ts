@@ -521,7 +521,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
         });
         // In the same step (lib/daily-publishing): a Library addition is a publish
         await recordPublish(tx, {
-          userId: who.id, requestId: `library:${itemId}:1`, artifactId: source.id, version: row.number, trigger: 'person', action: 'publish',
+          userId: who.id, requestId: `library:${itemId}:1`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
           destination: 'library', teamId: input.universeId, teamCopyId: itemId, teamCopyVersion: 1,
           previouslyPublished, succeededAt: now, timeZone: zoneOf(input.timeZone),
         });
@@ -613,7 +613,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
         },
       });
       await recordPublish(tx, {
-        userId: who.id, requestId: `library:${item.id}:${next}`, artifactId: source.id, version: row.number, trigger: 'person', action: 'publish',
+        userId: who.id, requestId: `library:${item.id}:${next}`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
         destination: 'library', teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next,
         previouslyPublished, succeededAt: now, timeZone: zoneOf(input.timeZone),
       });

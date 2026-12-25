@@ -1,4 +1,5 @@
 import type { Prisma } from '@prisma/client';
+import { mayBeSame } from '@/lib/daily-publishing/reconcile';
 
 // A Library action names the team copy and the exact revision of it that the action committed (library_item_versions.number):
 // the same source version can have more than one revision, and the calendar must open the one that was recorded.
@@ -11,6 +12,8 @@ export type PublishEvent = Target & {
   requestId: string;
   artifactId: string;
   version: number;
+  /** The identity the action stored with what it wrote (a team revision), so the two agree even if the page goes meanwhile. */
+  workId?: string;
   trigger: 'person' | 'brick_request';
   action: 'publish' | 'restore' | 'relist' | 'share' | 'unpublish';
   // The existing version's publishedAt BEFORE the successful write, including pre-ledger history.
@@ -45,8 +48,8 @@ export async function workOf(db: Db, artifactId: string, version: number): Promi
  * The team revisions that hold this work. One written while the upgrade was rolling out carries no identity, so it is still
  * found by the page and version it was copied from.
  */
-const holding = (work: string, artifactId: string, version: number): Prisma.LibraryItemVersionWhereInput[] => [
-  { workId: work },
+const holding = (works: string[], artifactId: string, version: number): Prisma.LibraryItemVersionWhereInput[] => [
+  { workId: { in: works } },
   { workId: null, sourceVersion: version, item: { sourceArtifactId: artifactId } },
 ];
 
@@ -55,12 +58,12 @@ const holding = (work: string, artifactId: string, version: number): Prisma.Libr
  * a team Library. Read BEFORE the write that publishes.
  */
 export async function wasShown(db: Db, userId: string, artifactId: string, version: number): Promise<boolean> {
-  const work = await workOf(db, artifactId, version);
-  const rows = await db.artifactVersion.findMany({ where: { OR: [{ id: work }, { workId: work }] }, select: { publishedAt: true, shownBefore: true } });
+  const works = await mayBeSame(db, userId, await workOf(db, artifactId, version));
+  const rows = await db.artifactVersion.findMany({ where: { OR: [{ id: { in: works } }, { workId: { in: works } }] }, select: { publishedAt: true, shownBefore: true } });
   if (rows.some((row) => Boolean(row.publishedAt) || row.shownBefore === true)) return true;
   // The record and the Library revisions both outlive a deleted page
-  return Boolean(await db.dailyPublication.findFirst({ where: { userId, workId: work, action: 'publish' }, select: { userId: true } })) ||
-    Boolean(await db.libraryItemVersion.findFirst({ where: { addedById: userId, OR: holding(work, artifactId, version) }, select: { id: true } }));
+  return Boolean(await db.dailyPublication.findFirst({ where: { userId, workId: { in: works }, action: 'publish' }, select: { userId: true } })) ||
+    Boolean(await db.libraryItemVersion.findFirst({ where: { addedById: userId, OR: holding(works, artifactId, version) }, select: { id: true } }));
 }
 
 /** The zone a Game sends with an action: one it cannot mean is dropped, never a reason to refuse the action. */
@@ -106,9 +109,10 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   const teamId = event.teamId ?? null;
   const creditable = action === 'publish';
   // A restored or copied version of work that was already recorded is that work again
-  const workId = await workOf(tx, artifactId, version);
+  const workId = event.workId ?? (await workOf(tx, artifactId, version));
+  const works = creditable ? await mayBeSame(tx, userId, workId) : [];
   const history = creditable ? await tx.dailyPublication.findMany({
-    where: { userId, workId, action: 'publish' },
+    where: { userId, workId: { in: works }, action: 'publish' },
     select: { teamId: true },
   }) : [];
   const personal = creditable && !event.previouslyPublished && !history.length;
@@ -116,7 +120,7 @@ export async function recordPublish(tx: Prisma.TransactionClient, event: Publish
   if (team && teamId !== null) {
     // Given to this team before the record existed. The revision being recorded is already written, so it is left out
     team = !(await tx.libraryItemVersion.findFirst({
-      where: { addedById: userId, item: { universeId: teamId }, OR: holding(workId, artifactId, version), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
+      where: { addedById: userId, item: { universeId: teamId }, OR: holding(works, artifactId, version), NOT: { itemId: event.teamCopyId, number: event.teamCopyVersion } },
       select: { id: true },
     }));
   }

@@ -137,11 +137,12 @@ CREATE TABLE "brick_check_choices_backup_yyyymmdd" AS
 UPDATE "brick_check_records" SET "settlement" = 'open', "remind_at" = NULL, "last_action_id" = NULL, "undo_id" = NULL
   WHERE "settlement" <> 'open' OR "remind_at" IS NOT NULL OR "last_action_id" IS NOT NULL;
 UPDATE "brick_item_runs" SET "state" = 'dropped', "finished_at" = now() WHERE "item_reminder" AND "state" = 'claimed' AND "delivered_event_id" IS NULL;
+UPDATE "brick_item_runs" SET "state" = 'done', "finished_at" = now() WHERE "item_reminder" AND "state" = 'claimed' AND "delivered_event_id" IS NOT NULL;
 COMMIT;
 ```
 <!-- check-choices-backup:end -->
 
-**After rolling forward again,** with the new Orbit serving and before the bot server starts, put the choices back. A row is left alone when its thing has changed since (another `version`), when someone has chosen again, when it is gone, or when the person was already told of it at or after the picked time. A restored reminder that is past its time is sent at the next run; the dropped reminder runs are not revived. Drop the copy once you have checked the count.
+**After rolling forward again,** with the new Orbit serving and before the bot server starts, put the choices back. A row is left alone when its thing has changed since (another `version`), when someone has chosen again, when it is gone, or when the person was already told of it at or after the picked time. A restored reminder that is past its time is sent at the next run; the dropped reminder runs are not revived. A reminder run that had sent its message but not reported was closed above as done, so the older Orbit cannot take it for a check, and what it already told is not put back. Drop the copy once you have checked the count.
 
 <!-- check-choices-restore:start -->
 ```sql
@@ -150,7 +151,8 @@ UPDATE "brick_check_records" r
   FROM "brick_check_choices_backup_yyyymmdd" b
  WHERE r."id" = b."id" AND r."version" = b."version"
    AND r."settlement" = 'open' AND r."remind_at" IS NULL AND r."last_action_id" IS NULL
-   AND NOT (b."settlement" = 'remind' AND COALESCE(r."told_at" >= b."remind_at", false));
+   AND NOT (b."settlement" = 'remind' AND COALESCE(r."told_at" >= b."remind_at", false))
+   AND NOT (b."settlement" = 'remind' AND EXISTS (SELECT 1 FROM "brick_item_runs" x WHERE x."item_id" = r."item_id" AND x."item_reminder" AND x."delivered_event_id" IS NOT NULL AND x."due_at" >= b."remind_at"));
 ```
 <!-- check-choices-restore:end -->
 

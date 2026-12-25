@@ -10,6 +10,8 @@ import { prisma } from '@/lib/db';
 
 interface Files {
   get(key: string): Promise<string>;
+  /** What tells one file's bytes from another's without reading them; a copy keeps it. */
+  etag(key: string): Promise<string>;
 }
 
 interface Candidate {
@@ -19,17 +21,24 @@ interface Candidate {
   sizeBytes: number;
   media: unknown;
   sourceId: string;
+  sourceWorkId: string | null;
   sourceArtifactId: string;
   sourceFileKey: string;
   sourceSizeBytes: number;
   sourceMedia: unknown;
 }
 
+type Carried = { name?: string; contentType?: string; sizeBytes?: number; key?: string };
+const listed = (media: unknown): Carried[] => (Array.isArray(media) ? (media as Carried[]) : []);
+
 /** The files a version carries, as what they are rather than where they are kept: a copy keeps them at new addresses. */
 const carried = (media: unknown): unknown[] =>
-  (Array.isArray(media) ? (media as { name?: string; contentType?: string; sizeBytes?: number }[]) : [])
+  listed(media)
     .map(({ name, contentType, sizeBytes }) => [name, contentType, sizeBytes])
     .sort();
+
+/** Whether two versions could be the same from what their rows say, before any file is looked at. */
+const alike = (row: Candidate) => row.sizeBytes === row.sourceSizeBytes && isDeepStrictEqual(carried(row.media), carried(row.sourceMedia));
 
 /** How many versions are compared at a time: their files are read together, and let go of before the next. */
 const AT_A_TIME = 8;
@@ -53,34 +62,77 @@ async function follow(userId: string): Promise<void> {
 }
 
 /**
- * A summary that reads "Restored version 2" or "Copy of version 2" is free text, so it only says where to look: the version is
- * that work again when its file and what it carries are the same. Otherwise it is work of its own, and is marked so. Answers
- * with the versions that could not be told apart yet, which stay blank and are looked at again the next time.
+ * The blank versions of one person that read as a restore or a copy of an earlier one of theirs. "Restored version 2" or "Copy
+ * of version 2" is free text, so it only says where to look.
  */
-async function settleRestoresAndCopies(userId: string, files: Files): Promise<Candidate[]> {
-  const candidates = await prisma.$queryRaw<Candidate[]>`
+function candidatesOf(db: Prisma.TransactionClient, userId: string): Promise<Candidate[]> {
+  return db.$queryRaw<Candidate[]>`
     SELECT v.id, v.artifact_id AS "artifactId", v.file_key AS "fileKey", v.size_bytes AS "sizeBytes", v.media, s.id AS "sourceId",
-           s.artifact_id AS "sourceArtifactId", s.file_key AS "sourceFileKey", s.size_bytes AS "sourceSizeBytes", s.media AS "sourceMedia"
+           s.work_id AS "sourceWorkId", s.artifact_id AS "sourceArtifactId", s.file_key AS "sourceFileKey", s.size_bytes AS "sourceSizeBytes",
+           s.media AS "sourceMedia"
     FROM artifacts a
     JOIN artifact_versions v ON v.artifact_id = a.id AND v.work_id IS NULL
     JOIN artifact_versions s ON s.artifact_id = a.id AND s.number < v.number
       AND s.number = substring(v.summary from '^Restored version ([1-9][0-9]{0,8})$')::int
     WHERE a.owner_id = ${userId}
     UNION ALL
-    SELECT v.id, v.artifact_id, v.file_key, v.size_bytes, v.media, s.id, s.artifact_id, s.file_key, s.size_bytes, s.media
+    SELECT v.id, v.artifact_id, v.file_key, v.size_bytes, v.media, s.id, s.work_id, s.artifact_id, s.file_key, s.size_bytes, s.media
     FROM artifacts a
     JOIN artifacts o ON o.id = a.copied_from_id AND o.owner_id = a.owner_id
     JOIN artifact_versions v ON v.artifact_id = a.id AND v.number = 1 AND v.work_id IS NULL
     JOIN artifact_versions s ON s.artifact_id = o.id
       AND s.number = substring(v.summary from '^Copy of version ([1-9][0-9]{0,8})$')::int
     WHERE a.owner_id = ${userId}`;
+}
+
+/**
+ * Every identity a piece of work may be kept under. Normally only its own. While a restore or a copy could not be compared (a
+ * file could not be read), it is counted together with what it reads as a repeat of, both ways, so neither counts as new again.
+ */
+export async function mayBeSame(db: Prisma.TransactionClient, userId: string, work: string): Promise<string[]> {
+  const links = (await candidatesOf(db, userId)).filter(alike).map((row) => [row.id, row.sourceWorkId ?? row.sourceId]);
+  const works = new Set([work]);
+  for (let size = 0; size < works.size; ) {
+    size = works.size;
+    for (const [later, earlier] of links) if (works.has(later) || works.has(earlier)) works.add(later).add(earlier);
+  }
+  return [...works];
+}
+
+/** Whether the files two versions carry under each name hold the same bytes; null when that cannot be told now. */
+async function sameCarried(row: Candidate, files: Files): Promise<boolean | null> {
+  const from = new Map(listed(row.sourceMedia).map((file) => [file.name, file.key]));
+  const moved = listed(row.media).filter((file) => from.get(file.name) !== file.key);
+  for (let start = 0; start < moved.length; start += AT_A_TIME) {
+    const compared = await Promise.all(
+      moved.slice(start, start + AT_A_TIME).map(async (file) => {
+        try {
+          const [own, source] = await Promise.all([files.etag(file.key!), files.etag(from.get(file.name)!)]);
+          return own === source;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    if (compared.includes(false)) return false;
+    if (compared.includes(null)) return null;
+  }
+  return true;
+}
+
+/**
+ * A summary that reads "Restored version 2" or "Copy of version 2" is free text, so it only says where to look: the version is
+ * that work again when its file and what it carries are the same. Otherwise it is work of its own, and is marked so. Answers
+ * with the versions that could not be told apart yet, which stay blank and are looked at again the next time.
+ */
+async function settleRestoresAndCopies(userId: string, files: Files): Promise<Candidate[]> {
+  const candidates = await candidatesOf(prisma, userId);
   if (!candidates.length) return [];
   // Oldest first, so what a restore was restored from is settled before it
   const order = await prisma.artifactVersion.findMany({ where: { id: { in: candidates.map((row) => row.id) } }, select: { id: true }, orderBy: [{ createdAt: 'asc' }, { number: 'asc' }] });
   const byId = new Map(candidates.map((row) => [row.id, row]));
   const rows = order.map(({ id }) => byId.get(id)!);
   const unsettled = new Map<string, Candidate>();
-  const alike = (row: Candidate) => row.sizeBytes === row.sourceSizeBytes && isDeepStrictEqual(carried(row.media), carried(row.sourceMedia));
   for (let start = 0; start < rows.length; start += AT_A_TIME) {
     const batch = rows.slice(start, start + AT_A_TIME);
     const read = new Map<string, Promise<string | null>>();
@@ -101,6 +153,14 @@ async function settleRestoresAndCopies(userId: string, files: Files): Promise<Ca
           continue;
         }
         same = own === from;
+      }
+      if (same) {
+        const media = await sameCarried(row, files);
+        if (media === null) {
+          unsettled.set(row.id, row);
+          continue;
+        }
+        same = media;
       }
       const source = same ? await prisma.artifactVersion.findUnique({ where: { id: row.sourceId }, select: { workId: true } }) : null;
       await prisma.artifactVersion.updateMany({ where: { id: row.id, workId: null }, data: { workId: same ? (source?.workId ?? row.sourceId) : row.id } });
@@ -127,8 +187,9 @@ async function keepSeen(userId: string): Promise<void> {
 }
 
 /**
- * Never throws: nothing a person asked for is refused because this bookkeeping could not be done. `leaving` names a page that
- * is about to be deleted: what could not be compared with it now never can be.
+ * A publish, restore or copy is never refused because this bookkeeping could not be done. `leaving` names a page that is about
+ * to be deleted: what could not be compared with it now never can be. A file that cannot be read is marked as below, but if the
+ * database step itself fails this throws, so the page stays and the delete can be asked for again.
  */
 export async function reconcileWork(userId: string, files: Files, leaving?: string): Promise<void> {
   try {
@@ -178,5 +239,6 @@ export async function reconcileWork(userId: string, files: Files, leaving?: stri
     }
   } catch (error) {
     console.error('[DailyPublishing] Could not look at earlier versions:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error instanceof Error ? error.name : 'unknown');
+    if (leaving !== undefined) throw error;
   }
 }

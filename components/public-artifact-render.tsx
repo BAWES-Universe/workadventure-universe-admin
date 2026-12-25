@@ -83,9 +83,15 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
         });
       });
     }
+    function ask() {
+      if (!markdown) frame?.contentWindow?.postMessage({ universe: `${DRAWN}?` }, '*');
+    }
     function loadedOnce() {
       if (loaded) return cancel();
       loaded = true;
+      // What an earlier document in this window said is not about this one: the one that has loaded is asked
+      drawn = false;
+      ask();
       check();
     }
     function hostLoaded() {
@@ -99,7 +105,7 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
       check();
     }
     window.addEventListener('message', heard);
-    if (!markdown) frame.contentWindow?.postMessage({ universe: `${DRAWN}?` }, '*');
+    ask();
     const measured = markdown ? new MutationObserver(check) : undefined;
     measured?.observe(frame, { attributes: true, attributeFilter: ['style'] });
     frame.addEventListener('load', loadedOnce);

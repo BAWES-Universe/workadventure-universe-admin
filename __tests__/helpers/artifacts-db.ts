@@ -77,6 +77,11 @@ export const fakeFiles: ArtifactFiles = {
     if (body === undefined) throw new Error(`no file ${key}`);
     return typeof body === 'string' ? body : Buffer.from(body).toString('utf8');
   },
+  async etag(key) {
+    const body = db.files.get(key);
+    if (body === undefined) throw new Error(`no file ${key}`);
+    return typeof body === 'string' ? body : Buffer.from(body).toString('base64');
+  },
   async read(key, range) {
     const body = db.files.get(key);
     if (body === undefined) throw new Error(`no file ${key}`);
