@@ -194,6 +194,14 @@ describe('what the bot server reports', () => {
       expect(rows[0].downSince).toBeNull();
     });
 
+    it('answers with the health as it was read when the last read fails, so a counted refusal is not sent and counted again', async () => {
+      jest.spyOn(global, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+      const table = (prisma as unknown as { voiceProvider: { findUnique: (args: unknown) => Promise<unknown> } }).voiceProvider;
+      jest.spyOn(table, 'findUnique').mockRejectedValue(new Error('db went away'));
+      await expect(reportVoiceKeyCall('k1', 'speech', { ok: false, status: 403 }, at(1))).resolves.toMatchObject({ status: 'working' });
+      expect(rows[0].refusedSpeech).toBe(1);
+    });
+
     it('leaves a key Working that went Down and came back while its company was asked', async () => {
       jest.spyOn(global, 'fetch').mockImplementationOnce(async () => {
         await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 401 }, at(2));

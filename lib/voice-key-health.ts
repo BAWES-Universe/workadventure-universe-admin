@@ -140,7 +140,7 @@ export async function reportVoiceKeyCall(
   /** Whether this report may have the company asked about the key (a check spends a call on it). The refusal counts either way. */
   mayCheck: () => Promise<boolean> = async () => true,
 ): Promise<VoiceKeyHealth | null> {
-  const key = await prisma.voiceProvider.findFirst({ where: personal(id), select: { id: true, downSince: true, downPart: true, adapter: true, apiKeyEncrypted: true, endpoint: true, region: true } });
+  const key = await prisma.voiceProvider.findFirst({ where: personal(id), select: { id: true, downSince: true, downReason: true, downPart: true, adapter: true, apiKeyEncrypted: true, endpoint: true, region: true } });
   if (!key) return null;
   if (outcome.ok) {
     if (part === 'speech' && outcome.botId) await countVoiceReply(id, outcome.botId, now);
@@ -187,8 +187,16 @@ export async function reportVoiceKeyCall(
       if (after && !after.downSince && failed >= FAILED_REPLIES_TO_DOWN) await markDown(id, 'errors', part, now);
     }
   }
-  const row = await prisma.voiceProvider.findUnique({ where: { id }, select: { downSince: true, downReason: true } });
-  return row ? healthOf(row) : null;
+  try {
+    const row = await prisma.voiceProvider.findUnique({ where: { id }, select: { downSince: true, downReason: true } });
+    return row ? healthOf(row) : null;
+  } catch (error) {
+    // A refused call is already counted: an error answer would invite the report to be sent again and counted twice, so the
+    // health as it was read is answered instead
+    if (outcome.ok || (outcome.status !== 402 && outcome.status !== 403)) throw error;
+    console.error('[VoiceKeys] Could not read the key after a refused call:', error instanceof Error ? error.message : 'unknown');
+    return healthOf(key);
+  }
 }
 
 /** Whether a Down key may be tried now: its wait is over, or its owner asked for a try. */
