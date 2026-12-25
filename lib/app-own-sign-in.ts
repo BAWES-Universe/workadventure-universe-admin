@@ -49,6 +49,8 @@ export interface SaveOwnSignIn {
   serverUrl?: string;
   clientId?: string;
   clientSecret?: string;
+  /** Where the super admin was shown that sign-ins finish: nothing is saved when the address now says another host. */
+  tokenHost?: string;
   /** The super admin was told the address is not secure and chose to use it. */
   acceptInsecure?: boolean;
 }
@@ -108,6 +110,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     found = null;
   }
   if (!found) return refused(`We couldn’t find a sign-in at this address. Check it in ${app.name}’s help pages.`);
+  if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return refused(`The sign-in at this address changed since it was checked. Check it again.`);
   if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
 
   let client: { clientId: string; clientSecret: string | null } | null = clientId ? { clientId, clientSecret: clientSecret || null } : null;
@@ -124,6 +127,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     ...(client.clientSecret ? { clientSecret: client.clientSecret } : {}),
     authorizeUrl: found.authorizeUrl,
     tokenUrl: found.tokenUrl,
+    ...(found.issuer ? { issuer: found.issuer } : {}),
     scopes: scopes.join(' '),
     scopesSupported: found.scopesSupported,
     ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),

@@ -8,6 +8,7 @@ import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
 import { tellCodesEnded } from '@/lib/app-codes-ended';
+import { sameSite } from '@/lib/mcp/sites';
 
 export const runtime = 'nodejs';
 
@@ -27,6 +28,8 @@ interface OAuthConfig {
   reconnectRequired?: { at: string; reason: string } | null;
   /** Where the app takes a sign-in back (RFC 7009), kept so Disconnect can use it (game #2001). */
   revocationUrl?: string;
+  /** Who the sign-in said it is when it was looked up (RFC 8414). */
+  issuer?: string | null;
 }
 
 /**
@@ -190,6 +193,15 @@ export async function GET(request: NextRequest) {
         return popupRedirect(openerBase, { oauth: 'error', message: 'missing_oauth_config' });
       }
       return new NextResponse('OAuth configuration missing required fields (clientId, tokenUrl)', { status: 400 });
+    }
+
+    // RFC 9207: a return that names its issuer must name the one kept for this sign-in, or the site the code is sent to
+    const from = searchParams.get('iss');
+    const bare = (address: string) => address.replace(/\/+$/, '');
+    if (from && oauthConfig.issuer && bare(from) !== bare(oauthConfig.issuer) && !sameSite(from, oauthConfig.tokenUrl)) {
+      console.error('[OAuthCallback] The return came from another sign-in than the one set up');
+      if (redirectUrl) return popupRedirect(openerBase, { oauth: 'error', message: 'sign_in_mismatch' });
+      return new NextResponse('This sign-in did not match its setup, so it was not completed.', { status: 400 });
     }
 
     // Validate tokenUrl is a proper, absolute URL
@@ -449,7 +461,7 @@ async function exchangeCodeForTokens(
       const errorText = await response.text().catch(() => '');
       console.error(`[OAuthCallback] Token exchange HTTP ${response.status}: ${errorText}`);
       // The App no longer accepts the client itself: for codes a super admin typed in, they are told (once)
-      if (/"error"\s*:\s*"invalid_client"/.test(errorText)) await tellCodesEnded(clientId);
+      if (/"error"\s*:\s*"invalid_client"/.test(errorText)) await tellCodesEnded({ clientId, clientSecret, tokenUrl: tokenEndpoint });
       return null;
     }
 

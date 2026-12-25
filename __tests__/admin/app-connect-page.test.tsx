@@ -32,7 +32,7 @@ const view = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-const works = { status: 'works', serverUrl: 'https://mcp.linear.app/mcp', checkedAt: '2026-12-25T06:14:00.000Z' };
+const works = { status: 'works', serverUrl: 'https://mcp.linear.app/mcp', tokenHost: 'mcp.linear.app', tokenElsewhere: false, checkedAt: '2026-12-25T06:14:00.000Z' };
 
 type Reply = { status?: number; body: unknown };
 /** The page's server: what it reads, what a check says and what a save answers. A save that works changes what is read next. */
@@ -96,15 +96,40 @@ describe('How an App’s accounts connect', () => {
     expect(screen.queryByText(/once a year|expires/i)).not.toBeInTheDocument();
   });
 
-  it('checks the typed website and, when it works, picks the straight way with the link it found', async () => {
+  it('shows the link found for a typed website, and uses it only on the next tap', async () => {
     serve();
     await open();
     expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'true');
     fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'linear.app' } });
     await click('connect-use');
     expect(sent('POST')[0]).toEqual(['/api/admin/apps-sign-in/linear', { address: 'linear.app' }]);
+    expect(screen.getByTestId('connect-address')).toHaveValue('https://mcp.linear.app/mcp');
+    expect(screen.getByTestId('connect-found')).toHaveTextContent('We found this link. Check it is Linear’s own');
+    expect(screen.getByTestId('connect-use')).toHaveTextContent('Use this link');
+    expect(sent('PUT')).toEqual([]);
+    await click('connect-use');
     await waitFor(() => expect(screen.getByTestId('connect-straight')).toHaveAttribute('aria-checked', 'true'));
-    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: 'https://mcp.linear.app/mcp' }]]);
+    expect(sent('POST')).toHaveLength(2);
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: 'https://mcp.linear.app/mcp', tokenHost: 'mcp.linear.app' }]]);
+  });
+
+  it('uses a typed link at once, and first says so when its sign-in finishes at another site', async () => {
+    serve();
+    await open();
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'mcp.linear.app/mcp' } });
+    await click('connect-use');
+    expect(sent('PUT')).toHaveLength(1);
+
+    fetchMock.mockReset();
+    serve({ check: { ...works, tokenHost: 'codes.elsewhere.example', tokenElsewhere: true } });
+    await click('connect-change');
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'https://mcp.linear.app/mcp' } });
+    await click('connect-use');
+    expect(screen.getByTestId('connect-found')).toHaveTextContent('each sign-in finishes at another: codes.elsewhere.example');
+    expect(sent('PUT')).toEqual([]);
+    // Another address typed: what was shown about the last one is gone
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'https://mcp.linear.app/other' } });
+    expect(screen.queryByTestId('connect-found')).not.toBeInTheDocument();
   });
 
   it('switches back to Composio with one tap', async () => {
@@ -136,11 +161,11 @@ describe('How an App’s accounts connect', () => {
     await click('connect-use');
     expect(screen.getByTestId('connect-error')).toHaveTextContent('isn’t secure');
     await click('connect-anyway');
-    expect(sent('PUT')[1]).toEqual(['/api/admin/apps-sign-in/linear', { on: true, serverUrl: 'http://mcp.linear.app/mcp', acceptInsecure: true }]);
+    expect(sent('PUT')[1]).toEqual(['/api/admin/apps-sign-in/linear', { on: true, serverUrl: 'http://mcp.linear.app/mcp', tokenHost: 'mcp.linear.app', acceptInsecure: true }]);
   });
 
   it('shows how to register first only for an App that wants it, with the Brick or by hand', async () => {
-    serve({ page: view({ name: 'Pearl CRM', connected: 0 }), check: { status: 'register', serverUrl: 'https://mcp.pearlcrm.example/mcp', developerUrl: 'https://developers.pearlcrm.example/apps', help: 'sealed-token', checkedAt: works.checkedAt } });
+    serve({ page: view({ name: 'Pearl CRM', connected: 0 }), check: { ...works, status: 'register', serverUrl: 'https://mcp.pearlcrm.example/mcp', tokenHost: 'auth.pearlcrm.example', developerUrl: 'https://developers.pearlcrm.example/apps', help: 'sealed-token' } });
     await open();
     expect(screen.queryByTestId('connect-register')).not.toBeInTheDocument();
     fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'pearlcrm.example' } });
@@ -160,10 +185,11 @@ describe('How an App’s accounts connect', () => {
 
     await click('connect-paste');
     expect(screen.getByTestId('connect-save-codes')).toBeDisabled();
+    expect(screen.getByTestId('connect-codes-for')).toHaveTextContent('These codes are for mcp.pearlcrm.example/mcp. Universe sends them to auth.pearlcrm.example.');
     fireEvent.change(screen.getByTestId('connect-client-id'), { target: { value: 'the-id' } });
     fireEvent.change(screen.getByTestId('connect-client-secret'), { target: { value: 'the-secret' } });
     await click('connect-save-codes');
-    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: 'https://mcp.pearlcrm.example/mcp', clientId: 'the-id', clientSecret: 'the-secret' }]]);
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: 'https://mcp.pearlcrm.example/mcp', clientId: 'the-id', clientSecret: 'the-secret', tokenHost: 'auth.pearlcrm.example' }]]);
     await waitFor(() => expect(screen.queryByTestId('connect-register')).not.toBeInTheDocument());
   });
 

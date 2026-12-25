@@ -4,6 +4,8 @@
  * super admin sets up (lib/app-own-sign-in.ts). The caller says how requests are made, so each keeps its own outbound checks.
  */
 
+import { sameSite } from '@/lib/mcp/sites';
+
 export type DiscoveryFetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) => Promise<Response>;
 
 export interface OAuthMetadata {
@@ -35,6 +37,8 @@ export interface FoundSignIn {
   revocationUrl: string | null;
   /** The app's page for developers, when its metadata names one (RFC 8414 `service_documentation`). Only https. */
   documentationUrl: string | null;
+  /** Who the sign-in says it is (RFC 8414 `issuer`), checked against where it was said. The return is checked against it (RFC 9207). */
+  issuer: string | null;
   source: 'mcp_401' | 'well_known';
 }
 
@@ -189,20 +193,23 @@ function parseWwwAuthenticate(header: string): string | null {
   return null;
 }
 
+/** Metadata read from a page of its own, and the address of that page. */
+type PublishedMetadata = OAuthMetadata & { issuer?: unknown; publishedAt?: string };
+
 /**
  * Fetch OAuth authorization server metadata from a URL.
  * Returns the metadata if it contains authorization_endpoint or token_endpoint.
  * If the response is RFC 9728 protected resource metadata (has authorization_servers
  * but no OAuth endpoints), follows the chain to each server's well-known endpoint.
  */
-async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: DiscoveryFetch): Promise<OAuthMetadata | null> {
+async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: DiscoveryFetch): Promise<PublishedMetadata | null> {
   try {
     const response = await fetcher(url, { signal });
     if (response.ok) {
       const metadata = await response.json() as Record<string, unknown>;
       // Direct hit: has OAuth authorization server endpoints
       if (metadata.authorization_endpoint || metadata.token_endpoint) {
-        return metadata as unknown as OAuthMetadata;
+        return { ...(metadata as unknown as OAuthMetadata), publishedAt: url };
       }
       // RFC 9728 protected resource metadata: follow authorization_servers chain
       if (metadata.authorization_servers && Array.isArray(metadata.authorization_servers)) {
@@ -214,7 +221,7 @@ async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: Dis
             if (asResponse.ok) {
               const asMetadata = await asResponse.json() as Record<string, unknown>;
               if (asMetadata.authorization_endpoint || asMetadata.token_endpoint) {
-                return asMetadata as unknown as OAuthMetadata;
+                return { ...(asMetadata as unknown as OAuthMetadata), publishedAt: asUrl };
               }
             }
           } catch {
@@ -242,6 +249,21 @@ function getPreferredAuthMethod(supported: string[] | null): string {
   return supported[0];
 }
 
+/** Longer than any page for developers has; past it an address is more message than address. */
+const LONGEST_PAGE = 300;
+
+/** An https page the app named, in the standard written form of an address and of a sensible length. Null for anything else. */
+function webPage(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password) return null;
+    return url.href.length <= LONGEST_PAGE && isExternalUrl(url.href) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The sign-in of the app at this address, or null when it says nothing about one (or names an internal address). */
 export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Promise<FoundSignIn | null> {
   const parsedServerUrl = new URL(serverUrl);
@@ -249,7 +271,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Pr
 
   // Track where metadata was sourced — well-known metadata is self-authenticating
   // and its registration endpoints can be cross-origin from the MCP server
-  let metadata: OAuthMetadata | null = null;
+  let metadata: PublishedMetadata | null = null;
   let metadataSource: 'mcp_401' | 'well_known' | null = null;
 
   // Step 1: Connect to the MCP server with a JSON-RPC initialize request.
@@ -333,14 +355,20 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Pr
     return null;
   }
 
+  // The issuer must be of the site the metadata is published on, or of the token address: the return is checked against it
+  const claimed = typeof metadata.issuer === 'string' && metadata.issuer.startsWith('https://') ? metadata.issuer : null;
+  if (claimed && !sameSite(claimed, metadata.publishedAt ?? serverUrl) && !sameSite(claimed, tokenUrl)) {
+    console.warn('[OAuthDiscover] Rejecting metadata whose issuer does not match its addresses');
+    return null;
+  }
+
   // Where the app takes a sign-in back (RFC 7009), kept with the sign-in so Disconnect can use it. Only a public address.
   const revocation = (metadata as unknown as { revocation_endpoint?: unknown }).revocation_endpoint;
   const revocationUrl = typeof revocation === 'string' && revocation.startsWith('https://') && isExternalUrl(revocation) ? revocation : null;
 
-  const documentation = (metadata as unknown as { service_documentation?: unknown }).service_documentation;
-  const documentationUrl = typeof documentation === 'string' && documentation.startsWith('https://') && isExternalUrl(documentation) ? documentation : null;
+  const documentationUrl = webPage((metadata as unknown as { service_documentation?: unknown }).service_documentation);
 
-  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, revocationUrl, documentationUrl, source: metadataSource! };
+  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, revocationUrl, documentationUrl, issuer: claimed, source: metadataSource! };
 }
 
 /**

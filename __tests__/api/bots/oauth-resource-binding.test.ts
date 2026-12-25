@@ -638,3 +638,42 @@ describe('a fresh sign-in remembers who made it and clears a lost one (game #181
     expect(markToolReconnected).not.toHaveBeenCalled();
   });
 });
+
+/** RFC 9207: the issuer named by a return. */
+describe('OAuth return names who signed the person in', () => {
+  const stateToken = `enc:${JSON.stringify({
+    botId: BOT_ID,
+    serverId: SERVER_ID,
+    redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
+    codeVerifier: 'test-code-verifier',
+    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
+    exp: Math.floor(Date.now() / 1000) + 600,
+  })}`;
+
+  const back = async (iss: string | null, config: Record<string, unknown>) => {
+    findUnique.mockResolvedValue({ id: SERVER_ID, botId: BOT_ID, authType: 'oauth', signInGeneration: 0, authConfig: `enc:${JSON.stringify(config)}`, serverUrl: MCP_SERVER_URL });
+    update.mockResolvedValue({ count: 1 });
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ access_token: 'a', expires_in: 60 }) });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const query = `code=c&state=${encodeURIComponent(stateToken)}${iss ? `&iss=${encodeURIComponent(iss)}` : ''}`;
+    const response = await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?${query}`));
+    return { sent: fetchMock.mock.calls.length, to: response.headers.get('location') ?? '' };
+  };
+
+  const other = { ...providerConfig, tokenUrl: 'https://codes.other.test/token', issuer: 'https://other.test' };
+
+  it('is not completed when it is neither the issuer set up nor the token address’s site', async () => {
+    const result = await back('https://accounts.third.test', other);
+    expect(result.sent).toBe(0);
+    expect(result.to).toContain('sign_in_mismatch');
+  });
+
+  it.each([
+    ['the one set up, with or without a slash at its end', 'https://other.test/', other],
+    ['the site the code is sent to', 'https://id.example.com', { ...providerConfig, issuer: 'https://somewhere.else.test' }],
+    ['nothing', null, other],
+    ['anything, when nothing was kept at set-up', 'https://accounts.third.test', providerConfig],
+  ])('completes a return that names %s', async (_what, iss, config) => {
+    expect((await back(iss, config)).sent).toBe(1);
+  });
+});

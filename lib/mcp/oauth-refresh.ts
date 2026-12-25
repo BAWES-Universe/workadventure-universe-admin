@@ -482,7 +482,7 @@ async function performRefresh(
 
   if (!response.ok) {
     // The App no longer accepts the client itself: for codes a super admin typed in, they are told (once)
-    if (errorCode === 'invalid_client') await tellCodesEnded(config.clientId);
+    if (errorCode === 'invalid_client') await tellCodesEnded(config);
     // Terminal means the refresh token itself is dead, and only a parsed error code can
     // say that: `invalid_grant` is the specified code for invalid/expired/revoked, and
     // `invalid_token` says the same. Everything else stays retryable, because a terminal

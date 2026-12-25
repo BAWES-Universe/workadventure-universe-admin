@@ -13,6 +13,8 @@ import { connectWords as words } from '@/lib/app-demand-words';
 import type { ConnectCheck, ConnectPageView } from '@/lib/app-connect-page';
 
 type View = ConnectPageView & { brick: { name: string; playUrl: string } | null };
+/** A link that was checked and is shown before it is used: found on a website, or with a sign-in that finishes at another site. */
+type Found = Extract<ConnectCheck, { status: 'works' }> & { looked: boolean };
 /** Registering at the App: the address the codes are for, where its page for developers is, and whether the codes it had stopped working. */
 type Register = { serverUrl: string; developerUrl: string | null; help: string; ended?: boolean };
 
@@ -37,6 +39,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
   const [checking, setChecking] = useState(false);
   const [typed, setTyped] = useState('');
   const [editing, setEditing] = useState(false);
+  const [found, setFound] = useState<Found | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** An address that is not secure, waiting for "Use it anyway" */
@@ -111,6 +114,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
       }
       if (!response.ok) throw new Error('save');
       setRegister(null);
+      setFound(null);
       setEditing(false);
       await load();
       return true;
@@ -122,15 +126,29 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
     }
   };
 
-  /** The address typed: checked, then used (picked because it works), or the way to register first is shown */
+  /**
+   * The address typed: checked, then used (picked because it works), or the way to register first is shown. A link the person did not
+   * type, or one whose sign-in finishes at another site, is shown first and used by the next tap.
+   */
   const submitTyped = async () => {
     const address = typed.trim();
     if (!address || checking || saving) return;
     setError(null);
+    if (found && found.serverUrl === address) {
+      await save({ on: true, serverUrl: found.serverUrl, tokenHost: found.tokenHost });
+      return;
+    }
     const result = await runCheck(address);
     if (!result) return setError(words.failed);
     if (result.status === 'register') return setRegister({ serverUrl: result.serverUrl, developerUrl: result.developerUrl, help: result.help });
-    if (result.status === 'works') await save({ on: true, serverUrl: result.serverUrl });
+    if (result.status !== 'works') return;
+    const looked = shown(result.serverUrl) !== shown(address);
+    if (looked || result.tokenElsewhere) {
+      setTyped(result.serverUrl);
+      setFound({ ...result, looked });
+      return;
+    }
+    await save({ on: true, serverUrl: result.serverUrl, tokenHost: result.tokenHost });
   };
 
   if (failed || !view) {
@@ -152,6 +170,8 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
       : null;
   const badge = view.on ? (checking ? null : works ? 'works' : 'broken') : view.readyMadeOn ? 'works' : 'broken';
   const newApp = !!register && !register.ended && view.connected === 0;
+  // Where the sign-in of the link being registered finishes, from the check of that same link
+  const registerHost = register && check && check.status !== 'none' && check.serverUrl === register.serverUrl ? check.tokenHost : null;
 
   const pickStraight = () => {
     if (saving || straightPicked) return;
@@ -182,9 +202,10 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
         <RegisterFirst
           view={view}
           register={register}
+          tokenHost={registerHost}
           saving={saving}
           error={error}
-          onSave={(clientId, clientSecret) => void save({ on: true, serverUrl: register.serverUrl, clientId, clientSecret: clientSecret || undefined })}
+          onSave={(clientId, clientSecret) => void save({ on: true, serverUrl: register.serverUrl, clientId, clientSecret: clientSecret || undefined, tokenHost: registerHost ?? undefined })}
           onKeep={() => {
             setError(null);
             // With codes that stopped working, going back to Composio is a choice to save, not only a screen to leave
@@ -215,10 +236,19 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
                     }}
                   >
                     <Label htmlFor="connect-address">{words.linkLabel(app)}</Label>
-                    <Input ref={addressBox} id="connect-address" data-testid="connect-address" dir="ltr" autoComplete="off" className="h-11" value={typed} onChange={(event) => setTyped(event.target.value)} />
+                    <Input ref={addressBox} id="connect-address" data-testid="connect-address" dir="ltr" autoComplete="off" className="h-11" value={typed} onChange={(event) => {
+                      setTyped(event.target.value);
+                      setFound(null);
+                    }} />
+                    {found && (
+                      <div role="status" className="grid gap-1 text-sm" data-testid="connect-found">
+                        {found.looked && <p>{words.found(app)}</p>}
+                        {found.tokenElsewhere && <p className="text-amber-400 [overflow-wrap:anywhere]">{words.elsewhere(found.tokenHost)}</p>}
+                      </div>
+                    )}
                     <div>
                       <Button type="submit" className="h-11" disabled={!typed.trim() || checking || saving} data-testid="connect-use">
-                        {checking ? words.checking : words.useLink}
+                        {checking ? words.checking : found ? words.useFound : words.useLink}
                       </Button>
                     </div>
                   </form>
@@ -335,9 +365,10 @@ function Fact({ icon, children }: { icon?: React.ReactNode; children: React.Reac
 }
 
 /** An App that wants Universe registered first: with the admin's Brick, or by hand. The admin signs in there and presses Create. */
-function RegisterFirst({ view, register, saving, error, onSave, onKeep }: {
+function RegisterFirst({ view, register, tokenHost, saving, error, onSave, onKeep }: {
   view: View;
   register: Register;
+  tokenHost: string | null;
   saving: boolean;
   error: string | null;
   onSave: (clientId: string, clientSecret: string) => void;
@@ -404,6 +435,9 @@ function RegisterFirst({ view, register, saving, error, onSave, onKeep }: {
             if (clientId.trim()) onSave(clientId.trim(), clientSecret.trim());
           }}
         >
+          <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]" data-testid="connect-codes-for">
+            {words.codesFor(shown(register.serverUrl))} {tokenHost && words.codesGoTo(tokenHost)}
+          </p>
           <div className="grid gap-1.5">
             <Label htmlFor="connect-client-id">{words.clientId}</Label>
             <Input id="connect-client-id" data-testid="connect-client-id" autoComplete="off" className="h-11" dir="ltr" value={clientId} onChange={(event) => setClientId(event.target.value)} />

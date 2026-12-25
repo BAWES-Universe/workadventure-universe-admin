@@ -8,6 +8,7 @@ import { sealRegisterHelp, universeToRegister } from '@/lib/app-register-help';
 import { findSignIn, type DiscoveryFetch } from '@/lib/mcp/oauth-discovery';
 import { findMcpLink } from '@/lib/mcp/find-link';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
+import { sameSite } from '@/lib/mcp/sites';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
 import { resolveApp } from '@/lib/provider-apps/resolve';
 import { logoPath } from '@/lib/provider-apps/directory';
@@ -72,11 +73,21 @@ export async function readConnectPage(key: string, now: Date = new Date()): Prom
   };
 }
 
+/** Where the sign-in of a checked link goes: shown before the link is used or a secret is sent. */
+interface SignInAt {
+  serverUrl: string;
+  /** The host that gets each sign-in's code, and the client secret. */
+  tokenHost: string;
+  /** That host is of another site than the sign-in page. */
+  tokenElsewhere: boolean;
+  checkedAt: string;
+}
+
 export type ConnectCheck =
   /** The address has a sign-in and takes Universe by itself (or a client is already kept for it). */
-  | { status: 'works'; serverUrl: string; checkedAt: string }
+  | (SignInAt & { status: 'works' })
   /** It has a sign-in, and wants Universe registered at the App first. */
-  | { status: 'register'; serverUrl: string; developerUrl: string | null; help: string; checkedAt: string }
+  | (SignInAt & { status: 'register'; developerUrl: string | null; help: string })
   | { status: 'none'; reason: 'no_link' | 'no_sign_in' | 'takes_key' | 'not_public' };
 
 /** Every request is made to the address that was checked, and no redirect is followed. */
@@ -109,8 +120,8 @@ export async function checkConnectAddress(key: string, typed: string, now: Date 
   const found = await findSignIn(serverUrl, fetcher).catch(() => null);
   if (!found) return { status: 'none', reason: 'no_sign_in' };
 
-  const checkedAt = now.toISOString();
+  const at = { serverUrl, tokenHost: new URL(found.tokenUrl).host, tokenElsewhere: !sameSite(found.authorizeUrl, found.tokenUrl), checkedAt: now.toISOString() };
   const kept = await prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, serverUrl, authConfig: { not: null } } });
-  if (kept || found.registrationEndpoint) return { status: 'works', serverUrl, checkedAt };
-  return { status: 'register', serverUrl, developerUrl: found.documentationUrl, help: sealRegisterHelp(key, found.documentationUrl, now.getTime()), checkedAt };
+  if (kept || found.registrationEndpoint) return { status: 'works', ...at };
+  return { status: 'register', ...at, developerUrl: found.documentationUrl, help: sealRegisterHelp(key, found.documentationUrl, now.getTime()) };
 }

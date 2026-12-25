@@ -161,11 +161,12 @@ run('an App with its own sign-in, in a real database', () => {
       const response = await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address } }), params({ key: KEY }));
       return response.json();
     };
-    expect(await check(ADDRESS)).toEqual({ status: 'works', serverUrl: ADDRESS, checkedAt: expect.any(String) });
+    const goes = { tokenHost: `auth.${tag}.example`, tokenElsewhere: false };
+    expect(await check(ADDRESS)).toEqual({ status: 'works', serverUrl: ADDRESS, ...goes, checkedAt: expect.any(String) });
     expect(mockApp.mock.calls.map(([url]) => url).filter((url: string) => url.endsWith('/register'))).toEqual([]);
     appAnswers({ register: false });
     const register = await check(ADDRESS);
-    expect(register).toEqual({ status: 'register', serverUrl: ADDRESS, developerUrl: null, help: expect.stringMatching(/^[A-Za-z0-9_-]+$/), checkedAt: expect.any(String) });
+    expect(register).toEqual({ status: 'register', serverUrl: ADDRESS, ...goes, developerUrl: null, help: expect.stringMatching(/^[A-Za-z0-9_-]+$/), checkedAt: expect.any(String) });
     // The words for their Brick are Orbit's own, for a super admin with a token Orbit made
     const ask = async (token: string) => {
       const response = await registerHelp(request('/api/me/apps/register-help', { method: 'POST', body: { token } }));
@@ -224,6 +225,14 @@ run('an App with its own sign-in, in a real database', () => {
     expect((await page()).ownSignIn).toEqual({ host: `mcp.${tag}.example`, secure: false });
   });
 
+  it('saves nothing when the token host is not the one that was shown', async () => {
+    appAnswers({ register: false });
+    const refused = await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'very-secret', tokenHost: 'auth.shown-before.example' });
+    expect(refused.status).toBe(422);
+    expect(await entry()).toBeNull();
+    expect((await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'very-secret', tokenHost: `auth.${tag}.example` })).status).toBe(200);
+  });
+
   it('asks to register first when the app registers nobody, and takes the Client ID brought back', async () => {
     appAnswers({ register: false });
     const refused = await turnOn();
@@ -243,12 +252,16 @@ run('an App with its own sign-in, in a real database', () => {
       asBoss();
       return (await readSignIn(request(`/api/admin/apps-sign-in/${KEY}`), params({ key: KEY }))).json();
     };
-    await tellCodesEnded('some-other-client');
+    const mine = { clientId: `mine-${tag}`, clientSecret: 'very-secret', tokenUrl: `https://auth.${tag}.example/token` };
+    // Another ID, secret or token address is not this App
+    for (const other of [{ ...mine, clientId: 'some-other-client' }, { ...mine, clientSecret: 'a-guess' }, { ...mine, tokenUrl: 'https://elsewhere.test/token' }]) {
+      await tellCodesEnded(other);
+    }
     expect(await told()).toEqual([]);
     expect((await read()).codesEnded).toBeNull();
 
-    await tellCodesEnded(`mine-${tag}`);
-    await tellCodesEnded(`mine-${tag}`);
+    await tellCodesEnded(mine);
+    await tellCodesEnded(mine);
     expect(await told()).toEqual([expect.objectContaining({ title: `Attio ${tag} stopped accepting Universe’s codes`, href: `/admin/ai-providers/apps/${KEY}` })]);
     expect((await read()).codesEnded).toEqual({ developerUrl: null, help: expect.any(String) });
 
@@ -260,7 +273,7 @@ run('an App with its own sign-in, in a real database', () => {
 
   it('says nothing about codes Orbit registered itself', async () => {
     await turnOn();
-    await tellCodesEnded('registered-client');
+    await tellCodesEnded({ clientId: 'registered-client', tokenUrl: `https://auth.${tag}.example/token` });
     expect(await prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } })).toBe(0);
   });
 

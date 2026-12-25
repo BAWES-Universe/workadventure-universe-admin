@@ -16,6 +16,7 @@ const bodySchema = z
     serverUrl: z.string().trim().max(2000).optional(),
     clientId: z.string().trim().max(1000).optional(),
     clientSecret: z.string().trim().max(4000).optional(),
+    tokenHost: z.string().trim().max(300).optional(),
     acceptInsecure: z.boolean().optional(),
   })
   .strict();

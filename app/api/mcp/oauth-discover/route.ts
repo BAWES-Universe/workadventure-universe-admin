@@ -5,6 +5,7 @@ import { corsHeaders } from '@/lib/cors';
 import { nameFromAddress } from '@/lib/mcp/app-names';
 import { findSignIn, isExternalUrl, registerClient } from '@/lib/mcp/oauth-discovery';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
+import { sameSite } from '@/lib/mcp/sites';
 
 export const runtime = 'nodejs';
 
@@ -109,7 +110,7 @@ export async function GET(request: NextRequest) {
     if (!found) {
       return NextResponse.json({ discovered: false }, { headers: corsHeaders(request) });
     }
-    const { authorizeUrl, tokenUrl, scopesSupported, revocationUrl } = found;
+    const { authorizeUrl, tokenUrl, scopesSupported, revocationUrl, issuer } = found;
 
     // Resolve callback URL from ADMIN_API_URL only.
     // The frontend no longer sends a callbackUrl param — the admin API's own
@@ -140,6 +141,10 @@ export async function GET(request: NextRequest) {
       revocationUrl,
       authorizeUrl,
       tokenUrl,
+      issuer,
+      // The sign-in page and the address that gets the code are of different sites: the person is told where it goes before they sign in
+      tokenHost: new URL(tokenUrl).host,
+      tokenElsewhere: !sameSite(authorizeUrl, tokenUrl),
       scopesSupported,
       clientId: client?.clientId ?? null,
       clientSecret: client?.clientSecret ?? null,
