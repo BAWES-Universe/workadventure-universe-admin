@@ -9,6 +9,17 @@ export async function GET(request: NextRequest) {
   return NextResponse.json(await readAppLimits(), { headers: { 'Cache-Control': 'no-store' } });
 }
 
+export async function POST(request: NextRequest) {
+  const user = await getSessionUser(request);
+  if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+  try {
+    const { patch } = await request.json();
+    return NextResponse.json(await readAppLimits(patch));
+  } catch {
+    return NextResponse.json({ error: 'Check the proposed settings.' }, { status: 400 });
+  }
+}
+
 export async function PATCH(request: NextRequest) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
