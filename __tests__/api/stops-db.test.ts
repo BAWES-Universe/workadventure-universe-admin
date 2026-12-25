@@ -83,11 +83,13 @@ run('what stopped, and what an admin’s Brick tells them', () => {
 
   it('a person’s Brick is told once when it stops, with the fix and Try again, and once when it is working again', async () => {
     await pauseInstant('provider_empty');
+    await noteStopped('instant', 'person-a', later(1));
     await announceStops();
     await announceStops();
     let rows = await tellings();
     expect(rows).toHaveLength(1);
     expect(rows[0].text).toContain('out of credit');
+    expect(rows[0].text).toContain(' 1 person noticed.');
     expect(rows[0].card).toMatchObject({ buttons: [{ href: 'https://dashboard.composio.dev' }, { label: 'Try again now', href: '#status' }] });
 
     // Lifted, but nothing has run yet: not called working, so an empty balance that stops it again says nothing new

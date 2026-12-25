@@ -43,7 +43,9 @@ export function stopWords(stop: Stop): { text: string; buttons: TellButton[] } {
   // Short in chat, so the two buttons sit side by side as pictured
   if (stop.link?.href.startsWith('https://')) buttons.push({ label: 'Open account page', href: stop.link.href });
   buttons.push({ label: stop.action === 'try-again' ? 'Try again now' : stop.action === 'start-again' ? 'Start again' : 'See what stopped', href: '#status' });
-  return { text: `${stop.title}. ${stop.cause}${fix} ${next}`, buttons };
+  // As pictured: who has met it so far. The computer route's cause already counts them.
+  const noticed = stop.key === 'computer-route' || stop.people < 1 ? '' : ` ${stop.people === 1 ? '1 person' : `${stop.people} people`} noticed.`;
+  return { text: `${stop.title}. ${stop.cause}${noticed}${fix} ${next}`, buttons };
 }
 
 const tellingKey = (key: StopKey, told: { since: string; why: string }): string => `stop:${key}:${told.why}:${told.since}`;
