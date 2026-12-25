@@ -57,6 +57,13 @@ describe('a parameter name written in % codes', () => {
   });
 });
 
+describe('a parameter after an encoded #', () => {
+  it('is filtered like one after a plain #', () => {
+    const clean = withoutCredentialText('next=%2Fx%23access_token%3DHASHSECRET%26page%3D2 next=%2Fx%23%74oken%3DHASHSECRET');
+    expect(clean).toBe('next=%2Fx%23access_token%3D[Filtered]%26page%3D2 next=%2Fx%23%74oken%3D[Filtered]');
+  });
+});
+
 describe('the browser', () => {
   it('keeps no console line', () => {
     expect(withoutConsoleBreadcrumbs({ category: 'console', message: 'hello Mona' })).toBeNull();
