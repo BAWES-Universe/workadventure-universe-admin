@@ -301,7 +301,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // The refusal could not be kept on the key: nothing final is answered, the game asks again (CodeRabbit on #1025, I8)
     if (!started.ok && started.reason === 'not_kept') return NextResponse.json({ error: 'Could not keep the answer, ask again', retry: true }, { status: 503 });
     // The start named a file and was answered by a job that was already there (a "try again" already carried on): that job does not have the file, and the answer says so, so Brick never says it does
-    const without = started.ok && fileRef !== null && !(await jobHasFile(id, started.job.id, fileRef));
+    // A look that fails says "not taken": the start worked and is still answered, and a file is never said to be there unseen (giving it again to a job that has it changes nothing)
+    const without = started.ok && fileRef !== null && !(await jobHasFile(id, started.job.id, fileRef).catch(() => false));
     return NextResponse.json({ ...startAnswerBody(started), ...(without ? { fileNotTaken: true } : {}) });
   } catch (error) {
     // A registered start that failed before it was handed to the start lets its attempt go (only when this request made it): it is asked again under the same key and reopened

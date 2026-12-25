@@ -411,6 +411,8 @@ run('a chat file on the computer for one job, in a real database', () => {
       const { sara, jobId } = await going('under-way');
       await tell(sara, jobId, [{ ref: (await fileOf(sara, { name: 'song.mp3' })).number }]);
       await prisma.computerJobInput.updateMany({ where: { jobId }, data: { state: 'copying', copyingAt: new Date() } });
+      // the file is not on the computer yet
+      fake.execAnswer = async (command) => (command.includes('wc -c') && !command.includes('--max-filesize') ? { exitCode: 1 } : {});
       expect(await bringJobFiles(jobId, {})).toEqual({ ok: true, ready: [], pending: [], copying: ['song.mp3'], copyingAdded: ['song.mp3'] });
     });
 
@@ -696,6 +698,8 @@ run('a chat file on the computer for one job, in a real database', () => {
       const gate = new Promise<void>((resolve) => (release = resolve));
       fake.execAnswer = async (command) => {
         if (command.includes('--max-filesize')) await gate;
+        // while the copy runs, the file is not yet under its own name
+        else if (command.includes('wc -c')) return { exitCode: 1 };
         return {};
       };
       fake.commands.length = 0;
@@ -718,6 +722,18 @@ run('a chat file on the computer for one job, in a real database', () => {
       // the computer says it is not there
       fake.execAnswer = async (command) => (command.includes('wc -c') && !command.includes('--max-filesize') ? { exitCode: 1 } : {});
       expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, copying: [], pending: [{ name: 'review-pack.zip' }] });
+    });
+
+    it('a copy whose answer was lost and that landed since is given at the next look, without waiting for its claim to grow old', async () => {
+      const { jobId, row } = await brought('landed-soon');
+      await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'copying', copyingAt: new Date(), claimId: 'lost' } });
+      let there = 1;
+      fake.execAnswer = async (command) => (command.includes('wc -c') && !command.includes('--max-filesize') ? { exitCode: there } : {});
+      // not there yet, and claimed a moment ago: it is left to its own request
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [], copying: ['review-pack.zip'] });
+      there = 0;
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'review-pack.zip' }] });
+      expect(await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ state: 'copied', claimId: null });
     });
 
     it('a copy claimed long ago whose file did land is kept as copied, so it is checked and taken off like any other; with no answer it is asked about again', async () => {

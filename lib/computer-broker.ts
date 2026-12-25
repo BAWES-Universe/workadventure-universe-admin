@@ -668,7 +668,8 @@ async function* keeping(
       // went away at one would end this before the id was stored
       if (start && !responseId && event.type !== 'created' && event.type !== 'completed' && event.type !== 'failed') continue;
       // Kept for good, whatever becomes of the turn: the agent was given this job (`firstTurnSentAt` is cleared once the turn's id is kept)
-      if (event.type === 'created' || event.type === 'completed' || event.type === 'failed') await prisma.computerJob.updateMany({ where: { id: job.jobId, turnSeenAt: null }, data: { turnSeenAt: new Date() } });
+      // A write that fails never holds the event back (a "completed" lost here would leave the job waiting for a reconnect): the next event writes it again
+      if (event.type === 'created' || event.type === 'completed' || event.type === 'failed') await prisma.computerJob.updateMany({ where: { id: job.jobId, turnSeenAt: null }, data: { turnSeenAt: new Date() } }).catch(() => console.warn('[Computer] Could not note that a job had a turn'));
       if (event.type === 'created') {
         if (start) clearTimeout(start.timer);
         responseId = event.id;
@@ -843,12 +844,13 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const answer = await live.provider.exec(live.job.ref, arrivedCommand(jobId, name, bytes), { timeoutMs: 30_000 }).catch(() => null);
     return answer?.exitCode === 0 ? true : answer?.exitCode === 1 ? false : null;
   };
-  // A copy whose request died or whose answer was lost (claimed long ago: its command has had its time). The computer is asked: a file that landed is kept on the list, checked and taken off like any
-  // copy; one that did not is asked for again. No answer: asked about again next time
-  const stale = await prisma.computerJobInput.findMany({ where: { jobId, state: 'copying', copyingAt: { lt: new Date(now.getTime() - COPY_STALE_MS) } }, select: { id: true, name: true, copyName: true, bytes: true, claimId: true } });
-  for (const row of stale) {
+  // A copy under way, or one whose request died or whose answer was lost: the computer is asked whether the file is there (the copy gives it its name only once it is whole and the right size). A file that
+  // landed is kept on the list at once, checked and taken off like any copy. One that did not is asked for again only when it was claimed long ago (its command has had its time). No answer: asked about again next time
+  const unsettled = await prisma.computerJobInput.findMany({ where: { jobId, state: 'copying' }, select: { id: true, name: true, copyName: true, bytes: true, claimId: true, copyingAt: true } });
+  for (const row of unsettled) {
     const there = await arrived(row.copyName ?? row.name, row.bytes);
-    if (there === null) continue;
+    const lost = !!row.copyingAt && row.copyingAt.getTime() < now.getTime() - COPY_STALE_MS;
+    if (there === null || (!there && !lost)) continue;
     await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'copying', claimId: row.claimId }, data: there ? { state: 'copied', copiedAt: new Date(), copyingAt: null, claimId: null } : { state: 'pending', copyingAt: null, claimId: null } });
   }
   const pathOf = (row: { name: string; copyName: string | null }): string => copiedPath(jobId, row.copyName ?? row.name);
