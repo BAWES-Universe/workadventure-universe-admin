@@ -25,7 +25,6 @@ jest.mock('@/lib/woka-wearable', () => ({
   wearableHere: jest.fn().mockResolvedValue({ wearable: true }),
   companionWearableHere: jest.fn().mockResolvedValue({ wearable: true }),
 }));
-jest.mock('@/lib/discord', () => ({ notifyRoomAccess: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('@/lib/avatar-catalog-validator', () => ({
   resolveTextureUrls: jest.fn().mockResolvedValue({ valid: true, textures: [] }),
   resolveCompanionTexture: jest.fn().mockResolvedValue({ valid: true, texture: null }),
