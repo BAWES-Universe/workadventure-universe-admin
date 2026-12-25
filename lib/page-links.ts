@@ -53,27 +53,50 @@ const WORDINGS: readonly string[] = [OPENER];
 function pageStart(html: string): number {
   const first = html.startsWith('\uFEFF') ? 1 : 0;
   let at = first;
-  // Past what may stand before a doctype: space, comments and `<?…>`. One step at a time, so a long file costs one pass
+  // Past what may stand before a doctype: space, comments and the odd `<!…>`, `<?…>` or `</ …>` a browser reads as one.
+  // One step at a time, so a long file costs one pass
   for (;;) {
     while ('\t\n\f\r '.includes(html[at] ?? 'x')) at++;
-    const comment = html.startsWith('<!--', at);
-    if (!comment && !html.startsWith('<?', at)) break;
-    const end = html.indexOf(comment ? '-->' : '>', at + 2);
+    if (html.startsWith('<!--', at)) {
+      // A browser ends a comment at `-->` or `--!>`. `<!-->` is a whole one; `<!--!>` is not
+      const closer = /--!?>/g;
+      closer.lastIndex = at + 2;
+      let end = closer.exec(html);
+      if (end?.index === at + 2 && end[0] === '--!>') {
+        closer.lastIndex = at + 4;
+        end = closer.exec(html);
+      }
+      if (!end) return first;
+      at = end.index + end[0].length;
+      continue;
+    }
+    const odd = /<(?:!(?!doctype)|\?|\/(?![a-z]))/iy;
+    odd.lastIndex = at;
+    if (!odd.test(html)) break;
+    const end = html.indexOf('>', at + 2);
     if (end < 0) return first;
-    at = end + (comment ? 3 : 1);
+    at = end + 1;
   }
   const doctype = /<!doctype[^>]*>/iy;
   doctype.lastIndex = at;
   return doctype.test(html) ? doctype.lastIndex : first;
 }
 
-/** Taken off wherever it stands: an edit made to the stored file as it is may have put something in front of it. */
+/**
+ * The page as it was written. One copy of the script comes off: the one where it was put, or else the first, which an
+ * edit made to the stored file as it is may have pushed down. A page that quotes the script keeps its quote.
+ */
 export function withoutLinkOpener(html: string): string {
-  return WORDINGS.reduce((page, wording) => page.split(wording).join(''), html);
+  const start = pageStart(html);
+  for (const wording of WORDINGS) {
+    const at = html.startsWith(wording, start) ? start : html.indexOf(wording);
+    if (at >= 0) return html.slice(0, at) + html.slice(at + wording.length);
+  }
+  return html;
 }
 
+/** The page as it is served. What it is given is left whole. */
 export function withLinkOpener(html: string): string {
-  const page = withoutLinkOpener(html);
-  const at = pageStart(page);
-  return page.slice(0, at) + OPENER + page.slice(at);
+  const at = pageStart(html);
+  return html.startsWith(OPENER, at) ? html : html.slice(0, at) + OPENER + html.slice(at);
 }
