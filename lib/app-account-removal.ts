@@ -195,8 +195,9 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
       .filter(({ createdAt }) => createdAt !== null && ((since && createdAt < since.getTime()) || mine.some((chat) => near(createdAt, chat.at))))
       .map((account) => account.id);
     // Steps passed on here that no account was made near, and accounts left over that could be theirs (made after, or at an unknown
-    // time): the company may have made one late. Nothing more is removed on a guess
-    const unmatched = mine.filter((chat) => !accounts.some(({ createdAt }) => createdAt !== null && near(createdAt, chat.at)));
+    // time): the company may have made one late. An account a connection or a removal already names is not a step's match.
+    // Nothing more is removed on a guess
+    const unmatched = mine.filter((chat) => !loose.some(({ createdAt }) => createdAt !== null && near(createdAt, chat.at)));
     const uncertain = loose.filter(
       ({ id, createdAt }) => !found.includes(id) && unmatched.some((chat) => createdAt === null || createdAt >= chat.at.getTime() - CLOCK_SKEW),
     );
@@ -205,11 +206,13 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
     // What could not be matched stays written down for whoever looks
     const kept = new Set(uncertain.length > 0 ? unmatched.map((chat) => chat.id) : []);
     await prisma.appChatSignIn.deleteMany({ where: { id: { in: mine.filter((chat) => !kept.has(chat.id)).map((chat) => chat.id) } } });
+    const unsure = uncertain.length > 0 ? `${UNMATCHED}: ${uncertain.map((account) => account.id).join(' ')}` : null;
     if (chats.some((chat) => chat.madeBy !== self)) {
-      await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'other_server' } });
+      // Both can hold at once: the accounts to check are written down with it
+      await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'other_server', ...(unsure ? { lastError: `${ANOTHER_ADDRESS}. ${unsure}`.slice(0, 200) } : {}) } });
       await reportSearch(ownerId, toolkit, now, row.attempts + 1, ANOTHER_ADDRESS, true);
-    } else if (uncertain.length > 0) {
-      const lastError = `${UNMATCHED}: ${uncertain.map((account) => account.id).join(' ')}`.slice(0, 200);
+    } else if (unsure) {
+      const lastError = unsure.slice(0, 200);
       await prisma.appAccountSearch.updateMany({ where: asClaimed, data: { stopped: 'needs_person', lastError } });
       await reportSearch(ownerId, toolkit, now, row.attempts + 1, UNMATCHED, true);
     } else {

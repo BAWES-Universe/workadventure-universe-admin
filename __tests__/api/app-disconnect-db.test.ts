@@ -418,6 +418,25 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     expect(reports('account-search')).toBe(1);
   });
 
+  it('does not let an account a connection names stand for a step, and writes down what it could not match', async () => {
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    await prisma.appChatSignIn.updateMany({ where: { ownerId: sara }, data: { at: later(-30 * MINUTE) } });
+    // A step from a server at another address is waiting too
+    await prisma.appChatSignIn.create({ data: { ownerId: sara, toolkit: APP, madeBy: ELSEWHERE, at: later(-3 * HOUR) } });
+    const connection = await connected(sara, account('button3'));
+    // Their own button account was made a minute after the step; the chat's was made too late to match
+    adapter.listAccounts.mockResolvedValue([
+      { id: account('button3'), createdAt: Date.now() - 29 * MINUTE },
+      { id: account('late3'), createdAt: Date.now() - 20 * MINUTE },
+    ]);
+    expect(await disconnect(sara, connection.id)).toBe(204);
+    expect(adapter.endConnectedAccount.mock.calls).toEqual([[account('button3')]]);
+    expect(await prisma.appAccountSearch.findMany()).toMatchObject([{ ownerId: sara, toolkit: APP, stopped: 'other_server', lastError: expect.stringContaining(account('late3')) }]);
+    expect(await prisma.appChatSignIn.count({ where: { ownerId: sara, madeBy: HERE } })).toBe(1);
+  });
+
   it('keeps what was made under another address on the books, and says so once', async () => {
     const adapter = fake();
     setAdapterForTests(adapter);
