@@ -58,16 +58,12 @@ async function readTold(): Promise<Partial<Record<StopKey, Told>>> {
 
 /**
  * Whether what is no longer stopped has shown it works. A stop that lifted can land again at the next try (an empty balance, an AI
- * at its failure limit), so it is called working once something worked, or after the quiet time in Limits.
+ * at its failure limit), so it is called working once something worked, or after the quiet time in Limits. A finished computer job
+ * does not say which AI it ran on, so computer work waits the quiet time.
  */
 async function working(key: StopKey, told: Told, now: Date, quietMs: number): Promise<boolean> {
   if (told.byHand) return true;
-  if (key === 'computer-route') {
-    if (!told.clearedAt) return false;
-    const clearedAt = new Date(told.clearedAt);
-    if (now.getTime() - clearedAt.getTime() >= quietMs) return true;
-    return (await prisma.computerJob.count({ where: { status: 'done', endedAt: { gte: clearedAt } } })) > 0;
-  }
+  if (key === 'computer-route') return !!told.clearedAt && now.getTime() - Date.parse(told.clearedAt) >= quietMs;
   if (key !== 'instant' && key !== 'code-jobs') return true;
   const state = await prisma.appSetting.findUnique({ where: { key: key === 'instant' ? 'instant-state' : 'code-job-state' } });
   const value = (state?.value ?? {}) as { resumedAt?: unknown };

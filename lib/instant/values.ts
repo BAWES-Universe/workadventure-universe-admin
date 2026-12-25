@@ -414,7 +414,7 @@ export const INSTANT_LIMIT_LABELS: Record<keyof InstantLimits, { label: string; 
   emptyRetryMinutes: { label: 'Wait before trying again when the balance ran out', hint: 'Minutes. A try while the balance is still empty is refused and costs nothing.', unit: 'minutes' },
   longestWaitMinutes: { label: 'Longest wait before trying again', hint: 'Minutes. Each stop in a row doubles the wait, up to this. Instant Apps and code jobs.', unit: 'minutes' },
   forgetStopsMinutes: { label: 'Start the waits over after this long without a stop', hint: 'Minutes. 10,080 is a week. An App held for costing too much is also tried again after this.', unit: 'minutes' },
-  quietMinutes: { label: 'Call it working after this long with nothing to show it', hint: 'Minutes. After a stop lifts, the Brick says it works once something has worked, or after this long.', unit: 'minutes' },
+  quietMinutes: { label: 'Call it working after this long with nothing to show it', hint: 'Minutes. After a stop lifts, the Brick says it works once something has worked, or after this long. Computer work: after this long with no new stop.', unit: 'minutes' },
 };
 
 export const INSTANT_LIMIT_RANGES: Record<keyof InstantLimits, { min: number; max: number }> = {
@@ -490,6 +490,7 @@ export type InstantReason =
   | 'not_offered' // no such tool in the table
   | 'unbounded' // these arguments cannot be held to a price
   | 'too_costly' // the top price is above the most one run may cost
+  | 'price_held' // a run of the tool cost more than our price, and it is held until the price covers it
   | 'exposure_full' // our own limit with the provider is reached
   | 'credit_used_up' // the person's Instant Apps credit does not cover it
   | 'credit_not_given' // the person was not given Instant Apps credit this period (the month's budget ran out) and has none
@@ -519,6 +520,7 @@ export const REASON_WORDS: Record<InstantReason, string> = {
   not_offered: 'That is not something I can run for you.',
   unbounded: 'I cannot say what that would cost, so I did not run it.',
   too_costly: 'That would cost more than one run may.',
+  price_held: 'This is not available right now.',
   exposure_full: 'This is not available right now.',
   credit_used_up: 'Your Instant Apps credit does not cover it.',
   credit_not_given: 'Research on Universe’s account isn’t available right now. Your own free account on Apps has no Universe limit.',

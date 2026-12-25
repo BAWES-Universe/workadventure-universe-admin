@@ -161,7 +161,7 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
   // A tool that cost more than we charge for it is held until our price covers it
   if ((await heldInstantTools(now))[input.tool]) {
     await noteStopped('instant-price', input.personId);
-    return refuse('too_costly');
+    return refuse('price_held');
   }
 
   // A rule the owner said in chat that says no is final, and nothing is held or sent
@@ -587,7 +587,7 @@ async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: nu
   // An old cost over the top price says nothing about today's prices, so it never stops Instant now
   if (!isLetGoForAge(run.detail) && owed > asNumber(run.topMicros)) {
     await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
-    await holdInstantTool(tx, run.toolSlug, owed, now);
+    await holdInstantTool(tx, run, owed, now);
   }
 }
 
@@ -789,7 +789,7 @@ export async function applyLateEvidence(run: Row, line: InstantLog, tx: Prisma.T
   // Not for a run that was let go for its age: an old cost says nothing about today's prices
   if (owed !== null && owed > asNumber(run.topMicros) && !isLetGoForAge(detail)) {
     await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
-    await holdInstantTool(tx, run.toolSlug, owed, now);
+    await holdInstantTool(tx, run, owed, now);
   }
 }
 

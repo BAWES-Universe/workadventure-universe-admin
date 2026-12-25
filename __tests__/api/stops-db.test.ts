@@ -24,7 +24,7 @@ import { setAdapterForTests } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { tellPerson, tellingState, tellingsToSay } from '@/lib/brick-tell';
 import { heldInstantTools, holdInstantTool } from '@/lib/instant/held';
-import { instantListedPrices } from '@/lib/instant/values';
+import { INSTANT_PRICE_VERSION, instantCallFeeMicros, instantListedPrices } from '@/lib/instant/values';
 import { createBrick } from '@/lib/brick-create';
 import { getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
 import { readStops } from '@/lib/stops';
@@ -232,7 +232,7 @@ run('what stopped, and what an admin’s Brick tells them', () => {
   });
 
   it('a tool that cost more than its price stays held after Instant is back, is said, and is tried again after a week', async () => {
-    const hold = (charged: number) => prisma.$transaction((tx) => holdInstantTool(tx, 'TAVILY_SEARCH', charged));
+    const hold = (charged: number) => prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'TAVILY_SEARCH', topMicros: 8_600, priceVersion: INSTANT_PRICE_VERSION }, charged));
     await hold(900_000_000);
     expect(Object.keys(await heldInstantTools())).toEqual(['TAVILY_SEARCH']);
     const [stop] = await readStops();
@@ -242,6 +242,24 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
     // A charge our price covers holds nothing
     await hold(1);
+    expect(await heldInstantTools()).toEqual({});
+  });
+
+  it('a held page reader is compared page for page, and a forgotten or old-table charge is not brought back', async () => {
+    const hold = (pages: number, charged: number, at = new Date(), priceVersion = INSTANT_PRICE_VERSION) =>
+      prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'EXA_GET_CONTENTS_ACTION', topMicros: pages * 1_000 + instantCallFeeMicros(), priceVersion }, charged, at));
+    const tenPages = 10_000 + instantCallFeeMicros();
+    // Ten pages within today's price for ten pages: not held, though far above the price of one
+    await hold(10, tenPages);
+    expect(await heldInstantTools()).toEqual({});
+    await hold(10, tenPages + 1);
+    expect(Object.keys(await heldInstantTools())).toEqual(['EXA_GET_CONTENTS_ACTION']);
+    await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
+    await hold(1, 43_000, later(-30 * 24 * 60));
+    await hold(1, 8_601);
+    expect((await heldInstantTools()).EXA_GET_CONTENTS_ACTION).toMatchObject({ chargedMicros: 8_601, units: 1 });
+    await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
+    await hold(1, 43_000, new Date(), 'an-older-table');
     expect(await heldInstantTools()).toEqual({});
   });
 

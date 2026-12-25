@@ -657,6 +657,9 @@ run('the bounded Instant executor, in a real database', () => {
       expect(await runInstant(ask({ callId: over }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'done', chargedMicros: TOP });
       expect(Number((await runOf(await runIdOf(over))).providerMicros)).toBe(TOP + 1);
       expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
+      // Back on, that tool alone stays held until our price covers what it cost
+      await resumeInstant(sara);
+      expect(await runInstant(ask(), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'price_held' });
     });
   });
 
