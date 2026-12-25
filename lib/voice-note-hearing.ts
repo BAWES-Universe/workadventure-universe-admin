@@ -5,6 +5,7 @@ import { borrowUniverseAi, followUniverseAi, homeOf, providersFor, voiceProfileS
 import { readModels } from '@/lib/voice-providers';
 import { modelDoes } from '@/lib/voice-key-companies';
 import { lendModelId } from '@/lib/voice-keys';
+import { downFor } from '@/lib/voice-key-health';
 
 /**
  * What a bot hears voice notes with (game: every bot hears voice notes). Hearing a note is apart from talking live: a bot's Voice
@@ -94,7 +95,7 @@ export async function universeAiHearing(adapters: Set<string>, prefer?: { row: V
 /** Whether an owner's key named for listening can hear a file now. Health counts here: a Down key is never tried for a note. */
 function ownerKeyCanHear(profile: VoiceProfile, row: VoiceProvider, lent: string[] | null | undefined, adapters: Set<string>): boolean {
   if (!row.enabled || !row.recognition || !row.apiKeyEncrypted || !adapters.has(row.adapter)) return false;
-  if (row.downSince && (!row.downPart || row.downPart === 'recognition')) return false;
+  if (downFor(row, 'recognition')) return false;
   const model = listeningModel(row, profile.recognition.model);
   if (!model) return false;
   return !lent || lent.includes(lendModelId(model));

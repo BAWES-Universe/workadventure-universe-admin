@@ -22,7 +22,11 @@ const is = (value: unknown, test: unknown): boolean => {
 };
 
 export const matches = (row: ProviderRow, where: Where): boolean =>
-  Object.entries(where).every(([field, test]) => (field === 'OR' ? (test as Where[]).some((branch) => matches(row, branch)) : is(row[field], test)));
+  Object.entries(where).every(([field, test]) => {
+    if (field === 'OR') return (test as Where[]).some((branch) => matches(row, branch));
+    if (field === 'AND') return (test as Where[]).every((branch) => matches(row, branch));
+    return is(row[field], test);
+  });
 
 export const applyData = (row: ProviderRow, data: ProviderRow) => {
   for (const [field, value] of Object.entries(data)) {

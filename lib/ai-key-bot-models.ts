@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/db';
 import { cleanModelId } from '@/lib/ai-key-models';
 import { checkKeyForBot, type KeyForBot } from '@/lib/ai-key-pay';
+import { RECHECK_MS } from '@/lib/key-recheck';
 import { canCallTools, lendModels, modelFactsOf, servedModel, wantedModel } from '@/lib/ai-key-model-list';
 
 /** Models only a lend names, with no bot on or picking them: fallbacks, so no more than this many are asked. */
@@ -59,6 +60,9 @@ export async function botModels(key: { providerId: string; ownerId: string | nul
       for (const model of add.others) named.add(model);
     }
   }
-  const spare = [...named].filter((model) => !now.has(model) && !picked.has(model)).slice(0, LEND_NAMES_ASKED);
+  const rest = [...named].filter((model) => !now.has(model) && !picked.has(model)).sort();
+  // More than are asked at once: each check period starts further on, so none of them is left out for good
+  const from = rest.length > LEND_NAMES_ASKED ? (Math.floor(Date.now() / RECHECK_MS) * LEND_NAMES_ASKED) % rest.length : 0;
+  const spare = [...rest.slice(from), ...rest.slice(0, from)].slice(0, LEND_NAMES_ASKED);
   return [...new Set([...now, ...picked, ...spare])];
 }

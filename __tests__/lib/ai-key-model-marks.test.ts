@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { probeChat } from '@/lib/ai-key-models';
-import { askRefusedModelsIfDue, askRefusedModelsNow, askSentModelIfDue, markModels } from '@/lib/ai-key-model-marks';
+import { askRefusedModelsIfDue, askRefusedModelsNow, askSentModelIfDue, markModels, modelNoticePrefix } from '@/lib/ai-key-model-marks';
 import { isRefusedModel, noModelWorks, servedModel } from '@/lib/ai-key-model-list';
 
 /** Health is kept for each model of a key: a refused one is never served or offered on the strength of another. */
@@ -44,7 +44,7 @@ describe('markModels', () => {
     expect(notice).toHaveBeenCalledTimes(1);
     await markModels(key, { answered: ['gpt-a'] });
     expect(stored).toEqual({ kind: 'openai', label: 'mine' });
-    expect(clearNotices).toHaveBeenCalledWith('owner', 'ai-key-down', 'model:key-1:gpt-a:');
+    expect(clearNotices).toHaveBeenCalledWith('owner', 'ai-key-down', modelNoticePrefix('key-1', 'gpt-a'));
   });
 
   it('writes only on the key as it was read, and tells nobody when it was edited since', async () => {
@@ -131,5 +131,13 @@ describe('the model a Brick is served', () => {
 
   it('knows a refused model by the provider’s long name too', () => {
     expect(isRefusedModel({ kind: 'gemini', refusedModels: { 'gemini-flash-latest': 'x' } }, 'models/gemini-flash-latest')).toBe(true);
+  });
+});
+
+describe('modelNoticePrefix', () => {
+  it('never starts another model’s prefix, and fits a notice key for the longest model', () => {
+    expect(modelNoticePrefix('key-1', 'org/model:free').startsWith(modelNoticePrefix('key-1', 'org/model'))).toBe(false);
+    expect(modelNoticePrefix('key-1', 'org/model').startsWith(modelNoticePrefix('key-1'))).toBe(true);
+    expect(`${modelNoticePrefix('a'.repeat(36), 'm'.repeat(255))}${new Date().toISOString()}:again`.length).toBeLessThanOrEqual(200);
   });
 });

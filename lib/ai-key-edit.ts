@@ -100,6 +100,9 @@ function withTools(list: { models: string[]; facts: ModelFactsById }, label: str
   return { ok: true, ...kept };
 }
 
+/** What a key's settings remember about single models (lib/ai-key-model-marks.ts, lib/ai-key-health.ts). */
+const MODEL_MEMORY = ['refusedModels', 'tripped', 'failedOn'] as const;
+
 export async function editSavedKey(ownerId: string, id: string, input: KeyEditInput): Promise<KeyEditResult> {
   const key = await loadOwnKey(ownerId, id);
   if (!key) return { ok: false, status: 404, message: 'Key not found' };
@@ -155,10 +158,10 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   const onList = models.models.includes(model);
   const caps = modelCaps(models.facts, model);
   const settings = { ...(isRecord(key.settings) ? key.settings : {}) };
-  // An edited key starts over: what was refused was refused to the old address or secret
-  delete settings.refusedModels;
-  delete settings.tripped;
-  delete settings.failedOn;
+  // At a new address the key starts over: what was refused was refused at the old one. A change of model alone leaves what is
+  // known of the other models as it is, and takes off only what was kept about the one that has just been asked
+  const newAddress = typedAddress !== null && target.target.endpoint !== key.endpoint;
+  if (newAddress) for (const field of MODEL_MEMORY) delete settings[field];
   if (onList) {
     if (Object.keys(caps).length > 0) settings.caps = caps;
     else delete settings.caps;
@@ -182,6 +185,17 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
     // row is locked first, so a save at the same moment waits for this one and then reads the model it saved.
     if (movesBots) await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${id} AND "owner_id" = ${ownerId} FOR UPDATE`;
     const before = movesBots ? await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { model: true } }) : null;
+    // What the row remembers of single models is read under its lock: a mark made while this change was checked is kept
+    if (!newAddress && movesBots) {
+      const row = await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { settings: true } });
+      const now = isRecord(row?.settings) ? row.settings : {};
+      for (const field of MODEL_MEMORY) {
+        const kept = isRecord(now[field]) ? { ...now[field] } : {};
+        delete kept[model];
+        if (Object.keys(kept).length > 0) settings[field] = kept;
+        else delete settings[field];
+      }
+    }
     const saved = await tx.botsAiProvider.updateMany({
       where: { providerId: id, ownerId, ...(typedModel === null ? { model: key.model } : {}) },
       data: {
@@ -226,9 +240,9 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (count === 0) return { ok: false, status: 409, message: 'This key changed while it was checked. Open Edit again.' };
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
-  // The marks went with the old settings, so the notices about single models go too
+  // Where a mark went, its notice goes too
   try {
-    await clearNotices(ownerId, 'ai-key-down', modelNoticePrefix(id));
+    await clearNotices(ownerId, 'ai-key-down', newAddress ? modelNoticePrefix(id) : modelNoticePrefix(id, model));
   } catch (error) {
     console.error('[AiKeys] Could not clear the model notices:', error instanceof Error ? error.message : 'unknown');
   }

@@ -6,8 +6,8 @@ import { ANSWER_TRIES, firstAnswering } from '@/lib/ai-key-answering';
 import { cleanModelId, probeChat, type ModelFactsById, type ProbeFailure } from '@/lib/ai-key-models';
 import { addNotice } from '@/lib/notices';
 import { moveBotsOffKey } from '@/lib/ai-key-lend';
-import { allowedModels, forgetKeyModels, isRefusedModel, keyModels, lendModels, modelFactsOf, servedModel, type KeyForModels } from '@/lib/ai-key-model-list';
-import { markModels } from '@/lib/ai-key-model-marks';
+import { allowedModels, forgetKeyModels, isRefusedModel, keyModels, lendModels, modelFactsOf, servedModel, wantedModel, type KeyForModels } from '@/lib/ai-key-model-list';
+import { markModels, tellStillMarked } from '@/lib/ai-key-model-marks';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, replaceCheckModelFollowing, type FollowingBrick } from '@/lib/ai-key-refusals';
 
@@ -115,10 +115,11 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       ? lendModels((await prisma.aiKeyLend.findUnique({ where: { providerId_universeId: { providerId: key.providerId, universeId: universe.id } }, select: { models: true } }))?.models)
       : null;
   const lend = await readLend();
-  // The model the reply was asked of: the bot's own, or the one its lend falls back to
-  const own = servedModel(bot, key, lend);
-  // The report names the model the reply went out on. It is not the Brick's own when someone else was served another (a lend
-  // narrows what a visitor gets): that model is the one asked and marked, and the Brick's choice stays
+  // A report that names no model is about the one the bot would be served now: its own, or the one its lend falls back to
+  const own = sent ? wantedModel(bot, key, lend) : servedModel(bot, key, lend);
+  // The report names the model the reply went out on. It is not the Brick's own when it was served another (a lend narrows
+  // what a visitor gets, or the Brick's pick is marked and it replies on a fallback for now): that model is the one asked and
+  // marked, and the Brick's choice stays
   const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
   const clean = (model: string) => (kind ? cleanModelId(model, kind) : model);
   const elses = !!sent && (!own || clean(sent) !== clean(own));
@@ -139,56 +140,86 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
   }
   const list = await keyModels(key, { fresh: true });
   // It stays refused until it answers: nobody else is offered it, or served it, meanwhile. The Brick's own move tells its
-  // owner; with no list there is no move, so the mark does
-  if (modelFactsOf(key, gone).tools !== false || elses) await markModels(key, { refused: [gone] }, { quiet: !elses && list.ok && list.listed });
-  // Another's model is that model's failure whether or not the list says more: nothing is counted against the key
-  if (!list.ok || !list.listed) return elses;
-  // A model the provider still lists but that won't answer is that model's failure only, the key's check model too: the
-  // bot moves off it the same as off a gone one, and the key gets another check model when one answers
-  const listed = list.models.includes(gone);
+  // owner, so the mark is made quietly where a move may follow; where none does after all, the owner is told of the mark
+  const marked = modelFactsOf(key, gone).tools !== false || elses;
+  const quiet = !elses && list.ok && list.listed;
+  if (marked) await markModels(key, { refused: [gone] }, { quiet });
+  let told = false;
+  try {
+    // Another's model is that model's failure whether or not the list says more: nothing is counted against the key
+    if (!list.ok || !list.listed) return elses;
+    // A model the provider still lists but that won't answer is that model's failure only, the key's check model too: the
+    // bot moves off it the same as off a gone one, and the key gets another check model when one answers
+    const listed = list.models.includes(gone);
 
-  const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
-  const label = info?.label ?? 'The provider';
-  const pick = answeringPicker(key, info, list.facts, asked);
-  // Bots with no model of their own reply with the check model, so it too is one that calls tools when the provider says
-  const others = list.models.filter((model) => model !== gone && list.facts[model]?.tools !== false && !isRefusedModel(key.settings, model));
-  if (gone === key.model && others.length > 0) {
-    // Only a model that answered becomes the check model: else the next health check finds one, as it does for a gone one
-    const check = await pick(others);
-    if (check.answered) {
-      const followers = await replaceCheckModel(key, check.model);
-      // The new check model is what a Brick with no model of its own replies with: when this one was that Brick, and nobody changed its choice since the decision began, the replacement is its move, and its owner is told as for any other
-      const mine = !universe && bot.aiModel === null ? followers.find((brick) => brick.id === bot.id && brick.was === bot.aiAssignmentRev) : undefined;
-      // The follower bump and this notice are not one step: the Brick is read again, and only a Brick still on this key with no model of its own and the choice number that bump left (a revocation, a move and an edit all change one of the three) is told
-      if (mine && (await stillFollowing(key.providerId, bot.id, mine.was + 1))) {
-        await tellBrickMoved(key, bot, { label, listed, gone, next: check.model, universe });
-        return true;
+    const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
+    const label = info?.label ?? 'The provider';
+    const pick = answeringPicker(key, info, list.facts, asked);
+    // Bots with no model of their own reply with the check model, so it too is one that calls tools when the provider says
+    const others = list.models.filter((model) => model !== gone && list.facts[model]?.tools !== false && !isRefusedModel(key.settings, model));
+    if (gone === key.model && others.length > 0) {
+      // Only a model that answered becomes the check model: else the next health check finds one, as it does for a gone one
+      const check = await pick(others);
+      if (check.answered) {
+        const followers = await replaceCheckModel(key, check.model);
+        // The new check model is what a Brick with no model of its own replies with: when this one was that Brick, and nobody changed its choice since the decision began, the replacement is its move, and its owner is told as for any other
+        const mine = !universe && bot.aiModel === null ? followers.find((brick) => brick.id === bot.id && brick.was === bot.aiAssignmentRev) : undefined;
+        // The follower bump and this notice are not one step: the Brick is read again, and only a Brick still on this key with no model of its own and the choice number that bump left (a revocation, a move and an edit all change one of the three) is told
+        if (mine && (await stillFollowing(key.providerId, bot.id, mine.was + 1))) {
+          told = true;
+          await tellBrickMoved(key, bot, { label, listed, gone, next: check.model, universe });
+          return true;
+        }
       }
     }
-  }
 
-  if (elses) return true;
+    if (elses) return true;
 
-  // A bot is never moved to a model the provider says calls no tools: its replies there would fail the same way
-  const allowed = allowedModels(list.models, lend).filter((model) => model !== gone && list.facts[model]?.tools !== false && !isRefusedModel(key.settings, model));
-  const found = allowed.length > 0 ? await pick(allowed) : null;
-  // Every other model allowed here was asked and the provider says it has none of them to answer with: as good as none left
-  const noneAnswer = found !== null && !found.answered && found.why === 'gone' && allowed.length <= ANSWER_TRIES;
-  if (!found || noneAnswer) {
-    // The owner changed the lend while the provider was asked: the lend change already moved these bots where it allows,
-    // so nobody is pulled off the key on the old lend's say, and a later report is decided on the new one
-    if (JSON.stringify(await readLend()) !== JSON.stringify(lend)) return true;
-    // A Brick is the only bot where it lives: it alone leaves the key, and its owner, whose key it is, is told
-    if (!universe) {
-      // Only while the Brick still has the model the 404 was about: one its owner picked in the meantime is a newer choice, not ours to undo
-      if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiProviderRef: UNIVERSE_AI_REF, aiModel: null })) {
+    // A bot is never moved to a model the provider says calls no tools: its replies there would fail the same way
+    const allowed = allowedModels(list.models, lend).filter((model) => model !== gone && list.facts[model]?.tools !== false && !isRefusedModel(key.settings, model));
+    const found = allowed.length > 0 ? await pick(allowed) : null;
+    // Every other model allowed here was asked and the provider says it has none of them to answer with: as good as none left
+    const noneAnswer = found !== null && !found.answered && found.why === 'gone' && allowed.length <= ANSWER_TRIES;
+    if (!found || noneAnswer) {
+      // The owner changed the lend while the provider was asked: the lend change already moved these bots where it allows,
+      // so nobody is pulled off the key on the old lend's say, and a later report is decided on the new one
+      if (JSON.stringify(await readLend()) !== JSON.stringify(lend)) return true;
+      // A Brick is the only bot where it lives: it alone leaves the key, and its owner, whose key it is, is told
+      if (!universe) {
+        // Only while the Brick still has the model the 404 was about: one its owner picked in the meantime is a newer choice, not ours to undo
+        if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiProviderRef: UNIVERSE_AI_REF, aiModel: null })) {
+          told = true;
+          try {
+            await addNotice({
+              userId: key.ownerId,
+              kind: 'ai-key-moved',
+              dedupeKey: `models-gone:${key.providerId}:brick:${bot.id}:${new Date().toISOString()}`,
+              title: `${bot.name} moved to Universe AI`,
+              body: `${label} no longer has a model ${bot.name} can reply with on ${key.name}, so ${bot.name} now replies on Universe AI.`,
+              href: '/admin/you/ai-keys',
+            });
+          } catch (error) {
+            console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
+          }
+        }
+        return true;
+      }
+      // Nothing allowed here is offered any more: the bots here can't run on this key, as if it were pulled
+      const moved = await moveBotsOffKey(key.providerId, { universeId: universe.id, actor: { id: '', name: label }, why: 'models-gone' });
+      told = true;
+      // That tells the universe's owner. The key's owner made these bots, so they hear it too when it is someone else's universe.
+      const elsewhere = moved.universes.find((entry) => entry.ownerId !== key.ownerId);
+      if (elsewhere) {
+        const names = elsewhere.botNames;
         try {
           await addNotice({
             userId: key.ownerId,
             kind: 'ai-key-moved',
-            dedupeKey: `models-gone:${key.providerId}:brick:${bot.id}:${new Date().toISOString()}`,
-            title: `${bot.name} moved to Universe AI`,
-            body: `${label} no longer has a model ${bot.name} can reply with on ${key.name}, so ${bot.name} now replies on Universe AI.`,
+            dedupeKey: `models-gone:${key.providerId}:${elsewhere.id}:${names.length === 1 ? elsewhere.botIds[0] : 'many'}:${new Date().toISOString()}`,
+            title: names.length === 1 ? `${names[0]} moved to Universe AI` : `${names.length} Bricks moved to Universe AI`,
+            body: `${label} no longer has any of the models ${key.name} may use in ${elsewhere.name}, so ${
+              names.length === 1 ? `${names[0]} now replies` : `the ${names.length} Bricks there now reply`
+            } on Universe AI.`,
             href: '/admin/you/ai-keys',
           });
         } catch (error) {
@@ -197,39 +228,22 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       }
       return true;
     }
-    // Nothing allowed here is offered any more: the bots here can't run on this key, as if it were pulled
-    const moved = await moveBotsOffKey(key.providerId, { universeId: universe.id, actor: { id: '', name: label }, why: 'models-gone' });
-    // That tells the universe's owner. The key's owner made these bots, so they hear it too when it is someone else's universe.
-    const elsewhere = moved.universes.find((entry) => entry.ownerId !== key.ownerId);
-    if (elsewhere) {
-      const names = elsewhere.botNames;
-      try {
-        await addNotice({
-          userId: key.ownerId,
-          kind: 'ai-key-moved',
-          dedupeKey: `models-gone:${key.providerId}:${elsewhere.id}:${names.length === 1 ? elsewhere.botIds[0] : 'many'}:${new Date().toISOString()}`,
-          title: names.length === 1 ? `${names[0]} moved to Universe AI` : `${names.length} Bricks moved to Universe AI`,
-          body: `${label} no longer has any of the models ${key.name} may use in ${elsewhere.name}, so ${
-            names.length === 1 ? `${names[0]} now replies` : `the ${names.length} Bricks there now reply`
-          } on Universe AI.`,
-          href: '/admin/you/ai-keys',
-        });
-      } catch (error) {
-        console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-      }
+    if (!found.answered) {
+      // The bot is never moved to a model nobody checked. The provider busy or not answering just now: nothing is decided, and
+      // the next report asks again. The key refused or out of credit: it is marked Down for that. Not every allowed model
+      // could be asked: the key's own rules apply.
+      if (found.why === 'rejected' || found.why === 'credit') return found.why;
+      return found.why === 'busy' || found.why === 'unreachable';
+    }
+    const next = found.model;
+    if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiModel: next })) {
+      told = true;
+      await tellBrickMoved(key, bot, { label, listed, gone, next, universe });
     }
     return true;
+  } finally {
+    if (marked && quiet && !told) await tellStillMarked(key, gone);
   }
-  if (!found.answered) {
-    // The bot is never moved to a model nobody checked. The provider busy or not answering just now: nothing is decided, and
-    // the next report asks again. The key refused or out of credit: it is marked Down for that. Not every allowed model
-    // could be asked: the key's own rules apply.
-    if (found.why === 'rejected' || found.why === 'credit') return found.why;
-    return found.why === 'busy' || found.why === 'unreachable';
-  }
-  const next = found.model;
-  if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiModel: next })) await tellBrickMoved(key, bot, { label, listed, gone, next, universe });
-  return true;
 }
 
 /** Whether the Brick is, right now, on this key with no model of its own and on this choice number (the one a replacement of the check model left it on). */
