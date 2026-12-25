@@ -38,7 +38,8 @@ const GIVE_UP_AFTER_MS = 15_000;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 /** Far more than a picture of this size ever is. */
 const MAX_PICTURE_BYTES = 2 * 1024 * 1024;
-const BUCKET_GIVES_UP_AFTER_MS = 10_000;
+/** No call to the bucket or the database is waited for longer. */
+const STORE_GIVES_UP_AFTER_MS = 10_000;
 /** How long a picture whose keeping was never settled stays before the pass that removes old files takes it. */
 const UNSETTLED_FOR_MS = 60 * 60_000;
 /**
@@ -119,11 +120,11 @@ async function readUpTo(response: Response, most: number): Promise<Uint8Array> {
   return new Uint8Array(Buffer.concat(parts));
 }
 
-/** A bucket that does not answer must not hold a place in the line for good. */
+/** A bucket or a database that does not answer must not hold a place in the line for good. */
 function soon<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('The bucket took too long')), BUCKET_GIVES_UP_AFTER_MS);
+    timer = setTimeout(() => reject(new Error('The bucket or the database took too long')), STORE_GIVES_UP_AFTER_MS);
   });
   return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
@@ -187,19 +188,28 @@ async function take(files: ArtifactFiles, service: string, fileKey: string, kind
   }
   const picture = await takePicture(service, pictureDocument(await soon(files.get(fileKey)), kind), images);
   // Listed before it is stored: if anything below fails, or Orbit stops half way, the pass that removes old files takes it
-  await prisma.libraryPendingFile.deleteMany({ where: { key } });
-  await prisma.libraryPendingFile.createMany({ data: [{ key, notBefore: new Date(Date.now() + UNSETTLED_FOR_MS) }], skipDuplicates: true });
+  await soon(prisma.libraryPendingFile.deleteMany({ where: { key } }));
+  await soon(prisma.libraryPendingFile.createMany({ data: [{ key, notBefore: new Date(Date.now() + UNSETTLED_FOR_MS) }], skipDuplicates: true }));
+  /** Whether no version of the page is at this address any more: deleted, or moved ("Just you", unpublished). */
+  const gone = async () => (await soon(prisma.artifactVersion.count({ where: { fileKey } }))) === 0;
+  const written = files.put(key, picture, 'image/webp');
   try {
-    await soon(files.put(key, picture, 'image/webp'));
-    // Deleted, or moved to a new address ("Just you", unpublished), while it was being made: the picture goes too
-    if ((await prisma.artifactVersion.count({ where: { fileKey } })) === 0) {
-      await files.remove([key]);
+    await soon(written);
+    // Its page went while it was being made: the picture goes too
+    if (await gone()) {
+      await soon(files.remove([key]));
       return false;
     }
-    await prisma.libraryPendingFile.deleteMany({ where: { key } });
+    await soon(prisma.libraryPendingFile.deleteMany({ where: { key } }));
   } catch (error) {
+    // A write that was given up on may still land, after the removal below: looked at again when it does
+    written
+      .then(async () => {
+        if (await gone()) await files.remove([key]);
+      })
+      .catch(() => undefined);
     // Its row stays, so whatever did land is removed even if this does not manage it
-    await files.remove([key]).catch(() => undefined);
+    await soon(files.remove([key])).catch(() => undefined);
     throw error;
   }
   return true;
@@ -209,7 +219,7 @@ async function make(files: ArtifactFiles, service: string, fileKey: string, kind
   const key = pictureKeyFor(fileKey);
   if (await stored(files, key)) {
     // It is this version's picture: nothing is to take it away, even if Orbit stopped before saying so
-    await prisma.libraryPendingFile.deleteMany({ where: { key } });
+    await soon(prisma.libraryPendingFile.deleteMany({ where: { key } }));
     return true;
   }
   return inTurn(owner, () => take(files, service, fileKey, kind, media));

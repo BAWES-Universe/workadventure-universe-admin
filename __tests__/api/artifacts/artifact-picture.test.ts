@@ -222,6 +222,56 @@ describe('the picture of a page', () => {
     expect(service).toHaveBeenCalledTimes(1);
   });
 
+  /** A page on its own, as the picture is asked for it: no route in the way, so the clock can be stepped. */
+  const lonePage = (name: string) => {
+    const fileKey = `artifacts/${name}/v1-aaaa.html`;
+    db.files.set(fileKey, '<p>x</p>');
+    db.versions.push({ fileKey } as (typeof db.versions)[number]);
+    return fileKey;
+  };
+
+  it('removes a picture whose write lands after it was given up on, if the page has gone', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const fileKey = lonePage('late');
+    let land: () => Promise<void> = async () => undefined;
+    const put = jest.spyOn(fakeFiles, 'put').mockImplementation(
+      (key, body) =>
+        new Promise<void>((done) => {
+          land = async () => {
+            db.files.set(key, body);
+            done();
+          };
+        }),
+    );
+
+    jest.useFakeTimers();
+    const asked = ensurePicture(fakeFiles, fileKey, 'page', [], 'me');
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(await asked).toBe(false);
+    jest.useRealTimers();
+
+    db.versions.length = 0;
+    await land();
+    await new Promise((done) => setTimeout(done, 10));
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(pictures()).toEqual([]);
+  });
+
+  it('gives its place in the line back when the bucket never answers a removal', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const [first, second] = [lonePage('stuck'), lonePage('next')];
+    jest.spyOn(fakeFiles, 'put').mockRejectedValueOnce(new Error('refused'));
+    jest.spyOn(fakeFiles, 'remove').mockImplementationOnce(() => new Promise<void>(() => undefined));
+
+    jest.useFakeTimers();
+    const stuck = ensurePicture(fakeFiles, first, 'page', [], 'me');
+    const after = ensurePicture(fakeFiles, second, 'page', [], 'me');
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(await stuck).toBe(false);
+    expect(await after).toBe(true);
+    jest.useRealTimers();
+  });
+
   it('does not keep a picture it cannot account for', async () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const listed = jest.spyOn(fakePrisma.libraryPendingFile, 'createMany');
