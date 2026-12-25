@@ -17,6 +17,8 @@ const REQUIRED_RELATIONS = [
   'auditLogs',
 ] as const
 
+type PatchedRelations = Record<(typeof REQUIRED_RELATIONS)[number], unknown[]>
+
 describe('PATCH /api/admin/avatar-sets/:id response shape', () => {
   it('includes all required relations in the mocked response shape', () => {
     // Simulate the response shape the PATCH handler should return
@@ -37,13 +39,13 @@ describe('PATCH /api/admin/avatar-sets/:id response shape', () => {
 
     for (const relation of REQUIRED_RELATIONS) {
       expect(mockPatchedSet).toHaveProperty(relation)
-      expect(Array.isArray((mockPatchedSet as any)[relation])).toBe(true)
+      expect(Array.isArray(mockPatchedSet[relation])).toBe(true)
     }
   })
 
   it('fails if a PATCH response is missing any relation', () => {
     // This represents a broken PATCH response (what we had before the fix)
-    const brokenResponse = {
+    const brokenResponse: { id: string; slug: string; name: string } & Partial<PatchedRelations> = {
       id: 'test-id',
       slug: 'default',
       name: 'Default',
@@ -51,7 +53,7 @@ describe('PATCH /api/admin/avatar-sets/:id response shape', () => {
     }
 
     for (const relation of REQUIRED_RELATIONS) {
-      expect((brokenResponse as any)[relation]).toBeUndefined()
+      expect(brokenResponse[relation]).toBeUndefined()
     }
   })
 })
