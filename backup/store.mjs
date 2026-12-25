@@ -4,8 +4,11 @@
 // Every restic copy is tagged `good` or `held`. Only good ones count towards what is kept. A database copy is good
 // only after it has been restored and counted; any copy of a source that suddenly has far less is held.
 import { createHash } from 'node:crypto';
-import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, relative } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
 import { Safe } from './errors.mjs';
 import { run } from './exec.mjs';
 import { withTempDir } from './lifecycle.mjs';
@@ -125,6 +128,36 @@ export async function sealedRemote(dest, password) {
 
 /** A time as a folder name that sorts in time order. */
 export const folderStamp = (date) => date.toISOString().replace(/[:.]/g, '-');
+export const stampTime = (stamp) => Date.parse(stamp.replace(/T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z/, 'T$1:$2:$3.$4Z'));
+
+/*
+ * Whole copies, one file each, beside the repository: the ones a lock can protect. The repository shares stored pieces
+ * between its copies, so a lock that goes by age would still let old pieces that new copies need be deleted. The job
+ * never removes a whole copy: the destination's own rule does, once the lock is over.
+ */
+export const wholeRemote = (filesDest, host, password) => sealedRemote(`${filesDest}/${host}/locked`, password);
+export const wholeFolder = (kind, name) => `sealed:${kind}/${name}`;
+const wholeName = (takenAt) => `${folderStamp(new Date(takenAt))}.gz`;
+
+async function send(env, kind, name, file) {
+  await run('rclone', ['copyto', file, `${wholeFolder(kind, name)}/${basename(file)}`], { env });
+  await run('rclone', ['cryptcheck', dirname(file), wholeFolder(kind, name), '--one-way', '--include', `/${basename(file)}`], { env });
+  await rm(file);
+}
+
+/** `file` compressed and kept whole. `dir` is a work folder. */
+export async function keepWhole(env, kind, name, takenAt, file, dir) {
+  const packed = join(dir, wholeName(takenAt));
+  await pipeline(createReadStream(file), createGzip(), createWriteStream(packed, { mode: 0o600 }));
+  await send(env, kind, name, packed);
+}
+
+/** A folder as one archive. */
+export async function keepWholeFolder(env, name, takenAt, path, dir) {
+  const packed = join(dir, wholeName(takenAt));
+  await run('tar', ['-czf', packed, '-C', path, '.']);
+  await send(env, 'dir', name, packed);
+}
 const place = (host, name) => `sealed:${host}/${name}`;
 
 /** For a listing that failed only because there is nothing there yet. Any other failure is thrown on. */

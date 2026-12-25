@@ -15,9 +15,8 @@ export function readConfig(env = process.env) {
   }
   sources.sort((a, b) => `${a.kind}:${a.name}`.localeCompare(`${b.kind}:${b.name}`));
 
-  const missing = ['BACKUP_NAME', 'RESTIC_REPOSITORY', 'RESTIC_PASSWORD', 'ORBIT_URL', 'BACKUP_REPORT_TOKEN', 'SENTRY_CRONS_URL'].filter((key) => !env[key]);
+  const missing = ['BACKUP_NAME', 'RESTIC_REPOSITORY', 'RESTIC_PASSWORD', 'BACKUP_FILES_DEST', 'ORBIT_URL', 'BACKUP_REPORT_TOKEN', 'SENTRY_CRONS_URL'].filter((key) => !env[key]);
   if (sources.length === 0) missing.push('at least one BACKUP_POSTGRES_*, BACKUP_REDIS_*, BACKUP_DIR_* or BACKUP_BUCKET_*');
-  if (sources.some((s) => s.kind === 'bucket') && !env.BACKUP_FILES_DEST) missing.push('BACKUP_FILES_DEST');
   if (missing.length) throw new Error(`Backup is not configured. Missing: ${missing.join(', ')}`);
   if (!/^[a-z0-9-]{1,40}$/.test(env.BACKUP_NAME)) throw new Error('BACKUP_NAME must be up to 40 small letters, digits and dashes');
 

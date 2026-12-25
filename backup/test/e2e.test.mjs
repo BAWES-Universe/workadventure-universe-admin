@@ -117,7 +117,7 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
     });
 
     const address = `http://127.0.0.1:${orbit.address().port}`;
-    const common = { RESTIC_PASSWORD: 'repository-password-123', ORBIT_URL: address, BACKUP_REPORT_TOKEN: 'report-token-123', SENTRY_CRONS_URL: `${address}/cron`, TMPDIR: temp };
+    const common = { RESTIC_PASSWORD: 'repository-password-123', BACKUP_FILES_DEST: join(dir, 'copies'), ORBIT_URL: address, BACKUP_REPORT_TOKEN: 'report-token-123', SENTRY_CRONS_URL: `${address}/cron`, TMPDIR: temp };
     // The folder and the database share a name on purpose
     const env = {
       ...common,
@@ -440,6 +440,28 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       const file = join(dir, 'evil.dump');
       const taken = await dump(urlOf('evil'), file);
       assert.deepEqual(await restoreTest(file, taken), { tables: 1 });
+    });
+
+    await t.test('with the repository gone, the locked whole copies still restore, deletions included', async () => {
+      await createDatabase('whole');
+      await sql('whole', 'CREATE TABLE kept (id int PRIMARY KEY); INSERT INTO kept SELECT generate_series(1, 30)');
+      const stuff = join(dir, 'stuff');
+      for (let n = 0; n < 12; n++) await put(join(stuff, 'deep', `file-${n}`), 'x');
+      const own = { ...common, BACKUP_NAME: 'whole', BACKUP_POSTGRES_APP: urlOf('whole'), BACKUP_DIR_X: stuff, BACKUP_STATE_DIR: join(dir, 'state-whole'), RESTIC_REPOSITORY: join(dir, 'repository-whole') };
+      assert.equal((await backupOnce({}, own)).ok, true);
+      await sql('whole', 'DELETE FROM kept WHERE id = 30');
+      await rm(join(stuff, 'deep', 'file-0'));
+      assert.ok((await listAgain(own)).every((i) => i.ok));
+      // Someone who took the server over: the repository is gone
+      await rm(own.RESTIC_REPOSITORY, { recursive: true });
+      await createDatabase('whole_back');
+      await restore(['database', 'app', urlOf('whole_back'), '--locked'], {}, own);
+      assert.equal(await rows('whole_back', 'SELECT count(*) FROM kept'), '29');
+      await restore(['dir', 'x', join(dir, 'stuff-back'), '--locked'], {}, own);
+      assert.equal((await files(join(dir, 'stuff-back'))).length, 11);
+      // Neither names nor contents can be read where they are kept, and only the path a lock is set on is plain
+      const kept = (await readdir(join(dir, 'copies', 'whole', 'locked'), { recursive: true })).join('\n');
+      assert.doesNotMatch(kept, /keys-|\.gz/);
     });
 
     await t.test('a stopped run leaves no readable copy behind', async () => {

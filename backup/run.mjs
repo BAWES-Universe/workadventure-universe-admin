@@ -7,7 +7,7 @@ import { withTempDir } from './lifecycle.mjs';
 import { linesOf, writeList } from './lists.mjs';
 import { databaseBytes, dump, keyList, restoreTest } from './postgres.mjs';
 import { redisCopy } from './redis.mjs';
-import { bucketFiles, checkRepository, folderFiles, keepFile, keepFolder, mirrorBucket, openRepository, prune, sealedRemote, setAside, snapshots, takeFile } from './store.mjs';
+import { bucketFiles, checkRepository, folderFiles, keepFile, keepFolder, keepWhole, keepWholeFolder, mirrorBucket, openRepository, prune, sealedRemote, setAside, snapshots, takeFile, wholeRemote } from './store.mjs';
 
 async function attempt(item, work) {
   try {
@@ -21,7 +21,7 @@ async function attempt(item, work) {
 // `at` says when the held copy or list was taken, so an accept can tell what it had covered
 const unless = (why, at, result) => (why ? { ...result, ok: false, held: true, at, error: why } : result);
 
-async function database(config, source, settings) {
+async function database(config, source, settings, { whole }) {
   await enoughSpace(await databaseBytes(source.value));
   return withTempDir(async (dir) => {
     const file = join(dir, 'dump');
@@ -35,12 +35,15 @@ async function database(config, source, settings) {
     await takeFile(id, 'db', source.name, back);
     const { tables } = await restoreTest(back, taken);
     // Only now is it a good copy. The same bytes again cost next to nothing to store
-    if (!why) await keepFile(config.name, { ...copy, state: 'good' }, back);
+    if (!why) {
+      await keepFile(config.name, { ...copy, state: 'good' }, back);
+      await keepWhole(whole, 'db', source.name, taken.takenAt, back, dir);
+    }
     return unless(why, taken.takenAt, { bytes, rows: taken.rows, tablesRestored: tables });
   });
 }
 
-async function redis(config, source, settings) {
+async function redis(config, source, settings, { whole }) {
   return withTempDir(async (dir) => {
     const file = join(dir, 'dump.rdb');
     const takenAt = new Date().toISOString();
@@ -50,11 +53,12 @@ async function redis(config, source, settings) {
     // Keys come and go all day; only losing all of them says something
     const why = last?.count >= SMALL && keys === 0 ? judge(copies, keys, settings) : null;
     const { bytes } = await keepFile(config.name, { kind: 'redis', name: source.name, state: why ? 'held' : 'good', count: keys, takenAt }, file);
+    if (!why) await keepWhole(whole, 'redis', source.name, takenAt, file, dir);
     return unless(why, takenAt, { bytes });
   });
 }
 
-async function folder(config, source, settings) {
+async function folder(config, source, settings, { whole }) {
   const takenAt = new Date().toISOString();
   const count = (await folderFiles(source.value)).length;
   const why = judge(await snapshots(config.name, 'dir', source.name), count, settings);
@@ -68,11 +72,12 @@ async function folder(config, source, settings) {
       await setAside(config.name, 'dir', source.name, takenAt);
       throw error;
     });
+    await withTempDir((dir) => keepWholeFolder(whole, source.name, takenAt, source.value, dir));
   }
   return unless(why, takenAt, result);
 }
 
-async function bucket(config, source, settings, sealed) {
+async function bucket(config, source, settings, { sealed }) {
   const takenAt = new Date().toISOString();
   const count = await withTempDir((dir) => bucketFiles(source.value, join(dir, 'files')));
   const why = judge(await snapshots(config.name, 'keys-bucket', source.name), count, settings);
@@ -81,7 +86,7 @@ async function bucket(config, source, settings, sealed) {
 
 const COPY = { postgres: database, redis, dir: folder, bucket };
 
-async function list(config, source, settings) {
+async function list(config, source, settings, { whole }) {
   return withTempDir(async (dir) => {
     const file = join(dir, 'list');
     const takenAt = new Date().toISOString();
@@ -104,6 +109,7 @@ async function list(config, source, settings) {
     const kind = `keys-${source.kind}`;
     const why = judge(await snapshots(config.name, kind, source.name), count, settings);
     await keepFile(config.name, { kind, name: source.name, state: why ? 'held' : 'good', count, takenAt }, file);
+    if (!why) await keepWhole(whole, kind, source.name, takenAt, file, dir);
     return unless(why, takenAt, { rows: count });
   });
 }
@@ -111,9 +117,10 @@ async function list(config, source, settings) {
 /** What exists now: every database's keys, and every bucket's and folder's file names. */
 export async function exportDeletions(config, settings, sources = config.sources) {
   await openRepository(config.stateDir);
+  const whole = await wholeRemote(config.filesDest, config.name, process.env.RESTIC_PASSWORD);
   const items = [];
   for (const source of sources.filter((s) => s.kind !== 'redis')) {
-    items.push(await attempt({ kind: 'deletions', of: source.kind, name: source.name }, () => list(config, source, settings)));
+    items.push(await attempt({ kind: 'deletions', of: source.kind, name: source.name }, () => list(config, source, settings, { whole })));
   }
   return items;
 }
@@ -129,11 +136,12 @@ export const itemKey = (item) => (item.kind === 'deletions' ? `${item.of}:${item
 export async function fullBackup(config, settings, { defaults, only, previous = [] }) {
   const limits = settings ?? defaults;
   await openRepository(config.stateDir);
-  const sealed = config.filesDest ? await sealedRemote(config.filesDest, process.env.RESTIC_PASSWORD) : null;
+  const sealed = await sealedRemote(config.filesDest, process.env.RESTIC_PASSWORD);
+  const whole = await wholeRemote(config.filesDest, config.name, process.env.RESTIC_PASSWORD);
   const chosen = config.sources.filter((source) => !only || only.has(sourceKey(source)));
   const items = [];
   for (const source of chosen) {
-    items.push(await attempt({ kind: source.kind, name: source.name }, () => COPY[source.kind](config, source, limits, sealed)));
+    items.push(await attempt({ kind: source.kind, name: source.name }, () => COPY[source.kind](config, source, limits, { sealed, whole })));
   }
   // Listed after the copies: only a list newer than a copy may remove anything from it
   const lists = await exportDeletions(config, limits, chosen);

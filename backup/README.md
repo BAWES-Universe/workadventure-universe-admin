@@ -22,13 +22,14 @@ The values live in Orbit (`/api/admin/backups`) and the job reads them before ea
 | `minimumDays` | 7 | No copy is removed before it is this old (7 or more) |
 | `commandMinutes` | 180 | The longest one step may take |
 
-The rest is where things are, set on the service. All of the first six are required:
+The rest is where things are, set on the service. All of the first seven are required:
 
 | Variable | What it is |
 | --- | --- |
 | `BACKUP_NAME` | This server's name in Orbit: small letters, digits, dashes. Its own for every server |
 | `RESTIC_REPOSITORY` | Where database, Redis and folder copies go. **One path for each server** ([restic's forms](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html)) |
 | `RESTIC_PASSWORD` | Encrypts every copy. **Lose it and the copies cannot be read.** Keep it somewhere else too |
+| `BACKUP_FILES_DEST` | Where the locked whole copies and the bucket copies go, as `remote:path` |
 | `ORBIT_URL` | Orbit's address |
 | `BACKUP_REPORT_TOKEN` | The same value as on Orbit. It opens nothing else |
 | `SENTRY_CRONS_URL` | `https://<host>/api/<project>/cron/<monitor>/<public key>/`. Sentry then alerts on a failure and on a night with no word at all |
@@ -36,7 +37,6 @@ The rest is where things are, set on the service. All of the first six are requi
 | `BACKUP_REDIS_<NAME>` | A Redis address |
 | `BACKUP_DIR_<NAME>` | A folder mounted into the container |
 | `BACKUP_BUCKET_<NAME>` | A bucket as `remote:bucket`, the remote set with `RCLONE_CONFIG_<REMOTE>_*` |
-| `BACKUP_FILES_DEST` | Where bucket copies go, as `remote:path`. Needed with any bucket |
 
 Keep the destination somewhere else than the server and storage being copied.
 
@@ -78,8 +78,10 @@ fail its test and be reported.
 
 1. Make a new bucket used for nothing else. Under Location choose the **EU jurisdiction**: it cannot be changed later.
 2. Leave public access off.
-3. Make an API token with Object Read & Write on that bucket only.
-4. Set, on the service (`<endpoint>` is `https://<account id>.eu.r2.cloudflarestorage.com`, `<server>` is `BACKUP_NAME`):
+3. Make an API token with Object Read & Write on that bucket only. It cannot change the rules of step 6.
+4. Make `RESTIC_PASSWORD`, long and random, and **save your own copy in a password manager before setting it.** The
+   service needs it every night. If the server is lost, your copy is the only thing that opens the backups.
+5. Set, on the service (`<endpoint>` is `https://<account id>.eu.r2.cloudflarestorage.com`, `<server>` is `BACKUP_NAME`):
 
 ```sh
 RESTIC_REPOSITORY=s3:<endpoint>/<bucket>/<server>/restic
@@ -95,11 +97,21 @@ RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=...
 RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
 ```
 
-5. Add [bucket lock rules](https://developers.cloudflare.com/r2/buckets/bucket-locks/) on the prefixes
-   `<server>/restic/data/` and `<server>/restic/snapshots/`, for no longer than `minimumDays`. The job's key can
-   delete, because it removes old copies; with the lock, someone who takes over the server cannot erase recent history
-   with it. A night after an interrupted upload may report that removing old copies was refused; it passes once the
-   lock does. Bucket file copies cannot be locked this way, one more reason to keep the host's backups on.
+6. For each server, add two rules on the bucket for the prefix `files/<server>/locked/`:
+   a [lock rule](https://developers.cloudflare.com/r2/buckets/bucket-locks/) of 30 days, and an
+   [object lifecycle rule](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) that deletes objects
+   after 31 days. Put no lock on any other prefix.
+
+### What someone who takes over a server can and cannot delete
+
+The server's key has to be able to delete, because the job removes old copies. So every good database, folder and Redis
+copy, and every list, is also kept **whole**, one file each, under `locked/`, where the lock stops that key from
+deleting or changing it for 30 days. The repository beside it cannot be protected this way: its copies share stored
+pieces, so deleting one old piece can break new copies too. The whole copies take more storage than the repository: a
+full one every night, kept for a month.
+
+**Uploaded files (buckets) have no locked copy.** Someone holding the server's key could delete their copies, and the
+host's server backups do not hold object storage.
 
 ## Restoring
 
@@ -115,7 +127,18 @@ node restore.mjs database <name> env:TARGET_DATABASE_URL --until 2026-12-23T14:0
 node restore.mjs bucket <name> <empty-destination>
 node restore.mjs dir <name> <empty-folder>
 node restore.mjs redis <name> <file.rdb>
+node restore.mjs database <name> env:TARGET_DATABASE_URL --locked --until 2026-12-23T14:00:00Z
 ```
+
+- **A server was broken into:** add `--locked`, with `--until` a time before the break-in. It reads only the whole
+  copies, so it works with the repository gone. `database`, `dir`, `redis` and `list` take it.
+
+**Before anyone uses what you restored:**
+
+1. Wait for the restore to say what it removed again. If it says `STOPPED`, deletions have not been redone yet.
+2. If this Orbit has account deletion, run its `scripts/reapply-erasures.sh`, so that accounts erased since the copy
+   are erased again.
+3. Read the list below: what it names comes back and has to be redone by hand.
 
 `database`, `bucket` and `dir` apply deletions by themselves. If that would remove a large share of what was just
 restored, they stop, show the counts and change nothing more; `--apply-deletions` goes ahead. `--held` uses the newest
@@ -133,8 +156,8 @@ What does **not** come back right:
 
 ## Before the first real run
 
-Restore one real copy into a scratch database by hand, start Orbit on it, and check that `RESTIC_PASSWORD` and
-`ENCRYPTION_KEY` are stored somewhere other than the server.
+Restore one real copy into a scratch database by hand, once with `--locked`, start Orbit on it, and check that
+`RESTIC_PASSWORD` and `ENCRYPTION_KEY` are stored somewhere other than the server.
 
 ## Not covered
 

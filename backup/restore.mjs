@@ -8,12 +8,15 @@
 // Whatever was deleted between the copy and the newest list of what existed (before --until) stays deleted.
 //   --apply-deletions  apply them even when they would remove a large share of what was restored
 //   --held             use the newest copy and list even if they were held
+//   --locked           use the whole copies that a lock protects, when the others are gone or cannot be trusted
+//                      (database, dir, redis and list)
 // An address can be given as env:NAME, to be read from that variable instead of the command line.
 import { once } from 'node:events';
-import { createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join, relative } from 'node:path';
-import { finished } from 'node:stream/promises';
+import { finished, pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import { parseArgs } from 'node:util';
 import { DEFAULT_SETTINGS } from './config.mjs';
 import { describe, Safe } from './errors.mjs';
@@ -22,11 +25,11 @@ import { dropped } from './guard.mjs';
 import { stopOnSignal, takeRunLock, withTempDir } from './lifecycle.mjs';
 import { linesOf, readList } from './lists.mjs';
 import { ask, reapplyDeletions, restoreDump, serverMajor } from './postgres.mjs';
-import { allSnapshots, bucketCurrent, bucketReplaced, folderStamp, nothingThere, replacedFolders, restoreFolder, sealedRemote, snapshots, takeFile } from './store.mjs';
+import { allSnapshots, bucketCurrent, bucketReplaced, folderStamp, nothingThere, replacedFolders, restoreFolder, sealedRemote, snapshots, stampTime, takeFile, wholeFolder, wholeRemote } from './store.mjs';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { until: { type: 'string' }, held: { type: 'boolean', default: false }, 'apply-deletions': { type: 'boolean', default: false } },
+  options: { until: { type: 'string' }, held: { type: 'boolean', default: false }, locked: { type: 'boolean', default: false }, 'apply-deletions': { type: 'boolean', default: false } },
 });
 const [command, name, address] = positionals;
 const target = address?.startsWith('env:') ? process.env[address.slice(4)] : address;
@@ -38,16 +41,42 @@ const settings = await readFile(join(process.env.BACKUP_STATE_DIR || '/state', '
   .then((text) => ({ ...DEFAULT_SETTINGS, ...JSON.parse(text) }))
   .catch(() => DEFAULT_SETTINGS);
 
+const wholeCopies = () => wholeRemote(process.env.BACKUP_FILES_DEST, host, process.env.RESTIC_PASSWORD);
+
+/** The newest whole copy of `kind` before --until and not older than `after`. The repository is not asked at all. */
+async function newestWhole(kind, after) {
+  const env = await wholeCopies();
+  const listed = await run('rclone', ['lsf', '--files-only', wholeFolder(kind, name)], { env }).catch(nothingThere);
+  const file = listed.split('\n').filter((line) => line.endsWith('.gz')).sort().filter((line) => stampTime(line.slice(0, -3)) <= until && stampTime(line.slice(0, -3)) >= after).at(-1);
+  if (!file) return undefined;
+  const fetch = async (dir) => {
+    const packed = join(dir, file);
+    await run('rclone', ['copyto', `${wholeFolder(kind, name)}/${file}`, packed], { env });
+    return packed;
+  };
+  const into = async (path, unpack) => {
+    await withTempDir(async (dir) => unpack(await fetch(dir), path));
+  };
+  return {
+    time: new Date(stampTime(file.slice(0, -3))).toISOString(),
+    short_id: 'locked',
+    save: (path) => into(path, (packed, to) => pipeline(createReadStream(packed), createGunzip(), createWriteStream(to, { mode: 0o600 }))),
+    unpack: (folder) => into(folder, (packed, to) => run('tar', ['-xzf', packed, '-C', to])),
+  };
+}
+
 /** The newest copy of `kind` before --until and not older than `after`: a good one, unless --held. */
 async function newest(kind, after = 0) {
+  if (values.locked) return newestWhole(kind, after);
   const all = (await snapshots(host, kind, name)).filter((s) => Date.parse(s.time) <= until && Date.parse(s.time) >= after);
-  if (values.held) return all.at(-1);
+  const usable = (chosen) => chosen && { ...chosen, save: (path) => takeFile(chosen.id, kind, name, path), unpack: (folder) => restoreFolder(chosen, folder) };
+  if (values.held) return usable(all.at(-1));
   const chosen = all.filter((s) => s.state === 'good').at(-1);
   const newer = all.filter((s) => s.state === 'held' && (!chosen || Date.parse(s.time) > Date.parse(chosen.time)));
   // A database copy starts as held and becomes good once tested: only one with no good twin is worth a word
   const unmatched = newer.filter((s) => s.time !== chosen?.time);
   if (unmatched.length) console.log(`${unmatched.length} newer ${kind} copies are held (the source had far less, or a test failed). --held uses them.`);
-  return chosen;
+  return usable(chosen);
 }
 
 async function copyOf(kind) {
@@ -65,7 +94,7 @@ async function listAfter(kind, copy, file) {
   const list = await newest(`keys-${kind}`, copy ? Date.parse(copy.time) : 0);
   if (!list) return false;
   console.log(`Applying deletions up to ${list.time}`);
-  await takeFile(list.id, `keys-${kind}`, name, file);
+  await list.save(file);
   return true;
 }
 
@@ -89,7 +118,7 @@ async function database() {
   await withTempDir(async (dir) => {
     const copy = await copyOf('db');
     const file = join(dir, 'dump');
-    await takeFile(copy.id, 'db', name, file);
+    await copy.save(file);
     await restoreDump(target, file, major);
     await rm(file);
     // A restore is not finished until what people deleted is deleted again
@@ -107,7 +136,7 @@ async function folder() {
   if ((await readdir(target)).length) throw new Safe('that folder is not empty');
   const copy = await copyOf('dir');
   // Into the folder itself, not under the full path it was copied from
-  await restoreFolder(copy, target);
+  await copy.unpack(target);
   await withTempDir(async (dir) => {
     const list = join(dir, 'names');
     if (!(await listAfter('dir', copy, list))) return console.log('Nothing is known to have been deleted since that copy.');
@@ -184,9 +213,11 @@ try {
   if (values.until && Number.isNaN(until)) throw new Safe('--until needs a time like 2026-12-23T14:00:00Z');
   setTimeLimit(settings.commandMinutes);
   if (command === 'list') {
-    console.log(await allSnapshots());
+    console.log(values.locked ? await run('rclone', ['lsf', '-R', '--files-only', 'sealed:'], { env: await wholeCopies() }) : await allSnapshots());
   } else if (!['database', 'dir', 'bucket', 'redis'].includes(command) || !name || !target || !host) {
     throw new Safe('usage: see the top of restore.mjs; BACKUP_NAME, RESTIC_REPOSITORY and RESTIC_PASSWORD must be set');
+  } else if (values.locked && command === 'bucket') {
+    throw new Safe('uploaded files have no locked copy');
   } else {
     // A backup that is running finishes first
     const release = await takeRunLock(host);
@@ -194,7 +225,7 @@ try {
       if (command === 'database') await database();
       else if (command === 'dir') await folder();
       else if (command === 'bucket') await bucket();
-      else await takeFile((await copyOf('redis')).id, 'redis', name, target);
+      else await (await copyOf('redis')).save(target);
     } finally {
       await release();
     }
