@@ -176,8 +176,19 @@ export async function removeSkill(botId: string, id: string): Promise<boolean> {
   return (await prisma.brickSkill.deleteMany({ where: { id, botId, status: 'added' } })).count > 0;
 }
 
+async function freeName(tx: Prisma.TransactionClient, botId: string, name: string): Promise<string> {
+  const taken = new Set((await tx.brickSkill.findMany({ where: { botId, status: 'added' }, select: { name: true } })).map((row) => row.name));
+  let next = 2;
+  while (taken.has(`${name.slice(0, 60)}-${next}`)) next++;
+  return `${name.slice(0, 60)}-${next}`;
+}
+
 async function addOwn(botId: string, data: { name: string; title: string; description: string; source: SkillSource; files: SkillFile[] }): Promise<'added' | 'full'> {
   return prisma.$transaction(async (tx) => {
+    // Nothing is replaced unseen. Their own newer steps for the same job, or the same Universe skill again, take its place; a skill
+    // from anywhere else that has the name stays, under the next free one
+    const other = await tx.brickSkill.findFirst({ where: { botId, name: data.name, status: 'added', source: { not: data.source } }, select: { id: true } });
+    if (other) await tx.brickSkill.update({ where: { id: other.id }, data: { name: await freeName(tx, botId, data.name) } });
     if (!(await keep(tx, botId, data.name, null))) return 'full';
     await tx.brickSkill.create({ data: { ...data, botId, files: data.files as unknown as Prisma.InputJsonValue, status: 'added' } });
     return 'added';

@@ -55,14 +55,19 @@ export const isProgram = (file: SkillFile): boolean => PROGRAM.test(file.path) |
 /** A program that reaches the internet: a skill's programs work on the files in front of them. */
 const ONLINE: RegExp[] = [
   /^[ \t]*(from|import)[ \t]+(requests|urllib3?|httpx|aiohttp|socket|smtplib|ftplib|poplib|imaplib|paramiko|websockets?|http\.client)\b/m,
-  /^[ \t]*import[ \t]+[\w., \t]*?(,[ \t]*)(requests|urllib3?|httpx|aiohttp|socket|smtplib|ftplib|poplib|imaplib|paramiko|websockets?|http\.client)\b/m,
+  // "import os, socket": each stretch ends at its comma, so no two repeats share a character
+  /^[ \t]*import[ \t](?:[\w. \t]*,)+[ \t]*(requests|urllib3?|httpx|aiohttp|socket|smtplib|ftplib|poplib|imaplib|paramiko|websockets?|http\.client)\b/m,
   /^[ \t]*from[ \t]+urllib\b/m,
+  /^[ \t]*from[ \t]+http[ \t]+import\b[^\n]*\bclient\b/m,
+  /\b(__import__|import_module)\s*\(\s*['"](requests|urllib|socket|httpx|aiohttp|smtplib|ftplib|poplib|imaplib|paramiko|websockets?|http\.client)\b/,
+  // A network command handed to something that runs it: subprocess.run(["curl", …]), os.system("curl …")
+  /[[(]\s*f?['"](?:\/[\w.-]+)*\/?(curl|wget|nc|ncat|netcat|ssh|scp|sftp|ftp|telnet|rsync)['" \t]/,
   /\bfetch\s*\(\s*['"`]https?:|\bXMLHttpRequest\b|\bWebSocket\s*\(/,
   /(require\(\s*|from\s+)['"](node:)?(http|https|http2|net|dgram|tls)['"]/,
   /\b(Net::HTTP|LWP::|Invoke-WebRequest|Invoke-RestMethod)\b/,
 ];
 /** A network command: in a program, and in the code a Markdown file shows. */
-const ONLINE_COMMAND = /(^|[;&|(]|\$\(|`|\bthen|\bdo|\bsudo)[ \t]*(curl|wget|nc|ncat|netcat|ssh|scp|sftp|ftp|telnet|rsync)[ \t]/m;
+const ONLINE_COMMAND = /(^|[;&|(]|\$\(|`|\bthen|\bdo|\bsudo)[ \t]*(?:(?:\/[\w.-]+)*\/)?(curl|wget|nc|ncat|netcat|ssh|scp|sftp|ftp|telnet|rsync)[ \t]/m;
 
 /** The lines a Markdown file gives as code: between fences, and inside backticks. */
 export function codeIn(markdown: string): string {
@@ -90,7 +95,8 @@ const DANGEROUS: RegExp[] = [
 function removesEverything(text: string): boolean {
   const words = text.split(/\s+/);
   for (let at = 0; at < words.length; at++) {
-    if (!/(^|[^A-Za-z0-9_])rm$/.test(words[at])) continue;
+    // A flag is never the command: a run of words like "-rm" would be walked again from each of them
+    if (words[at].startsWith('-') || !/(^|[^A-Za-z0-9_])rm$/.test(words[at])) continue;
     let next = at + 1;
     let recursive = false;
     let force = false;
@@ -109,13 +115,16 @@ function removesEverything(text: string): boolean {
 function pipedToShell(text: string): boolean {
   // A line that ends in a pipe goes on in the next one
   return text.replace(/\|[ \t\r]*\n/g, '| ').split('\n').some((line) => {
-    const parts = line.split('|');
-    return parts.some((part, at) => {
-      if (at === 0 || !/^\s*(sudo\s+)?(ba|z)?sh\b/.test(part)) return false;
-      const before = parts[at - 1];
+    // One pass along the line: each step is looked at once, however many there are
+    let downloaded = false;
+    let decoded = false;
+    for (const part of line.split('|')) {
       // A download must be the step right before the shell; decoded text may pass through more steps
-      return /\b(curl|wget)\b/.test(before) || /\bbase64\s+(-d|--decode|-D)\b/.test(parts.slice(0, at).join('|'));
-    });
+      if ((downloaded || decoded) && /^\s*(sudo\s+)?(ba|z)?sh\b/.test(part)) return true;
+      downloaded = /\b(curl|wget)\b/.test(part);
+      decoded ||= /\bbase64\s+(-d|--decode|-D)\b/.test(part);
+    }
+    return false;
   });
 }
 

@@ -99,6 +99,13 @@ run('a Brick’s skills', () => {
     await addSkill(brick, id);
     expect(await readSkillFile(brick, 'pdf')).toMatchObject({ third: true });
 
+    // Steps taught under the same name do not take the file's place unseen: it stays, under the next name, and its writer's words stay out of the job's instructions
+    await teachSkill(brick, 'pdf', 'Fill it my way.');
+    expect(await readSkillFile(brick, 'pdf')).toMatchObject({ third: false });
+    expect(await readSkillFile(brick, 'pdf-2')).toMatchObject({ third: true });
+    const note = await skillsOnMachine(brick, { exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }) }, 'm1');
+    expect(note).toContain('pdf-2/SKILL.md: added from a link or a file; its name says what it is for');
+
     const next = await look();
     const again = await claim();
     await cancelDraft(brick, next);
