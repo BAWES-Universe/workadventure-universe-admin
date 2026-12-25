@@ -3,7 +3,7 @@ import { extractErrorCode, readBodyWithLimit, truncateDetail, MAX_TOOL_PAGES } f
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { keyHeaderFor } from '@/lib/mcp/key-header';
-import { readsAsRefusal } from '@/lib/mcp/refusal';
+import { readsAsRefusal, refusedOnFailure } from '@/lib/mcp/refusal';
 
 interface McpToolDescriptor {
   name?: string;
@@ -323,7 +323,7 @@ function rpcErrorText(error: unknown, secrets: Secrets): string {
 function outcomeOfCall(answer: { success: boolean; data?: Record<string, unknown>; status?: number; errorBody?: string | null }, secrets: Secrets): McpCallOutcome {
   if (!answer.success) {
     // 401 says who asked was not accepted. A 403 may be a permission for that one thing, so it counts only when the words say the key is wrong
-    const refused = answer.status === 401 || readsAsRefusal(answer.errorBody ?? '');
+    const refused = answer.status === 401 || refusedOnFailure(answer.errorBody ?? '', answer.status);
     return { result: refused ? 'refused' : 'other', status: answer.status ?? null, errorBody: answer.errorBody ?? null };
   }
   const data = answer.data;

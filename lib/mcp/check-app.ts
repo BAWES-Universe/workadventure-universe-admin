@@ -1,6 +1,6 @@
 import { NOT_AN_MCP_SERVER, testMcpConnection } from '@/lib/mcp/test-connection';
 import { keyHeaderFor, withoutHeader } from '@/lib/mcp/key-header';
-import { refusedAtTheDoor } from '@/lib/mcp/refusal';
+import { readsAsRefusal, refusedAtTheDoor } from '@/lib/mcp/refusal';
 
 /**
  * What the Test found about the key or sign-in this App sends, not only about its address.
@@ -19,13 +19,17 @@ type Server = Parameters<typeof testMcpConnection>[0];
  */
 export type CheckedResult = Awaited<ReturnType<typeof testMcpConnection>> & { check?: AppCheck; proof?: 'call' | 'list' };
 
+// Too many requests, or a gateway (Cloudflare's own codes included) saying the app behind it is down
+const DOWN = new Set([429, 502, 503, 504, 520, 521, 522, 523, 524]);
+
 /**
- * Whether nothing answered at all (timed out, not reached, or a gateway in front of an app that is down). Any other failure is
- * the app answering with an error, which says nothing good about a key it was just given.
+ * Whether nothing was said about the key: the app timed out, was not reached, or something in front of it says it is down or
+ * busy. Any other failure is an answer with an error, which says nothing good about a key that was just given. So is one of
+ * those codes with words that turn the caller away.
  */
 export function didNotAnswer(result: CheckedResult): boolean {
   if (result.success) return false;
-  if (result.status) return [502, 503, 504].includes(result.status);
+  if (result.status) return DOWN.has(result.status) && !readsAsRefusal(result.error ?? '') && !readsAsRefusal(result.errorBody ?? '');
   return result.error === 'Connection timed out after 10 seconds' || result.error === NOT_AN_MCP_SERVER.notReached;
 }
 
@@ -39,9 +43,8 @@ export async function checkMcpApp(server: Server): Promise<CheckedResult> {
   const result = await testMcpConnection(server);
   if (!result.success) {
     // Some say a key is wrong in words only: with another status (400, 500), or inside an answer that is otherwise fine (200)
-    const words = `${result.error ?? ''} ${result.errorBody ?? ''}`;
     const nothingThere = [404, 405, 410].includes(result.status ?? 0);
-    const turnedAway = result.status === 401 || result.status === 403 || (!nothingThere && refusedAtTheDoor(words, result.status));
+    const turnedAway = result.status === 401 || result.status === 403 || (!nothingThere && [result.error, result.errorBody].some((words) => refusedAtTheDoor(words ?? '', result.status)));
     return sends && turnedAway ? { ...result, check: 'refused' } : result;
   }
   if (!sends) return { ...result, check: 'not-needed' };

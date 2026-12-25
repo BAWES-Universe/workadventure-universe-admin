@@ -109,8 +109,17 @@ it('keeps the saved key when the app answers with an error it cannot read', asyn
 it.each([
   [{ error: 'Connection timed out after 10 seconds' }],
   [{ error: 'Initialize failed: HTTP 503', status: 503 }],
+  [{ error: 'Initialize failed: HTTP 429', status: 429 }],
+  [{ error: 'Initialize failed: HTTP 522', status: 522 }],
 ])('saves a key unchecked when nothing answered', async (failure) => {
   check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], ...failure });
   expect((await call({ key: 'new' })).body).toMatchObject({ saved: true });
   expect(db.updateMany).toHaveBeenCalled();
 });
+
+it.each([502, 503, 504])('keeps the saved key when a %s says the caller was turned away', async (status) => {
+  check.mockResolvedValue({ success: false, toolCount: 0, toolNames: [], error: `Initialize failed: HTTP ${status}`, status, errorBody: 'Unauthorized' });
+  expect((await call({ key: 'new' })).body).toMatchObject({ saved: false });
+  expect(db.updateMany).not.toHaveBeenCalled();
+});
+

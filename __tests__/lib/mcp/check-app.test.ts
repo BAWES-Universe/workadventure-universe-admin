@@ -149,4 +149,23 @@ describe('checkMcpApp', () => {
     expect(result.success).toBe(false);
     expect(result.check).toBeUndefined();
   });
+
+  it.each(['Invalid key: limit', 'Invalid key in record', 'Invalid token < in JSON at position 0'])('does not take "%s" for a refused key', async (words) => {
+    global.fetch = (async () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 'init', error: { code: -32000, message: words } }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+    const result = await checkMcpApp(STITCH);
+    expect(result.success).toBe(false);
+    expect(result.check).toBeUndefined();
+  });
+
+  it('does not mark the key refused when the one call meets a fault about the app’s own sign-in', async () => {
+    app({ callNeedsKey: false });
+    const open = global.fetch;
+    global.fetch = (async (url: string, init?: RequestInit) => {
+      const message = init?.method === 'DELETE' ? null : JSON.parse(String(init?.body));
+      if (message?.method !== 'tools/call') return open(url, init);
+      return new Response('database authentication failed', { status: 500 });
+    }) as unknown as typeof fetch;
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'unchecked' });
+  });
 });
+

@@ -95,5 +95,14 @@ describe('when it was seen', () => {
     expect(at.getTime()).toBeGreaterThanOrEqual(before - 5000);
     expect(at.getTime()).toBeLessThanOrEqual(Date.now() - 5000);
   });
+
+  it('dates a failure a moment earlier, for the time the report took to arrive', async () => {
+    report.mockResolvedValue({ changed: true });
+    const before = Date.now();
+    await call({ state: 'expired', ageMs: 0, status: 401 }, 'bot-server-token');
+    const sent = report.mock.calls[report.mock.calls.length - 1][2] as { at: Date };
+    expect(sent.at.getTime()).toBeLessThanOrEqual(Date.now() - 1000);
+    expect(sent.at.getTime()).toBeGreaterThanOrEqual(before - 1000);
+  });
 });
 

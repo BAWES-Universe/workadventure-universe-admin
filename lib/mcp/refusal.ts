@@ -5,9 +5,10 @@
 const REFUSAL =
   /unauthori[sz]ed|unauthenticated|api[ _-]?keys? (are |is |was )?(not valid|not supported|not recogni[sz]ed|invalid|expired|missing|incorrect|wrong|revoked)|(invalid|incorrect|wrong|expired|missing|revoked|unknown|bad)[ _-]+(api[ _-]?key|access[ _-]?token|bearer[ _-]?token|auth(entication)?[ _-]?token|credentials?)|invalid[_-](token|api[_-]?key|grant)|missing required authentication|authentication (required|failed|credentials?)/i;
 
-// Words that name the key or token itself
+// Words that name the key or token itself. "Invalid key" or "invalid token" with nothing that says which kind counts only when the
+// sentence ends there: "Invalid key: limit" or "Invalid token < in JSON" are about something else
 const KEY_NAMED =
-  /api[ _-]?keys? (are |is |was )?(not valid|not supported|not recogni[sz]ed|not found|invalid|expired|missing|incorrect|wrong|revoked)|(invalid|incorrect|wrong|expired|revoked)[ _-]+((api|access|bearer|auth(entication)?)[ _-]?)?(key|token)\b|invalid[_-]grant|\btoken (is |has )?(invalid|expired|revoked)/i;
+  /api[ _-]?keys? (are |is |was )?(not valid|not supported|not recogni[sz]ed|not found|invalid|expired|missing|incorrect|wrong|revoked)|(invalid|incorrect|wrong|expired|revoked)[ _-]+(api|access|bearer|auth(entication)?)[ _-]?(key|token)\b|(invalid|incorrect|wrong|expired|revoked)[ _-]+(key|token)(?=$|\s*$|[.!,;)}\]"']|\s+(provided|supplied|given|specified)\b|\s*:\s*(expired|revoked))|invalid[_-]grant|\btoken (is |has )?(invalid|expired|revoked)/i;
 
 export const readsAsRefusal = (text: string): boolean => REFUSAL.test(text) || KEY_NAMED.test(text);
 
@@ -15,10 +16,14 @@ export const readsAsRefusal = (text: string): boolean => REFUSAL.test(text) || K
 const AT_THE_DOOR = /not authori[sz]ed|access (is )?denied/i;
 
 /**
- * Whether a failed opening or list says the key was not accepted. A server fault (5xx) speaks of its own database or
- * service too, so there only words that name the key or token count.
+ * Whether a failed request's words say the key was not accepted. A server fault (5xx) speaks of its own database or service
+ * too, so there only words that name the key or token count.
  */
+export function refusedOnFailure(text: string, status: number | null | undefined): boolean {
+  return (status ?? 0) >= 500 ? KEY_NAMED.test(text) : readsAsRefusal(text);
+}
+
+/** The same for a failed opening or list, where nothing narrower than the key can have been refused. */
 export function refusedAtTheDoor(text: string, status: number | null | undefined): boolean {
-  if ((status ?? 0) >= 500) return KEY_NAMED.test(text);
-  return readsAsRefusal(text) || AT_THE_DOOR.test(text);
+  return refusedOnFailure(text, status) || ((status ?? 0) < 500 && AT_THE_DOOR.test(text));
 }

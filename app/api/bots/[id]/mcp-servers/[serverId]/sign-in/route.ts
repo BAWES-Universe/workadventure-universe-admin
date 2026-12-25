@@ -12,6 +12,8 @@ export async function OPTIONS(request: NextRequest) {
 
 const json = (request: NextRequest, body: unknown, status = 200) => NextResponse.json(body, { status, headers: corsHeaders(request) });
 
+const TRAVEL_MS = 1000;
+
 const reportSchema = z.object({
   state: z.enum(['expired', 'no-answer', 'ok']),
   at: z.string().datetime({ offset: true }).optional(),
@@ -46,7 +48,10 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
 
     const { ageMs } = parsed.data;
-    const at = ageMs !== undefined ? new Date(Date.now() - ageMs) : parsed.data.at ? new Date(parsed.data.at) : undefined;
+    // The report took a moment to arrive, which the age does not count. A failure is dated that much earlier, so one met with the old
+    // key never lands on a key saved meanwhile
+    const travelled = parsed.data.state === 'ok' ? 0 : TRAVEL_MS;
+    const at = ageMs !== undefined ? new Date(Date.now() - ageMs - travelled) : parsed.data.at ? new Date(parsed.data.at) : undefined;
     const outcome =
       parsed.data.state === 'ok' && parsed.data.used
         ? await noteToolWorked(id, serverId, at)
