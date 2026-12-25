@@ -133,8 +133,9 @@ stop_it() {
   done
   rm -f "$RUNNING"
 }
+# Written beside and moved into place: another request may be starting it this very moment
 write_program() {
-  cat > "$PROG" <<'PYEND'
+  cat > "$PROG.$$" <<'PYEND' && mv -f "$PROG.$$" "$PROG"
 import base64, json, os, select, signal, socket, struct, sys, time, urllib.request
 mode, address, state = sys.argv[1], sys.argv[2], sys.argv[3]
 host, port = address.rsplit(":", 1)
@@ -200,21 +201,44 @@ if mode == "restore":
             pass
     sys.exit(0)
 
+def front(url):
+    page = Socket(url)
+    # Asked from a world of our own: what the page's own JavaScript says about itself is never believed
+    frame = page.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+    world = page.send("Page.createIsolatedWorld", {"frameId": frame, "worldName": "universe"})["executionContextId"]
+    return page.send("Runtime.evaluate", {"expression": "[document.visibilityState === 'visible', document.hasFocus()]", "contextId": world, "returnByValue": True})["result"]["value"]
+
 def on_screen():
+    """The page in front: the one with the person's focus, else the first one shown. None when that cannot be told."""
     pages = [one for one in http("GET", "/json/list") if one.get("type") == "page" and one.get("webSocketDebuggerUrl")]
+    shown, silent = [], False
     for one in pages:
         try:
-            if Socket(one["webSocketDebuggerUrl"]).send("Runtime.evaluate", {"expression": "document.visibilityState", "returnByValue": True})["result"]["value"] == "visible":
-                return one
+            visible, focused = front(one["webSocketDebuggerUrl"])
         except Exception:
-            pass
-    return pages[0] if pages else None
+            # A page that will not answer may be the one in front
+            silent = True
+            continue
+        if visible and focused:
+            return one
+        if visible:
+            shown.append(one)
+    return shown[0] if shown and not silent else None
 
 if mode == "go":
     page = on_screen()
-    if not page:
+    # Only while the phone page is on: a hand back switches it off, and nothing is opened in a browser that is no longer theirs
+    if not page or not os.path.exists(running_file):
         sys.exit(1)
-    Socket(page["webSocketDebuggerUrl"]).send("Page.navigate", {"url": base64.b64decode(sys.argv[4]).decode("utf-8")})
+    conn = Events(page["webSocketDebuggerUrl"])
+    conn.sock.settimeout(5)
+    asked = conn.post("Page.navigate", {"url": base64.b64decode(sys.argv[4]).decode("utf-8")})
+    try:
+        while conn.receive().get("id") != asked:
+            pass
+    except socket.timeout:
+        # A slow site: the browser has the address and goes on loading it
+        pass
     sys.exit(0)
 
 if mode == "where":
@@ -222,9 +246,9 @@ if mode == "where":
     url = str((page or {}).get("url", ""))
     if not url.startswith(("http://", "https://")):
         sys.exit(1)
-    secure = url.startswith("https://")
-    if secure:
-        # What the browser itself says of the connection: an https page whose certificate it refused is not secure
+    # Secure only when the browser itself says so: an https page whose certificate it refused is not, nor is one it did not answer for
+    secure = False
+    if url.startswith("https://"):
         try:
             conn = Events(page["webSocketDebuggerUrl"])
             conn.sock.settimeout(2)
