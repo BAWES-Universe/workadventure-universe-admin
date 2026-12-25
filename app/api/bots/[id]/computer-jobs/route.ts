@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
-import { ackStart, canonicalStartKey, computerView, earlierUnconfirmedStart, refuseAttempt, registerStart, retireStartKey, startAnsweredBefore, startJob, startKeyHasJob, startedJobFor, storedStartAnswer, type Registration } from '@/lib/computer';
+import { ackStart, canonicalStartKey, computerView, earlierUnconfirmedStart, refuseAttempt, registerStart, retireStartKey, startAnsweredBefore, startJob, startKeyHasJob, startedJobFor, storedStartAnswer, type Registration, type Started } from '@/lib/computer';
 import { ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { startStateOf } from '@/lib/computer-values';
 import { ownerSpendAllowed } from '@/lib/spend-rules';
@@ -225,11 +225,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // GPT eighth note, A2: the start is known by the first key Orbit saw with its identity (a redelivery of one event under another time prefix is the same start, judged from the first consent time)
     const startKey = attempt?.success ? await canonicalStartKey(id, person.personId, attempt.data) : null;
     const startIssued = acking && startKey ? (issuedOfKey(startKey) ?? issued) : null;
+    const fileRef = parsed.data.files?.length ? parsed.data.files[0].ref : null;
+    // Whether the answering job lacks the file this request named (a "try again" already carried on). A look that fails says it does: a file is never said to be there unseen
+    const lacksFile = async (jobId: string) => fileRef !== null && !(await jobHasFile(id, jobId, fileRef).catch(() => false));
+    // Every start answer that names a job says so, the first time and on every retry of the key, so Brick never says the job has a file it does not have
+    const startAnswer = async (answer: Started) =>
+      NextResponse.json({ ...startAnswerBody(answer), ...(answer.ok && (await lacksFile(answer.job.id)) ? { fileNotTaken: true } : {}) });
     // Round 8, A1: registered FIRST, before every look and the spending rule below, so no later request can overtake it. A2: a key decided for good is answered here (its kept refusal, `retired`, `stale_consent`)
     if (acking && startKey && startIssued) {
       key = { id, personId: person.personId, startKey };
       const registered = await registerStart(id, person.personId, startKey, began, startIssued);
-      if ('answer' in registered) return NextResponse.json(startAnswerBody(registered.answer));
+      if ('answer' in registered) return startAnswer(registered.answer);
       registration = registered.registration;
     }
     // A refusal decided here is kept on the key (round 8, A1), so its retry is the same answer
@@ -251,7 +257,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // Finding 1 (GPT round 6): a key that was answered before with another start's job gets that same answer again, first: after the job was acknowledged, ended, or the game forgot the key, never a job of its own
     if (startKey) {
       const answered = await startAnsweredBefore(id, person.personId, startKey);
-      if (answered) return NextResponse.json(startAnswerBody(answered));
+      if (answered) return startAnswer(answered);
     }
     if (acking && startKey) {
       const earlier = await earlierUnconfirmedStart(id, person.personId, startKey);
@@ -267,7 +273,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // The chat file named for this job (file reading, step 5): Orbit's own record of it decides, before anything is spent or made: the person's own file, in their direct chat with this Brick, still there and not too big.
     // A refusal is kept on the key like every other. The job is made WITH its file in one commit (`startJob`), so a job is never seen without it.
     // The look is made by the start itself, only when it would MAKE a job: a start answered by the job its run or key made (or the one it carries on) never meets a file that was removed since
-    const fileRef = parsed.data.files?.length ? parsed.data.files[0].ref : null;
     const origin = parsed.data.origin;
     const fileCheck = fileRef
       ? async () => {
@@ -300,7 +305,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     });
     // The refusal could not be kept on the key: nothing final is answered, the game asks again (CodeRabbit on #1025, I8)
     if (!started.ok && started.reason === 'not_kept') return NextResponse.json({ error: 'Could not keep the answer, ask again', retry: true }, { status: 503 });
-    return NextResponse.json(startAnswerBody(started));
+    return startAnswer(started);
   } catch (error) {
     // A registered start that failed before it was handed to the start lets its attempt go (only when this request made it): it is asked again under the same key and reopened
     if (registration?.opened && key && !handedOn) await closeRegistered(key);
@@ -310,6 +315,19 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } finally {
     await registration?.release();
   }
+}
+
+/**
+ * Whether the job was given this chat file of the Brick's (`f12` or 12). One removed from the chat since has no record to match it by: a job that holds a file which has
+ * itself been removed since is taken to be holding that one, and one whose files are all still there does not.
+ */
+async function jobHasFile(botId: string, jobId: string, ref: string | number): Promise<boolean> {
+  const number = numberOfRef(ref);
+  const file = number === null ? null : await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: { id: true } });
+  if (file) return (await prisma.computerJobInput.count({ where: { jobId, botFileId: file.id } })) > 0;
+  if (number === null) return false;
+  const held = (await prisma.computerJobInput.findMany({ where: { jobId }, select: { botFileId: true } })).map((one) => one.botFileId);
+  return held.length > (await prisma.botFile.count({ where: { id: { in: held } } }));
 }
 
 /** A registered start that failed before its decision: its attempt is let go (state `expired`, so a retry of the key reopens it). Never throws. */
