@@ -168,12 +168,12 @@ export const NO_UNIVERSE = '00000000-0000-0000-0000-000000000000';
  */
 export async function homeOf(botId: string): Promise<Home> {
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { createdById: true, ownerId: true, roomId: true, deletedAt: true, room: { select: { world: { select: { universeId: true } } } } } });
-  if (!bot) throw new BotSettingsError(404, 'Bot not found');
+  if (!bot) throw new BotSettingsError(404, 'Brick not found');
   if (isBrick(bot)) {
-    if (bot.deletedAt) throw new BotSettingsError(404, 'Bot not found');
+    if (bot.deletedAt) throw new BotSettingsError(404, 'Brick not found');
     return { createdById: bot.ownerId, universeId: null };
   }
-  if (!bot.room) throw new BotSettingsError(404, 'Bot not found');
+  if (!bot.room) throw new BotSettingsError(404, 'Brick not found');
   return { createdById: bot.createdById, universeId: bot.room.world.universeId };
 }
 
@@ -291,10 +291,10 @@ export async function readBotVoice(botId: string) {
       room: { select: { world: { select: { universeId: true, universe: { select: { allowVoiceBots: true } } } } } },
     },
   });
-  if (!bot) throw new BotSettingsError(404, 'Bot not found');
+  if (!bot) throw new BotSettingsError(404, 'Brick not found');
   // A Brick stands in no universe: whose keys it may speak on is its owner's, and no universe's switch is asked (see homeOf)
   const brick = isBrick(bot);
-  if (brick ? bot.deletedAt : !bot.room) throw new BotSettingsError(404, 'Bot not found');
+  if (brick ? bot.deletedAt : !bot.room) throw new BotSettingsError(404, 'Brick not found');
   const room = bot.room;
   const universeId = room?.world.universeId ?? null;
   const keysOf = brick ? bot.ownerId : bot.createdById;
@@ -423,8 +423,8 @@ export type VoiceOffReason = 'off' | 'universe' | 'no-profile' | 'provider' | 'k
 
 // "key-down" has no line: it never stops voice being turned on, it only keeps the bot in text for now
 const REASON_LINES: Record<Exclude<VoiceOffReason, 'key-down'>, string> = {
-  off: 'Voice is off for this bot',
-  universe: 'This universe doesn\'t allow voice bots',
+  off: 'Voice is off for this Brick',
+  universe: 'This universe doesn\'t allow voice Bricks',
   'no-profile': 'Publish a voice profile first',
   provider: 'The providers in the voice profile don\'t work right now',
 };
@@ -455,7 +455,7 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
       room: { select: { world: { select: { universeId: true, universe: { select: { allowVoiceBots: true } } } } } },
     },
   });
-  if (!bot) throw new BotSettingsError(404, 'Bot not found');
+  if (!bot) throw new BotSettingsError(404, 'Brick not found');
   const result = async (
     reason: VoiceOffReason | null,
     revision: number | null = null,

@@ -113,7 +113,7 @@ export function VoiceKeyCard({
                 <span className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Models</span>
                 <span className="block [overflow-wrap:anywhere]">{lentModelsLine(key, lent)}</span>
               </span>
-              <Button variant="outline" className="h-11 shrink-0 px-4" onClick={() => onEditModels(lent.universeId)} data-testid="lent-edit-models" aria-label={`Change the models bots in ${lent.universeName} may use`}>
+              <Button variant="outline" className="h-11 shrink-0 px-4" onClick={() => onEditModels(lent.universeId)} data-testid="lent-edit-models" aria-label={`Change the models Bricks in ${lent.universeName} may use`}>
                 Change
               </Button>
             </div>

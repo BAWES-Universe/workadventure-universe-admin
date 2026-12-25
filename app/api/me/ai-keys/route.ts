@@ -93,7 +93,7 @@ export async function POST(request: NextRequest) {
     // Every bot reply offers tools, so a model the provider says calls none would never reply: it is never kept (#706)
     if (checked.ok && typedModel && !canCallTools(checked.facts[typedModel])) return respond(request, { error: noToolsWords(typedModel) }, 400);
     if (checked.ok && !typedModel && toolModels(checked.models, checked.facts).models.length === 0) {
-      return respond(request, { error: `None of ${info.label}’s models can use tools, which bots need.` }, 400);
+      return respond(request, { error: `None of ${info.label}’s models can use tools, which Bricks need.` }, 400);
     }
     const candidates = !checked.ok
       ? [typedModel]
@@ -167,7 +167,7 @@ export async function POST(request: NextRequest) {
     }
     // A model that answered without the tool is a real reply: one that only refused the tiny request is then not kept
     if (!refusedForCredit && !sawBusy && !noTools) model ??= refusedRequest;
-    const toolWords = noTools && !refusedForCredit && !sawBusy ? `${info.label} answered, but ${noTools} can’t use tools, which bots need.` : null;
+    const toolWords = noTools && !refusedForCredit && !sawBusy ? `${info.label} answered, but ${noTools} can’t use tools, which Bricks need.` : null;
     if (!model) return respond(request, { error: toolWords ?? refused ?? 'That didn’t work. Try again.' }, 400);
     // What the provider said about the check model, from the list it just gave (never from the request)
     const caps = checked.ok ? modelCaps(checked.facts, model) : {};

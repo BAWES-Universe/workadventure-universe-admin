@@ -47,7 +47,7 @@ async function read(request: NextRequest): Promise<unknown> {
 type Params = Record<string, string>;
 type Body = { viewer: z.infer<typeof viewerSchema> };
 type Handler<B, U> = (body: B, userId: U, params: Params, request: NextRequest) => Promise<unknown>;
-type Route = (request: NextRequest, context?: { params: Promise<Params> }) => Promise<NextResponse>;
+type Route = (request: NextRequest, context?: { params?: Promise<Params> }) => Promise<NextResponse>;
 const reply = (body: unknown, status = 200) => NextResponse.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
 
 /** All routes, including public reads, require the game server's token. Member routes additionally require a real account. */
@@ -63,7 +63,8 @@ export function discoverRoute<B extends Body>(schema: z.ZodType<B>, handler: Han
       const user = person.signedIn && person.identifier ? await findUserByIdentifier(person.identifier) : null;
       const id = user && !user.isGuest ? user.id : null;
       if (access === 'member' && !id) return reply({ error: 'sign_in_required' }, 403);
-      const params = context ? await context.params : {};
+      // A built app passes `params: undefined` for an address with no [id] in it
+      const params = (await context?.params) ?? {};
       return reply(await (handler as Handler<B, string | null>)(parsed.data, id, params, request));
     } catch (error) {
       if (error instanceof DiscoverError) return reply({ error: error.code, message: error.message }, error.status);

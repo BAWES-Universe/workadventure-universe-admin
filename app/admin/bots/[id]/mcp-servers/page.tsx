@@ -95,7 +95,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
       const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers`);
       if (!response.ok) {
         if (response.status === 404) {
-          setError('Bot not found');
+          setError('Brick not found');
           return;
         }
         throw new Error('Failed to fetch apps');
@@ -211,10 +211,10 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
   if (error) {
     return (
       <div className="grid min-w-0 gap-6">
-        {error === 'Bot not found' ? (
-          <EmptyCard kind="bot" title="This bot doesn’t exist." text="It may have been deleted." href="/admin/bots" action="All bots" />
+        {error === 'Brick not found' ? (
+          <EmptyCard kind="bot" title="This Brick doesn’t exist." text="It may have been deleted." href="/admin/bots" action="All Bricks" />
         ) : (
-          <LoadError label="this bot’s apps" retry={fetchServers} />
+          <LoadError label="this Brick’s apps" retry={fetchServers} />
         )}
       </div>
     );
@@ -227,7 +227,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
         title="Apps"
         context={
           <span>
-            An app gives this bot more it can do. A bot can have up to five.
+            An app gives this Brick more it can do. A Brick can have up to five.
           </span>
         }
         stats={
@@ -244,7 +244,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
 
       {servers.length === 0 ? (
         <div className="grid gap-3">
-          <EmptyCard kind="bot" title="No apps yet." text="Add one to give this bot more it can do." />
+          <EmptyCard kind="bot" title="No apps yet." text="Add one to give this Brick more it can do." />
           <div>
             <Button variant="outline" className="h-11" onClick={() => router.push('/apps/check#botId=' + encodeURIComponent(botId))}>
               <Plus aria-hidden="true" /> Add your own app
@@ -380,7 +380,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                           <AlertDialogTitle>Delete app</AlertDialogTitle>
                           <AlertDialogDescription>
                             Are you sure you want to delete &ldquo;{server.name}&rdquo;? This action cannot be
-                            undone. The bot will lose access to this app.
+                            undone. The Brick will lose access to this app.
                           </AlertDialogDescription>
                         </AlertDialogHeader>
                         <AlertDialogFooter>
