@@ -66,6 +66,8 @@ export async function POST(request: NextRequest) {
     });
 
     if (!provider) {
+      // A website report sent again after its key was removed cannot be kept: a row needs its key. Said here, so it is never lost in silence
+      if (acknowledged) console.error('A website reply was not recorded, its key is gone:', { botId, providerId, tokensUsed, timestamp });
       return NextResponse.json(
         { error: 'Provider not found' },
         { status: 404 }

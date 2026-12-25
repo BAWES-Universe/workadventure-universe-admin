@@ -39,6 +39,7 @@ import {
   claimTurn,
   deleteVisitorChat,
   finishTurn,
+  turnSchema,
   hashIp,
   openBytes,
   outbox,
@@ -251,6 +252,14 @@ run('a Brick on its owner’s website, in a real database', () => {
     const other = await visitor('203.0.113.4');
     await expect(claimTurn(turn(other, '203.0.113.4', 'hello', first.turnId))).rejects.toMatchObject({ status: 409 });
     await expect(visitorChat(siteKey, `${token}x`)).rejects.toMatchObject({ code: 'chat_gone' });
+  });
+
+  it('keeps words that carry a NUL character without it, so closing never fails for good', async () => {
+    const token = await visitor('203.0.113.14');
+    const first = turnSchema.parse(turn(token, '203.0.113.14', 'Do you\u0000 teach?'));
+    expect(await claimTurn(first)).toMatchObject({ allowed: true });
+    await finishTurn(first.turnId, { failed: false, text: 'Yes,\u0000 two of them.' });
+    expect((await visitorChat(siteKey, token)).messages.map((one) => one.text)).toEqual(['Do you teach?', 'Yes, two of them.']);
   });
 
   it('stops one visitor at their limit, also from a fresh chat, and says when', async () => {

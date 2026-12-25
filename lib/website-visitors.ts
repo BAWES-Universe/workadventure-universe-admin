@@ -367,12 +367,15 @@ async function filesOfVisitor(visitorId: string, ids: string[]) {
 /** Which limit stopped a visitor's reply. `resetsAt` only when that limit has a time to give. */
 export type WebsiteLimit = { kind: 'visitor' | 'total' | 'owner' | 'unavailable'; resetsAt: string | null };
 
+/** The database holds no NUL character: left in, keeping the words fails, and the same request fails again each time it is sent. */
+const withoutNul = (value: unknown) => (typeof value === 'string' ? value.replaceAll('\u0000', '') : value);
+
 export const turnSchema = z
   .object({
     key: z.string().max(40),
     token: z.string().max(100),
     turnId: z.string().regex(/^[A-Za-z0-9._:-]{8,64}$/),
-    message: z.string().max(200_000),
+    message: z.preprocess(withoutNul, z.string().max(200_000)),
     files: z.array(z.string().uuid()).max(FILES_MAX).default([]),
     ip: z.string().max(100).default(''),
   })
@@ -566,7 +569,7 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
 }
 
 /** `called`: whether the AI provider was called for this try. */
-export const finishSchema = z.object({ failed: z.boolean().default(false), text: z.string().max(200_000).default(''), called: z.boolean().default(true), attempt: z.string().max(64).optional() }).strict();
+export const finishSchema = z.object({ failed: z.boolean().default(false), text: z.preprocess(withoutNul, z.string().max(200_000).default('')), called: z.boolean().default(true), attempt: z.string().max(64).optional() }).strict();
 
 /** A try that failed before any call was made costs nothing and stops counting. */
 async function giveBack(reply: WebsiteReply, now: Date) {
@@ -621,7 +624,7 @@ export const handoffSchema = z
     key: z.string().max(40),
     token: z.string().max(100),
     requestId: z.string().regex(/^[A-Za-z0-9._:-]{8,64}$/),
-    question: z.string().trim().min(1).max(4000),
+    question: z.preprocess(withoutNul, z.string().trim().min(1).max(4000)),
     email: z.union([z.string().trim().email().max(254), z.literal('')]).default(''),
     // Nothing is attached unless the visitor ticked it
     includeChat: z.boolean().default(false),
