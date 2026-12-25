@@ -5,8 +5,8 @@
 // only after it has been restored and counted; any copy of a source that suddenly has far less is held.
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, relative } from 'node:path';
+import { readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { LOCK_REFUSED, Safe, SHRANK } from './errors.mjs';
@@ -171,13 +171,14 @@ export async function keepWhole(env, kind, name, takenAt, file, dir) {
  */
 export async function keepWholeFolder(env, name, takenAt, path, dir, { count, percent }) {
   const packed = join(dir, wholeName(takenAt));
-  const entries = await readdir(path, { recursive: true, withFileTypes: true });
-  const files = entries.filter((entry) => !entry.isDirectory()).length;
+  const files = (await folderFiles(path)).length;
   if (dropped(count, files, percent)) throw new Safe(`the folder was emptied while it was copied: ${files} of ${count} files were left to pack`);
   const names = join(dir, 'names');
-  await writeFile(names, entries.map((entry) => `${relative(path, join(entry.parentPath, entry.name))}\0`).join(''), { mode: 0o600 });
-  // GNU tar ends with 1 when a file changed while it was read, which a folder in use does. One that shrank is not whole
-  await run('tar', ['-czf', packed, '-C', path, '--no-recursion', '--null', '--verbatim-files-from', '-T', names]).catch((error) => {
+  await findUnder(path, [], names);
+  // GNU tar ends with 1 when a file changed while it was read, which a folder in use does. One that shrank is not whole,
+  // and its line must not be crowded out of what is kept of tar's words: it is the only warning left on
+  const quiet = ['--warning=none', '--warning=file-shrank'];
+  await run('tar', ['-czf', packed, ...quiet, '-C', path, '--no-recursion', '--null', '--verbatim-files-from', '-T', names]).catch((error) => {
     if (!error.message.startsWith('tar exited 1:') || error.message.includes(SHRANK)) throw error;
   });
   await send(env, 'dir', name, packed);
@@ -248,10 +249,19 @@ export async function bucketFiles(source, file) {
   return count;
 }
 
-/** The names of a folder's files, relative to the folder. */
+/** Everything under a folder that passes `rules`, NUL after each, written to `file` exactly as the disk names it. */
+const findUnder = (path, rules, file) => run('find', ['.', '-mindepth', '1', ...rules, '-print0'], { cwd: path, stdoutFile: file });
+
+/**
+ * The names of a folder's files, relative to the folder. A name is not always valid UTF-8, so each is one character a
+ * byte (latin1): `Buffer.from(name, 'latin1')` gives the name on disk back.
+ */
 export async function folderFiles(path) {
-  const entries = await readdir(path, { recursive: true, withFileTypes: true });
-  return entries.filter((entry) => !entry.isDirectory()).map((entry) => relative(path, join(entry.parentPath, entry.name))).sort();
+  return withTempDir(async (dir) => {
+    const file = join(dir, 'files');
+    await findUnder(path, ['!', '-type', 'd'], file);
+    return (await readFile(file, 'latin1')).split('\0').filter(Boolean).map((name) => name.slice(2)).sort();
+  });
 }
 
 const SAMPLE = 20;

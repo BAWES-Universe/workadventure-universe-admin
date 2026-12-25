@@ -10,11 +10,11 @@ export const setTimeLimit = (minutes) => (limitMs = minutes * 60_000);
 export const timeLimitMs = () => limitMs;
 
 /** Runs a program without a shell, within the time limit. Resolves with what it printed. */
-export function run(command, args, { env, bare = false, input, stdinFile, stdoutFile, timeoutMs = limitMs } = {}) {
+export function run(command, args, { cwd, env, bare = false, input, stdinFile, stdoutFile, timeoutMs = limitMs } = {}) {
   const program = basename(command);
   return new Promise((resolve, reject) => {
     // `bare`: the program gets `env` and nothing else of this job's
-    const child = spawn(command, args, { env: bare ? env : { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { cwd, env: bare ? env : { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
     children.add(child);
     let stdout = '';
     let stderr = '';

@@ -548,20 +548,27 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       t.after(() => rm(bin, { recursive: true, force: true }));
       // tar ends with 1 when a file changed while it was read
       // $GONE goes away between the names being listed and tar reading them
-      const fake = ['#!/bin/sh', 'case "$1" in -czf) [ -n "$GONE" ] && rm "$4/$GONE"; "$REAL" "$@" || exit $?; echo "tar: ./a: $SAYS" >&2; exit 1;; esac', 'exec "$REAL" "$@"'];
+      const fake = ['#!/bin/sh', 'case "$1" in -czf) [ -n "$GONE" ] && rm "$6/$GONE"; "$REAL" "$@" || exit $?; echo "tar: ./a: $SAYS" >&2; exit 1;; esac', 'exec "$REAL" "$@"'];
       await writeFile(join(bin, 'tar'), `${fake.join('\n')}\n`, { mode: 0o755 });
       const stuff = join(dir, 'busy');
       for (let n = 0; n < 12; n++) await put(join(stuff, 'deep', `file-${n}`), 'x');
       // Names are handed to tar as they are
       await put(join(stuff, '-dash\nand a line break'), 'x');
       await mkdir(join(stuff, 'empty'));
+      // And a folder and a file whose names are not valid UTF-8
+      await run('sh', ['-c', 'mkdir "$1/$(printf "odd\\377")" && echo x > "$1/$(printf "odd\\377/name\\376")"', 'sh', stuff]);
       const REAL = (await run('sh', ['-c', 'command -v tar'])).trim();
       const own = { ...common, BACKUP_NAME: 'busy', BACKUP_DIR_X: stuff, BACKUP_STATE_DIR: join(dir, 'state-busy'), RESTIC_REPOSITORY: join(dir, 'repository-busy') };
       const packing = (SAYS, GONE = '') => backupOnce({ PATH: `${bin}:${process.env.PATH}`, REAL, SAYS, GONE }, own);
       const report = await packing('file changed as we read it');
       assert.equal(item(report, 'dir', 'x').ok, true, JSON.stringify(report.items));
       await restore(['dir', 'x', join(dir, 'busy-back'), '--locked', '--until', new Date(Date.now() + 1000).toISOString()], {}, own);
-      assert.deepEqual((await readdir(join(dir, 'busy-back'), { recursive: true })).sort(), (await readdir(stuff, { recursive: true })).sort());
+      const listed = async (path) => (await run('sh', ['-c', 'cd "$1" && find . | LC_ALL=C sort | od -c', 'sh', path]));
+      assert.equal(await listed(join(dir, 'busy-back')), await listed(stuff));
+      // The names survive the list of what existed too: nothing is taken for deleted
+      assert.ok((await listAgain(own)).every((i) => i.ok));
+      await restore(['dir', 'x', join(dir, 'busy-again'), '--until', new Date(Date.now() + 2000).toISOString()], {}, own);
+      assert.equal(await listed(join(dir, 'busy-again')), await listed(stuff));
       assert.match(item(await packing('File shrank by 3 bytes; padding with zeros'), 'dir', 'x').error, /a file shrank/);
       assert.match(item(await packing('file changed as we read it', 'deep/file-3'), 'dir', 'x').error, /tar exited 2/);
     });

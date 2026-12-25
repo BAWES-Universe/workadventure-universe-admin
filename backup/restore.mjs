@@ -14,8 +14,8 @@
 // An address can be given as env:NAME, to be read from that variable instead of the command line.
 import { once } from 'node:events';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { mkdir, readdir, readFile, rm, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { finished, pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { parseArgs } from 'node:util';
@@ -26,7 +26,7 @@ import { dropped } from './guard.mjs';
 import { stopOnSignal, takeRunLock, withTempDir } from './lifecycle.mjs';
 import { linesOf, readList } from './lists.mjs';
 import { ask, reapplyDeletions, restoreDump, serverMajor } from './postgres.mjs';
-import { allSnapshots, bucketCurrent, bucketReplaced, folderStamp, nothingThere, replacedFolders, restoreFolder, sealedRemote, snapshots, stampTime, takeFile, wholeCopiesOf, wholeFolder, wholeRemote } from './store.mjs';
+import { allSnapshots, bucketCurrent, bucketReplaced, folderFiles, folderStamp, nothingThere, replacedFolders, restoreFolder, sealedRemote, snapshots, stampTime, takeFile, wholeCopiesOf, wholeFolder, wholeRemote } from './store.mjs';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -148,10 +148,10 @@ async function folder() {
     const list = join(dir, 'names');
     if (!(await listAfter('dir', copy, list))) return console.log('Nothing is known to have been deleted since that copy.');
     const kept = await namesIn(list, 'dir');
-    const files = (await readdir(target, { recursive: true, withFileTypes: true })).filter((entry) => !entry.isDirectory()).map((entry) => join(entry.parentPath, entry.name));
-    const gone = files.filter((path) => !kept.has(relative(target, path)));
+    const files = await folderFiles(target);
+    const gone = files.filter((file) => !kept.has(file));
     if (!force && dropped(files.length, files.length - gone.length, settings.dropPercent)) return refuse(`the list would remove ${gone.length} of ${files.length} files, so none were removed`);
-    for (const path of gone) await rm(path);
+    for (const file of gone) await unlink(Buffer.concat([Buffer.from(`${target}/`), Buffer.from(file, 'latin1')]));
     console.log(`Deleted since that copy, removed again: ${gone.length} files`);
   });
 }
