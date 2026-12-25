@@ -14,6 +14,20 @@ export async function OPTIONS(request: NextRequest) {
 }
 
 const id = z.string().min(1).max(64);
+/**
+ * GitHub is asked without a sign-in, so its small hourly allowance for this server is everybody's: one person's links take only a
+ * part of it. Kept in this process.
+ */
+const LINKS_PER_HOUR = 10;
+const linkLooks = new Map<string, number[]>();
+function mayLook(userId: string, now: number = Date.now()): boolean {
+  const recent = (linkLooks.get(userId) ?? []).filter((at) => at > now - 60 * 60_000);
+  if (recent.length >= LINKS_PER_HOUR) return false;
+  linkLooks.set(userId, [...recent, now]);
+  if (linkLooks.size > 10_000) linkLooks.delete(linkLooks.keys().next().value!);
+  return true;
+}
+
 /** A ZIP of a skill is small (its text is at most 400 KB unpacked); this is room to spare, in base64. */
 const MAX_ZIP_CHARS = 1_400_000;
 
@@ -30,11 +44,11 @@ const changeSchema = z.discriminatedUnion('action', [
 ]);
 
 /** Only its owner: for anyone else the answer is the same as for a Brick that does not exist. */
-async function ownBrick(request: NextRequest, botId: string): Promise<NextResponse | null> {
+async function ownBrick(request: NextRequest, botId: string): Promise<{ refused: NextResponse; userId?: undefined } | { refused?: undefined; userId: string }> {
   const owner = await brickOwner(request);
-  if (owner.response) return owner.response;
+  if (owner.response) return { refused: owner.response };
   const brick = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
-  return brick && ownsBrick(brick, owner.userId) ? null : brickJson(request, { error: 'Brick not found' }, 404);
+  return brick && ownsBrick(brick, owner.userId) ? { userId: owner.userId } : { refused: brickJson(request, { error: 'Brick not found' }, 404) };
 }
 
 function failed(request: NextRequest, error: unknown) {
@@ -52,7 +66,7 @@ const gone = (request: NextRequest) => brickJson(request, { error: 'Skill not fo
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id: botId } = await params;
-    const refused = await ownBrick(request, botId);
+    const { refused } = await ownBrick(request, botId);
     if (refused) return refused;
     const skill = request.nextUrl.searchParams.get('skill');
     if (!skill) return brickJson(request, await skillsOf(botId));
@@ -67,7 +81,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id: botId } = await params;
-    const refused = await ownBrick(request, botId);
+    const { refused, userId } = await ownBrick(request, botId);
     if (refused) return refused;
     const parsed = changeSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return brickJson(request, { error: 'Invalid input data', details: parsed.error.issues }, 400);
@@ -76,6 +90,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       case 'look':
       case 'zip':
       case 'file': {
+        if (change.action === 'look' && !mayLook(userId)) return brickJson(request, { error: 'link_busy' }, 429);
         const looked = await lookAt(
           botId,
           change.action === 'look' ? { link: change.link } : change.action === 'zip' ? { zip: Buffer.from(change.data, 'base64') } : { files: [{ path: 'SKILL.md', text: change.text }] },

@@ -20,6 +20,7 @@ import {
   setSkillOn,
   skillOf,
   skillsOf,
+  stillWanted,
   takeVerdict,
   teachSkill,
 } from '@/lib/brick-skills';
@@ -83,6 +84,25 @@ run('a Brick’s skills', () => {
     expect((await enabledSkills([brick])).get(brick)).toEqual([{ name: 'pdf', title: 'PDF forms', description: 'Fill in PDF forms.', third: true }]);
     expect(await readSkillFile(brick, 'pdf')).toMatchObject({ files: ['SKILL.md'] });
     expect(await readSkillFile(brick, 'pdf', 'other.md')).toBeNull();
+  });
+
+  it('says what a draft would replace, who wrote a file as it is read, and whether a check is still wanted', async () => {
+    await teachSkill(brick, 'pdf', 'Fill it with my address.');
+    const id = await look();
+    expect(await skillOf(brick, id)).toMatchObject({ replaces: { title: 'pdf', source: 'taught' } });
+    expect(await readSkillFile(brick, 'pdf')).toMatchObject({ third: false });
+
+    const check = await claim();
+    expect(await stillWanted(id, check.lease)).toBe(true);
+    expect(await stillWanted(id, randomUUID())).toBe(false);
+    await takeVerdict(id, check.lease, true, '');
+    await addSkill(brick, id);
+    expect(await readSkillFile(brick, 'pdf')).toMatchObject({ third: true });
+
+    const next = await look();
+    const again = await claim();
+    await cancelDraft(brick, next);
+    expect(await stillWanted(next, again.lease)).toBe(false);
   });
 
   it('never adds a harmful one, and drops its files', async () => {

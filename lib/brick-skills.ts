@@ -52,6 +52,8 @@ export interface SkillDetail extends Omit<SkillCard, 'files'> {
   reason: string | null;
   /** A check that has not run yet because the Brick's AI cannot be used right now. */
   waiting?: 'ai' | 'usage';
+  /** For a draft: the skill of the same name it would take the place of. */
+  replaces?: { title: string; source: SkillSource };
   files: SkillFile[];
 }
 
@@ -102,7 +104,15 @@ export async function skillOf(botId: string, id: string, now: Date = new Date())
     if ((await ownAiState(botId)) !== 'ready') waiting = 'ai';
     else if (!(await mayUse(bot, now))) waiting = 'usage';
   }
-  return { ...cardOf(row), status: row.status as SkillStatus, reason: row.reason, ...(waiting ? { waiting } : {}), files: filesOf(row) };
+  const same = row.status === 'added' ? null : await prisma.brickSkill.findFirst({ where: { botId, name: row.name, status: 'added' }, select: { title: true, source: true } });
+  return {
+    ...cardOf(row),
+    status: row.status as SkillStatus,
+    reason: row.reason,
+    ...(waiting ? { waiting } : {}),
+    ...(same ? { replaces: { title: same.title, source: same.source as SkillSource } } : {}),
+    files: filesOf(row),
+  };
 }
 
 export type SkillFrom = { link: string } | { zip: Buffer } | { files: SkillFile[] };
@@ -212,6 +222,9 @@ export interface EnabledSkill {
   third?: boolean;
 }
 
+/** Written by someone other than its owner or us. */
+const byOthers = (source: string) => source === 'link' || source === 'file';
+
 /** What the bot server tells a Brick: the skills that are on. */
 export async function enabledSkills(botIds: string[]): Promise<Map<string, EnabledSkill[]>> {
   const rows = botIds.length
@@ -223,18 +236,18 @@ export async function enabledSkills(botIds: string[]): Promise<Map<string, Enabl
     : [];
   const byBot = new Map<string, EnabledSkill[]>();
   for (const { botId, name, title, description, source } of rows) {
-    byBot.set(botId, [...(byBot.get(botId) ?? []), { name, title, description, ...(source === 'link' || source === 'file' ? { third: true } : {}) }]);
+    byBot.set(botId, [...(byBot.get(botId) ?? []), { name, title, description, ...(byOthers(source) ? { third: true } : {}) }]);
   }
   return byBot;
 }
 
-/** One file of a skill that is on, for the Brick to read; SKILL.md when no file is named. */
-export async function readSkillFile(botId: string, name: string, path = 'SKILL.md'): Promise<{ text: string; files: string[] } | null> {
-  const row = await prisma.brickSkill.findFirst({ where: { botId, name, status: 'added', on: true }, select: { files: true } });
+/** One file of a skill that is on, for the Brick to read; SKILL.md when no file is named. Who wrote it is said with the words themselves. */
+export async function readSkillFile(botId: string, name: string, path = 'SKILL.md'): Promise<{ text: string; files: string[]; third: boolean } | null> {
+  const row = await prisma.brickSkill.findFirst({ where: { botId, name, status: 'added', on: true }, select: { files: true, source: true } });
   if (!row) return null;
   const files = filesOf(row);
   const file = files.find((one) => one.path === path.replace(/^\.\//, ''));
-  return file ? { text: file.text, files: files.map((one) => one.path) } : null;
+  return file ? { text: file.text, files: files.map((one) => one.path), third: byOthers(row.source) } : null;
 }
 
 export interface SkillCheck {
@@ -276,6 +289,16 @@ export async function claimCheck(now: Date = new Date()): Promise<SkillCheck | n
     return { id: row.id, lease, botId: row.botId, userId: row.bot.owner!.uuid, title: row.title, files: filesOf(row) };
   }
   return null;
+}
+
+/**
+ * Asked before each part of a check: whether it is still wanted (not cancelled or replaced) and the owner still has usage for it.
+ * A yes keeps the check with this server for another lease.
+ */
+export async function stillWanted(id: string, lease: string, now: Date = new Date()): Promise<boolean> {
+  const row = await prisma.brickSkill.findFirst({ where: { id, lease, status: 'checking', bot: LIVE_BRICK }, select: { bot: { select: { ownerId: true, aiProviderRef: true } } } });
+  if (!row || !(await mayUse(row.bot, now))) return false;
+  return (await prisma.brickSkill.updateMany({ where: { id, lease, status: 'checking' }, data: { claimedUntil: new Date(now.getTime() + LEASE_MS) } })).count > 0;
 }
 
 /** What the check found. A harmful skill's files are dropped: there is nothing more to do with them. */

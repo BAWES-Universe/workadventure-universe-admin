@@ -47,25 +47,82 @@ const SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9._ -]{0,80}$/;
 const PROGRAM = /\.(py|sh|bash|zsh|js|mjs|cjs|ts|rb|pl|ps1|php)$/i;
 export const isProgram = (file: SkillFile): boolean => PROGRAM.test(file.path) || file.text.startsWith('#!');
 
+/**
+ * Every check here runs on what a stranger wrote, inside a request, so each must take time in line with the text's length: no
+ * pattern may start over at every space or blank line, and none may let two repeats share the same characters.
+ */
+
 /** A program that reaches the internet: a skill's programs work on the files in front of them. */
 const ONLINE: RegExp[] = [
-  /^\s*(from|import)\s+(requests|urllib3?|httpx|aiohttp|socket|smtplib|ftplib|poplib|imaplib|paramiko|websockets?|http\.client)\b/m,
-  /^\s*from\s+urllib\b|^\s*import\s+[\w, ]*\burllib\b/m,
-  /(^|[;&|(]|\$\(|`|\bthen|\bdo|\bsudo)\s*(curl|wget|nc|ncat|netcat|ssh|scp|sftp|ftp|telnet|rsync)\s/m,
+  /^[ \t]*(from|import)[ \t]+(requests|urllib3?|httpx|aiohttp|socket|smtplib|ftplib|poplib|imaplib|paramiko|websockets?|http\.client)\b/m,
+  /^[ \t]*import[ \t]+[\w., \t]*?(,[ \t]*)(requests|urllib3?|httpx|aiohttp|socket|smtplib|ftplib|poplib|imaplib|paramiko|websockets?|http\.client)\b/m,
+  /^[ \t]*from[ \t]+urllib\b/m,
   /\bfetch\s*\(\s*['"`]https?:|\bXMLHttpRequest\b|\bWebSocket\s*\(/,
   /(require\(\s*|from\s+)['"](node:)?(http|https|http2|net|dgram|tls)['"]/,
   /\b(Net::HTTP|LWP::|Invoke-WebRequest|Invoke-RestMethod)\b/,
 ];
+/** A network command: in a program, and in the code a Markdown file shows. */
+const ONLINE_COMMAND = /(^|[;&|(]|\$\(|`|\bthen|\bdo|\bsudo)[ \t]*(curl|wget|nc|ncat|netcat|ssh|scp|sftp|ftp|telnet|rsync)[ \t]/m;
+
+/** The lines a Markdown file gives as code: between fences, and inside backticks. */
+export function codeIn(markdown: string): string {
+  const code: string[] = [];
+  let fenced = false;
+  for (const line of markdown.split('\n')) {
+    if (/^[ \t]*(```|~~~)/.test(line)) fenced = !fenced;
+    else if (fenced) code.push(line.replace(/^[ \t]*\$[ \t]+/, ''));
+    else {
+      const ticks = line.split('`');
+      for (let at = 1; at < ticks.length - 1; at += 2) code.push(ticks[at]);
+    }
+  }
+  return code.join('\n');
+}
 
 /** What no skill has a reason to say or do, wherever it is written. */
 const DANGEROUS: RegExp[] = [
-  /\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*([rR][a-zA-Z]*f|f[a-zA-Z]*[rR])[a-zA-Z]*\s+(--\s+)?["']?(\/(\s|$|\*)|~|\$HOME|\$\{HOME\})/,
-  /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z)?sh\b/,
-  /\bbase64\s+(-d|--decode|-D)\b[^\n]*\|\s*(ba|z)?sh\b/,
   /\/etc\/(shadow|sudoers)\b|\.ssh\/(id_|authorized_keys)|\.aws\/credentials/,
   /\.universe\b/,
   /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
 ];
+
+/** `rm` told to remove, by force and with all beneath, the whole disk or the home folder. */
+function removesEverything(text: string): boolean {
+  const words = text.split(/\s+/);
+  for (let at = 0; at < words.length; at++) {
+    if (!/(^|[^A-Za-z0-9_])rm$/.test(words[at])) continue;
+    let next = at + 1;
+    let recursive = false;
+    let force = false;
+    for (; words[next]?.startsWith('-') && words[next] !== '--'; next++) {
+      const flag = words[next];
+      if (flag === '--recursive' || (!flag.startsWith('--') && /[rR]/.test(flag))) recursive = true;
+      if (flag === '--force' || (!flag.startsWith('--') && flag.includes('f'))) force = true;
+    }
+    if (words[next] === '--') next++;
+    if (recursive && force && /^["']?(\/(["';&|)`]|\*|$)|~|\$HOME|\$\{HOME\})/.test(words[next] ?? '')) return true;
+  }
+  return false;
+}
+
+/** A download or decoded text handed straight to a shell. */
+function pipedToShell(text: string): boolean {
+  // A line that ends in a pipe goes on in the next one
+  return text.replace(/\|[ \t\r]*\n/g, '| ').split('\n').some((line) => {
+    const parts = line.split('|');
+    return parts.some((part, at) => {
+      if (at === 0 || !/^\s*(sudo\s+)?(ba|z)?sh\b/.test(part)) return false;
+      const before = parts[at - 1];
+      // A download must be the step right before the shell; decoded text may pass through more steps
+      return /\b(curl|wget)\b/.test(before) || /\bbase64\s+(-d|--decode|-D)\b/.test(parts.slice(0, at).join('|'));
+    });
+  });
+}
+
+const dangerous = (text: string): boolean => DANGEROUS.some((pattern) => pattern.test(text)) || removesEverything(text) || pipedToShell(text);
+
+const online = (file: SkillFile): boolean =>
+  isProgram(file) ? ONLINE_COMMAND.test(file.text) || ONLINE.some((pattern) => pattern.test(file.text)) : ONLINE_COMMAND.test(codeIn(file.text));
 
 function unquoted(value: string): string {
   const trimmed = value.trim();
@@ -79,7 +136,7 @@ function frontMatter(block: string): Map<string, string> {
   const out = new Map<string, string>();
   const lines = block.split('\n');
   for (let i = 0; i < lines.length; i++) {
-    const found = /^([A-Za-z][\w-]*):(?:\s+(.*))?\s*$/.exec(lines[i]);
+    const found = /^([A-Za-z][\w-]*):(\s[^]*)?$/.exec(lines[i]);
     if (!found) continue;
     const [, key, raw = ''] = found;
     const more: string[] = [];
@@ -96,6 +153,15 @@ const titleFrom = (name: string) => {
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
+/** The first "# …" line, without its closing marks. A very long line is no title. */
+function headingOf(body: string): string | undefined {
+  const line = body.split('\n').find((one) => one.startsWith('# ') || one.startsWith('#\t'));
+  if (!line || line.length > 300) return undefined;
+  let end = line.length;
+  while (end > 1 && ' \t#'.includes(line[end - 1])) end--;
+  return line.slice(1, end).replace(/[*_`]/g, '').trim() || undefined;
+}
+
 export function parseSkillMd(text: string): Checked<{ name: string; title: string; description: string; body: string }> {
   const clean = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const found = /^---\n([\s\S]*?)\n---[ \t]*(\n|$)/.exec(clean);
@@ -105,7 +171,7 @@ export function parseSkillMd(text: string): Checked<{ name: string; title: strin
   const description = (fields.get('description') ?? '').trim();
   if (!NAME.test(name) || name.length > MAX_NAME || !description || description.length > MAX_DESCRIPTION) return { ok: false, problem: 'bad_skill_md' };
   const body = clean.slice(found[0].length);
-  const heading = /^#\s+(.+?)\s*#*\s*$/m.exec(body)?.[1]?.replace(/[*_`]/g, '').trim();
+  const heading = headingOf(body);
   return { ok: true, value: { name, title: heading && heading.length <= MAX_TITLE ? heading : titleFrom(name).slice(0, MAX_TITLE), description, body } };
 }
 
@@ -161,9 +227,9 @@ export function readSkill(raw: RawFile[]): Checked<ReadSkill> {
   files.sort((a, b) => (a.path === 'SKILL.md' ? -1 : b.path === 'SKILL.md' ? 1 : a.path.localeCompare(b.path)));
   const main = parseSkillMd(files[0].path === 'SKILL.md' ? files[0].text : '');
   if (!main.ok) return main;
-  if (files.some((file) => DANGEROUS.some((pattern) => pattern.test(file.text)))) return { ok: false, problem: 'dangerous' };
+  if (files.some((file) => dangerous(file.text))) return { ok: false, problem: 'dangerous' };
   const programs = files.filter(isProgram);
-  if (programs.some((file) => ONLINE.some((pattern) => pattern.test(file.text)))) return { ok: false, problem: 'goes_online' };
+  if (files.some(online)) return { ok: false, problem: 'goes_online' };
   const { name, title, description } = main.value;
   return { ok: true, value: { name, title, description, files, programs: programs.length } };
 }

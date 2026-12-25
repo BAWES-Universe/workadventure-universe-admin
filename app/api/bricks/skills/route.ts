@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
-import { claimCheck, putBackCheck, readSkillFile, takeVerdict } from '@/lib/brick-skills';
+import { claimCheck, putBackCheck, readSkillFile, stillWanted, takeVerdict } from '@/lib/brick-skills';
 
 export const runtime = 'nodejs';
 
@@ -11,6 +11,7 @@ const held = { id, lease: z.string().uuid() };
 
 const bodySchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('claim') }).strict(),
+  z.object({ action: z.literal('wanted'), ...held }).strict(),
   z.object({ action: z.literal('verdict'), ...held, ok: z.boolean(), reason: z.string().max(2000) }).strict(),
   z.object({ action: z.literal('put_back'), ...held, broke: z.boolean() }).strict(),
   z.object({ action: z.literal('read'), botId: id, name: z.string().min(1).max(64), path: z.string().min(1).max(300).optional() }).strict(),
@@ -18,7 +19,7 @@ const bodySchema = z.discriminatedUnion('action', [
 
 /**
  * POST /api/bricks/skills (service token only): the bot server's side of skills. `claim` hands out at most one draft to check on the
- * Brick's own AI, `verdict` says what the check found, and `read` gives the Brick one file of a skill that is on.
+ * Brick's own AI, `wanted` asks before each part whether to go on, `verdict` says what the check found, and `read` gives the Brick one file of a skill that is on.
  */
 export async function POST(request: NextRequest) {
   try {
@@ -29,6 +30,8 @@ export async function POST(request: NextRequest) {
     switch (body.action) {
       case 'claim':
         return NextResponse.json({ check: await claimCheck() });
+      case 'wanted':
+        return NextResponse.json({ wanted: await stillWanted(body.id, body.lease) });
       case 'verdict':
         return NextResponse.json({ ok: await takeVerdict(body.id, body.lease, body.ok, body.reason) });
       case 'put_back':
