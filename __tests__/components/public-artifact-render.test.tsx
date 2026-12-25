@@ -22,23 +22,18 @@ const mount = (markdown = false, opening = receipt) => {
   const frame = container.querySelector('iframe')!;
   return { container, frame, unmount };
 };
+/** What was last asked of the page in the frame. */
+let question: { universe: string; ask: number };
+const asked = jest.fn((message: typeof question) => { question = message; });
+/** The answer the page gives to the last question put to it. */
+const answer = () => ({ universe: DRAWN, ask: question.ask });
 /** What the page in a frame posts to the page around it. */
-const say = async (source: Window | null, data: unknown = { universe: DRAWN }) => {
+const say = async (source: Window | null, data: unknown = answer()) => {
   await act(async () => { window.dispatchEvent(new MessageEvent('message', { source, data })); });
 };
-/** The frame loads, and the page in it says it was drawn. */
-/** What the page posted to itself and has not yet had back (jsdom would deliver it without saying who sent it). */
-let notes: unknown[];
-const caughtUp = async () => {
-  for (const note of notes.splice(0)) await say(window, note);
-};
-/** The frame loads, and the page around it has caught up with what was said before. */
-const load = async (frame: HTMLIFrameElement) => {
-  fireEvent.load(frame);
-  await caughtUp();
-};
+/** The frame loads, and the page in it answers that it was drawn. */
 const draw = async (frame: HTMLIFrameElement) => {
-  await load(frame);
+  fireEvent.load(frame);
   await say(frame.contentWindow);
 };
 let navigation: string;
@@ -53,8 +48,17 @@ beforeEach(() => {
   visible = 'visible';
   ready = 'interactive';
   paints.clear();
-  notes = [];
-  jest.spyOn(window, 'postMessage').mockImplementation((note: unknown) => { notes.push(note); });
+  asked.mockClear();
+  const real = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow')!;
+  const spied = new WeakSet<Window>();
+  jest.spyOn(HTMLIFrameElement.prototype, 'contentWindow', 'get').mockImplementation(function (this: HTMLIFrameElement) {
+    const inner = real.get!.call(this) as Window;
+    if (inner && !spied.has(inner)) {
+      spied.add(inner);
+      inner.postMessage = asked as unknown as Window['postMessage'];
+    }
+    return inner;
+  });
   let serial = 0;
   Object.defineProperties(performance, {
     getEntriesByType: { configurable: true, value: () => [{ type: navigation, activationStart }] },
@@ -94,52 +98,37 @@ it('asks a page that loaded before anyone was listening, with a session only whe
   const token = 'orb_sess_v2_' + 'c'.repeat(64);
   sessionStorage.setItem(SESSION_STORAGE_KEY, token);
   ready = 'complete';
-  const asked = jest.fn();
-  const real = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow')!;
-  const spied = new WeakSet<Window>();
-  jest.spyOn(HTMLIFrameElement.prototype, 'contentWindow', 'get').mockImplementation(function (this: HTMLIFrameElement) {
-    const inner = real.get!.call(this) as Window;
-    if (inner && !spied.has(inner)) {
-      spied.add(inner);
-      inner.postMessage = asked;
-    }
-    return inner;
-  });
   const { frame } = mount(false, { ...receipt, signedIn: true });
-  expect(asked).toHaveBeenCalledWith({ universe: DRAWN + '?' }, '*');
+  expect(asked).toHaveBeenCalledWith({ universe: DRAWN + '?', ask: 0 }, '*');
   await say(frame.contentWindow);
   settle();
   expect(sent.mock.calls[0][1].headers.Authorization).toBe('Bearer ' + token);
 });
 
 it.each([
-  ['another window', () => window, { universe: DRAWN }],
-  ['no window', () => null, { universe: DRAWN }],
-  ['other words from the page', (frame: HTMLIFrameElement) => frame.contentWindow, { rendered: true, artifactHeight: 100 }],
-  ['a bare string from the page', (frame: HTMLIFrameElement) => frame.contentWindow, DRAWN],
+  ['an answer from another window', () => window, () => answer()],
+  ['an answer from no window', () => null, () => answer()],
+  ['a page that answers no question', (frame: HTMLIFrameElement) => frame.contentWindow, () => ({ universe: DRAWN })],
+  ['other words from the page', (frame: HTMLIFrameElement) => frame.contentWindow, () => ({ rendered: true, ask: question.ask })],
+  ['a bare string from the page', (frame: HTMLIFrameElement) => frame.contentWindow, () => DRAWN],
 ])('never takes a load alone, or %s, for a render', async (_, source, data) => {
   const { frame } = mount();
-  await load(frame);
-  await say(source(frame), data);
+  fireEvent.load(frame);
+  await say(source(frame), data());
   settle();
   expect(sent).not.toHaveBeenCalled();
 });
 
-it('asks the page that has loaded, and forgets what was said in that window before it', async () => {
+it('asks the page that has loaded, and takes no answer that an earlier document in that window gave', async () => {
   const { frame } = mount();
-  const asked = jest.fn();
-  frame.contentWindow!.postMessage = asked;
-  // Said by a page that was replaced before it finished loading: heard before the load, or still arriving after it
-  await say(frame.contentWindow);
+  // Given by a page that was replaced before it finished loading: heard before the load, or still arriving after it
+  const earlier = answer();
+  await say(frame.contentWindow, earlier);
   fireEvent.load(frame);
-  await say(frame.contentWindow);
+  expect(question.ask).not.toBe(earlier.ask);
+  await say(frame.contentWindow, earlier);
   settle();
   expect(sent).not.toHaveBeenCalled();
-  asked.mockClear();
-  await caughtUp();
-  settle();
-  expect(sent).not.toHaveBeenCalled();
-  expect(asked).toHaveBeenCalledWith({ universe: DRAWN + '?' }, '*');
   await say(frame.contentWindow);
   settle();
   expect(sent).toHaveBeenCalledTimes(1);
@@ -153,7 +142,7 @@ it.each(['no load', 'hidden', 'offscreen', 'transparent', 'closed', 'error', 'se
   const { frame, unmount } = mount();
   if (scenario === 'offscreen') frame.getBoundingClientRect = () => new DOMRect(-500, 0, 300, 300);
   if (scenario === 'transparent') frame.style.opacity = '0';
-  if (scenario !== 'no load') await load(frame);
+  if (scenario !== 'no load') fireEvent.load(frame);
   await say(frame.contentWindow);
   if (scenario === 'error') fireEvent.error(frame);
   if (scenario === 'second load') fireEvent.load(frame);

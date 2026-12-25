@@ -16,12 +16,10 @@ function visible(frame: HTMLIFrameElement): boolean {
     style.visibility === 'visible' && style.opacity !== '0' && style.display !== 'none';
 }
 
-// What a served page says to its parent once it has loaded (the script added to it, lib/page-links.ts), and the question
-// that asks a page that may have loaded before anyone here was listening.
+// The question put to the page in the frame and its answer (the script added to it, lib/page-links.ts). Each question has a
+// number that the answer repeats, so what an earlier document in the same window said, also when it arrives late, is not
+// taken for the page that is there now.
 const DRAWN = 'universe-artifact-drawn';
-// What this page posts to itself when the frame loads. Messages arrive in the order they were posted, so once this one is
-// back, nothing an earlier document in the frame said is still on its way.
-const CAUGHT_UP = 'universe-artifact-caught-up';
 
 // A browser fires iframe load even for error pages, and hides the status of a file on another origin, so only the page
 // itself can say it was drawn. It is given no token, and one that can say so is running. A page without the line, and a
@@ -68,7 +66,7 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
     let loaded = document.readyState === 'complete';
     let cancelled = false;
     let drawn = false;
-    let behind = false;
+    let asked = 0;
     let paint: number | undefined;
     function cancel() {
       cancelled = true;
@@ -88,32 +86,25 @@ export function PublicArtifactRender({ artifactId, opening, markdown }: { artifa
       });
     }
     function ask() {
-      if (!markdown) frame?.contentWindow?.postMessage({ universe: `${DRAWN}?` }, '*');
+      if (!markdown) frame?.contentWindow?.postMessage({ universe: `${DRAWN}?`, ask: asked }, '*');
     }
     function loadedOnce() {
       if (loaded) return cancel();
       loaded = true;
       if (markdown) return check();
-      // What an earlier document in this window said is not about this one: it is dropped, also what is still arriving, and
-      // then the one that has loaded is asked
+      // What an earlier document in this window said is not about this one, also what is still arriving: only an answer to
+      // the question put now counts
       drawn = false;
-      behind = true;
-      window.postMessage({ universe: CAUGHT_UP }, window.location.origin);
+      asked += 1;
+      ask();
     }
     function hostLoaded() {
       loaded = true;
       check();
     }
     function heard(event: MessageEvent) {
-      if (behind) {
-        if (event.source === window && event.data?.universe === CAUGHT_UP) {
-          behind = false;
-          ask();
-        }
-        return;
-      }
-      // Only the frame's own window, and only those words
-      if (markdown || !frame || event.source !== frame.contentWindow || event.data?.universe !== DRAWN) return;
+      // Only the frame's own window, only those words, and only in answer to the last question
+      if (markdown || !frame || event.source !== frame.contentWindow || event.data?.universe !== DRAWN || event.data.ask !== asked) return;
       drawn = true;
       check();
     }
