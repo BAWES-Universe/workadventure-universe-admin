@@ -79,6 +79,8 @@ export async function POST(request: NextRequest) {
     // Who talked, matched to their Orbit account so the bot page can name them (#491); a guest is only counted
     const talked = typeof talkedUserId === 'string' && talkedUserId ? talkedUserId.slice(0, 255) : null;
     const named = await resolveUsagePerson(talked, isGuest);
+    // A website report is sent again until it is told "tracked", so it is not filed under nobody because a lookup failed just now
+    if (acknowledged && named.lookupFailed) throw new Error('Could not look up whose usage this is');
     const task = readUsageChannel(channel) === 'task';
     // A look Universe AI's vision took at an image for this bot (game: the describe call): that person's Universe AI use, never a reply.
     // A bot server also marks it a greeting, so an Orbit from before this still keeps it out of every reply count; this one stores what it is

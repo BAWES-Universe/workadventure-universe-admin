@@ -601,11 +601,14 @@ export async function finishTurn(turnId: string, input: z.input<typeof finishSch
     await giveBack(reply, now);
     return { turnId };
   }
-  const closed = await prisma.websiteReply.updateMany({ where: { id: reply.id, finishedAt: null }, data: { failed, finishedAt: now } });
-  // A visitor who deleted the chat while it was being written keeps nothing of it
-  if (closed.count && !failed && (await prisma.websiteVisitor.findUnique({ where: { id: reply.visitorId }, select: { id: true } }))) {
-    await prisma.websiteMessage.create({ data: { visitorId: reply.visitorId, turnId, sender: 'brick', text, createdAt: now } });
-  }
+  // Closed and kept in one step: a try is never left marked answered with no words to show for it
+  await prisma.$transaction(async (tx) => {
+    const closed = await tx.websiteReply.updateMany({ where: { id: reply.id, finishedAt: null }, data: { failed, finishedAt: now } });
+    // A visitor who deleted the chat while it was being written keeps nothing of it
+    if (closed.count && !failed && (await tx.websiteVisitor.findUnique({ where: { id: reply.visitorId }, select: { id: true } }))) {
+      await tx.websiteMessage.create({ data: { visitorId: reply.visitorId, turnId, sender: 'brick', text, createdAt: now } });
+    }
+  });
   return { turnId };
 }
 

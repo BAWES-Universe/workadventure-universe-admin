@@ -308,6 +308,22 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect(await prisma.botsAiUsage.count({ where: { botId: brickId } })).toBe(before + 1);
   });
 
+  it('asks for a usage report again when the person it is for could not be looked up', async () => {
+    const quiet = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const down = jest.spyOn(prisma.user, 'findUnique').mockRejectedValueOnce(new Error('away'));
+    const send = () =>
+      reportUsage(
+        request('POST', '/api/bots/ai-usage', { botId: brickId, userId: sara.uuid, isGuest: false, channel: 'website', providerId: serverProviderId, tokensUsed: 7, eventId: `web:${tag}-lookup` }, { Authorization: `Bearer ${SERVICE_TOKEN}` }),
+      );
+    const before = await prisma.botsAiUsage.count({ where: { botId: brickId } });
+    expect((await send()).status).toBe(500);
+    expect(await prisma.botsAiUsage.count({ where: { botId: brickId } })).toBe(before);
+    down.mockRestore();
+    expect((await send()).status).toBe(200);
+    expect(await prisma.botsAiUsage.findFirst({ where: { botId: brickId }, orderBy: { timestamp: 'desc' } })).toMatchObject({ talkedPersonId: sara.id });
+    quiet.mockRestore();
+  });
+
   it('counts visitors’ replies in the owner’s allowance, and stops when it is used up', async () => {
     const token = await visitor('203.0.113.6');
     const claim = await answer(token, '203.0.113.6');
