@@ -194,7 +194,7 @@ export interface MeterSettings {
   speechCeilingSeconds: number | null;
   /** The most of that for one person in a calendar month. */
   speechMemberCeilingSeconds: number | null;
-  /** The most paid voice checks in one minute (UTC clock minute), all together (lib/voice-spend.ts). Empty: VOICE_CALLS_PER_MINUTE. What they may cost is the monthly amount of Decision models. */
+  /** The most paid voice checks in one minute (UTC clock minute), all together (lib/voice-spend.ts). Empty: VOICE_CALLS_PER_MINUTE. Their cost has no ceiling. */
   voiceCallsPerMinute: number | null;
   /** How many days the voice-check decision log is kept (lib/voice-sweep.ts). Empty keeps every row. */
   voiceLogKeepDays: number | null;

@@ -13,7 +13,7 @@ import { ADD_BODY, TRY_BODY, USE_BODY, addAndTry, tryConnection, promoteTried } 
 export const runtime = 'nodejs';
 
 /**
- * GET /api/admin/decisions - the Decision models screens: the connected models, for each check the model in use, the one being
+ * GET /api/admin/decisions - the Automatic checks screens: the connected models, for each check the model in use, the one being
  * tried and where Go back would go. Super admins only.
  */
 export async function GET(request: NextRequest) {

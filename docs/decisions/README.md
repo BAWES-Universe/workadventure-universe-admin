@@ -1,7 +1,7 @@
 # Universe AI "Decisions": the automatic check engine
 
 What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check; the engine also has a Picture check that nothing uses today). It lives in
-`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins see the **Decision models** section of the Universe AI page or use these routes.
+`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins see the **Automatic checks** page (`/admin/checks`) or use these routes.
 
 ## How a setting changes
 
@@ -14,6 +14,22 @@ replaced). There is nothing that turns the engine off or on.
 - Roll back returns to the last validated setting.
 - With no Live setting nothing is approved: versions wait as Checking. That is a state, not a switch.
 - An outage fails safe: the item keeps its state, the check is retried with a growing wait, and a stale answer is dropped.
+
+## What runs by itself
+
+Nothing on the page needs doing once a model is in use.
+
+- **Unsure.** A community page the model is unsure of goes to Universe AI, whichever provider is its Default (`lib/decisions/stronger.ts`), when
+  no second model was chosen for it. It has to answer as sure as the model would. With no Universe AI the page is not listed, as before.
+- **Slow or down.** A community page the model cannot answer goes to Universe AI at once. Only a clear answer decides there; anything else
+  leaves the page waiting and tried again. The model is asked first again for the next page.
+- **Wrong.** Once a day each model in use is asked the made-up test set again (`lib/decisions/health.ts`), which costs a test's worth. One that
+  would now pass a bad item at the bar it runs at is left alone until a later run passes: pages go to Universe AI or wait, and a Brick asks the
+  speaker. A run that could not finish says nothing and is made again in an hour.
+- **Told afterwards.** The page says what was fixed in the last 48 hours. No one is asked anything.
+
+Voice never goes to Universe AI: what people say in a room goes only to the decision model, and when that is unsure or down the speaker is asked.
+Universe AI has not been tried on the made-up set for pages, and what it charges is not told to Orbit (booked with no price).
 
 ## The contract with the listing side (SubjectGate)
 
@@ -146,9 +162,9 @@ A collection is reviewed as one ordered selection. The runner reads the revision
 `collectionCheckSubject` and hands the verdict to `acceptCollectionCheck` in the fenced transaction.
 The collection path needs O2's module, generated client and tables. An absent prerequisite cannot publish a collection.
 
-A super admin adds a model in Orbit, on the Universe AI page under **Decision models** (`lib/decisions/connections.ts`). It is kept in its own
+A super admin adds a model in Orbit, on the **Automatic checks** page (`lib/decisions/connections.ts`). It is kept in its own
 table, `decision_connections`, never as a chat provider a Brick can pick. The add sheet shows what the company does with the words before anything
-is added, asks for the key and the most the test may cost, sends two made-up lines, saves the model and tries it on both jobs (community pages:
+is added, asks for the key, sends two made-up lines, saves the model and tries it on both jobs (community pages:
 their words; voice) on made-up examples only. "Use" makes what was just tried the one that decides. Removing a model that was only the second
 one leaves the job without a second model.
 
@@ -156,24 +172,19 @@ Companies and their wire formats are in `lib/decisions/companies.ts` and `wire.t
 line until "Use", except that a Discover model being tried may also see real published items after a second yes (`watch`). The voice
 model being tried only ever sees made-up lines.
 
-## What checks may spend
+## What checks spend
 
-**No money number lives in code or is pre-filled.** A super admin types two amounts:
-
-- **The most a test may cost.** Typed for each test; empty means no test runs. A test that could cost more is refused before anything is sent.
-  Test spending is booked but does not count against the month.
-- **The most it may cost in a month** (`decision_month`, one row, UTC calendar month). One amount for community pages and voice together. Before
-  every paid Live or watching call its most possible cost is reserved in one conditional update, and settled to the charge afterwards (an unreported
-  charge, or a crash, stays counted at the most). Empty, reached, or unreadable: no call. Pages wait; voice answers `unavailable` and the speaker is asked.
+**There is no money limit and no amount to type.** A check costs a small fraction of a cent, so none waits for a budget. Every paid call is
+still counted before it is sent, at its most possible cost, and settled to the charge afterwards (`decision_month`, one row a UTC month, and the
+books). What stops a call: a model that once charged more than its own price allows (until it is added anew), books that cannot be written, and,
+for voice, the 600 calls a minute (see `voice.md`).
 
 **Retries after a paid answer was rejected** (`bad_schema`, `route_mismatch`, `provider_http_*`): 2 unless another number is saved. That is the
 default `max_retries` of the OpenAI client libraries (https://github.com/openai/openai-python#retries). The runner's retry loops skip a subject that
 used them up.
 
-**A second model** has its own threshold, set from its own answers on the test, and fails the test if it is sure a bad page is fine. Both calls have to
-fit the month before the first is made. A first model's unsure answer is kept on the job (codes only), so a second model that is down does not
-make the first be paid for again. **A charge above the most a price allows** takes that connected model out of use for new calls, under every
-setting that uses it, until it is added anew: nothing is assumed about what the next one would cost.
+**A second model** has its own threshold, set from its own answers on the test, and fails the test if it is sure a bad page is fine. A first
+model's unsure answer is kept on the job (codes only), so a second model that is down does not make the first be paid for again.
 
 Synthetic adapters (only tests register them) are not metered.
 

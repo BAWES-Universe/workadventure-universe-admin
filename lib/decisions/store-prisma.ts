@@ -128,7 +128,8 @@ function build(db: Db): DecisionStore {
     },
 
     async listEvents(slot, limit) {
-      const rows = await db.decisionEvent.findMany({ where: { slot }, orderBy: { createdAt: 'desc' }, take: limit });
+      // The daily test and a stand-in are told on the screen itself; here they would push what a person did off the list
+      const rows = await db.decisionEvent.findMany({ where: { slot, action: { notIn: ['selftest', 'stood_in'] } }, orderBy: { createdAt: 'desc' }, take: limit });
       return rows.map((row) => ({ id: row.id, slot: row.slot as DecisionSlotId, revisionId: row.revisionId, action: row.action, actorId: row.actorId, evidence: row.evidence, createdAt: row.createdAt }) satisfies ChangeEvent & { id: string; createdAt: Date });
     },
     async getConnection(connectionId) {
@@ -221,6 +222,13 @@ function build(db: Db): DecisionStore {
           usedFallback: entry.usedFallback,
         },
       });
+    },
+    async lastSelfTest(slot, revisionId) {
+      // The last run that finished says how it is; one that could not finish only says when it was tried
+      const rows = await db.decisionEvent.findMany({ where: { slot, revisionId, action: 'selftest' }, orderBy: { createdAt: 'desc' }, take: 10, select: { evidence: true, createdAt: true } });
+      if (!rows.length) return null;
+      const results = rows.map((row) => (row.evidence as { passed?: unknown } | null)?.passed);
+      return { passed: results.find((value): value is boolean => typeof value === 'boolean') ?? null, finished: typeof results[0] === 'boolean', at: rows[0].createdAt };
     },
     async getSpend(slot) {
       const [row] = await db.$queryRaw<Array<{ committed: bigint; retries: number | null }>>`

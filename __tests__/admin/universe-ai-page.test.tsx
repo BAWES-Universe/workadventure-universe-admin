@@ -22,14 +22,6 @@ const vision = { ...base, providerId: 'vision', name: 'OpenAI vision', type: 'op
 function answer(providers: unknown[], patch: { ok: boolean; body?: unknown } = { ok: true, body: {} }) {
   fetchMock.mockImplementation((url: string, init?: RequestInit) => {
     if (url === '/api/auth/me') return Promise.resolve({ ok: true, json: () => Promise.resolve({ user: { isSuperAdmin: true } }) });
-    if (url === '/api/admin/decisions') return Promise.resolve({
-      ok: true,
-      json: async () => ({
-        slots: [{ slot: 'discover-check' }, { slot: 'picture-check' }, { slot: 'voice-check', live: { providerId: 'conn', model: 'jev-1.16.0' } }],
-        connections: [{ id: 'conn', company: 'typesafe', name: 'Jev 1.16', keyLast4: '81fa' }],
-        today: { 'voice-check': 12 }, testMicros: {}, month: { limitMicros: null, spentMicros: 0 }, voicePerMinute: { value: 600, typed: false }, termsChecked: '2026-12-23',
-      }),
-    });
     if (init?.method === 'PATCH') return Promise.resolve({ ok: patch.ok, status: patch.ok ? 200 : 400, json: () => Promise.resolve(patch.body) });
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(providers) });
   });
@@ -50,29 +42,11 @@ describe('Universe AI page', () => {
     expect(screen.getByText(/People see one choice, Universe AI: it uses the default below/)).toBeTruthy();
   });
 
-  it('shows one Decision models section: the two jobs and Add', async () => {
+  it('has no decision models on it: they are under Automatic checks', async () => {
     answer([deepseek]);
     render(<AiProvidersPage />);
-    const section = (await screen.findByRole('heading', { name: 'Decision models' })).closest('section')!;
-    for (const text of ['Is this page fine to show everyone?', 'Is this meant for the Brick?', 'Add a decision model']) {
-      expect(await within(section).findByText(text)).toBeTruthy();
-    }
-    expect(within(section).getByTestId('decision-job-voice').getAttribute('href')).toBe('/admin/ai-providers/decisions/voice');
-    expect(within(section).getByTestId('decision-job-voice').textContent).toContain('Jev 1.16');
-    expect(screen.queryByText('Voice check')).toBeNull();
-  });
-
-  it('shows the section right to left in Arabic, with model names kept apart', async () => {
-    const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
-    try {
-      answer([deepseek]);
-      render(<AiProvidersPage />);
-      const name = await screen.findByText('Jev 1.16');
-      expect(name.tagName).toBe('BDI');
-      expect(name.closest('section')?.dir).toBe('rtl');
-    } finally {
-      language.mockRestore();
-    }
+    await screen.findByText('DeepSeek V4 Flash');
+    expect(screen.queryByRole('heading', { name: 'Decision models' })).toBeNull();
   });
 
   it('marks the Default, which can’t be turned off, and counts its bots', async () => {

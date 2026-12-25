@@ -5,7 +5,6 @@ import { useParams } from 'next/navigation';
 import { useIsSuperAdmin } from '@/app/admin/admin-bootstrap-context';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/components/ui/toast';
 import type { ConnectionView } from '@/lib/decisions/connections';
@@ -15,7 +14,7 @@ import { JOBS, isJobId, type JobId } from '@/lib/decisions/jobs';
 import type { DecisionScreen } from '@/lib/decisions/screen';
 import type { SlotTest } from '@/lib/decisions/setup';
 import { PAID_RETRIES, type DecisionSlotId } from '@/lib/decisions/types';
-import { LoadError, LoadingRows, PageHeader, SectionHeader } from '../../../components/ds';
+import { LoadError, LoadingRows, PageHeader, SectionHeader } from '../../components/ds';
 import { Confirm, Dot, Field, Spinner, callDecisions, companyName, day, modelOf, money, problemLine, scoreLine, testProblem, useDecisionScreen, useDraft, type Failure } from '../shared';
 import { useDecisionWords } from '../words';
 
@@ -374,7 +373,7 @@ export default function DecisionJobPage() {
   const { w } = useDecisionWords();
   const job = isJobId(params.job) ? params.job : null;
   const { screen, failed, reload } = useDecisionScreen(isSuperAdmin && !!job);
-  const away = !isSuperAdmin ? '/admin' : job ? null : '/admin/ai-providers';
+  const away = !isSuperAdmin ? '/admin' : job ? null : '/admin/checks';
   useEffect(() => {
     if (away) replacePage(away);
   }, [away, replacePage]);

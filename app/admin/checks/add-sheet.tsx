@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { COMPANIES, OPENROUTER_VENDORS, companyOf, vendorOfModel, type CompanyId, type ModelInfo } from '@/lib/decisions/companies';
 import type { DecisionScreen } from '@/lib/decisions/screen';
 import type { Added } from '@/lib/decisions/setup';
-import { FormSheet } from '../../components/form-sheet';
+import { FormSheet } from '../components/form-sheet';
 import { Ready } from './ready';
 import { Spinner, callDecisions, companyName, day, problemLine } from './shared';
 import { useDecisionWords } from './words';

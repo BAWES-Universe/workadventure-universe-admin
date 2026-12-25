@@ -95,7 +95,7 @@ async function run({ ask, revision, input, started, caller, current, spend, why 
 type LogRow = Pick<VoiceResult, 'outcome' | 'score'> & { reason: VoiceResult['reason'] | VoiceCause | 'limit'; revisionId: string | null; latencyMs: number };
 
 export function createVoiceService(deps: {
-  store: Pick<DecisionStore, 'getSlot' | 'getRevision'>;
+  store: Pick<DecisionStore, 'getSlot' | 'getRevision' | 'lastSelfTest'>;
   ask: AskVoice;
   log: (row: LogRow) => Promise<unknown>;
   /** Reserves and records one paid call before it is sent; null stops it. Absent: no call is ever sent (nothing is assumed). */
@@ -111,6 +111,11 @@ export function createVoiceService(deps: {
       const revision = await deps.store.getRevision(revisionId);
       if (!revision || revision.slot !== 'voice-check' || revision.state !== 'live') return review('route_changed');
       if (!revision.validation?.passed) return review('unavailable');
+      // It got its made-up test lines wrong since: the speaker is asked until it passes again, and nothing is sent to it
+      if ((await deps.store.lastSelfTest('voice-check', revision.id).catch(() => null))?.passed === false) {
+        cause = 'model_stopped';
+        return review('unavailable');
+      }
       return run({
         revision, input, started, caller, ask: deps.ask,
         spend: async (maximumMicros) => (deps.spend ? deps.spend({ revisionId, source: 'live', maximumMicros }) : null),

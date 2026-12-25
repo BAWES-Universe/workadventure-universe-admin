@@ -4,7 +4,7 @@ import { useSyncExternalStore } from 'react';
 import type { CompanyId } from '@/lib/decisions/companies';
 import type { JobId } from '@/lib/decisions/jobs';
 
-/** The words of the Decision models screens, in English and Arabic. Model names and keys stay as they are, isolated with <bdi>. */
+/** The words of the Automatic checks screens, in English and Arabic. Model names and keys stay as they are, isolated with <bdi>. */
 
 interface Job {
   name: string;
@@ -21,20 +21,37 @@ interface Terms {
 }
 
 const en = {
-  title: 'Decision models',
-  subtitle: 'Quick yes or no checks.',
-  loadError: 'Decision models',
+  title: 'Automatic checks',
+  subtitle: 'Small decisions Universe makes by itself. You’re told only if one starts getting them wrong.',
+  loadError: 'Automatic checks',
+  working: 'Working',
+  off: 'Off',
+  today: (count: string) => `${count} today.`,
+  noneUnsure: 'None unsure',
+  unsure: {
+    community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so a stronger AI decided`,
+    voice: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so the speaker was asked`,
+  } satisfies Record<JobId, unknown>,
+  oneStep: 'One step, once',
+  oneStepText: 'Add a decision model. After that these run by themselves.',
+  fixedToday: 'Fixed by itself today',
+  fixedYesterday: 'Fixed by itself yesterday',
+  fixedOn: (date: string) => `Fixed by itself on ${date}`,
+  fixing: 'Being fixed by itself',
+  fixedText: (job: JobId, why: 'slow' | 'down' | 'wrong', from: string, back: string | null, moved: boolean) => {
+    const what = { slow: 'became slow', down: 'stopped answering', wrong: 'started getting test cases wrong' }[why];
+    const check = job === 'voice' ? 'The Brick check' : 'The page check';
+    const did = job === 'voice' ? 'Bricks asked people instead' : moved ? 'Universe moved it to another AI within a minute' : 'New pages waited';
+    const after = job === 'voice' ? 'Nothing was sent without asking.' : 'No page was let through unchecked.';
+    return `${check} ${what} at ${from}. ${did}${back ? ` and moved back at ${back}` : ''}. ${after}`;
+  },
   jobs: {
-    community: { name: 'Community pages', question: 'Is this page fine to show everyone?', asks: 'Is this page fine to show everyone, and on which shelf?', none: 'No model yet. New pages wait.' },
-    voice: { name: 'Voice', question: 'Is this meant for the Brick?', asks: 'Was that meant for the Brick, or for someone in the room?', none: 'No model yet. Voice works as it does today.' },
+    community: { name: 'Community pages', question: 'Is this page fine to show everyone?', asks: 'Is this page fine to show everyone, and on which shelf?', none: 'Not started. New pages wait until it is' },
+    voice: { name: 'Voice', question: 'Is this meant for the Brick?', asks: 'Was that meant for the Brick, or for someone in the room?', none: 'Not started. Bricks answer without checking' },
   } satisfies Record<JobId, Job>,
   pageLimits: 'Pictures are not checked. Very long pages, and pages with sound or outside code, wait.',
-  change: 'Change',
-  choose: 'Choose',
   trying: 'Trying',
   inUse: 'In use',
-  linesToday: 'lines today',
-  pagesToday: 'pages today',
   connected: 'Connected models',
   add: 'Add a decision model',
   company: 'Company',
@@ -85,7 +102,6 @@ const en = {
   secondRight: (score: string) => `It got ${score} right on its test.`,
   termsChanged: 'The terms shown here were updated. Reload the page to read them.',
   since: (date: string) => `since ${date}`,
-  noModel: 'No model yet.',
   madeUpOnly: 'made-up lines only',
   alsoReal: 'also sees real pages',
   example: 'Example',
@@ -167,22 +183,39 @@ const en = {
 export type Words = typeof en;
 
 const ar: Words = {
-  title: 'نماذج القرار',
-  subtitle: 'عمليات تحقق سريعة بنعم أو لا.',
-  loadError: 'نماذج القرار',
+  title: 'الفحوص التلقائية',
+  subtitle: 'قرارات صغيرة تتخذها Universe بنفسها. لا تُخبَر إلا إذا بدأ أحدها يخطئ.',
+  loadError: 'الفحوص التلقائية',
+  working: 'يعمل',
+  off: 'متوقف',
+  today: (count) => `${count} اليوم.`,
+  noneUnsure: 'لا شيء منها غير مؤكد',
+  unsure: {
+    community: (_n, count) => `${count} غير مؤكدة، فقرّر ذكاء اصطناعي أقوى`,
+    voice: (_n, count) => `${count} غير مؤكدة، فسُئل المتحدّث`,
+  },
+  oneStep: 'خطوة واحدة، مرة واحدة',
+  oneStepText: 'أضف نموذج قرارات. بعدها تعمل الفحوص وحدها.',
+  fixedToday: 'أُصلح من تلقاء نفسه اليوم',
+  fixedYesterday: 'أُصلح من تلقاء نفسه أمس',
+  fixedOn: (date) => `أُصلح من تلقاء نفسه في ${date}`,
+  fixing: 'يجري إصلاحه من تلقاء نفسه',
+  fixedText: (job, why, from, back, moved) => {
+    const what = { slow: 'صار بطيئًا', down: 'توقف عن الإجابة', wrong: 'بدأ يخطئ في أمثلة الاختبار' }[why];
+    const check = job === 'voice' ? 'فحص الكلام الموجّه إلى الـ Brick' : 'فحص الصفحات';
+    const did = job === 'voice' ? 'سألت الـ Bricks الناس بدلًا منه' : moved ? 'نقلته Universe إلى ذكاء اصطناعي آخر خلال دقيقة' : 'انتظرت الصفحات الجديدة';
+    const after = job === 'voice' ? 'لم يُرسَل شيء دون سؤال.' : 'لم تمرّ أي صفحة دون فحص.';
+    return `${check} ${what} في ${from}. ${did}${back ? `، وعاد في ${back}` : ''}. ${after}`;
+  },
   jobs: {
-    community: { name: 'صفحات المجتمع', question: 'هل هذه الصفحة مناسبة لعرضها على الجميع؟', asks: 'هل هذه الصفحة مناسبة لعرضها على الجميع، وفي أي رف؟', none: 'لا نموذج بعد. الصفحات الجديدة تنتظر.' },
-    voice: { name: 'الصوت', question: 'هل هذا موجّه إلى Brick؟', asks: 'هل كان الكلام موجّهًا إلى Brick أم إلى شخص في الغرفة؟', none: 'لا نموذج بعد. يعمل الصوت كما هو اليوم.' },
+    community: { name: 'صفحات المجتمع', question: 'هل هذه الصفحة مناسبة للعرض للجميع؟', asks: 'هل هذه الصفحة مناسبة لعرضها على الجميع، وفي أي رف؟', none: 'لم يبدأ. تنتظر الصفحات الجديدة حتى يبدأ' },
+    voice: { name: 'الصوت', question: 'هل هذا الكلام موجّه إلى الـ Brick؟', asks: 'هل كان الكلام موجّهًا إلى Brick أم إلى شخص في الغرفة؟', none: 'لم يبدأ. تجيب الـ Bricks دون فحص' },
   },
   pageLimits: 'لا تُفحص الصور. تنتظر الصفحات الطويلة جدًا، والتي فيها صوت أو كود من الخارج.',
-  change: 'تغيير',
-  choose: 'اختيار',
   trying: 'قيد التجربة',
   inUse: 'قيد الاستخدام',
-  linesToday: 'جملة اليوم',
-  pagesToday: 'صفحة اليوم',
   connected: 'النماذج المتصلة',
-  add: 'إضافة نموذج قرار',
+  add: 'أضف نموذج قرارات',
   company: 'الشركة',
   chooseCompany: 'اختر من يشغّله',
   own: 'خادمك الخاص',
@@ -231,7 +264,6 @@ const ar: Words = {
   secondRight: (score) => `أصاب ${score} في اختباره.`,
   termsChanged: 'تحدّثت الشروط المعروضة هنا. أعد تحميل الصفحة لقراءتها.',
   since: (date) => `منذ ${date}`,
-  noModel: 'لا نموذج بعد.',
   madeUpOnly: 'جمل مؤلّفة فقط',
   alsoReal: 'يرى صفحات حقيقية أيضًا',
   example: 'مثال',

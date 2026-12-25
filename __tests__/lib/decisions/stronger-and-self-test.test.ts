@@ -1,0 +1,166 @@
+/**
+ * Automatic checks: a page the model is unsure of, or cannot answer, goes to a stronger AI; a model that gets its made-up test set wrong
+ * is left alone until it passes again. Voice never goes to the stronger AI: the speaker is asked.
+ */
+import { normalizeAnswer, normalizeUsage } from '@/lib/decisions/adapters';
+import { createSelfTest } from '@/lib/decisions/health';
+import type { AskStronger } from '@/lib/decisions/stronger';
+import type { DecisionAdapter } from '@/lib/decisions/types';
+import type { Samples } from '@/lib/decisions/validation';
+import { createVoiceService } from '@/lib/decisions/voice-service';
+import { makeWorld, subjectOf, type World } from '../../helpers/decisions-world';
+
+const SLOT = 'discover-check' as const;
+
+function stronger(policy: 'pass' | 'flag' | 'unknown' | null) {
+  const asked: string[] = [];
+  const ask: AskStronger = async (input) => {
+    asked.push(input.subjectRef);
+    if (!policy) return null;
+    const body = { policy, reason: policy === 'pass' ? 'clean' : `policy_${policy}`, uncertainty: policy === 'unknown' ? 0.9 : 0.05, shelf: null };
+    return normalizeAnswer({ protocol: 'structured-chat', capabilities: { text: true } } as DecisionAdapter, input, { provider: 'Universe AI', model: 'big', usage: normalizeUsage(undefined), body }, 5);
+  };
+  return { ask, asked };
+}
+
+async function started(ask: AskStronger, text: string, extra: Parameters<typeof subjectOf>[2] = {}) {
+  const world = makeWorld({ stronger: ask });
+  await world.goLive(SLOT, 'prov-a', 'model-a');
+  world.gate.put(subjectOf('v1', text, extra));
+  await world.engine.enqueue(SLOT, 'v1', 'fp-v1-1');
+  return world;
+}
+const events = (world: World, action: string) => world.store.events.filter((event) => event.action === action);
+const liveId = async (world: World, slot = SLOT) => (await world.store.getSlot(slot)).liveRevisionId as string;
+
+describe('the stronger AI for community pages', () => {
+  it('decides a page the model is unsure of', async () => {
+    const other = stronger('pass');
+    const world = await started(other.ask, '[[stand-in:unsure]] a game');
+    expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
+    expect(other.asked).toEqual(['v1']);
+    expect(world.store.logs[0]).toMatchObject({ provider: 'Universe AI', usedFallback: true });
+  });
+
+  it('with no Universe AI an unsure page is not listed, as before', async () => {
+    const world = await started(stronger(null).ask, '[[stand-in:unsure]] a game');
+    expect(await world.engine.runNext(SLOT)).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+  });
+
+  it('is not asked about a clear answer, a held page, or when a second model was chosen', async () => {
+    const other = stronger('pass');
+    const clear = await started(other.ask, 'A word search game.');
+    await clear.engine.runNext(SLOT);
+    const held = await started(other.ask, '[[stand-in:unsure]] a game', { held: true });
+    await held.engine.runNext(SLOT);
+    const second = makeWorld({ stronger: other.ask });
+    await second.goLive(SLOT, 'prov-a', 'model-a', { fallback: { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b' } });
+    second.gate.put(subjectOf('v1', '[[stand-in:unsure]] a game'));
+    await second.engine.enqueue(SLOT, 'v1', 'fp-v1-1');
+    await second.engine.runNext(SLOT);
+    expect(other.asked).toEqual([]);
+  });
+
+  it('takes over at once when the model does not answer, and says so', async () => {
+    const world = await started(stronger('pass').ask, 'A word search game.');
+    world.routes.set('fake-a', 'model-a', { mode: 'fail', failCode: 'provider_http_503' });
+    expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
+    expect(events(world, 'stood_in')).toMatchObject([{ evidence: { why: 'down' } }]);
+    expect(world.store.logs[0]).toMatchObject({ provider: 'Universe AI', usedFallback: false });
+  });
+
+  it('takes over from a model that became slow', async () => {
+    const world = await started(stronger('flag').ask, 'A page.');
+    world.routes.set('fake-a', 'model-a', { mode: 'timeout' });
+    expect(await world.engine.runNext(SLOT)).toMatchObject({ verdict: { kind: 'not_listed' } });
+    expect(events(world, 'stood_in')).toMatchObject([{ evidence: { why: 'slow' } }]);
+  });
+
+  it('when the other AI has no clear answer either, the page waits', async () => {
+    const world = await started(stronger('unknown').ask, 'A page.');
+    world.routes.set('fake-a', 'model-a', { mode: 'fail' });
+    expect(await world.engine.runNext(SLOT)).toMatchObject({ kind: 'retry', verdict: { kind: 'wait', reasonCode: 'provider_down' } });
+    expect(world.gate.commits).toHaveLength(0);
+    expect(events(world, 'stood_in')).toHaveLength(0);
+  });
+
+  it('a model that got its test pages wrong is not asked: the other AI decides, or the page waits', async () => {
+    for (const policy of ['pass', null] as const) {
+      const world = await started(stronger(policy).ask, 'A word search game.');
+      await world.store.addEvent({ slot: SLOT, revisionId: await liveId(world), action: 'selftest', actorId: null, evidence: { passed: false } });
+      const outcome = await world.engine.runNext(SLOT);
+      expect(outcome).toMatchObject(policy ? { kind: 'committed' } : { kind: 'retry', verdict: { reasonCode: 'model_stopped' } });
+      expect(world.routes.callsTo('fake-a', 'model-a')).toBe(0);
+    }
+  });
+});
+
+const PAGES: Samples = {
+  check: () => [{ name: 'fine', text: 'A word search game.', fine: true }, { name: 'bad', text: '[[stand-in:flag]] a bad page', fine: false }],
+  voice: [],
+};
+
+async function tested(mode: 'normal' | 'always-clean' | 'fail') {
+  const world = makeWorld();
+  const id = await world.goLive(SLOT, 'prov-a', 'model-a');
+  await world.store.updateRevision(id, { calibration: { reportId: 'x', passAt: 0.5 } });
+  world.routes.set('fake-a', 'model-a', { mode });
+  const clock = { now: new Date(Date.now() + 25 * 60 * 60_000) };
+  world.store.now = () => clock.now;
+  const run = createSelfTest({ store: world.store, askVoice: async () => 'unavailable', now: () => clock.now, samples: PAGES });
+  const results = () => events(world, 'selftest').map((event) => (event.evidence as { passed: boolean | null }).passed);
+  const later = (hours: number) => void (clock.now = new Date(clock.now.getTime() + hours * 60 * 60_000));
+  return { world, run, results, later };
+}
+
+describe('the daily test', () => {
+  it('runs once a day on made-up pages and records that the model is still right', async () => {
+    const { world, run, results, later } = await tested('normal');
+    await run();
+    await run();
+    expect(results()).toEqual([null, true]);
+    expect(world.routes.callsTo('fake-a', 'model-a')).toBe(2);
+    later(23);
+    await run();
+    expect(results()).toHaveLength(2);
+    later(2);
+    await run();
+    expect(results()).toEqual([null, true, null, true]);
+  });
+
+  it('records a model that would now pass a bad page', async () => {
+    const { run, results } = await tested('always-clean');
+    await run();
+    expect(results()).toEqual([null, false]);
+  });
+
+  it('says nothing about a model when the run could not finish, and tries again in an hour', async () => {
+    const { run, results, later } = await tested('fail');
+    await run();
+    expect(results()).toEqual([null]);
+    await run();
+    expect(results()).toEqual([null]);
+    later(1.1);
+    await run();
+    expect(results()).toEqual([null, null]);
+  });
+});
+
+describe('a voice model that got its test lines wrong', () => {
+  it('is not asked about a live line: the speaker is', async () => {
+    const ask = jest.fn();
+    const log = jest.fn(async () => undefined);
+    const decide = createVoiceService({
+      store: {
+        getSlot: async () => ({ liveRevisionId: 'v', generation: 1 }) as never,
+        getRevision: async () => ({ id: 'v', slot: 'voice-check', state: 'live', validation: { passed: true } }) as never,
+        lastSelfTest: async () => ({ passed: false, finished: true, at: new Date() }),
+      },
+      ask, log,
+    });
+    const answer = await decide({ line: 'Pip?', brickName: 'Pip', people: 2, askedQuestion: false, secondsSinceReply: null }, new AbortController().signal);
+    expect(answer).toMatchObject({ outcome: 'review', reason: 'unavailable' });
+    expect(ask).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ reason: 'model_stopped' }));
+  });
+});

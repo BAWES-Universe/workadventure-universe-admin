@@ -10,7 +10,7 @@ import type { JobId } from '@/lib/decisions/jobs';
 import type { DecisionScreen } from '@/lib/decisions/screen';
 import type { SlotTest } from '@/lib/decisions/setup';
 import type { RevisionView } from '@/lib/decisions/config';
-import { FormSheet } from '../../components/form-sheet';
+import { FormSheet } from '../components/form-sheet';
 import { useDecisionWords, type Words } from './words';
 
 export type Failure = { ok: false; status: number; code: string | null };
@@ -64,7 +64,7 @@ export function useDecisionScreen(enabled = true) {
   return { screen, failed, reload };
 }
 
-export const jobPath = (job: JobId) => `/admin/ai-providers/decisions/${job}`;
+export const jobPath = (job: JobId) => `/admin/checks/${job}`;
 
 /** A company's brand name, or the words for your own server. */
 export const companyName = (w: Words, id: string): string => companyOf(id)?.name || w.own;

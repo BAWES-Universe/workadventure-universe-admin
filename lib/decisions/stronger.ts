@@ -1,0 +1,85 @@
+import { randomUUID } from 'node:crypto';
+import { decryptApiKey } from '@/lib/encryption';
+import { recordMeterEvent } from '@/lib/meter';
+import { resolveUniverseAiProvider } from '@/lib/universe-ai';
+import { AdapterError, CHECK_TIMEOUT_MS, failureResult, normalizeAnswer, normalizeUsage } from './adapters';
+import { checkAsk, checkBody } from './ask';
+import { boundedText } from './send';
+import type { CheckCalibration, DecisionAdapter, DecisionInput, NormalizedResult } from './types';
+
+/**
+ * The stronger AI for a page the decision model is unsure of, or cannot answer: Universe AI, whichever provider is its Default. Pages only:
+ * what people say in a room never goes to it. It is asked the same question as any chat model and must say how sure it is. Its charge is
+ * not told to Orbit, so it is booked as a call with no price.
+ *
+ * Null: there is no Universe AI to ask, and the page is treated as it is without a second model.
+ */
+export type AskStronger = (input: DecisionInput, calibration: CheckCalibration | null) => Promise<NormalizedResult | null>;
+
+const MAX_REPLY_BYTES = 256 * 1024;
+const NAME = 'Universe AI';
+
+type Provider = NonNullable<Awaited<ReturnType<typeof resolveUniverseAiProvider>>>;
+
+/** The chat address and headers, as the bot server builds them for the same provider (#703). Null: nothing to call. */
+function callOf(provider: Provider): { url: string; headers: Record<string, string>; anthropic: boolean } | null {
+  const key = provider.apiKeyEncrypted ? decryptApiKey(provider.apiKeyEncrypted) : '';
+  const base = (provider.endpoint ?? '').replace(/\/+$/, '');
+  if (provider.type === 'anthropic') {
+    return key ? { url: 'https://api.anthropic.com/v1/messages', headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, anthropic: true } : null;
+  }
+  if (provider.type === 'lmstudio') return base ? { url: base + '/v1/chat/completions', headers: {}, anthropic: false } : null;
+  if (provider.type === 'deepseek' && !base) return null;
+  return { url: (base || 'https://api.openai.com/v1') + '/chat/completions', headers: key ? { Authorization: 'Bearer ' + key } : {}, anthropic: false };
+}
+
+/** The reply's words, without the code fence some models put around JSON. */
+function textOf(payload: unknown, anthropic: boolean): string | null {
+  const body = payload as { content?: Array<{ type?: string; text?: unknown }>; choices?: Array<{ message?: { content?: unknown } }> } | null;
+  const text = anthropic ? body?.content?.find((part) => part.type === 'text')?.text : body?.choices?.[0]?.message?.content;
+  return typeof text === 'string' ? text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '') : null;
+}
+
+export async function askUniverseAi(input: DecisionInput, calibration: CheckCalibration | null, request: typeof fetch = fetch): Promise<NormalizedResult | null> {
+  const started = Date.now();
+  let route = { provider: NAME, model: 'unknown' };
+  try {
+    const provider = await resolveUniverseAiProvider();
+    const call = provider?.model ? callOf(provider) : null;
+    if (!provider?.model || !call) return null;
+    route = { provider: NAME, model: provider.model };
+    const ask = checkAsk(input, false);
+    const messages = [{ role: 'user', content: ask.state }];
+    const body = call.anthropic
+      ? { model: provider.model, max_tokens: ask.maxOutputTokens, system: ask.chatInstructions, messages }
+      : { model: provider.model, stream: false, messages: [{ role: 'system', content: ask.chatInstructions }, ...messages] };
+    // Booked before it is sent, with no price (an unknown price is never written as 0)
+    await recordMeterEvent({
+      eventId: `decision-stronger:${randomUUID()}`,
+      kind: 'model_call', pool: 'chat', occurredAt: new Date(),
+      personKey: 'unknown', personId: null, botId: null, brick: null,
+      payerKind: 'universe', payerPersonId: null,
+      route: input.slot, jobId: null,
+      quantity: 1, unit: 'call', costMicros: null, basis: 'unknown',
+      sourceRef: null,
+      detail: { slot: input.slot, source: 'stronger' },
+    });
+    const response = await request(call.url, {
+      method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+      headers: { ...call.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new AdapterError('provider_http_' + response.status, true);
+    }
+    const content = textOf(JSON.parse(await boundedText(response, MAX_REPLY_BYTES)), call.anthropic);
+    const answer = content === null ? null : checkBody('structured-chat', input.slot, { answers: null, content }, calibration);
+    if (!answer) throw new AdapterError('bad_schema', true);
+    const adapter = { protocol: 'structured-chat', capabilities: { text: true } } as DecisionAdapter;
+    return normalizeAnswer(adapter, input, { ...route, usage: normalizeUsage(undefined), body: answer }, Date.now() - started);
+  } catch (error) {
+    // Never the exception itself: it can quote the request
+    return failureResult(error instanceof AdapterError ? error : new AdapterError('stronger_unavailable', true), route, Date.now() - started);
+  }
+}

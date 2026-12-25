@@ -94,7 +94,7 @@ export class MemoryDecisionStore implements DecisionStore {
   }
 
   async listEvents(slot: DecisionSlotId, limit: number) {
-    return this.events.filter((event) => event.slot === slot).slice(-limit).reverse();
+    return this.events.filter((event) => event.slot === slot && event.action !== 'selftest' && event.action !== 'stood_in').slice(-limit).reverse();
   }
   async getConnection(providerId: string) {
     return this.providers.get(providerId) ?? null;
@@ -159,6 +159,12 @@ export class MemoryDecisionStore implements DecisionStore {
   spend = new Map<DecisionSlotId, SpendRecord>();
   /** Test seam: make the budget unreadable. */
   spendBroken = false;
+  async lastSelfTest(slot: DecisionSlotId, revisionId: string) {
+    const rows = this.events.filter((event) => event.slot === slot && event.revisionId === revisionId && event.action === 'selftest').reverse();
+    if (!rows.length) return null;
+    const results = rows.map((row) => (row.evidence as { passed?: unknown } | null)?.passed);
+    return { passed: results.find((value): value is boolean => typeof value === 'boolean') ?? null, finished: typeof results[0] === 'boolean', at: rows[0].createdAt };
+  }
   async getSpend(slot: DecisionSlotId): Promise<SpendRecord> {
     if (this.spendBroken) throw new Error('ledger down');
     return { ...(this.spend.get(slot) ?? { committedMicros: 0, paidRejectRetries: null }) };

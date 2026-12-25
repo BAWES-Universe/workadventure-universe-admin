@@ -9,11 +9,13 @@ import { createEngine, type DecisionEngine } from '@/lib/decisions/engine';
 import { prismaDecisionStore } from '@/lib/decisions/store-prisma';
 import { createDiscoverGate } from '@/lib/decisions/subject-gate';
 import { registerProviderAdapters } from '@/lib/decisions/provider';
+import { askUniverseAi } from '@/lib/decisions/stronger';
+import { createSelfTest } from '@/lib/decisions/health';
 
 // No company or model is preselected. A model is added by a super admin and tried on each job it is used for.
 registerProviderAdapters();
 export const discoverGate = createDiscoverGate((committed, store) => decisionEngine.verifyHandOver(committed, store));
-export const decisionEngine: DecisionEngine = createEngine({ store: prismaDecisionStore, gate: discoverGate });
+export const decisionEngine: DecisionEngine = createEngine({ store: prismaDecisionStore, gate: discoverGate, stronger: askUniverseAi });
 const askVoice = createVoiceAdapter(targetOf, (url, options) => fetch(url, options));
 
 /** A test is paid for by Universe: one line in the books with what it cost, and nothing about what was asked. */
@@ -29,6 +31,7 @@ const bookTest = (test: TestEntry) => recordMeterEvent({
 });
 
 export const decisionConfig = createConfigService({ store: prismaDecisionStore, engine: decisionEngine, askVoice, book: bookTest });
+export const selfTest = createSelfTest({ store: prismaDecisionStore, askVoice, book: bookTest });
 export const decideVoice = createVoiceService({
   store: prismaDecisionStore,
   ask: askVoice,

@@ -2,11 +2,11 @@
 
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import DecisionJobPage from '@/app/admin/ai-providers/decisions/[job]/page';
-import { AddSheet } from '@/app/admin/ai-providers/decisions/add-sheet';
-import { DecisionsSection } from '@/app/admin/ai-providers/decisions/section';
+import DecisionJobPage from '@/app/admin/checks/[job]/page';
+import { AddSheet } from '@/app/admin/checks/add-sheet';
+import AutomaticChecksPage from '@/app/admin/checks/page';
 
-/** The section, the add sheet and a job's own page: terms before Add, no amount filled in, and every change asked for by name. */
+/** The Automatic checks page, the add sheet and a check's own page: terms before Add, no amount anywhere, and every change asked for by name. */
 
 const fetchMock = jest.fn();
 const params = { job: 'voice' };
@@ -27,8 +27,8 @@ const reply = (data: unknown) => ({ ok: true, status: 200, json: async () => dat
 
 const slots = (extra: Partial<Record<string, Record<string, unknown>>> = {}) => ['discover-check', 'picture-check', 'voice-check'].map((slot) => view(slot, extra[slot]));
 const data = (extra: Record<string, unknown> = {}) => ({
-  slots: slots(), connections: [connection], today: {}, testMicros: { conn: { 'voice-check': 900, 'discover-check': 700, 'picture-check': 800 } },
-  month: { limitMicros: null, spentMicros: 0 }, voicePerMinute: { value: 600, typed: false }, termsChecked: '2026-12-23', ...extra,
+  slots: slots(), connections: [connection], today: {}, unsureToday: {}, fixed: [], testMicros: { conn: { 'voice-check': 900, 'discover-check': 700, 'picture-check': 800 } },
+  voicePerMinute: { value: 600, typed: false }, termsChecked: '2026-12-23', ...extra,
 });
 
 function answer(screenData: Record<string, unknown>, change: (url: string, body: Record<string, unknown>) => unknown = () => ({ tests: [] })) {
@@ -53,28 +53,61 @@ const pick = async (label: string, option: RegExp) => {
   fireEvent.click(await screen.findByRole('option', { name: option }));
 };
 
-describe('the Decision models section', () => {
-  it('shows the two jobs, what is missing for each, and nothing about a Brick’s own model', async () => {
-    const live = { live: revision({ id: 'live' }) };
-    answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), today: { 'voice-check': 214, 'discover-check': 38 } }));
-    render(<DecisionsSection />);
+describe('the Automatic checks page', () => {
+  const live = { live: revision({ id: 'live' }) };
+
+  it('shows the two checks, what each did today, and asks for nothing', async () => {
+    answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), today: { 'voice-check': 214, 'discover-check': 38 }, unsureToday: { 'discover-check': 3 } }));
+    render(<AutomaticChecksPage />);
     const pages = await screen.findByTestId('decision-job-community');
-    expect(pages.getAttribute('href')).toBe('/admin/ai-providers/decisions/community');
-    for (const text of ['Is this page fine to show everyone?', 'Decider v1.3', '38', 'Pictures are not checked. Very long pages, and pages with sound or outside code, wait.', 'Nothing is checked until']) {
-      expect(pages.textContent).toContain(text);
-    }
+    expect(pages.getAttribute('href')).toBe('/admin/checks/community');
+    expect(pages.textContent).toContain('Is this page fine to show everyone?');
+    expect(pages.textContent).toContain('38 today. 3 were unsure, so a stronger AI decided');
+    expect(pages.textContent).toContain('Working');
     const voice = screen.getByTestId('decision-job-voice');
     expect(voice.textContent).toContain('Is this meant for the Brick?');
-    expect(voice.textContent).toContain('214');
+    expect(voice.textContent).toContain('214 today. None unsure');
     expect(screen.getAllByTestId(/^decision-job-/)).toHaveLength(2);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
   });
 
-  it('tells the super admin when the month’s amount no longer covers a voice check', async () => {
-    const live = { live: revision({ id: 'live' }) };
-    answer(data({ slots: slots({ 'voice-check': live }), month: { limitMicros: 5_000_000, spentMicros: 5_000_000 }, voiceOut: true }));
-    render(<DecisionsSection />);
-    expect((await screen.findByTestId('decision-job-voice')).textContent).toContain('The month’s amount is used up, so people in a group are asked about every line.');
-    expect(screen.getByTestId('decision-job-community').textContent).not.toContain('used up');
+  it('before a model is added, says what waits and offers the one step', async () => {
+    answer(data({ connections: [] }));
+    render(<AutomaticChecksPage />);
+    expect((await screen.findByTestId('decision-job-community')).textContent).toContain('Not started. New pages wait until it is');
+    expect(screen.getByTestId('decision-job-voice').textContent).toContain('Not started. Bricks answer without checking');
+    expect(screen.getByText('One step, once')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Add a decision model' }));
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+  });
+
+  it('tells what it fixed by itself, after the fact', async () => {
+    const from = new Date(Date.now() - 2 * 60_000).toISOString();
+    answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), fixed: [
+      { job: 'community', why: 'slow', from, back: new Date().toISOString(), moved: true },
+      { job: 'voice', why: 'down', from, back: null, moved: false },
+    ] }));
+    render(<AutomaticChecksPage />);
+    const pages = await screen.findByTestId('fixed-community');
+    expect(pages.textContent).toContain('Fixed by itself today');
+    expect(pages.textContent).toMatch(/The page check became slow at .+\. Universe moved it to another AI within a minute and moved back at .+\. No page was let through unchecked\./);
+    const voice = screen.getByTestId('fixed-voice');
+    expect(voice.textContent).toContain('Being fixed by itself');
+    expect(voice.textContent).toContain('Bricks asked people instead. Nothing was sent without asking.');
+  });
+
+  it('reads right to left in Arabic', async () => {
+    const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+    try {
+      answer(data());
+      render(<AutomaticChecksPage />);
+      const row = await screen.findByTestId('decision-job-voice');
+      expect(row.closest('[dir="rtl"]')).toBeTruthy();
+      expect(row.textContent).toContain('هل هذا الكلام موجّه إلى الـ Brick؟');
+    } finally {
+      language.mockRestore();
+    }
   });
 });
 
@@ -85,7 +118,7 @@ describe('Add a decision model', () => {
     { job: 'voice', slot: 'voice-check', revisionId: 'r3', passed: false, score: { right: 30, total: 40, medianMs: 200, costMicros: 5 }, problem: 'wrong_answer' },
   ];
 
-  it('shows the terms first, tests within a typed amount, and uses only what passed', async () => {
+  it('shows the terms first, asks for no amount, and uses only what passed with one tap', async () => {
     answer(data(), (_url, body) => (body.action === 'models' ? { models } : body.action === 'add' ? { added: true, connectionId: 'conn', tests } : { ok: true }));
     render(<AddSheet open onClose={jest.fn()} onChanged={jest.fn()} screen={data() as never} />);
     expect(screen.queryByTestId('company-terms')).toBeNull();
@@ -94,33 +127,24 @@ describe('Add a decision model', () => {
     expect(screen.getByTestId('company-terms').textContent).toContain('What Perplexity does with it');
 
     const go = screen.getByRole('button', { name: 'Add and test' }) as HTMLButtonElement;
-    const amount = screen.getByLabelText(/The test may cost up to/) as HTMLInputElement;
-    expect(amount.value).toBe('');
+    expect(screen.queryByLabelText(/cost up to/)).toBeNull();
+    expect(screen.getByText(/Trying spends money on your Perplexity account\./)).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Key'), { target: { value: 'pplx-made-up-key' } });
     await waitFor(() => expect(posted()).toHaveLength(1));
-    expect(go.disabled).toBe(true);
-    for (const value of ['0', 'ten', '-1']) {
-      fireEvent.change(amount, { target: { value } });
-      expect(go.disabled).toBe(true);
-    }
-    fireEvent.change(amount, { target: { value: '0.02' } });
     await waitFor(() => expect(go.disabled).toBe(false));
     fireEvent.click(go);
 
     const pages = await screen.findByTestId('ready-community');
-    expect(posted()[1]).toEqual(['/api/admin/decisions', 'POST', { action: 'add', company: 'perplexity', key: 'pplx-made-up-key', model: 'pplx-decider-v1.3', spendingLimit: '0.02', termsSeen: '2026-12-23' }]);
+    expect(posted()[1]).toEqual(['/api/admin/decisions', 'POST', { action: 'add', company: 'perplexity', key: 'pplx-made-up-key', model: 'pplx-decider-v1.3', termsSeen: '2026-12-23' }]);
     expect(pages.textContent).toContain('19 of 20');
     const voice = screen.getByTestId('ready-voice');
-    expect(within(voice).queryByRole('button', { name: 'Use' })).toBeNull();
-    fireEvent.click(within(pages).getByRole('button', { name: 'Use' }));
+    expect(voice.textContent).not.toContain('In use');
+    expect(screen.getAllByRole('button', { name: 'Use' })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Use' }));
     await waitFor(() => expect(posted()).toHaveLength(3));
     expect(posted()[2]).toEqual(['/api/admin/decisions', 'POST', { action: 'use', revisions: [{ slot: 'discover-check', revisionId: 'r1' }] }]);
-
-    const month = within(screen.getByTestId('month-amount')).getByRole('textbox') as HTMLInputElement;
-    expect(month.value).toBe('');
-    fireEvent.change(month, { target: { value: '3' } });
-    fireEvent.click(within(screen.getByTestId('month-amount')).getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(posted()[3]).toEqual(['/api/admin/decisions', 'POST', { action: 'month', amount: '3' }]));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Use' })).toBeNull());
+    expect(screen.queryByTestId('month-amount')).toBeNull();
   });
 
   it('says so and keeps the form when the company gave a wrong answer', async () => {
@@ -128,7 +152,6 @@ describe('Add a decision model', () => {
     render(<AddSheet open onClose={jest.fn()} onChanged={jest.fn()} screen={data() as never} />);
     await pick('Company', /Perplexity/);
     fireEvent.change(screen.getByLabelText('Key'), { target: { value: 'pplx-made-up-key' } });
-    fireEvent.change(screen.getByLabelText(/The test may cost up to/), { target: { value: '0.02' } });
     const go = screen.getByRole('button', { name: 'Add and test' }) as HTMLButtonElement;
     await waitFor(() => expect(go.disabled).toBe(false));
     fireEvent.click(go);
@@ -139,17 +162,13 @@ describe('Add a decision model', () => {
 });
 
 describe('a job’s page', () => {
-  it('fills in no amount, and tries only once an amount is typed', async () => {
+  it('tries a model with one tap and no amount', async () => {
     answer(data());
     render(<DecisionJobPage />);
     const card = await screen.findByTestId('try-model');
-    const amount = within(card).getByLabelText('The test may cost up to (US dollars)') as HTMLInputElement;
-    expect(amount.value).toBe('');
-    const go = within(card).getByRole('button', { name: 'Try Decider v1.3' }) as HTMLButtonElement;
-    expect(go.disabled).toBe(true);
-    fireEvent.change(amount, { target: { value: '0.02' } });
-    fireEvent.click(go);
-    await waitFor(() => expect(posted()).toEqual([['/api/admin/decisions', 'POST', { action: 'try', connectionId: 'conn', jobs: ['voice'], spendingLimit: '0.02' }]]));
+    expect(within(card).queryByRole('textbox')).toBeNull();
+    fireEvent.click(within(card).getByRole('button', { name: 'Try Decider v1.3' }));
+    await waitFor(() => expect(posted()).toEqual([['/api/admin/decisions', 'POST', { action: 'try', connectionId: 'conn', jobs: ['voice'] }]]));
   });
 
   it('shows the standard voice checks a minute and saves another number', async () => {
