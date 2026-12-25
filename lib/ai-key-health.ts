@@ -9,7 +9,7 @@ import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, probeChat, probeModels, refusedTinyRequest, NORMAL_REPLY_TOKENS, type ModelFacts, type ProbeFailure } from '@/lib/ai-key-models';
 import { addNotice, clearNotices } from '@/lib/notices';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
-import { ANSWER_TRIES, answeringBeforeDown } from '@/lib/ai-key-answering';
+import { ANSWER_TRIES, answeringBeforeDown, oneModels } from '@/lib/ai-key-answering';
 import { botModels } from '@/lib/ai-key-bot-models';
 import { cleanFacts, forgetKeyModels, isRefusedModel, modelFactsOf } from '@/lib/ai-key-model-list';
 import { answers, askModelNow, askSentModelIfDue, claimAsk, forgetTripped, markModels, modelNoticePrefix, timesTripped } from '@/lib/ai-key-model-marks';
@@ -293,7 +293,8 @@ const refusesModel = (chat: { ok: false; reason: ProbeFailure; status?: number }
  * lists others, one of those (its suggested model, else the first) becomes the check model and is asked instead, so a key
  * is never marked Down for one model it dropped (`checkModel` says which, for `checkAndRecord` to save).
  */
-export async function checkKey(key: KeyRow, options: { askChat?: boolean; sent?: string } = {}): Promise<KeyCheck> {
+/** `until`: a person is waiting, so no model is asked after this time and the key is left undecided. */
+export async function checkKey(key: KeyRow, options: { askChat?: boolean; sent?: string; until?: number } = {}): Promise<KeyCheck> {
   const seen: { refused?: string; unpaid?: boolean } = {};
   const result = await checkKeyAndModel(key, options, seen);
   // An account with no credit for the check model either is out of credit: that is the key's, not the first model's
@@ -302,7 +303,7 @@ export async function checkKey(key: KeyRow, options: { askChat?: boolean; sent?:
   return { ...result, refused: [...(result.refused ?? []), seen.refused], ...(seen.unpaid ? { unpaid: [...(result.unpaid ?? []), seen.refused] } : {}) };
 }
 
-async function checkKeyAndModel(key: KeyRow, { askChat = false, sent }: { askChat?: boolean; sent?: string }, seen: { refused?: string; unpaid?: boolean }): Promise<KeyCheck> {
+async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: { askChat?: boolean; sent?: string; until?: number }, seen: { refused?: string; unpaid?: boolean }): Promise<KeyCheck> {
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
   if (!info) return { ok: false, reason: 'stopped', message: 'This key’s type is not known.' };
   let apiKey: string | undefined;
@@ -321,6 +322,7 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent }: { askCha
   // ...and one Down for credit, a reply as long as its Bricks ask for: a provider holds that much credit back before it answers
   const full = key.downSince && key.downReason === 'credit' ? await replySizeOnKey(key) : NORMAL_REPLY_TOKENS;
   const ask = async (model: string, how: { withTool?: boolean; noList?: boolean }) => {
+    if (until !== undefined && Date.now() >= until) return { ok: false as const, reason: 'busy' as const, message: `${info.label} is busy right now. Try again in a moment.` };
     const input = { kind: info.kind, address, apiKey, model, ...how };
     const output = modelFactsOf({ settings: key.settings, model: key.model ?? null }, model).output ?? (models.ok ? models.facts?.[model]?.output : undefined);
     const wanted = Math.max(NORMAL_REPLY_TOKENS, Math.min(full, output ?? full));
@@ -378,6 +380,8 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent }: { askCha
       const used = (await botModels(key, info.kind)).filter((model) => model !== asked && model !== seen.refused);
       const rest = await ownFirst(key, info, used, others, models.ok ? models.facts : {}, (model) => model !== asked && !isRefusedModel(key.settings, model));
       const found = rest.candidates.length > 0 || used.length > 0 ? await firstOf(rest, used) : null;
+      // Not every model could say: busy or no answer is no word on the account, so the key stays as it is
+      if (found && !found.ok && !oneModels(found) && found.reason !== 'rejected') return { ok: false, busy: true, message: found.message };
       if (found?.ok) return { ok: true, refused: [asked], ...(chat.reason === 'credit' ? { unpaid: [asked] } : {}), ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}) };
       // ...and with none, no credit is the account's, and a refused request is no reply: a Down key is left as it is
       return chat.reason === 'credit' ? failed(chat) : { ok: false, busy: true, message: chat.message };
@@ -464,9 +468,9 @@ const KEY_SELECT = {
  * Only a key that was Down when it was read is brought back: one that went Down while the check ran stays Down for the next due check.
  * `claimedAt` (a reply's check): see `markDown`.
  */
-export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceOnly = false, claim, held = claim, sent }: { afterReply?: boolean; replaceOnly?: boolean; claim?: { at: Date; run: string }; held?: { at: Date }; sent?: string } = {}): Promise<KeyCheck> {
+export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceOnly = false, claim, held = claim, sent, until }: { afterReply?: boolean; replaceOnly?: boolean; claim?: { at: Date; run: string }; held?: { at: Date }; sent?: string; until?: number } = {}): Promise<KeyCheck> {
   const asking = async () => {
-    const found = await checkKey(key, { askChat: afterReply || replaceOnly, sent });
+    const found = await checkKey(key, { askChat: afterReply || replaceOnly, sent, until });
     return claim && found.refused?.length && !(await claimStands(key, claim)) ? await askedAgain(key, found) : found;
   };
   const result = held ? await whileHeld(held, (from, to) => moveCheckTime(key.providerId, from, to), asking) : await asking();
@@ -748,6 +752,9 @@ export async function recordReply(
     if (decided === true) return;
     // The model that was missing now says no credit: that can be its own, when another of the key's models replies
     if (decided === 'credit' && sent && (await isItThisModel(key, sent, { credit: true, trustReplies: true })) === 'alone') return;
+    // The model is gone and the key could not be moved off it (a provider with no model list): another model in use answering
+    // shows the key works, so only that model is Not working
+    if (!decided && verdict.down === 'model' && botId && (await otherModelAnswers(key, botId, sent))) return;
     // Asking again can show the key itself was refused or ran out of credit: it is Down for that, not for a model. A
     // model that answers when asked again counts the failure as any other, below.
     if (decided !== 'count') {
@@ -794,6 +801,12 @@ function isItThisModel(key: KeyRow, sent: string, question: ModelQuestion): Prom
   const answer = askWhose(key, sent, question).finally(() => asking.delete(id));
   asking.set(id, answer);
   return answer;
+}
+
+/** Whether another model in use answers on this key: then the failing one alone is marked Not working. */
+async function otherModelAnswers(key: KeyRow, botId: string, sent: string | undefined): Promise<boolean> {
+  const failing = sent ?? (await prisma.bot.findUnique({ where: { id: botId }, select: { aiModel: true } }))?.aiModel ?? key.model;
+  return !!failing && (await isItThisModel(key, failing, { trustReplies: true })) === 'alone';
 }
 
 /**

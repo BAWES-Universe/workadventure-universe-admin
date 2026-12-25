@@ -7,7 +7,7 @@ import { keyVersionOf } from '@/lib/ai-key-refusals';
 import { checkAndRecord, checkKey, clearBrickRefusals, readRefusedBricks, isModelRefusal, judgeFailedReply, markDown, markWorking, recheckIfDue, recordReply, CHECK_WAIT_MS, RECHECK_MS, KEY_CHANGED_WHILE_CHECKED, REFUSED_IN_A_ROW_TO_DOWN, type KeyRow } from '@/lib/ai-key-health';
 import { servedModel } from '@/lib/ai-key-model-list';
 
-jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
+jest.mock('@/lib/db', () => ({ prisma: { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() }, bot: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() }, aiKeyLend: { findMany: jest.fn(async () => []) }, botAccessRule: { findMany: jest.fn(async () => []) }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({ ...jest.requireActual('@/lib/ai-key-models'), probeModels: jest.fn(), probeChat: jest.fn() }));
 jest.mock('@/lib/ai-key-model-gone', () => ({ moveBotOffGoneModel: jest.fn() }));
@@ -131,6 +131,7 @@ describe('recordReply: a missing model is about one bot (#575)', () => {
   it('marks the key Down for its model as before when that can’t be decided', async () => {
     db.findFirst.mockResolvedValue({ ...hosted, model: 'deepseek-v4-flash', failedReplies: 0 });
     (moveBotOffGoneModel as jest.Mock).mockResolvedValue(false);
+    probe.mockResolvedValue({ ok: false, reason: 'unreachable', message: 'No answer.' });
     await recordReply('key-1', { ok: false, status: 404 }, 'b1');
     expect(db.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ downReason: 'model' }) }));
   });

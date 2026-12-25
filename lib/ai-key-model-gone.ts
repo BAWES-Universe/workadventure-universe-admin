@@ -136,12 +136,11 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     if (again === 'rejected' || again === 'credit') return again;
     if (again === 'answers') return 'count';
     if (again !== 'gone') return true;
-    // It stays refused until it answers: nobody else is offered it, or served it, meanwhile
-    await markModels(key, { refused: [gone] }, { quiet: !elses });
-  } else if (elses) {
-    await markModels(key, { refused: [gone] });
   }
   const list = await keyModels(key, { fresh: true });
+  // It stays refused until it answers: nobody else is offered it, or served it, meanwhile. The Brick's own move tells its
+  // owner; with no list there is no move, so the mark does
+  if (modelFactsOf(key, gone).tools !== false || elses) await markModels(key, { refused: [gone] }, { quiet: !elses && list.ok && list.listed });
   // Another's model is that model's failure whether or not the list says more: nothing is counted against the key
   if (!list.ok || !list.listed) return elses;
   // A model the provider still lists but that won't answer is that model's failure only, the key's check model too: the

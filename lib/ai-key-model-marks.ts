@@ -213,8 +213,10 @@ export async function askRefusedModelsIfDue(key: MarkedKey & { model?: string | 
 }
 
 /** "Check now" asks every refused model again, not only the check model. */
-export async function askRefusedModelsNow(key: MarkedKey): Promise<void> {
+export async function askRefusedModelsNow(key: MarkedKey, until = Infinity): Promise<void> {
   for (const model of Object.keys(refusedModels(key.settings))) {
+    // A person is waiting: the ones left are asked by the next check
+    if (Date.now() >= until) return;
     if (await answers(key, model)) await markModels(key, { answered: [model] });
   }
 }

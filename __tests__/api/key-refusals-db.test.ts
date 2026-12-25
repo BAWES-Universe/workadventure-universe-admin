@@ -26,6 +26,7 @@ import { askRefusedModelsIfDue, markModels } from '@/lib/ai-key-model-marks';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+import { botModels } from '@/lib/ai-key-bot-models';
 
 const tag = randomUUID().slice(0, 8);
 const DAY = 24 * 60 * 60 * 1000;
@@ -660,6 +661,7 @@ run('a key\'s refused replies, in a real database', () => {
     const { ownerId } = await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } });
     const brick = await createBrick({ ownerId: ownerId!, name: `Own ${model}` });
     await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: providerId, aiModel: model } });
+    return brick.id;
   };
 
   it('the look for a replacement never takes the key Down when none answers', async () => {
@@ -801,4 +803,60 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await key.read()).toMatchObject({ downReason: 'credit' });
   });
 
+  /** As `roomBotOn`, with a lend that names which models bots there may use. */
+  const lentBotOn = async (providerId: string, model: string, models: string[]) => {
+    await roomBotOn(providerId, model);
+    await prisma.aiKeyLend.updateMany({ where: { providerId }, data: { models } });
+  };
+
+  it('a room bot whose pick doesn’t work has the model its lend serves it asked before the key is judged Down', async () => {
+    const listed = ['gpt-x', 'p1', 'p2', 'p3', 'p4'];
+    const key = await listedKey('sara', [...listed, 'mine', 'free'], (model) => (model === 'free' ? ok : broke));
+    await lentBotOn(key.providerId, 'mine', ['mine', 'free']);
+    await markModels(await key.read(), { refused: ['mine'] });
+    await checkAndRecord(await key.read(), { afterReply: true });
+    expect(await key.read()).toMatchObject({ downSince: null });
+  });
+
+  it('a model named only by a lend is asked for a Brick that answers visitors there', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'p1', 'p2', 'p3', 'p4'], (model) => (model === 'visitors' ? ok : broke));
+    await roomBotOn(key.providerId, 'gpt-x');
+    await prisma.aiKeyLend.updateMany({ where: { providerId: key.providerId }, data: { models: ['gpt-x', 'visitors'] } });
+    await brickOn(key.providerId, 'gpt-x');
+    expect(await botModels(await key.read(), 'lmstudio')).toContain('visitors');
+  });
+
+  it('every model in use is asked, past twenty', async () => {
+    const models = Array.from({ length: 30 }, (_, i) => `d${String(i).padStart(2, '0')}`);
+    const key = await listedKey('sara', ['gpt-x'], (model) => (model === 'd29' ? ok : gone));
+    for (const model of models) await brickOn(key.providerId, model);
+    await checkAndRecord(await key.read(), { afterReply: true });
+    expect(await key.read()).toMatchObject({ model: 'd29', downSince: null });
+  });
+
+  it('a busy answer from a later model leaves the key as it is, whatever the earlier ones refused', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'p1', 'p2', 'p3', 'p4'], (model) => (model === 'mine' ? busy : broke));
+    await brickOn(key.providerId, 'mine');
+    await checkAndRecord(await key.read(), { afterReply: true });
+    expect(await key.read()).toMatchObject({ downSince: null });
+  });
+
+  it('a check a person waits for stops asking when its time is up, and leaves the key as it is', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'p1'], () => broke);
+    (probeChat as jest.Mock).mockClear();
+    await expect(checkAndRecord(await key.read(), { afterReply: true, until: Date.now() - 1 })).resolves.toMatchObject({ ok: false, busy: true });
+    expect(probeChat).not.toHaveBeenCalled();
+    expect(await key.read()).toMatchObject({ downSince: null });
+  });
+
+  it('a Brick’s gone model on a provider with no model list leaves the key Working while another Brick’s answers', async () => {
+    const key = await listedKey('sara', ['gpt-x'], (model) => (model === 'mine' ? gone : ok));
+    (probeModels as jest.Mock).mockResolvedValue({ ok: false, noList: true, reason: 'other', message: 'no list' });
+    const bot = await brickOn(key.providerId, 'mine');
+    await brickOn(key.providerId, 'other');
+    await recordReply(key.providerId, { ok: false, status: 404 }, bot, undefined, undefined, { sentModel: 'mine' });
+    expect(await key.read()).toMatchObject({ downSince: null });
+    expect(await key.marks()).toEqual(['mine']);
+    await expect(prisma.userNotice.count({ where: { dedupeKey: { startsWith: `model:${key.providerId}:mine:` } } })).resolves.toBe(1);
+  });
 });

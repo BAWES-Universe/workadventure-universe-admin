@@ -4,7 +4,10 @@ import { probeChat, type ModelFactsById, type ProbeFailure } from '@/lib/ai-key-
 export const ANSWER_TRIES = 4;
 
 type ChatResult = Awaited<ReturnType<typeof probeChat>>;
-export type Answering = { ok: true; model: string } | { ok: false; message: string; reason: ProbeFailure; status?: number };
+export type Answering =
+  | { ok: true; model: string }
+  /** `momentary`: one model's route was busy or failing just now, so nothing may be decided about the key from the others */
+  | { ok: false; message: string; reason: ProbeFailure; status?: number; momentary?: true };
 
 /**
  * The first of a key's listed models that answers one tiny reply, the provider's suggested model first (#575). A list can
@@ -68,22 +71,20 @@ export async function firstAnswering(
     if (chat.reason !== 'gone' && chat.reason !== 'other' && chat.reason !== 'credit' && chat.reason !== 'request') return { ok: false, message: chat.message, reason: chat.reason };
   }
   if (refusedRequest && !credit) return { ok: true, model: refusedRequest };
-  const why = credit ?? momentary ?? perModel ?? last ?? { message: 'No model answered.', reason: 'other' as const };
+  const why = momentary ?? credit ?? perModel ?? last ?? { message: 'No model answered.', reason: 'other' as const };
   const status = 'status' in why ? (why as { status?: number }).status : undefined;
-  return { ok: false, message: why.message, reason: why.reason, ...(status === undefined ? {} : { status }) };
+  return { ok: false, message: why.message, reason: why.reason, ...(status === undefined ? {} : { status }), ...(why === momentary ? { momentary: true as const } : {}) };
 }
 
-/** No more models than this are asked before a key is judged on them. */
-const MOST_ASKED = 20;
-
 /** A failure that is one model's, so the next may still answer. A rejected key, a busy provider or no answer says the same for all. */
-const oneModels = (answer: { reason: ProbeFailure; status?: number }) =>
+export const oneModels = (answer: { reason: ProbeFailure; status?: number }) =>
   answer.reason === 'credit' || answer.reason === 'gone' || answer.reason === 'other' || answer.reason === 'request' ||
   (answer.reason === 'rejected' && answer.status === 403) || (answer.reason === 'unreachable' && answer.status !== undefined);
 
 /**
  * `firstAnswering`, then every model a bot uses that it did not get to: a key is judged only once each of those has been
- * asked, so one that works is never missed for being further down.
+ * asked, so one that works is never missed for being further down. A busy or failing answer, early or late, leaves the key
+ * undecided: the earlier refusals are not the last word then.
  */
 export async function answeringBeforeDown(
   target: { kind: string; address?: string; apiKey?: string; withTool?: boolean; maxTokens?: number },
@@ -95,17 +96,17 @@ export async function answeringBeforeDown(
 ): Promise<Answering> {
   const asked = new Map<string, Promise<ChatResult>>();
   let first: Answering | null = null;
-  if (candidates.length > 0) {
-    first = await firstAnswering(target, candidates, suggested, asked, facts, ask);
-    if (first.ok || !oneModels(first)) return first;
-  }
-  let rest = inUse.filter((model) => !asked.has(model));
-  while (rest.length > 0 && asked.size < MOST_ASKED) {
-    const next = await firstAnswering(target, rest.slice(0, ANSWER_TRIES), undefined, asked, facts, ask);
+  let unsure: Answering | null = null;
+  let hint = candidates.length > 0 ? suggested : undefined;
+  let round = candidates.length > 0 ? candidates : inUse.slice(0, ANSWER_TRIES);
+  while (round.length > 0) {
+    const next = await firstAnswering(target, round, hint, asked, facts, ask);
     if (next.ok) return next;
-    first ??= next;
-    if (!oneModels(next)) break;
-    rest = rest.slice(ANSWER_TRIES);
+    if (next.momentary) unsure ??= next;
+    else if (!oneModels(next)) return next;
+    else first ??= next;
+    hint = undefined;
+    round = inUse.filter((model) => !asked.has(model)).slice(0, ANSWER_TRIES);
   }
-  return first ?? { ok: false, message: 'No model answered.', reason: 'other' };
+  return unsure ?? first ?? { ok: false, message: 'No model answered.', reason: 'other' };
 }
