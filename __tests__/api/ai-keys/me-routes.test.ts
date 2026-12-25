@@ -81,11 +81,14 @@ describe('GET /api/me/ai-keys', () => {
 
   it('lists only the caller’s keys, with this month’s use, and never a key', async () => {
     provider.findMany.mockResolvedValue([row]);
-    usage.groupBy.mockResolvedValue([{ providerId: 'key-1', _sum: { apiCalls: 12, tokensUsed: 3400 } }]);
+    usage.groupBy.mockResolvedValue([
+      { providerId: 'key-1', error: false, _sum: { apiCalls: 12, tokensUsed: 3000 } },
+      { providerId: 'key-1', error: true, _sum: { apiCalls: 2, tokensUsed: 400 } },
+    ]);
     const response = await list();
     expect(provider.findMany.mock.calls[0][0].where).toEqual({ ownerId: 'user-a' });
-    // Failed replies are not counted as replies.
-    expect(usage.groupBy.mock.calls[0][0].where).toMatchObject({ providerId: { in: ['key-1'] }, error: false });
+    // Failed replies are not counted as replies, though the tokens they used on the key are (both are in the figures below).
+    expect(usage.groupBy.mock.calls[0][0]).toMatchObject({ by: ['providerId', 'error'], where: { providerId: { in: ['key-1'] } } });
     const body = await response.json();
     expect(body.keys).toEqual([{
       id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', model: 'deepseek-v4-flash', modelCount: null, caps: {}, address: null,

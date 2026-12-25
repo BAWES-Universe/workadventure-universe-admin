@@ -101,12 +101,19 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
   );
   if (rows.length === 0) return [];
+  // A failed reply is not one of the replies, but the tokens its finished calls used were still spent on the key
   const usage = await prisma.botsAiUsage.groupBy({
-    by: ['providerId'],
-    where: { providerId: { in: rows.map((row) => row.providerId) }, error: false, timestamp: { gte: startOfMonth() } },
+    by: ['providerId', 'error'],
+    where: { providerId: { in: rows.map((row) => row.providerId) }, timestamp: { gte: startOfMonth() } },
     _sum: { apiCalls: true, tokensUsed: true },
   });
-  const spent = new Map(usage.map((entry) => [entry.providerId, entry._sum]));
+  const spent = new Map<string, { apiCalls: number; tokensUsed: number }>();
+  for (const entry of usage) {
+    const sum = spent.get(entry.providerId) ?? { apiCalls: 0, tokensUsed: 0 };
+    if (!entry.error) sum.apiCalls += Number(entry._sum.apiCalls ?? 0);
+    sum.tokensUsed += Number(entry._sum.tokensUsed ?? 0);
+    spent.set(entry.providerId, sum);
+  }
 
   // Where each key is lent, and which bots run on it there (a bot is on a key when its ref is the key's id)
   const ids = rows.map((row) => row.providerId);

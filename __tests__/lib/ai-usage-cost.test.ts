@@ -20,6 +20,8 @@ describe('reading the price facts', () => {
 
   it('keeps a real zero for an own computer', () => {
     expect(readUsagePriceFacts({ costBasis: 'own_computer', costMicros: 0 })).toMatchObject({ costBasis: 'own_computer', costMicros: 0 });
+    // A stopped reply's cost, worked out from its text: kept as sent, marked
+    expect(readUsagePriceFacts({ costBasis: 'estimated', costMicros: 14 })).toMatchObject({ costBasis: 'estimated', costMicros: 14 });
   });
 
   it('never gives an unknown price a number, whatever was sent with it', () => {
