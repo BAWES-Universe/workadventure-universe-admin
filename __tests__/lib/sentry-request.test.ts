@@ -244,7 +244,7 @@ describe('addresses and long texts', () => {
     expect(event.exception.values[0].value).not.toContain('ENCSECRET');
   });
 
-  it.each(['/x?password=ONE%26TWOSECRET', '/x?authorization=Bearer TWOSECRET', '/x?code=ONE%26authorization=Bearer TWOSECRET', '/x?code=ONE%26password="TWO SECRET"'])(
+  it.each(['/x?password=ONE%26TWOSECRET', '/x?authorization=Bearer TWOSECRET', '/x?code=ONE%26authorization=Bearer TWOSECRET', '/x?code=ONE%26password="TWO SECRET"', '/x?pass%77ord="TWO SECRET"'])(
     'reads a secret past an encoded &, and what follows it, in error text: %s',
     (value) => {
       const event = cleanSentryRequest({ exception: { values: [{ type: 'Error', value }] } });
