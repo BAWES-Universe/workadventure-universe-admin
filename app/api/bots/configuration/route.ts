@@ -597,8 +597,8 @@ export async function POST(request: NextRequest) {
       // A share is never open in a place its owner did not choose (lib/map-share.ts), whichever route moves the Brick
       bot = await prisma.$transaction(async (tx) => {
         const moved = await holdForRoomSave(tx, botId, roomId, userId ?? null);
-        // Moved since this save read the room: the same privacy check as any move
-        if (moved && !movesRoom) keepPrivate = await mustStayPrivateAfterMove(botId, roomId);
+        // The Brick may have moved since this save read its room: the privacy check is made again on where it is now
+        if (moved) keepPrivate = (await mustStayPrivateAfterMove(botId, roomId)) || keepPrivate;
         return save(tx);
       });
       statusCode = 200;

@@ -6,6 +6,7 @@ import { NextRequest } from 'next/server';
 import { PUT } from '@/app/api/bots/[id]/route';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
+import { holdForRoomSave } from '@/lib/map-share';
 
 jest.mock('@/lib/map-share', () => ({ holdForRoomSave: jest.fn(async () => false) }));
 jest.mock('@/lib/db', () => {
@@ -68,6 +69,17 @@ describe('PUT /api/bots/:id moving a bot between rooms', () => {
     newUniverseHides(false);
     expect((await move()).status).toBe(200);
     expect(savedData()).toMatchObject({ roomId: NEW_ROOM, hideConversations: true });
+  });
+
+  it('checks again when another save moved the bot into a hiding universe while this one was on its way', async () => {
+    botIs(null, false);
+    newUniverseHides(false);
+    (holdForRoomSave as jest.Mock).mockImplementationOnce(async () => {
+      botIs(null, true);
+      return true;
+    });
+    await move();
+    expect(savedData().hideConversations).toBe(true);
   });
 
   it('pins a bot set to Normal too: it was hidden only because its universe hid it', async () => {
