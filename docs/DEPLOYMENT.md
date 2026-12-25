@@ -109,7 +109,6 @@ PUBLIC_MAP_STORAGE_URL=https://map-storage.example.com
 PLAY_URL=https://play.example.com
 NEXT_PUBLIC_PLAY_URL=https://play.example.com
 START_ROOM_URL=https://example.com/start.tmj
-DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```
 
 ### Container Port
