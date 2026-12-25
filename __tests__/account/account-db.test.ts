@@ -523,6 +523,36 @@ run('a person’s data file and account deletion', () => {
     expect(await prisma.universeMember.count({ where: { universeId: solo.id, userId: s.other.id } })).toBe(0);
   });
 
+  it('counts a join that was on its way when the erasure looked, and lets the owner’s own row be written meanwhile', async () => {
+    const s = await seed();
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    let erasing: Promise<string> | undefined;
+    await prisma.$transaction(async (tx) => {
+      await joinUniverse(tx, { universeId: s.solo.universe.id, userId: s.other.id, worlds: { allWorlds: true, worldIds: [] }, roles: [] });
+      await prisma.user.update({ where: { id: s.leaver.id }, data: { lastIpAddress: '203.0.113.10' } });
+      erasing = eraseAccount(s.leaver.id);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }, { timeout: 4_000 });
+    expect(await erasing).toBe('held');
+    expect(await prisma.universeMember.count({ where: { universeId: s.solo.universe.id, userId: s.other.id } })).toBe(1);
+    await prisma.accountDeletion.delete({ where: { userId: s.leaver.id } });
+  });
+
+  it('lets an erasure a backup caught half done go on with who the person was, and its first moment', async () => {
+    const s = await seed();
+    const cutoff = Date.now() - 5 * 24 * 60 * 60 * 1000;
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    const { paused } = await prisma.accountDeletion.findUniqueOrThrow({ where: { userId: s.leaver.id } });
+    const person = { userId: s.leaver.id, refs: ['a-guest-id-no-row-says-any-more'] };
+    const soon = new Date(Date.now() + 60_000);
+    await prisma.accountDeletion.update({ where: { userId: s.leaver.id }, data: { status: 'erasing', nextTryAt: soon, paused: { ...(paused as object), person, queued: true } } });
+    erasedList.set(accountCode(s.leaver.id), { messages: 'erase', cutoff });
+    await reapplyErasures();
+    expect(await prisma.accountDeletion.findUniqueOrThrow({ where: { userId: s.leaver.id } })).toMatchObject({ status: 'erasing', nextTryAt: soon, paused: { person, queued: true, reapply: true, cutoff } });
+    erasedList.delete(accountCode(s.leaver.id));
+    await prisma.accountDeletion.delete({ where: { userId: s.leaver.id } });
+  });
+
   it('keeps their words without their name when they chose to', async () => {
     const s = await seed();
     await requestDeletion(s.leaver.id, 'keep', new Date(Date.now() - 40 * 24 * 60 * 60 * 1000));

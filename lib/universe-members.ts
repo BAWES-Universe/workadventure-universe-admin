@@ -97,10 +97,11 @@ export async function tagsGiveAdministrator(db: Db, universeId: string, tags: re
 
 /**
  * The owner's account can be being deleted (Orbit #509). Its erasure takes this same row and looks again for other people
- * (lib/account/erase.ts), so a join either is counted there, and the account waits, or is refused here.
+ * (lib/account/erase.ts), so a join either is counted there, and the account waits, or is refused here. The lightest lock that
+ * holds the erasure off: the owner's own sign-in and room entry, which write to that row, do not wait for a long join.
  */
 async function refuseWhileOwnerIsErased(db: Db, universeId: string): Promise<void> {
-  await db.$queryRaw`SELECT 1 FROM "users" WHERE "id" = (SELECT "owner_id" FROM "universes" WHERE "id" = ${universeId}) FOR SHARE`;
+  await db.$queryRaw`SELECT 1 FROM "users" WHERE "id" = (SELECT "owner_id" FROM "universes" WHERE "id" = ${universeId}) FOR KEY SHARE`;
   const going = await db.accountDeletion.findFirst({ where: { status: 'erasing', user: { ownedUniverses: { some: { id: universeId } } } }, select: { userId: true } });
   if (going) throw new Error('This universe is being deleted with its owner’s account');
 }

@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { accountCode } from '@/lib/account/ids';
 import { accountStore } from '@/lib/account/file-store';
@@ -34,7 +35,11 @@ export async function reapplyErasures(now: Date = new Date()): Promise<{ listed:
       const { messages, cutoff } = listed;
       // `reapply`: "Keep my account" cannot take this one back
       const request = { messages, dueAt: now, status: 'waiting', nextTryAt: null, paused: { bricks: [], aiKeys: [], voiceKeys: [], checks: [], pages: [], reapply: true, cutoff } };
-      await prisma.accountDeletion.upsert({ where: { userId: id }, create: { userId: id, requestedAt: now, ...request }, update: request });
+      // One the backup caught half done goes on from where it was: who the person is was noted before their rows began to go, and
+      // cannot be worked out again from what is left
+      const begun = await prisma.accountDeletion.findFirst({ where: { userId: id, status: 'erasing' }, select: { paused: true } });
+      if (begun) await prisma.accountDeletion.updateMany({ where: { userId: id, status: 'erasing' }, data: { paused: { ...(begun.paused as Prisma.JsonObject), reapply: true, cutoff } } });
+      else await prisma.accountDeletion.upsert({ where: { userId: id }, create: { userId: id, requestedAt: now, ...request }, update: request });
       await prisma.user.update({ where: { id }, data: { sessionsEndedAt: now } });
       found += 1;
     }
