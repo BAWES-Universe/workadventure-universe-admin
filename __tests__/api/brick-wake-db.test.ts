@@ -968,7 +968,6 @@ run('an App wakes a Brick, in a real database', () => {
     await limit(1_000_000_000);
     await reconcileWake(first);
     expect((await itemOf(first)).wake!.noRoomSince).toBeNull();
-    for (const item of await prisma.brickItem.findMany({ where: { ownerId: nora.id } })) await changeItem(nora.id, item.botId, item.id, { action: 'delete' } as never).catch(() => undefined);
     await prisma.brickItem.deleteMany({ where: { ownerId: nora.id } });
   });
 
