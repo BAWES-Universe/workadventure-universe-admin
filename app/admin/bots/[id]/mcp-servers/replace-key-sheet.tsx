@@ -108,7 +108,7 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
               </Label>
               <Input id="replace-header" autoComplete="off" spellCheck={false} dir="ltr" className={FIELD} value={header} onChange={(event) => edit(setHeader)(event.target.value)} />
               {suggest ? (
-                <div className="mt-2.5 flex items-center justify-between gap-3 rounded-2xl border border-primary/40 bg-primary/10 py-2.5 pe-2.5 ps-4 text-sm leading-snug">
+                <div className="mt-2.5 flex items-center justify-between gap-3 rounded-2xl border border-[#8629fc]/40 bg-[#8629fc]/10 py-2.5 dark:border-[#a78bfa]/40 dark:bg-[#8629fc]/15 pe-2.5 ps-4 text-sm leading-snug">
                   <span>
                     {words.googleUses} <b className="whitespace-nowrap">{GOOGLE_KEY_HEADER}</b>.
                   </span>

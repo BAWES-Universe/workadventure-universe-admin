@@ -111,6 +111,20 @@ function line(server: McpServer, status: AppStatus, words: AppCardWords, arabic:
   }
 }
 
+/** A sentence with each header name kept on one line, reading left to right inside Arabic too. */
+function keepWhole(sentence: string, names: string[]) {
+  const escaped = names.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return sentence.split(new RegExp(`(${escaped.join('|')})`)).map((part, index) =>
+    index % 2 ? (
+      <span key={index} dir="ltr" className="whitespace-nowrap text-foreground">
+        {part}
+      </span>
+    ) : (
+      part
+    ),
+  );
+}
+
 function Fold({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <details className="group min-w-0">
@@ -162,7 +176,7 @@ export function AppCard({
   const names = test?.toolNames ?? [];
 
   return (
-    <article dir={arabic ? 'rtl' : undefined} lang={arabic ? 'ar' : undefined} className="grid min-w-0 gap-4 rounded-2xl border bg-card p-4 sm:p-5" data-testid="app-card">
+    <article dir={arabic ? 'rtl' : undefined} lang={arabic ? 'ar' : undefined} className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4 rounded-2xl border bg-card p-4 sm:p-5" data-testid="app-card">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -189,7 +203,7 @@ export function AppCard({
           )}
         </div>
         <label className="flex min-h-11 shrink-0 items-center gap-2 text-sm">
-          <Switch aria-label={words.switchLabel(server.name)} checked={server.enabled} onCheckedChange={onToggle} />
+          <Switch dir="ltr" aria-label={words.switchLabel(server.name)} checked={server.enabled} onCheckedChange={onToggle} />
           {server.enabled ? words.on : words.off}
         </label>
       </div>
@@ -220,16 +234,25 @@ export function AppCard({
           </div>
           <div className="max-w-2xl rounded-xl border bg-background/50 px-4 pb-1 pt-3.5" data-testid="app-what-to-check">
             <p className="text-sm font-semibold">{words.whatToCheck}</p>
-            <ol className="mt-2 grid list-inside list-decimal gap-2 text-sm leading-relaxed text-muted-foreground marker:font-semibold marker:text-foreground">
-              <li>
-                <b className="font-semibold text-foreground">{words.checkKey}</b> {words.checkKeyHow}
+            <ol className="mt-2 grid gap-2 text-sm leading-relaxed text-muted-foreground">
+              <li className="flex gap-2.5">
+                <b className="w-3 shrink-0 text-foreground" aria-hidden="true">1</b>
+                <span>
+                  <b className="font-semibold text-foreground">{words.checkKey}</b> {words.checkKeyHow}
+                </span>
               </li>
               {server.authType === 'api-key' && header && (
-                <li>
-                  <b className="font-semibold text-foreground">{words.checkHeader}</b>{' '}
-                  {isGoogleApi(server.serverUrl) && header.toLowerCase() !== GOOGLE_KEY_HEADER.toLowerCase()
-                    ? words.googleLooksFor(GOOGLE_KEY_HEADER, header)
-                    : words.headerSetTo(header)}
+                <li className="flex gap-2.5">
+                  <b className="w-3 shrink-0 text-foreground" aria-hidden="true">2</b>
+                  <span>
+                    <b className="font-semibold text-foreground">{words.checkHeader}</b>{' '}
+                    {keepWhole(
+                      isGoogleApi(server.serverUrl) && header.toLowerCase() !== GOOGLE_KEY_HEADER.toLowerCase()
+                        ? words.googleLooksFor(GOOGLE_KEY_HEADER, header)
+                        : words.headerSetTo(header),
+                      [GOOGLE_KEY_HEADER, header],
+                    )}
+                  </span>
                 </li>
               )}
             </ol>
