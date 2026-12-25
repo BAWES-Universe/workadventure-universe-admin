@@ -407,10 +407,14 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       const odd = join(dir, 'odd');
       await put(join(odd, 'two\nlines'), 'x');
       await put(join(odd, 'plain'), 'y');
-      const own = { ...common, BACKUP_NAME: 'odd', BACKUP_DIR_X: odd, BACKUP_STATE_DIR: join(dir, 'state-odd'), RESTIC_REPOSITORY: join(dir, 'repository-odd') };
+      await put(join(odd, 'carriage\rreturn'), 'z');
+      const own = { ...common, BACKUP_NAME: 'odd', BACKUP_DIR_X: odd, BACKUP_BUCKET_Y: odd, BACKUP_STATE_DIR: join(dir, 'state-odd'), RESTIC_REPOSITORY: join(dir, 'repository-odd') };
       assert.equal((await backupOnce({}, own)).ok, true);
       await restore(['dir', 'x', join(dir, 'odd-back')], {}, own);
-      assert.deepEqual(await files(join(dir, 'odd-back')), ['plain', 'two\nlines']);
+      assert.deepEqual(await files(join(dir, 'odd-back')), ['carriage\rreturn', 'plain', 'two\nlines']);
+      // A bucket too: rclone writes such a name in a form of its own and reads it back
+      await restore(['bucket', 'y', join(dir, 'odd-bucket-back')], {}, own);
+      assert.deepEqual(await files(join(dir, 'odd-bucket-back')), ['carriage\rreturn', 'plain', 'two\nlines']);
     });
 
     await t.test('code inside a database gets no secrets and no power while its copy is tested', async (t) => {

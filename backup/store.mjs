@@ -123,8 +123,8 @@ export async function prune(host, settings, sources, { sealed, whole }, now = ne
     if (source.kind === 'bucket') await ageReplaced(host, source.name, sealed, before(keptDays(settings)));
   }
   await age('check', 'lock');
-  // Packs are never rewritten, so a lock on the destination can keep young ones from being removed
-  if (sources.length) await restic(['prune', '--max-repack-size', '0']);
+  // Nothing unused is left behind: what a copy held goes when the copy does, also where it shared a file with others
+  if (sources.length) await restic(['prune', '--max-unused', '0']);
   if (failed.length) throw failed[0];
 }
 

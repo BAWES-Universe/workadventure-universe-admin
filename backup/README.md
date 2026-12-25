@@ -130,6 +130,25 @@ file reached the store, and needs `--until`.
 **Uploaded files (buckets) have no locked copy.** Someone holding the server's key could delete their copies, and the
 host's server backups do not hold object storage.
 
+## When something is no longer backed up
+
+The job only tidies what it is still told to back up. The copies of a source taken out of the variables stay until
+they are removed by hand, in the container. Its kinds are `db` and `keys-postgres` for a database, `redis` for Redis,
+`dir`, `keys-dir` and `aside-dir` for a folder, and `keys-bucket` for a bucket.
+
+```sh
+# For each kind: look, then remove what is listed
+restic snapshots --host "$BACKUP_NAME" --tag <kind>,name-<name>
+restic forget <the ids listed> && restic prune --max-unused 0
+
+# The whole copies, for each kind but aside-dir. The lock keeps those younger than 30 days: run it again later
+export RCLONE_CONFIG_SEALED_TYPE=crypt RCLONE_CONFIG_SEALED_PASSWORD="$(rclone obscure "$RESTIC_PASSWORD")"
+RCLONE_CONFIG_SEALED_REMOTE="$BACKUP_FILES_DEST/$BACKUP_NAME/locked" rclone purge sealed:<kind>/<name>
+
+# A bucket's files
+RCLONE_CONFIG_SEALED_REMOTE="$BACKUP_FILES_DEST" rclone purge "sealed:$BACKUP_NAME/<name>"
+```
+
 ## Restoring
 
 Run these in the container, or in a new one from the same image with the same variables. Restore into a **new, empty**
