@@ -165,7 +165,8 @@ export async function GET(
     const totalPages = Math.ceil(total / limit);
 
     return NextResponse.json({
-      rooms,
+      // Which roles open a room is for the people who set it (they read it from the room), hidden roles included
+      rooms: rooms.map(({ enterRoleIds: _enterRoleIds, ...room }) => room),
       pagination: {
         page,
         limit,

@@ -412,7 +412,16 @@ export async function tellGameRoomsInside(where: Prisma.RoomWhereInput): Promise
       const occupied = rooms.flatMap((room) =>
         (addresses.get(room.id) ?? []).filter((url) => inside.get(url)?.length).map((url) => ({ room, url })));
       for (let from = 0; from < occupied.length; from += ROOMS_AT_ONCE) {
-        await Promise.all(occupied.slice(from, from + ROOMS_AT_ONCE).map(({ room, url }) => tellRule(game, room, url)));
+        // One room the game could not take never keeps the others, in this batch or a later one, from being told
+        const results = await Promise.allSettled(
+          occupied.slice(from, from + ROOMS_AT_ONCE).map(({ room, url }) => tellRule(game, room, url)),
+        );
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            console.error('Could not tell the game about a room of a place turned public:', result.reason);
+            Sentry.captureException(result.reason);
+          }
+        }
       }
     } catch (error) {
       console.error('Could not tell the game about the rooms of a place turned public:', error);
