@@ -38,6 +38,7 @@ jest.mock('@/lib/db', () => ({
     botMemoryForget: { findMany: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botFile: { findMany: jest.fn(), deleteMany: jest.fn() },
+    botFileCounter: { upsert: jest.fn() },
     brickPurge: { count: jest.fn() },
   },
 }));
@@ -95,6 +96,8 @@ beforeEach(() => {
   // Nobody here has a stored file (lib/brick-files deleteFileRows)
   db.botFile.findMany.mockResolvedValue([]);
   db.botFile.deleteMany.mockResolvedValue({ count: 0 });
+  // The number a Forget takes: the second look leaves files numbered after it
+  db.botFileCounter.upsert.mockResolvedValue({ last: 8 });
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
 });
@@ -405,7 +408,8 @@ describe('Forget', () => {
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { botId: 'bot-1' } });
     // The files it kept for them go too (game #1508); artifacts are not touched
     expect(db.botFile.deleteMany).toHaveBeenCalledWith({ where: { AND: [{ botId: 'bot-1' }, expect.anything()] } });
-    // Mark, memory and files are one transaction; a second look for late files follows it
+    // Mark, memory and files are one transaction; a second look for late files follows it, for those numbered before this Forget
+    expect(db.botFile.deleteMany).toHaveBeenCalledWith({ where: { AND: [{ AND: [{ botId: 'bot-1' }, { number: { lt: 8 } }] }, expect.anything()] } });
     expect(db.botMemoryForget.create.mock.invocationCallOrder[0]).toBeGreaterThan(db.$transaction.mock.invocationCallOrder[0]);
     expect(db.botFile.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(db.$transaction.mock.invocationCallOrder[1]);
   });

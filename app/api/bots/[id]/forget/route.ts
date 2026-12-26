@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { forgetFilesWhere } from '@/lib/bot-files';
+import { forgetFilesWhere, nextFileNumber } from '@/lib/bot-files';
 import { deleteFileRows, deleteFileRowsIn, inStoredDeletes } from '@/lib/brick-files';
 import { corsHeaders } from '@/lib/cors';
 
@@ -22,12 +22,12 @@ export async function OPTIONS(request: NextRequest) {
 }
 
 /**
- * A file that was being added while the Forget ran could not see its mark yet: take that one out too. Only one whose write
- * began before the Forget was done: the mark may be gone by now, and a file accepted after it stays.
+ * A file that was being added while the Forget ran could not see its mark yet: take that one out too. Only one numbered
+ * before the number the Forget took (nextFileNumber): the mark may be gone by now, and a file accepted after it stays.
  */
-async function takeOutLateFiles(where: Prisma.BotFileWhereInput, done: Date): Promise<void> {
+async function takeOutLateFiles(where: Prisma.BotFileWhereInput, before: number): Promise<void> {
   try {
-    await deleteFileRows({ AND: [where, { createdAt: { lte: done } }] });
+    await deleteFileRows({ AND: [where, { number: { lt: before } }] });
   } catch (error) {
     // What was there when the manager pressed is already gone: this must not turn the answer into a failure
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
@@ -69,20 +69,21 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // The mark, the memory and the files go together or not at all: a step that fails leaves everything, the button too
     if ('everyone' in parsed.data) {
       const files = forgetFilesWhere(id, 'everyone');
-      const deleted = await inStoredDeletes(async (tx) => {
+      const { deleted, upTo } = await inStoredDeletes(async (tx) => {
         await tx.botMemoryForget.create({ data: { botId: id, userUuid: null } });
         const rows = await tx.botsMemory.deleteMany({ where: { botId: id } });
         await deleteFileRowsIn(tx, files);
-        return rows.count;
+        // Last: the counter is held from here until the Forget is done
+        return { deleted: rows.count, upTo: await nextFileNumber(tx, id) };
       });
-      await takeOutLateFiles(files, new Date());
+      await takeOutLateFiles(files, upTo);
       return json(request, { forgotten: deleted, everyone: true });
     }
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
     const files = forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId });
-    const deleted = await inStoredDeletes(async (tx) => {
+    const { deleted, upTo } = await inStoredDeletes(async (tx) => {
       await tx.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } });
       // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
       const rows = await tx.botsMemory.deleteMany({ where: { id: person.id } });
@@ -90,9 +91,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
       // people still named on it
       if (person.userUuid) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`;
-      return rows.count;
+      // Last: the counter is held from here until the Forget is done
+      return { deleted: rows.count, upTo: await nextFileNumber(tx, id) };
     });
-    await takeOutLateFiles(files, new Date());
+    await takeOutLateFiles(files, upTo);
     return json(request, { forgotten: deleted, everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });

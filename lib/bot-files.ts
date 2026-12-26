@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import type { Prisma } from '@prisma/client';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
@@ -345,6 +346,15 @@ function cleanPrompt(value: string | null | undefined, max: number): string | nu
 }
 
 /**
+ * The bot's next file number, counted up in one statement. A Forget takes one too, inside its own transaction, which holds
+ * the counter until it is done: a number below the Forget's was given before it was done, one above it after.
+ */
+export async function nextFileNumber(db: Prisma.TransactionClient, botId: string): Promise<number> {
+  const counter = await db.botFileCounter.upsert({ where: { botId }, create: { botId, last: 1 }, update: { last: { increment: 1 } } });
+  return counter.last;
+}
+
+/**
  * Adds a file to the bot's list for the person. The short id comes from one counter per bot, counted up in a single
  * statement, so a direct message and a bubble adding files in the same second never get the same one.
  */
@@ -356,20 +366,17 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const madeWith = input.source === 'bot' ? cleanLine(input.madeWith, MAX_TOOL_NAME_LENGTH) : null;
   const { hidden } = await passBotGate(input);
   const who = await resolvePerson(input.person);
+  // Before the look for a Forget: a number given after a Forget was done means the look sees its mark
+  const number = await nextFileNumber(prisma, input.botId);
   if (await isForgotten(input.botId, who)) {
     await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source, chatKind: input.chat.kind, uploadProven });
     throw forgotten();
   }
 
-  const counter = await prisma.botFileCounter.upsert({
-    where: { botId: input.botId },
-    create: { botId: input.botId, last: 1 },
-    update: { last: { increment: 1 } },
-  });
   const row = await prisma.botFile.create({
     data: {
       botId: input.botId,
-      number: counter.last,
+      number,
       ownerId: who.userId,
       personRef: who.personRef,
       source: input.source,

@@ -23,7 +23,7 @@ import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/ro
 import { POST as forget } from '@/app/api/bots/[id]/forget/route';
 import { confirmFileRemovals, deleteFileRows, dropRefusedCopy, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
-import { pruneGoneFiles } from '@/lib/bot-files';
+import { addFile, nextFileNumber, pruneGoneFiles } from '@/lib/bot-files';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const session = getSessionUser as jest.Mock;
@@ -674,17 +674,21 @@ run('a Brick’s files (real database)', () => {
     const botId = (await prisma.bot.create({ data: { roomId: room.id, name: 'Melody', createdById: people.sara.id, hideConversations: true } })).id;
     const memory = await prisma.botsMemory.create({ data: { botId, userUuid: people.sara.uuid, userName: 'Sara' } });
     const mine = { personRef: people.sara.uuid };
+    const add = (createdAt = new Date()) =>
+      addFile({ botId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'dm', ref: 'dm-1' }, name: 'notes.txt', source: 'person', kind: 'file', store: { url: `https://example.test/${Math.random()}` } } as unknown as Parameters<typeof addFile>[0], { now: createdAt });
     const late: { began?: string; after?: string } = {};
-    // Between the Forget and its second look: the bot server reports it dropped the person, and they send another file
+    // Between the Forget and its second look: a file that was numbered before the Forget lands, the bot server reports it
+    // dropped the person, and they send another file. The times are the other way round on purpose: they decide nothing
+    const early = await nextFileNumber(prisma, botId);
     const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
     let transactions = 0;
     const spy = jest.spyOn(prisma, '$transaction').mockImplementation((async (...args: unknown[]) => {
       transactions += 1;
       if (transactions === 2) {
-        late.began = (await file(botId, people.sara.id, { ...mine, createdAt: new Date(Date.now() - 60_000) })).id;
+        late.began = (await file(botId, people.sara.id, { ...mine, number: early, createdAt: new Date(Date.now() + 60_000) })).id;
         await prisma.botMemoryForget.deleteMany({ where: { botId } });
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        late.after = (await file(botId, people.sara.id, mine)).id;
+        const added = await add(new Date(Date.now() - 60_000));
+        late.after = (await prisma.botFile.findFirstOrThrow({ where: { botId, number: Number(added.file.ref.slice(1)) }, select: { id: true } })).id;
       }
       return real(...args);
     }) as never);
