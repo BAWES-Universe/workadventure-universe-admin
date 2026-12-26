@@ -101,6 +101,7 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/ai-providers/voice/[id]', title: 'Voice provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/[id]', title: 'Provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/[id]/edit', title: 'Edit provider', parent: '/admin/ai-providers/[id]' },
+  { pattern: '/admin/discover/collections', title: 'Collections on Discover', parent: '/admin' },
 
   { pattern: '/admin/login', title: 'Sign in', parent: null },
 ];
