@@ -1503,12 +1503,15 @@ describe('health is kept for each model', () => {
   });
 
   /** A Working key one failure into a run, with two listed models; `working` are the ones that answer a tiny request. */
+  let runs = 0;
   const failing = (failures: number, working: string[], onModel = failures) => {
+    // A run of its own each time: one run asks about a model only once in a while
+    const failedRun = `run-${++runs}`;
     (prisma.$queryRaw as unknown as jest.Mock).mockReset().mockResolvedValue([{ n: onModel }]);
-    const row = { ...hosted, model: 'deepseek-v4-flash', failedReplies: failures - 1, refusedInARow: 0, failedRun: 'run-1' };
+    const row = { ...hosted, model: 'deepseek-v4-flash', failedReplies: failures - 1, refusedInARow: 0, failedRun };
     db.findFirst.mockResolvedValue(row);
     db.findUnique.mockResolvedValue(row);
-    db.update.mockResolvedValue({ failedReplies: failures, failedRun: 'run-1' });
+    db.update.mockResolvedValue({ failedReplies: failures, failedRun });
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
     chat.mockImplementation(async ({ model }: { model: string }) => (working.includes(model) ? { ok: true } : { ok: false, reason: 'busy', message: 'busy' }));
   };
@@ -1540,6 +1543,22 @@ describe('health is kept for each model', () => {
     failing(2, ['deepseek-v4-flash']);
     await Promise.all([1, 2, 3].map(() => recordReply('key-1', { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'deepseek-v4-pro' })));
     expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('failures that keep coming in one run ask about a model once, and once more when there are enough of them', async () => {
+    failing(2, ['deepseek-v4-flash', 'deepseek-v4-pro']);
+    const fail = () => recordReply('key-1', { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'deepseek-v4-pro' });
+    await fail();
+    await fail();
+    await fail();
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(writes().some((data) => data.downSince || data.settings?.refusedModels)).toBe(false);
+    // Five on this model: its replies are the proof, so it is judged again
+    (prisma.$queryRaw as unknown as jest.Mock).mockResolvedValue([{ n: 5 }]);
+    await fail();
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(writes().some((data) => data.settings?.refusedModels?.['deepseek-v4-pro'])).toBe(true);
   });
 
   const lent: KeyRow = { ...hosted, model: 'deepseek-v4-flash' };

@@ -806,7 +806,8 @@ export async function recordReply(
       // Another model could not say: it is asked again after as many more, a few times. After that, with not one reply working in
       // between, the refusals stand on their own
       if (whose === 'unsure' && refused < REFUSED_IN_A_ROW_EVEN_IF_UNSURE) return;
-      await markDown(key, 'credit', new Date(), { refusedInARow: { gte: REFUSED_IN_A_ROW_TO_DOWN } });
+      // Only while the run that was asked about still stands: a reply that worked while the models were asked ended it
+      await markDown(key, 'credit', new Date(), { refusedInARow: { gte: REFUSED_IN_A_ROW_TO_DOWN }, checkClaim: run });
       return;
     }
     // A check spends a call on the owner's key, so it is made only for a Brick that may be served on that key now
@@ -876,7 +877,11 @@ export async function recordReply(
   if (bumped.failedReplies < FAILED_REPLIES_TO_DOWN) return;
   if (sent && (!botId || (await mayRunOn(key, botId)))) {
     // A model that answers when asked is not condemned on two failures (one may have been another model's): only on a long run
-    const verdict = await isItThisModel(key, sent, { trustReplies: onSent >= REFUSED_IN_A_ROW_TO_DOWN, run: 'failedReplies', name: bumped.run });
+    const trustReplies = onSent >= REFUSED_IN_A_ROW_TO_DOWN;
+    // Asking spends calls on the owner's key: one run asks about one model once in RECHECK_MS, and once more when its own
+    // replies are proof enough. Failures that keep coming meanwhile are counted and ask nothing
+    if (bumped.run && !claimAsk(`${providerId}|${sent}|failed|${trustReplies}|${bumped.run}`)) return;
+    const verdict = await isItThisModel(key, sent, { trustReplies, run: 'failedReplies', name: bumped.run });
     if (verdict !== 'key') return;
   }
   // Only while the run this failure was counted in is still the one that is long enough: a reply that worked meanwhile ended it

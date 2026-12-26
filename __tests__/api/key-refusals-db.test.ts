@@ -662,6 +662,20 @@ run('a key\'s refused replies, in a real database', () => {
     expect((await key.read()).downSince).toEqual(downSince);
   });
 
+  it('a run of refusals for credit that ended while the models were asked takes nothing Down', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'b'], () => busy);
+    const refuse = () => recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'gpt-x' });
+    // Four counted, one short of the fifth that asks
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 4, checkClaim: 'first', healthCheckedAt: new Date() } });
+    (probeChat as jest.Mock).mockImplementation(async () => {
+      // A reply worked and five more were refused while this was asked: enough again, but another run
+      await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 5, checkClaim: 'another' } });
+      return broke;
+    });
+    await refuse();
+    expect((await key.read()).downSince).toBeNull();
+  });
+
   it('gives a run of failed replies a new name once a reply has worked', async () => {
     const key = await listedKey('sara', ['gpt-x'], () => ok);
     const fail = () => recordReply(key.providerId, { ok: false, status: 503 });
