@@ -92,11 +92,16 @@ export async function GET(request: NextRequest, { params }: Params) {
     if (!role || !member || !given) return NextResponse.json({ error: 'They do not have this role' }, { status: 404 });
     if (!ranksAbove(access, role)) return needs('a role above this one');
     if (!outranks(access, userId, user.id, theirHighest)) return needs('a role above theirs');
+    // `keepWorlds`: the role only stops working elsewhere, so rooms in these worlds are not affected
+    const keep = new URL(request.url).searchParams.get('keepWorlds')?.split(',').filter(Boolean) ?? [];
+    // What it tells is where this person is, so it takes the same right as the change it is asked for
+    const change = keep.length > 0 ? scopeChange(given, { allWorlds: false, worldIds: keep }) : reachOf(given);
+    if (!allows(access, 'GIVE_ROLES', change)) return needs('Give roles in every world this changes');
+    // Keeping the worlds it already works in closes nothing, and nobody is looked up to say so
+    if (!change.allWorlds && change.worldIds.length === 0) return NextResponse.json({ rooms: [], others: 0 });
 
     // Someone who doesn't share where they are with the asker is not placed for them
     if ((await hiddenFrom(user.id, [userId])).has(userId)) return NextResponse.json({ rooms: [], others: 0 });
-    // `keepWorlds`: the role only stops working elsewhere, so rooms in these worlds are not affected
-    const keep = new URL(request.url).searchParams.get('keepWorlds')?.split(',').filter(Boolean) ?? [];
     const person = await prisma.user.findUnique({ where: { id: userId }, select: { uuid: true, email: true } });
     const rooms = person
       ? await prisma.room.findMany({

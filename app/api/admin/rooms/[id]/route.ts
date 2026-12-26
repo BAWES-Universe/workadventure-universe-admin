@@ -211,6 +211,7 @@ export async function PATCH(
     
     let userId: string | null = null;
     let isSuperAdminSession = false;
+    let viewer: { id: string; isSuperAdmin: boolean } | null = null;
     
     if (!isAdminToken) {
       // Try to get user from session
@@ -221,6 +222,7 @@ export async function PATCH(
       }
       userId = sessionUser.id;
       isSuperAdminSession = sessionUser.isSuperAdmin;
+      viewer = sessionUser;
     } else {
       // Admin token - require it
       requireAuth(request);
@@ -431,6 +433,16 @@ export async function PATCH(
         },
       },
     } as const;
+    // Every way out of a save answers through here: roles this person may not see are not named back to them. The
+    // change is saved by then, so a failed look leaves the list out rather than reporting the save as failed.
+    const answer = async (saved: { enterRoleIds?: string[] }) => {
+      let enterRoleIds = saved.enterRoleIds;
+      if (viewer && enterRoleIds?.length) {
+        const offered = await entryRoles(existing.world.universe.id, viewer).catch(() => null);
+        enterRoleIds = offered ? enterRoleIds.filter((roleId) => !offered.hidden.has(roleId)) : undefined;
+      }
+      return NextResponse.json({ ...saved, enterRoleIds });
+    };
     if (updateData.slug !== undefined) {
       if (changeMap) {
         return NextResponse.json({
@@ -440,10 +452,10 @@ export async function PATCH(
       const { world } = existing;
       const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug,
         tx => tx.room.update({ ...update, data: { ...updateData, wamUrl: null } }), existing);
-      return NextResponse.json(renamed);
+      return answer(renamed);
     }
     if (!changeMap || !storage || !token || !play) {
-      return NextResponse.json(await prisma.room.update(update));
+      return answer(await prisma.room.update(update));
     }
 
     // A WAM change can become visible even if the following database commit fails.
@@ -533,7 +545,7 @@ export async function PATCH(
           'Storage accepted the map change, but the room record could not be confirmed. Reload and check the selection before retrying.');
       }
     });
-    return NextResponse.json(room);
+    return answer(room);
   } catch (error) {
     if (listSaved) {
       console.error('Who can enter was saved, the rest of the change was not:', error);
