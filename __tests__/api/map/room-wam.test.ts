@@ -80,6 +80,8 @@ describe('room WAM storage requests', () => {
     writes = [];
     jest.spyOn(global, 'fetch').mockImplementation(async (url, init = {}) => {
       if (url === storage + '/maps') return cache.clone();
+      // Nothing here was left aside by a move.
+      if (String(url).includes('.left-')) return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
       if (init.method === 'HEAD') return head();
       if (init.method === 'GET') return new Response(bytes, { headers: { 'x-powered-by': 'Express' }, status: bytes ? 200 : 404 });
       writes.push(init);
@@ -238,7 +240,9 @@ describe('room WAM storage requests', () => {
     bytes = undefined;
     await openRoom();
     expect(fetch).toHaveBeenNthCalledWith(2, wamUrl, expect.objectContaining({ method: 'HEAD' }));
-    expect(fetch).toHaveBeenNthCalledWith(3, wamUrl, expect.objectContaining({ method: 'PUT' }));
+    // Under the lock it first looks for a map an interrupted move left aside.
+    expect(fetch).toHaveBeenNthCalledWith(3, `${wamUrl}.left-${room.id}`, expect.objectContaining({ method: 'HEAD' }));
+    expect(fetch).toHaveBeenNthCalledWith(4, wamUrl, expect.objectContaining({ method: 'PUT' }));
     expect(new Headers(writes[0].headers).get('If-None-Match')).toBe('*');
     expect(JSON.parse(bytes!)).toMatchObject({ mapUrl, entities: {}, areas: [] });
   });

@@ -424,7 +424,7 @@ export async function PATCH(
         leave = await keepBuiltAddress(tx, { kind: 'room', id, slug, next: updateData.slug! }, async () => {
           // Read under the lock: a visit may just have bound the room to a file under another host name.
           const bound = await tx.room.findUnique({ where: { id }, select: { wamUrl: true } });
-          return [{ universe: world.universe.slug, world: world.slug, slug, wamUrl: bound?.wamUrl }];
+          return [{ id, universe: world.universe.slug, world: world.slug, slug, wamUrl: bound?.wamUrl }];
         });
         return tx.room.update({ ...update, data: { ...updateData, wamUrl: null } });
       }, existing, async () => leave?.());

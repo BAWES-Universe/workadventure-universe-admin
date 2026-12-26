@@ -324,8 +324,8 @@ export async function PATCH(
       const leave = await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug, next: updateData.slug as string }, async () =>
         (await tx.room.findMany({
           where: { world: { universeId: id } },
-          select: { slug: true, wamUrl: true, world: { select: { slug: true } } },
-        })).map(({ slug, wamUrl, world }) => ({ universe: existing.slug, world: world.slug, slug, wamUrl })));
+          select: { id: true, slug: true, wamUrl: true, world: { select: { slug: true } } },
+        })).map(({ world, ...room }) => ({ ...room, universe: existing.slug, world: world.slug })));
       const saved = await save(tx);
       await leave();
       return saved;

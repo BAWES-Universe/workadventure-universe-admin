@@ -219,7 +219,8 @@ export async function GET(request: NextRequest) {
           const existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
           if (!existing) {
             const created = await createOnce(`${roomData.id}:${wamUrl}`, () =>
-              createWamFile(prisma, roomData, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl)
+              createWamFile(prisma, roomData, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl,
+                addresses.slice(1).map(address => address.path))
             );
             // The new file carries the current selection. If the room was made private while this visit
             // waited, answer as for a private room, not from the visibility read before.

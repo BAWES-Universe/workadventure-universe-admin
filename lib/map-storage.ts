@@ -1,3 +1,4 @@
+import type { Built } from './built-address';
 import type { Prisma, PrismaClient, Room } from '@prisma/client';
 
 /**
@@ -69,6 +70,15 @@ export function validWamSegment(slug: string): boolean {
   return !!slug && slug !== '.' && !slug.includes('..') && !/[\\/#?%\t\r\n]/.test(slug);
 }
 
+// Only a .wam path is looked up as sent. map-storage decodes any other, so encode once more to reach the same file.
+function asLookedUp(url: string) {
+  const address = new URL(url);
+  if (!address.pathname.endsWith('.wam')) {
+    address.pathname = address.pathname.replace(/%/g, '%25').replace(/\+/g, '%2B');
+  }
+  return address.href;
+}
+
 // A redirect to a 404 is not evidence that the file at the original address is missing.
 function storageFetch(url: string, apiToken: string, init: RequestInit, deadline?: number) {
   const timeout = deadline === undefined ? 5_000 : Math.min(5_000, deadline - Date.now());
@@ -95,7 +105,8 @@ export async function checkWamExistsDirect(
   deadline?: number
 ): Promise<boolean> {
   const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-  const head = () => storageFetch(`${baseUrl}/${wamPath}`, apiToken, { method: 'HEAD' }, deadline);
+  const address = asLookedUp(`${baseUrl}/${wamPath}`);
+  const head = () => storageFetch(address, apiToken, { method: 'HEAD' }, deadline);
   let response = await head();
   if (response.status === 404) {
     if (answeredByMapStorage(response)) return false;
@@ -129,7 +140,7 @@ export async function safeWamExists(
 }
 
 async function readWam(url: string, param: string, apiToken: string, deadline?: number) {
-  const check = new URL(url);
+  const check = new URL(asLookedUp(url));
   check.searchParams.set(param, crypto.randomUUID());
   const readback = await storageFetch(check.href, apiToken, { method: 'GET' }, deadline);
   if (!readback.ok) throw new Error(`Map confirmation failed (HTTP ${readback.status})`);
@@ -214,6 +225,49 @@ export async function moveWam(publicMapStorageUrl: string, source: string, desti
   }
 }
 
+// What a new address would leave behind. A megaphone switched off again, or details left empty, are nothing.
+export function builtIn(wam: unknown): Built | undefined {
+  const { areas, entities, settings, metadata, vendor } = (wam ?? {}) as {
+    areas?: unknown; entities?: unknown; settings?: { megaphone?: { enabled?: boolean } } & Record<string, unknown>;
+    metadata?: Record<string, unknown> | null; vendor?: { tags?: unknown[] } | null;
+  };
+  // A room someone emptied has nothing left to lose, although it keeps the id of the last change.
+  if (!isBlankWam({ areas, entities })) return 'content';
+  const { megaphone, ...otherSettings } = settings ?? {};
+  const typed = [metadata?.name, metadata?.description, metadata?.thumbnail, metadata?.copyright, vendor?.tags?.length];
+  if (megaphone?.enabled || Object.keys(otherSettings).length || typed.some(Boolean)) return 'settings';
+}
+
+/**
+ * Where a room's map sits while it is moved off its address. The name is the record of the move: if it is interrupted,
+ * whoever looks at the address next finds the file there and puts it back.
+ */
+export const setAsidePath = (wamPath: string, roomId: string) => `${wamPath}.left-${roomId}`;
+
+/** The map set aside for this room at this address, if there is one, and what is built in it. */
+export async function readSetAside(
+  publicMapStorageUrl: string, wamPath: string, roomId: string, apiToken: string, deadline?: number
+): Promise<{ built?: Built } | undefined> {
+  const aside = setAsidePath(wamPath, roomId);
+  if (!await checkWamExistsDirect(publicMapStorageUrl, aside, apiToken, deadline)) return;
+  const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${aside}`;
+  return { built: builtIn(await readStoredWam(url, apiToken, deadline)) };
+}
+
+/**
+ * Whether map-storage writes waiting edits into a file before it moves it. The version that does (the one shipped
+ * with game #2432) answers a move of nothing with "Source does not exist!". Older ones do not.
+ */
+export async function movesSaveFirst(publicMapStorageUrl: string, apiToken: string): Promise<boolean> {
+  const nothing = `missing-${crypto.randomUUID()}/map.wam`;
+  const response = await storageFetch(`${publicMapStorageUrl.replace(/\/$/, '')}/move`, apiToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: nothing, destination: `${nothing}.moved` }),
+  });
+  return response.status === 404 && (await response.text()) === 'Source does not exist!';
+}
+
 export class WamCreationRejected extends Error {}
 export class WamAddressChanged extends Error {}
 
@@ -248,7 +302,9 @@ export async function createWamFile(
   publicMapStorageUrl: string,
   wamPath: string,
   apiToken: string,
-  playUrl: string
+  playUrl: string,
+  // The room's other storage paths, where an interrupted move may have left its map.
+  alsoAt: string[] = []
 ): Promise<{ isPublic?: boolean }> {
   const address = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
   const [, universe, world] = wamPath.split('/');
@@ -270,7 +326,19 @@ export async function createWamFile(
       const current = await tx.room.update({ ...link, select: { mapUrl: true, isPublic: true } });
       isPublic = current.isPublic;
       if (!await lockRoomParents(tx, room.worldId, universe, world)) throw new WamAddressChanged();
-      if (current.mapUrl) {
+      // A move that was interrupted may have left the room's own map aside. It comes back instead of a new one.
+      let aside: string | undefined;
+      for (const path of [wamPath, ...alsoAt]) {
+        if ((await readSetAside(publicMapStorageUrl, path, room.id, apiToken, deadline))?.built) {
+          aside = setAsidePath(path, room.id);
+          break;
+        }
+      }
+      if (aside) {
+        await moveWam(publicMapStorageUrl, aside, wamPath, apiToken);
+        confirmed = true;
+        if (current.mapUrl) await patchWamMapUrl(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, deadline);
+      } else if (current.mapUrl) {
         await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline);
         confirmed = true; // Created or already present (412).
       }

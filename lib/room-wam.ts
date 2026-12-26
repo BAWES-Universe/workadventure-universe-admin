@@ -1,8 +1,8 @@
 import * as Sentry from '@sentry/nextjs';
 import type { Prisma, PrismaClient, Room } from '@prisma/client';
 import {
-  checkWamExistsDirect, getWamPath, getWamUrl, isBlankWam, listStoredMaps, lockRoomParents, moveWam,
-  patchWamMapUrl, readLiveWam, readStoredWam, validWamSegment, wamBelongsTo,
+  builtIn, checkWamExistsDirect, getWamPath, getWamUrl, isBlankWam, listStoredMaps, lockRoomParents, movesSaveFirst,
+  moveWam, patchWamMapUrl, readLiveWam, readSetAside, readStoredWam, setAsidePath, validWamSegment, wamBelongsTo,
 } from './map-storage';
 import { ADDRESS_BUILT, addressBuiltMessage, type Built, type PlaceKind } from './built-address';
 import { staleMessage } from './stale-save';
@@ -149,26 +149,26 @@ export async function findRoomWam(storage: string, token: string, addresses: Roo
   await listStoredMaps(storage, token).then(maps => reportOtherHostCopy(maps, addresses)).catch(() => undefined);
 }
 
-type AddressedRoom = { universe: string; world: string; slug: string; wamUrl?: string | null };
+type AddressedRoom = { id: string; universe: string; world: string; slug: string; wamUrl?: string | null };
 
-// What a new address would leave behind. A megaphone switched off again, or details left empty, are nothing.
-function builtIn(wam: unknown): Built | undefined {
-  const { areas, entities, settings, metadata, vendor } = (wam ?? {}) as {
-    areas?: unknown; entities?: unknown; settings?: { megaphone?: { enabled?: boolean } } & Record<string, unknown>;
-    metadata?: Record<string, unknown> | null; vendor?: { tags?: unknown[] } | null;
-  };
-  // A room someone emptied has nothing left to lose, although it keeps the id of the last change.
-  if (!isBlankWam({ areas, entities })) return 'content';
-  const { megaphone, ...otherSettings } = settings ?? {};
-  const typed = [metadata?.name, metadata?.description, metadata?.thumbnail, metadata?.copyright, vendor?.tags?.length];
-  if (megaphone?.enabled || Object.keys(otherSettings).length || typed.some(Boolean)) return 'settings';
-}
+type LeftAddress = RoomWamAddress & { roomId: string };
 
 // The stored file and the editor's copy: a change made seconds ago is only in the second one.
 async function builtAt(
-  storage: string, token: string, { path, url }: RoomWamAddress, deadline: number
+  storage: string, token: string, { path, url, roomId }: LeftAddress, deadline: number
 ): Promise<Built | 'empty' | undefined> {
-  if (!await checkWamExistsDirect(storage, path, token, deadline)) return;
+  const [left, there] = await Promise.all([
+    readSetAside(storage, path, roomId, token, deadline),
+    checkWamExistsDirect(storage, path, token, deadline),
+  ]);
+  // An interrupted move left something built aside. It goes back before anything else is decided.
+  if (left?.built) {
+    if (there) {
+      reportRoomStorage('A room has a map set aside and another at its address.', setAsidePath(path, roomId));
+      return left.built;
+    }
+    await moveWam(storage, setAsidePath(path, roomId), path, token);
+  } else if (!there) return;
   const stored = builtIn(await readStoredWam(url, token, deadline));
   if (stored === 'content') return stored;
   const live = builtIn(await readLiveWam(url, token, deadline));
@@ -179,8 +179,8 @@ async function builtAt(
  * What one of these rooms has saved at its current address, which a new address would leave behind, and the empty map
  * files found there. Refuses the save (503), naming the room, when that cannot be told.
  */
-async function surveyRooms(rooms: AddressedRoom[]): Promise<{ built?: Built; empty: RoomWamAddress[] }> {
-  const empty: RoomWamAddress[] = [];
+async function surveyRooms(rooms: AddressedRoom[]): Promise<{ built?: Built; empty: LeftAddress[] }> {
+  const empty: LeftAddress[] = [];
   if (!rooms.length) return { empty };
   const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
   const play = configuredPlayUrl();
@@ -198,7 +198,7 @@ async function surveyRooms(rooms: AddressedRoom[]): Promise<{ built?: Built; emp
     const addresses = rooms
       .filter(room => [room.universe, room.world, room.slug].every(validWamSegment))
       .flatMap(room => roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl)
-        .map(address => ({ ...address, room: `${room.universe}/${room.world}/${room.slug}` })));
+        .map(address => ({ ...address, roomId: room.id, room: `${room.universe}/${room.world}/${room.slug}` })));
     let found: Built | undefined;
     for (let from = 0; from < addresses.length; from += 8) {
       // Each batch has its own time limit too, so one slow batch does not use up the whole time.
@@ -223,38 +223,37 @@ async function surveyRooms(rooms: AddressedRoom[]): Promise<{ built?: Built; emp
   }
 }
 
-// Only a .wam path is looked up as sent. map-storage decodes any other, so encode once more to reach the same file.
-function asStored(url: string) {
-  const address = new URL(url);
-  address.pathname = address.pathname.replace(/%/g, '%25').replace(/\+/g, '%2B');
-  return address.href;
-}
-
 /**
  * Moves the empty map files off an address being left. Someone inside can still be saving: map-storage puts what is
  * waiting into the file before it moves it, and takes nothing for it afterwards. So each moved file is read again, and
  * if something was built meanwhile all of them go back and the address stays.
  */
-async function setAside(files: RoomWamAddress[], kind: PlaceKind) {
+async function setAside(files: LeftAddress[], kind: PlaceKind) {
   if (!files.length) return;
   const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
   const moved: { path: string; aside: string }[] = [];
   const end = Date.now() + 30_000;
   try {
-    for (const { path, url } of files) {
+    if (!await movesSaveFirst(storage!, token!)) {
+      throw new Error('map-storage does not yet save waiting edits before a move: update it with the game');
+    }
+    for (const { path, url, roomId } of files) {
       if (Date.now() >= end) throw new DOMException('Leaving the address took too long', 'TimeoutError');
-      const suffix = `.left-${crypto.randomUUID()}`;
+      const aside = setAsidePath(path, roomId);
+      // An empty one left there by an earlier move makes way.
+      if (await checkWamExistsDirect(storage!, aside, token!, end)) {
+        await moveWam(storage!, aside, `${aside}.${crypto.randomUUID()}`, token!);
+      }
       // Noted before the call: a move can happen although its reply is lost.
-      moved.push({ path, aside: path + suffix });
-      await moveWam(storage!, path, path + suffix, token!);
-      // If the save fails after this, these names are how the files are found.
-      console.info(`Moved an empty room map aside: ${path} -> ${path + suffix}`);
-      const built = builtIn(await readStoredWam(asStored(url + suffix), token!, end));
+      moved.push({ path, aside });
+      await moveWam(storage!, path, aside, token!);
+      const built = builtIn(await readStoredWam(setAsidePath(url, roomId), token!, end));
       if (built) throw new RoomAddressError(409, addressBuiltMessage(kind, built), ADDRESS_BUILT);
     }
   } catch (error) {
     for (const { path, aside } of moved) {
       await moveWam(storage!, aside, path, token!).catch(failure =>
+        // The next visit or rename finds it under this name and puts it back.
         reportRoomStorage('A room map was moved aside and could not be put back.', aside, { error: String(failure) }));
     }
     if (error instanceof RoomAddressError) throw error;

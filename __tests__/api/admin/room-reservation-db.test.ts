@@ -268,7 +268,7 @@ run('room address reservations on PostgreSQL', () => {
             if (key === `${storage}/move`) {
               const { source, destination } = JSON.parse(String(request!.body));
               const moved = files.get(`${storage}/${source}`);
-              if (moved === undefined) return missing();
+              if (moved === undefined) return new Response('Source does not exist!', { status: 404 });
               files.delete(`${storage}/${source}`);
               files.set(`${storage}/${destination}`, moved);
               return new Response(null);
@@ -303,6 +303,7 @@ run('room address reservations on PostgreSQL', () => {
         await prisma.universe.update({ where: { id: universe.id }, data: { slug: universe.slug } });
         await prisma.world.update({ where: { id: world.id }, data: { slug: 'office' } });
         await prisma.room.update({ where: { id: room.id }, data: { slug: 'lounge', wamUrl: current } });
+        files.clear();
         files.set(current, JSON.stringify({ areas: [], entities: {} }));
         const readingBack = hold((url, method) => method === 'GET' && url.includes('.left-'));
         const renaming = rename();
@@ -403,7 +404,7 @@ run('room address reservations on PostgreSQL', () => {
           if (key === `${storage}/move`) {
             const { source, destination } = JSON.parse(String(request!.body));
             const moved = files.get(`${storage}/${source}`);
-            if (moved === undefined) return missing();
+            if (moved === undefined) return new Response('Source does not exist!', { status: 404 });
             files.delete(`${storage}/${source}`);
             files.set(`${storage}/${destination}`, moved);
             return new Response(null);
