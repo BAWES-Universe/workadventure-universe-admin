@@ -22,6 +22,7 @@ import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { POST as gameBan } from '@/app/api/ban/route';
 import { POST as safety } from '@/app/api/admin/worlds/[id]/safety/route';
 import { lendAccess, lendAccessMany } from '@/lib/ai-key-lend';
+import { credentialsForBot } from '@/lib/bot-ai-credentials';
 import { bricksOfRoom, dropHomesWithoutAccess, homedBricksForRoom } from '@/lib/brick-home';
 import { ADMIN_KEY, ensureBuiltInRoles } from '@/lib/roles';
 import { joinUniverse } from '@/lib/universe-members';
@@ -185,6 +186,30 @@ run('a banned admin on PostgreSQL', () => {
     process.env.SUPER_ADMINS = before;
     if (before === undefined) delete process.env.SUPER_ADMINS;
     await prisma.user.delete({ where: { id: platform } });
+  });
+
+  it('leaves a room Brick on a banned person’s AI key, with Universe AI standing in meanwhile', async () => {
+    const provider = (id: string, extra: object) =>
+      prisma.botsAiProvider.create({ data: { providerId: `${id}-${tag}`, name: id, type: 'openai', enabled: true, model: 'gpt-5-mini', ...extra } });
+    const before = await prisma.botsAiProvider.findFirst({ where: { isDefault: true } });
+    const platform = before ?? (await provider('platform', { isDefault: true }));
+    const key = await provider('user-key', { ownerId: users.admin });
+    await prisma.aiKeyLend.create({ data: { providerId: key.providerId, universeId } });
+    const bot = await prisma.bot.create({ data: { name: 'Lent', roomId, createdById: users.admin, aiProviderRef: key.providerId, behaviorConfig: {} } });
+    const servedBy = async () => {
+      const answer = await credentialsForBot(bot.id);
+      const body = answer.status === 200 && 'source' in answer.body && answer.body.source !== 'resting' ? answer.body : null;
+      return [body?.source, body?.standingInFor, (await prisma.bot.findUniqueOrThrow({ where: { id: bot.id } })).aiProviderRef];
+    };
+    expect(await servedBy()).toEqual(['own-key', undefined, key.providerId]);
+
+    const ban = await prisma.ban.create({ data: { userId: users.admin, worldId: worlds.a } });
+    expect(await servedBy()).toEqual(['universe-ai', key.providerId, key.providerId]);
+
+    await prisma.ban.delete({ where: { id: ban.id } });
+    expect(await servedBy()).toEqual(['own-key', undefined, key.providerId]);
+    await prisma.bot.delete({ where: { id: bot.id } });
+    await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [key.providerId, ...(before ? [] : [platform.providerId])] } } });
   });
 
   it('lets somebody banned from a private universe take themselves out of it', async () => {

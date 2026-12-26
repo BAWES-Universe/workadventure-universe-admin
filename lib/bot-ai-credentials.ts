@@ -22,6 +22,7 @@ import { getServerLimits, keyReplyLimits, servedLimits, type ServedLimits } from
  *     access, the key was unlent some other way), the bot is moved to Universe AI right here, the universe's owner is told
  *     once, and Universe AI's provider is what comes back. Nobody is ever served a key that may not run the bot.
  * `source` says which of the three it was, so the bot server knows when it is talking through someone's own key.
+ * While a key's owner is banned from the bot's world, Universe AI stands in (`standingInFor`) and the bot is not moved.
  * When a personal key is Down, its owner's choice decides: "Use Universe AI" serves Universe AI (`standingInFor` names the
  * key), "Stop replying" serves `source: "resting"` with the one fixed line and no provider at all, so nothing goes to
  * another AI. A Down key is checked again here, when a bot needs it, at most every 5 minutes, and is served again as soon as it answers.
@@ -252,6 +253,11 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
     return { status: 403, error: 'This Brick cannot answer people here: its owner has not lent the key it runs on to this universe', code: 'key_not_lent' };
   }
   const verdict = await checkKeyForBot({ keyId: ref, keyOwnerId: provider.ownerId, bot: { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt } });
+  // While the key's owner is banned, Universe AI stands in and the bot stays on the key: it is theirs again when the ban ends
+  if (!verdict.ok && verdict.banned) {
+    const answer = await universeAi();
+    return answer.status === 200 && answer.body.source === 'universe-ai' ? { status: 200, body: { ...answer.body, standingInFor: ref } } : answer;
+  }
   if (verdict.ok) {
     const health = await recheckIfDue(provider);
     if (health.downSince) {

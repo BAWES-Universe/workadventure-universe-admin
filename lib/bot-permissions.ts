@@ -106,16 +106,17 @@ async function stillInUniverse(userId: string, universeId: string, inAWorld: boo
  * included, because managing a Brick reaches its owner's private chats, memory and apps.
  *
  * A current ban from the room's world takes all of it away, from the creator too; the owner and super admins keep it.
+ * `bansAside` leaves bans out, for what a ban, which can run out, must not undo (a Brick's own AI key).
  */
 export async function canManageThisBot(
   userId: string,
   userEmail: string | null,
   bot: ManagedBot,
-  options: { creatorPasses: boolean; memo?: ManageMemo },
+  options: { creatorPasses: boolean; memo?: ManageMemo; bansAside?: boolean },
 ): Promise<boolean> {
   const manages = await managesUnlessBanned(userId, userEmail, bot, options);
   const roomId = bot.roomId;
-  if (!manages || roomId === null || isSuperAdmin(userEmail)) return manages;
+  if (!manages || roomId === null || options.bansAside || isSuperAdmin(userEmail)) return manages;
   return !(await once(options.memo, `${userId}:banned:${roomId}`, () => isBannedFromRoom(userId, roomId)));
 }
 
@@ -123,7 +124,7 @@ async function managesUnlessBanned(
   userId: string,
   userEmail: string | null,
   bot: ManagedBot,
-  options: { creatorPasses: boolean; memo?: ManageMemo },
+  options: { creatorPasses: boolean; memo?: ManageMemo; bansAside?: boolean },
 ): Promise<boolean> {
   const roomId = bot.roomId;
   if (roomId === null) return ownsBrick(bot, userId);
@@ -133,7 +134,10 @@ async function managesUnlessBanned(
   if (await once(memo, `${userId}:locked:${roomId}`, () => isLockedOut(userId, roomId))) return false;
   if (options.creatorPasses && bot.createdById === userId) return true;
 
-  const roomManages = () => once(memo, `${userId}:manage:${roomId}`, () => canManageBots(userId, roomId));
+  const roomManages = () =>
+    once(memo, `${userId}:${options.bansAside ? 'roles' : 'manage'}:${roomId}`, () =>
+      options.bansAside ? canManageBots(userId, roomId, { bansAside: true }) : canManageBots(userId, roomId),
+    );
   const rules = await once(memo, `rules:${bot.id}`, () =>
     prisma.botAccessRule.findMany({
       where: { botId: bot.id },
