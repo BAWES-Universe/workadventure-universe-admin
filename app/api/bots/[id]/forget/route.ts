@@ -21,10 +21,13 @@ export async function OPTIONS(request: NextRequest) {
   return NextResponse.json({}, { headers: corsHeaders(request) });
 }
 
-/** A file that was being added while the Forget ran could not see its mark yet: take that one out too. */
-async function takeOutLateFiles(where: Prisma.BotFileWhereInput): Promise<void> {
+/**
+ * A file that was being added while the Forget ran could not see its mark yet: take that one out too. Only one whose write
+ * began before the Forget was done: the mark may be gone by now, and a file accepted after it stays.
+ */
+async function takeOutLateFiles(where: Prisma.BotFileWhereInput, done: Date): Promise<void> {
   try {
-    await deleteFileRows(where);
+    await deleteFileRows({ AND: [where, { createdAt: { lte: done } }] });
   } catch (error) {
     // What was there when the manager pressed is already gone: this must not turn the answer into a failure
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
@@ -72,7 +75,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         await deleteFileRowsIn(tx, files);
         return rows.count;
       });
-      await takeOutLateFiles(files);
+      await takeOutLateFiles(files, new Date());
       return json(request, { forgotten: deleted, everyone: true });
     }
 
@@ -89,7 +92,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       if (person.userUuid) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`;
       return rows.count;
     });
-    await takeOutLateFiles(files);
+    await takeOutLateFiles(files, new Date());
     return json(request, { forgotten: deleted, everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });

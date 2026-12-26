@@ -667,6 +667,42 @@ run('a Brick’s files (real database)', () => {
     await prisma.universe.delete({ where: { id: universe.id } });
   });
 
+  it.each(['one person', 'everyone'])('takes a file that was being added during a Forget of %s, and keeps one accepted after it', async (whom) => {
+    const universe = await prisma.universe.create({ data: { slug: `late-${whom === 'everyone' ? 'all' : 'one'}-${tag}`, name: 'Late', ownerId: people.sara.id, isPublic: false } });
+    const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
+    const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
+    const botId = (await prisma.bot.create({ data: { roomId: room.id, name: 'Melody', createdById: people.sara.id, hideConversations: true } })).id;
+    const memory = await prisma.botsMemory.create({ data: { botId, userUuid: people.sara.uuid, userName: 'Sara' } });
+    const mine = { personRef: people.sara.uuid };
+    const late: { began?: string; after?: string } = {};
+    // Between the Forget and its second look: the bot server reports it dropped the person, and they send another file
+    const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    let transactions = 0;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementation((async (...args: unknown[]) => {
+      transactions += 1;
+      if (transactions === 2) {
+        late.began = (await file(botId, people.sara.id, { ...mine, createdAt: new Date(Date.now() - 60_000) })).id;
+        await prisma.botMemoryForget.deleteMany({ where: { botId } });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        late.after = (await file(botId, people.sara.id, mine)).id;
+      }
+      return real(...args);
+    }) as never);
+    try {
+      session.mockResolvedValue({ id: people.sara.id, email: `sara-${tag}@example.test`, isSuperAdmin: false });
+      const body = whom === 'everyone' ? { everyone: true } : { memoryId: memory.id };
+      const request = new NextRequest(`http://localhost/api/bots/${botId}/forget`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      expect((await forget(request, { params: Promise.resolve({ id: botId }) })).status).toBe(200);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await prisma.botFile.findMany({ where: { botId }, select: { id: true } })).map((row) => row.id)).toEqual([late.after]);
+    await prisma.botFile.deleteMany({ where: { botId } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId } });
+    await prisma.bot.delete({ where: { id: botId } });
+    await prisma.universe.delete({ where: { id: universe.id } });
+  });
+
   it('leaves a nearby file in the uploader when a row is forgotten, proof or not', async () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     const proven = await file(brickId, people.sara.id, { chatKind: 'nearby', uploadProven: true });
