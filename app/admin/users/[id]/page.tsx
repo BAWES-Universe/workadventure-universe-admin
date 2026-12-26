@@ -904,7 +904,7 @@ export default function UserDetailPage() {
               </div>
             </dl>
 
-            {isSuperAdmin && !user.isGuest && <ExtraUsage userId={id} name={name} />}
+            {isSuperAdmin && !user.isGuest && <ExtraUsage userId={id} name={name} woka={user.woka} />}
             {isSuperAdmin && !user.isGuest && <DriveSpace userId={id} name={name} />}
 
             {!accessHistoryHidden && (
