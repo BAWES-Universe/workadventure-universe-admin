@@ -230,88 +230,121 @@ function opened(line: string): { part: boolean; held: Held | null } {
 }
 
 /**
- * A secret written as markup: an element named for one, a tag whose attributes name one, or an element whose text is a secret's name, so the next one holds it
+ * Secrets written as markup are found in the text as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag
  * (lib/computer-look-script says the same).
  */
-const XML_TAG = /<([A-Za-z_][A-Za-z0-9_.:-]{0,200})((?:\s[^<>]*)?)(\/?>|$)/g;
-const XML_NAMING = new RegExp(String.raw`>\s*[A-Za-z0-9_.:-]{0,200}` + NAMES_SOURCE + String.raw`\s*</`, 'i');
+const MARKUP = /<(\/?)([A-Za-z_][A-Za-z0-9_.:-]*)([^<>"']*(?:(?:"[^"<]*"|'[^'<]*')[^<>"']*)*)>/g;
+const ATTRIBUTE = /(?<![A-Za-z0-9_.:-])([A-Za-z0-9_.:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>]+)/g;
+/** A closed comment; one that never closes is only text, and each try stops at the next one, so many of them stay quick. */
+const COMMENT = /<!--[^<-]*(?:(?:<(?!!--)|-(?!->))[^<-]*)*-->/g;
 const SECRET_WORD = new RegExp(NAMES_SOURCE, 'i');
-/** Tags that never have anything inside. */
-const VOID = ['input', 'meta', 'img', 'link', 'br', 'hr'];
+/** Parts of a web page: one of these named for a password box holds the page's words, not the password. */
+const PAGE_TAGS = ['a', 'article', 'aside', 'body', 'button', 'div', 'fieldset', 'footer', 'form', 'header', 'html', 'label', 'li', 'main', 'nav', 'ol', 'p', 'section', 'span', 'table', 'tbody', 'td', 'tr', 'ul'];
 
-type Markup = { kind: 'open'; name: string; indent: number } | { kind: 'tag'; name: string; loose: boolean; indent: number } | { kind: 'element'; until: string; loose: boolean; indent: number } | { kind: 'next' } | null;
+interface Tag {
+  kind: 'open' | 'close' | 'self';
+  start: number;
+  end: number;
+  name: string;
+  attributes: string;
+}
 
-const insideOf = (name: string, loose: boolean, indent: number): Markup => ({ kind: 'element', until: `</${name}`, loose, indent });
+/**
+ * The stretches of a text that hold a secret written as markup: in the text as it is, with its comments set aside, inside each comment, and again with escaped markup read as markup
+ * (padded so that every place stays where it was).
+ */
+function markupSpans(text: string): [number, number][] {
+  const readings = [text];
+  if (text.includes('&lt;')) readings.push(text.replaceAll('&lt;', '   <').replaceAll('&gt;', '>   ').replaceAll('&quot;', '     "'));
+  const spans: [number, number][] = [];
+  for (const reading of readings) {
+    for (const span of tagSpans(reading.replace(COMMENT, (comment) => ' '.repeat(comment.length)))) spans.push(span);
+    for (const comment of reading.matchAll(COMMENT)) {
+      const at = comment.index + 4;
+      for (const [start, end] of tagSpans(comment[0].slice(4, -3))) spans.push([at + start, at + end]);
+    }
+  }
+  return spans;
+}
 
-/** One line read as markup: whether it is hidden, and what is held for the lines after it. */
-function xmlSecret(before: Markup, line: string): { part: boolean; held: Markup } {
-  let held = before;
-  let part = false;
-  let at = 0;
-  // A tag left unfinished may only name its secret on a later line: from that line on it is one of ours
-  if (held?.kind === 'open') {
-    const close = line.indexOf('>');
-    const inTag = close < 0 ? line : line.slice(0, close + 1);
-    if (inTag.includes('=') && SECRET_WORD.test(inTag)) held = { kind: 'tag', name: held.name, loose: true, indent: held.indent };
-    else if (close < 0) return { part: false, held };
-    else {
-      at = close + 1;
-      held = null;
+function tagSpans(flat: string): [number, number][] {
+  const tags: Tag[] = [];
+  for (const found of flat.matchAll(MARKUP)) {
+    const [whole, slash, name, attributes] = found;
+    if (name !== undefined) tags.push({ kind: slash ? 'close' : attributes.trimEnd().endsWith('/') ? 'self' : 'open', start: found.index, end: found.index + whole.length, name, attributes });
+  }
+  const waiting = new Map<string, number[]>();
+  const partner = new Map<number, number>();
+  tags.forEach((tag, at) => {
+    if (tag.kind === 'open') {
+      const same = waiting.get(tag.name);
+      if (same) same.push(at);
+      else waiting.set(tag.name, [at]);
+    } else if (tag.kind === 'close') {
+      const open = waiting.get(tag.name)?.pop();
+      if (open !== undefined) partner.set(open, at);
     }
-  }
-  if (held?.kind === 'tag') {
-    at = line.indexOf('>') + 1;
-    if (!at) return { part: true, held };
-    part = true;
-    const ended: boolean = line.slice(0, at).endsWith('/>') || (held.loose && VOID.includes(held.name.toLowerCase()));
-    held = ended ? null : insideOf(held.name, held.loose, held.indent);
-  } else if (held?.kind === 'next') {
-    if (!line.trim()) return { part: false, held };
-    const first = [...line.matchAll(XML_TAG)][0];
-    if (!first) return { part: true, held: null };
-    const [whole, name, attributes, end] = first;
-    if (!end) return { part: true, held: { kind: 'tag', name, loose: false, indent: indentOf(line) } };
-    const open = end === '>' && !attributes.trimEnd().endsWith('/') && !VOID.includes(name.toLowerCase()) && !line.includes(`</${name}`, first.index + whole.length);
-    return { part: true, held: open ? insideOf(name, false, indentOf(line)) : null };
-  }
-  if (held?.kind === 'element') {
-    const close = line.indexOf(held.until, at);
-    if (close >= 0) {
-      part = true;
-      at = close + held.until.length;
-      held = null;
+  });
+  const spans: [number, number][] = [];
+  tags.forEach(({ kind, start, end, name, attributes }, at) => {
+    if (kind === 'close') return;
+    const closing = partner.get(at);
+    const last = closing === undefined ? null : tags[closing].end;
+    const local = name.slice(name.lastIndexOf(':') + 1).toLowerCase();
+    const pairs = [...attributes.matchAll(ATTRIBUTE)].map((found) => ({ key: found[1].slice(found[1].lastIndexOf(':') + 1).toLowerCase(), written: found[1], value: found[2].replace(/^["']+|["']+$/g, '') }));
+    // An element named for a secret, as <password>...</password>
+    if (SECRET_WORD.test(name)) {
+      if (last !== null) spans.push([start, last]);
+      if (pairs.length) spans.push([start, end]);
     }
-    // Found by its attributes only, it may never be closed: the next tag that is not deeper ends it
-    else if (held.loose && line.trimStart().startsWith('<') && indentOf(line) <= held.indent) held = null;
-    else return { part: true, held };
-  }
-  for (const tag of line.matchAll(XML_TAG)) {
-    if (tag.index < at) continue;
-    const [whole, name, attributes, end] = tag;
-    const byName = SECRET_WORD.test(name);
-    if (!byName && !(attributes.includes('=') && SECRET_WORD.test(attributes))) {
-      if (!end) held = { kind: 'open', name, indent: indentOf(line) };
-      continue;
+    // A tag that carries one: password="x", or a password box with its value
+    const boxed = pairs.some((pair) => pair.key === 'type' && pair.value.toLowerCase() === 'password') && pairs.some((pair) => pair.key === 'value' && pair.value);
+    if (boxed || pairs.some((pair) => pair.value && SECRET_WORD.test(pair.written))) spans.push([start, end]);
+    // A tag that says it is one: key="password", with the value beside it or inside it
+    if (pairs.some((pair) => ['name', 'key', 'id'].includes(pair.key) && SECRET_WORD.test(pair.value))) {
+      spans.push([start, end]);
+      if (last !== null && !PAGE_TAGS.includes(local)) spans.push([start, last]);
     }
-    const closed = line.includes(`</${name}`, tag.index + whole.length);
-    // Straight after a word, and never closed, it is a generic in code, as in useState<Token>
-    if (!closed && tag.index > 0 && /[A-Za-z0-9_$.)\]]/.test(line[tag.index - 1])) continue;
-    part = true;
-    if (!end) {
-      held = { kind: 'tag', name, loose: !byName, indent: indentOf(line) };
-      break;
+    // A name and then its value, as <key>password</key><string>x</string>
+    if ((local === 'key' || local === 'name') && last !== null && closing === at + 1 && SECRET_WORD.test(flat.slice(end, tags[at + 1].start))) {
+      spans.push([start, last]);
+      const next = tags[at + 2];
+      if (next && next.kind !== 'close' && !flat.slice(last, next.start).trim()) {
+        const nextClosing = partner.get(at + 2);
+        if (nextClosing !== undefined) spans.push([next.start, tags[nextClosing].end]);
+        else {
+          const value = /\S[^\n]*/g;
+          value.lastIndex = next.end;
+          spans.push([next.start, value.exec(flat) ? value.lastIndex : next.end]);
+        }
+      }
     }
-    if (closed || end === '/>' || attributes.trimEnd().endsWith('/') || (!byName && VOID.includes(name.toLowerCase()))) continue;
-    held = insideOf(name, !byName, indentOf(line));
-    break;
+  });
+  return spans;
+}
+
+/** The numbers of the lines of a text that hold a secret written as markup. */
+function markupLines(text: string): Set<number> {
+  const ends: number[] = [];
+  for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) ends.push(at);
+  const lineOf = (place: number): number => {
+    let low = 0;
+    let high = ends.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (ends[middle] < place) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  const lines = new Set<number>();
+  let done = 0;
+  for (const [start, end] of markupSpans(text).sort((a, b) => a[0] - b[0])) {
+    const last = lineOf(Math.max(start, end - 1));
+    for (let line = Math.max(lineOf(start), done); line <= last; line++) lines.add(line);
+    done = Math.max(done, last + 1);
   }
-  const naming = XML_NAMING.exec(line.slice(at));
-  if (naming) {
-    part = true;
-    const after = line.indexOf('>', at + naming.index + naming[0].length);
-    if (!held && (after < 0 || !line.slice(after + 1).trim())) held = { kind: 'next' };
-  }
-  return { part, held };
+  return lines;
 }
 
 /** What stands in place of a line that is not shown. */
@@ -323,11 +356,11 @@ export const HIDDEN_LINE = '[a line with a password or key is not shown]';
  */
 export function redactFileText(text: string): string {
   let held: Held | null = null;
-  let markup: Markup = null;
-  return text
-    .replace(PRIVATE_KEY_BLOCK, HIDDEN_LINE)
+  const readable = text.replace(PRIVATE_KEY_BLOCK, HIDDEN_LINE);
+  const markup = markupLines(readable);
+  return readable
     .split('\n')
-    .map((line) => {
+    .map((line, number) => {
       // A line may end the Windows way: it is judged without that
       const ending = line.endsWith('\r') ? '\r' : '';
       const bare = line.slice(0, line.length - ending.length);
@@ -340,9 +373,7 @@ export function redactFileText(text: string): string {
           held = held ? { ...start.held, indent: Math.min(start.held.indent, held.indent), next: start.held.next || held.next, deeper: start.held.deeper || held.deeper, items: held.items } : start.held;
         }
       }
-      const tagged = xmlSecret(markup, bare);
-      markup = tagged.held;
-      return tagged.part || carried || SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || NAMED_SECRET.test(bare) || MORE_KEYS.test(bare) || basicCredential(bare) ? HIDDEN_LINE + ending : line;
+      return markup.has(number) || carried || SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || NAMED_SECRET.test(bare) || MORE_KEYS.test(bare) || basicCredential(bare) ? HIDDEN_LINE + ending : line;
     })
     .join('\n');
 }

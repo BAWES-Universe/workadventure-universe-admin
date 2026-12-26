@@ -16,7 +16,7 @@ export type LookAsk =
   | { verb: 'read'; path: string; offset?: number }
   | { verb: 'search'; query: string; path?: string };
 
-export const LOOK_SCRIPT = String.raw`import base64, glob, hashlib, json, os, re, shutil, stat, subprocess, sys, time, wave
+export const LOOK_SCRIPT = String.raw`import base64, bisect, glob, hashlib, json, os, re, shutil, stat, subprocess, sys, time, wave
 
 ask = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
 HOME = os.path.realpath(os.environ.get('HOME') or '/home/node')
@@ -172,96 +172,103 @@ def opened(raw):
     runs_on = bool(quote or depth or slash) and not NO_VALUE.match(raw[begun:].strip())
     return runs_on, {'indent': indent_of(raw), 'quote': quote, 'depth': depth, 'next': slash or (empty and not quote and not depth), 'deeper': empty or bool(SETTING.search(raw)), 'items': False}
 
-# A secret written as markup: an element named for one, a tag whose attributes name one, or an element whose text is a secret's name, so the next one holds it (lib/computer-redact says the same)
-XML_TAG = re.compile(r'<([A-Za-z_][\w.:-]{0,200})((?:\s[^<>]*)?)(/?>|$)')
-XML_NAMING = re.compile(r'(?i)>\s*[\w.:-]{0,200}' + NAMES + r'\s*</')
-SECRET_WORD = re.compile(r'(?i)' + NAMES)
-# Tags that never have anything inside
-VOID = ('input', 'meta', 'img', 'link', 'br', 'hr')
-
-def inside_of(name, loose, indent):
-    return {'kind': 'element', 'until': '</' + name, 'loose': loose, 'indent': indent}
-
-def xml_named(tag):
-    return bool(SECRET_WORD.search(tag.group(1)) or ('=' in tag.group(2) and SECRET_WORD.search(tag.group(2))))
-
-def xml_secret(held, raw):
-    # One line read as markup: (whether it is hidden, what is held for the lines after it, the fixed words a search may match in it)
-    hidden, words, at = False, [], 0
-    # A tag left unfinished may only name its secret on a later line: from that line on it is one of ours
-    if held and held['kind'] == 'open':
-        close = raw.find('>')
-        part = raw if close < 0 else raw[:close + 1]
-        if '=' in part and SECRET_WORD.search(part):
-            held = {'kind': 'tag', 'name': held['name'], 'loose': True, 'indent': held['indent']}
-        elif close < 0:
-            return False, held, words
-        else:
-            at, held = close + 1, None
-    if held and held['kind'] == 'tag':
-        at = raw.find('>') + 1
-        if not at:
-            return True, held, words
-        hidden = True
-        ended = raw[:at].endswith('/>') or (held['loose'] and held['name'].lower() in VOID)
-        held = None if ended else inside_of(held['name'], held['loose'], held['indent'])
-    elif held and held['kind'] == 'next':
-        if not raw.strip():
-            return False, held, words
-        first = XML_TAG.search(raw)
-        if first and not first.group(3):
-            return True, {'kind': 'tag', 'name': first.group(1), 'loose': False, 'indent': indent_of(raw)}, words
-        if first and first.group(3) == '>' and not first.group(2).rstrip().endswith('/') and first.group(1).lower() not in VOID and raw.find('</' + first.group(1), first.end()) < 0:
-            return True, inside_of(first.group(1), False, indent_of(raw)), words
-        return True, None, words
-    if held:
-        close = raw.find(held['until'], at)
-        if close >= 0:
-            hidden, at, held = True, close + len(held['until']), None
-        # Found by its attributes only, it may never be closed: the next tag that is not deeper ends it
-        elif held['loose'] and raw.lstrip().startswith('<') and indent_of(raw) <= held['indent']:
-            held = None
-        else:
-            return True, held, words
-    for tag in XML_TAG.finditer(raw, at):
-        if not xml_named(tag):
-            if not tag.group(3):
-                held = {'kind': 'open', 'name': tag.group(1), 'indent': indent_of(raw)}
-            continue
-        name, attributes, end = tag.groups()
-        closed = raw.find('</' + name, tag.end()) >= 0
-        # Straight after a word, and never closed, it is a generic in code, as in useState<Token>
-        if not closed and tag.start() and (raw[tag.start() - 1].isalnum() or raw[tag.start() - 1] in '_$.)]'):
-            continue
-        hidden = True
-        by_name = bool(SECRET_WORD.search(name))
-        words += [found.group(0) for found in KEYWORD.finditer(name)]
-        if not end:
-            held = {'kind': 'tag', 'name': name, 'loose': not by_name, 'indent': indent_of(raw)}
-            break
-        if closed or end == '/>' or attributes.rstrip().endswith('/') or (not by_name and name.lower() in VOID):
-            continue
-        held = inside_of(name, not by_name, indent_of(raw))
-        break
-    naming = XML_NAMING.search(raw, at)
-    if naming:
-        hidden = True
-        after = raw.find('>', naming.end())
-        if not held and (after < 0 or not raw[after + 1:].strip()):
-            held = {'kind': 'next'}
-    return hidden, held, words
-
 def name_on(raw):
     """All of a hidden line that a search may match: which of the fixed words for a secret stand before its value. Nothing joined to them, so that asking again and again cannot spell a value out."""
     ends = named_ends(raw)
     return '\n'.join(found.group(0) for found in KEYWORD.finditer(raw, 0, ends[0])) if ends else ''
 
+# Secrets written as markup are found in the file as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag (lib/computer-redact says the same)
+MARKUP_BYTES = 4000000
+MARKUP = re.compile(r'<(/?)([A-Za-z_][\w.:-]*)([^<>"\']*(?:(?:"[^"<]*"|\'[^\'<]*\')[^<>"\']*)*)>')
+ATTRIBUTE = re.compile(r'(?<![\w.:-])([\w.:-]+)\s*=\s*("[^"]*"|\'[^\']*\'|[^\s"\'=<>]+)')
+# A closed comment; one that never closes is only text, and each try stops at the next one, so many of them stay quick
+COMMENT = re.compile(r'<!--[^<-]*(?:(?:<(?!!--)|-(?!->))[^<-]*)*-->')
+SECRET_WORD = re.compile(r'(?i)' + NAMES)
+# Parts of a web page: one of these named for a password box holds the page's words, not the password
+PAGE_TAGS = ('a', 'article', 'aside', 'body', 'button', 'div', 'fieldset', 'footer', 'form', 'header', 'html', 'label', 'li', 'main', 'nav', 'ol', 'p', 'section', 'span', 'table', 'tbody', 'td', 'tr', 'ul')
+
+def markup_spans(text):
+    # The stretches of a text that hold a secret written as markup: in the text as it is, with its comments set aside, inside each comment, and again with escaped markup read as markup (padded so that every place stays where it was)
+    readings = [text]
+    if '&lt;' in text:
+        readings.append(text.replace('&lt;', '   <').replace('&gt;', '>   ').replace('&quot;', '     "'))
+    spans, tagged = [], False
+    for reading in readings:
+        found, any_tags = tag_spans(COMMENT.sub(lambda one: ' ' * len(one.group(0)), reading))
+        spans += found
+        tagged = tagged or any_tags
+        for comment in COMMENT.finditer(reading):
+            at = comment.start() + 4
+            spans += [(at + start, at + end) for start, end in tag_spans(comment.group(0)[4:-3])[0]]
+    return spans, tagged
+
+def tag_spans(flat):
+    tags = []
+    for found in MARKUP.finditer(flat):
+        if found.group(2) is not None:
+            kind = 'close' if found.group(1) else 'self' if found.group(3).rstrip().endswith('/') else 'open'
+            tags.append((kind, found.start(), found.end(), found.group(2), found.group(3)))
+    waiting, partner = {}, {}
+    for at, (kind, _, _, name, _) in enumerate(tags):
+        if kind == 'open':
+            waiting.setdefault(name, []).append(at)
+        elif kind == 'close' and waiting.get(name):
+            partner[waiting[name].pop()] = at
+    spans = []
+    for at, (kind, start, end, name, attributes) in enumerate(tags):
+        if kind == 'close':
+            continue
+        last = tags[partner[at]][2] if at in partner else None
+        local = name.rsplit(':', 1)[-1].lower()
+        pairs = [(found.group(1).rsplit(':', 1)[-1].lower(), found.group(1), found.group(2).strip('"\'')) for found in ATTRIBUTE.finditer(attributes)]
+        # An element named for a secret, as <password>...</password>
+        if SECRET_WORD.search(name):
+            if last:
+                spans.append((start, last))
+            if pairs:
+                spans.append((start, end))
+        # A tag that carries one: password="x", or a password box with its value
+        boxed = any(key == 'type' and value.lower() == 'password' for key, _, value in pairs) and any(key == 'value' and value for key, _, value in pairs)
+        if boxed or any(value and SECRET_WORD.search(written) for _, written, value in pairs):
+            spans.append((start, end))
+        # A tag that says it is one: key="password", with the value beside it or inside it
+        if any(key in ('name', 'key', 'id') and SECRET_WORD.search(value) for key, _, value in pairs):
+            spans.append((start, end))
+            if last and local not in PAGE_TAGS:
+                spans.append((start, last))
+        # A name and then its value, as <key>password</key><string>x</string>
+        if local in ('key', 'name') and last and partner[at] == at + 1 and SECRET_WORD.search(flat[end:tags[at + 1][1]]):
+            spans.append((start, last))
+            after = at + 2
+            if after < len(tags) and tags[after][0] != 'close' and not flat[last:tags[after][1]].strip():
+                if after in partner:
+                    spans.append((tags[after][1], tags[partner[after]][2]))
+                else:
+                    value = re.compile(r'\S[^\n]*').search(flat, tags[after][2])
+                    spans.append((tags[after][1], value.end() if value else tags[after][2]))
+    return spans, bool(tags)
+
+def markup_lines(data):
+    # (the numbers of the lines that hold a secret written as markup, the line from which a file too large to read whole is not shown)
+    text = data[:MARKUP_BYTES].decode('utf-8', 'replace')
+    spans, tagged = markup_spans(text)
+    ends = [found.start() for found in re.finditer('\n', text)]
+    lines, done = set(), 0
+    for start, end in sorted(spans):
+        first, last = bisect.bisect_left(ends, start), bisect.bisect_left(ends, max(start, end - 1))
+        lines.update(range(max(first, done), last + 1))
+        done = max(done, last + 1)
+    return lines, len(ends) if tagged and len(data) > MARKUP_BYTES else None
+
 def judged(handle):
     """Each line of a file as it may be shown, with what a search may match in it: (shown, findable). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""
     in_key = False
     held = None
-    markup = None
     withheld = False
+    handle.seek(0)
+    markup, unread = markup_lines(handle.read(MARKUP_BYTES + 1))
+    handle.seek(0)
+    number = -1
     while True:
         data = handle.readline(LINE_BYTES)
         if not data:
@@ -278,17 +285,18 @@ def judged(handle):
             if not long:
                 long = True
                 tail = piece[-300:]
-                named = bool(markup and markup['kind'] == 'open' and SECRET_WORD.search(piece)) or bool(named_ends(piece)) or any(xml_named(tag) for tag in XML_TAG.finditer(piece)) or bool(XML_NAMING.search(piece))
+                named = bool(named_ends(piece))
                 for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
                     in_key = found.re is KEY_BEGIN
             data = more
             piece = tail + more.decode('utf-8', 'replace')
             tail = piece[-300:]
-            named = named or bool(named_ends(piece)) or any(xml_named(tag) for tag in XML_TAG.finditer(piece)) or bool(XML_NAMING.search(piece))
+            named = named or bool(named_ends(piece))
             for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
                 in_key = found.re is KEY_BEGIN
+        number += 1
         if long:
-            withheld = withheld or named or held is not None or (markup is not None and markup['kind'] != 'open')
+            withheld = withheld or named or held is not None
             yield TOO_LONG + '\n', ''
             continue
         line = piece
@@ -308,14 +316,11 @@ def judged(handle):
                 if held:
                     found = dict(found, indent=min(found['indent'], held['indent']), next=found['next'] or held['next'], deeper=found['deeper'] or held['deeper'], items=held['items'])
                 held = found
-        in_markup, markup, words = xml_secret(markup, raw)
         if begins or in_key:
             in_key = not KEY_END.search(raw, begins.end() if begins else 0)
             yield HIDDEN + end, ''
-        elif carried:
+        elif carried or number in markup or (unread is not None and number >= unread):
             yield HIDDEN + end, ''
-        elif in_markup:
-            yield HIDDEN + end, '\n'.join(words)
         elif basic_credential(raw) or any(shape.search(raw) for shape in SECRETS):
             yield HIDDEN + end, name_on(raw)
         else:
