@@ -431,7 +431,7 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
       "listed" AS (${LISTED_IDS})
     SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "bot_file_removals" r
     WHERE NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
-    AND NOT (r."waits_for_lists" AND EXISTS (SELECT 1 FROM "listed" l WHERE l."id" = r."file_id")) ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
+    AND NOT EXISTS (SELECT 1 FROM "listed" l WHERE r."waits_for_lists" AND l."id" = r."file_id") ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
     ORDER BY r."created_at" LIMIT ${take}`;
 }
 
