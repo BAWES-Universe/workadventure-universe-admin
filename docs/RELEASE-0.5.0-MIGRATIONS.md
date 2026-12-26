@@ -418,9 +418,12 @@ the statements it sends keep working against the new columns, which are all null
 249. `20261217110000_discover_browse`
 250. `20261217111000_discover_facts_actions`
 251. `20261217112000_discover_facts_actions_validate`
-252. `20261224120000_brick_item_held_no_usage`
-253. `20261224170000_player_blocks`
-254. `20261226200000_player_block_order`
+252. `20261222170000_friend_request_reason`
+253. `20261224120000_brick_item_held_no_usage`
+254. `20261224170000_player_blocks`
+255. `20261226160000_held_friend_request_reason`
+256. `20261226160100_held_friend_request_ignored`
+257. `20261226200000_player_block_order`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

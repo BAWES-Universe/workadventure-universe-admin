@@ -41,9 +41,9 @@ run('friend changes at the same moment', () => {
   it('a cancelled held request never makes a friendship', async () => {
     for (let round = 0; round < 20; round++) {
       const [a, b] = [await person(), await person()];
-      await applyFriendAction(a, b, 'block_requests', undefined, { device: 'tab', seq: 1 });
+      await applyFriendAction(a, b, 'block_requests', null, { device: 'tab', seq: 1 });
       await applyFriendAction(b, a, 'request');
-      await applyFriendAction(a, b, 'unblock_requests', undefined, { device: 'tab', seq: 2 });
+      await applyFriendAction(a, b, 'unblock_requests', null, { device: 'tab', seq: 2 });
       const [cancelled] = await together(round, () => applyFriendAction(b, a, 'cancel'), () => applyFriendAction(a, b, 'request'));
       if (cancelled === 'none') expect((await rowOf(a, b))?.status).toBe('pending');
       expect(await heldBetween(a, b)).toBe(0);
@@ -68,8 +68,8 @@ run('friend changes at the same moment', () => {
       const [block, unblock] = round % 4 < 2 ? [newer, older] : [older, newer];
       await together(
         round,
-        () => applyFriendAction(a, b, 'block_requests', block, { device: 'tab', seq: block.getTime() }).catch((error) => error.code),
-        () => applyFriendAction(a, b, 'unblock_requests', unblock, { device: 'tab', seq: unblock.getTime() }).catch((error) => error.code),
+        () => applyFriendAction(a, b, 'block_requests', null, { chosenAt: block, device: 'tab', seq: block.getTime() }).catch((error) => error.code),
+        () => applyFriendAction(a, b, 'unblock_requests', null, { chosenAt: unblock, device: 'tab', seq: unblock.getTime() }).catch((error) => error.code),
       );
       const rows = await prisma.playerBlock.findMany({ where: { blockerId: a.id, blockedId: b.id }, select: { kind: true, createdAt: true } });
       expect(rows).toEqual([block > unblock ? { kind: 'requests', createdAt: block } : { kind: 'requests_lifted', createdAt: unblock }]);
@@ -82,8 +82,8 @@ run('friend changes at the same moment', () => {
       const seen = new Date(Date.now() - 1000);
       await together(
         round,
-        () => applyFriendAction(a, b, 'block_requests', new Date(Date.now() - 500), { device: 'phone', seq: 1 }).catch((error) => error.code),
-        () => applyFriendAction(a, b, 'unblock_requests', new Date(), { device: 'tab', seq: 2, seen }).catch((error) => error.code),
+        () => applyFriendAction(a, b, 'block_requests', null, { chosenAt: new Date(Date.now() - 500), device: 'phone', seq: 1 }).catch((error) => error.code),
+        () => applyFriendAction(a, b, 'unblock_requests', null, { chosenAt: new Date(), device: 'tab', seq: 2, seen }).catch((error) => error.code),
       );
       const rows = await prisma.playerBlock.findMany({ where: { blockerId: a.id, blockedId: b.id }, select: { kind: true } });
       expect(rows).toEqual([{ kind: 'requests' }]);
@@ -94,7 +94,7 @@ run('friend changes at the same moment', () => {
     const HOUR = 60 * 60 * 1000;
     const standing = async (a: Account, b: Account) => (await prisma.playerBlock.findMany({ where: { blockerId: a.id, blockedId: b.id }, select: { kind: true } })).map((row) => row.kind);
     const choose = (a: Account, b: Account, kind: 'block_requests' | 'unblock_requests', at?: number, from?: Parameters<typeof applyFriendAction>[4]) =>
-      applyFriendAction(a, b, kind, at === undefined ? undefined : new Date(at), from).then(() => 'taken', (error) => error.code as string);
+      applyFriendAction(a, b, kind, null, { ...from, ...(at === undefined ? {} : { chosenAt: new Date(at) }) }).then(() => 'taken', (error) => error.code as string);
     const look = async (a: Account) => {
       await new Promise((resolve) => setTimeout(resolve, 2));
       return new Date((await listFriends(a)).readAt);

@@ -869,6 +869,8 @@ model Friendship {
   requestedById String? @map("requested_by")
   createdAt  DateTime  @default(now()) @map("created_at")
   acceptedAt DateTime? @map("accepted_at")
+  // The requester's own words with the request ("Ask to meet"); shown to the two of them only.
+  reason     String?   @db.VarChar(300)
 
   // Relations
   user1       User   @relation("User1", fields: [user1Id], references: [id], onDelete: Cascade)
@@ -909,6 +911,10 @@ model HeldFriendRequest {
   fromId    String   @map("from_id")
   toId      String   @map("to_id")
   createdAt DateTime @default(now()) @map("created_at")
+  // The sender's words with it, as on `Friendship`, so a held request answers like a waiting one.
+  reason    String?  @db.VarChar(300)
+  // They had said "Not now": sent after all, it stays ignored and notifies nobody.
+  ignored   Boolean  @default(false)
 
   from User @relation("HeldRequestFrom", fields: [fromId], references: [id], onDelete: Cascade)
   to   User @relation("HeldRequestTo", fields: [toId], references: [id], onDelete: Cascade)
