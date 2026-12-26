@@ -112,5 +112,7 @@ export function undoAnswerSetting(
     const before = subject(to, key);
     topics = [...topics.filter((one) => one.topic.toLowerCase() !== key), ...(before ? [before] : [])];
   }
-  return { state: 'undone', after: { length: everything ? to.length : current.length, topics: topics.slice(-ANSWER_TOPICS_MAX) } };
+  // No room to bring the old subjects back beside ones saved since: nothing is written, rather than a newer wish dropped to make room
+  if (topics.length > ANSWER_TOPICS_MAX) return { state: 'changed' };
+  return { state: 'undone', after: { length: everything ? to.length : current.length, topics } };
 }

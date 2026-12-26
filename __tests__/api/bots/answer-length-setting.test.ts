@@ -51,3 +51,18 @@ describe('Undo after the choice was changed again on the Brick page', () => {
     expect(undoAnswerSetting(before, made, before)).toEqual({ state: 'undone', after: before });
   });
 });
+
+describe('Undo when the list of subjects has filled up since', () => {
+  const ten = Array.from({ length: 10 }, (_, n) => ({ topic: `subject ${n}`, length: 'short' as const }));
+  const before = { length: 'match' as const, topics: ten };
+  const made = changeAnswerSetting(before, { length: 'short' });
+
+  it('writes nothing rather than drop a subject saved since', () => {
+    const later = changeAnswerSetting(made, { length: 'full', topic: 'cooking' });
+    expect(undoAnswerSetting(later, made, before)).toEqual({ state: 'changed' });
+  });
+
+  it('brings all ten back when nothing was saved since', () => {
+    expect(undoAnswerSetting(made, made, before)).toEqual({ state: 'undone', after: before });
+  });
+});
