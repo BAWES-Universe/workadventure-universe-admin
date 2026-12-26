@@ -150,8 +150,6 @@ run('what a bot remembers about a person (real database)', () => {
       const answer = await send(8000, 'first');
       expect(answer.status).toBe(200);
       expect(await lines()).toEqual(['second']);
-      await send(9000, 'same moment again');
-      expect(await lines()).toEqual(['same moment again']);
     });
 
     it('writes over a time that no clock here has reached', async () => {
@@ -181,6 +179,46 @@ run('what a bot remembers about a person (real database)', () => {
         await Promise.all([numbered(low + 1, `newer ${round}`), numbered(low, `older ${round}`)]);
         expect(await lines()).toEqual([`newer ${round}`]);
       }
+    });
+
+    it('keeps the first of two different copies with one number, and answers the same one sent again without writing it', async () => {
+      await numbered(2000, 'first', 9000);
+      const written = (await rows(melodyId, people.sara.uuid))?.updatedAt;
+      const again = await numbered(2000, 'first', 9000);
+      expect((await again.json()).rows).toEqual([{ userUuid: people.sara.uuid, revision: 2000, committed: true }]);
+      expect((await rows(melodyId, people.sara.uuid))?.updatedAt).toEqual(written);
+      // A server that restarted can give the number it had already given
+      const other = await numbered(2000, 'other words', 9000);
+      expect((await other.json()).rows).toEqual([{ userUuid: people.sara.uuid, revision: 2000, committed: false, stored: 2000 }]);
+      expect(await lines()).toEqual(['first']);
+    });
+
+    it('does not take the time of a change for a number', async () => {
+      await numbered(2000, 'numbered');
+      await send(2000, 'a time that looks like its number');
+      expect(await lines()).toEqual(['numbered']);
+    });
+
+    it('keeps the first of two different copies with one time of change', async () => {
+      await send(2000, 'first');
+      await send(2000, 'other words');
+      expect(await lines()).toEqual(['first']);
+    });
+
+    it('does not write a copy that cannot be placed over one that can', async () => {
+      const { lastUpdated, ...unplaced } = at(9000, 'no order at all');
+      expect(lastUpdated).toBe(9000);
+      for (const first of [() => send(2000, 'placed'), () => numbered(3000, 'placed')]) {
+        await first();
+        await save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: people.sara.uuid, isGuest: false, memories: unplaced }] }), params(melodyId));
+        expect(await lines()).toEqual(['placed']);
+      }
+    });
+
+    it('takes a change of mood alone from a bot server that does not move the time', async () => {
+      await send(9000, 'said', { emotions: { botEmotion: { anger: 0 } } });
+      await send(9000, 'said', { emotions: { botEmotion: { anger: 40 } } });
+      expect((await rows(melodyId, people.sara.uuid))?.emotions).toEqual({ botEmotion: { anger: 40 } });
     });
 
     it('takes a save from a bot server that gives no number by when it changed', async () => {

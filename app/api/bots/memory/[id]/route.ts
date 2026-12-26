@@ -363,7 +363,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored));
+        }, arrived, (stored) => (newer = stored), emotions);
         // Purged while this save was running: nothing was written, and nothing more is
         if (saved === null) break;
         if (saved !== false) written.push(userUuid);
@@ -495,7 +495,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored));
+        }, arrived, (stored) => (newer = stored), body.emotions);
         if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         if (savedNow !== null) report(body.userUuid, fullMemoryData, savedNow !== false, newer);
       }
@@ -522,7 +522,8 @@ export async function POST(
       {
         status: 'saved',
         saveType,
-        ...(rows.length > 0 ? { rows } : {}),
+        // Also empty: a bot server counts a numbered save as taken only when its row here says so
+        ...(rows.length > 0 || sent.some((memory) => typeof memory.memories?.revision === 'number') ? { rows } : {}),
         ...(forget ? { forget } : {}),
         ...(forgetItems.length > 0 ? { forgetItems } : {}),
       },
