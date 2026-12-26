@@ -166,7 +166,7 @@ export default function CostsPage() {
             <div className="grid min-w-0 gap-0.5">
               {asked.map((person) => (
                 <EntityRow
-                  key={`${person.personId}:${person.category ?? 'computer'}`}
+                  key={`${person.personId}:${person.category ?? 'unnamed'}`}
                   href={`/admin/users/${person.personId}`}
                   kind="people"
                   chevron
