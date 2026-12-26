@@ -194,15 +194,24 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
     found = loose
       .filter(({ createdAt }) => createdAt !== null && ((since && createdAt < since.getTime()) || mine.some((chat) => near(createdAt, chat.at))))
       .map((account) => account.id);
-    // Steps passed on here that no account was made near, and accounts left over that could be theirs (made after, or at an unknown
-    // time): the company may have made one late. An account a connection or a removal already names is not a step's match.
-    // Nothing more is removed on a guess
-    const unmatched = mine.filter((chat) => !loose.some(({ createdAt }) => createdAt !== null && near(createdAt, chat.at)));
+    // Each account answers for one step at most: two steps close together must not both be settled by one account while the other's is
+    // made late. The newest step is given its account first (the latest one near it), so what is left over is judged from the earliest
+    const free = loose.flatMap(({ createdAt }) => (createdAt === null ? [] : [createdAt])).sort((a, b) => b - a);
+    const unmatched = [...mine]
+      .sort((a, b) => b.at.getTime() - a.at.getTime())
+      .filter((chat) => {
+        const at = free.findIndex((createdAt) => near(createdAt, chat.at));
+        if (at < 0) return true;
+        free.splice(at, 1);
+        return false;
+      });
+    // Steps left without one, and accounts left over that could be theirs (made after, or at an unknown time): the company may have
+    // made one late. An account a connection or a removal already names is not a step's match. Nothing more is removed on a guess
     const uncertain = loose.filter(
       ({ id, createdAt }) => !found.includes(id) && unmatched.some((chat) => createdAt === null || createdAt >= chat.at.getTime() - CLOCK_SKEW),
     );
-    // What could not be matched stays written down for whoever looks
-    const kept = new Set(uncertain.length > 0 ? unmatched.map((chat) => chat.id) : []);
+    // Every step stays written down for whoever looks: which account answers which step is not known
+    const kept = new Set(uncertain.length > 0 ? mine.map((chat) => chat.id) : []);
     const unsure = uncertain.length > 0 ? `${UNMATCHED}: ${uncertain.map((account) => account.id).join(' ')}` : null;
     const elsewhere = chats.some((chat) => chat.madeBy !== self);
     // All or nothing: a stop part way leaves the search as it was, so the next look does not take its own queued accounts for named ones

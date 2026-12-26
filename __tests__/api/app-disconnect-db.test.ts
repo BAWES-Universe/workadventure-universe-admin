@@ -470,6 +470,25 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     expect(adapter.endConnectedAccount.mock.calls).toContainEqual([account('chat4')]);
   });
 
+  it('lets one account answer for one step only, so a late one for the other is left for a person', async () => {
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    await prisma.appChatSignIn.updateMany({ where: { ownerId: sara }, data: { at: later(-30 * MINUTE) } });
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    await prisma.appChatSignIn.updateMany({ where: { ownerId: sara, at: { gt: later(-MINUTE) } }, data: { at: later(-28 * MINUTE) } });
+    const connection = await connected(sara, account('button5'));
+    // One account near both steps, and one made ten minutes after the later step
+    adapter.listAccounts.mockResolvedValue([
+      { id: account('first5'), createdAt: Date.now() - 29 * MINUTE },
+      { id: account('late5'), createdAt: Date.now() - 18 * MINUTE },
+    ]);
+    expect(await disconnect(sara, connection.id)).toBe(204);
+    expect(adapter.endConnectedAccount.mock.calls.map(([id]) => id).sort()).toEqual([account('button5'), account('first5')].sort());
+    expect(await prisma.appAccountSearch.findMany()).toMatchObject([{ ownerId: sara, toolkit: APP, stopped: 'needs_person', lastError: expect.stringContaining(account('late5')) }]);
+    expect(await prisma.appChatSignIn.count({ where: { ownerId: sara } })).toBe(2);
+  });
+
   it('keeps what was made under another address on the books, and says so once', async () => {
     const adapter = fake();
     setAdapterForTests(adapter);
