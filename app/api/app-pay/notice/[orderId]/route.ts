@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { isWaiting, verifyOrder } from '@/lib/app-direct/pay';
+import { lookForRefund } from '@/lib/app-direct/sales';
 import { getBrickLimits } from '@/lib/bot-limits';
 
 export const runtime = 'nodejs';
@@ -21,6 +22,8 @@ async function notice(params: Promise<{ orderId: string }>) {
         const { paymentCheckSeconds } = await getBrickLimits();
         return NextResponse.json({ ok: false, retry: true }, { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(Math.max(1, paymentCheckSeconds)) } });
       }
+      // A notice about a payment already counted may be about money given back: looked at the same way, from the service's own record
+      if (view?.status === 'paid') await lookForRefund(orderId, (await getBrickLimits()).paymentCheckSeconds);
     }
   } catch (error) {
     console.error('[PagePayments] A notice could not be checked:', error instanceof Error ? error.message : 'unknown');

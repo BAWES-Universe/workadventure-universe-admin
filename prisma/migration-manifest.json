@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261226030000_computer_job_input_number",
-    "count": 254,
+    "lastMigration": "20261227090200_page_sales_number_index",
+    "count": 259,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -429,8 +429,13 @@
       "20261217111000_discover_facts_actions",
       "20261217112000_discover_facts_actions_validate",
       "20261223120000_computer_job_input_added",
+      "20261223160000_page_sales",
+      "20261223170000_page_items",
       "20261225120000_computer_turn_seen_and_copy_name",
-      "20261226030000_computer_job_input_number"
+      "20261226030000_computer_job_input_number",
+      "20261227090000_page_sales_numbers",
+      "20261227090100_page_sales_refunded_minor",
+      "20261227090200_page_sales_number_index"
     ]
   }
 }

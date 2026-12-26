@@ -1872,6 +1872,8 @@ model AppPageJob {
   amountMinor    Int      @map("amount_minor")
   currency       String   @db.VarChar(3)
   description    String?  @db.VarChar(200)
+  // A few items instead of one amount (item 46): [{ id, name, amountMinor, soldOut }]. `amountMinor` above is the cheapest of them then
+  items          Json?
   // The Brick that was asked (kept as a name only: the job belongs to the owner, not to the Brick)
   madeByBot      String?  @map("made_by_bot") @db.VarChar(255)
   status         String   @default("active") @db.VarChar(10)   // active | stopped
@@ -1932,6 +1934,26 @@ model AppPageOrder {
   // When the next look is due for an order in that long wait (null: due now). Kept on the order so a restart never loses the schedule.
   nextLookAt     DateTime? @map("next_look_at")
 
+  // What was bought from a page with items: [{ id, name, qty, unitMinor }], at the prices of that moment
+  items        Json?
+  // The sale's number for its seller, given to a paid sale when the seller's sales are read: each seller counts from 1001
+  number       Int?
+  // The buyer's name, kept only when the host told the buyer before they paid that the seller sees it
+  buyerName    String?  @map("buyer_name") @db.VarChar(80)
+
+  // The seller's and the buyer's own marks on a sale (item 46). `sentAt`: the seller marked it as sent. `refundedAt`: the payment service's
+  // own record showed money given back (never set by hand). `note` and `contact`: what the buyer chose to tell the seller, seen by the
+  // seller alone.
+  sentAt          DateTime? @map("sent_at")
+  refundedAt      DateTime? @map("refunded_at")
+  refundCheckedAt DateTime? @map("refund_checked_at")
+  // With `refundedAt`: true when only part of the money was given back
+  refundPartial   Boolean?  @map("refund_partial")
+  // With `refundPartial`: how much was given back, in the currency's smallest units, where the payment service names it
+  refundedMinor   Int?      @map("refunded_minor")
+  note            String?   @db.VarChar(500)
+  contact         String?   @db.VarChar(200)
+
   job        AppPageJob?    @relation(fields: [jobId], references: [id], onDelete: SetNull)
   connection AppConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
   events     AppPageOrderEvent[]
@@ -1943,6 +1965,7 @@ model AppPageOrder {
   @@index([visitorHash, createdAt])
   @@index([status, createdAt])
   @@index([reconciled, status, nextLookAt])
+  @@unique([ownerId, number])
   @@map("app_page_orders")
 }
 
