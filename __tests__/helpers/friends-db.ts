@@ -115,6 +115,16 @@ export const fakePrisma = {
       else db.preferences.push({ ...create });
       return existing ?? create;
     }),
+    updateMany: jest.fn(async ({ where, data }: { where: { userId: string; key: string; value: { equals: unknown } }; data: { value: unknown } }) => {
+      const found = db.preferences.filter((p) => p.userId === where.userId && p.key === where.key && p.value === where.value.equals);
+      for (const row of found) row.value = data.value;
+      return { count: found.length };
+    }),
+    createMany: jest.fn(async ({ data }: { data: { userId: string; key: string; value: unknown }[] }) => {
+      const fresh = data.filter((row) => !db.preferences.some((p) => p.userId === row.userId && p.key === row.key));
+      db.preferences.push(...fresh.map((row) => ({ ...row })));
+      return { count: fresh.length };
+    }),
   },
   worldMember: {
     findMany: jest.fn(async ({ where }: { where: Where }) =>

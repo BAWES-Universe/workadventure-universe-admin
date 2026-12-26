@@ -7,6 +7,7 @@ import { botContentReadDenied, getViewer, isPrivileged } from '@/lib/access-scop
 import { corsHeaders } from '@/lib/cors';
 import { visibleUserUuid } from '@/lib/visible-identity';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
 
@@ -97,7 +98,7 @@ export async function POST(
           finalIsGuest = true;
           if (process.env.NODE_ENV === 'development') {
             if (isEmail) {
-              console.warn(`User email ${userUuid} not found in database, treating as guest`);
+              console.warn('User email not found in database, treating as guest');
             } else {
               console.warn(`User UUID ${userUuid} not found in database, treating as guest`);
             }
@@ -105,7 +106,7 @@ export async function POST(
         }
       } catch (err) {
         // Database error during lookup - log but continue as guest
-        console.error(`Error looking up user (email/uuid: ${userUuid}):`, err);
+        console.error(`Error looking up user (${storedPlayerId(userUuid)}):`, err);
         finalIsGuest = true;
       }
     } else {
@@ -125,6 +126,19 @@ export async function POST(
       }
     }
 
+    // Saved under an id that is never their email (#505); the account above was found with the id as sent
+    const savedAs = storedPlayerId(userUuid);
+
+    // Chats the release before this one saved under their email while this one was going out move to the saved id,
+    // closed where they started if still open, so two are never open for one person (#505)
+    if (savedAs !== userUuid) {
+      try {
+        await prisma.$executeRaw`UPDATE "bots_conversations_recent" SET "user_uuid" = ${savedAs}, "ended_at" = CASE WHEN "ended_at" = "started_at" THEN "started_at" + interval '1 millisecond' ELSE "ended_at" END WHERE "bot_id" = ${botId} AND "user_uuid" = ${userUuid}`;
+      } catch (error) {
+        console.error('Error moving an earlier chat to the saved id:', error instanceof Error ? error.message : 'unknown');
+      }
+    }
+
     // Prepare timestamps
     const conversationStartedAt = new Date(startedAt);
     const conversationEndedAt = endedAt ? new Date(endedAt) : conversationStartedAt; // Active: ended_at = started_at
@@ -137,7 +151,7 @@ export async function POST(
         tx.botsConversation.create({
           data: {
             botId,
-            userUuid,
+            userUuid: savedAs,
             userId: finalUserId,
             userName: userName || null,
             isGuest: finalIsGuest,
@@ -152,7 +166,7 @@ export async function POST(
       if (made.gone) return NextResponse.json({ conversationId: null, status: 'gone' }, { headers: corsHeaders(request) });
       const conversation = made.value;
       
-      console.log(`Created new conversation ${conversation.id} for bot ${botId}, user ${userUuid}`);
+      console.log(`Created new conversation ${conversation.id} for bot ${botId}, user ${savedAs}`);
       
       return NextResponse.json(
         { 
@@ -172,7 +186,7 @@ export async function POST(
           const existingConversation = await prisma.botsConversation.findFirst({
             where: {
               botId,
-              userUuid,
+              userUuid: savedAs,
               // Find active conversations by comparing dates as timestamps
               AND: [
                 {
@@ -219,13 +233,13 @@ export async function POST(
               { headers: corsHeaders(request) }
             );
           } else {
-            console.warn(`Unique constraint violation but no active conversation found for bot ${botId}, user ${userUuid}`);
+            console.warn(`Unique constraint violation but no active conversation found for bot ${botId}, user ${savedAs}`);
             
             // Fallback: Try to find ANY recent conversation for this bot+user combination
             const anyRecentConversation = await prisma.botsConversation.findFirst({
               where: {
                 botId,
-                userUuid,
+                userUuid: savedAs,
                 createdAt: {
                   gte: new Date(Date.now() - 60000) // Within last minute
                 }
@@ -235,7 +249,7 @@ export async function POST(
             });
             
             if (anyRecentConversation) {
-              console.log(`Found recent conversation ${anyRecentConversation.id} for bot ${botId}, user ${userUuid}`);
+              console.log(`Found recent conversation ${anyRecentConversation.id} for bot ${botId}, user ${savedAs}`);
               return NextResponse.json(
                 { 
                   conversationId: anyRecentConversation.id.toString(), 
@@ -317,7 +331,9 @@ export async function GET(
     };
 
     if (userUuid) {
-      where.userUuid = userUuid;
+      // Asked for by email, they are found under the saved id too
+      const stored = storedPlayerId(userUuid);
+      where.userUuid = stored === userUuid ? userUuid : { in: [userUuid, stored] };
     }
     if (userId) {
       where.userId = userId;

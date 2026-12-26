@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { storedPlayerId } from '@/lib/player-id';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
 
@@ -106,11 +107,26 @@ export interface Who {
 export async function resolvePerson(person: Person): Promise<Who> {
   const identifier = person.identifier?.trim() || null;
   const user = person.signedIn && identifier ? await findUserByIdentifier(identifier) : null;
-  return { userId: user && !user.isGuest ? user.id : null, personRef: identifier };
+  return { userId: user && !user.isGuest ? user.id : null, personRef: identifier ? storedPlayerId(identifier) : null };
+}
+
+/**
+ * Files the release before #505 kept under their email while this one was going out move to the saved id, so they are
+ * still theirs to open and are dropped with a Forget. A failure only leaves them to the next call.
+ */
+async function adoptEarlierFiles(botId: string, identifier: string | null | undefined, personRef: string | null): Promise<void> {
+  const sentAs = identifier?.trim();
+  if (!sentAs || !personRef || sentAs === personRef) return;
+  try {
+    await prisma.$executeRaw`UPDATE "bot_files" SET "person_ref" = CASE WHEN "person_ref" = ${sentAs} THEN ${personRef} ELSE "person_ref" END, "seen_by" = array_replace("seen_by", ${sentAs}, ${personRef}) WHERE "bot_id" = ${botId} AND ("person_ref" = ${sentAs} OR ${sentAs} = ANY("seen_by"))`;
+  } catch (error) {
+    console.error('Error moving earlier files to the saved id:', error instanceof Error ? error.message : 'unknown');
+  }
 }
 
 /** The same gate as artifacts: the bot exists, the person may use it this way, and the bot's chat telemetry switch. */
 export async function passBotGate(call: BotCall): Promise<{ hidden: boolean }> {
+  const identifier = call.person.identifier?.trim();
   const access = await checkBotAccess({
     botId: call.botId,
     action: call.chat.kind === 'dm' ? 'dm' : 'chat',
@@ -118,6 +134,8 @@ export async function passBotGate(call: BotCall): Promise<{ hidden: boolean }> {
   });
   if (!access) throw new BotFileError('bot_not_found', 404, 'No such Brick.');
   if (!access.allowed) throw new BotFileError('not_allowed', 403, access.reason ?? 'This person cannot use this Brick.');
+  // Only for someone let in: nothing of theirs is written for a request that is refused
+  await adoptEarlierFiles(call.botId, identifier, identifier ? storedPlayerId(identifier) : null);
   const privacy = await loadBotPrivacy(call.botId);
   return { hidden: privacy?.hidden === true };
 }
@@ -290,7 +308,7 @@ export function peopleIds(ids: readonly (string | null | undefined)[]): string[]
 export function readersOf(who: Who, call: ForEveryoneHere): string[] | null {
   const others = call.others ?? [];
   if (others.length === 0 || others.length > MAX_PEOPLE_THERE) return null;
-  const ids = [who.personRef, ...others].map((id) => (typeof id === 'string' ? id.trim() : ''));
+  const ids = [who.personRef, ...others].map((id) => (typeof id === 'string' ? storedPlayerId(id.trim()) : ''));
   // Someone the bot server could not name (no id, or its one-character mark in place of one)
   if (ids.some((id) => id.length < 2 || id.length > MAX_PERSON_ID_LENGTH)) return null;
   return [...new Set(ids)];
@@ -298,7 +316,8 @@ export function readersOf(who: Who, call: ForEveryoneHere): string[] | null {
 
 /** Whether everyone who reads the reply was there when the file was put in a chat. */
 export function seenByAll(row: Pick<FileRow, 'seenBy'>, readers: string[] | null): boolean {
-  const seenBy = row.seenBy ?? [];
+  // A reader recorded by email, by the release before #505, is the same reader
+  const seenBy = (row.seenBy ?? []).map(storedPlayerId);
   return readers !== null && readers.length > 0 && readers.every((id) => seenBy.includes(id));
 }
 
@@ -381,7 +400,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
       chatKind: input.chat.kind,
       chatRef: input.chat.ref,
       // In a direct message nobody else is ever there, whatever was sent
-      seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]),
+      seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]).map(storedPlayerId),
       expiresAt: who.userId ? null : new Date(ctx.now.getTime() + limitsOf(ctx).guestDays * DAY_MS),
       createdAt: ctx.now,
     },

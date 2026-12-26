@@ -4,12 +4,15 @@ import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { corsHeaders } from '@/lib/cors';
 import { acknowledgeForgets } from '@/lib/bot-privacy';
-import { ITEM_FORGET_BATCH, acknowledgeItemForgets } from '@/lib/bot-memory-person';
+import { ITEM_FORGET_BATCH, acknowledgeItemForgets, adoptEmailRows } from '@/lib/bot-memory-person';
 
 export const runtime = 'nodejs';
 
-/** More than a bot is ever asked to forget at once; the bot server sends what it was told, in one go. */
-const MAX_IDS = 500;
+/**
+ * The bot server sends every row it was told of in one go, and one person may be a row under each id they are known by, so this
+ * is far above what one bot is told at once. A report that is turned down leaves those people's saves waiting.
+ */
+const MAX_IDS = 20_000;
 
 const ids = z.array(z.string().min(1).max(100)).max(MAX_IDS);
 // Things forgotten come in batches of up to ITEM_FORGET_BATCH, and a whole batch is acknowledged in one report
@@ -47,6 +50,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues }, { status: 400, headers: corsHeaders(request) });
     }
 
+    // What the release before #505 wrote under an email since goes while its Forget still waits: moved in after the report, it
+    // would be back. Where this fails the bot server reports again
+    if (parsed.data.ids?.length) await adoptEmailRows(botId);
     const acknowledged = await acknowledgeForgets(botId, parsed.data.ids ?? []);
     // The answer stays what it was for a report that names no thing, so an older bot server reads it as before
     if (!parsed.data.itemIds && !parsed.data.items) return NextResponse.json({ acknowledged }, { headers: corsHeaders(request) });
