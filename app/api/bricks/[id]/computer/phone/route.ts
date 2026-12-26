@@ -17,7 +17,8 @@ const ADDRESS_MAX = 2000;
 export const POST = (request: NextRequest, { params }: { params: Promise<{ id: string }> }) =>
   asOwner(request, params, async (id, ownerId) => {
     const body = (await request.json().catch(() => null)) as { width?: unknown; height?: unknown; open?: unknown } | null;
-    if (typeof body?.open === 'string' && body.open.length <= ADDRESS_MAX) {
+    if (typeof body?.open === 'string') {
+      if (body.open.length > ADDRESS_MAX) return brickJson(request, { error: 'That address could not be opened.' }, 409);
       const opened = await openPageAddress(id, ownerId, body.open);
       if (opened === 'not_found') return notFound(request);
       if (opened === 'not_yours') return brickJson(request, { error: 'The computer is not in your hands' }, 409);

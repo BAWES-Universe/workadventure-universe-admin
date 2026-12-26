@@ -313,6 +313,58 @@ run('“Open browser”, in a real database', () => {
     expect(await jobsOf(omar.brickId)).toEqual([]);
   });
 
+  it('leaves open one the person used while the sweep was about to close it for being idle', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    await saveServerLimits({ bricks: { browserIdleMinutes: 15 } }, 'admin');
+    // They type as the sweep's ending is already under way
+    during = async (command) => {
+      if (command.includes('owner-signins')) await prisma.computerJob.updateMany({ where: { botId: sara.brickId }, data: { browserUsedAt: minutes(20) } });
+    };
+    expect(await sweepBrowserSessions(minutes(20))).toBe(0);
+    expect((await jobsOf(sara.brickId))[0]).toMatchObject({ status: 'waiting', control: 'person' });
+  });
+
+  it('takes the screen back before it closes one whose screen is gone, so a screen that returns is never closed under them', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    let heldAs: string | undefined;
+    during = async (command) => {
+      if (command.includes('owner-signins') && /^ACTION="keep"$/m.test(command)) heldAs = (await computerOf(sara.brickId)).controlState;
+    };
+    const gone = CONTROL_TIMING.screenGoneMs;
+    Object.assign(CONTROL_TIMING, { screenGoneMs: 20 });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      await recoverControl(new Date());
+    } finally {
+      Object.assign(CONTROL_TIMING, { screenGoneMs: gone });
+    }
+    expect(heldAs).toBe('agent');
+    expect((await jobsOf(sara.brickId))[0]).toMatchObject({ status: 'stopped', endedBy: 'person' });
+  });
+
+  it('turns a second tap away while the first is still opening, and finishes one left half opened', async () => {
+    const sara = await person('sara');
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { signInsKeptFor: sara.id } });
+    let second: unknown;
+    during = async (command) => {
+      if (command.includes('owner-signins') && second === undefined) {
+        second = null;
+        second = await openBrowser(sara.brickId, sara.id, 'Browser', new Date());
+      }
+    };
+    const first = await openBrowser(sara.brickId, sara.id, 'Browser', new Date());
+    expect(second).toEqual({ ok: false, reason: 'busy' });
+    expect(first.ok && first.job.status).toBe('waiting');
+    expect(signIns()).toEqual(['load']);
+    // As an opening that died left it, some minutes ago: the next tap finishes it
+    await prisma.computerJob.updateMany({ where: { botId: sara.brickId }, data: { browserUsedAt: null, createdAt: minutes(-5) } });
+    const again = await openBrowser(sara.brickId, sara.id, 'Browser', new Date());
+    expect(again.ok && again.job.id).toBe(first.ok && first.job.id);
+    expect((await jobsOf(sara.brickId))[0].browserUsedAt).not.toBeNull();
+  });
+
   it('keeps the sign-ins of the owner’s own session and puts them back for their later jobs, and only then', async () => {
     const sara = await person('sara');
     // Nothing kept yet: neither a job nor the first session asks the machine for any

@@ -3265,6 +3265,8 @@ interface EndGuard {
   refusal?: { key?: string };
   /** The finalizer of a pool cutoff that was decided: written only while the decision stands (under the cutoff lock). */
   cutoffRequired?: boolean;
+  /** What the job must still match, looked at before anything is shut down and again in the write that lands the ending: what a sweep selected it on (someone may have used it since), or that an opening never handed its screen over. */
+  still?: Prisma.ComputerJobWhereInput;
   /** A sweep's ending: the values the job was selected on. It is written only if the job, read again under its lock, still has every one of them (status, control, control generation, owner epoch, lease version, hand-over count) and the condition it was selected for still holds at that moment: the wait is still past its limit (`unansweredBefore`), the reservation is still held and expired as it was seen (`lease`). Anything else is skipped (`deferred`) and judged again next pass. */
   observed?: { status: string; control: string; controlGeneration: number; ownerEpoch: number; leaseVersion: number; handoverSeq: number; unansweredBefore?: Date; lease?: { key: string; expiresAt: Date } };
   /** The runner's sentence about why it could not go on: written in the very write that ends the job, so a take-over that wins leaves no note behind. */
@@ -3327,6 +3329,11 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     note = null;
   };
   if (finish && (await hasPoolCutoff(prisma, jobId))) await endForPool();
+  const stillSo = async (): Promise<boolean> => !guard.still || (await prisma.computerJob.count({ where: { id: jobId, AND: [guard.still] } })) > 0;
+  if (!(await stillSo())) {
+    report.deferred = true;
+    return;
+  }
   // The sign-ins of the owner's own open browser are read while the session still holds the machine: no other job can touch the browser until the ending below is written
   if (outside && endedBy !== 'deleted') {
     const session = await prisma.computerJob.findFirst({ where: { id: jobId, route: 'browser', status: { in: ['running', 'waiting'] }, NOT: { browserUsedAt: null } }, select: { botId: true, personId: true } });
@@ -3348,6 +3355,10 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     if (!job || isOver(job.status)) return;
     // A caller that saw the job in line ends it only while it still is: another try may have put it on the machine in between
     if (only !== undefined && job.status !== only) return;
+    if (!(await stillSo())) {
+      report.deferred = true;
+      return;
+    }
     // The caller's generation and Brick's control are looked at on every try, and they are part of the write below: a take-over between this read and that write moves them, the write lands on nothing, and the next try says so
     if (guard.notStarted && !notStartedYet(job)) {
       report.started = true;
@@ -3431,7 +3442,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     const orbitSeen = runner === null && (endedBy === 'error' || endedBy === 'pool') && job.startedAt !== null;
     const turnHold = held && !!job.firstTurnSentAt && !job.agentResponseId;
     // `pauses` is part of every end write: a pause and a start between the read and the write restore the other fields to what was read, and the end that follows must be made from the pause count of the row it ends (its copy goes with it)
-    const where = { id: jobId, status: job.status, secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, pauses: job.pauses, ...(guard.notStarted ? { queuedFor: job.queuedFor, stepDone: job.stepDone } : {}), ...(guard.reservation ? { reservationKey: guard.reservation } : {}), ...(guard.generation !== undefined && guard.generation !== null ? { controlGeneration: guard.generation } : {}), ...(guard.brick ? { control: 'brick' as const } : {}), ...(guard.owner ? { ownerEpoch: guard.owner.epoch ?? 0 } : {}), ...(guard.observed ? { control: guard.observed.control, controlGeneration: guard.observed.controlGeneration, ownerEpoch: guard.observed.ownerEpoch, leaseVersion: guard.observed.leaseVersion, handoverSeq: guard.observed.handoverSeq } : {}), agentResponseId: job.agentResponseId };
+    const where = { id: jobId, status: job.status, secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, pauses: job.pauses, ...(guard.notStarted ? { queuedFor: job.queuedFor, stepDone: job.stepDone } : {}), ...(guard.reservation ? { reservationKey: guard.reservation } : {}), ...(guard.generation !== undefined && guard.generation !== null ? { controlGeneration: guard.generation } : {}), ...(guard.brick ? { control: 'brick' as const } : {}), ...(guard.owner ? { ownerEpoch: guard.owner.epoch ?? 0 } : {}), ...(guard.observed ? { control: guard.observed.control, controlGeneration: guard.observed.controlGeneration, ownerEpoch: guard.observed.ownerEpoch, leaseVersion: guard.observed.leaseVersion, handoverSeq: guard.observed.handoverSeq } : {}), ...(guard.still ? { AND: [guard.still] } : {}), agentResponseId: job.agentResponseId };
     // Written under the cutoff lock: a finish (it honors a decided cutoff and a kept intent), a refusal (the finalizer owns the ending once an intent is kept or a cutoff is decided) and the finalizer of a decided cutoff (only while the decision stands)
     const locked = finish || !!guard.refusal || !!guard.cutoffRequired || personStop;
     // What is read under the cutoff lock, before anything is written: null = go on and write; else why nothing is written (an intent is kept first, a cutoff decided for a finish, or an intent, a cutoff, a key that ended or a finalizer's missing decision for the others)
@@ -5110,10 +5121,11 @@ export async function openBrowser(botId: string, ownerId: string, title: string,
   if (await computersArePaused()) return { ok: false, reason: 'paused' };
   const session = await prisma.$transaction(async (tx) => {
     await lockPerson(tx, ownerId);
-    const live = await tx.computerJob.findMany({ where: { botId, status: { in: ['queued', 'running', 'waiting'] } }, select: { id: true, status: true, route: true, browserUsedAt: true } });
+    const live = await tx.computerJob.findMany({ where: { botId, status: { in: ['queued', 'running', 'waiting'] } }, select: { id: true, status: true, route: true, browserUsedAt: true, createdAt: true } });
     const open = live.find((job) => job.route === 'browser');
-    // Still queued: another tap is opening it right now
-    if (open) return open.status === 'queued' ? null : { id: open.id, fresh: false, used: open.browserUsedAt !== null };
+    // Another tap is opening it right now: still queued, or made a moment ago and its screen not handed over yet. One left like that for longer died half way, and this tap finishes it
+    if (open && (open.status === 'queued' || (open.browserUsedAt === null && open.createdAt.getTime() > Date.now() - BROWSER_STRAY_MS))) return null;
+    if (open) return { id: open.id, fresh: false, used: open.browserUsedAt !== null };
     if (live.some((job) => job.status !== 'queued')) return null;
     const made = await tx.computerJob.create({ data: { botId, personId: ownerId, title: title.trim().slice(0, 200) || 'Browser', route: 'browser', expectedMicros: BigInt(0), startAckedAt: now } });
     return { id: made.id, fresh: true, used: false };
@@ -5138,7 +5150,8 @@ export async function openBrowser(botId: string, ownerId: string, title: string,
     control = await takeOver(botId, ownerId, now);
   }
   const give = async (reason: BrowserRefusal): Promise<BrowserOpened> => {
-    await endJob(session.id, 'stopped', 'person', new Date());
+    // Only a browser whose screen was never theirs is closed by a tap that failed: one that is open and in use stays open
+    await endJob(session.id, 'stopped', 'person', new Date(), true, undefined, true, null, false, { still: { browserUsedAt: null } });
     return { ok: false, reason };
   };
   if (!control.ok || control.job.id !== session.id) return give(!control.ok && control.reason === 'not_secured' ? 'not_secured' : 'busy');
@@ -5292,12 +5305,15 @@ export async function sweepBrowserSessions(now: Date = new Date(), batch: number
   const { browserIdleMinutes } = await getBrickLimits();
   // A change of hands that is being led (its lease, read against the clock, still runs): the sweep's `recoverControl` finishes one whose leader is gone
   const changing = await prisma.brickComputer.findMany({ where: { controlState: { in: ['fencing', 'returning'] }, controlLeaseUntil: { gt: new Date() } }, select: { botId: true } });
+  const abandoned: Prisma.ComputerJobWhereInput = {
+    OR: [{ control: 'brick', stretchStarted: { lte: stray } }, ...(browserIdleMinutes > 0 ? [{ browserUsedAt: { lte: new Date(now.getTime() - browserIdleMinutes * 60 * 1000) } }] : [])],
+  };
   const open = await prisma.computerJob.findMany({
     where: {
       botId: { notIn: changing.map((one) => one.botId) },
       route: 'browser',
       status: { in: ['running', 'waiting'] },
-      OR: [{ control: 'brick', stretchStarted: { lte: stray } }, ...(browserIdleMinutes > 0 ? [{ browserUsedAt: { lte: new Date(now.getTime() - browserIdleMinutes * 60 * 1000) } }] : [])],
+      ...abandoned,
     },
     select: { id: true },
     take: batch,
@@ -5305,7 +5321,7 @@ export async function sweepBrowserSessions(now: Date = new Date(), batch: number
   let closed = 0;
   for (const { id } of open) {
     const report: EndReport = {};
-    await endJob(id, 'stopped', 'person', now, true, undefined, true, null, false, {}, report);
+    await endJob(id, 'stopped', 'person', now, true, undefined, true, null, false, { still: abandoned }, report);
     if (report.ended) closed++;
   }
   return closed;
@@ -5409,22 +5425,19 @@ export async function handBackWhenScreenGone(botId: string, now: Date = new Date
     // The job must still be the person's under the lock (a hand back or an ending that came first leaves nothing to say)
     const still = await tx.computerJob.count({ where: { id: job.id, status: 'waiting', control: 'person' } });
     if (still !== 1) return null;
-    // Their own open browser has nothing to be handed back to: its screen is gone, so it closes
-    if (job.route === 'browser') return 'close' as const;
     const { count } = await tx.brickComputer.updateMany({
       where: { botId, controlState: 'human_ready', controlEpoch: row.epoch },
       data: { controlState: 'returning', controlEpoch: row.epoch + 1, controlLeaseUntil: new Date(Date.now() + CONTROL_TIMING.leaseMs) },
     });
     if (count !== 1) return null;
-    await tellIn(tx, job.id, 'screen_back', null, now);
+    // Their own open browser was never Brick's to carry on with: nothing to say, it closes below
+    if (job.route !== 'browser') await tellIn(tx, job.id, 'screen_back', null, now);
     return row.epoch + 1;
   });
   if (epoch === null) return 'skipped';
-  if (epoch === 'close') {
-    await endJob(job.id, 'stopped', 'person', now);
-    return 'back';
-  }
   const finished = await finishReturn(botId, epoch);
+  // Closed only once the screen is no longer theirs, so one that reconnects meanwhile is refused and never closed under them. A leader that dies here leaves it to the sweep
+  if (job.route === 'browser') await endJob(job.id, 'stopped', 'person', now);
   return finished === 'back' ? 'back' : 'pending';
 }
 
