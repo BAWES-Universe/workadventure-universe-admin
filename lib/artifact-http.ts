@@ -111,7 +111,7 @@ export function artifactRoute<B extends z.ZodType>(
   name: string,
   caller: ArtifactCaller,
   bodySchema: B,
-  handler: (body: z.infer<B>, params: Record<string, string>, media: MediaUpload[]) => Promise<unknown>,
+  handler: (body: z.infer<B>, params: Record<string, string>, media: MediaUpload[], headers: Headers) => Promise<unknown>,
   options: { media?: boolean; bodyBytes?: number } = {},
 ) {
   return async (request: NextRequest, context?: { params?: Params }) => {
@@ -121,7 +121,7 @@ export function artifactRoute<B extends z.ZodType>(
       const parsed = bodySchema.safeParse(body.json);
       if (!parsed.success) return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues.map((issue) => ({ path: issue.path, message: issue.message })) }, { status: 400 });
       // A built app passes `params: undefined` for an address with no [id] in it
-      const answer = await handler(parsed.data, (await context?.params) ?? {}, body.media);
+      const answer = await handler(parsed.data, (await context?.params) ?? {}, body.media, request.headers);
       return NextResponse.json(answer, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) {
       if (error instanceof ArtifactError) {
@@ -211,6 +211,12 @@ export const openSchema = z.object({ viewer: viewerSchema, version: versionNumbe
 export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
 export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional() }).strict();
+
+/**
+ * The IANA zone of the person's browser, for the daily record, as the Game sends it. A header and not part of the body, so an
+ * Orbit from before the record ignores it. Anything unusable is dropped, never a reason to refuse.
+ */
+export const gameZone = (headers: Pick<Headers, 'get'>): string | undefined => headers.get('x-time-zone')?.slice(0, 100) || undefined;
 
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
 export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();

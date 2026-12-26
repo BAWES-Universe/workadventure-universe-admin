@@ -6,6 +6,8 @@ import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles } from '@/lib/artifact-storage';
 import { getServerLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
+import { recordPublish, wasShown, zoneOf } from '@/lib/daily-publishing/record';
+import { reconcileWork } from '@/lib/daily-publishing/reconcile';
 import {
   ArtifactError,
   MAX_NAME_LENGTH,
@@ -15,6 +17,7 @@ import {
   cleanLine,
   hasExpired,
   fileTypeOf,
+  linkFollowsLatest,
   mediaOf,
   type ArtifactKind,
 } from '@/lib/artifacts';
@@ -435,6 +438,8 @@ async function requireAskedByThem(source: { id: string; copiedFromId: string | n
 }
 
 export interface AddInput {
+  /** The person's IANA time zone, for the day this counts on. */
+  timeZone?: string;
   universeId: string;
   person: Person;
   /** The person's own artifact to copy. */
@@ -470,6 +475,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     throw new ArtifactError('no_authority', 403, 'Only something you made yourself can be given to a team for good. This one is a copy of someone else’s work.');
   }
   const sourceVersion = input.version ?? source.latestVersion;
+  // Before the version is read: its identity goes onto the team copy
+  await reconcileWork(who.id, files, source.id);
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
@@ -479,6 +486,9 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
 
   const kind = source.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? 'Untitled';
+  // Asked before the write: a version already shown by link counts for the team, not as new work of the person's own
+  const seen = await wasShown(prisma, who.id, source.id, row.number);
+  const previouslyPublished = linkFollowsLatest(source) || seen.shown;
   const content = await files.get(row.fileKey);
   const itemId = randomUUID();
   const fileKey = libraryFileKey(input.universeId, itemId, 1, kind);
@@ -498,7 +508,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           if (placed._count._all >= MAX_SHELF_ITEMS) throw new ArtifactError('shelf_full', 409, `A shelf shows up to ${MAX_SHELF_ITEMS} items.`);
           position = (placed._max.position ?? -1) + 1;
         }
-        return tx.libraryItem.create({
+        const item = await tx.libraryItem.create({
           data: {
             id: itemId,
             universeId: input.universeId,
@@ -515,6 +525,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
                 title,
                 summary: `Copy of version ${row.number}`,
                 sourceVersion: row.number,
+                workId: row.workId ?? row.id,
                 addedById: who.id,
                 addedByName: who.name,
                 fileKey,
@@ -527,6 +538,13 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           },
           include: { ...ITEM_INCLUDE, versions: true },
         });
+        // In the same step (lib/daily-publishing): a Library addition is a publish
+        await recordPublish(tx, {
+          userId: who.id, requestId: `library:${itemId}:1`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
+          destination: 'library', teamId: input.universeId, teamCopyId: itemId, teamCopyVersion: 1,
+          previouslyPublished, unsureOf: seen.unsureOf, succeededAt: now, timeZone: zoneOf(input.timeZone),
+        });
+        return item;
       }),
       { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(input.universeId, fileKey)) },
     );
@@ -546,6 +564,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
 export interface UpdateInput {
   itemId: string;
   person: Person;
+  /** The person's IANA time zone, for the day this counts on. */
+  timeZone?: string;
   /** The version of the personal artifact to bring in: always the one the person chose, never "whatever is latest when the server looks". */
   version: number;
   /**
@@ -573,6 +593,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
     throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
   }
   if (source.kind !== item.kind) throw new ArtifactError('original_changed_kind', 422, 'The original is not the same kind of thing any more.');
+  await reconcileWork(who.id, files, source.id);
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: input.version } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
@@ -583,6 +604,8 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const kind = item.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? item.title;
   const next = item.latestVersion + 1;
+  const seen = await wasShown(prisma, who.id, source.id, row.number);
+  const previouslyPublished = linkFollowsLatest(source) || seen.shown;
   const content = await files.get(row.fileKey);
   const fileKey = libraryFileKey(item.universeId, item.id, next, kind);
   const media = placeMedia(fileKey, { keep: mediaOf(row), add: [] });
@@ -604,6 +627,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           title,
           summary: cleanLine(`Updated from version ${row.number}`, MAX_SUMMARY_LENGTH),
           sourceVersion: row.number,
+          workId: row.workId ?? row.id,
           addedById: who.id,
           addedByName: who.name,
           fileKey,
@@ -611,6 +635,11 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           media: media.files as unknown as Prisma.InputJsonValue,
           mediaKeys: media.files.map((file) => file.key),
         },
+      });
+      await recordPublish(tx, {
+        userId: who.id, requestId: `library:${item.id}:${next}`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
+        destination: 'library', teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next,
+        previouslyPublished, unsureOf: seen.unsureOf, succeededAt: now, timeZone: zoneOf(input.timeZone),
       });
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
       return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };

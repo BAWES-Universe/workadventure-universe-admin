@@ -1,4 +1,4 @@
-import { artifactRoute } from '@/lib/artifact-http';
+import { artifactRoute, gameZone } from '@/lib/artifact-http';
 import { libraryUpdateSchema } from '@/lib/library-http';
 import { updateTeamCopy } from '@/lib/library-service';
 
@@ -11,6 +11,6 @@ export const runtime = 'nodejs';
  *
  * Auth: ADMIN_API_TOKEN. Body: { person, version, teamVersion? } (teamVersion = the team copy's latest version that the person was shown; if it moved since, 409 stale_version). Response: { item, version, you }.
  */
-export const POST = artifactRoute('POST /api/library/items/:id/update', 'game', libraryUpdateSchema, (body, params) =>
-  updateTeamCopy({ itemId: params.id, person: body.person, version: body.version, teamVersion: body.teamVersion }),
+export const POST = artifactRoute('POST /api/library/items/:id/update', 'game', libraryUpdateSchema, (body, params, _media, headers) =>
+  updateTeamCopy({ itemId: params.id, person: body.person, version: body.version, teamVersion: body.teamVersion, timeZone: gameZone(headers) }),
 );
