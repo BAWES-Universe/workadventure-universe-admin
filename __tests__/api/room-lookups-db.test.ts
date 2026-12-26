@@ -24,6 +24,9 @@ import { GET as worldAnalytics } from '@/app/api/admin/analytics/worlds/[id]/rou
 import { GET as universeAnalytics } from '@/app/api/admin/analytics/universes/[id]/route';
 import { POST as toggleStar } from '@/app/api/admin/rooms/[id]/favorite/route';
 import { GET as starredRooms } from '@/app/api/admin/stars/rooms/route';
+import { GET as roomAnalytics } from '@/app/api/admin/analytics/rooms/[id]/route';
+import { GET as previousRoom } from '@/app/api/admin/rooms/previous/route';
+import { placeNames } from '@/lib/friends';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -179,5 +182,53 @@ run('room lookups on PostgreSQL', () => {
     as('member');
     expect((await toggleStar(request('/x', 'POST'), params(rooms.closed.id))).status).toBe(200);
     expect(names((await (await starredRooms(request('/x'))).json()).rooms)).toEqual(['closed']);
+  });
+
+  it('gives no visit counts of a private room by id to a stranger', async () => {
+    as('stranger');
+    for (const key of ['closed', 'inClosedWorld', 'inClosedUniverse'] as const) {
+      expect([key, (await roomAnalytics(request('/x'), params(rooms[key].id))).status]).toEqual([key, 404]);
+    }
+    as('member');
+    expect((await roomAnalytics(request('/x'), params(rooms.closed.id))).status).toBe(200);
+  });
+
+  it('names a friend’s private room only to somebody who may go in', async () => {
+    const link = (key: keyof typeof rooms) => `https://play.test/@/${rooms[key].path}`;
+    const links = [link('open'), link('closed')];
+    const of = async (who: keyof typeof users | null) => {
+      const places = await placeNames(links, who ? `uuid-${who}-${tag}` : undefined);
+      return links.map((uri) => places[uri]?.room);
+    };
+
+    expect(await of(null)).toEqual(['open', 'Private room']);
+    expect(await of('stranger')).toEqual(['open', 'Private room']);
+    expect(await of('member')).toEqual(['open', 'closed']);
+    expect(await of('owner')).toEqual(['open', 'closed']);
+  });
+
+  it('leaves a room since closed to them out of the previous location', async () => {
+    const { worldId } = await prisma.room.findUniqueOrThrow({ where: { id: rooms.closed.id }, select: { worldId: true } });
+    await prisma.roomAccess.create({
+      data: {
+        userId: users.stranger, userUuid: `uuid-stranger-${tag}`, ipAddress: '203.0.113.2', universeId, worldId,
+        roomId: rooms.closed.id, universeSlug: 'u', worldSlug: 'w', roomSlug: 'closed', playUri: 'https://play.test',
+      },
+    });
+    const ask = async () => (await previousRoom(request(`/x?currentRoomId=${rooms.open.id}`))).json();
+    as('stranger');
+    expect(await ask()).toEqual({ room: null });
+    await prisma.worldMember.create({ data: { userId: users.stranger, worldId, tags: ['member'] } });
+    expect((await ask()).room.name).toBe('closed');
+    await prisma.worldMember.delete({ where: { userId_worldId: { userId: users.stranger, worldId } } });
+  });
+
+  it('treats a banned member as a stranger to the private rooms there', async () => {
+    const ban = await prisma.ban.create({ data: { userId: users.member, worldId: openWorldId } });
+    as('member');
+    expect((await roomAnalytics(request('/x'), params(rooms.closed.id))).status).toBe(404);
+    expect((await roomAnalytics(request('/x'), params(rooms.inClosedWorld.id))).status).toBe(200);
+    await prisma.ban.delete({ where: { id: ban.id } });
+    expect((await roomAnalytics(request('/x'), params(rooms.closed.id))).status).toBe(200);
   });
 });

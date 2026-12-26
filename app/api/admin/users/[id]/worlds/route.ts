@@ -5,7 +5,7 @@ import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
 import { accessForMany, allows, invitationReach, worldsAllowing } from '@/lib/role-access';
 import { memberCan } from '@/lib/member-can';
 import { orderedPair } from '@/lib/friends';
-import { lockedRooms } from '@/lib/room-entry';
+import { unseenRooms } from '@/lib/room-entry';
 
 // GET /api/admin/users/[id]/worlds - Get list of worlds current user can invite this user to, and the universes they can
 // invite this user to (the invite sheet's): Invite and remove people somewhere in it, and the person is not in it yet
@@ -177,9 +177,9 @@ async function invitableUniverses(viewer: { id: string; isSuperAdmin?: boolean }
         select: { universeId: true, accessedAt: true, room: { select: { id: true, name: true } }, world: { select: { name: true } } },
       })
     : [];
-  // Where they were is not said for a room open to chosen roles only that keeps the inviter out
+  // Where they were is not said for a room the inviter may not see
   const roomIds = visits.flatMap((visit) => (visit.room ? [visit.room.id] : []));
-  const locked = roomIds.length > 0 ? await lockedRooms(viewer, { id: { in: roomIds } }) : new Set<string>();
+  const locked = roomIds.length > 0 ? await unseenRooms(viewer, { id: { in: roomIds } }) : new Set<string>();
   const universes = invitable.map((universe) => {
     const visit = visits.find((row) => row.universeId === universe.id);
     if (!visit) return { ...universe, visit: null };

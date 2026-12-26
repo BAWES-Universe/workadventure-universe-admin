@@ -124,7 +124,7 @@ export const fakePrisma = {
     findMany: jest.fn(async ({ where }: { where: { OR: { slug: string; world: { slug: string; universe: { slug: string } } }[] } }) =>
       db.rooms
         .filter((r) => where.OR.some((w) => w.slug === r.slug && w.world.slug === r.world && w.world.universe.slug === r.universe))
-        .map((r) => ({ slug: r.slug, name: r.name, world: { slug: r.world, name: r.worldName, universe: { slug: r.universe, name: r.universeName } } }))),
+        .map((r) => ({ slug: r.slug, name: r.name, isPublic: true, world: { slug: r.world, name: r.worldName, isPublic: true, universe: { slug: r.universe, name: r.universeName, isPublic: true } } }))),
   },
   roomAccess: {
     groupBy: jest.fn(async ({ where }: { where: Where }) => {

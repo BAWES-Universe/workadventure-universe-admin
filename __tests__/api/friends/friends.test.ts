@@ -387,7 +387,7 @@ describe('/api/friends', () => {
     const link = 'https://play.example/@/bawes/hub/finance';
     const finance = {
       id: 'finance', slug: 'finance', name: 'Finance', isPublic: false, enterRoleIds: ['r-accountant'],
-      world: { id: 'hub', slug: 'hub', name: 'Hub', universe: { slug: 'bawes', name: 'Bawes', ownerId: 'somebody' } },
+      world: { id: 'hub', slug: 'hub', name: 'Hub', isPublic: true, universe: { slug: 'bawes', name: 'Bawes', ownerId: 'somebody', isPublic: true } },
     };
     const find = jest.mocked(fakePrisma.room.findMany);
     find.mockResolvedValueOnce([finance] as never);
@@ -397,7 +397,9 @@ describe('/api/friends', () => {
     // Its universe's owner is named it
     const owner = db.users[0];
     find.mockResolvedValueOnce([finance] as never);
-    find.mockResolvedValueOnce([{ ...finance, world: { ...finance.world, universe: { ownerId: owner.id } } }] as never);
+    const owned = { ...finance, world: { ...finance.world, universe: { ownerId: owner.id } } };
+    find.mockResolvedValueOnce([owned] as never);
+    find.mockResolvedValueOnce([owned] as never);
     expect(await (await send(places, '/places', 'POST', { playUris: [link], viewerUuid: owner.uuid })).json()).toEqual({
       places: { [link]: { universe: 'Bawes', world: 'Hub', room: 'Finance' } },
     });

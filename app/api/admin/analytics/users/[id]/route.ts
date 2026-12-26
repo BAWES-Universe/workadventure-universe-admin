@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, isPrivileged, viewerUserId, unauthorizedResponse, forbiddenResponse } from '@/lib/access-scope';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { lockedRooms } from '@/lib/room-entry';
+import { unseenRooms } from '@/lib/room-entry';
 import { hiddenSystemOwnerId, notSystemUniverse } from '@/lib/system-user';
 
 export async function GET(
@@ -43,7 +43,7 @@ export async function GET(
     
     // Their own history leaves out a room since closed to them
     if (!privileged && viewer.kind === 'user') {
-      const locked = await lockedRooms(viewer.user, { roomAccesses: { some: { userId: id } } });
+      const locked = await unseenRooms(viewer.user, { roomAccesses: { some: { userId: id } } });
       if (locked.size > 0) where.roomId = { notIn: [...locked] };
     }
     

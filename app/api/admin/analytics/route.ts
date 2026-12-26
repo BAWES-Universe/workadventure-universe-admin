@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, isPrivileged, viewerUserId, unauthorizedResponse, forbiddenResponse } from '@/lib/access-scope';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { lockedRooms } from '@/lib/room-entry';
+import { unseenRooms } from '@/lib/room-entry';
 import { hiddenSystemOwnerId, notSystemUniverse } from '@/lib/system-user';
 
 export async function GET(request: NextRequest) {
@@ -27,7 +27,7 @@ export async function GET(request: NextRequest) {
       return forbiddenResponse();
     }
     
-    if (roomId && viewer.kind === 'user' && (await lockedRooms(viewer.user, { id: roomId })).size > 0) {
+    if (roomId && viewer.kind === 'user' && (await unseenRooms(viewer.user, { id: roomId })).size > 0) {
       return NextResponse.json({ error: 'Room not found' }, { status: 404 });
     }
     

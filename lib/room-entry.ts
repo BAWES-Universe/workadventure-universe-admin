@@ -89,33 +89,54 @@ export const NOT_PUBLIC_ROOMS = {
 } satisfies Prisma.RoomWhereInput;
 
 /**
- * Of the rooms `where` matches, the ids of those this person may not see at all, for lookups that name a room to
- * whoever holds an id: lockedRooms, and every other room that is not public in a world they are not a member of, in a
- * universe they do not own. A super admin sees all.
+ * Of the rooms `where` matches, the ids of those this person may not see at all, for lookups that name a room, or count
+ * its visits, to whoever holds an id: lockedRooms, and every other room that is not public unless they own the
+ * universe or are a member of the world with no ban from it. A super admin sees all.
  */
 export async function unseenRooms(
   viewer: { id: string; isSuperAdmin?: boolean } | null,
   where: Prisma.RoomWhereInput,
+  options?: { editorsPass?: boolean },
 ): Promise<Set<string>> {
   if (viewer?.isSuperAdmin) return new Set();
   const [unseen, closed] = await Promise.all([
-    lockedRooms(viewer, where),
+    lockedRooms(viewer, where, options),
     prisma.room.findMany({
       where: { AND: [where, NOT_PUBLIC_ROOMS] },
-      select: { id: true, world: { select: { id: true, universe: { select: { ownerId: true } } } } },
+      select: { id: true, world: { select: { id: true, universeId: true, universe: { select: { ownerId: true } } } } },
     }),
   ]);
-  const others = closed.filter((room) => !viewer || room.world.universe.ownerId !== viewer.id);
-  const memberships =
-    viewer && others.length > 0
-      ? await prisma.worldMember.findMany({
-          where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] } },
-          select: { worldId: true },
-        })
-      : [];
+  const others = closed.filter((room) => !unseen.has(room.id) && (!viewer || room.world.universe.ownerId !== viewer.id));
+  if (!viewer) {
+    for (const room of others) unseen.add(room.id);
+    return unseen;
+  }
+  if (others.length === 0) return unseen;
+  const [memberships, bans] = await Promise.all([
+    prisma.worldMember.findMany({
+      where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] } },
+      select: { worldId: true },
+    }),
+    prisma.ban.findMany({
+      where: { userId: viewer.id, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      select: { worldId: true, universeId: true },
+    }),
+  ]);
   const mine = new Set(memberships.map((membership) => membership.worldId));
-  for (const room of others) if (!mine.has(room.world.id)) unseen.add(room.id);
+  for (const room of others) {
+    const banned = bans.some((ban) => (ban.worldId ? ban.worldId === room.world.id : !ban.universeId || ban.universeId === room.world.universeId));
+    if (!mine.has(room.world.id) || banned) unseen.add(room.id);
+  }
   return unseen;
+}
+
+/** As unseenRooms, where only the account's id is known: whether it is a super admin is looked up when it matters. */
+export async function unseenRoomsOfAccount(
+  userId: string,
+  where: Prisma.RoomWhereInput,
+  options?: { editorsPass?: boolean },
+): Promise<Set<string>> {
+  return unlessSuperAdmin(userId, await unseenRooms({ id: userId }, where, options));
 }
 
 /**
@@ -178,10 +199,14 @@ export async function lockedRoomsOfAccount(
   where: Prisma.RoomWhereInput,
   options?: { editorsPass?: boolean },
 ): Promise<Set<string>> {
-  const locked = await lockedRooms({ id: userId }, where, options);
-  if (locked.size === 0) return locked;
+  return unlessSuperAdmin(userId, await lockedRooms({ id: userId }, where, options));
+}
+
+/** These rooms, or none of them for a super admin's account. */
+async function unlessSuperAdmin(userId: string, rooms: Set<string>): Promise<Set<string>> {
+  if (rooms.size === 0) return rooms;
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
-  return isSuperAdmin(user?.email ?? null) ? new Set() : locked;
+  return isSuperAdmin(user?.email ?? null) ? new Set() : rooms;
 }
 
 /**

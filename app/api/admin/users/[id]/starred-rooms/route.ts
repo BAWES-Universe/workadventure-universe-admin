@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, isPrivileged, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
-import { lockedRooms, roomsOpenByRole } from '@/lib/room-entry';
+import { roomsOpenByRole, unseenRooms } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
 
@@ -63,9 +63,9 @@ export async function GET(
     const openByRole = seesAll
       ? new Set<string>()
       : await roomsOpenByRole(sessionUser?.id, favorites.flatMap((f) => (f.room ? [f.room] : [])));
-    // Your own stars still leave out a room since closed to you
-    const locked = seesAll && !isPrivileged(viewer) && sessionUser && favorites.length > 0
-      ? await lockedRooms(sessionUser, { id: { in: favorites.flatMap((f) => (f.room ? [f.room.id] : [])) } })
+    // A room since closed to you is left out, your own stars included
+    const locked = !isPrivileged(viewer) && sessionUser && favorites.length > 0
+      ? await unseenRooms(sessionUser, { id: { in: favorites.flatMap((f) => (f.room ? [f.room.id] : [])) } })
       : new Set<string>();
     const visible = favorites.filter(
       (f) => f.room !== null && !locked.has(f.room.id) && (seesAll || canSeeRoom(f.room, sessionUser, memberWorldIds, openByRole))

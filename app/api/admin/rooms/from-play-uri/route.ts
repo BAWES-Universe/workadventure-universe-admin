@@ -75,7 +75,7 @@ export async function GET(request: NextRequest) {
 
     if (!world) {
       return NextResponse.json(
-        { error: 'World not found for provided playUri' },
+        { error: 'Room not found for provided playUri' },
         { status: 404 },
       );
     }
