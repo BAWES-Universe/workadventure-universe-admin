@@ -117,12 +117,20 @@ export async function runCleanups(now: Date = new Date(), batch = 50, only?: { c
       await prisma.accountCleanup.deleteMany({ where: { id: row.id } });
       done += 1;
     } catch (error) {
-      // Asking again cannot change it (the tries allow for a mistake at the chat server being put right): reported once, and
-      // the row goes, so their email and chat address are not kept for something that will never be done
+      // Asking again cannot change it by itself (the tries allow for a mistake at the chat server being put right)
       if (error instanceof ChatNotTheirs && row.attempts + 1 >= LOUD_AFTER) {
-        await prisma.accountCleanup.deleteMany({ where: { id: row.id } });
-        console.error('[Account] A chat account could not be shown to be theirs, so it was left as it is. Account:', row.code);
-        Sentry.captureException(new Error('A chat account was left as it is: it could not be shown to be the person’s'), { tags: { area: 'account', step: 'cleanup' }, extra: { account: row.code } });
+        const { action } = row.payload as unknown as ChatTask;
+        // A removal is not done, so it stays on the admin's list and is asked again daily: somebody who runs the chat server
+        // can tie the person's sign-in to the account. A lock or unlock of it has nothing left to do
+        if (action === 'keep' || action === 'erase') {
+          await prisma.accountCleanup.updateMany({ where: { id: row.id }, data: { lastError: error.message, nextTryAt: new Date(now.getTime() + LONGEST_WAIT) } });
+        } else {
+          await prisma.accountCleanup.deleteMany({ where: { id: row.id } });
+        }
+        if (row.attempts + 1 === LOUD_AFTER) {
+          console.error('[Account] A chat account could not be shown to be theirs, so it was left as it is. Account:', row.code);
+          Sentry.captureException(new Error('A chat account was left as it is: it could not be shown to be the person’s'), { tags: { area: 'account', step: 'cleanup' }, extra: { account: row.code } });
+        }
         failed += 1;
         continue;
       }

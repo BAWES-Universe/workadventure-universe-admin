@@ -19,10 +19,10 @@ export interface ChatTask extends ChatPerson {
   createdBefore?: number;
 }
 
-/** The account recorded for them is not one the chat server ties to them: asking again cannot change that. */
+/** A chat account that may be theirs is not one the chat server ties to their sign-in: asking again cannot change that. */
 export class ChatNotTheirs extends Error {
   constructor() {
-    super('The chat account recorded for them could not be checked as theirs, so nothing of it was touched');
+    super('A chat account could not be checked as theirs, so it was not read or changed');
   }
 }
 

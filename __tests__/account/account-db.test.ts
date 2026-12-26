@@ -794,17 +794,38 @@ run('a person’s data file and account deletion', () => {
     expect(await chatRows(s.leaver.id)).toEqual([]);
   });
 
-  it('stops asking about a chat account that is not theirs, and keeps nothing of them for it', async () => {
-    const s = await seed();
+  const refuseChat = () => {
     game();
     const calls = global.fetch as unknown as jest.Mock;
     calls.mockImplementation(async (url: URL | string) => (String(url).endsWith('/chat-account') ? new Response('{}', { status: 409 }) : new Response('{}', { status: 202 })));
+  };
+  const day = 24 * 60 * 60 * 1000;
+
+  it('stops asking to lock a chat account that is not theirs, and keeps nothing of them for it', async () => {
+    const s = await seed();
+    refuseChat();
     await requestDeletion(s.leaver.id, 'keep');
     let at = Date.now() + 1000;
-    for (let i = 0; i < 4; i++, at += 24 * 60 * 60 * 1000) {
+    for (let i = 0; i < 4; i++, at += day) {
       await runCleanups(new Date(at));
       expect(await chatRows(s.leaver.id)).toHaveLength(1);
     }
+    await runCleanups(new Date(at));
+    expect(await chatRows(s.leaver.id)).toEqual([]);
+  });
+
+  it('keeps a removal the game refused listed, and finishes it once the account can be shown to be theirs', async () => {
+    const s = await seed();
+    game();
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    await prisma.accountCleanup.deleteMany({ where: { code: accountCode(s.leaver.id) } });
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    refuseChat();
+    let at = Date.now() + 1000;
+    for (let i = 0; i < 6; i++, at += day) await runCleanups(new Date(at));
+    const [left] = await chatRows(s.leaver.id);
+    expect(left).toMatchObject({ doneAt: null, attempts: 6, lastError: 'A chat account could not be checked as theirs, so it was not read or changed' });
+    game('done');
     await runCleanups(new Date(at));
     expect(await chatRows(s.leaver.id)).toEqual([]);
   });
