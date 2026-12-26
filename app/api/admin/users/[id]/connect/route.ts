@@ -6,6 +6,7 @@ import {
   applyFriendAction,
   findAccount,
   relationshipBetween,
+  shownRelationship,
   type Account,
   type FriendAction,
 } from '@/lib/friends';
@@ -34,8 +35,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const pair = await pairFor(request, (await params).id);
     if (pair === 'unauthorized') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     if (!pair) return NextResponse.json({ available: false }, { headers: { 'Cache-Control': 'no-store' } });
-    const relationship = await relationshipBetween(pair.me, pair.target);
-    const blocked = relationship === 'blocked_by_me' || relationship === 'blocked_by_them';
+    const [standing, relationship] = await Promise.all([relationshipBetween(pair.me, pair.target), shownRelationship(pair.me, pair.target)]);
+    const blocked = standing === 'blocked_by_me' || standing === 'blocked_by_them';
     return NextResponse.json(
       { available: true, relationship, chatId: blocked ? null : pair.target.matrixChatId },
       { headers: { 'Cache-Control': 'no-store' } },
