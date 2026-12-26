@@ -138,6 +138,11 @@ const client: Row = {
       for (const file of data) if (!db.removals.some((row) => row.bucket === file.bucket && row.fileId === file.fileId)) db.removals.push({ ...file });
       return { count: data.length };
     },
+    updateMany: async ({ where, data }: Row) => {
+      const hit = db.removals.filter((row) => row.waitsForLists === where.waitsForLists && where.OR.some((one: Row) => one.bucket === row.bucket && one.fileId === row.fileId));
+      for (const row of hit) Object.assign(row, data);
+      return { count: hit.length };
+    },
   },
   $executeRaw: async () => 0,
   // The one raw question asked of this database: where a kept link still ends in one of these uploader ids (lib/brick-files)

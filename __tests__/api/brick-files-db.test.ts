@@ -557,6 +557,23 @@ run('a Brick’s files (real database)', () => {
     expect(rows.map((row) => row.uploadProven)).toEqual([true, false, false]);
   });
 
+  it('holds a file listed by itself while a list of what was shared nearby names it, until the person asks for it', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const forgotten = await file(brickId, people.sara.id);
+    await deleteFileRows({ id: forgotten.id });
+    expect(await listed()).toEqual([forgotten.fileId]);
+    // Somebody's list comes to name it before the bot server has asked
+    await keptNearby(people.omar.id, forgotten.fileId!);
+    expect(await listed()).toEqual([]);
+    await prisma.nearbySharedItem.deleteMany({ where: { userId: people.omar.id } });
+    expect(await listed()).toEqual([forgotten.fileId]);
+    await keptNearby(people.omar.id, forgotten.fileId!);
+    await press(await file(brickId, people.sara.id, { bucket: forgotten.bucket, fileId: forgotten.fileId }));
+    expect(await listed()).toEqual([forgotten.fileId]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    await prisma.nearbySharedItem.deleteMany({ where: { userId: people.omar.id } });
+  });
+
   it('leaves a nearby file in the uploader when a row is forgotten, proof or not', async () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     const proven = await file(brickId, people.sara.id, { chatKind: 'nearby', uploadProven: true });

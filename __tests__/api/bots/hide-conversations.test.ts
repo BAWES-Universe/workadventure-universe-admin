@@ -402,11 +402,23 @@ describe('Forget', () => {
     const response = await call(forget, 'POST', { body: { everyone: true } });
     expect(await response.json()).toEqual({ forgotten: 3, everyone: true });
     expect(db.botMemoryForget.create).toHaveBeenCalledWith({ data: { botId: 'bot-1', userUuid: null } });
-    expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { botId: 'bot-1' } });
     // The files it kept for them go too (game #1508); artifacts are not touched
     expect(db.botFile.deleteMany).toHaveBeenCalledWith({ where: { AND: [{ botId: 'bot-1' }, expect.anything()] } });
-    // A bot server that loads the Brick again meanwhile is handed nothing: the memory went with the mark
-    expect(db.botsMemory.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(db.botFile.deleteMany.mock.invocationCallOrder[0]);
+    // A bot server that loads the Brick again meanwhile is handed nothing: the memory is emptied with the mark
+    expect(db.botsMemory.updateMany).toHaveBeenCalledWith({ where: { botId: 'bot-1' }, data: expect.objectContaining({ userName: null }) });
+    expect(db.botsMemory.updateMany.mock.invocationCallOrder[0]).toBeLessThan(db.botFile.deleteMany.mock.invocationCallOrder[0]);
+    // The rows go once the files have
+    expect(db.botsMemory.deleteMany.mock.invocationCallOrder[0]).toBeGreaterThan(db.botFile.deleteMany.mock.invocationCallOrder[0]);
+  });
+
+  it('keeps the rows of everyone when the files could not be taken out, so Forget everyone can be pressed again', async () => {
+    botIs(true);
+    db.botMemoryForget.create.mockResolvedValue({});
+    db.botsMemory.deleteMany.mockResolvedValue({ count: 3 });
+    db.botFile.deleteMany.mockRejectedValueOnce(new Error('lock wait'));
+    expect((await call(forget, 'POST', { body: { everyone: true } })).status).toBe(500);
+    expect(db.botsMemory.deleteMany).not.toHaveBeenCalled();
+    expect(await (await call(forget, 'POST', { body: { everyone: true } })).json()).toEqual({ forgotten: 3, everyone: true });
   });
 
   it('forgets one person by the id the list gave, never by a player id from the caller', async () => {

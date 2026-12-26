@@ -54,12 +54,16 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     // In each case the mark is written first, together with the memory going: a bot server that reports the mark and loads the
     // Brick again is handed nothing, and a file added from then on is refused, or takes itself out again. The files follow
+    // What is left of a memory once forgotten, until its files are gone too
+    const emptied = { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null };
     if ('everyone' in parsed.data) {
-      const [, deleted] = await prisma.$transaction([
+      // The emptied rows keep "Forget everyone" there to press: they go last, so pressing it again finishes a step that failed
+      await prisma.$transaction([
         prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
-        prisma.botsMemory.deleteMany({ where: { botId: id } }),
+        prisma.botsMemory.updateMany({ where: { botId: id }, data: emptied }),
       ]);
       await deleteFileRows(forgetFilesWhere(id, 'everyone'));
+      const deleted = await prisma.botsMemory.deleteMany({ where: { botId: id, memories: { equals: Prisma.DbNull }, userName: null } });
       return json(request, { forgotten: deleted.count, everyone: true });
     }
 
@@ -68,7 +72,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // The emptied row is what the manager picked: it goes last, so pressing Forget again finishes a step that failed
     await prisma.$transaction([
       prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),
-      prisma.botsMemory.updateMany({ where: { id: person.id }, data: { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null } }),
+      prisma.botsMemory.updateMany({ where: { id: person.id }, data: emptied }),
     ]);
     await deleteFileRows(forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId }));
     // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the

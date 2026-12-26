@@ -3256,6 +3256,9 @@ model BotFileRemoval {
   bucket    String   @db.VarChar(255)
   fileId    String   @map("file_id") @db.VarChar(255)
   createdAt DateTime @default(now()) @map("created_at")
+  // Listed by itself (a Forget, days up, a refused add) rather than asked for: it also waits while a list of what was
+  // shared nearby names it
+  waitsForLists Boolean @default(false) @map("waits_for_lists")
 
   @@unique([bucket, fileId])
   @@index([createdAt])

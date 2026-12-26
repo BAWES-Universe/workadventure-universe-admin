@@ -274,13 +274,16 @@ export function linkedFileId(url: string | null): string | null {
 /** The id each file row's kept link ends in. */
 const ROW_LINK_IDS = Prisma.sql`SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') AS "id" FROM "bot_files" WHERE "url" IS NOT NULL`;
 
+/** The uploader ids that lists of what was shared in nearby chats name, whoever's list it is. */
+const LISTED_IDS = Prisma.sql`SELECT regexp_replace(split_part(split_part("link", '#', 1), '?', 1), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
+      UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL`;
+
 /** Which of these uploader ids a kept link ends in: a file row's, or something in a person's list of what was shared in a nearby chat. */
 async function linksNaming(tx: Prisma.TransactionClient, ids: string[]): Promise<Set<string>> {
   const named = await tx.$queryRaw<{ id: string }[]>`
     SELECT "id" FROM (
       ${ROW_LINK_IDS}
-      UNION ALL SELECT regexp_replace(split_part(split_part("link", '#', 1), '?', 1), '^.*/', '') FROM "nearby_shared_items" WHERE "link" IS NOT NULL
-      UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL
+      UNION ALL ${LISTED_IDS}
     ) AS "named" WHERE "id" IN (${Prisma.join(ids)})`;
   return new Set(named.map((row) => row.id));
 }
@@ -306,7 +309,8 @@ async function queueUnnamed(tx: Prisma.TransactionClient, files: StoredFile[]): 
   const ids = files.map((file) => file.fileId);
   const [rows, links] = await Promise.all([tx.botFile.findMany({ where: { fileId: { in: ids } }, select: { fileId: true } }), linksNaming(tx, ids)]);
   const inRows = new Set(rows.map((row) => row.fileId));
-  const data = files.filter((file) => !inRows.has(file.fileId) && !links.has(file.fileId));
+  // Marked: a list of what was shared nearby may come to name it before the bot server asks, and it waits for that too
+  const data = files.filter((file) => !inRows.has(file.fileId) && !links.has(file.fileId)).map((file) => ({ ...file, waitsForLists: true }));
   if (data.length > 0) await tx.botFileRemoval.createMany({ data, skipDuplicates: true });
 }
 
@@ -316,7 +320,13 @@ async function queueUnnamed(tx: Prisma.TransactionClient, files: StoredFile[]): 
  * row may later go in a way that lists nothing. Lists of what was shared nearby do not keep it.
  */
 async function queueSent(tx: Prisma.TransactionClient, files: StoredFile[]): Promise<void> {
-  if (files.length > 0) await tx.botFileRemoval.createMany({ data: files, skipDuplicates: true });
+  if (files.length === 0) return;
+  await tx.botFileRemoval.createMany({ data: files, skipDuplicates: true });
+  // One already listed by itself no longer waits for nearby lists once the person asks. In parts: one statement takes only so many values
+  for (let from = 0; from < files.length; from += STORED_PART) {
+    const named = files.slice(from, from + STORED_PART).map(({ bucket, fileId }) => ({ bucket, fileId }));
+    await tx.botFileRemoval.updateMany({ where: { waitsForLists: true, OR: named }, data: { waitsForLists: false } });
+  }
 }
 
 interface StoredRow {
@@ -382,6 +392,8 @@ export async function deleteFileRows(where: Prisma.BotFileWhereInput): Promise<n
 
 /** A stored copy made for a direct chat that was refused a row: listed to leave the uploader unless somebody else may open it. */
 export async function dropRefusedCopy(row: StoredRow): Promise<void> {
+  // A file of a nearby chat stays for the others who were there, as when its row is forgotten
+  if (row.chatKind !== 'dm') return;
   const file = storedOf(row);
   if (!file) return;
   await prisma.$transaction(async (tx) => {
@@ -410,13 +422,16 @@ export interface FileRemoval {
 
 /**
  * What the bot server still has to take out of the uploader, the oldest first. One whose stored file a file row still names,
- * by its id or at the end of its link, waits: however that last row goes, the file is handed out then.
+ * by its id or at the end of its link, waits: however that last row goes, the file is handed out then. One that was listed
+ * by itself (a Forget, days up, a refused add) also waits while a list of what was shared nearby names it.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
   return prisma.$queryRaw<FileRemoval[]>`
-    WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS})
+    WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS}),
+      "listed" AS (${LISTED_IDS})
     SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "bot_file_removals" r
-    WHERE NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id") ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
+    WHERE NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
+    AND NOT (r."waits_for_lists" AND EXISTS (SELECT 1 FROM "listed" l WHERE l."id" = r."file_id")) ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
     ORDER BY r."created_at" LIMIT ${take}`;
 }
 

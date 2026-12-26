@@ -428,6 +428,10 @@ describe('files in bot chats (game #1508)', () => {
       (takeForgets as jest.Mock).mockResolvedValueOnce({ everyone: true, userUuids: new Set() });
       await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: DM as never, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000002.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
       expect(db.removals).toHaveLength(1);
+      // Sent in a nearby chat: the others there had it, so a refused add leaves it where it is
+      (takeForgets as jest.Mock).mockResolvedValueOnce({ everyone: true, userUuids: new Set() });
+      await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: { kind: 'nearby', ref: 'room-1' } as never, uploadProven: true, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000003.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
+      expect(db.removals).toHaveLength(1);
     });
   });
 
