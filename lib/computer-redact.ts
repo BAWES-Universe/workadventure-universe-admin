@@ -57,7 +57,8 @@ const LINE_BREAKS = /\r\n?|[\u000b\u000c\u0085\u2028\u2029\t]/g;
  * "Basic x" where x is valid Base64 that DECODES to text holding a colon: a user-id and password pair (RFC 7617), however short ("Basic YTpi" is `a:b`). Decoded because the look of the characters cannot tell a short pair from
  * a word; an ordinary word after "Basic" is nearly never padded Base64 of readable text with a colon, so "Basic information" and "Basic data" stay visible (CodeRabbit on #1025, d522f4b3 pass, N16).
  */
-const BASIC_RUN = /\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
+// Also a registry login kept as "auth": "..." or _auth=...
+const BASIC_RUN = /(?:\bbasic\s+|(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*["']?)([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
 function basicCredential(text: string): boolean {
   for (const found of text.matchAll(BASIC_RUN)) {
     const run = found[1].replace(/-/g, '+').replace(/_/g, '/');
@@ -107,7 +108,7 @@ export function cleanStepLabel(label: string | null | undefined): string | null 
 }
 
 /** A secret's name, one definition for every rule here (lib/computer-look-script says the same). Every repeat has a limit, so a very long line stays quick. */
-const NAMES_SOURCE = String.raw`(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token)\d{0,4}(?![a-z0-9])[A-Za-z0-9_-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))`;
+const NAMES_SOURCE = String.raw`(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token|_auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[A-Za-z0-9_-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))`;
 
 /** A password or key written as a setting in a file (`password: x`, `API_KEY = "x"`, `"token": "x"`, `PIN: 4821`), which the shapes above do not catch outside a command. */
 const NAMED_SECRET = new RegExp(NAMES_SOURCE + String.raw`["']?\s*(?::|=>|=)\s*["']?[^\s"']`, 'i');
@@ -244,7 +245,8 @@ const SECRET_WORD = new RegExp(NAMES_SOURCE, 'i');
 const CAMEL = /(?<=[a-z])(?=[A-Z])/g;
 const ONE_WORD_LINE = /[^\s<]+[ \t\r]*(?=\n|$)/y;
 /** Parts of a web page: one of these named for a password box holds the page's words, not the password. */
-const PAGE_TAGS = ['a', 'article', 'aside', 'body', 'button', 'div', 'fieldset', 'footer', 'form', 'header', 'html', 'label', 'li', 'main', 'nav', 'ol', 'p', 'section', 'span', 'table', 'tbody', 'td', 'tr', 'ul'];
+const PAGE_TAGS = ['a', 'article', 'aside', 'body', 'br', 'button', 'dialog', 'div', 'fieldset', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'html', 'img', 'input', 'label', 'li', 'link', 'main', 'meta',
+  'nav', 'ol', 'p', 'section', 'select', 'span', 'svg', 'table', 'tbody', 'td', 'textarea', 'tr', 'ul'];
 
 interface Tag {
   kind: 'open' | 'close' | 'self';
@@ -370,11 +372,12 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
     const holds = pairs.some((pair) => pair.key === 'value' && pair.value);
     const boxed = holds && pairs.some((pair) => pair.key === 'type' && pair.value.toLowerCase() === 'password');
     if (boxed || pairs.some((pair) => pair.value && namesSecret(pair.written))) spans.push([start, end]);
-    // A tag that says it is one: key="password", with the value beside it or inside it. An id says less: it counts with a value, or around one word
+    // A tag that says it is one: key="password", with the value beside it or inside it. So does an id, except on a part of a page, where it counts with a value or around one word
     const called = pairs.some((pair) => (pair.key === 'name' || pair.key === 'key') && namesSecret(pair.value));
     const known = pairs.some((pair) => pair.key === 'id' && namesSecret(pair.value));
-    if (called || (known && holds)) spans.push([start, end]);
-    if (last !== null && ((called && !PAGE_TAGS.includes(local)) || ((called || known) && oneWord))) spans.push([start, last]);
+    const says = (called || known) && !PAGE_TAGS.includes(local);
+    if (called || says || (known && holds)) spans.push([start, end]);
+    if (last !== null && (says || ((called || known) && oneWord))) spans.push([start, last]);
     // A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
     if ((local === 'key' || local === 'name') && leaf && last !== null && namesSecret(inner)) {
       spans.push([start, last]);

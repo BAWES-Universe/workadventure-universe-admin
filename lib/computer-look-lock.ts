@@ -10,7 +10,8 @@ import { prisma } from '@/lib/db';
  * A server holds all its marks on ONE connection of its own. This process keeps the list of marks it wants, and one step at a time makes the connection agree with that list:
  * takes what is missing, lets go of what is no longer wanted. A connection that does not answer is thrown away and the wanted marks are taken on a new one at once; only then is
  * the old session ended, so no mark is left behind and none that is still wanted stays lost. The marks are shared and nobody ever asks for one alone, so taking one never
- * waits for another holder; the app's own pool is not touched and no transaction is held open.
+ * waits for another holder; the app's own pool is not touched and no transaction is held open. The one exception: a fence whose mark cannot be taken on that connection is held
+ * by a transaction of the pool for as long as it runs, so other servers still admit no look.
  */
 const lookKey = (botId: string): string => `computer-look:${botId}`;
 const fenceKey = (botId: string): string => `computer-look-fence:${botId}`;
@@ -28,6 +29,8 @@ const UNKNOWN_MS = 5_000;
 const CONNECT_MS = 3_000;
 const ANSWER_MS = 2_000;
 const MARK_MS = 7_000;
+/** The longest a fence's mark is held by the pool, when the marking connection could not take it. */
+const POOL_HOLD_MS = 5 * 60_000;
 const AGAIN_MS = 500;
 
 interface Held {
@@ -181,15 +184,17 @@ async function marked(key: string): Promise<boolean> {
   return row.held;
 }
 
-/** Runs `run` marked as a look. `'fenced'` when a fence is running: nothing was run. `run` asks `inTime` right before it sends. Throws when the look cannot be marked. */
+/** Runs `run` marked as a look. `'fenced'` when a fence is running: nothing was run. `run` asks `inTime` right before it sends (false once the mark was lost, too). Throws when the look cannot be marked. */
 export async function underLookLock<T>(botId: string, run: (inTime: () => boolean) => Promise<T>): Promise<T | 'fenced'> {
   const look = mark(lookKey(botId));
   try {
     await look.taken;
+    // The connection that holds the mark: once it is lost another server may have rested or fenced the machine without seeing this look, so nothing more is sent
+    const on = connection;
     const from = Date.now();
     // Asked after the look is marked, so a fence that starts later waits for this look
     if (await within(marked(fenceKey(botId)), ANSWER_MS)) return 'fenced';
-    return await run(() => Date.now() - from < SEND_WITHIN_MS);
+    return await run(() => on !== null && connection === on && Date.now() - from < SEND_WITHIN_MS);
   } finally {
     look.release();
   }
@@ -221,12 +226,34 @@ export async function untilLookedElsewhere(botId: string, maxMs: number = LOOK_W
   if (failed) console.error('[Computer] Could not wait for a look at a computer:', said(failed));
 }
 
+/** The same mark, held by a transaction of the app's pool while `run` runs. The fence runs whatever becomes of the transaction, and once. */
+async function heldByThePool<T>(key: string, run: () => Promise<T>): Promise<T> {
+  let running: Promise<T> | null = null;
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`;
+        running = run();
+        return running;
+      },
+      { maxWait: ANSWER_MS, timeout: POOL_HOLD_MS },
+    );
+  } catch (error) {
+    if (running) return running;
+    console.error('[Computer] Could not hold looks off a computer:', said(error));
+    return run();
+  }
+}
+
 /** Runs a fence while no look may start on any server. A fence is never stopped by this: when it cannot be marked in time, it runs without, and is marked as soon as it can be. */
 export async function withLooksHeldOff<T>(botId: string, run: () => Promise<T>): Promise<T> {
   const fence = mark(fenceKey(botId));
   try {
-    await fence.taken.catch((error) => console.error('[Computer] Could not hold looks off a computer:', said(error)));
-    return await run();
+    const held = await fence.taken.then(() => true, (error) => {
+      console.error('[Computer] Could not hold looks off a computer:', said(error));
+      return false;
+    });
+    return await (held ? run() : heldByThePool(fenceKey(botId), run));
   } finally {
     fence.release();
   }

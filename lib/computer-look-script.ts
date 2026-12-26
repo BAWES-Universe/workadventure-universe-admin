@@ -34,7 +34,7 @@ KEY_FILE = re.compile(r'(?i)(\.(pem|key|p12|pfx|ppk|jks|keystore|kdbx|env)$|^id_
 KEY_BEGIN = re.compile(r'-----BEGIN[A-Z0-9 ]{0,100}PRIVATE KEY[A-Z0-9 ]{0,100}-----')
 KEY_END = re.compile(r'-----END[A-Z0-9 ]{0,100}PRIVATE KEY[A-Z0-9 ]{0,100}-----')
 # A secret's name, one definition for every rule below (lib/computer-redact says the same). Every repeat has a limit, so one very long line cannot stall a look
-NAMES = r'(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token)\d{0,4}(?![a-z0-9])[\w-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))'
+NAMES = r'(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token|_auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[\w-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))'
 SECRETS = [re.compile(shape) for shape in (
     r'(?i)' + NAMES + r'["\']?\s*(:|=>|=)\s*["\']?[^\s"\']',
     r'\bcjt_[A-Za-z0-9_-]+',
@@ -58,8 +58,17 @@ SECRETS = [re.compile(shape) for shape in (
     r'(?i)(?<=[a-z0-9+.-])://[^\s/@:]+(:[^\s/@]*)?@',
 )]
 
+# Every name for a secret holds one of these, and every other rule below needs one of the second list: a line with none is not tried against them, which is most lines of a large file
+NAME_HINTS = ('pass', 'secret', 'credential', 'key', 'token', 'auth', 'pwd', 'pin', 'pw', 'docker')
+TRIGGERS = NAME_HINTS + ('cjt_', 'k-', 'k_', 'whsec_', 'gh', 'glpat', 'aiza', 'npm_', 'xox', 'akia', 'eyj', 'cookie', 'bearer', 'basic', '-u', '://')
+
+def holds_any(text, words):
+    low = text.casefold()
+    return any(word in low for word in words)
+
 # "Basic x" where x is Base64 of "name:password", however short (lib/computer-redact says the same): judged on the whole line, before a page can cut the word off it
-BASIC_RUN = re.compile(r'(?i)\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])')
+# Also a registry login kept as "auth": "..." or _auth=...
+BASIC_RUN = re.compile(r'(?i)(?:\bbasic\s+|(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*["\']?)([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])')
 
 def basic_credential(text):
     for found in BASIC_RUN.finditer(text):
@@ -189,9 +198,11 @@ QUOTED = re.compile(r'=\s*(?:"[^"\n]*"|\'[^\'\n]*\')')
 SECRET_WORD = re.compile(r'(?i)' + NAMES)
 CAMEL = re.compile(r'(?<=[a-z])(?=[A-Z])')
 ONE_WORD_LINE = re.compile(r'[^\s<]+[ \t\r]*(?=\n|\Z)')
-SECRET_TAG = re.compile(r'(?i)<[^<>]{0,200}?' + NAMES)
+# Past the part read whole: a secret's name in a tag, or written right after one
+SECRET_TAG = re.compile(r'(?i)<(?!/)(?:[^<>]{0,200}?|(?:[\w.-]{0,60}:)?(?:key|name)\b[^<>]{0,200}>[^<]{0,200}?)' + NAMES)
 # Parts of a web page: one of these named for a password box holds the page's words, not the password
-PAGE_TAGS = ('a', 'article', 'aside', 'body', 'button', 'div', 'fieldset', 'footer', 'form', 'header', 'html', 'label', 'li', 'main', 'nav', 'ol', 'p', 'section', 'span', 'table', 'tbody', 'td', 'tr', 'ul')
+PAGE_TAGS = ('a', 'article', 'aside', 'body', 'br', 'button', 'dialog', 'div', 'fieldset', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'html', 'img', 'input', 'label', 'li', 'link', 'main', 'meta',
+             'nav', 'ol', 'p', 'section', 'select', 'span', 'svg', 'table', 'tbody', 'td', 'textarea', 'tr', 'ul')
 
 def names_secret(word):
     # Also when the word is joined on in camel case, as passwordHash
@@ -201,7 +212,7 @@ def unescaped(one):
     pad = ' ' * (len(one.group(0)) - 1)
     return pad + ('<' if one.group(1) else '>' if one.group(2) else '"')
 
-def markup_spans(text):
+def markup_spans(text, unclosed=None):
     # The stretches of a text that hold a secret written as markup. It is read as it is, with escaped markup read as markup, and with signs inside quoted values set aside (every place stays where it was)
     readings = [text]
     if ENTITY.search(text):
@@ -213,7 +224,7 @@ def markup_spans(text):
     ends = [found.start() for found in re.finditer('\n', text)]
     spans = []
     for reading in readings:
-        spans += tag_spans(COMMENT.sub(lambda one: ' ' * len(one.group(0)), reading), ends)
+        spans += tag_spans(COMMENT.sub(lambda one: ' ' * len(one.group(0)), reading), ends, unclosed)
         # What was commented out is read too, on its own
         for comment in COMMENT.finditer(reading):
             at = comment.start() + 4
@@ -221,7 +232,8 @@ def markup_spans(text):
             spans += [(at + start, at + end) for start, end in tag_spans(inner, [found.start() for found in re.finditer('\n', inner)])]
     return spans
 
-def tag_spans(flat, ends):
+def tag_spans(flat, ends, unclosed=None):
+    # Given a set as unclosed, the elements that hold a secret and never close in this text are noted in it, as (where, name)
     tags = []
     for found in MARKUP.finditer(flat):
         kind = 'close' if found.group(1) else 'self' if found.group(3).rstrip().endswith('/') else 'open'
@@ -276,13 +288,19 @@ def tag_spans(flat, ends):
         boxed = holds and any(key == 'type' and value.lower() == 'password' for key, _, value in pairs)
         if boxed or any(value and names_secret(written) for _, written, value in pairs):
             spans.append((start, end))
-        # A tag that says it is one: key="password", with the value beside it or inside it. An id says less: it counts with a value, or around one word
+        # A tag that says it is one: key="password", with the value beside it or inside it. So does an id, except on a part of a page, where it counts with a value or around one word
         called = any(key in ('name', 'key') and names_secret(value) for key, _, value in pairs)
         known = any(key == 'id' and names_secret(value) for key, _, value in pairs)
-        if called or (known and holds):
+        says = (called or known) and local not in PAGE_TAGS
+        if called or says or (known and holds):
             spans.append((start, end))
-        if last and ((called and local not in PAGE_TAGS) or ((called or known) and one_word)):
+        if last and (says or ((called or known) and one_word)):
             spans.append((start, last))
+        if unclosed is not None and kind == 'open' and last is None and local not in PAGE_TAGS and (called or known or names_secret(name)):
+            line = bisect.bisect_left(ends, start)
+            before = flat[ends[line - 1] + 1 if line else 0:start].rstrip()
+            if not before or before.endswith('>'):
+                unclosed.add((start, name))
         # A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
         if local in ('key', 'name') and leaf and names_secret(inner):
             spans.append((start, last))
@@ -307,12 +325,15 @@ def markup_lines(data):
     # (the numbers of the lines that hold a secret written as markup, and for a file too large to read whole, the line from which each is judged alone)
     text = data[:MARKUP_BYTES].decode('utf-8', 'replace')
     ends = [found.start() for found in re.finditer('\n', text)]
-    lines, done = set(), 0
-    for start, end in sorted(markup_spans(text)):
+    cut = len(data) > MARKUP_BYTES
+    lines, done, unclosed = set(), 0, set() if cut else None
+    # Every rule here needs a secret's name somewhere, so a text without one is not read as markup at all
+    for start, end in sorted(markup_spans(text, unclosed)) if holds_any(text, NAME_HINTS) else ():
         first, last = bisect.bisect_left(ends, start), bisect.bisect_left(ends, max(start, end - 1))
         lines.update(range(max(first, done), last + 1))
         done = max(done, last + 1)
-    return lines, max(0, len(ends) - 200) if len(data) > MARKUP_BYTES else None
+    crossing = sorted((bisect.bisect_left(ends, start), name) for start, name in unclosed or ())
+    return lines, max(0, len(ends) - 200) if cut else None, crossing
 
 def judged(handle):
     """Each line of a file as it may be shown, with what a search may match in it: (shown, findable). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""
@@ -320,7 +341,9 @@ def judged(handle):
     held = None
     withheld = False
     handle.seek(0)
-    markup, alone = markup_lines(handle.read(MARKUP_BYTES + 1))
+    markup, alone, crossing = markup_lines(handle.read(MARKUP_BYTES + 1))
+    # Elements that hold a secret and go on past the part read whole: hidden from their first line until their closing tag is met, or to the end of the file
+    still_open, next_open = set(), 0
     handle.seek(0)
     number = -1
     while True:
@@ -349,6 +372,9 @@ def judged(handle):
             for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
                 in_key = found.re is KEY_BEGIN
         number += 1
+        while next_open < len(crossing) and crossing[next_open][0] <= number:
+            still_open.add(crossing[next_open][1])
+            next_open += 1
         if long:
             withheld = withheld or named or held is not None
             yield TOO_LONG + '\n', ''
@@ -357,16 +383,23 @@ def judged(handle):
         end = '\n' if line.endswith('\n') else ''
         raw = line[:len(line) - len(end)]
         # Past the part of a very large file that was read whole: a tag that names a secret ends what is shown
-        if alone is not None and number >= alone and '<' in raw and number not in markup and SECRET_TAG.search(raw):
-            withheld = True
+        worth = holds_any(raw, TRIGGERS)
+        if worth and alone is not None and number >= alone and not still_open and number not in markup and ('<' in raw or '&' in raw):
+            read = ENTITY.sub(unescaped, raw) if '&' in raw else raw
+            if SECRET_TAG.search(read) or (CAMEL.search(read) and SECRET_TAG.search(CAMEL.sub('_', read))):
+                withheld = True
         if withheld:
             yield HIDDEN + end, ''
             continue
         begins = KEY_BEGIN.search(raw)
+        crossed = bool(still_open)
+        if crossed:
+            read = ENTITY.sub(unescaped, raw)
+            still_open = {name for name in still_open if not re.search('</' + re.escape(name) + r'(?![\w.:-])', read)}
         carried = False
         if held:
             carried, held = carried_on(held, raw)
-        if not (held and (held['quote'] or held['depth'])):
+        if worth and not (held and (held['quote'] or held['depth'])):
             runs_on, found = opened(raw)
             if found:
                 carried = carried or runs_on
@@ -376,9 +409,9 @@ def judged(handle):
         if begins or in_key:
             in_key = not KEY_END.search(raw, begins.end() if begins else 0)
             yield HIDDEN + end, ''
-        elif carried or number in markup:
+        elif carried or crossed or number in markup:
             yield HIDDEN + end, ''
-        elif basic_credential(raw) or any(shape.search(raw) for shape in SECRETS):
+        elif worth and (basic_credential(raw) or any(shape.search(raw) for shape in SECRETS)):
             yield HIDDEN + end, name_on(raw)
         else:
             yield raw + end, raw

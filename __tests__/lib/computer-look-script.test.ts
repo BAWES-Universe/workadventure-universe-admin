@@ -376,6 +376,47 @@ describe('hidden lines, long lines and swapped files', () => {
     expect(Date.now() - began).toBeLessThan(10_000);
   });
 
+  // 'hunter:22' and 'u:p' as a registry keeps them
+  it.each(['{"auths":{"registry.example":{"auth":"aHVudGVyOjIy"}}}', '//registry.example/:_auth=aHVudGVyOjIy'])('hides an encoded registry login: %s', (line) => {
+    writeFileSync(join(home, 'Outputs/login.json'), `${line}\nplain words\n`);
+    for (const shown of [run({ verb: 'read', path: 'Outputs/login.json' }).text, redactFileText(`${line}\nplain words\n`)]) {
+      expect(shown).not.toContain('aHVudGVyOjIy');
+      expect(shown).toContain('plain words');
+    }
+    rmSync(join(home, 'Outputs/login.json'), { force: true });
+  });
+
+  // The part read whole ends at four million bytes: each of these begins before that and goes on past it
+  const filler = (bytes: number) => 'a line of the log\n'.repeat(Math.ceil(bytes / 18));
+  it.each([
+    ['an element', '<password>\n', '</password>\n'],
+    ['an element inside another', '<user><password>\n', '</password></user>\n'],
+    ['a group under an id', '<entry id="db.password">\n', '</entry>\n'],
+    ['an escaped element', '&lt;password&gt;\n', '&lt;/password&gt;\n'],
+  ])('keeps %s hidden where it goes on past the part read whole', (_, opening, closing) => {
+    const content = `${filler(3_990_000)}${opening}${filler(20_000)}hunter22\n${closing}the end\n`;
+    writeFileSync(join(home, 'Outputs/large.txt'), content);
+    const shown = run({ verb: 'read', path: 'Outputs/large.txt', offset: content.indexOf(opening) - 200 }).text;
+    expect(shown).not.toContain('hunter22');
+    expect(shown).toContain('the end');
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
+  });
+
+  it.each([
+    ['a key and its value', '<key>password</key>\n<string>hunter22</string>\n'],
+    ['a name in words', '<name>db password</name>\n<value>hunter22</value>\n'],
+    ['a key attribute', '<add key="db.password"\n value="hunter22"/>\n'],
+    ['a name joined on in camel case', '<passwordHash>\nhunter22\n</passwordHash>\n'],
+    ['numbered entities', '&#60;password&#62;\nhunter22\n'],
+  ])('hides %s past the part read whole', (_, secret) => {
+    const content = `${filler(4_010_000)}${secret}`;
+    writeFileSync(join(home, 'Outputs/large.txt'), content);
+    const shown = run({ verb: 'read', path: 'Outputs/large.txt', offset: content.indexOf(secret) - 100 }).text;
+    expect(shown).toContain('a line of the log');
+    expect(shown).not.toContain('hunter22');
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
+  });
+
   it('judges each line alone past the part of a very large file that is read whole', () => {
     writeFileSync(join(home, 'Outputs/large.txt'), `${'<module>x</module>\n'.repeat(260_000)}<password>\nhunter22\n</password>\n`);
     const end = 260_000 * '<module>x</module>\n'.length - 40;
@@ -452,6 +493,13 @@ describe('secrets written as markup', () => {
     ['a property that is not indented', '<property name="db.password">\nhunter22\n</property>\n<name>chef</name>\n'],
     ['a key and then its value', '<key>password</key>\n<string>hunter22</string>\n<key>x</key><string>y</string>\n<name>chef</name>\n'],
     ['a name and then its value over several lines', '<name>api_key</name>\n\n<value>\nhunter22\n</value>\n<name>chef</name>\n'],
+    ['a value nested under an id', '<entry id="db.password"><value>hunter22</value></entry>\n<name>chef</name>\n'],
+    ['a value nested under an id over lines', '<entry id="db.password">\n  <value>hunter22</value>\n</entry>\n<name>chef</name>\n'],
+    ['a constructor argument under an id', '<bean id="password" class="java.lang.String">\n<constructor-arg value="hunter22"/>\n</bean>\n<name>chef</name>\n'],
+    ['words under an id', '<string id="password">correct horse hunter22</string>\n<name>chef</name>\n'],
+    ['a text attribute beside an id', '<item id="password" text="hunter22"/>\n<name>chef</name>\n'],
+    ['a registry login', 'DOCKER_AUTH_CONFIG={"auths":{"registry.example":{"auth":"hunter22"}}}\n<name>chef</name>\n'],
+    ['a registry login over lines', 'export DOCKER_AUTH_CONFIG=\'{\n  "auths": "hunter22"\n}\'\n<name>chef</name>\n'],
     ['markup inside a line of text', 'login: <password>hunter22</password> saved\n<name>chef</name>\n'],
   ])('hides %s, in the file, a later page and a search', (_, content) => {
     for (const shown of [read(content), read(content, 12), redactFileText(content)]) expect(shown).not.toMatch(/hunter/);
@@ -473,6 +521,8 @@ describe('secrets written as markup', () => {
     ['a form named for a password', '<form name="reset-password">\n  <p>words</p>\n</form>\n'],
     ['a heading named for a key', '<main>\n<h2 id="api-key">\n  Your API key\n</h2>\n</main>\n'],
     ['a dialog named for a password', '<dialog id="password-modal">\n  <p>words here</p>\n</dialog>\n'],
+    ['a code setting about signing in', 'const authConfig = {\n  provider: "github",\n};\nconst next = 1;\n'],
+    ['a form field named by its id', '<main>\n<input id="password" type="password">\n</main>\n'],
     ['plain markup', '<settings>\n  <host>db</host>\n  <max_tokens>500</max_tokens>\n</settings>\n'],
   ])('keeps %s readable', (_, content) => {
     for (const shown of [read(content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));

@@ -279,6 +279,32 @@ run('a Brick looks at its own computer, in a real database', () => {
     }
   }, 60_000);
 
+  it('a look whose mark was lost sends nothing more', async () => {
+    await underLookLock('lost-send', async (inTime) => {
+      expect(inTime()).toBe(true);
+      await prisma.$queryRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+      for (let i = 0; i < 100 && inTime(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(inTime()).toBe(false);
+    });
+  });
+
+  it('a fence whose mark cannot be taken on its own connection is still seen by other servers', async () => {
+    const direct = process.env.DATABASE_URL!;
+    const nowhere = new URL(direct);
+    nowhere.port = '1';
+    await resetLookMarksForTests();
+    process.env.DATABASE_URL = nowhere.toString();
+    const marks = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n;
+    try {
+      let during = 0;
+      expect(await withLooksHeldOff('unmarked-brick', async () => { during = await marks(); return 'fenced anyway'; })).toBe('fenced anyway');
+      expect(during).toBe(1);
+      expect(await marks()).toBe(0);
+    } finally {
+      process.env.DATABASE_URL = direct;
+    }
+  }, 20_000);
+
   it('nothing is read while a person has the computer', async () => {
     const khalid = await person('held-by-them');
     await working(khalid);
