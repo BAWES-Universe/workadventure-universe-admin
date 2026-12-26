@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261226170000_bot_file_removal_same_copy",
-    "count": 255,
+    "lastMigration": "20261226180000_bot_file_removal_queue_index_name",
+    "count": 256,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -431,7 +431,8 @@
       "20261224120000_bot_files_file_id_index",
       "20261226110000_bot_file_removal_queue",
       "20261226140000_bot_file_removal_held_for",
-      "20261226170000_bot_file_removal_same_copy"
+      "20261226170000_bot_file_removal_same_copy",
+      "20261226180000_bot_file_removal_queue_index_name"
     ]
   }
 }
