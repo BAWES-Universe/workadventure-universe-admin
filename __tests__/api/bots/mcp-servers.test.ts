@@ -617,6 +617,24 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(prisma.botMcpServer.update).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['a new key', { authConfig: 'new-key' }, 'http://example.com'],
+      ['a new address with the key', { serverUrl: 'http://example.org/mcp', authConfig: 'new-key' }, 'https://example.com'],
+    ])('does not send %s over an address that is not https', async (_what, body, serverUrl) => {
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl, authType: 'bearer', authConfig: 'encrypted:old', enabled: true,
+      });
+      const request = new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const response = await PATCH(request, { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) });
+      expect(response.status).toBe(400);
+      expect((await response.json()).code).toBe('needs-https');
+      expect(prisma.botMcpServer.update).not.toHaveBeenCalled();
+    });
+
     it('should re-encrypt authConfig when it changes', async () => {
       (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
         id: MOCK_SERVER_ID,

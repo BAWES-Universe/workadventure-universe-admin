@@ -56,7 +56,7 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
       });
       const data = await response.json().catch(() => null);
       if (!response.ok || !data) {
-        setError(data?.error ?? words.saveFailed);
+        setError(data?.code === 'needs-https' ? words.needsHttps : (data?.error ?? words.saveFailed));
         return;
       }
       if (data.saved) setSaved(true);

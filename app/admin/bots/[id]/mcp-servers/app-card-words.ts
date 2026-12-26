@@ -71,6 +71,7 @@ export const en = {
   uncheckedTitle: 'Saved, not checked',
   uncheckedSilent: (app: string) => `${app} didn’t answer, so we can’t tell if the key is right.`,
   saveFailed: 'Couldn’t save it. Try again.',
+  needsHttps: 'This app’s address doesn’t start with https://, so a key can’t be sent to it.',
 };
 
 export type AppCardWords = typeof en;
@@ -143,4 +144,5 @@ export const ar: AppCardWords = {
   uncheckedTitle: 'حُفظ دون فحص',
   uncheckedSilent: (app) => `لم يستجب ${app}، لذلك لا يمكننا معرفة إن كان المفتاح صحيحًا.`,
   saveFailed: 'تعذّر الحفظ. حاول مرة أخرى.',
+  needsHttps: 'عنوان هذا التطبيق لا يبدأ بـ https://، لذا لا يمكن إرسال مفتاح إليه.',
 };

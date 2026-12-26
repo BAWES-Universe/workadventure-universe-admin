@@ -293,6 +293,18 @@ describe('the bot server’s report', () => {
   });
 });
 
+describe('a success that says how long ago', () => {
+  it('is kept with the allowance, so a failure seen 0.6 seconds later is not taken for one from before it', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    const keyAt = new Date(T2.getTime() - 1000);
+    await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T2, keyAt });
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].data).toEqual({ reconnectedAt: keyAt });
+    const later = new Date(T2.getTime() + 600);
+    expect(new Date(later.getTime() - 1000) > keyAt).toBe(true);
+  });
+});
+
 describe('the card on Orbit home', () => {
   it('goes to whoever connected it, once, with the connection to reconnect', async () => {
     db.botMcpServer.findMany.mockResolvedValue([tavily]);

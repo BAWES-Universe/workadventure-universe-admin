@@ -49,13 +49,14 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     const { ageMs } = parsed.data;
     const at = ageMs !== undefined ? new Date(Date.now() - ageMs) : parsed.data.at ? new Date(parsed.data.at) : undefined;
-    // The report took a moment to arrive, which the age does not count. Against a key saved meanwhile (and only that) a failure is
-    // taken to be that much older, so one met with the old key never lands on the new one, and the order of calls stays as it was
+    // The report took a moment to arrive, which the age does not count. Against a key saved meanwhile a failure is taken to be that
+    // much older, so one met with the old key never lands on the new one. A success is kept with the same allowance, so the order of
+    // calls stays as it was
     const keyAt = ageMs !== undefined && at ? new Date(at.getTime() - TRAVEL_MS) : undefined;
     const outcome =
       parsed.data.state === 'ok' && parsed.data.used
-        ? await noteToolWorked(id, serverId, at)
-        : await reportToolSignIn(id, serverId, { state: parsed.data.state, at, ...(parsed.data.state !== 'ok' && keyAt ? { keyAt } : {}), status: parsed.data.status ?? null, onCall: parsed.data.onCall });
+        ? await noteToolWorked(id, serverId, at, keyAt)
+        : await reportToolSignIn(id, serverId, { state: parsed.data.state, at, ...(keyAt ? { keyAt } : {}), status: parsed.data.status ?? null, onCall: parsed.data.onCall });
     if (!outcome) return json(request, { error: 'App not found' }, 404);
     return json(request, outcome);
   } catch (error) {

@@ -243,6 +243,15 @@ export async function PATCH(
       );
     }
 
+    // A key is not sent over a connection that others on the way can read: neither a new one, nor to a new address
+    const address = validatedData.serverUrl ?? existing.serverUrl;
+    if ((effectiveType === 'api-key' || effectiveType === 'bearer') && (moved || validatedData.authConfig) && !(URL.canParse(address) && new URL(address).protocol === 'https:')) {
+      return NextResponse.json(
+        { error: 'This app’s address doesn’t start with https://, so a key can’t be sent to it.', code: 'needs-https' },
+        { status: 400, headers: corsHeaders(request) }
+      );
+    }
+
     // An extra header can hold a key too: it goes to a new address only when the save names it
     const oldHeaders = Object.keys((existing.headers as Record<string, string> | null) ?? {}).length;
     if (moved && validatedData.headers === undefined && oldHeaders > 0) {

@@ -81,7 +81,7 @@ describe('a real call', () => {
   it('that worked is kept, not reported as a reconnect', async () => {
     worked.mockResolvedValue({ changed: false });
     expect((await call({ state: 'ok', used: true }, 'bot-server-token')).status).toBe(200);
-    expect(worked).toHaveBeenCalledWith('bot-1', 'srv-1', undefined);
+    expect(worked).toHaveBeenCalledWith('bot-1', 'srv-1', undefined, undefined);
     expect(report).not.toHaveBeenCalled();
   });
 });
@@ -104,6 +104,17 @@ describe('when it was seen', () => {
     // Only the comparison with a newly saved key is moved; the order of calls is what was seen
     expect(sent.at.getTime()).toBeGreaterThanOrEqual(before);
     expect(sent.keyAt.getTime()).toBe(sent.at.getTime() - 1000);
+  });
+
+  it('gives a success the same allowance, so a failure seen just after it still counts', async () => {
+    report.mockResolvedValue({ changed: true });
+    worked.mockResolvedValue({ changed: true });
+    await call({ state: 'ok', ageMs: 0 }, 'bot-server-token');
+    const sent = report.mock.calls[report.mock.calls.length - 1][2] as { at: Date; keyAt: Date };
+    expect(sent.keyAt.getTime()).toBe(sent.at.getTime() - 1000);
+    await call({ state: 'ok', used: true, ageMs: 0 }, 'bot-server-token');
+    const [, , at, keyAt] = worked.mock.calls[worked.mock.calls.length - 1] as [string, string, Date, Date];
+    expect(keyAt.getTime()).toBe(at.getTime() - 1000);
   });
 });
 
