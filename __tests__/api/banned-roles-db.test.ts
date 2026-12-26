@@ -23,6 +23,8 @@ import { POST as gameBan } from '@/app/api/ban/route';
 import { POST as safety } from '@/app/api/admin/worlds/[id]/safety/route';
 import { lendAccess, lendAccessMany } from '@/lib/ai-key-lend';
 import { credentialsForBot } from '@/lib/bot-ai-credentials';
+import { checkKeyForBot } from '@/lib/ai-key-pay';
+import { flag } from '@/lib/permissions';
 import { bricksOfRoom, dropHomesWithoutAccess, homedBricksForRoom } from '@/lib/brick-home';
 import { ADMIN_KEY, ensureBuiltInRoles } from '@/lib/roles';
 import { joinUniverse } from '@/lib/universe-members';
@@ -214,6 +216,34 @@ run('a banned admin on PostgreSQL', () => {
     expect(await servedBy()).toEqual(['own-key', undefined, key.providerId]);
     await prisma.bot.delete({ where: { id: bot.id } });
     await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [key.providerId, ...(before ? [] : [platform.providerId])] } } });
+  });
+
+  it('keeps a banned owner’s key on a Brick in a room only chosen roles enter', async () => {
+    const admin = await prisma.role.findUniqueOrThrow({ where: { universeId_key: { universeId, key: ADMIN_KEY } } });
+    const bouncer = await prisma.role.create({ data: { universeId, key: 'keeper', name: 'Keeper', position: 6, permissions: BigInt(flag('MANAGE_BOTS')).toString() } });
+    const keeper = (await prisma.user.create({ data: { uuid: `ban-keeper-${tag}`, name: 'keeper' } })).id;
+    const onlyA = { allWorlds: false, worldIds: [worlds.a] };
+    await joinUniverse(prisma, { universeId, userId: keeper, worlds: onlyA, roles: [{ roleId: bouncer.id, scope: onlyA }] });
+    const gated = await prisma.room.create({ data: { name: 'gated', slug: 'gated', worldId: worlds.a, isPublic: false, enterRoleIds: [bouncer.id] } });
+    const key = await prisma.botsAiProvider.create({ data: { providerId: `keeper-key-${tag}`, name: 'keeper', type: 'openai', enabled: true, model: 'gpt-5-mini', ownerId: keeper, ifDown: 'stop' } });
+    await prisma.aiKeyLend.create({ data: { providerId: key.providerId, universeId } });
+    const bot = await prisma.bot.create({ data: { name: 'Gated', roomId: gated.id, createdById: keeper, aiProviderRef: key.providerId, behaviorConfig: {} } });
+    const verdict = () => checkKeyForBot({ keyId: key.providerId, keyOwnerId: keeper, bot: { id: bot.id, createdById: keeper, roomId: gated.id, ownerId: null, deletedAt: null } });
+    expect(await verdict()).toEqual({ ok: true, lendModels: null });
+
+    await prisma.ban.create({ data: { userId: keeper, worldId: worlds.a } });
+    expect(await verdict()).toEqual({ ok: false, reason: 'no-access', banned: true });
+    await credentialsForBot(bot.id);
+    expect((await prisma.bot.findUniqueOrThrow({ where: { id: bot.id } })).aiProviderRef).toBe(key.providerId);
+
+    // Without the role the room needs, it is access lost, ban or no ban
+    await prisma.room.update({ where: { id: gated.id }, data: { enterRoleIds: [admin.id] } });
+    expect(await verdict()).toEqual({ ok: false, reason: 'no-access' });
+
+    await prisma.bot.delete({ where: { id: bot.id } });
+    await prisma.botsAiProvider.delete({ where: { providerId: key.providerId } });
+    await prisma.room.delete({ where: { id: gated.id } });
+    await prisma.user.delete({ where: { id: keeper } });
   });
 
   it('lets somebody banned from a private universe take themselves out of it', async () => {

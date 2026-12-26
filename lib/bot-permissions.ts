@@ -131,7 +131,8 @@ async function managesUnlessBanned(
   if (isSuperAdmin(userEmail)) return true;
   const { memo } = options;
   // A room open to chosen roles keeps out the people who run its Bricks too, when they are not on its list
-  if (await once(memo, `${userId}:locked:${roomId}`, () => isLockedOut(userId, roomId))) return false;
+  const lockedOut = () => (options.bansAside ? isLockedOut(userId, roomId, { bansAside: true }) : isLockedOut(userId, roomId));
+  if (await once(memo, `${userId}:${options.bansAside ? 'locked-by-role' : 'locked'}:${roomId}`, lockedOut)) return false;
   if (options.creatorPasses && bot.createdById === userId) return true;
 
   const roomManages = () =>
