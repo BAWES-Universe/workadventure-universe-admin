@@ -15,7 +15,7 @@ export type FakeFriendship = {
 };
 
 type BlockRow = { blockerId: string; blockedId: string; kind: string; createdAt: Date };
-type HeldRow = { fromId: string; toId: string; createdAt: Date; reason?: string | null };
+type HeldRow = { fromId: string; toId: string; createdAt: Date; reason?: string | null; ignored?: boolean };
 
 export const db = {
   playerBlocks: [] as BlockRow[],

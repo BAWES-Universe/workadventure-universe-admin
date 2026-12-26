@@ -513,7 +513,10 @@ export async function applyFriendAction(
 }
 
 function heldRequest(fromId: string, toId: string, db: Db = prisma) {
-  return db.heldFriendRequest.findUnique({ where: { fromId_toId: { fromId, toId } }, select: { createdAt: true, reason: true } });
+  return db.heldFriendRequest.findUnique({
+    where: { fromId_toId: { fromId, toId } },
+    select: { createdAt: true, reason: true, ignored: true },
+  });
 }
 
 /** Keeps `fromId`'s waiting request on their own screen, as they sent it, where `toId` no longer sees it. */
@@ -525,7 +528,7 @@ async function hold(db: Db, fromId: string, toId: string): Promise<void> {
   if (!row || row.requestedById !== fromId || !OPEN_REQUEST.includes(row.status as FriendshipStatus)) return;
   await db.heldFriendRequest.upsert({
     where: { fromId_toId: { fromId, toId } },
-    create: { fromId, toId, createdAt: row.createdAt, reason: row.reason },
+    create: { fromId, toId, createdAt: row.createdAt, reason: row.reason, ignored: row.status === 'ignored' },
     update: {},
   });
 }
@@ -612,13 +615,23 @@ async function runAction(
       // Your own held request answers as a waiting one does, words and all
       const held = await heldRequest(me.id, target.id, db);
       if (held) {
-        if (reason && held.reason && held.reason !== reason) throw new FriendsError('already_asked', 409);
-        const words = held.reason ?? reason;
+        if (blocked && reason && held.reason && held.reason !== reason) throw new FriendsError('already_asked', 409);
+        // Still blocked, the first words stand, as on a waiting request. Once lifted, the words you send now are the ones that go
+        const words = blocked ? held.reason ?? reason : reason ?? held.reason;
         // Their Block is lifted: asking again is what sends it, where they still take requests from you
         if (!blocked && !(await requestRefusal(db, me, target))) {
           await db.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
-          await db.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id, reason: words } });
-          notices.push(() => notifyFriendRequest(target, me));
+          // With the date you first asked, and quietly where they had said "Not now": it is the same request
+          await db.friendship.create({
+            data: {
+              ...pair,
+              status: held.ignored ? 'ignored' : 'pending',
+              requestedById: me.id,
+              reason: words,
+              createdAt: held.createdAt,
+            },
+          });
+          if (!held.ignored) notices.push(() => notifyFriendRequest(target, me));
         } else if (words !== held.reason) {
           await db.heldFriendRequest.updateMany({ where: { fromId: me.id, toId: target.id }, data: { reason: words } });
         }
@@ -771,13 +784,17 @@ export async function shownRelationship(me: Account, target: Account): Promise<R
 export async function requestersOf(me: Account): Promise<{ uuid: string; name: string | null; characterTextures: WokaLayers }[]> {
   const [rows, held, blocks] = await Promise.all([
     prisma.friendship.findMany({
-      where: { status: { in: OPEN_REQUEST }, OR: [{ user1Id: me.id }, { user2Id: me.id }] },
+      where: { status: { in: [...OPEN_REQUEST, 'blocked'] }, OR: [{ user1Id: me.id }, { user2Id: me.id }] },
       select: { user1Id: true, user2Id: true, status: true, requestedById: true },
     }),
     prisma.heldFriendRequest.findMany({ where: { toId: me.id }, select: { fromId: true } }),
     prisma.playerBlock.findMany({ where: { OR: [{ blockerId: me.id }, { blockedId: me.id }] }, select: { blockerId: true, blockedId: true } }),
   ]);
-  const blocked = new Set(blocks.flatMap((one) => [one.blockerId, one.blockedId]));
+  // A People list Block is the pair's own row; the everyday one is kept beside it
+  const blocked = new Set([
+    ...blocks.flatMap((one) => [one.blockerId, one.blockedId]),
+    ...rows.filter((row) => row.status === 'blocked').map((row) => otherId(me.id, row)),
+  ]);
   const ids = [...new Set([
     ...rows.filter((row) => row.requestedById !== me.id).map((row) => otherId(me.id, row)),
     ...held.map((one) => one.fromId),

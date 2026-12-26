@@ -4,6 +4,7 @@ import { POST } from '@/app/api/bots/[id]/people/ask/route';
 import { addUser, db, fakePrisma } from '../helpers/friends-db';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import { visibleStamps } from '@/lib/passport';
+import { notifyFriendRequest } from '@/lib/push-messages';
 import { tellGameFriendsChanged } from '@/lib/friends-game';
 import { applyFriendAction, cleanReason, findAccount, listFriends } from '@/lib/friends';
 
@@ -153,11 +154,16 @@ describe('GET /api/bots/:id/people', () => {
     expect((await lookUp('Lina')).body.people[0]).toMatchObject({ relationship: 'request_sent', noteSent: true });
   });
 
-  it('reads a held request with words like any other waiting one', async () => {
+  it('reads a held request with words like any other waiting one, while the Block stands', async () => {
+    const block = () => db.playerBlocks.push({ blockerId: 'l', blockedId: 'a', kind: 'requests', createdAt: new Date() });
+    block();
     db.held.push({ fromId: 'a', toId: 'l', createdAt: new Date(), reason: null });
     expect((await lookUp('Lina')).body.people[0]).toMatchObject({ relationship: 'request_sent', noteSent: false, canAsk: false });
     db.held[0].reason = 'Hi';
     expect((await lookUp('Lina')).body.people[0].noteSent).toBe(true);
+    // Lifted, the words have not gone: asking is on offer again
+    db.playerBlocks.length = 0;
+    expect((await lookUp('Lina')).body.people[0]).toMatchObject({ relationship: 'request_sent', noteSent: false });
   });
 
   it('finds whoever asked you, Find me by name off and after "Not now" too, unless one of you blocks', async () => {
@@ -173,6 +179,11 @@ describe('GET /api/bots/:id/people', () => {
       expect((await lookUp('Lina')).body.people).toMatchObject([{ uuid: 'uuid-l', relationship: 'request_received', canAsk: false }]);
       expect((await lookUp('Lina', 'uuid-a', 'brick-1', TOKEN, 'uuid-l')).body.people).toHaveLength(1);
       db.playerBlocks.push({ blockerId: 'a', blockedId: 'l', kind: 'requests', createdAt: new Date() });
+      expect((await lookUp('Lina')).body.people).toEqual([]);
+      // The People list's Block is the pair's own row
+      db.playerBlocks.length = 0;
+      db.friendships.length = 0;
+      row('a', 'l', 'blocked', 'a');
       expect((await lookUp('Lina')).body.people).toEqual([]);
     }
   });
@@ -318,12 +329,32 @@ describe('POST /api/bots/:id/people/ask', () => {
       await applyFriendAction(await lina(), await adam(), block);
       await ask(hello);
       expect(db.held).toHaveLength(1);
+      db.held[0].createdAt = new Date('2026-01-02T03:04:05Z');
       await applyFriendAction(await lina(), await adam(), unblock);
-      expect((await ask({ ...hello, reason: 'Other words' })).body).toEqual({ error: 'already_asked' });
-      expect(await ask(hello)).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+      // The words sent now are the ones that go, dated when they first asked
+      expect(await ask({ ...hello, reason: 'Other words' })).toEqual({ status: 200, body: { relationship: 'request_sent' } });
       expect(db.held).toEqual([]);
-      expect(db.friendships).toMatchObject([{ status: 'pending', requestedById: 'a', reason: 'Hi Lina' }]);
-      expect((await listFriends(await lina())).incoming.map((one) => one.reason)).toEqual(['Hi Lina']);
+      expect(db.friendships).toMatchObject([
+        { status: 'pending', requestedById: 'a', reason: 'Other words', createdAt: new Date('2026-01-02T03:04:05Z') },
+      ]);
+      expect((await listFriends(await lina())).incoming.map((one) => one.reason)).toEqual(['Other words']);
+    }
+  });
+
+  it('stays quiet after "Not now", through a Block that was lifted', async () => {
+    const lina = () => account('uuid-l');
+    const adam = () => account('uuid-a');
+    for (const [block, unblock] of [['block', 'unblock'], ['block_requests', 'unblock_requests']] as const) {
+      db.friendships.length = 0;
+      db.held.length = 0;
+      await ask(hello);
+      await applyFriendAction(await lina(), await adam(), 'ignore');
+      await applyFriendAction(await lina(), await adam(), block);
+      await applyFriendAction(await lina(), await adam(), unblock);
+      (notifyFriendRequest as jest.Mock).mockClear();
+      expect(await ask(hello)).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+      expect(db.friendships).toMatchObject([{ status: 'ignored', requestedById: 'a', reason: 'Hi Lina' }]);
+      expect(notifyFriendRequest).not.toHaveBeenCalled();
     }
   });
 

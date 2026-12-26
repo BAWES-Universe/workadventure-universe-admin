@@ -109,7 +109,7 @@ export async function lookUpPeople(
   const idOf = new Map(users.map((user) => [user.uuid, user.id]));
   const ids = users.map((user) => user.id);
 
-  const [cards, beenIn, settings, anyShared, noted, heldNoted] = await Promise.all([
+  const [cards, beenIn, settings, anyShared, noted, heldNoted, theirBlocks] = await Promise.all([
     prisma.visitCard.findMany({ where: { userId: { in: ids } }, select: { userId: true, bio: true, links: true } }),
     worldsBeenIn(me.id),
     loadPeopleSettingsFor(ids),
@@ -125,8 +125,15 @@ export async function lookUpPeople(
     }),
     // A request held from someone who blocked the asker reads like any other
     prisma.heldFriendRequest.findMany({ where: { fromId: me.id, toId: { in: ids }, reason: { not: null } }, select: { toId: true } }),
+    // The everyday Block only: anyone behind a People list Block is not found at all
+    prisma.playerBlock.findMany({ where: { blockerId: { in: ids }, blockedId: me.id, kind: 'requests' }, select: { blockerId: true } }),
   ]);
-  const notedIds = new Set([...noted.flatMap((row) => [row.user1Id, row.user2Id]), ...heldNoted.map((row) => row.toId)]);
+  // Held words count as waiting only while that Block stands: once lifted they have not gone, so asking again must be on offer
+  const blocksMe = new Set(theirBlocks.map((one) => one.blockerId));
+  const notedIds = new Set([
+    ...noted.flatMap((row) => [row.user1Id, row.user2Id]),
+    ...heldNoted.map((row) => row.toId).filter((id) => blocksMe.has(id)),
+  ]);
 
   const people: FoundPerson[] = [];
   for (const person of shown) {
