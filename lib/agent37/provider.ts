@@ -46,6 +46,9 @@ export const WATCH_LINK_SECONDS = 60;
 
 /** A resting machine wakes in 5 to 15 seconds, a cold one in about two minutes, and its health answers 502 for a few seconds more. */
 const READY_WITHIN_MS = 4 * 60_000;
+/** How long a machine is looked at when its start got no answer, to see it has left sleep or stop, and how long one look may take. By the clock: a look never asked again, so slow answers cannot stretch it. */
+const START_RECOVERY_MS = 60_000;
+const START_LOOK_MS = 10_000;
 /** Where the current `universe-cold` is put on a machine before a pack-away (a root-only folder the file scan skips, next to the list). */
 const COLD_SCRIPT = '/usr/local/share/universe/cold-bin/universe-cold';
 /** Prints the seconds left of the margin after the unpack of the image (the change time of the image's two marker files, the earlier of the two); nothing at all when it cannot tell. */
@@ -510,7 +513,15 @@ export class Agent37ComputerProvider implements ComputerProvider {
     const until = this.now() + READY_WITHIN_MS;
     let url = knownUrl;
     for (;;) {
-      const instance = await this.client.getInstance(id);
+      let instance: Instance;
+      try {
+        instance = await this.client.getInstance(id);
+      } catch (error) {
+        // One look with no answer is not the end of a start: it is asked again until the time a start has is over
+        if (!(error instanceof Agent37Unreached) || this.now() >= until) throw error;
+        await this.pause(POLL_MS);
+        continue;
+      }
       url = instance.url || url;
       if (gone(String(instance.status))) throw new Error(`The computer is ${instance.status}`);
       if (instance.status === 'running' && url && (await this.client.healthy(url))) return instance;
@@ -529,12 +540,28 @@ export class Agent37ComputerProvider implements ComputerProvider {
       await this.checkFunds();
       // After the waits above (a machine going down, the billing call): a start that lost its wake in the meantime sends nothing (Opus on #1040)
       if (options?.stillMine && !(await options.stillMine())) throw new WakeReplaced();
-      await this.client.startInstance(ref);
+      try {
+        await this.client.startInstance(ref);
+      } catch (error) {
+        // No answer is not a no: a computer that is slow to answer a start may well be starting. One that says it is on its way is waited for below, like any other
+        if (!(error instanceof Agent37Unreached) || !(await this.leftDown(ref))) throw error;
+      }
       // Asked again as soon as the request returns: a start whose sender was paused after the check above, and whose wake was given up on meanwhile, is told so now and its caller stops the machine it started (CodeRabbit on #1040)
       if (options?.stillMine && !(await options.stillMine())) throw new WakeReplaced();
     }
     // Running, starting, waking or provisioning: it is on its way, and asking again would only queue a second wake
     await this.untilHealthy(ref, instance.url);
+  }
+
+  /** Whether a machine that was sleeping or stopped is seen to leave that state in time (a look that gets no answer counts as not seen). */
+  private async leftDown(ref: string): Promise<boolean> {
+    const until = this.now() + START_RECOVERY_MS;
+    for (let left = START_RECOVERY_MS; left > 0; left = until - this.now()) {
+      const status = await this.client.getInstanceOnce(ref, Math.min(START_LOOK_MS, left)).then((instance) => String(instance.status), () => null);
+      if (status !== null && status !== 'sleeping' && status !== 'stopped') return !gone(status);
+      await this.pause(POLL_MS);
+    }
+    return false;
   }
 
   /**
