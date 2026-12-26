@@ -39,6 +39,8 @@ export interface SaleView {
   state: SaleState;
   /** Whether the seller marked it as sent: a partly refunded sale may still be to send. */
   sent: boolean;
+  /** The service shows money given back that could not be read as an amount: the seller is told to check it there. */
+  refundUnread: boolean;
   amount: string;
   currency: string;
   /** The service the money went through; null when that app is no longer connected. */
@@ -132,6 +134,8 @@ const saleView = (order: SaleRow, faces: Faces): SaleView => {
     id: order.id,
     state: stateOfSale(order),
     sent: !!order.sentAt,
+    // `refundPartial` without `refundedAt`: something was given back, and nothing about how much could be read
+    refundUnread: !order.refundedAt && order.refundPartial === true,
     amount: minorToText(order.amountMinor, order.currency),
     currency: order.currency,
     at: (order.paidAt ?? order.createdAt).toISOString(),
@@ -334,10 +338,11 @@ function givenBack(order: { amountMinor: number; currency: string }, shown: unkn
 
 /**
  * What one look for a refund came to. `changed`: what the sale holds about money given back is new. `unchanged`: asked and nothing new, or
- * there is nothing that could be asked. `wait`: not asked (asked a moment ago, the hour's budget, no time left) or overtaken by a later
- * look. `unanswered`: the service gave nothing that could be read. The last two mean: look again later.
+ * there is nothing that could be asked. `unread`: the sale was just marked, or unmarked, as showing money given back that cannot be read.
+ * `wait`: not asked (asked a moment ago, the hour's budget, no time left) or overtaken by a later look. `unanswered`: the service gave
+ * nothing that could be read. The last two mean: look again later.
  */
-export type RefundLook = 'changed' | 'unchanged' | 'wait' | 'unanswered';
+export type RefundLook = 'changed' | 'unchanged' | 'unread' | 'wait' | 'unanswered';
 
 /**
  * Asks the payment service whether a paid order has been refunded, in part or in whole. Only its own record, read with the key, for this
@@ -408,8 +413,9 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
       // A wait our own deadline cut short says nothing about the service, and one cut to less than half gives its turn back too. A service
       // that could not be reached says the same however long there was
       const cutShort = left < whole && (error as GuardError).code === 'timeout';
+      // Past half the time and still nothing is the service's own slowness, and is noted
       if (cutShort && left < whole / 2) return giveBack();
-      if (!cutShort) await reportKeyNoAnswer(connection.id, now);
+      await reportKeyNoAnswer(connection.id, now);
     }
     if (error instanceof RequestError || error instanceof GuardError) return 'unanswered';
     throw error;
@@ -433,10 +439,19 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
   // What the service says in so many words, apart from any amount it names
   const stated = (typeof status === 'string' && states.includes(status)) || shown === true || (typeof shown === 'string' && states.includes(shown));
   const amount = typeof shown === 'number' || typeof shown === 'string' ? amountToMinor(shown, order.currency) : null;
-  // An amount that is there and cannot be read exactly ("1e0", more decimals than the currency has) says neither how much went back nor
-  // that all of it did, whatever the state says: nothing is marked from such a record
-  if (amount === null && ((typeof shown === 'number' && shown !== 0) || (typeof shown === 'string' && /[1-9]/.test(shown) && !states.includes(shown)))) return 'unanswered';
-  if (!stated && amount === null) return 'unchanged';
+  // An amount that is there and cannot be read exactly ("1e0", more decimals than the currency has, digits of another script) says
+  // neither how much went back nor that all of it did, whatever the state says: no refund is saved from it, and the sale says to check
+  // it at the service. A zero beside a state that says money went back cannot be read either
+  const given = typeof shown === 'number' || (typeof shown === 'string' && /\p{Nd}/u.test(shown) && !states.includes(shown));
+  const aboveZero = typeof shown === 'number' ? shown !== 0 : typeof shown === 'string' && /[^\P{Nd}0]/u.test(shown);
+  if (amount === null && given && (stated || aboveZero)) {
+    const marked = await prisma.appPageOrder.updateMany({ where: { id: order.id, refundedAt: null, refundCheckedAt: now, OR: [{ refundPartial: null }, { refundPartial: false }] }, data: { refundPartial: true } });
+    return marked.count > 0 ? 'unread' : 'unanswered';
+  }
+  if (!stated && amount === null) {
+    const cleared = await prisma.appPageOrder.updateMany({ where: { id: order.id, refundedAt: null, refundCheckedAt: now, refundPartial: true }, data: { refundPartial: null } });
+    return cleared.count > 0 ? 'unread' : 'unchanged';
+  }
   const { partial, back } = givenBack(order, shown, status);
   // Only the latest look writes a part, so an older one that answers late never replaces what a newer one read. All of it back is final
   const moved = await prisma.appPageOrder.updateMany({
@@ -452,7 +467,7 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
  * ones. One looked at within the last sixty payment-look spacings is not due yet. The whole pass stops after the time one call to a
  * service may take, so the screen is never held up by it; the next visit goes on with the rest.
  */
-export async function checkRefunds(ownerId: string, jobId: string, deps: GuardDeps = {}): Promise<{ refunded: string[] } | null> {
+export async function checkRefunds(ownerId: string, jobId: string, deps: GuardDeps = {}): Promise<{ refunded: string[]; unread?: string[] } | null> {
   const job = await prisma.appPageJob.findFirst({ where: { id: jobId, ownerId }, select: { artifactId: true } });
   if (!job) return null;
   const limits = await getBrickLimits();
@@ -468,10 +483,13 @@ export async function checkRefunds(ownerId: string, jobId: string, deps: GuardDe
   const test = live.length < SALES_PAGE ? await due({ mode: 'test' }, SALES_PAGE - live.length) : [];
   const until = Date.now() + limits.keyCallSeconds * 1000;
   const refunded: string[] = [];
+  const unread: string[] = [];
   for (const [index, order] of [...live, ...test].entries()) {
     if (Date.now() >= until) break;
     // The first has all the time one call may take, so a service that never answers is found out and its order goes to the back of the line
-    if ((await lookForRefund(order.id, spacing, deps, index === 0 ? undefined : until)) === 'changed') refunded.push(order.id);
+    const look = await lookForRefund(order.id, spacing, deps, index === 0 ? undefined : until);
+    if (look === 'changed') refunded.push(order.id);
+    if (look === 'unread') unread.push(order.id);
   }
-  return { refunded };
+  return { refunded, ...(unread.length > 0 ? { unread } : {}) };
 }

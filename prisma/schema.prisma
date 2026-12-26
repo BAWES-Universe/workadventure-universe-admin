@@ -1947,7 +1947,7 @@ model AppPageOrder {
   sentAt          DateTime? @map("sent_at")
   refundedAt      DateTime? @map("refunded_at")
   refundCheckedAt DateTime? @map("refund_checked_at")
-  // With `refundedAt`: true when only part of the money was given back
+  // With `refundedAt`: true when only part of the money was given back. True without it: money given back that could not be read
   refundPartial   Boolean?  @map("refund_partial")
   // With `refundPartial`: how much was given back, in the currency's smallest units, where the payment service names it
   refundedMinor   Int?      @map("refunded_minor")

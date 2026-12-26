@@ -711,8 +711,10 @@ run('payments for pages, in a real database', () => {
       for (const value of ['1e0', '0.00001', 1.23456]) {
         back = value;
         await later();
-        expect(await refunds(jobId)).toEqual({ refunded: [] });
-        expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: orderId } })).toMatchObject({ refundedAt: null, refundPartial: null });
+        expect((await refunds(jobId)).refunded).toEqual([]);
+        expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: orderId } })).toMatchObject({ refundedAt: null, refundedMinor: null });
+        // The seller is told there is something to check
+        expect((await list(jobId)).body.test.orders[0]).toMatchObject({ state: 'paid', refundUnread: true });
       }
       // What the service says in so many words still counts
       back = true;
@@ -734,16 +736,18 @@ run('payments for pages, in a real database', () => {
       await prisma.appPageJob.update({ where: { id: jobId }, data: { definitionHash: hashDefinition(definition) } });
       const orderId = await paidFor(artifactId, 'wish-unread-state-1');
       const later = () => prisma.appPageOrder.update({ where: { id: orderId }, data: { refundCheckedAt: new Date(0) } });
-      for (const value of ['1e0', '1.5000001', 1.5000001, 'KWD 1.500']) {
+      for (const value of ['1e0', '1.5000001', 1.5000001, 'KWD 1.500', '\u0664.\u0665', '0.000', 0]) {
         back = value;
         await later();
-        expect(await refunds(jobId)).toEqual({ refunded: [] });
+        expect((await refunds(jobId)).refunded).toEqual([]);
         expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: orderId } })).toMatchObject({ refundedAt: null });
+        expect((await list(jobId)).body.test.orders[0].refundUnread).toBe(true);
       }
       back = 1.5;
       await later();
       expect(await refunds(jobId)).toEqual({ refunded: [orderId] });
       expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: orderId } })).toMatchObject({ refundPartial: true, refundedMinor: 1500 });
+      expect((await list(jobId)).body.test.orders[0].refundUnread).toBe(false);
     });
 
     it('moves on from a service that never answers the sales screen, and notes that it did not', async () => {
@@ -767,6 +771,15 @@ run('payments for pages, in a real database', () => {
       };
       expect(await lookForRefund(first, 0, {}, Date.now() + 1_000)).toBe('unanswered');
       expect(await checked()).toBe(2);
+      // A later order of a pass that still had most of the time, and no answer: noted against the App
+      await prisma.appPageOrder.update({ where: { id: first }, data: { refundCheckedAt: null } });
+      // (an earlier note holds for a while, so it is cleared to see whether a new one is made)
+      await prisma.appConnection.update({ where: { id: before.id }, data: { noAnswerAt: null, lastWorkedAt: null } });
+      mockSend.current = () => {
+        throw new GuardError('timeout', 'No answer in time');
+      };
+      expect(await lookForRefund(first, 0, {}, Date.now() + (await getBrickLimits()).keyCallSeconds * 800)).toBe('unanswered');
+      expect((await connection()).noAnswerAt).not.toBeNull();
     });
 
     it('keeps what a later look read when an earlier one answers after it', async () => {
