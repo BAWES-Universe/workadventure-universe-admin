@@ -16,3 +16,5 @@ coverage
 
 # Test infrastructure, never part of the app image
 tools
+# The backup job has its own image (backup/Dockerfile)
+backup
