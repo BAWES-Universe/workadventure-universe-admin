@@ -6,8 +6,12 @@ import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { transformBotToServerFormat } from '@/lib/bot-config-helpers';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 
-jest.mock('@/lib/db', () => ({
-  prisma: {
+jest.mock('@/lib/db', () => {
+  const prisma = {
+    // A move saves inside a transaction that holds the Brick and narrows its map shares
+    $transaction: jest.fn(),
+    $queryRaw: jest.fn(async () => []),
+    botMcpServer: { findMany: jest.fn(async () => []) },
     bot: {
       create: jest.fn(),
       update: jest.fn(),
@@ -23,8 +27,10 @@ jest.mock('@/lib/db', () => ({
     botsAiProvider: {
       findUnique: jest.fn(),
     },
-  },
-}));
+  };
+  prisma.$transaction.mockImplementation(async (work: (tx: unknown) => unknown) => work(prisma));
+  return { prisma };
+});
 
 jest.mock('@/lib/notices', () => ({ clearBotRunsOnNotices: jest.fn(async () => undefined) }));
 

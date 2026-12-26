@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { toolTimeoutSecondsSchema } from '@/lib/bot-tool-timeout';
 import { maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
+import type { Prisma } from '@prisma/client';
 import { keepToolCallSetting, keepVisionPick } from '@/lib/bot-config-helpers';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { tellKeyOwnerMovedOff } from '@/lib/ai-key-moved-off';
@@ -19,6 +20,7 @@ import { corsHeaders } from '@/lib/cors';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
+import { holdForRoomSave } from '@/lib/map-share';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -575,7 +577,7 @@ export async function PUT(
       updateData.updatedById = userId;
     }
 
-    const bot = await prisma.bot.update({
+    const save = (db: Prisma.TransactionClient) => db.bot.update({
       where: { id },
       data: updateData,
       include: {
@@ -607,6 +609,18 @@ export async function PUT(
         },
       },
     });
+    // A share is never open in a place its owner did not choose (lib/map-share.ts). Narrowed in the move's own transaction with
+    // the Brick held, so a move that fails narrows nothing and nothing is shared in between
+    const bot = resolvedRoomId
+      ? await prisma.$transaction(async (tx) => {
+          const moved = await holdForRoomSave(tx, id, resolvedRoomId, userId ?? null);
+          // The Brick may have moved since this save read its room: the privacy check is made again on where it is now
+          if (moved && (await mustStayPrivateAfterMove(id, resolvedRoomId, tx))) {
+            updateData.hideConversations = true;
+          }
+          return save(tx);
+        })
+      : await save(prisma);
 
     // What the bot runs on changed: the notices that said where it was are out of date
     if (nextRef !== existingBot.aiProviderRef || (validatedData.aiModel !== undefined && validatedData.aiModel !== existingBot.aiModel)) {

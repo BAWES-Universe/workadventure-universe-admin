@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { isSharedOnMapBot } from '@/lib/map-share';
 import { getAdapter, AdapterError, type LinkAnswer } from '@/lib/app-adapter';
 import { resolveApp, resolveAppNow, resolveOnApp, pricedOwn, capExemptConnection } from '@/lib/provider-apps/resolve';
 import { connectKindFor } from '@/lib/provider-apps/connect-kind';
@@ -25,7 +26,7 @@ import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
 import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
-import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { actionsOfCall, asMapBrickReads, linkToolInBatch, neverOnMapBrick, NOT_ON_MAP_BRICK_WORDS, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
 /**
  * Ready-made apps through the adapter (game #2001, step 8). Everything here answers "not there" while the adapter is off (no
@@ -410,7 +411,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   const lookupOnly = method === 'tools/call' && !connection.providerAccountId && isObject(input.message.params) && typeof input.message.params.name === 'string' && LINK_LOOKUPS.has(input.message.params.name);
   if (!lookupOnly && !(await confirmReadyMade(connection))) return { status: 'unavailable' };
   const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true } });
-  if (!bot || bot.roomId !== null || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
+  // A person's own Brick, or a map Brick they let use this App (lib/map-share.ts; the use check before this decided who is asking)
+  if (!bot || (bot.roomId === null ? bot.ownerId !== input.ownerId : !(await isSharedOnMapBot(input.botId, input.connectionId)))) return { status: 'not_owner' };
   // What this Brick may do with each of the App's actions (lib/app-actions): read for a run and for what the App lists or looks up, so an
   // action that is Off never runs and is never shown. Opening a session needs none of it.
   const judge = method === 'tools/call' || method === 'tools/list' ? await actionJudgeFor(input.botId, input.connectionId) : null;
@@ -423,6 +425,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   if (method === 'tools/call') {
     const params = input.message.params && typeof input.message.params === 'object' ? (input.message.params as Record<string, unknown>) : {};
     if (typeof params.name !== 'string' || !params.name || !input.callId) return { status: 'refused' };
+    // On a map Brick, where other people talk to it: nothing that changes the owner's sign-in or runs code over their account
+    if (bot.roomId !== null && (toolsOfCall(params.name, params.arguments).some(neverOnMapBrick) || linkToolInBatch(params.name, params.arguments))) return { status: 'done', answer: refusalAnswer(input.message.id, NOT_ON_MAP_BRICK_WORDS) };
     // Code runs only as a code job (lib/workbench): Orbit's own three tools are answered here, and the provider's own sandbox tools, alone or
     // inside a batch, are refused on every link (a run sent that way has no deadline, no Limits and no cancel, and could reach the person's accounts).
     // Neither is counted here: a job is counted once, when it ends, and a refusal runs nothing.
@@ -477,7 +481,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     // The list of tools: the provider's sandbox tools come out (a link made before code jobs may still list them) and the code job tools go in
     const listed = method === 'tools/list' ? await withCodeJobTools(sent, input.message.id, !(isObject(input.message.params) && typeof (input.message.params as { cursor?: unknown }).cursor === 'string')) : sent;
     // What the App lists and looks up never names an action that is Off for this Brick (a batch's own answer is left as it came)
-    const answer = judge && !(callParams && actionsOfCall(callParams.name, callParams.arguments).length > 0) ? withoutOffActions(listed, input.message.id, judge) : listed;
+    const shown = judge && !(callParams && actionsOfCall(callParams.name, callParams.arguments).length > 0) ? withoutOffActions(listed, input.message.id, judge) : listed;
+    const answer = bot.roomId !== null && !(callParams && actionsOfCall(callParams.name, callParams.arguments).length > 0) ? asMapBrickReads(shown, input.message.id) : shown;
     if (written) await recordOutcome(written.eventId, toolkit, written.provider, answer.status < 400 && !rpcError(answer.body, typeof input.message.id === 'number' || typeof input.message.id === 'string' ? input.message.id : undefined) && !/"isError"\s*:\s*true/.test(answer.body));
     // A big answer is never cut and never passed on half: the Brick is told it ran, how big it was, and what to do (already counted above)
     return { status: 'done', answer: callParams ? await boundAppAnswer(answer, input.message.id, callParams.name, callParams.arguments) : answer };
@@ -596,9 +601,11 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   // Not signed in at the provider yet: nothing to use, and nothing is counted
   if (!(await confirmReadyMade(connection))) return { status: 'unavailable' };
   const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true } });
-  if (!bot || bot.roomId !== null || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
+  // A person's own Brick, or a map Brick they let use this App (lib/map-share.ts; the use check before this decided who is asking)
+  if (!bot || (bot.roomId === null ? bot.ownerId !== input.ownerId : !(await isSharedOnMapBot(input.botId, input.connectionId)))) return { status: 'not_owner' };
   // The provider's own sandbox is never reached, here as on the link (alone or inside a batch): nothing is counted
   if (touchesSandbox(input.tool, input.arguments)) return { status: 'done', ok: false, data: { error: 'This App does not run code itself.' } };
+  if (bot.roomId !== null && (toolsOfCall(input.tool, input.arguments).some(neverOnMapBrick) || linkToolInBatch(input.tool, input.arguments))) return { status: 'done', ok: false, data: { error: NOT_ON_MAP_BRICK_WORDS } };
   // An action that is Off for this Brick never runs, and nothing is counted
   const judge = await actionJudgeFor(input.botId, input.connectionId);
   if (judge) {

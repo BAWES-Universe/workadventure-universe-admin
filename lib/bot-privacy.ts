@@ -45,8 +45,8 @@ export function resolveBotPrivacy(universeHides: boolean, stored: boolean | null
  * were, since there is no universe to ask. A Brick (game #1992) has no universe either, and what it wrote is its owner's:
  * it is always hidden.
  */
-export async function loadBotPrivacy(botId: string): Promise<BotPrivacy | null> {
-  const bot = await prisma.bot.findUnique({
+export async function loadBotPrivacy(botId: string, db: Prisma.TransactionClient = prisma): Promise<BotPrivacy | null> {
+  const bot = await db.bot.findUnique({
     where: { id: botId },
     select: { hideConversations: true, room: { select: { world: { select: { universe: { select: { hideBotConversations: true } } } } } } },
   });
@@ -61,10 +61,15 @@ export async function loadBotPrivacy(botId: string): Promise<BotPrivacy | null> 
  * the move must also set the bot to Private, so the move changes nothing about who can read what it already wrote.
  * A manager can still pick Normal afterwards, on purpose.
  */
-export async function mustStayPrivateAfterMove(botId: string, newRoomId: string): Promise<boolean> {
+export async function mustStayPrivateAfterMove(
+  botId: string,
+  newRoomId: string,
+  /** Inside a transaction that holds the Brick: its own connection, so the pool is never asked for a second one there. */
+  db: Prisma.TransactionClient = prisma,
+): Promise<boolean> {
   const [current, target] = await Promise.all([
-    loadBotPrivacy(botId),
-    prisma.room.findUnique({
+    loadBotPrivacy(botId, db),
+    db.room.findUnique({
       where: { id: newRoomId },
       select: { world: { select: { universe: { select: { hideBotConversations: true } } } } },
     }),

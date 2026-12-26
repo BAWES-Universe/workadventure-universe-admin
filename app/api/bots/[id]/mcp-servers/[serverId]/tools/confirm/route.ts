@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authorizeToolsRequest, json, toolsFailure } from '@/lib/mcp-tool-api';
+import { assertOwnShare } from '@/lib/map-share';
 import { confirmSchema, confirmTools } from '@/lib/mcp-tool-policy';
 import { corsHeaders } from '@/lib/cors';
 
@@ -24,6 +25,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const { id, serverId } = await params;
     const auth = await authorizeToolsRequest(request, id, { adminToken: 'none' });
     if (auth.response) return auth.response;
+    if (auth.person) await assertOwnShare(id, serverId, auth.person.id);
 
     // Only an empty body means "all tools": a body that is cut off or garbled is never read as that
     const text = (await request.text().catch(() => null))?.trim();
