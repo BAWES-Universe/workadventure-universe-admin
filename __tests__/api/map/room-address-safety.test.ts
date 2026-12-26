@@ -316,7 +316,8 @@ describe('room addresses', () => {
       String(url).endsWith('/move') ? new Response(null) : storageFake(url, init));
     const response = await save({ slug: 'typo' });
     expect(response.status).toBe(503);
-    expect((await response.json()).error).toContain('can\u2019t be changed right now. Nothing was changed.');
+    expect(await response.json()).toMatchObject(
+      { code: 'ADDRESS_BUILT', error: expect.stringContaining('can\u2019t be changed right now. Nothing was changed.') });
     expect(room.slug).toBe('r');
     expect([...files.keys()]).toEqual([at('r')]);
   });

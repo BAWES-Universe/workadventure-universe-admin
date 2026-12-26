@@ -1,4 +1,4 @@
-/** The refusal of a new address for a place whose rooms have something built at the current one. */
+/** A refusal of a new address. The settings page shows it under the address field. */
 export const ADDRESS_BUILT = 'ADDRESS_BUILT';
 
 export type PlaceKind = 'room' | 'world' | 'universe';

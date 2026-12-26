@@ -238,7 +238,7 @@ async function setAside(files: LeftAddress[], kind: PlaceKind) {
       console.warn('Not moving room maps: map-storage does not save waiting edits before a move. Update it with the game.');
       // This lasts until map-storage is updated, so it does not ask the person to try again.
       throw new RoomAddressError(503,
-        'This address can\u2019t be changed right now. Nothing was changed. You can still change the name.');
+        'This address can\u2019t be changed right now. Nothing was changed. You can still change the name.', ADDRESS_BUILT);
     }
     for (const { path, url, roomId } of files) {
       if (Date.now() >= end) throw new DOMException('Leaving the address took too long', 'TimeoutError');
@@ -279,10 +279,9 @@ export async function keepBuiltAddress(
 ): Promise<() => Promise<void>> {
   // Rooms first, then their parents, as a first visit takes them. The other way round, each can wait for the other.
   await lockRoomsUnder(tx, place);
-  if (!await lockAt(tx, place)) throw new RoomAddressError(409, staleMessage(place.kind, true));
   // A world's files are filed under its universe's address, which must be the one they are looked up by.
-  if (place.universe && !await holdUniverse(tx, place.universe)) {
-    throw new RoomAddressError(409, 'The universe address changed. Reload before saving.');
+  if (!await lockAt(tx, place) || (place.universe && !await holdUniverse(tx, place.universe))) {
+    throw new RoomAddressError(409, staleMessage(place.kind, true));
   }
   const addressed = await rooms();
   const { built, empty } = await surveyRooms(addressed);
@@ -323,7 +322,7 @@ async function refuseSavedMaps(rooms: AddressedRoom[]) {
     throw new RoomAddressError(503, 'Could not check this room address. Please try again.');
   }
   if (saved.includes(true)) {
-    throw new RoomAddressError(409, 'This address already has a saved map. Choose another address.');
+    throw new RoomAddressError(409, 'This address already has a saved map. Choose another address.', ADDRESS_BUILT);
   }
 }
 
@@ -419,7 +418,7 @@ export async function reserveRoomAddress<T extends { worldId: string; mapUrl?: s
       for (const { path, url } of roomWamAddresses(storage, host, universe, world, room)) {
         if (!await checkWamExistsDirect(storage, path, token, deadline)) continue;
         if (!owner || !await wamBelongsTo(url, owner, token, deadline)) {
-          throw new RoomAddressError(409, 'This address already has a saved map. Choose another room address.');
+          throw new RoomAddressError(409, 'This address already has a saved map. Choose another room address.', ADDRESS_BUILT);
         }
         returningTo.push(path);
       }

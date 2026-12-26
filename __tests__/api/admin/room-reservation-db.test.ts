@@ -355,7 +355,8 @@ run('room address reservations on PostgreSQL', () => {
       expect((await first).status).toBe(200);
       const refused = await second;
       expect(refused.status).toBe(409);
-      expect((await refused.json()).error).toBe('The universe address changed. Reload before saving.');
+      expect((await refused.json()).error).toBe(
+        'Someone else changed this world. What you typed is still here. Copy it first, then reload.');
       expect((await prisma.world.findUniqueOrThrow({ where: { id: world.id } })).slug).toBe('office');
     } finally {
       await prisma.user.delete({ where: { id: owner.id } });

@@ -106,7 +106,8 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
     files['play.example.test/u/w/office/map.wam'] = file([]);
     const response = await save(place, { slug: 'new' });
     expect(response.status).toBe(409);
-    expect((await response.json()).error).toBe('This address already has a saved map. Choose another address.');
+    expect(await response.json()).toEqual(
+      { code: 'ADDRESS_BUILT', error: 'This address already has a saved map. Choose another address.' });
     expect(Object.keys(files).sort()).toEqual([left, 'play.example.test/u/w/office/map.wam'].sort());
   });
 
