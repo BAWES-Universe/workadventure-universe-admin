@@ -788,7 +788,7 @@ run('Discover decision handover in PostgreSQL', () => {
     const w = world();
     await w.live();
     const bot = await createBrick({ ownerId: owner, name: 'Reef helper', description: 'Coral', characterTextureId: 'brick-red', chatInstructions: 'Tell a reef story.', hello: 'Hi' });
-    const choices = { audience: 'everyone' as const, leaveOutLook: false, optionalNeeds: [], routines: [] };
+    const choices = { audience: 'everyone' as const, leaveOutLook: false, optionalNeeds: [], examples: {}, routines: [] };
     const looked = await lookAtTemplate(bot.id, owner, choices);
     if (!looked.ok) throw new Error(looked.error);
     const shared = await shareTemplate(bot.id, owner, { ...choices, token: looked.look.token });
