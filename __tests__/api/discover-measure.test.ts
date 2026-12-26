@@ -41,6 +41,17 @@ it('resolves the listed version server-side and works when recording rejects', a
   expect(discoverDetail).toHaveBeenCalledWith(listingId,null);
   expect(recordArtifact).toHaveBeenCalledWith({ name:'discover_activity', action:'open', kind:'artifact', artifactId:subjectId,version:4 },null,expect.any(Number),true);
 });
+it.each([
+  ['nothing about the browser', {}, true],
+  ['that it checked', { 'x-artifact-privacy': 'allowed' }, false],
+  ['that it checked, with an opt-out too', { 'x-artifact-privacy': 'allowed', dnt: '1' }, true],
+] as const)('exports a game server\'s visit only when it says %s allows it', async (_, headers, private_) => {
+  (discoverDetail as jest.Mock).mockResolvedValue({item:{...detail,title:'Friday Arcade'}});
+  await POST(new NextRequest('https://orbit.example.test/api/discover/measure', {
+    method:'POST', body: JSON.stringify({viewer,listingId,action:'open'}), headers:{authorization:'Bearer local-fixture', ...headers},
+  }));
+  expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ action:'open' }),null,expect.any(Number),private_);
+});
 it.each([{action:'star'}, {action:'made'}, {action:'impression',title:'Orbit Rally'}])('refuses client completion and extra fields %o', async body => {
   expect((await POST(request({viewer,listingId,...body}))).status).toBe(400);
   expect(recordArtifact).not.toHaveBeenCalled();
