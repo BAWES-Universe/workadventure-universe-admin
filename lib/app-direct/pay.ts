@@ -56,9 +56,9 @@ export function minorToText(minor: number, currency: string): string {
   return exponent === 0 ? String(minor) : (minor / 10 ** exponent).toFixed(exponent);
 }
 
-const valueAt = (source: unknown, path: string): unknown => path.split('.').reduce<unknown>((value, key) => (value && typeof value === 'object' ? (value as Record<string, unknown>)[key] : undefined), source);
+export const valueAt = (source: unknown, path: string): unknown => path.split('.').reduce<unknown>((value, key) => (value && typeof value === 'object' ? (value as Record<string, unknown>)[key] : undefined), source);
 
-function definitionOf(connection: { definition: Prisma.JsonValue | null; definitionHash: string | null }): Definition | null {
+export function definitionOf(connection: { definition: Prisma.JsonValue | null; definitionHash: string | null }): Definition | null {
   const parsed = definitionSchema.safeParse(connection.definition);
   return parsed.success && hashDefinition(parsed.data) === connection.definitionHash ? parsed.data : null;
 }
@@ -296,7 +296,7 @@ export interface JobSummary extends JobView {
 }
 
 /** A key that cannot be read (damaged, or sealed with a key we no longer have) starts no payment. */
-function keyReadable(connection: Parameters<typeof readKey>[0]): boolean {
+export function keyReadable(connection: Parameters<typeof readKey>[0]): boolean {
   try {
     readKey(connection);
     return true;
@@ -306,8 +306,8 @@ function keyReadable(connection: Parameters<typeof readKey>[0]): boolean {
 }
 
 /** The pages of this person's that take payments through an app of theirs, for the Apps screen. Only theirs. */
-export async function listPageJobs(ownerId: string, connectionId?: string, since?: Date): Promise<JobSummary[]> {
-  const where = { ownerId, ...(connectionId ? { connectionId } : {}) };
+export async function listPageJobs(ownerId: string, connectionId?: string, since?: Date, jobId?: string): Promise<JobSummary[]> {
+  const where = { ownerId, ...(connectionId ? { connectionId } : {}), ...(jobId ? { id: jobId } : {}) };
   const include = { connection: true, artifact: { select: { ...CHECKOUT_JOB.artifact.select, title: true } } } as const;
   const orderBy = { updatedAt: 'desc' } as const;
   // Every page that is taking payments is listed, so each can be stopped; only the stopped ones are cut off at the latest hundred.
@@ -385,7 +385,7 @@ export interface StartCheckout {
 
 const HOUR = 3_600_000;
 /** What the rows that count a payment look in the hour's key calls hold in place of a person and a Brick. */
-const LOOKUP_ROWS = 'page-payments';
+export const LOOKUP_ROWS = 'page-payments';
 /** How long past the service's own time limit a start is given before another request may take it over. */
 const START_GRACE_MS = 2_000;
 /** After an unsure start nothing is in flight any more: the same wish may be carried on (same id, same key at the service) this soon, not after a whole start time. */
