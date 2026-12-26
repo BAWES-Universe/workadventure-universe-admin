@@ -551,6 +551,14 @@ describe('a report about the other job of a key Down for one', () => {
     expect(rows[0]).toMatchObject({ downPart: null, downEachSince: THEN });
   });
 
+  it('takes a missing model down beside the other job only on the word of a bot that uses the key for it', async () => {
+    rows = downForSpeech();
+    await reportVoiceKeyCall('k1', 'recognition', { ok: false, status: 404 }, at(2), async () => false);
+    expect(rows[0]).toMatchObject({ downPart: 'speech' });
+    await reportVoiceKeyCall('k1', 'recognition', { ok: false, status: 404 }, at(3), async () => true);
+    expect(rows[0]).toMatchObject({ downPart: null, downEachSince: THEN, downReasonRecognition: 'model' });
+  });
+
   it('counts a refusal on the key as it is when the other job came back while the report was on its way', async () => {
     rows = downForSpeech();
     await reportVoiceKeyCall('k1', 'recognition', { ok: false, status: 403 }, at(2), async () => {

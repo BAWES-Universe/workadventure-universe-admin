@@ -134,6 +134,18 @@ describe('asking a refused model again', () => {
     expect(look).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the mark when the tiny request is only refused, until the model replies at a normal size', async () => {
+    chat.mockResolvedValue({ ok: false, reason: 'request', message: 'no' });
+    await askRefusedModelsIfDue(read(), at);
+    await askRefusedModelsNow(read());
+    expect(marked()).toEqual(['gpt-a', 'gpt-b']);
+    stored = { kind: 'openai', refusedModels: { ...marks } };
+    chat.mockReset().mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' }).mockResolvedValueOnce({ ok: true });
+    await askRefusedModelsIfDue(read(), at);
+    expect(chat.mock.calls[1][0].maxTokens).toBeGreaterThan(0);
+    expect(marked()).toEqual(['gpt-b']);
+  });
+
   it('asks every one for “Check now”', async () => {
     chat.mockResolvedValue({ ok: true });
     await askRefusedModelsNow(read());

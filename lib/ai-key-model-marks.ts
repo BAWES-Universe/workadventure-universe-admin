@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { cleanModelId, probeChat } from '@/lib/ai-key-models';
+import { cleanModelId, probeChat, refusedTinyRequest, NORMAL_REPLY_TOKENS } from '@/lib/ai-key-models';
 import { RECHECK_MS } from '@/lib/key-recheck';
 import { refusedModels, standInOf } from '@/lib/ai-key-model-list';
 import { keyConfigWhere } from '@/lib/ai-key-refusals';
@@ -159,8 +159,8 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
   }
 }
 
-/** What the provider says to one tiny reply of this model now; null when the key can't be used to ask. */
-async function ask(key: MarkedKey, model: string, until?: number) {
+/** What the provider says to one tiny reply of this model now (or one of `maxTokens`); null when the key can't be used to ask. */
+async function ask(key: MarkedKey, model: string, until?: number, maxTokens?: number) {
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
   if (!info) return null;
   let apiKey: string | undefined;
@@ -170,12 +170,21 @@ async function ask(key: MarkedKey, model: string, until?: number) {
     return null;
   }
   const clock = until === undefined ? {} : { timeoutMs: until - Date.now(), startedAt: Date.now() };
-  return await probeChat({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, withTool: true, ...clock });
+  return await probeChat({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, model, withTool: true, ...(maxTokens ? { maxTokens } : {}), ...clock });
+}
+
+/**
+ * Asks whether a model replies. A refused tiny request is no reply (a reasoning model can want a bigger cap), so it is asked once
+ * more at a normal size: only a real reply shows a marked model works again.
+ */
+async function askForReply(key: MarkedKey, model: string, until?: number) {
+  const chat = await ask(key, model, until);
+  if (!chat || chat.ok || !refusedTinyRequest(chat) || (until !== undefined && Date.now() >= until)) return chat;
+  return await ask(key, model, until, NORMAL_REPLY_TOKENS);
 }
 
 export async function answers(key: MarkedKey, model: string, until?: number): Promise<boolean> {
-  const chat = await ask(key, model, until);
-  return !!chat && (chat.ok || chat.reason === 'request');
+  return !!(await askForReply(key, model, until))?.ok;
 }
 
 /** A marked model that may work again: its mark comes off only if it answers now. */
@@ -254,8 +263,8 @@ export async function askRefusedModelsIfDue(key: MarkedKey & { model?: string | 
       if (!needed.has(model)) continue;
       const claimed = await changeMarks(key, (marks) => (marks[model] === last ? { ...marks, [model]: now.toISOString() } : null));
       if (!claimed) continue;
-      const chat = await ask(key, model);
-      if (chat && (chat.ok || chat.reason === 'request')) await markModels(key, { answered: [model] }, { seen: { [model]: now.toISOString() } });
+      const chat = await askForReply(key, model);
+      if (chat?.ok) await markModels(key, { answered: [model] }, { seen: { [model]: now.toISOString() } });
       // The check model is still gone or refused: a check looks for one that replies to take its place
       else if (chat && !chat.ok && (chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403)) && isCheckModel(key, model)) await findReplacement?.();
     }

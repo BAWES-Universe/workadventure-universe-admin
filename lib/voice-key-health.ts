@@ -287,7 +287,15 @@ export async function reportVoiceKeyCall(
       if (only) {
         // ...and a try of a key already Down for both, or whole, starts the wait again
         await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: { not: null }, downPart: null }, data: { healthCheckedAt: now, [reasonOf(only)]: verdict.down } });
-        await prisma.$transaction((tx) => downForBoth(tx, { ...personal(id), ...asRead }, only, verdict.down!, now));
+        // Only a bot that uses the key for this job can take it down beside the other one, as with a refusal or a failed reply
+        await withProof(servesJob, !!key.downSince && key.downPart === otherPart(only), (proven) => prisma.$transaction(async (tx) => {
+          const where = { ...personal(id), ...asRead };
+          if ((await tx.voiceProvider.updateMany({ where, data: { [counter(only)]: { increment: 0 } } })).count === 0) return;
+          const is = await tx.voiceProvider.findFirst({ where, select: { downSince: true, downPart: true } });
+          if (!is?.downSince || is.downPart !== otherPart(only)) return;
+          if (proven === null) return NEEDS_PROOF;
+          if (proven) await downForBoth(tx, where, only, verdict.down!, now);
+        }));
       }
     } else if (verdict.counts) {
       // A failed try restarts the wait only for the job the key is Down for (or a key turned away whole): the other job
