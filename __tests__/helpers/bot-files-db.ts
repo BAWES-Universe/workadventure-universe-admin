@@ -11,6 +11,9 @@ export const db = {
   files: [] as Row[],
   parts: [] as Row[],
   counters: new Map<string, number>(),
+  /** Stored files queued for the bot server to take out of the uploader, and stored files on a nearby chat's shared list. */
+  removals: [] as Row[],
+  shared: [] as string[],
   /** Artifacts, for the search that also finds them (only read). */
   artifacts: [] as Row[],
   /** The super admin's saved limits ("bot-limits"), or null for the recommended ones. */
@@ -22,6 +25,8 @@ export const db = {
     this.files.length = 0;
     this.parts.length = 0;
     this.counters.clear();
+    this.removals.length = 0;
+    this.shared.length = 0;
   },
 };
 
@@ -37,6 +42,7 @@ function matches(row: Row, where: Row): boolean {
   return Object.entries(where).every(([key, expected]) => {
     if (key === 'OR') return (expected as Row[]).some((cond) => matches(row, cond));
     if (key === 'AND') return (expected as Row[]).every((cond) => matches(row, cond));
+    if (key === 'NOT') return !matches(row, expected as Row);
     if (expected !== null && typeof expected === 'object' && !(expected instanceof Date)) {
       const value = row[key];
       const checks: Record<string, (operand: any) => boolean> = {
@@ -45,6 +51,7 @@ function matches(row: Row, where: Row): boolean {
         gt: (operand) => value !== null && value > operand,
         gte: (operand) => value !== null && value >= operand,
         in: (operand) => operand.includes(value),
+        not: (operand) => value !== operand,
         contains: (operand) => typeof value === 'string' && value.toLowerCase().includes(String(operand).toLowerCase()),
         mode: () => true,
       };
@@ -88,7 +95,8 @@ const client: Row = {
       const row = db.files.find((file) => file.botId === key.botId && file.number === key.number);
       return row ? { ...row } : null;
     },
-    findMany: async ({ where, take }: Row) => db.files.filter((file) => matches(file, where)).slice(0, take ?? undefined).map((file) => ({ id: file.id })),
+    findMany: async ({ where, take }: Row) => db.files.filter((file) => matches(file, where)).slice(0, take ?? undefined).map((file) => ({ ...file })),
+    count: async ({ where }: Row) => db.files.filter((file) => matches(file, where)).length,
     update: async ({ where, data }: Row) => {
       const row = db.files.find((file) => file.id === where.id);
       if (!row) throw new Error('not found');
@@ -122,7 +130,32 @@ const client: Row = {
       return { count: data.length };
     },
   },
-  $transaction: async (steps: Promise<unknown>[]) => Promise.all(steps),
+  nearbySharedItem: {
+    findMany: async ({ where }: Row) => db.shared.filter((fileId) => where.fileId.in.includes(fileId)).map((fileId) => ({ fileId })),
+  },
+  botFileRemoval: {
+    createMany: async ({ data }: Row) => {
+      for (const file of data) if (!db.removals.some((row) => row.bucket === file.bucket && row.fileId === file.fileId)) db.removals.push({ ...file });
+      return { count: data.length };
+    },
+    updateMany: async ({ where, data }: Row) => {
+      const hit = db.removals.filter((row) => row.waitsForLists === where.waitsForLists && where.OR.some((one: Row) => one.bucket === row.bucket && one.fileId === row.fileId));
+      for (const row of hit) Object.assign(row, data);
+      return { count: hit.length };
+    },
+  },
+  $executeRaw: async () => 0,
+  // The one raw question asked of this database: where a kept link still ends in one of these uploader ids (lib/brick-files)
+  $queryRaw: async (_strings: unknown, ...parts: { values: string[] }[]) => {
+    const ids = parts[parts.length - 1];
+    const last = (value: unknown) => String(value).split('?')[0].replace(/^.*\//, '');
+    const named = [
+      ...db.files.filter((file) => file.url).map((file) => ({ id: last(file.url), user_id: null })),
+      ...db.shared.map((fileId) => ({ id: last(fileId), user_id: 'someone-else' })),
+    ];
+    return named.filter((one) => ids.values.includes(one.id));
+  },
+  $transaction: async (steps: Promise<unknown>[] | ((tx: Row) => Promise<unknown>)) => (typeof steps === 'function' ? steps(client) : Promise.all(steps)),
 };
 
 export const fakePrisma = client;

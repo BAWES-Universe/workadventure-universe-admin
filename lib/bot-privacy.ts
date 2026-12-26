@@ -160,12 +160,12 @@ function isStaleLegacyForget(row: { reportedAt: Date | null }, now: number): boo
  * Orbit was out of reach). A bot server older than the route never reports, so until it is updated a forgotten person
  * who talks to the bot again is not saved; the game release that reports follows this one right away and clears the rows.
  */
-export async function takeForgets(botId: string): Promise<Forgetting> {
+export async function takeForgets(botId: string, db: Prisma.TransactionClient = prisma): Promise<Forgetting> {
   const now = Date.now();
-  const rows = await prisma.botMemoryForget.findMany({ where: { botId }, select: { id: true, userUuid: true, reportedAt: true } });
+  const rows = await db.botMemoryForget.findMany({ where: { botId }, select: { id: true, userUuid: true, reportedAt: true } });
   const stale = rows.filter((row) => isStaleLegacyForget(row, now));
   if (stale.length > 0) {
-    await prisma.botMemoryForget.deleteMany({ where: { id: { in: stale.map((row) => row.id) } } });
+    await db.botMemoryForget.deleteMany({ where: { id: { in: stale.map((row) => row.id) } } });
   }
   const live = rows.filter((row) => !stale.includes(row));
   return {

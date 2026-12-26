@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { forgetFilesWhere } from '@/lib/bot-files';
+import { forgetFilesWhere, nextFileNumber } from '@/lib/bot-files';
+import { deleteFileRowsIn, inStoredDeletes } from '@/lib/brick-files';
 import { corsHeaders } from '@/lib/cors';
 
 export const runtime = 'nodejs';
@@ -50,29 +51,38 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return json(request, { error: 'Forget is for Bricks whose chat telemetry is off.' }, 409);
     }
 
+    // The mark, the memory and the files go together or not at all: a step that fails leaves everything, the button too
     if ('everyone' in parsed.data) {
-      const [, deleted] = await prisma.$transaction([
-        prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
-        prisma.botsMemory.deleteMany({ where: { botId: id } }),
-        prisma.botFile.deleteMany({ where: forgetFilesWhere(id, 'everyone') }),
-      ]);
-      return json(request, { forgotten: deleted.count, everyone: true });
+      const files = forgetFilesWhere(id, 'everyone');
+      const deleted = await inStoredDeletes(async (tx) => {
+        await tx.botMemoryForget.create({ data: { botId: id, userUuid: null } });
+        const rows = await tx.botsMemory.deleteMany({ where: { botId: id } });
+        await deleteFileRowsIn(tx, files);
+        // Again with the counter held, for one that was being added: it is written by now, or will see the mark. The first
+        // look takes out all the others, so the counter is not held for long
+        await nextFileNumber(tx, id);
+        await deleteFileRowsIn(tx, files);
+        return rows.count;
+      });
+      return json(request, { forgotten: deleted, everyone: true });
     }
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
-    // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
-    const [, deleted] = await prisma.$transaction([
-      prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),
-      prisma.botsMemory.deleteMany({ where: { id: person.id } }),
-      prisma.botFile.deleteMany({ where: forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId }) }),
+    const files = forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId });
+    const deleted = await inStoredDeletes(async (tx) => {
+      await tx.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } });
+      // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
+      const rows = await tx.botsMemory.deleteMany({ where: { id: person.id } });
+      await deleteFileRowsIn(tx, files);
+      await nextFileNumber(tx, id);
+      await deleteFileRowsIn(tx, files);
       // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
       // people still named on it
-      ...(person.userUuid
-        ? [prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`]
-        : []),
-    ]);
-    return json(request, { forgotten: deleted.count, everyone: false });
+      if (person.userUuid) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`;
+      return rows.count;
+    });
+    return json(request, { forgotten: deleted, everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
     console.error('Error forgetting bot memory:', error);
