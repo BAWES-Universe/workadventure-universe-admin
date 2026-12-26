@@ -241,14 +241,14 @@ export async function listBrickFilesPage(
  * the bot server has taken it out of the uploader (see pendingFileRemovals for when it is asked to).
  */
 export async function deleteSentFile(botId: string, userId: string, fileId: string): Promise<boolean> {
-  const row = await prisma.botFile.findFirst({ where: { id: fileId, botId, ownerId: userId, source: 'person' }, select: { id: true, bucket: true, fileId: true } });
+  const row = await prisma.botFile.findFirst({ where: { id: fileId, botId, ownerId: userId, source: 'person' }, select: { id: true } });
   if (!row) return false;
-  const { bucket, fileId: stored } = row;
   return prisma.$transaction(async (tx) => {
+    const copies = await copiesOfFiles(tx, Prisma.sql`f."id" = ${row.id}`);
     const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
     if (deleted.count === 0) return false;
-    // Written down even while another row still opens the same stored file: it waits there until none does
-    if (bucket && stored) await askForSentCopies(tx, [{ botId, bucket, fileId: stored }]);
+    // Written down even while another row still opens the same stored file: it waits there, for a time (pendingFileRemovals)
+    await askForSentCopies(tx, copies);
     return true;
   });
 }
@@ -281,11 +281,23 @@ export const fileRowsWithCopy = (): Prisma.Sql => {
   const own = Prisma.sql`"bucket" <> '' AND "file_id" <> ''`;
   const linked = endOfLink(Prisma.sql`"url"`);
   return Prisma.sql`(
-    SELECT "bot_id", "source", "chat_kind",
+    SELECT "id", "bot_id", "source", "chat_kind",
       CASE WHEN ${own} THEN "bucket" ELSE 'link' END AS "bucket",
       CASE WHEN ${own} THEN "file_id" WHEN "url" ~ '^[A-Za-z][A-Za-z0-9+.-]*:' AND ${linked} ~* ${UPLOADER_FILE_ID.source} THEN ${linked} END AS "file_id"
     FROM "bot_files")`;
 };
+
+/** The stored copies of the file rows that match, a link to an uploader file included: what a removal is asked for. */
+export async function copiesOfFiles(tx: Prisma.TransactionClient, rows: Prisma.Sql): Promise<{ botId: string; bucket: string; fileId: string }[]> {
+  return tx.$queryRaw`SELECT f."bot_id" AS "botId", f."bucket", f."file_id" AS "fileId" FROM ${fileRowsWithCopy()} f
+    WHERE f."file_id" IS NOT NULL AND ${rows}`;
+}
+
+/**
+ * How long a removal can be held back, by another file row that still opens the same upload or by a list of what was shared
+ * nearby: the usual month to carry out an erasure. Then the file goes, whoever still names it.
+ */
+export const REMOVAL_HOLD_DAYS = 30;
 
 /**
  * Lists what a person deletes (a file they sent, or their Brick) for the bot server to take out of the uploader. It leaves
@@ -297,7 +309,7 @@ export async function askForSentCopies(tx: Prisma.TransactionClient, files: { bo
   // In parts: one statement takes only so many values, and a Brick can have any number of files
   for (let from = 0; from < files.length; from += 1000) {
     const named = files.slice(from, from + 1000).map(({ bucket, fileId }) => ({ bucket, fileId }));
-    await tx.botFileRemoval.updateMany({ where: { listsHoldUntil: { not: null }, OR: named }, data: { listsHoldUntil: null } });
+    await tx.botFileRemoval.updateMany({ where: { waitsForLists: true, OR: named }, data: { waitsForLists: false } });
   }
 }
 
@@ -310,20 +322,24 @@ export interface FileRemoval {
 /**
  * What the bot server still has to take out of the uploader, the oldest first. One whose stored file a bot's list still
  * names, by its id or at the end of its link, waits (two bots in one nearby chat keep the same upload), and one asked
- * for by deleting a room bot also waits while a list of what was shared nearby names it: however that last row goes (deleted, its bot or room
- * deleted, a Forget, its days up), the file is handed out then. The uploader takes a file out by its id alone.
- * A full batch goes to the back of the list once read, so ones the uploader keeps refusing never hold up the rest.
+ * for by deleting a room bot also waits while a list of what was shared nearby names it. However that last row goes
+ * (deleted, its bot or room deleted, a Forget, its days up), the file is handed out then, and REMOVAL_HOLD_DAYS after it
+ * was asked for it is handed out whatever still names it: anyone who knows an upload's id can make a row that names it.
+ * The uploader takes a file out by its id alone. A full batch goes to the back of the list once read, so ones the uploader
+ * keeps refusing never hold up the rest.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
+  // Joined, not looked up row by row: both sets of names can be large
   const removals = await prisma.$queryRaw<FileRemoval[]>`
     WITH "asked" AS (
-        SELECT "id", "bot_id", "bucket", "file_id", "created_at", "lists_hold_until" FROM "bot_file_removal_queue"
-        UNION ALL SELECT "id", "bot_id", "bucket", "file_id", "created_at", NULL FROM "bot_file_removals"),
-      "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS}),
-      "listed" AS (${listedFileIds()})
+        SELECT "id", "bot_id", "bucket", "file_id", "created_at", "asked_at", "waits_for_lists" FROM "bot_file_removal_queue"
+        UNION ALL SELECT "id", "bot_id", "bucket", "file_id", "created_at", "created_at", false FROM "bot_file_removals"),
+      "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ${ROW_LINK_IDS}),
+      "listed" AS (SELECT DISTINCT "id" FROM (${listedFileIds()}) AS "items")
     SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "asked" r
-    WHERE NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
-      AND NOT (r."lists_hold_until" IS NOT NULL AND r."lists_hold_until" > (now() AT TIME ZONE 'utc') AND r."file_id" IN (SELECT "id" FROM "listed" WHERE "id" IS NOT NULL))
+    LEFT JOIN "named" n ON n."id" = r."file_id"
+    LEFT JOIN "listed" l ON l."id" = r."file_id" AND r."waits_for_lists"
+    WHERE (r."asked_at" <= (now() AT TIME ZONE 'utc') - ${REMOVAL_HOLD_DAYS} * interval '1 day' OR (n."id" IS NULL AND l."id" IS NULL))
     ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
     ORDER BY r."created_at" LIMIT ${take}`;
   if (removals.length === take) {
