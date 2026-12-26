@@ -57,7 +57,7 @@ services:
       PUBLIC_MAP_STORAGE_URL: ${PUBLIC_MAP_STORAGE_URL:-http://map-storage.workadventure.localhost}
       MAP_STORAGE_API_TOKEN: ${MAP_STORAGE_API_TOKEN}
       PLAY_URL: ${PLAY_URL:-http://play.workadventure.localhost}
-      UPLOADER_URL: ${UPLOADER_URL:-http://uploader.workadventure.localhost}
+      UPLOADER_URL: ${UPLOADER_URL:-}
       S3_CDN_USER_REFS_PUBLIC_URL: ${S3_CDN_USER_REFS_PUBLIC_URL:-}
       S3_CDN_BOT_GENS_PUBLIC_URL: ${S3_CDN_BOT_GENS_PUBLIC_URL:-}
     ports:

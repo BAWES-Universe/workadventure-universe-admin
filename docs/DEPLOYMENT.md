@@ -108,6 +108,11 @@ MAP_STORAGE_API_TOKEN=your-token
 PUBLIC_MAP_STORAGE_URL=https://map-storage.example.com
 PLAY_URL=https://play.example.com
 NEXT_PUBLIC_PLAY_URL=https://play.example.com
+# The uploader's public address, exactly as the uploader has it (its UPLOADER_URL). Needed so that deleting a file kept
+# only as a link also removes it from the uploader. Where its buckets are public, set those two addresses as well.
+UPLOADER_URL=https://uploader.example.com
+S3_CDN_USER_REFS_PUBLIC_URL=
+S3_CDN_BOT_GENS_PUBLIC_URL=
 START_ROOM_URL=https://example.com/start.tmj
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```

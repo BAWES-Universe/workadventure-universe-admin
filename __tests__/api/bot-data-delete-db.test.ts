@@ -17,7 +17,7 @@ import { BOT_FILES_DELETE_LOCK, deleteWithBotData, FORGET_BATCH, forgetNotice, t
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
-import { askForSentCopies, confirmFileRemovals, deleteSentFile, pendingFileRemovals, REMOVAL_HOLD_DAYS } from '@/lib/brick-files';
+import { askForSentCopies, confirmFileRemovals, deleteSentFile, pendingFileRemovals, LISTS_HOLD_DAYS } from '@/lib/brick-files';
 import { forgetItemKey, saveMemoryRow } from '@/lib/bot-memory-person';
 import { POST as saveMemory } from '@/app/api/bots/memory/[id]/route';
 import { POST as saveConversation } from '@/app/api/bots/[id]/conversations/route';
@@ -187,9 +187,6 @@ run('bot data goes for good (real database)', () => {
   });
 
   const handedOut = async (botId: string) => (await pendingFileRemovals(botId)).map((one) => one.fileId);
-  // As if the removal had been asked for this many days ago: its end date moves back with it
-  const askedDaysAgo = (fileId: string, days: number) =>
-    prisma.botFileRemoval.updateMany({ where: { fileId, heldUntil: { not: null } }, data: { heldUntil: new Date(Date.now() + (REMOVAL_HOLD_DAYS - days) * DAY) } });
   const listFor = (userId: string, itemKey: string, fileId: string) =>
     prisma.nearbySharedItem.create({ data: { userId, itemKey, kind: 'file', name: 'n', senderName: 's', sentAt: new Date(), fileId: `chat/${fileId}` } });
 
@@ -227,67 +224,137 @@ run('bot data goes for good (real database)', () => {
     await listFor(ownerId, kept, kept);
     await deleteWithBotData({ id: gone }, (tx) => tx.bot.deleteMany({ where: { id: gone } }));
 
-    await askedDaysAgo(kept, REMOVAL_HOLD_DAYS - 1);
-    expect(await handedOut(gone)).toEqual([]);
-    await askedDaysAgo(kept, REMOVAL_HOLD_DAYS + 1);
+    const row = await prisma.botFileRemoval.findFirstOrThrow({ where: { fileId: kept } });
+    expect(Math.round((row.listsHoldUntil!.getTime() - Date.now()) / DAY)).toBe(LISTS_HOLD_DAYS);
+    await prisma.botFileRemoval.update({ where: { id: row.id }, data: { listsHoldUntil: new Date(Date.now() - 60_000) } });
+
     expect(await handedOut(gone)).toEqual([kept]);
     await prisma.nearbySharedItem.deleteMany({ where: { itemKey: kept } });
     await prisma.botFileRemoval.deleteMany({ where: { botId: gone } });
   });
 
-  // Anyone who knows an upload's id can have their Brick keep a link that ends in it, on any host
-  it.each(['its own id', 'a link ending in it'])('holds it for a month at most while another row names it by %s', async (how) => {
-    const brick = (await createBrick({ ownerId, name: 'Asks' })).id;
-    const other = await newBot();
-    const wanted = `${randomUUID()}.pdf`;
-    const row = { ownerId, source: 'person', kind: 'document', name: 'n.pdf', chatKind: 'dm', chatRef: 'dm-1' };
-    const mine = await prisma.botFile.create({ data: { ...row, botId: brick, number: ++fileNumber, bucket: 'chat', fileId: wanted } });
-    const where = how === 'its own id' ? { bucket: 'x', fileId: wanted } : { url: `https://elsewhere.example/a/${wanted}?v=1` };
-    await prisma.botFile.create({ data: { ...row, botId: other, number: ++fileNumber, ...where } });
+  const rowFor = (botId: string, person: string | null, data: Record<string, unknown>) =>
+    prisma.botFile.create({ data: { botId, ownerId: person, number: ++fileNumber, source: 'person', kind: 'document', name: 'n.pdf', chatKind: 'nearby', chatRef: 'bubble', ...data } });
+  const someoneElse = async () => (await prisma.user.create({ data: { uuid: `other-${randomUUID()}` } })).id;
+  const brickOf = async (person: string) => (await createBrick({ ownerId: person, name: 'Listens' })).id;
+  const dropBrick = async (botId: string, person: string) => {
+    await deleteBrick(botId, person, new Date(Date.now() - 30 * DAY));
+    expect(await purgeBrick(botId)).toBe('purged');
+  };
+  const clearFile = async (id: string) => {
+    await prisma.botFile.deleteMany({ where: { OR: [{ fileId: id }, { url: { contains: id } }] } });
+    await prisma.botFileRemoval.deleteMany({ where: { fileId: id } });
+  };
 
-    expect(await deleteSentFile(brick, ownerId, mine.id)).toBe(true);
-    expect(await handedOut(brick)).toEqual([]);
-    await askedDaysAgo(wanted, REMOVAL_HOLD_DAYS + 1);
-    expect(await handedOut(brick)).toEqual([wanted]);
-    await prisma.botFile.deleteMany({ where: { botId: other } });
-    await prisma.botFileRemoval.deleteMany({ where: { fileId: wanted } });
+  // Anyone who knows an upload's id can have their Brick keep it, or a link ending in it on any host
+  it('never holds a delete up for a row of someone else, however it names the file', async () => {
+    const other = await someoneElse();
+    const mine = await brickOf(ownerId);
+    const theirs = await brickOf(other);
+    const wanted = `${randomUUID()}.pdf`;
+    // Theirs first: who came first says nothing about who sent it
+    await rowFor(theirs, other, { bucket: 'chat', fileId: wanted, createdAt: new Date(Date.now() - DAY) });
+    await rowFor(theirs, other, { url: `https://play.example/uploader/upload-file/${wanted}` });
+    await rowFor(theirs, other, { url: `https://elsewhere.example/a/${wanted}` });
+    const own = await rowFor(mine, ownerId, { bucket: 'chat', fileId: wanted });
+    // Nor does my own link somewhere else count as still having it
+    await rowFor(mine, ownerId, { url: `https://elsewhere.example/b/${wanted}` });
+
+    expect(await deleteSentFile(mine, ownerId, own.id)).toBe(true);
+
+    expect(await handedOut(mine)).toEqual([wanted]);
+    await clearFile(wanted);
   });
 
-  // Two Bricks that heard a file nearby both list it under whoever sent it; only the sender's own delete ends by a date
-  it.each(['the file', 'the Brick'])('never takes a file from under another row for someone who did not bring it, deleting %s', async (what) => {
-    const sender = await prisma.user.create({ data: { uuid: `sender-${randomUUID()}` } });
-    const theirs = (await createBrick({ ownerId: sender.id, name: 'Sender' })).id;
-    const mine = (await createBrick({ ownerId, name: 'Listener' })).id;
+  it('waits while the same person still lists the file in another Brick, and goes with the last', async () => {
+    const one = await brickOf(ownerId);
+    const two = await brickOf(ownerId);
     const wanted = `${randomUUID()}.pdf`;
-    const row = { source: 'person', kind: 'document', name: 'n.pdf', chatKind: 'nearby', chatRef: 'bubble', bucket: 'chat', fileId: wanted };
-    const earlier = new Date(Date.now() - DAY);
-    await prisma.botFile.create({ data: { ...row, botId: theirs, ownerId: sender.id, number: ++fileNumber, createdAt: earlier } });
-    // What a listener's Brick lists as its owner's own, passed on after
-    const passedOn = await prisma.botFile.create({ data: { ...row, botId: mine, ownerId, number: ++fileNumber } });
+    const first = await rowFor(one, ownerId, { bucket: 'chat', fileId: wanted });
+    const second = await rowFor(two, ownerId, { bucket: 'chat', fileId: wanted });
 
-    if (what === 'the file') {
-      expect(await deleteSentFile(mine, ownerId, passedOn.id)).toBe(true);
-    } else {
-      await deleteBrick(mine, ownerId, new Date(Date.now() - 30 * DAY));
-      expect(await purgeBrick(mine)).toBe('purged');
-    }
-    const [queued] = await prisma.botFileRemoval.findMany({ where: { fileId: wanted } });
-    expect(queued.heldUntil).toBeNull();
-    // Long after, still not handed out
-    await prisma.botFileRemoval.update({ where: { id: queued.id }, data: { createdAt: new Date(Date.now() - 400 * DAY) } });
-    expect(await handedOut(mine)).toEqual([]);
+    expect(await deleteSentFile(one, ownerId, first.id)).toBe(true);
+    expect(await handedOut(one)).toEqual([]);
+    expect(await deleteSentFile(two, ownerId, second.id)).toBe(true);
+    expect(await handedOut(one)).toEqual([wanted]);
+    await clearFile(wanted);
+  });
 
-    // The sender asks too: now it ends by a date, counted from their asking
-    const own = await prisma.botFile.findFirstOrThrow({ where: { botId: theirs } });
-    await prisma.botFile.create({ data: { ...row, botId: await newBot(), ownerId: null, number: ++fileNumber } });
-    expect(await deleteSentFile(theirs, sender.id, own.id)).toBe(true);
-    await askedDaysAgo(wanted, REMOVAL_HOLD_DAYS - 1);
+  // Both Bricks list it under whoever sent it
+  it('keeps a file two Bricks heard from someone while either still lists it', async () => {
+    const [sender, other] = [await someoneElse(), await someoneElse()];
+    const mine = await brickOf(ownerId);
+    const theirs = await brickOf(other);
+    const heard = `${randomUUID()}.pdf`;
+    await rowFor(mine, sender, { bucket: 'chat', fileId: heard });
+    await rowFor(theirs, sender, { bucket: 'chat', fileId: heard });
+
+    await dropBrick(mine, ownerId);
     expect(await handedOut(mine)).toEqual([]);
-    await askedDaysAgo(wanted, REMOVAL_HOLD_DAYS + 1);
+    await dropBrick(theirs, other);
+    // One removal for one sender, listed under the Brick that asked first
+    expect([...(await handedOut(mine)), ...(await handedOut(theirs))]).toEqual([heard]);
+    await clearFile(heard);
+  });
+
+  it('does not let one person asking first stop another person\'s delete', async () => {
+    const other = await someoneElse();
+    const mine = await brickOf(ownerId);
+    const theirs = await brickOf(other);
+    const wanted = `${randomUUID()}.pdf`;
+    const passedOn = await rowFor(theirs, other, { bucket: 'chat', fileId: wanted });
+    await rowFor(theirs, other, { bucket: 'chat', fileId: wanted });
+    const own = await rowFor(mine, ownerId, { bucket: 'chat', fileId: wanted });
+    expect(await deleteSentFile(theirs, other, passedOn.id)).toBe(true);
+
+    expect(await deleteSentFile(mine, ownerId, own.id)).toBe(true);
+
     expect(await handedOut(mine)).toEqual([wanted]);
-    await prisma.botFile.deleteMany({ where: { fileId: wanted } });
-    await prisma.botFileRemoval.deleteMany({ where: { fileId: wanted } });
-    await prisma.brickPurge.deleteMany({ where: { botId: mine } });
+    await clearFile(wanted);
+  });
+
+  it('takes a file kept only as a link from under nobody who still opens or lists it', async () => {
+    const other = await someoneElse();
+    const mine = await brickOf(ownerId);
+    const theirs = await brickOf(other);
+    const id = `${randomUUID()}.pdf`;
+    const url = `https://play.example/uploader/upload-file/${id}`;
+    await rowFor(mine, ownerId, { url });
+    const passedOn = await rowFor(theirs, other, { url });
+    await listFor(ownerId, id, id);
+
+    expect(await deleteSentFile(theirs, other, passedOn.id)).toBe(true);
+    expect(await handedOut(theirs)).toEqual([]);
+    await prisma.botFile.deleteMany({ where: { botId: mine } });
+    expect(await handedOut(theirs)).toEqual([]);
+    await prisma.nearbySharedItem.deleteMany({ where: { itemKey: id } });
+    expect(await handedOut(theirs)).toEqual([id]);
+    await clearFile(id);
+  });
+
+  // Another change lists rows that may have to wait in the older table, under a column of its own there
+  it('lets a marked row of the older table wait while a list or a file row names it', async () => {
+    const [{ there }] = await prisma.$queryRaw<{ there: boolean }[]>`SELECT EXISTS (SELECT 1 FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name = 'bot_file_removals' AND column_name = 'waits_for_lists') AS "there"`;
+    if (!there) await prisma.$executeRaw`ALTER TABLE "bot_file_removals" ADD COLUMN "waits_for_lists" BOOLEAN NOT NULL DEFAULT false`;
+    const other = await newBot();
+    const [marked, plain] = [`marked-${randomUUID()}`, `plain-${randomUUID()}`];
+    try {
+      for (const fileId of [marked, plain]) await prisma.botFileRemovalEarlier.create({ data: { botId: other, bucket: 'chat', fileId } });
+      await prisma.$executeRaw`UPDATE "bot_file_removals" SET "waits_for_lists" = true WHERE "file_id" = ${marked}`;
+      await listFor(ownerId, marked, marked);
+      await listFor(ownerId, plain, plain);
+
+      expect(await handedOut(other)).toEqual([plain]);
+      await prisma.nearbySharedItem.deleteMany({ where: { itemKey: marked } });
+      expect((await handedOut(other)).sort()).toEqual([marked, plain].sort());
+      await file(other, plain);
+      expect(await handedOut(other)).toEqual([marked]);
+    } finally {
+      await prisma.nearbySharedItem.deleteMany({ where: { itemKey: { in: [marked, plain] } } });
+      await prisma.botFileRemovalEarlier.deleteMany({ where: { botId: other } });
+      if (!there) await prisma.$executeRaw`ALTER TABLE "bot_file_removals" DROP COLUMN "waits_for_lists"`;
+    }
   });
 
   it('hands out what the release before listed as that release would, whatever names it', async () => {
@@ -350,7 +417,7 @@ run('bot data goes for good (real database)', () => {
   });
 
   it('asks for more copies at once than one statement can name', async () => {
-    const files = Array.from({ length: 18_000 }, (_, index) => ({ botId: `many-${tag}`, bucket: 'chat', fileId: `many-${tag}-${index}`, first: index % 2 === 0 }));
+    const files = Array.from({ length: 18_000 }, (_, index) => ({ botId: `many-${tag}`, bucket: 'chat', fileId: `many-${tag}-${index}`, sender: ownerId }));
 
     await prisma.$transaction((tx) => askForSentCopies(tx, files), { timeout: 60_000 });
 
@@ -363,12 +430,12 @@ run('bot data goes for good (real database)', () => {
     const roomBot = await newBot();
     const brick = (await createBrick({ ownerId, name: 'Own' })).id;
     const shared = `own-${randomUUID()}`;
-    await file(roomBot, shared);
-    await prisma.botFile.create({ data: { botId: brick, ownerId, number: ++fileNumber, source: 'person', kind: 'document', name: 'notes.txt', chatKind: 'dm', chatRef: 'dm-1', bucket: 'chat', fileId: shared } });
+    for (const botId of [roomBot, brick])
+      await prisma.botFile.create({ data: { botId, ownerId, number: ++fileNumber, source: 'person', kind: 'document', name: 'notes.txt', chatKind: 'dm', chatRef: 'dm-1', bucket: 'chat', fileId: shared } });
     await listFor(ownerId, shared, shared);
     await deleteWithBotData({ id: roomBot }, (tx) => tx.bot.deleteMany({ where: { id: roomBot } }));
     // (with the Brick's row there, the room bot's delete asks for nothing)
-    await prisma.botFileRemoval.create({ data: { botId: roomBot, bucket: 'chat', fileId: shared, waitsForLists: true } });
+    await prisma.botFileRemoval.create({ data: { botId: roomBot, bucket: 'chat', fileId: shared, heldFor: ownerId, waitsForLists: true, listsHoldUntil: new Date(Date.now() + DAY) } });
 
     if (what === 'the file') {
       const row = await prisma.botFile.findFirstOrThrow({ where: { botId: brick } });
@@ -378,7 +445,7 @@ run('bot data goes for good (real database)', () => {
       expect(await purgeBrick(brick)).toBe('purged');
     }
 
-    expect((await prisma.botFileRemoval.findMany({ where: { fileId: shared } })).map((row) => row.waitsForLists)).toEqual([false]);
+    expect((await prisma.botFileRemoval.findMany({ where: { fileId: shared } })).map((row) => [row.waitsForLists, row.listsHoldUntil])).toEqual([[false, null]]);
     await prisma.nearbySharedItem.deleteMany({ where: { itemKey: shared } });
     await prisma.botFileRemoval.deleteMany({ where: { fileId: shared } });
   });

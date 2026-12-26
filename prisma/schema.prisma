@@ -3255,14 +3255,14 @@ model BotFileRemoval {
   bucket    String   @db.VarChar(255)
   fileId    String   @map("file_id") @db.VarChar(255)
   createdAt DateTime @default(now()) @map("created_at")
-  // Set when the one who first brought the file asked: whatever holds it back does so until then at most. Null: it waits for
-  // as long as something names the file (lib/brick-files.ts)
-  heldUntil DateTime? @map("held_until")
-  // Deleting a room bot asked for it, not the person who sent the file: it also waits while a list of what was shared nearby
-  // names it
-  waitsForLists Boolean @default(false) @map("waits_for_lists")
+  // Who sent the file that asked for this: while a row of theirs still names the upload, it waits (lib/brick-files.ts)
+  heldFor   String   @default("") @map("held_for") @db.VarChar(320)
+  // Not asked for by a person (a room bot was deleted): it also waits while a list of what was shared nearby names it,
+  // until listsHoldUntil at most when that is set
+  waitsForLists  Boolean   @default(false) @map("waits_for_lists")
+  listsHoldUntil DateTime? @map("lists_hold_until")
 
-  @@unique([bucket, fileId])
+  @@unique([bucket, fileId, heldFor])
   @@index([createdAt])
   @@map("bot_file_removal_queue")
 }
