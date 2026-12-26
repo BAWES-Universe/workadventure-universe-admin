@@ -57,25 +57,31 @@ const LINE_BREAKS = /\r\n?|[\u000b\u000c\u0085\u2028\u2029\t]/g;
  * "Basic x" where x is valid Base64 that DECODES to text holding a colon: a user-id and password pair (RFC 7617), however short ("Basic YTpi" is `a:b`). Decoded because the look of the characters cannot tell a short pair from
  * a word; an ordinary word after "Basic" is nearly never padded Base64 of readable text with a colon, so "Basic information" and "Basic data" stay visible (CodeRabbit on #1025, d522f4b3 pass, N16).
  */
-// Also a registry login kept as "auth": "..." or _auth=...
-const BASIC_RUN = /(?:\bbasic\s+|(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*["']?)([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
-function basicCredential(text: string): boolean {
-  for (const found of text.matchAll(BASIC_RUN)) {
-    const run = found[1].replace(/-/g, '+').replace(/_/g, '/');
-    const bare = run.replace(/=+$/, '');
-    // Valid Base64: whole groups of four, with the padding the length needs (a run that is not is a word)
-    if (!/^[A-Za-z0-9+/]+$/.test(bare) || run.length % 4 !== 0 || run.length - bare.length > 2) continue;
-    try {
-      const bytes = Buffer.from(run, 'base64');
-      const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      // Canonical: the run is exactly what that text encodes to (a word whose last character carries stray bits is not an encoding of anything, and "Basic Zm9v" style words are not mistaken for one)
-      if (bytes.toString('base64') !== run) continue;
-      if (decoded.includes(':') && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(decoded)) return true;
-    } catch {
-      // Not text: a word that happens to be made of Base64 characters
-    }
+const BASIC_RUN = /\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
+// A registry login kept as "auth": "..." or _auth=..., also with its value on the next line; often written without its padding
+const AUTH_RUN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*["']?([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
+const AUTH_OPEN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*["']?\s*$/i;
+
+function login(found: string, unpadded: boolean): boolean {
+  let run = found.replace(/-/g, '+').replace(/_/g, '/');
+  if (unpadded && !run.includes('=')) run += '='.repeat((4 - (run.length % 4)) % 4);
+  const bare = run.replace(/=+$/, '');
+  // Valid Base64: whole groups of four, with the padding the length needs (a run that is not is a word)
+  if (!/^[A-Za-z0-9+/]+$/.test(bare) || run.length % 4 !== 0 || run.length - bare.length > 2) return false;
+  try {
+    const bytes = Buffer.from(run, 'base64');
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    // Canonical: the run is exactly what that text encodes to (a word whose last character carries stray bits is not an encoding of anything, and "Basic Zm9v" style words are not mistaken for one)
+    if (bytes.toString('base64') !== run) return false;
+    return decoded.includes(':') && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(decoded);
+  } catch {
+    // Not text: a word that happens to be made of Base64 characters
+    return false;
   }
-  return false;
+}
+
+function basicCredential(text: string): boolean {
+  return [...text.matchAll(BASIC_RUN)].some((found) => login(found[1], false)) || [...text.matchAll(AUTH_RUN)].some((found) => login(found[1], true));
 }
 
 /** True when the text carries a shape that is a secret whatever else is around it (a key, a token, a credential in a header, flag or address, or a shell assignment, at the start of any of its lines). */
@@ -108,7 +114,7 @@ export function cleanStepLabel(label: string | null | undefined): string | null 
 }
 
 /** A secret's name, one definition for every rule here (lib/computer-look-script says the same). Every repeat has a limit, so a very long line stays quick. */
-const NAMES_SOURCE = String.raw`(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token|_auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[A-Za-z0-9_-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))`;
+const NAMES_SOURCE = String.raw`(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token|(?<![a-z])auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[A-Za-z0-9_-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))`;
 
 /** A password or key written as a setting in a file (`password: x`, `API_KEY = "x"`, `"token": "x"`, `PIN: 4821`), which the shapes above do not catch outside a command. */
 const NAMED_SECRET = new RegExp(NAMES_SOURCE + String.raw`["']?\s*(?::|=>|=)\s*["']?[^\s"']`, 'i');
@@ -230,6 +236,45 @@ function opened(line: string): { part: boolean; held: Held | null } {
   return { part, held: { indent: indentOf(line), ...open, next: slash || (empty && !open.quote && !open.depth), deeper: empty || SETTING.test(line), items: false } };
 }
 
+/** A setting written as two entries of one record, as `- name: DB_PASSWORD` then `value: x`, or in JSON: the value is hidden, whichever of the two comes first. */
+const PAIR_NAME = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?(?:name|key)["']?\s*[:=]\s*["']?([^"'\n,{}]{1,200})/gi;
+const PAIR_VALUE = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?value["']?\s*[:=]/i;
+const RECORD_LINES = 8;
+
+function pairLines(lines: string[]): Set<number> {
+  const hidden = new Set<number>();
+  // The line of the value, and the lines it runs on to
+  const valueAt = (at: number, end: number) => {
+    if (hidden.has(at)) return;
+    hidden.add(at);
+    const rest = lines[at].slice(end);
+    let { quote, depth } = leftOpen(rest, null, 0);
+    const deeper = NO_VALUE.test(rest.trim());
+    const indent = indentOf(lines[at]);
+    for (let after = at + 1; after < lines.length && !hidden.has(after) && (quote || depth || (deeper && (!lines[after].trim() || indentOf(lines[after]) > indent))); after++) {
+      if (quote || depth) ({ quote, depth } = leftOpen(lines[after], quote, depth));
+      hidden.add(after);
+    }
+  };
+  lines.forEach((line, at) => {
+    if (![...line.matchAll(PAIR_NAME)].some((found) => namesSecret(found[1]))) return;
+    const beside = PAIR_VALUE.exec(line);
+    if (beside) valueAt(at, beside.index + beside[0].length);
+    for (const step of [1, -1]) {
+      if (step === -1 && line.trimStart().startsWith('-')) continue;
+      for (let other = at + step, read = 0; read < RECORD_LINES && other >= 0 && other < lines.length; other += step, read++) {
+        const text = lines[other].trim();
+        if (!text || /^[}\]{]/.test(text) || lines[other].search(PAIR_NAME) >= 0) break;
+        if (step === 1 && (indentOf(lines[other]) < indentOf(line) || (text.startsWith('-') && indentOf(lines[other]) <= indentOf(line)))) break;
+        const value = PAIR_VALUE.exec(lines[other]);
+        if (value) valueAt(other, value.index + value[0].length);
+        if (step === -1 && text.startsWith('-')) break;
+      }
+    }
+  });
+  return hidden;
+}
+
 /**
  * Secrets written as markup are found in the text as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag
  * (lib/computer-look-script says the same).
@@ -245,6 +290,9 @@ const SECRET_WORD = new RegExp(NAMES_SOURCE, 'i');
 const CAMEL = /(?<=[a-z])(?=[A-Z])/g;
 const ONE_WORD_LINE = /[^\s<]+[ \t\r]*(?=\n|$)/y;
 /** Parts of a web page: one of these named for a password box holds the page's words, not the password. */
+/** Elements that are a value: named by their id for a secret, their own words are it. And those inside such a one that carry its value. */
+const DATA_TAGS = ['add', 'constant', 'data', 'entry', 'env', 'field', 'item', 'param', 'parameter', 'prop', 'property', 'secret', 'setting', 'string', 'value', 'var', 'variable'];
+const CARRIERS = ['constructor-arg', 'string', 'value'];
 const PAGE_TAGS = ['a', 'article', 'aside', 'body', 'br', 'button', 'dialog', 'div', 'fieldset', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'html', 'img', 'input', 'label', 'li', 'link', 'main', 'meta',
   'nav', 'ol', 'p', 'section', 'select', 'span', 'svg', 'table', 'tbody', 'td', 'textarea', 'tr', 'ul'];
 
@@ -348,6 +396,9 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
   };
   const spans: [number, number][] = [];
   const seen = new Set<number>();
+  // The elements named by their id for a secret, and the tags inside one
+  const byId = new Set<number>();
+  const under = new Set<number>();
   tags.forEach(({ kind, start, end, name, attributes }, at) => {
     if (kind === 'close') return;
     const closing = partner.get(at);
@@ -372,12 +423,20 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
     const holds = pairs.some((pair) => pair.key === 'value' && pair.value);
     const boxed = holds && pairs.some((pair) => pair.key === 'type' && pair.value.toLowerCase() === 'password');
     if (boxed || pairs.some((pair) => pair.value && namesSecret(pair.written))) spans.push([start, end]);
-    // A tag that says it is one: key="password", with the value beside it or inside it. So does an id, except on a part of a page, where it counts with a value or around one word
+    // A tag that says it is one: key="password", with the value beside it or inside it. An id says less: what is hidden for it is a value, not whatever the element happens to hold
     const called = pairs.some((pair) => (pair.key === 'name' || pair.key === 'key') && namesSecret(pair.value));
-    const known = pairs.some((pair) => pair.key === 'id' && namesSecret(pair.value));
-    const says = (called || known) && !PAGE_TAGS.includes(local);
-    if (called || says || (known && holds)) spans.push([start, end]);
-    if (last !== null && (says || ((called || known) && oneWord))) spans.push([start, last]);
+    // A value beginning with @ or { only points at one
+    const known = pairs.some((pair) => pair.key === 'id' && !pair.value.startsWith('@') && namesSecret(pair.value));
+    const carries = pairs.some((pair) => (pair.key === 'value' || pair.key === 'text') && pair.value && !/^[@{]/.test(pair.value));
+    const holder = parent.get(at);
+    if (holder !== undefined && (byId.has(holder) || under.has(holder))) {
+      under.add(at);
+      if (carries) spans.push([start, end]);
+      if (CARRIERS.includes(local)) spans.push(whole(at));
+    }
+    if (known) byId.add(at);
+    if (called || (known && carries)) spans.push([start, end]);
+    if (last !== null && ((called && (!PAGE_TAGS.includes(local) || oneWord)) || (known && (oneWord || (leaf && inner.trim().length > 0 && DATA_TAGS.includes(local)))))) spans.push([start, last]);
     // A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
     if ((local === 'key' || local === 'name') && leaf && last !== null && namesSecret(inner)) {
       spans.push([start, last]);
@@ -393,7 +452,6 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
           } else spans.push(whole(at + 2));
         }
       }
-      const holder = parent.get(at);
       if (holder !== undefined && !seen.has(holder) && !PAGE_TAGS.includes(localName(tags[holder].name))) {
         seen.add(holder);
         for (const one of values.get(holder) ?? []) spans.push(whole(one));
@@ -427,6 +485,9 @@ export function redactFileText(text: string): string {
   let held: Held | null = null;
   const readable = text.replace(PRIVATE_KEY_BLOCK, HIDDEN_LINE);
   const markup = markupLines(readable);
+  for (const number of pairLines(readable.split('\n'))) markup.add(number);
+  // The line after an "auth": that holds its login
+  let authOpen = false;
   return readable
     .split('\n')
     .map((line, number) => {
@@ -434,7 +495,16 @@ export function redactFileText(text: string): string {
       const ending = line.endsWith('\r') ? '\r' : '';
       const bare = line.slice(0, line.length - ending.length);
       let carried = false;
-      if (held) ({ part: carried, held } = carriedOn(held, bare));
+      if (authOpen && bare.trim()) {
+        carried = basicCredential(`auth: ${bare.trim().replace(/^["']+/, '')}`);
+        authOpen = false;
+      }
+      if (AUTH_OPEN.test(bare)) authOpen = true;
+      if (held) {
+        const on = carriedOn(held, bare);
+        carried ||= on.part;
+        held = on.held;
+      }
       if (!held?.quote && !held?.depth) {
         const start = opened(bare);
         if (start.held) {

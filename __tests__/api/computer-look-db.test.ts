@@ -236,6 +236,13 @@ run('a Brick looks at its own computer, in a real database', () => {
     await settled(before);
   });
 
+  it('a look that a fence turned away leaves nothing behind', async () => {
+    const before = await marks();
+    await withLooksHeldOff('turned-brick', async () => expect(await underLookLock('turned-brick', async () => 'sent')).toBe('fenced'));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await settled(before);
+  });
+
   it('a lost connection takes its live marks again, and leaves none behind', async () => {
     const before = await marks();
     let open!: () => void;
@@ -304,6 +311,57 @@ run('a Brick looks at its own computer, in a real database', () => {
       process.env.DATABASE_URL = direct;
     }
   }, 20_000);
+
+  /** Runs `run` while no new marking connection can be made (the pool's own connections go on). */
+  async function cutOff(run: (marks: () => Promise<number>) => Promise<void>) {
+    const direct = process.env.DATABASE_URL!;
+    const nowhere = new URL(direct);
+    nowhere.port = '1';
+    const marks = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n;
+    try {
+      await run(async () => { process.env.DATABASE_URL = nowhere.toString(); return marks(); });
+    } finally {
+      process.env.DATABASE_URL = direct;
+    }
+  }
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it('a mark lost while its look runs, with no way back, is held by the pool until the look ends', async () => {
+    await resetLookMarksForTests();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started = false;
+    const running = underLookLock('cut-off-brick', async () => { started = true; await gate; return 'sent'; });
+    for (let i = 0; i < 100 && !started; i++) await pause(20);
+    await cutOff(async (marks) => {
+      await marks();
+      await prisma.$queryRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+      await pause(600);
+      expect(await marks()).toBe(1);
+      let over = false;
+      const waiting = untilLookedElsewhere('cut-off-brick').then(() => { over = true; });
+      await pause(1_200);
+      expect(over).toBe(false);
+      release();
+      expect(await running).toBe('sent');
+      await waiting;
+      expect(await marks()).toBe(0);
+    });
+  }, 20_000);
+
+  it('many fences whose marks cannot be taken never use up the pool', async () => {
+    await resetLookMarksForTests();
+    await cutOff(async (marks) => {
+      await marks();
+      const answers = await Promise.all(Array.from({ length: 15 }, (_, n) => withLooksHeldOff(`full-${n}`, async () => {
+        await pause(200);
+        await prisma.$queryRaw`SELECT 1`;
+        return 'done';
+      })));
+      expect(answers).toEqual(Array(15).fill('done'));
+      expect(await marks()).toBe(0);
+    });
+  }, 30_000);
 
   it('nothing is read while a person has the computer', async () => {
     const khalid = await person('held-by-them');

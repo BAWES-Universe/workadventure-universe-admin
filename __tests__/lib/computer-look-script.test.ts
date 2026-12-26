@@ -403,6 +403,39 @@ describe('hidden lines, long lines and swapped files', () => {
   });
 
   it.each([
+    ['a list after its key', '<key>passwords</key>\n<array>\n', '</array>\n'],
+    ['an element after words on its line', 'login: <password>\n', '</password>\n'],
+    ['an element holding one of its own name', '<entry id="password">\n<entry>\n</entry>\n', '</entry>\n'],
+    ['an element closed on the line that opens another', '<password>\n<password></password>\n', '</password>\n'],
+  ])('keeps %s hidden where it goes on past the part read whole', (_, opening, closing) => {
+    const content = `${filler(3_990_000)}${opening}${filler(20_000)}<string>hunter22</string>\n${closing}the end\n`;
+    writeFileSync(join(home, 'Outputs/large.txt'), content);
+    const shown = run({ verb: 'read', path: 'Outputs/large.txt', offset: content.indexOf(opening) - 200 }).text;
+    expect(shown).not.toContain('hunter22');
+    expect(shown).toContain('the end');
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
+  });
+
+  it('reads a large file of many tags that never close in good time', () => {
+    const names = Array.from({ length: 400 }, (_, n) => `<password${n}>`).join('\n');
+    writeFileSync(join(home, 'Outputs/large.txt'), `${names}\n${filler(12_000_000)}the end\n`);
+    const began = Date.now();
+    run({ verb: 'read', path: 'Outputs/large.txt', offset: 11_000_000 });
+    expect(Date.now() - began).toBeLessThan(14_000);
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
+  });
+
+  it.each(['"auth":\n  "aHVudGVyOjIyMg=="', '"auth": "aHVudGVyOjIyMg"'])('hides a registry login kept as %j', (login) => {
+    const content = `{\n${login}\n}\nplain words\n`;
+    writeFileSync(join(home, 'Outputs/login.json'), content);
+    for (const shown of [run({ verb: 'read', path: 'Outputs/login.json' }).text, redactFileText(content)]) {
+      expect(shown).not.toContain('aHVudGVy');
+      expect(shown).toContain('plain words');
+    }
+    rmSync(join(home, 'Outputs/login.json'), { force: true });
+  });
+
+  it.each([
     ['a key and its value', '<key>password</key>\n<string>hunter22</string>\n'],
     ['a name in words', '<name>db password</name>\n<value>hunter22</value>\n'],
     ['a key attribute', '<add key="db.password"\n value="hunter22"/>\n'],
@@ -500,6 +533,14 @@ describe('secrets written as markup', () => {
     ['a text attribute beside an id', '<item id="password" text="hunter22"/>\n<name>chef</name>\n'],
     ['a registry login', 'DOCKER_AUTH_CONFIG={"auths":{"registry.example":{"auth":"hunter22"}}}\n<name>chef</name>\n'],
     ['a registry login over lines', 'export DOCKER_AUTH_CONFIG=\'{\n  "auths": "hunter22"\n}\'\n<name>chef</name>\n'],
+    ['a setting as two entries', 'env:\n  - name: DOCKER_AUTH_CONFIG\n    value: hunter22\n<name>chef</name>\n'],
+    ['a password as two entries', 'env:\n  - name: DB_PASSWORD\n    value: hunter22\n<name>chef</name>\n'],
+    ['two entries with the value first', 'env:\n  - value: hunter22\n    name: DB_PASSWORD\n<name>chef</name>\n'],
+    ['two entries with a block value', '- name: DB_PASSWORD\n  value: |\n    hunter22\n<name>chef</name>\n'],
+    ['two entries in JSON', '[{"name": "DB_PASSWORD",\n  "value": "hunter22"}]\n<name>chef</name>\n'],
+    ['two entries on one line of JSON', '{"value": "hunter22", "name": "DB_PASSWORD"}\n<name>chef</name>\n'],
+    ['a sign-in setting in capitals', 'AUTH_CONFIG=hunter22\n<name>chef</name>\n'],
+    ['a value under an id on a part of a page', '<div id="password"><value>hunter22</value></div>\n<name>chef</name>\n'],
     ['markup inside a line of text', 'login: <password>hunter22</password> saved\n<name>chef</name>\n'],
   ])('hides %s, in the file, a later page and a search', (_, content) => {
     for (const shown of [read(content), read(content, 12), redactFileText(content)]) expect(shown).not.toMatch(/hunter/);
@@ -523,6 +564,13 @@ describe('secrets written as markup', () => {
     ['a dialog named for a password', '<dialog id="password-modal">\n  <p>words here</p>\n</dialog>\n'],
     ['a code setting about signing in', 'const authConfig = {\n  provider: "github",\n};\nconst next = 1;\n'],
     ['a form field named by its id', '<main>\n<input id="password" type="password">\n</main>\n'],
+    ['a folding part named for a key', '<main>\n<details id="api-key">\n  <summary>Your key</summary>\n  <p>words here</p>\n</details>\n</main>\n'],
+    ['a template named for a password', '<main>\n<template id="password-form">\n  <p>words here</p>\n</template>\n</main>\n'],
+    ['a drawing named for a pin', '<svg>\n<g id="pin">\n  <path d="M0 0"/>\n</g>\n</svg>\n'],
+    ['a chapter about signing in', '<book>\n<chapter id="authorization">\n  <title>Signing in</title>\n</chapter>\n</book>\n'],
+    ['a screen layout', '<root>\n<LinearLayout android:id="@+id/password_group">\n  <TextView android:text="@string/hint"/>\n</LinearLayout>\n</root>\n'],
+    ['a card in page code', 'return (\n<Card id="api-keys">\n  <Row value={row}/>\n</Card>\n);\n'],
+    ['settings written as two entries with nothing secret', 'env:\n  - name: DB_HOST\n    value: db\n'],
     ['plain markup', '<settings>\n  <host>db</host>\n  <max_tokens>500</max_tokens>\n</settings>\n'],
   ])('keeps %s readable', (_, content) => {
     for (const shown of [read(content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));

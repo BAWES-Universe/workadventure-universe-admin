@@ -10,8 +10,8 @@ import { prisma } from '@/lib/db';
  * A server holds all its marks on ONE connection of its own. This process keeps the list of marks it wants, and one step at a time makes the connection agree with that list:
  * takes what is missing, lets go of what is no longer wanted. A connection that does not answer is thrown away and the wanted marks are taken on a new one at once; only then is
  * the old session ended, so no mark is left behind and none that is still wanted stays lost. The marks are shared and nobody ever asks for one alone, so taking one never
- * waits for another holder; the app's own pool is not touched and no transaction is held open. The one exception: a fence whose mark cannot be taken on that connection is held
- * by a transaction of the pool for as long as it runs, so other servers still admit no look.
+ * waits for another holder; the app's own pool is not touched and no transaction is held open. The one exception: a mark that cannot be taken on that connection (a fence's), or
+ * is lost from it while its look runs, is held by a transaction of the pool instead, a few at most at once.
  */
 const lookKey = (botId: string): string => `computer-look:${botId}`;
 const fenceKey = (botId: string): string => `computer-look-fence:${botId}`;
@@ -29,8 +29,11 @@ const UNKNOWN_MS = 5_000;
 const CONNECT_MS = 3_000;
 const ANSWER_MS = 2_000;
 const MARK_MS = 7_000;
-/** The longest a fence's mark is held by the pool, when the marking connection could not take it. */
+/** The longest a mark is held by the pool, when the marking connection could not. */
 const POOL_HOLD_MS = 5 * 60_000;
+/** How many marks may be held on pool connections at once: whoever holds one needs the pool for its own work too, so they never take all of it. */
+const POOL_HOLDS = 3;
+let poolHolds = 0;
 const AGAIN_MS = 500;
 
 interface Held {
@@ -194,7 +197,22 @@ export async function underLookLock<T>(botId: string, run: (inTime: () => boolea
     const from = Date.now();
     // Asked after the look is marked, so a fence that starts later waits for this look
     if (await within(marked(fenceKey(botId)), ANSWER_MS)) return 'fenced';
-    return await run(() => on !== null && connection === on && Date.now() - from < SEND_WITHIN_MS);
+    // Should the mark be lost and not taken again, the pool holds it until the command ends: whoever waits for this look must not read it as over
+    let end: () => void = () => undefined;
+    const ended = new Promise<void>((resolve) => { end = resolve; });
+    let spare = false;
+    const watch = setInterval(() => {
+      if (spare || connection?.keys.has(lookKey(botId))) return;
+      spare = true;
+      void heldByThePool(lookKey(botId), () => ended);
+    }, LOOK_POLL_MS / 2);
+    watch.unref?.();
+    try {
+      return await run(() => on !== null && connection === on && Date.now() - from < SEND_WITHIN_MS);
+    } finally {
+      clearInterval(watch);
+      end();
+    }
   } finally {
     look.release();
   }
@@ -226,8 +244,13 @@ export async function untilLookedElsewhere(botId: string, maxMs: number = LOOK_W
   if (failed) console.error('[Computer] Could not wait for a look at a computer:', said(failed));
 }
 
-/** The same mark, held by a transaction of the app's pool while `run` runs. The fence runs whatever becomes of the transaction, and once. */
+/** The same mark, held by a transaction of the app's pool while `run` runs. `run` runs once, whatever becomes of the transaction, and also when none is free for it. */
 async function heldByThePool<T>(key: string, run: () => Promise<T>): Promise<T> {
+  if (poolHolds >= POOL_HOLDS) {
+    console.error('[Computer] Could not hold a mark: too many are held by the pool already');
+    return run();
+  }
+  poolHolds += 1;
   let running: Promise<T> | null = null;
   try {
     return await prisma.$transaction(
@@ -242,6 +265,8 @@ async function heldByThePool<T>(key: string, run: () => Promise<T>): Promise<T> 
     if (running) return running;
     console.error('[Computer] Could not hold looks off a computer:', said(error));
     return run();
+  } finally {
+    poolHolds -= 1;
   }
 }
 
