@@ -9,7 +9,7 @@ import { connectedState, logosOf } from '@/lib/app-connections';
 import { AdapterError, getAdapter, type TriggerType } from '@/lib/app-adapter';
 import { appEventsUrl, ensureEventAddress } from '@/lib/app-events/secret';
 import { capExemptConnection, resolveOnApp } from '@/lib/provider-apps/resolve';
-import { appUseHasRoom, appUseStoppedBy } from '@/lib/app-use-cap';
+import { appUseHasRoom, appUseStoppedBy, appUseWithoutRoom } from '@/lib/app-use-cap';
 import { TRIGGER_EVENT_MICROS } from '@/lib/composio-rates';
 import { firstDue, isTimeZone, ownZone, readCadence, repeatMinutes, type Cadence } from '@/lib/brick-item-time';
 import { viewOf, type ItemView, changeItem } from '@/lib/brick-items';
@@ -615,8 +615,27 @@ async function endSetAside(now: Date): Promise<void> {
 }
 
 /**
+ * The owners of a paid watch that is listening who have no room for one more event. Another App use can take the last of it,
+ * which changes nothing on the watch itself. A failed read names nobody: the next look asks again.
+ */
+async function listeningWithoutRoom(now: Date): Promise<string[]> {
+  try {
+    const owners = await prisma.$queryRaw<{ owner_id: string }[]>(Prisma.sql`
+      SELECT DISTINCT i."owner_id" FROM "brick_wakes" w
+      JOIN "brick_items" i ON i."id" = w."item_id"
+      JOIN "bot_mcp_servers" s ON s."id" = w."server_id"
+      JOIN "app_connections" c ON c."id" = s."connection_id"
+      WHERE w."trigger_id" IS NOT NULL AND w."arrived_at" IS NULL AND i."state" = 'on' AND c."connect_kind" IS DISTINCT FROM 'key'`);
+    return await appUseWithoutRoom(owners.map((row) => row.owner_id), TRIGGER_EVENT_MICROS, now);
+  } catch (error) {
+    console.error('[BrickWake] Could not check who has no room left; tried again later:', error instanceof Error ? error.message : 'unknown');
+    return [];
+  }
+}
+
+/**
  * Asked with every look for due work: the watches whose subscription no longer matches how things are (paused, finished,
- * signed out, rested, a new sign-in, an App taken off) are put right. Also forgets old event receipts. One at a time.
+ * signed out, rested, a new sign-in, an App taken off, the App use Limits used up) are put right. Also forgets old event receipts. One at a time.
  */
 export async function wakeHousekeeping(now: Date = new Date()): Promise<void> {
   if (housekeeping) return;
@@ -632,6 +651,7 @@ export async function wakeHousekeeping(now: Date = new Date()): Promise<void> {
       WHERE w."trigger_id" IS NOT NULL AND c."provider_toolkit" IS NOT NULL`);
     const off: string[] = [];
     for (const { toolkit } of listened) if (!(await resolveOnApp(toolkit))) off.push(toolkit);
+    const full = await listeningWithoutRoom(now);
     const out = await prisma.$queryRaw<{ item_id: string }[]>(Prisma.sql`
       SELECT w."item_id" FROM "brick_wakes" w
       JOIN "brick_items" i ON i."id" = w."item_id"
@@ -647,6 +667,7 @@ export async function wakeHousekeeping(now: Date = new Date()): Promise<void> {
               AND ((w."arrived_at" IS NULL AND (w."trigger_id" IS NULL OR w."resting_until" <= ${now} OR (w."unheard" AND w."resting_until" IS NULL)))
                 OR (w."arrived_at" IS NOT NULL AND i."next_due_at" IS NULL AND (w."resting_until" IS NULL OR w."resting_until" <= ${now}))))
         OR (w."event" IS NOT NULL AND i."state" = 'on' AND c."sign_in_lost_at" IS NOT NULL AND w."away_since" IS NULL)
+        OR (w."trigger_id" IS NOT NULL AND w."arrived_at" IS NULL AND i."state" = 'on' AND c."connect_kind" IS DISTINCT FROM 'key' AND i."owner_id" = ANY(${full}::text[]))
         OR (i."state" = 'deleted')
       ORDER BY random() LIMIT ${HOUSEKEEPING_BATCH}`);
     for (const { item_id: itemId } of out) {

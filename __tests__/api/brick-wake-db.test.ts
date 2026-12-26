@@ -1045,4 +1045,45 @@ run('an App wakes a Brick, in a real database', () => {
     expect(await claim(itemId, later(2 * MIN))).toMatchObject([{ wake: { arrivedAt: null } }]);
     expect(heard(bana)).toHaveLength(1);
   });
+
+  it('stops listening on the next look when another App use takes the last of the Limit, and never on the person’s own key', async () => {
+    const dima = await person('dima');
+    const itemId = (await watch(dima)).body.item.id;
+    const own = await person('rasha');
+    await prisma.appConnection.update({ where: { id: own.connectionId }, data: { connectKind: 'key' } });
+    const ownItem = (await watch(own)).body.item.id;
+    const roomy = await person('jumana');
+    const roomyItem = (await watch(roomy)).body.item.id;
+    const boss = await prisma.user.findUniqueOrThrow({ where: { uuid: `boss-${tag}` } });
+    await saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: 9_000 }, boss.id);
+    // Uses that have nothing to do with the watches
+    const use = (who: Who) =>
+      appUseCap.recordAppUseWithinCap({
+        eventId: `wake:${randomUUID()}`, kind: 'app_use', pool: 'chat', occurredAt: new Date(), personKey: `person:${who.id}`, personId: who.id, botId: who.brickId, brick: true,
+        payerKind: 'universe', payerPersonId: null, route: 'app', jobId: null, quantity: 1, unit: 'use', costMicros: 9_000, basis: 'estimated', sourceRef: null, detail: null,
+      });
+    expect(await use(dima)).toMatchObject({ recorded: true });
+    expect(await use(own)).toMatchObject({ recorded: true });
+    expect(heard(dima)).toHaveLength(1);
+
+    await wakeHousekeeping(new Date());
+    expect(heard(dima)).toEqual([]);
+    expect(heard(own)).toHaveLength(1);
+    expect(heard(roomy)).toHaveLength(1);
+    expect((await itemOf(itemId)).wake).toMatchObject({ triggerId: null, unheard: true, noRoomSince: expect.any(Date) });
+    expect((await itemOf(ownItem)).wake!.noRoomSince).toBeNull();
+    expect((await itemOf(roomyItem)).wake!.noRoomSince).toBeNull();
+    const lines = async () => (await claimWork(new Date(), 200)).held.filter((notice) => notice.apps && notice.userId === dima.uuid);
+    expect(await lines()).toHaveLength(1);
+    await wakeHousekeeping(later(11 * MIN));
+    expect(await lines()).toEqual([]);
+
+    // Room again: one look, which is not an arrival, and it listens
+    await saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: 1_000_000_000 }, boss.id);
+    const past = later(22 * MIN);
+    await wakeHousekeeping(past);
+    expect(await claim(itemId, past)).toMatchObject([{ wake: { arrivedAt: null } }]);
+    expect(heard(dima)).toHaveLength(1);
+    await prisma.brickItem.deleteMany({ where: { ownerId: { in: [dima.id, own.id, roomy.id] } } });
+  });
 });
