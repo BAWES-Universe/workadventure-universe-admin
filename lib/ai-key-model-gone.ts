@@ -15,7 +15,9 @@ import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, 
  * A provider stopped offering the model one bot replies with (#575). That says nothing about the key's other models, so the
  * key is not marked Down: the bot moves to the first model its lend still allows that answers one tiny reply (the provider's
  * suggested one first), and the key's owner, who made the bot, is told. When the lend allows none that the provider still
- * lists, or none of them answers, the bots there move to Universe AI, the same as when a key is pulled. When the key's check
+ * lists, or none of them answers, the bots there move to Universe AI, the same as when a key is pulled. Not when the owner
+ * chose "Stop replying" for the key: then nothing goes to another AI, and the bots stay on it and rest until a model on it
+ * works. When the key's check
  * model is the one that went, the key gets a new check model, so the health check does not mark it Down for a model nobody uses.
  *
  * A model the provider still lists but that answers a bot with a 404 is treated the same for that bot (another listed model
@@ -25,7 +27,7 @@ import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, 
  * tiny one works still marks the key Down after a few, and its owner hears of it.
  *
  * A Brick (game #1992) stands in no universe, so no lend names its models: every model of its owner's key is allowed
- * (lib/ai-key-pay.ts). It moves the same way, and when no model is left it alone moves to Universe AI. The key's owner
+ * (lib/ai-key-pay.ts). It moves the same way, and when no model is left it alone moves to Universe AI (or rests). The key's owner
  * owns the Brick and is the one told.
  *
  * Returns false when this can't be decided (the list can't be loaded, the provider has no list, or more models are allowed
@@ -73,6 +75,8 @@ const answers = new Map<string, { at: number; users: number; asked: Map<string, 
 async function moveBrick(key: KeyForModels & { ownerId: string }, bot: { id: string; aiModel: string | null; aiAssignmentRev?: number }, to: { aiProviderRef?: string; aiModel: string | null }): Promise<boolean> {
   const moved = await prisma.$transaction(async (tx) => {
     await lockKeysOfRun(bot.id, tx, key.providerId, key.ownerId);
+    // With the key's row held: "Stop replying" picked while the provider was asked keeps the Brick on its key
+    if (to.aiProviderRef === UNIVERSE_AI_REF && (await stopsWhenDown(key.providerId, tx))) return false;
     // Every answer this decision stands on (the model is gone, the other models answered, none is left) was given to the address, secret and kind the key had when it was read. With the key's row held, it must still have them: an edit meanwhile (a new address, another secret) makes those answers say nothing about the key as it is, and the Brick stays where it is (the next report decides again)
     if (!(await keyConfigStillCurrent(key, tx))) return false;
     const done = await tx.bot.updateMany({
@@ -83,6 +87,12 @@ async function moveBrick(key: KeyForModels & { ownerId: string }, bot: { id: str
     return done.count > 0;
   });
   return moved;
+}
+
+/** Whether the key's owner chose "Stop replying" over Universe AI, as it is saved now. */
+async function stopsWhenDown(providerId: string, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<boolean> {
+  const key = await db.botsAiProvider.findUnique({ where: { providerId }, select: { ifDown: true } });
+  return key?.ifDown === 'stop';
 }
 
 /** What the provider said to a key at one address is not what it says at another: a key edited meanwhile starts its own set of answers. */
@@ -192,6 +202,12 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       // The owner changed the lend while the provider was asked: the lend change already moved these bots where it allows,
       // so nobody is pulled off the key on the old lend's say, and a later report is decided on the new one
       if (JSON.stringify(await readLend()) !== JSON.stringify(lend)) return true;
+      // "Stop replying": the Brick or bots stay on the key and rest (lib/bot-ai-credentials.ts), for a model that is gone too
+      if (await stopsWhenDown(key.providerId)) {
+        // One the list says calls no tools was not marked above: without the mark it would still be the one served
+        if (!marked) await markModels(key, { refused: [gone] });
+        return true;
+      }
       // A Brick is the only bot where it lives: it alone leaves the key, and its owner, whose key it is, is told
       if (!universe) {
         // Only while the Brick still has the model the 404 was about: one its owner picked in the meantime is a newer choice, not ours to undo

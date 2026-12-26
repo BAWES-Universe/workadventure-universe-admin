@@ -90,6 +90,16 @@ describe('moveBotOffGoneModel', () => {
     expect(tellStillMarked).toHaveBeenCalledWith(marked, 'meta-llama/llama-4-maverick');
   });
 
+  it('moves no bot to Universe AI when the owner chose Stop replying: they rest on the key, and the owner is told of the mark', async () => {
+    db.aiKeyLend.findUnique.mockResolvedValue({ models: ['meta-llama/llama-4-maverick'] });
+    db.botsAiProvider.findUnique.mockResolvedValue({ ...key, ifDown: 'stop' });
+    expect(await moveBotOffGoneModel(key, 'b1')).toBe(true);
+    expect(moveBotsOffKey).not.toHaveBeenCalled();
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    expect(markModels).toHaveBeenCalledWith(key, { refused: ['meta-llama/llama-4-maverick'] }, { quiet: true });
+    expect(tellStillMarked).toHaveBeenCalledWith(key, 'meta-llama/llama-4-maverick');
+  });
+
   it('keeps to the lend: the first model it allows that the provider still lists', async () => {
     db.aiKeyLend.findUnique.mockResolvedValue({ models: ['meta-llama/llama-4-maverick', 'openai/gpt-5-mini'] });
     await moveBotOffGoneModel(key, 'b1');
@@ -447,6 +457,29 @@ describe('moveBotOffGoneModel, for a Brick', () => {
     db.bot.updateMany.mockResolvedValue({ count: 0 });
     expect(await moveBotOffGoneModel(key, brick.id)).toBe(true);
     expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ aiModel: brick.aiModel }) }));
+    expect(notice).not.toHaveBeenCalled();
+  });
+
+  it('leaves the Brick on the key when no other model answers and its owner chose Stop replying', async () => {
+    db.botsAiProvider.findUnique.mockResolvedValue({ ...key, ifDown: 'stop' });
+    chat.mockResolvedValue(gone404);
+    expect(await moveBotOffGoneModel(key, guide.id)).toBe(true);
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    expect(moveBotsOffKey).not.toHaveBeenCalled();
+    expect(notice).not.toHaveBeenCalled();
+    expect(tellStillMarked).toHaveBeenCalledWith(key, 'meta-llama/llama-4-maverick');
+  });
+
+  it('leaves the Brick on the key when Stop replying is picked just as it would move', async () => {
+    db.botsAiProvider.findUnique.mockResolvedValue({ ...key, ifDown: 'universe-ai' });
+    // The read before the move still says Universe AI; the one with the key's row held says stop
+    (prisma.$transaction as unknown as jest.Mock).mockImplementation(async (run: (tx: unknown) => Promise<unknown>) => {
+      db.botsAiProvider.findUnique.mockResolvedValue({ ...key, ifDown: 'stop' });
+      return run(prisma);
+    });
+    chat.mockResolvedValue(gone404);
+    expect(await moveBotOffGoneModel(key, guide.id)).toBe(true);
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
     expect(notice).not.toHaveBeenCalled();
   });
 
