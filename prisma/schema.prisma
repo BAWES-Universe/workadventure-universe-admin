@@ -4668,6 +4668,8 @@ model ComputerJobInput {
   id         String    @id @default(uuid())
   jobId      String    @map("job_id")
   botFileId  String    @map("bot_file_id")
+  // The chat file's short id (f12): a file removed from the chat since has no row left to match it by. Null: made before this was kept
+  fileNumber Int?      @map("file_number")
   // The file's own name and size as Orbit recorded them when the person said yes (a name is only text: it is never put in a command as it is)
   name       String    @db.VarChar(255)
   bytes      Int

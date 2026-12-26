@@ -226,11 +226,22 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const startKey = attempt?.success ? await canonicalStartKey(id, person.personId, attempt.data) : null;
     const startIssued = acking && startKey ? (issuedOfKey(startKey) ?? issued) : null;
     const fileRef = parsed.data.files?.length ? parsed.data.files[0].ref : null;
-    // Whether the answering job lacks the file this request named (a "try again" already carried on). A look that fails says it does: a file is never said to be there unseen
-    const lacksFile = async (jobId: string) => fileRef !== null && !(await jobHasFile(id, jobId, fileRef).catch(() => false));
+    // Whether the answering job lacks the file this request named (a "try again" already carried on). A look that fails is tried once more, and then nothing is answered: neither
+    // "it has it" nor "it was not taken" is known, and the game asks again by the key
+    const lacksFile = async (jobId: string) => fileRef !== null && !(await jobHasFile(id, jobId, fileRef).catch(() => jobHasFile(id, jobId, fileRef)));
     // Every start answer that names a job says so, the first time and on every retry of the key, so Brick never says the job has a file it does not have
-    const startAnswer = async (answer: Started) =>
-      NextResponse.json({ ...startAnswerBody(answer), ...(answer.ok && (await lacksFile(answer.job.id)) ? { fileNotTaken: true } : {}) });
+    const startAnswer = async (answer: Started) => {
+      let lacks = false;
+      if (answer.ok) {
+        try {
+          lacks = await lacksFile(answer.job.id);
+        } catch (error) {
+          Sentry.captureException(error, { tags: { area: 'computer-start' } });
+          return NextResponse.json({ error: 'Could not read what the job was given, ask again', retry: true }, { status: 503 });
+        }
+      }
+      return NextResponse.json({ ...startAnswerBody(answer), ...(lacks ? { fileNotTaken: true } : {}) });
+    };
     // Round 8, A1: registered FIRST, before every look and the spending rule below, so no later request can overtake it. A2: a key decided for good is answered here (its kept refusal, `retired`, `stale_consent`)
     if (acking && startKey && startIssued) {
       key = { id, personId: person.personId, startKey };
@@ -280,7 +291,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           if (number === null || origin?.kind !== 'dm') return { ok: false as const, reason: number === null ? ('file_gone' as const) : ('file_not_dm' as const) };
           const checked = await checkFileByNumber(id, person.personId as string, number, began);
           if (!checked.ok) return { ok: false as const, reason: checked.reason };
-          return { ok: true as const, files: [{ id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes }] };
+          return { ok: true as const, files: [{ id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes, number }] };
         }
       : undefined;
     // A rule the person said in chat ("no more than $1 a month", "only my own accounts") is held before a job exists, so Brick can say so at once
@@ -318,16 +329,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 }
 
 /**
- * Whether the job was given this chat file of the Brick's (`f12` or 12). One removed from the chat since has no record to match it by: a job that holds a file which has
- * itself been removed since is taken to be holding that one, and one whose files are all still there does not.
+ * Whether the job was given this chat file of the Brick's (`f12` or 12): by the short id kept with the job's copy, which says it also of a file removed from the chat since, and by
+ * the file's own row for a job made before the short id was kept.
  */
 async function jobHasFile(botId: string, jobId: string, ref: string | number): Promise<boolean> {
   const number = numberOfRef(ref);
-  const file = number === null ? null : await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: { id: true } });
-  if (file) return (await prisma.computerJobInput.count({ where: { jobId, botFileId: file.id } })) > 0;
   if (number === null) return false;
-  const held = (await prisma.computerJobInput.findMany({ where: { jobId }, select: { botFileId: true } })).map((one) => one.botFileId);
-  return held.length > (await prisma.botFile.count({ where: { id: { in: held } } }));
+  const file = await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: { id: true } });
+  return (await prisma.computerJobInput.count({ where: { jobId, OR: [{ fileNumber: number }, ...(file ? [{ botFileId: file.id }] : [])] } })) > 0;
 }
 
 /** A registered start that failed before its decision: its attempt is let go (state `expired`, so a retry of the key reopens it). Never throws. */

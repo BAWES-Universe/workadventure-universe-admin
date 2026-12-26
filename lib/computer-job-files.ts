@@ -178,6 +178,23 @@ export function arrivedCommand(jobId: string, name: string, bytes: number): stri
   ].join('\n');
 }
 
+/**
+ * Takes ONE copy off the computer and leaves the job's other files. Exit 0: it is not there. Anything else (a link where a folder should be, a removal that did not happen) says
+ * nothing was made sure of: the caller takes the job's whole folder off (`removeCommand`).
+ */
+export function removeOneCommand(jobId: string, name: string): string {
+  const folder = inputFolder(jobId);
+  return [
+    'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
+    `d=${shellQuote(folder)}`,
+    '[ ! -L Inputs ] && [ -d "$d" ] && [ ! -L "$d" ] || exit 3',
+    `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${folder}" ] || exit 3`,
+    `f=${shellQuote(copiedPath(jobId, name))}`,
+    'rm -f -- "$f" 2>/dev/null',
+    '[ ! -e "$f" ] && [ ! -L "$f" ] || exit 3',
+  ].join('\n');
+}
+
 /** How a copy that did not work is told apart (at most 20 characters, they are kept on the file's row). */
 export type CopyFailure = 'folder' | 'download' | 'size' | 'machine' | 'gone' | 'not_yours' | 'link';
 

@@ -24,7 +24,7 @@ import { controlInternals, finishJob, giveComputer, runnableJobs, startJob, star
 import { bringJobFiles } from '@/lib/computer-broker';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList } from '@/lib/computer-files';
-import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK } from '@/lib/computer-job-files';
+import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, removeOneCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK } from '@/lib/computer-job-files';
 import { POST } from '@/app/api/bots/[id]/computer-jobs/route';
 import { POST as BRING } from '@/app/api/computer/jobs/[jobId]/bring/route';
 import { POST as CONTROL } from '@/app/api/bots/[id]/computer-jobs/control/route';
@@ -212,6 +212,8 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await tryAgain([{ ref: later.number }])).toMatchObject({ fileNotTaken: true });
       await prisma.botFile.delete({ where: { id: taken.id } });
       expect(await tryAgain([{ ref: taken.number }], own)).not.toHaveProperty('fileNotTaken');
+      // both removed: the job's own is known by its short id, so the other is never mistaken for it (CodeRabbit on #1220)
+      expect(await tryAgain([{ ref: later.number }])).toMatchObject({ fileNotTaken: true });
     });
 
     it('a job that names no file has none (every other start is as before)', async () => {
@@ -2033,6 +2035,155 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).state).toBe('copied');
     });
   });
+
+  describe('review fixes (CodeRabbit on #1220)', () => {
+    const tell = async (sara: Owner, jobId: string, files: Array<{ ref: string | number }>, command: string = randomUUID()) =>
+      (await CONTROL(
+        new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/computer-jobs/control`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'note', personId: sara.uuid, jobId, text: 'Use this one too.', files }),
+          headers: { 'content-type': 'application/json', 'x-computer-command': command },
+        }),
+        { params: Promise.resolve({ id: sara.brickId }) },
+      )).json();
+
+    /** A job with a file that failed, and the "try again" that carries it on with that file and one the new job was given itself. */
+    async function carriedOn(name: string) {
+      const sara = await owner(name);
+      const old = await fileOf(sara, { name: 'old.mp3' });
+      const first = await post(sara, { files: [{ ref: old.number }] });
+      if (!first.ok) throw new Error(`the job did not start: ${JSON.stringify(first)}`);
+      await prisma.computerJob.update({ where: { id: first.job.id }, data: { agentSessionId: `sess-${name}` } });
+      await finishJob(first.job.id, 'failed', new Date(), null, 'ours');
+      const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Open it again', origin: { kind: 'dm', ref: CHAT }, continuesJobId: first.job.id });
+      if (!again.ok) throw new Error('the job was not carried on');
+      const jobId = again.job.id;
+      const fresh = await fileOf(sara, { name: 'new.mp3' });
+      expect(await tell(sara, jobId, [{ ref: fresh.number }])).toMatchObject({ ok: true });
+      const rows = await prisma.computerJobInput.findMany({ where: { jobId } });
+      expect(await bringJobFiles(jobId, { links: Object.fromEntries(rows.map((row) => [row.id, LINK])) })).toMatchObject({ ok: true, ready: [{}, {}] });
+      return { jobId, old };
+    }
+
+    it('a file carried over from the job before that is removed costs the new job that file only: it alone is taken off, the job goes on and is told', async () => {
+      const { jobId, old } = await carriedOn('carried');
+      await prisma.botFile.delete({ where: { id: old.id } });
+      fake.commands.length = 0;
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: false, reason: 'not_running' });
+      expect(fake.commands.some((entry) => entry.command === removeOneCommand(jobId, 'old.mp3'))).toBe(true);
+      expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(false);
+      expect(await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, name: 'old.mp3' } })).toMatchObject({ state: 'failed', failWhy: 'gone', copiedAt: null });
+      // every later ask: the other file is ready, the removed one is named as not there
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'new.mp3' }], skipped: ['old.mp3'] });
+    });
+
+    it('...and when that one file cannot be made sure of as gone, the whole folder is taken off and the job cannot go on', async () => {
+      const { jobId, old } = await carriedOn('carried-unsure');
+      await prisma.botFile.delete({ where: { id: old.id } });
+      fake.execAnswer = async (command) => (command === removeOneCommand(jobId, 'old.mp3') ? { exitCode: 3 } : {});
+      fake.commands.length = 0;
+      const gone = { ok: false, reason: 'file_failed', file: 'old.mp3', why: 'gone' };
+      expect(await bringJobFiles(jobId, {})).toEqual(gone);
+      expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(true);
+      expect(await bringJobFiles(jobId, {})).toEqual(gone);
+    });
+
+    it('copies with no answer yet are asked about a few at a time, the oldest first, within one budget: the rest wait for the next ask', async () => {
+      const sara = await owner('manycopying');
+      const started = await post(sara, {});
+      const jobId = started.job.id as string;
+      for (let at = 0; at < 10; at++) {
+        const file = await fileOf(sara, { name: `n${at}.txt` });
+        await prisma.computerJobInput.create({ data: { jobId, botFileId: file.id, name: `n${at}.txt`, bytes: 5, added: true, state: 'copying', claimId: `c${at}`, copyingAt: new Date(Date.now() - (60 - at) * 1000) } });
+      }
+      const real = Date.now.bind(Date);
+      let passed = 0;
+      let going = 0;
+      let most = 0;
+      const asked: string[] = [];
+      const clock = jest.spyOn(Date, 'now').mockImplementation(() => real() + passed);
+      fake.execAnswer = async (command) => {
+        if (!command.includes('wc -c')) return {};
+        asked.push(/n\d+\.txt/.exec(command)![0]);
+        most = Math.max(most, ++going);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        going--;
+        // each answer takes long: after the first few there is no time left
+        passed += 10_000;
+        return { exitCode: 1 };
+      };
+      try {
+        const answer = await bringJobFiles(jobId, {});
+        expect(answer).toMatchObject({ ok: true });
+      } finally {
+        clock.mockRestore();
+      }
+      expect(most).toBe(4);
+      expect([...asked].sort()).toEqual(['n0.txt', 'n1.txt', 'n2.txt', 'n3.txt']);
+      expect(await prisma.computerJobInput.count({ where: { jobId, state: 'copying' } })).toBe(10);
+    });
+
+    it('what a job was given that cannot be read is asked about again (503), never answered as taken or not taken', async () => {
+      const sara = await owner('unread');
+      const file = await fileOf(sara);
+      const startKey = key();
+      expect(await post(sara, { files: [{ ref: file.number }] }, startKey)).toMatchObject({ ok: true });
+      const ask = () => POST(
+        new NextRequest(`http://orbit.test/api/bots/${sara.brickId}/computer-jobs`, {
+          method: 'POST',
+          body: JSON.stringify({ userId: sara.uuid, title: 'Open Budget 2019.doc', origin: { kind: 'dm', ref: CHAT }, files: [{ ref: file.number }] }),
+          headers: { 'content-type': 'application/json', 'x-computer-start-attempt': startKey, 'x-computer-start-acks': '1' },
+        }),
+        { params: Promise.resolve({ id: sara.brickId }) },
+      );
+      const spy = jest.spyOn(prisma.computerJobInput, 'count').mockRejectedValue(new Error('no database') as never);
+      try {
+        const unread = await ask();
+        expect(unread.status).toBe(503);
+        expect(await unread.json()).toEqual({ error: 'Could not read what the job was given, ask again', retry: true });
+        expect(spy).toHaveBeenCalledTimes(2);
+      } finally {
+        spy.mockRestore();
+      }
+      const once = jest.spyOn(prisma.computerJobInput, 'count').mockRejectedValueOnce(new Error('a blink') as never);
+      try {
+        const read = await ask();
+        expect(read.status).toBe(200);
+        expect(await read.json()).not.toHaveProperty('fileNotTaken');
+      } finally {
+        once.mockRestore();
+      }
+    });
+
+    it('a file removed while the words waited for the job is not put on it: the words are refused with it, and the same again is answered the same', async () => {
+      const sara = await owner('noterace');
+      const started = await post(sara, {});
+      const jobId = started.job.id as string;
+      const file = await fileOf(sara, { name: 'song.mp3' });
+      const command = randomUUID();
+      const original = prisma.$transaction.bind(prisma);
+      let fired = false;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: unknown, options: unknown) => {
+        if (!fired && typeof fn === 'function' && String(fn).includes('giveFileIn')) {
+          fired = true;
+          return (async () => {
+            await prisma.botFile.delete({ where: { id: file.id } });
+            return original(fn as never, options as never);
+          })();
+        }
+        return original(fn as never, options as never);
+      }) as never);
+      try {
+        expect(await tell(sara, jobId, [{ ref: file.number }], command)).toEqual({ ok: false, reason: 'file_gone' });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fired).toBe(true);
+      expect(await tell(sara, jobId, [{ ref: file.number }], command)).toEqual({ ok: false, reason: 'file_gone' });
+      expect(await prisma.computerJobInput.count({ where: { jobId } })).toBe(0);
+      expect(await prisma.computerJobNote.count({ where: { jobId } })).toBe(0);
+    });
+  });
 });
 
 describe('the command that copies a file (a real shell, a pretend curl)', () => {
@@ -2126,6 +2277,28 @@ describe('the command that copies a file (a real shell, a pretend curl)', () => 
     writeFileSync(join(outside, 'keep.txt'), 'keep');
     spawnSync('ln', ['-s', outside, join(home, 'Inputs', 'job-8')]);
     spawnSync('sh', ['-c', removeCommand('job-8')], { env: envOf(home) });
+    expect(readFileSync(join(outside, 'keep.txt'), 'utf8')).toBe('keep');
+  });
+
+  it('removing one copy takes that file and nothing else, never through a link, and says when it could not make sure', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const run1 = (command: string) => spawnSync('sh', ['-c', command], { env: envOf(home) }).status;
+    mkdirSync(join(home, 'Inputs', 'job-20'), { recursive: true });
+    const nasty = `x'; rm -rf ~; echo '.zip`;
+    writeFileSync(join(home, copiedPath('job-20', nasty)), 'x');
+    writeFileSync(join(home, 'Inputs', 'job-20', 'keep.txt'), 'keep');
+    expect(run1(removeOneCommand('job-20', nasty))).toBe(0);
+    expect(existsSync(join(home, copiedPath('job-20', nasty)))).toBe(false);
+    expect(readFileSync(join(home, 'Inputs', 'job-20', 'keep.txt'), 'utf8')).toBe('keep');
+    // not there any more is gone too
+    expect(run1(removeOneCommand('job-20', nasty))).toBe(0);
+    // a folder in the file's place is not the copy, and nothing is made sure of
+    mkdirSync(join(home, 'Inputs', 'job-20', 'dir.zip'));
+    expect(run1(removeOneCommand('job-20', 'dir.zip'))).toBe(3);
+    const outside = mkdtempSync(join(dir, 'outside-'));
+    writeFileSync(join(outside, 'keep.txt'), 'keep');
+    spawnSync('ln', ['-s', outside, join(home, 'Inputs', 'job-21')]);
+    expect(run1(removeOneCommand('job-21', 'keep.txt'))).toBe(3);
     expect(readFileSync(join(outside, 'keep.txt'), 'utf8')).toBe('keep');
   });
 });

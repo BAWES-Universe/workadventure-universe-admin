@@ -416,6 +416,7 @@ the statements it sends keep working against the new columns, which are all null
 251. `20261217112000_discover_facts_actions_validate`
 252. `20261223120000_computer_job_input_added`
 253. `20261225120000_computer_turn_seen_and_copy_name`
+254. `20261226030000_computer_job_input_number`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

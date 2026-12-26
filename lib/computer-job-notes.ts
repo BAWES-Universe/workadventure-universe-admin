@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
-import { computerView, providerFor, type ComputerView } from '@/lib/computer';
+import { computerView, filesStillThere, providerFor, type ComputerView } from '@/lib/computer';
 import { ownersJob } from '@/lib/computer-job-access';
 import { checkFileByNumber, type FileRefusal } from '@/lib/computer-job-files';
-import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
 import { freeName } from '@/lib/computer-job-files';
+import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
 import { epochMatches, lockJob, SUPERSEDED, type EpochSaid } from '@/lib/computer-owner';
 import { isOver } from '@/lib/computer-values';
 import type { Prisma } from '@prisma/client';
@@ -72,7 +72,7 @@ export async function addJobNote(botId: string, ownerId: string, jobId: string, 
   }
   const checked = fileNumber === undefined ? undefined : await checkFileByNumber(botId, ownerId, fileNumber);
   if (checked && !checked.ok && !under) return { ok: false, reason: checked.reason };
-  const file = checked?.ok ? { id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes } : undefined;
+  const file = checked?.ok ? { id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes, number: fileNumber! } : undefined;
   const decided: Decided = await prisma.$transaction(
     async (tx) => {
       const row = await lockJob(tx, jobId);
@@ -86,6 +86,11 @@ export async function addJobNote(botId: string, ownerId: string, jobId: string, 
       if (checked && !checked.ok) {
         await keepOutcome(tx, under!.command, { ok: false, reason: checked.reason }, { turnResponseId: null });
         return { kind: 'refused' as const, reason: checked.reason };
+      }
+      // Looked at again with the job held, and its row held until the note is kept: one removed while this waited for the job is not put on it
+      if (file && !(await filesStillThere(tx, [file]))) {
+        if (under) await keepOutcome(tx, under.command, { ok: false, reason: 'file_gone' }, { turnResponseId: null });
+        return { kind: 'refused' as const, reason: 'file_gone' as const };
       }
       const out = await noteIn(tx, jobId, row, kept, now);
       // With the note, in the same commit: the job is never told about a file it was not given, nor given one it is not told about
@@ -155,12 +160,12 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
  * The file a note brought goes on the job's own list, to be copied onto the computer before the agent reads the note. One given already stays as it is; one whose copy failed or was taken off is tried again.
  * One taken back AFTER its copy stays so: the job's folder went with it, and the job ends on it.
  */
-async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { id: string; name: string; bytes: number }): Promise<void> {
+async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { id: string; name: string; bytes: number; number: number }): Promise<void> {
   const given = await tx.computerJobInput.findUnique({ where: { jobId_botFileId: { jobId, botFileId: file.id } }, select: { id: true, state: true, copiedAt: true } });
   if (!given) {
     // Its name on the job is its name on the computer, chosen now, with the job held: two files of one name never write over each other, and a path is always rebuilt from the name alone (an older server does the same)
     const others = await tx.computerJobInput.findMany({ where: { jobId }, select: { name: true } });
-    await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name: freeName(file.name.slice(0, 255), others.map((one) => one.name)), bytes: file.bytes, added: true } });
+    await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name: freeName(file.name.slice(0, 255), others.map((one) => one.name)), bytes: file.bytes, added: true, fileNumber: file.number } });
   } else if ((given.state === 'failed' && given.copiedAt === null) || given.state === 'removed') await tx.computerJobInput.update({ where: { id: given.id }, data: { state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true } });
 }
 
