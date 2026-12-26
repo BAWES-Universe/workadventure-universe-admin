@@ -49,3 +49,8 @@ jobs:
         env:
           # The App facts harness makes its own throwaway database on this server (see __tests__/helpers/credit-books-db.ts) and runs on real Postgres.
           CREDIT_BOOKS_PG: postgresql://postgres:orbit-ci@localhost:5432/postgres
+      - name: Work cards on a real Postgres (several connections, the delete trigger and its sweep)
+        run: |
+          for helper in access cards usage; do
+            CREDIT_BOOKS_PG=postgresql://postgres:orbit-ci@localhost:5432/postgres node --import tsx __tests__/helpers/run-brick-work-$helper.ts
+          done

@@ -5441,3 +5441,54 @@ model DiscoverCase {
   @@index([reporterId, createdAt])
   @@map("discover_cases")
 }
+
+// A one-hop request from the owner's DM. One row is the job, the two-message
+// record and its delivery outbox. jobKey survives a retry and content deletion.
+// pairKey is occupied only while open. A database trigger removes every trace
+// on Brick purge without adding fields to Bot or User.
+model BrickWorkCard {
+  id               String    @id @default(uuid())
+  jobKey           String    @unique @map("job_key")
+  pairKey          String?   @unique @map("pair_key")
+  ownerId          String    @map("owner_id")
+  fromId           String    @map("from_id")
+  toId             String    @map("to_id")
+  toName           String    @map("to_name")
+  roomId           String    @map("room_id")
+  matrixUserId     String    @map("matrix_user_id")
+  ask              String
+  files            Json      @default("[]")
+  fromRoute        Json?     @map("from_route")
+  answer           String?
+  toRoute          Json?     @map("to_route")
+  // Accounting provenance only. Late usage must match a real admitted attempt.
+  admitted         Json      @default("{}")
+  effects          String[]  @default([])
+  status           String    @default("queued")
+  reason           String?
+  attempts         Int       @default(0)
+  claim            String?
+  leaseUntil       DateTime? @map("lease_until")
+  endedAt          DateTime? @map("ended_at")
+  deliveredAt      DateTime? @map("delivered_at")
+  deliveredEventId String?   @map("delivered_event_id")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  @@index([ownerId, fromId])
+  @@index([fromId])
+  @@index([toId])
+  @@index([status, leaseUntil, updatedAt])
+  @@index([deliveredAt, endedAt])
+  @@map("brick_work_cards")
+}
+
+// Cards a Brick delete found held by another transaction; the claim poll removes them (sweepOrphans).
+model BrickWorkCardLeftover {
+  id        BigInt   @id @default(autoincrement())
+  cardId    String   @map("card_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([cardId])
+  @@map("brick_work_card_leftovers")
+}
