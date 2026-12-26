@@ -100,6 +100,16 @@ function getSignInBootstrap(request: NextRequest): MapDetailsData {
   };
 }
 
+/** Whether the signed-in account may go into this private room: a member or the owner, with its roles and no ban. */
+async function doorLetsIn(signedIn: { sub: string; email?: unknown }, roomId: string): Promise<boolean> {
+  const account = await prisma.user.findFirst({
+    where: { OR: [{ uuid: signedIn.sub }, ...(typeof signedIn.email === 'string' ? [{ email: signedIn.email }] : [])] },
+    select: { id: true },
+  });
+  // Somebody with no account yet is a member of nothing
+  return !!account && (await unseenRoomsOfAccount(account.id, { id: roomId }, { editorsPass: false })).size === 0;
+}
+
 export async function GET(request: NextRequest) {
   try {
     requireAuth(request);
@@ -197,17 +207,9 @@ export async function GET(request: NextRequest) {
       if (!isPublicRoom && !signedIn) {
         return NextResponse.json(getSignInBootstrap(request));
       }
-      // Somebody signed in whom the door would refuse (not a member, without the room's roles, or banned) is told no
-      // more than that either
-      if (signedIn) {
-        const account = await prisma.user.findFirst({
-          where: { OR: [{ uuid: signedIn.sub }, ...(typeof signedIn.email === 'string' ? [{ email: signedIn.email }] : [])] },
-          select: { id: true },
-        });
-        // Somebody with no account yet is a member of nothing
-        if (!account || (await unseenRoomsOfAccount(account.id, { id: roomData.id }, { editorsPass: false })).size > 0) {
-          return NextResponse.json(getSignInBootstrap(request));
-        }
+      // Somebody signed in whom the door would refuse is told no more than that either
+      if (signedIn && !(await doorLetsIn(signedIn, roomData.id))) {
+        return NextResponse.json(getSignInBootstrap(request));
       }
 
       // Step 4-6: Prepare map-storage paths and check/create WAM file
@@ -238,7 +240,8 @@ export async function GET(request: NextRequest) {
             // The new file carries the current selection. If the room was made private while this visit
             // waited, answer as for a private room, not from the visibility read before.
             if (isPublicRoom && created.isPublic === false) {
-              if (!(authToken && (await validateAccessToken(authToken)))) {
+              const late = authToken ? await validateAccessToken(authToken) : null;
+              if (!late || !(await doorLetsIn(late, roomData.id))) {
                 return NextResponse.json(getSignInBootstrap(request));
               }
               roomData.isPublic = false;

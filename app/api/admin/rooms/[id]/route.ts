@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { isBannedFrom } from '@/lib/banned';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
@@ -114,7 +115,7 @@ export async function GET(
         },
       });
       
-      manages = isUniverseOwner || !!hasEditPermission;
+      manages = isUniverseOwner || (!!hasEditPermission && !(await isBannedFrom(userId, room.worldId)));
     } else if (isAdminToken) {
       manages = true;
     }
@@ -280,7 +281,7 @@ export async function PATCH(
         },
       });
       
-      if (!isUniverseOwner && !hasEditPermission) {
+      if (!isUniverseOwner && (!hasEditPermission || (await isBannedFrom(userId, existing.worldId)))) {
         return NextResponse.json(
           { error: 'You can only update rooms in worlds where you are an editor/admin or own the universe' },
           { status: 403 }
@@ -653,7 +654,7 @@ export async function DELETE(
         },
       });
       
-      if (!isUniverseOwner && !hasEditPermission) {
+      if (!isUniverseOwner && (!hasEditPermission || (await isBannedFrom(userId, room.worldId)))) {
         return NextResponse.json(
           { error: 'You can only delete rooms in worlds where you are an editor/admin or own the universe' },
           { status: 403 }

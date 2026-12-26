@@ -93,7 +93,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
             description: true,
             isPublic: true,
             thumbnailUrl: true,
-            universe: { select: { id: true, name: true, slug: true, ownerId: true } },
+            universe: { select: { id: true, name: true, slug: true, ownerId: true, isPublic: true } },
             _count: { select: { rooms: true, members: true } },
             // Never a room open to chosen roles only: somebody invited may not hold one of them
             rooms: { where: { NOT: RESTRICTED_ROOMS }, select: { id: true, slug: true, name: true }, orderBy: { createdAt: 'asc' }, take: 1 },
@@ -107,9 +107,18 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     }
 
     const { world } = invitation;
-    // A private room is named once they are a member, not to somebody only invited
-    const first = world.rooms[0];
-    const firstRoom = first && !(await unseenRooms(sessionUser, { id: first.id })).has(first.id) ? first : null;
+    // A private room is named once they are a member, not to somebody only invited: until then, the first public one
+    let firstRoom: { id: string; slug: string; name: string } | null = world.rooms[0] ?? null;
+    if (firstRoom && (await unseenRooms(sessionUser, { id: firstRoom.id })).has(firstRoom.id)) {
+      firstRoom =
+        world.isPublic && world.universe.isPublic
+          ? await prisma.room.findFirst({
+              where: { worldId: world.id, isPublic: true },
+              select: { id: true, slug: true, name: true },
+              orderBy: { createdAt: 'asc' },
+            })
+          : null;
+    }
     const people = await membersByRank(world.id, world.universe.ownerId);
     const wokas = await wokaLayersForMany(
       [invitation.invitedBy.id, ...people.map((person) => person.id)],

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { isBannedFrom, withoutBanned } from '@/lib/banned';
 import { reserveRoomAddress, RoomAddressError } from '@/lib/room-wam';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
@@ -86,9 +87,9 @@ export async function GET(request: NextRequest) {
               has: 'admin',
             },
           },
-          select: { worldId: true },
+          select: { worldId: true, world: { select: { universeId: true } } },
         });
-        const adminWorldIds = adminWorlds.map((w: { worldId: string }) => w.worldId);
+        const adminWorldIds = (await withoutBanned(adminWorlds.map((w) => ({ ...w, userId })))).map((w) => w.worldId);
         
         const accessibleWorlds = await prisma.world.findMany({
           where: {
@@ -364,7 +365,7 @@ export async function POST(request: NextRequest) {
         },
       });
       
-      if (!isUniverseOwner && !isWorldAdmin) {
+      if (!isUniverseOwner && (!isWorldAdmin || (await isBannedFrom(userId, data.worldId)))) {
         return NextResponse.json(
           { error: 'You can only create rooms in worlds where you are an admin or own the universe' },
           { status: 403 }

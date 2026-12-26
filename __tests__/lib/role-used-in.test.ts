@@ -9,6 +9,7 @@ jest.mock('@/lib/db', () => ({
     world: { findMany: (...args: unknown[]) => worldFindMany(...args) },
     room: { findMany: (...args: unknown[]) => roomFindMany(...args) },
     worldMember: { findMany: (...args: unknown[]) => worldMemberFindMany(...args) },
+    ban: { findMany: async () => [] },
     universeMember: { findMany: (...args: unknown[]) => memberFindMany(...args) },
     universeMemberRole: { findMany: (...args: unknown[]) => memberRoleFindMany(...args) },
   },

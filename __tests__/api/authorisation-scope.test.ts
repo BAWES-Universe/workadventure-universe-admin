@@ -29,6 +29,8 @@ jest.mock('@/lib/db', () => ({
       deleteMany: jest.fn(),
     },
     botsMemory: { findMany: jest.fn() },
+    // Nobody here is banned
+    ban: { findMany: jest.fn(async () => []) },
   },
 }));
 

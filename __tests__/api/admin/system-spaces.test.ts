@@ -15,6 +15,7 @@ jest.mock('@/lib/db', () => ({
     favorite: { groupBy: jest.fn(), count: jest.fn() },
     worldMember: { findMany: jest.fn(), findUnique: jest.fn(), count: jest.fn() },
     membershipInvitation: { count: jest.fn() },
+    ban: { findMany: async () => [] },
     roomAccess: { findMany: jest.fn() },
   },
 }));

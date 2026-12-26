@@ -29,7 +29,13 @@ import { GET as previousRoom } from '@/app/api/admin/rooms/previous/route';
 import { GET as roomById } from '@/app/api/admin/rooms/[id]/route';
 import { GET as worldById } from '@/app/api/admin/worlds/[id]/route';
 import { GET as recentRooms } from '@/app/api/admin/rooms/recent/route';
+import { GET as roomList } from '@/app/api/admin/rooms/route';
+import { PATCH as editRoom, DELETE as deleteRoom } from '@/app/api/admin/rooms/[id]/route';
+import { GET as managedWorlds } from '@/app/api/admin/worlds/managed/route';
+import { GET as worldMembers } from '@/app/api/admin/worlds/[id]/members/route';
 import { placeNames } from '@/lib/friends';
+import { computeUsedIn } from '@/lib/role-used-in';
+import { canManageRoom, canManageWorld, canManageWorldMembers } from '@/lib/access-scope';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -264,5 +270,50 @@ run('room lookups on PostgreSQL', () => {
 
     await prisma.ban.delete({ where: { id: ban.id } });
     await prisma.roomAccess.deleteMany({ where: { id: { in: visits.map((visit) => visit.id) } } });
+  });
+
+  it('leaves a banned world admin nothing to list or change there', async () => {
+    const membership = { userId_worldId: { userId: users.member, worldId: openWorldId } };
+    await prisma.worldMember.update({ where: membership, data: { tags: ['admin'] } });
+    const listed = async () => names((await (await roomList(request(`/x?worldId=${openWorldId}`))).json()).rooms ?? []);
+    const managed = async () => names((await (await managedWorlds(request('/x'))).json()).worlds).includes('openworld');
+    const manages = async () =>
+      Promise.all([canManageWorld(users.member, openWorldId), canManageWorldMembers(users.member, openWorldId), canManageRoom(users.member, rooms.closed.id)]);
+
+    as('member');
+    expect([await listed(), await managed(), await manages()]).toEqual([['closed', 'open'], true, [true, true, true]]);
+
+    const ban = await prisma.ban.create({ data: { userId: users.member, worldId: openWorldId } });
+    expect([await listed(), await managed(), await manages()]).toEqual([[], false, [false, false, false]]);
+    const patch = new NextRequest('http://orbit.test/x', { method: 'PATCH', body: JSON.stringify({ name: 'renamed' }) });
+    expect((await editRoom(patch, params(rooms.closed.id))).status).toBe(403);
+    expect((await deleteRoom(request('/x', 'DELETE'), params(rooms.closed.id))).status).toBe(403);
+    expect((await worldMembers(request('/x'), params(closedWorldId))).status).toBe(200);
+    expect((await prisma.room.findUniqueOrThrow({ where: { id: rooms.closed.id } })).name).toBe('closed');
+
+    await prisma.ban.delete({ where: { id: ban.id } });
+    await prisma.worldMember.update({ where: membership, data: { tags: ['member'] } });
+  });
+
+  it('hides a private world’s members and its rooms under a role from a banned member', async () => {
+    // Everyone reaches every world, so what is named is only what the viewer may see
+    const usedIn = async () =>
+      JSON.stringify(
+        await computeUsedIn({
+          universeId,
+          role: { id: 'everyone', key: 'everyone', permissions: BigInt(0) },
+          viewer: { id: users.member, isSuperAdmin: false },
+          fetcher: (async () => ({ ok: false, json: async () => ({}) })) as never,
+        }),
+      );
+    as('member');
+    expect((await worldMembers(request('/x'), params(closedWorldId))).status).toBe(200);
+    expect(await usedIn()).toContain('closedworld');
+
+    const ban = await prisma.ban.create({ data: { userId: users.member, worldId: closedWorldId } });
+    expect((await worldMembers(request('/x'), params(closedWorldId))).status).toBe(404);
+    expect(await usedIn()).not.toContain('closedworld');
+
+    await prisma.ban.delete({ where: { id: ban.id } });
   });
 });

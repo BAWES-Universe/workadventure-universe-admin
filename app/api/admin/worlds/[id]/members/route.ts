@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { isBannedFrom } from '@/lib/banned';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { ADMIN_EVERY_WORLD, tagsGiveAdministrator } from '@/lib/universe-members';
@@ -46,7 +47,7 @@ async function canManageWorldMembers(worldId: string, userId: string): Promise<b
   if (world.universe.ownerId === userId) return true;
 
   // Check if user is world admin
-  if (world.members.length > 0) return true;
+  if (world.members.length > 0) return !(await isBannedFrom(userId, worldId));
 
   return false;
 }
@@ -71,7 +72,7 @@ export async function GET(
     const isMember = !!world && !!(await prisma.worldMember.findUnique({
       where: { userId_worldId: { userId: sessionUser.id, worldId: id } },
       select: { id: true },
-    }));
+    })) && !(await isBannedFrom(sessionUser.id, id));
     // A world you can't see has no members you can see
     if (!world || !canSeeWorld(world, sessionUser, new Set(isMember ? [id] : []))) {
       return NextResponse.json({ error: 'World not found' }, { status: 404 });
