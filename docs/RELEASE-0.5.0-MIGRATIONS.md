@@ -428,3 +428,10 @@ An earlier head of that migration (`1befb20d`, only ever on the open PR #1094) a
 UPDATE "_prisma_migrations" SET "checksum" = '51e9db0d79f1c607fc3952ed8f74cf4a03791c6b14021b7f77826d9e9ab57438' WHERE "migration_name" = '20261210160000_computer_job_inputs';
 ```
 
+### A local database that applied an earlier head of `20261226030000_computer_job_input_number`
+
+An earlier head of that migration (`ed86c682`, only ever on the open PR #1220) added `file_number` without filling it. The file now also fills it, and `20261226110000_computer_job_input_number_fill` repeats the fill, so a database that ran the earlier head ends up the same after `migrate deploy` (at most a warning that an applied migration file was modified). For `npm run db:migrate` (`migrate dev`), which offers a reset in that case, do not reset: write the file's current checksum on its row, then migrate as usual:
+
+```sql
+UPDATE "_prisma_migrations" SET "checksum" = 'ea2cede73c33641cd48b95f841058a9ceac4a1d0a74c948c6903b47fe74fbcd0' WHERE "migration_name" = '20261226030000_computer_job_input_number';
+```

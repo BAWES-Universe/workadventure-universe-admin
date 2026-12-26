@@ -2117,6 +2117,24 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await stateOf(jobId)).toBe('removed');
     });
 
+    it('a file found removed once the job is over sends no removal: the computer may be resting by then', async () => {
+      const sara = await owner('overtaken');
+      const file = await fileOf(sara, { name: 'old.mp3' });
+      const jobId = (await post(sara, { files: [{ ref: file.number }] })).job.id as string;
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      fake.execAnswer = async (command) => {
+        if (command === copyCommand(jobId, 'old.mp3', LINK, row.bytes)) {
+          await prisma.botFile.delete({ where: { id: file.id } });
+          await prisma.computerJob.updateMany({ where: { id: jobId }, data: { status: 'done', endedAt: new Date() } });
+        }
+        return {};
+      };
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: false, reason: 'file_failed' });
+      expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(false);
+      // the row is left for the sweep
+      expect((await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } })).state).toBe('failed');
+    });
+
     it('a job that ends while its files are asked about sends no more commands: its computer may be resting by then', async () => {
       const sara = await owner('endsmidway');
       const jobId = (await post(sara, {})).job.id as string;
