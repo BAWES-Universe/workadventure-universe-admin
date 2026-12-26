@@ -5620,6 +5620,8 @@ model WebsiteCount {
 model WebsiteFileRemoval {
   fileId   String   @id @map("file_id")
   queuedAt DateTime @default(now()) @map("queued_at")
+  /// Set for a file whose upload had not finished: it is removed once more at this time.
+  againAt  DateTime? @map("again_at")
 
   @@index([queuedAt])
   @@map("website_file_removals")

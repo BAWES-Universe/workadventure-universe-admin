@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { Prisma } from '@prisma/client';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
-import { GrantKeyUsed, GrantRefused, changeGrant, endGrantNow, markGrantBilled, recordGrant } from '@/lib/meter-grants';
+import { GrantKeyUsed, GrantRefused, changeGrant, endGrantNow, markGrantBilled, recordGrant, runningExtra } from '@/lib/meter-grants';
+import { chatBar } from '@/lib/meter-usage';
 import { answerRequests } from '@/lib/meter-requests';
 import { wakeWaitingItems } from '@/lib/brick-items';
 import { personUsage } from '@/lib/meter-person';
@@ -31,6 +33,15 @@ const endsAtOf = (value: unknown, now: Date): Date | null => {
   if (Number.isNaN(date.getTime())) return null;
   return date > now && date.getTime() - now.getTime() <= MAX_AHEAD ? date : null;
 };
+
+/**
+ * An ask for more replies is answered only once the person has replies again: a multiple of an allowance of none is still none, and
+ * a smaller multiple can leave them all used.
+ */
+async function answerRepliesIfBack(personId: string, grantKey: string, now: Date, askedUntil: Date, tx: Prisma.TransactionClient): Promise<void> {
+  const bar = await chatBar(personId, now, await runningExtra(personId, now, tx), tx);
+  if (!bar.unavailable && bar.left > 0) await answerRequests(personId, grantKey, now, askedUntil, 'replies', tx);
+}
 
 /** GET /api/admin/users/:id/extra-usage - what this person uses, whether they asked for more and the extra usage running for them. */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -112,7 +123,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         const answeredAt = new Date();
         await answerRequests(id, key, answeredAt, result.recorded ? answeredAt : result.grant.startsAt, 'computer', tx);
         // Extra usage raises the Universe AI window too, so it answers an ask for more replies (item 73)
-        await answerRequests(id, key, answeredAt, result.recorded ? answeredAt : result.grant.startsAt, 'replies', tx);
+        await answerRepliesIfBack(id, key, answeredAt, result.recorded ? answeredAt : result.grant.startsAt, tx);
         return result;
       },
       { timeout: 30_000, maxWait: 10_000 },
@@ -180,7 +191,18 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         if (body.note !== null && typeof body.note !== 'string') return NextResponse.json({ error: 'note must be text' }, { status: 400 });
         change.note = body.note as string | null;
       }
-      await changeGrant(body.grantKey, change, now);
+      const grantKey = body.grantKey;
+      // A bigger amount can bring the replies back, which answers the ask for them in the same write. A new end or note cannot
+      await prisma.$transaction(
+        async (tx) => {
+          await changeGrant(grantKey, change, now, tx);
+          if (body.amount !== undefined) {
+            const answeredAt = new Date();
+            await answerRepliesIfBack(id, grantKey, answeredAt, answeredAt, tx);
+          }
+        },
+        { timeout: 30_000, maxWait: 10_000 },
+      );
     } else {
       return NextResponse.json({ error: 'action must be change, end or billed' }, { status: 400 });
     }

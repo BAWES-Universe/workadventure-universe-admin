@@ -239,6 +239,7 @@
     sentToTeam: false,
     pending: [],
     uploading: 0,
+    uploadingBytes: 0,
     draft: '',
     replying: false,
     retry: null,
@@ -290,6 +291,10 @@
     state.token = null;
     state.messages = [];
     state.pending = [];
+    state.uploading = 0;
+    state.uploadingBytes = 0;
+    state.loading = false;
+    state.error = '';
     state.sentFiles = {};
     state.sentAt = null;
     state.sentToTeam = false;
@@ -307,10 +312,12 @@
 
   function load() {
     if (!state.token) return render();
+    var token = state.token;
     state.loading = true;
     render();
     call(api + '/chat', { headers: auth() })
       .then(function (answer) {
+        if (state.token !== token) return;
         state.loading = false;
         if (answer.status === 404) forget();
         else if (answer.ok) {
@@ -321,19 +328,37 @@
           });
           if (answer.body.handoff && answer.body.handoff.state === 'received') state.sentAt = answer.body.handoff.at;
           // A send that was never confirmed is checked again, with the very same request
-          var waiting = stored(pendingKey);
-          if (waiting) {
-            state.overlay = 'check';
-            state.send = { phase: 'unsure', payload: JSON.parse(waiting) };
-            deliver();
-          }
+          resume();
         }
         render();
       })
       .catch(function () {
+        if (state.token !== token) return;
         state.loading = false;
         render();
       });
+  }
+
+  /** A send to the team that was never confirmed, taken up again with the very same request. False when there is none. */
+  function resume() {
+    var waiting = stored(pendingKey);
+    if (!state.token || !waiting) return false;
+    state.overlay = 'check';
+    state.menu = false;
+    if (state.send && (state.send.phase === 'sending' || state.send.phase === 'unsure')) return true;
+    var payload;
+    try {
+      payload = JSON.parse(waiting);
+    } catch (e) {
+      store(pendingKey, null);
+      state.overlay = null;
+      return false;
+    }
+    state.send = { phase: 'unsure', payload: payload };
+    clearTimeout(checkTimer);
+    checks = 0;
+    deliver();
+    return true;
   }
 
   function startChat() {
@@ -364,7 +389,7 @@
   function say(text) {
     text = (text || '').trim();
     var files = state.pending.slice();
-    if (state.replying || state.limit || state.uploading || (!text && !files.length)) return;
+    if (state.loading || state.replying || state.limit || state.uploading || (!text && !files.length)) return;
     var turn = { turnId: uid(), text: text, files: files };
     state.messages.push({
       from: 'visitor',
@@ -415,8 +440,11 @@
         }
         if (!answer.ok || (!answer.body.reply && !answer.body.limit)) return failed();
         state.replying = false;
-        if (answer.body.limit) limited(answer.body.limit);
-        else state.messages.push({ from: 'brick', text: answer.body.reply, files: [], at: new Date().toISOString() });
+        if (answer.body.limit) {
+          // A time that already passed holds nothing: the same message can be sent again
+          if (answer.body.limit.resetsAt && new Date(answer.body.limit.resetsAt).getTime() <= Date.now()) state.retry = turn;
+          else limited(answer.body.limit);
+        } else state.messages.push({ from: 'brick', text: answer.body.reply, files: [], at: new Date().toISOString() });
         render();
       })
       .catch(failed);
@@ -448,27 +476,36 @@
   // Files
   // ------------------------------------------------------------------------------------------------------------------
   function addFiles(list) {
+    var token = state.token;
     state.error = '';
     var total = state.pending.reduce(function (sum, file) {
       return sum + file.size;
-    }, 0);
+    }, state.uploadingBytes);
     Array.prototype.forEach.call(list, function (file) {
       if (state.pending.length + state.uploading >= FILES_MAX) return (state.error = t.tooMany);
       if (file.size > FILE_BYTES_MAX || total + file.size > TURN_BYTES_MAX) return (state.error = t.tooBig);
       total += file.size;
       state.uploading += 1;
+      state.uploadingBytes += file.size;
+      /** False when the chat this file was added to is gone. */
+      var done = function () {
+        if (state.token !== token) return false;
+        state.uploading -= 1;
+        state.uploadingBytes -= file.size;
+        return true;
+      };
       var headers = auth();
       headers['Content-Type'] = file.type || 'application/octet-stream';
       headers['X-File-Name'] = encodeURIComponent(file.name);
       call(api + '/files', { method: 'POST', headers: headers, body: file })
         .then(function (answer) {
-          state.uploading -= 1;
+          if (!done()) return;
           if (answer.ok) state.pending.push(answer.body);
           else state.error = answer.body.code === 'no_room' ? t.noRoom : answer.status === 413 ? t.tooBig : answer.status === 429 ? t.fileLater : t.fileFailed;
           render();
         })
         .catch(function () {
-          state.uploading -= 1;
+          if (!done()) return;
           state.error = t.fileFailed;
           render();
         });
@@ -490,6 +527,11 @@
   // Talk to a person
   // ------------------------------------------------------------------------------------------------------------------
   function openCheck() {
+    // A new form would give the same question a new identity, and it could then reach the team twice
+    if (resume()) {
+      render();
+      return focusFirst('.card button');
+    }
     var last = '';
     state.messages.forEach(function (message) {
       if (message.from === 'visitor' && message.text) last = message.text;
@@ -585,14 +627,17 @@
   }
 
   function deleteChat() {
+    var token = state.token;
     state.error = '';
     call(api + '/chat', { method: 'DELETE', headers: auth() })
       .then(function (answer) {
+        if (state.token !== token) return;
         if (answer.ok || answer.status === 404) forget();
         else state.error = t.deleteFailed;
         render();
       })
       .catch(function () {
+        if (state.token !== token) return;
         state.error = t.deleteFailed;
         render();
       });
@@ -1035,7 +1080,7 @@
             class: 'send',
             'data-id': 'send',
             'aria-label': t.send,
-            disabled: !!state.limit || state.replying,
+            disabled: !!state.limit || state.replying || state.loading,
             onclick: function () {
               say(state.draft);
             },
@@ -1113,6 +1158,8 @@
     var data = event.data;
     if (!data || data.universeBrick !== config.key) return;
     state.full = !!data.full;
+    // Opened again: a send that was never confirmed is shown and checked
+    if (data.type === 'open' && !state.loading && !state.send) resume();
     render();
     if (data.type === 'open') focusFirst(state.token ? 'textarea' : '[data-id="start"]');
   });

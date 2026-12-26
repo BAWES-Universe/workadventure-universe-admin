@@ -93,6 +93,7 @@ CREATE TABLE "website_counts" (
 CREATE TABLE "website_file_removals" (
     "file_id" TEXT NOT NULL,
     "queued_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "again_at" TIMESTAMP(3),
 
     CONSTRAINT "website_file_removals_pkey" PRIMARY KEY ("file_id")
 );
@@ -198,7 +199,11 @@ ALTER TABLE "website_files" ADD CONSTRAINT "website_files_visitor_id_fkey" FOREI
 -- cascades). Each way queues the stored object in the same transaction, and Orbit removes queued objects until it succeeds.
 CREATE FUNCTION "queue_website_file_removal"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    INSERT INTO "website_file_removals" ("file_id") VALUES (OLD."id") ON CONFLICT ("file_id") DO NOTHING;
+    -- An upload that had not finished can still land after its row is gone: its object is removed once more an hour later, far
+    -- longer than any upload takes. Times are UTC, as Orbit writes and reads them
+    INSERT INTO "website_file_removals" ("file_id", "queued_at", "again_at")
+    VALUES (OLD."id", now() AT TIME ZONE 'UTC', CASE WHEN OLD."stored" THEN NULL ELSE (now() AT TIME ZONE 'UTC') + interval '1 hour' END)
+    ON CONFLICT ("file_id") DO NOTHING;
     RETURN OLD;
 END;
 $$;

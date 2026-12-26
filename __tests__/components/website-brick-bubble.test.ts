@@ -253,3 +253,139 @@ describe('the loader on a company’s page', () => {
     expect(await load('en', null)).toBeNull();
   });
 });
+
+/** Holds the answer to one address until the test lets it go. */
+function held(part: string, answer: { status?: number; body: unknown }) {
+  const before = window.fetch as jest.Mock;
+  const waiting: (() => void)[] = [];
+  window.fetch = jest.fn(async (url: string, options: RequestInit = {}) => {
+    if (!url.includes(part)) return before(url, options);
+    calls.push({ url, method: options.method ?? 'GET', body: null });
+    await new Promise<void>((resolve) => waiting.push(resolve));
+    const status = answer.status ?? 200;
+    return { status, ok: status < 300, json: async () => answer.body } as Response;
+  }) as never;
+  return async () => {
+    waiting.splice(0).forEach((go) => go());
+    await settle();
+  };
+}
+
+/** Files of a given size, chosen in the picker, without holding that much memory. */
+async function pick(...sizes: number[]) {
+  const picker = document.querySelector<HTMLInputElement>('input[type=file]')!;
+  const chosen = sizes.map((size, index) => {
+    const file = new File(['x'], `big-${index}.pdf`, { type: 'application/pdf' });
+    Object.defineProperty(file, 'size', { value: size });
+    return file;
+  });
+  Object.defineProperty(picker, 'files', { configurable: true, value: chosen });
+  picker.dispatchEvent(new Event('change'));
+  await settle();
+}
+
+describe('what arrives late, or too early', () => {
+  it('takes no message until the chat so far is read', async () => {
+    window.localStorage.setItem('universe-brick:pub_abcdefgh1234', 'token-0123456789-0123456789');
+    const arrive = held('/chat', { body: { messages: [{ from: 'visitor', text: 'Earlier', files: [], at: new Date().toISOString() }], sentToTeam: false } });
+    await panel();
+    expect((button('Send') as HTMLButtonElement).disabled).toBe(true);
+    type('textarea', 'Too soon?');
+    await tap('Send');
+    expect(calls.some((call) => call.url.includes('/reply'))).toBe(false);
+    await arrive();
+    expect(text()).toContain('Earlier');
+    expect((button('Send') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('keeps a file that lands after the chat was deleted out of the next chat', async () => {
+    await panel({ filesOn: true });
+    await start();
+    const arrive = held('/files', { body: { id: 'f1', name: 'old.pdf', type: 'application/pdf', size: 1 } });
+    await pick(1);
+    answers['/chat'] = [{ body: { deleted: true } }];
+    await tap('Delete this chat');
+    await tap('Delete this chat');
+    // The next chat has a token of its own, as every chat does
+    answers['/visitors'] = [{ body: { token: 'token-9876543210-9876543210' } }];
+    await tap('Start chatting');
+    await arrive();
+    expect(text()).not.toContain('old.pdf');
+    answers['/reply'] = [{ body: { reply: 'Hello.' } }];
+    type('textarea', 'New chat');
+    await tap('Send');
+    expect(calls.filter((call) => call.url.includes('/reply')).at(-1)!.body!.files).toEqual([]);
+  });
+
+  it('counts files still on their way in what one message may carry', async () => {
+    await panel({ filesOn: true });
+    await start();
+    held('/files', { body: { id: 'f1', name: 'big.pdf', type: 'application/pdf', size: 1 } });
+    const size = 15 * 1024 * 1024;
+    await pick(size);
+    await pick(size);
+    await pick(size);
+    expect(calls.filter((call) => call.url.includes('/files'))).toHaveLength(2);
+    expect(text()).toContain('That file is too large.');
+  });
+
+  it('holds nothing for a limit whose time has already passed', async () => {
+    await panel();
+    await start();
+    answers['/reply'] = [{ body: { limit: { kind: 'visitor', resetsAt: new Date(Date.now() - 1000).toISOString() } } }];
+    type('textarea', 'Still there?');
+    await tap('Send');
+    expect(document.querySelector('textarea')!.disabled).toBe(false);
+    expect(button('Try again')).toBeTruthy();
+  });
+
+  it('takes up an unconfirmed send again before it offers a new one', async () => {
+    await panel();
+    await start();
+    await tap('Talk to a person');
+    type('#question', 'Can I book Tuesday?');
+    answers['/handoff'] = ['offline'];
+    await tap('Send to the team');
+    await tap('Not now');
+    answers['/handoff'] = [{ body: { state: 'received' } }];
+    await tap('Talk to a person');
+    expect(() => button('Send to the team')).toThrow();
+    const sent = calls.filter((call) => call.url.includes('/handoff'));
+    expect(sent).toHaveLength(2);
+    expect(sent[1].body!.requestId).toBe(sent[0].body!.requestId);
+    expect(text()).toContain('Received by Lumen Tutors');
+  });
+});
+
+describe('the page behind an open chat', () => {
+  it('stops scrolling while the chat fills the screen, and only then', async () => {
+    let changed = () => undefined as void;
+    const phone = { matches: false, addEventListener: (_: string, listener: () => void) => (changed = listener) };
+    window.matchMedia = jest.fn().mockReturnValue(phone) as never;
+    document.documentElement.lang = 'en';
+    document.documentElement.style.overflow = 'scroll';
+    document.body.innerHTML = '';
+    (window as unknown as Record<string, unknown>).__universeBricks = undefined;
+    answers['/api/website/'] = [{ body: { name: 'Lumen' } }];
+    const tag = document.createElement('script');
+    tag.src = 'https://universe.example/brick.js';
+    tag.setAttribute('data-brick', CONFIG.key);
+    Object.defineProperty(document, 'currentScript', { configurable: true, get: () => tag });
+    run(script('brick.js'));
+    await settle();
+    const bubble = document.querySelector('[data-universe-brick]')!.shadowRoot!.querySelector('button')!;
+    bubble.click();
+    expect(document.documentElement.style.overflow).toBe('scroll');
+    phone.matches = true;
+    changed();
+    expect([document.documentElement.style.overflow, bubble.style.visibility]).toEqual(['hidden', 'hidden']);
+    phone.matches = false;
+    changed();
+    expect([document.documentElement.style.overflow, bubble.style.visibility]).toEqual(['scroll', '']);
+    phone.matches = true;
+    changed();
+    bubble.click();
+    expect([document.documentElement.style.overflow, bubble.style.visibility]).toEqual(['scroll', '']);
+    document.documentElement.style.overflow = '';
+  });
+});

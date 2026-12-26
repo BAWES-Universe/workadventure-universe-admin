@@ -13,10 +13,10 @@ function standing(usage: Awaited<ReturnType<typeof memberUsage>>, category: Aske
 }
 
 /** One decision for an owner's own tap and their Brick's request. Never return any part of the usage report. */
-export async function requestExtraUsage(personId: string, category: AskedFor, viaBrickId: string | null = null) {
+export async function requestExtraUsage(personId: string, category: AskedFor, viaBrickId: string | null = null, also?: Parameters<typeof askForMore>[4]) {
   const before = standing(await memberUsage(personId), category);
   if (before !== 'ask') return { status: before } as const;
-  const { request: open, created } = await askForMore(personId, new Date(), category, viaBrickId);
+  const { request: open, created } = await askForMore(personId, new Date(), category, viaBrickId, ...(also ? ([also] as const) : ([] as const)));
   // Extra usage landed during this insert. Never erase another request, an answered request, or one whose new standing is unknown.
   if (created && standing(await memberUsage(personId), category) === 'not_used_up') {
     await prisma.meterRequest.deleteMany({ where: { id: open.id, answeredAt: null } });

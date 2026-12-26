@@ -16,7 +16,7 @@ import { kindInfo, isTypedEndpoint } from '@/lib/ai-key-kinds';
 import { recheckIfDue } from '@/lib/ai-key-health';
 import { modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
 import { WebsiteError, pagesOf, visitorLabel, websiteProblem, botServerUrl } from '@/lib/website-brick';
-import { COUNTS_AS_REPLY } from '@/lib/counted-replies';
+import { COUNTS_AS_REPLY, websiteReportKey } from '@/lib/counted-replies';
 import { quoted, withoutHidden } from '@/lib/visitor-words';
 
 /**
@@ -219,7 +219,12 @@ export async function visitorChat(siteKey: unknown, token: unknown) {
  */
 export async function removeQueuedFiles(files: VisitorFiles = bucketFiles, only?: string[]): Promise<void> {
   for (;;) {
-    const queued = await prisma.websiteFileRemoval.findMany({ where: only ? { fileId: { in: only } } : {}, orderBy: { queuedAt: 'asc' }, take: 1000, select: { fileId: true, queuedAt: true } });
+    const queued = await prisma.websiteFileRemoval.findMany({
+      where: { queuedAt: { lte: new Date() }, ...(only ? { fileId: { in: only } } : {}) },
+      orderBy: { queuedAt: 'asc' },
+      take: 1000,
+      select: { fileId: true, queuedAt: true, againAt: true },
+    });
     if (queued.length === 0) return;
     const ids = queued.map((one) => one.fileId);
     try {
@@ -229,8 +234,16 @@ export async function removeQueuedFiles(files: VisitorFiles = bucketFiles, only?
       await prisma.websiteFileRemoval.updateMany({ where: { fileId: { in: ids } }, data: { queuedAt: new Date() } });
       throw error;
     }
+    // A file whose upload had not finished can still land after this, also when the server writing it stops before it can say so:
+    // its record stays, to be removed once more when no upload can still be running
+    const now = new Date();
+    const later = queued.filter((one) => one.againAt && one.againAt > now);
+    for (const { fileId, queuedAt, againAt } of later) {
+      await prisma.websiteFileRemoval.updateMany({ where: { fileId, queuedAt }, data: { queuedAt: againAt! } });
+    }
     // Only the rows as they were read: one queued again meanwhile (its upload has just landed) is removed once more
-    await prisma.websiteFileRemoval.deleteMany({ where: { OR: queued.map(({ fileId, queuedAt }) => ({ fileId, queuedAt })) } });
+    const done = queued.filter((one) => !later.includes(one));
+    if (done.length) await prisma.websiteFileRemoval.deleteMany({ where: { OR: done.map(({ fileId, queuedAt }) => ({ fileId, queuedAt })) } });
     if (queued.length < 1000) return;
   }
 }
@@ -317,7 +330,10 @@ export async function storeVisitorFile(hold: FileHold, input: { name: string; ty
     });
     try {
       await files.put(id, input.bytes);
+      // The chat may have been deleted while the bytes were on their way: then what was just stored goes too
+      if (!(await prisma.websiteFile.updateMany({ where: { id }, data: { stored: true } })).count) throw new WebsiteError('That chat is gone.', 404, 'chat_gone');
     } catch (error) {
+      if (error instanceof WebsiteError) throw error;
       // Our side failed, so it is not counted against them
       await prisma.websiteCount.deleteMany({ where: { id: `file:${id}` } });
       if (error instanceof Error && 'code' in error && (error as { code?: string }).code === 'storage_not_configured') throw new WebsiteError('Files can’t be taken right now.', 503, 'no_storage');
@@ -326,12 +342,6 @@ export async function storeVisitorFile(hold: FileHold, input: { name: string; ty
   } catch (error) {
     await releaseVisitorFile(id, files);
     throw error;
-  }
-  // The chat may have been deleted while the bytes were on their way: then what was just stored goes too
-  if (!(await prisma.websiteFile.updateMany({ where: { id }, data: { stored: true } })).count) {
-    await queueRemoval(id);
-    await removeSoon(files, [id]);
-    throw new WebsiteError('That chat is gone.', 404, 'chat_gone');
   }
   return { id, name, type, size };
 }
@@ -345,17 +355,31 @@ export async function addVisitorFile(
   return storeVisitorFile(hold, input, files);
 }
 
-/** The bytes of a visitor's file, for the bot server (to read it, or to put it in the team's chat). */
+/** Whether there is work that needs this file now: a message to the team still to be sent with it, or a reply being written to it. */
+async function fileInUse(visitorId: string, id: string): Promise<boolean> {
+  if (await prisma.websiteHandoff.findFirst({ where: { visitorId, state: 'pending', fileIds: { has: id } }, select: { requestId: true } })) return true;
+  const writing = await prisma.websiteReply.findMany({ where: { visitorId, finishedAt: null }, select: { turnId: true } });
+  if (writing.length === 0) return false;
+  const said = await prisma.websiteMessage.findMany({ where: { visitorId, sender: 'visitor', turnId: { in: writing.map((one) => one.turnId) } }, select: { files: true } });
+  return said.some((one) => (one.files as { id: string }[] | null)?.some((file) => file.id === id));
+}
+
+/**
+ * The bytes of a visitor's file, for the bot server (to read it, or to put it in the team's chat). Only while there is that work
+ * for it: the bot server's token alone does not open every file a visitor ever added.
+ */
 export async function visitorFileBytes(id: string, files: VisitorFiles = bucketFiles) {
   const row = await prisma.websiteFile.findUnique({ where: { id } });
-  if (!row) throw new WebsiteError('That file is gone.', 404);
+  if (!row || !(await fileInUse(row.visitorId, row.id))) throw new WebsiteError('That file is gone.', 404);
   return { name: row.name, type: row.type, bytes: await files.get(row.id) };
 }
 
-async function filesOfVisitor(visitorId: string, ids: string[]) {
+async function filesOfVisitor(visitorId: string, named: string[]) {
+  // One file named twice is one file, in the size as in what is sent
+  const ids = [...new Set(named)];
   if (ids.length === 0) return [];
   const rows = await prisma.websiteFile.findMany({ where: { visitorId, id: { in: ids } } });
-  if (rows.length !== new Set(ids).size) throw new WebsiteError('One of those files is gone. Add it again.', 404, 'file_gone');
+  if (rows.length !== ids.length) throw new WebsiteError('One of those files is gone. Add it again.', 404, 'file_gone');
   if (rows.reduce((sum, row) => sum + row.size, 0) > TURN_BYTES_MAX) throw new WebsiteError('Those files are too large together.', 413, 'too_big');
   return ids.map((id) => rows.find((row) => row.id === id)!);
 }
@@ -402,15 +426,20 @@ async function slidingLimit(tx: Prisma.TransactionClient, where: Prisma.WebsiteR
  * written right now counted too, so many visitors at once never pass it. Null when one more fits.
  */
 async function ownerAllowance(tx: Prisma.TransactionClient, ownerId: string, now: Date): Promise<string | null> {
-  const limits = await getUniverseAiReplyLimits();
-  const extra = await runningExtra(ownerId, now);
-  const perWindow = await repliesPerWindowFor(ownerId, limits.signedIn, now);
+  // Everything here is read on the claim's own connection: claims waiting on its lock can hold every other one in the pool
+  const limits = await getUniverseAiReplyLimits(tx);
+  const extra = await runningExtra(ownerId, now, tx);
+  const perWindow = await repliesPerWindowFor(ownerId, limits.signedIn, now, tx);
   const since = await windowStart(`ua:person:${ownerId}`, limits.windowHours, now, tx);
   if (extra?.noLimit) return null;
-  const [used, writing] = await Promise.all([
-    tx.botsAiUsage.count({ where: { talkedPersonId: ownerId, keyOwnerId: null, AND: [COUNTS_AS_REPLY], greeting: false, imageRead: false, timestamp: { gte: since } } }),
-    tx.websiteReply.count({ where: { ownerId, payer: 'universe-ai', finishedAt: null, createdAt: { gt: new Date(now.getTime() - 10 * 60_000) } } }),
-  ]);
+  const used = await tx.botsAiUsage.count({ where: { talkedPersonId: ownerId, keyOwnerId: null, AND: [COUNTS_AS_REPLY], greeting: false, imageRead: false, timestamp: { gte: since } } });
+  // And the website replies whose usage is not written yet: those being written, and those closed a moment before their report arrives
+  const recent = await tx.websiteReply.findMany({
+    where: { ownerId, payer: 'universe-ai', givenBack: false, createdAt: { gt: new Date(now.getTime() - 10 * 60_000) } },
+    select: { id: true, botId: true },
+  });
+  const keys = recent.map((reply) => websiteReportKey(reply.botId, `web:${reply.id}`));
+  const writing = keys.length ? keys.length - (await tx.botsAiUsage.count({ where: { reportKey: { in: keys } } })) : 0;
   return used + writing < perWindow * (extra?.multiplier ?? 1) ? null : new Date(since.getTime() + limits.windowHours * HOUR).toISOString();
 }
 
@@ -554,30 +583,38 @@ export async function claimTurn(input: z.infer<typeof turnSchema>, now: Date = n
   });
   if (claim) return claim;
 
-  const earlier = await prisma.websiteMessage.findMany({
-    where: { visitorId: visitor.id, OR: [{ turnId: null }, { turnId: { not: input.turnId } }] },
-    orderBy: { createdAt: 'desc' },
-    take: credentials.limits.messages,
-  });
-  return {
-    allowed: true,
-    turnId: input.turnId,
-    attempt,
-    botId: website.botId,
-    system: websiteSteering({ ...website, name: website.bot.name, company: companyOf(website) }, credentials.limits.roomChars, credentials.limits.readChars),
-    history: earlier.reverse().map((one) => ({ from: one.sender, text: firstChars(one.text, credentials.limits.readChars) })),
-    message,
-    files: attached.map((file) => ({ id: file.id, name: file.name, type: file.type })),
-    credentials,
-    usageUserId: website.bot.owner!.uuid,
-  };
+  try {
+    const earlier = await prisma.websiteMessage.findMany({
+      where: { visitorId: visitor.id, OR: [{ turnId: null }, { turnId: { not: input.turnId } }] },
+      orderBy: { createdAt: 'desc' },
+      take: credentials.limits.messages,
+    });
+    return {
+      allowed: true,
+      turnId: input.turnId,
+      attempt,
+      botId: website.botId,
+      system: websiteSteering({ ...website, name: website.bot.name, company: companyOf(website) }, credentials.limits.roomChars, credentials.limits.readChars),
+      history: earlier.reverse().map((one) => ({ from: one.sender, text: firstChars(one.text, credentials.limits.readChars) })),
+      message,
+      files: attached.map((file) => ({ id: file.id, name: file.name, type: file.type })),
+      credentials,
+      usageUserId: website.bot.owner!.uuid,
+    };
+  } catch (error) {
+    // No call was allowed to start, so the try is not counted and can be sent again at once
+    await giveBack({ id: attempt, botId: website.botId, visitorId: visitor.id, ipHash, turnId: input.turnId }, now).catch((failed) =>
+      console.error('[WebsiteBrick] Could not give a try back:', failed instanceof Error ? failed.message : 'unknown'),
+    );
+    throw error;
+  }
 }
 
 /** `called`: whether the AI provider was called for this try. */
 export const finishSchema = z.object({ failed: z.boolean().default(false), text: z.preprocess(storable, z.string().max(200_000).default('')), called: z.boolean().default(true), attempt: z.string().max(64).optional() }).strict();
 
 /** A try that failed before any call was made costs nothing and stops counting. */
-async function giveBack(reply: WebsiteReply, now: Date) {
+async function giveBack(reply: Pick<WebsiteReply, 'id' | 'botId' | 'visitorId' | 'ipHash' | 'turnId'>, now: Date) {
   const { id, botId, visitorId, ipHash, turnId } = reply;
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:bot:${botId}`}))`);
@@ -626,7 +663,11 @@ export async function finishTurn(turnId: string, input: z.input<typeof finishSch
  * words can still arrive after that from the one that had them. Kept only while no other try of the turn is open or answered.
  */
 async function keepLateWords(turnId: string, attempt: string, text: string, now: Date) {
+  const named = await prisma.websiteReply.findFirst({ where: { id: attempt, turnId }, select: { botId: true } });
+  if (!named) return;
   await prisma.$transaction(async (tx) => {
+    // The lock a claim takes: a try asked again waits for this, then finds the answer, and this waits for one and finds it open
+    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:bot:${named.botId}`}))`);
     const late = await tx.websiteReply.findFirst({ where: { id: attempt, turnId, failed: true, givenBack: false } });
     if (!late || (await tx.websiteReply.count({ where: { turnId, id: { not: attempt }, OR: [{ finishedAt: null }, { failed: false }] } }))) return;
     const changed = await tx.websiteReply.updateMany({ where: { id: attempt, failed: true }, data: { failed: false } });
@@ -661,6 +702,8 @@ export interface Delivery {
   text: string;
   transactionId: string;
   files: { id: string; name: string; type: string }[];
+  /** Which send of this request this is: what comes back says it, so an earlier sender cannot settle a later one's work. */
+  attempt: string;
 }
 
 export type HandoffAnswer = { state: 'received' | 'refused' | 'pending' } | { state: 'deliver'; delivery: Delivery };
@@ -712,7 +755,7 @@ export function teamMessage(input: { lang: Lang; site: string; visitorId: string
     .join('\n\n');
 }
 
-async function deliveryFor(requestId: string): Promise<Delivery | null> {
+async function deliveryFor(requestId: string, attempt: string): Promise<Delivery | null> {
   const row = await prisma.websiteHandoff.findUnique({
     where: { requestId },
     include: { visitor: { include: { website: { include: { bot: { select: { id: true, name: true, enabled: true, deletedAt: true, owner: { select: { matrixChatId: true } } } } } } } } },
@@ -727,6 +770,7 @@ async function deliveryFor(requestId: string): Promise<Delivery | null> {
   ]);
   return {
     requestId,
+    attempt,
     botId: bot.id,
     matrixUserId: bot.owner.matrixChatId,
     text: teamMessage({ lang: langOf(visitor.lang), site: visitor.site, visitorId: visitor.id, brick: bot.name, question: row.question, email: row.email, chat: chat.reverse().map((one) => ({ from: one.sender, text: one.text })), files: files.map((file) => file.name) }),
@@ -735,19 +779,26 @@ async function deliveryFor(requestId: string): Promise<Delivery | null> {
   };
 }
 
-/** Holds a pending request for one sender. */
-async function lease(requestId: string, now: Date): Promise<boolean> {
+/** Holds a pending request for one sender. Answers the name of this attempt, or null when another holds it. */
+async function lease(requestId: string, now: Date): Promise<string | null> {
+  const until = new Date(now.getTime() + SEND_LEASE_MS);
   const held = await prisma.websiteHandoff.updateMany({
     where: { requestId, state: 'pending', OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }] },
-    data: { leaseUntil: new Date(now.getTime() + SEND_LEASE_MS) },
+    data: { leaseUntil: until },
   });
-  return held.count === 1;
+  return held.count === 1 ? until.toISOString() : null;
 }
 
-async function refuse(requestId: string) {
-  // Nothing went, so none of what they typed is kept; the row stays so the same request answers the same way
-  const turned = await prisma.websiteHandoff.updateMany({ where: { requestId, state: 'pending' }, data: { state: 'refused', question: '', email: null, includeChat: false, fileIds: [], leaseUntil: null } });
-  if (turned.count) await prisma.websiteCount.deleteMany({ where: { id: `person:${requestId}` } });
+async function refuse(requestId: string, attempt: string) {
+  // Nothing went, so none of what they typed is kept; the row stays so the same request answers the same way. The refusal and
+  // the count it gives back are one write: a request left refused is never looked at again
+  await prisma.$transaction(async (tx) => {
+    const turned = await tx.websiteHandoff.updateMany({
+      where: { requestId, state: 'pending', leaseUntil: new Date(attempt) },
+      data: { state: 'refused', question: '', email: null, includeChat: false, fileIds: [], leaseUntil: null },
+    });
+    if (turned.count) await tx.websiteCount.deleteMany({ where: { id: `person:${requestId}` } });
+  });
 }
 
 /** Records the request (once under its id) and hands the bot server what to put in the team's chat. */
@@ -762,7 +813,7 @@ export async function askForPerson(input: z.infer<typeof handoffSchema>, now: Da
   if (!before) {
     // A request the team's side turns down: the website is off, or the owner has no chat to get it in
     if (!(await liveWebsite(input.key))) return { state: 'refused' };
-    await filesOfVisitor(visitor.id, input.files);
+    const fileIds = (await filesOfVisitor(visitor.id, input.files)).map((file) => file.id);
     const taken = () => new WebsiteError('That request belongs to another chat.', 409);
     const ipHash = hashIp(input.ip);
     const since = new Date(now.getTime() - website.perVisitorSeconds * 1000);
@@ -783,22 +834,23 @@ export async function askForPerson(input: z.infer<typeof handoffSchema>, now: Da
       // Another website's lock is not ours: of two that reach the same id at once, the second is turned away here
       await tx.websiteCount.create({ data: { id: `person:${input.requestId}`, ...asked, visitorId: visitor.id, ipHash, createdAt: now } });
       await tx.websiteHandoff.create({
-        data: { requestId: input.requestId, visitorId: visitor.id, question: input.question, email: input.email || null, includeChat: input.includeChat, fileIds: input.files, createdAt: now },
+        data: { requestId: input.requestId, visitorId: visitor.id, question: input.question, email: input.email || null, includeChat: input.includeChat, fileIds, createdAt: now },
       });
     }).catch((error) => {
       throw error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002' ? taken() : error;
     });
   }
-  if (!(await lease(input.requestId, now))) return { state: 'pending' };
-  const delivery = await deliveryFor(input.requestId);
+  const attempt = await lease(input.requestId, now);
+  if (!attempt) return { state: 'pending' };
+  const delivery = await deliveryFor(input.requestId, attempt);
   if (!delivery) {
-    await refuse(input.requestId);
+    await refuse(input.requestId, attempt);
     return { state: 'refused' };
   }
   return { state: 'deliver', delivery };
 }
 
-export const deliveredSchema = z.object({ outcome: z.enum(['sent', 'refused', 'unsure']), eventId: z.string().max(255).optional() }).strict();
+export const deliveredSchema = z.object({ outcome: z.enum(['sent', 'refused', 'unsure']), attempt: z.string().datetime(), eventId: z.string().max(255).optional() }).strict();
 
 /** What the team's side said: the request is "received" only once its message is in their chat. */
 export async function reportDelivery(requestId: string, input: z.infer<typeof deliveredSchema>, now: Date = new Date()) {
@@ -812,12 +864,12 @@ export async function reportDelivery(requestId: string, input: z.infer<typeof de
     ]);
     return { state: 'received' as const };
   }
-  if (input.outcome === 'refused') {
-    await refuse(requestId);
-    return { state: 'refused' as const };
-  }
-  await prisma.websiteHandoff.update({ where: { requestId }, data: { leaseUntil: null } });
-  return { state: 'pending' as const };
+  // "Sent" is true whoever says it. Anything else settles only the attempt that says it: a sender whose turn ran out says nothing
+  // about the one that holds the request now
+  if (input.outcome === 'refused') await refuse(requestId, input.attempt);
+  else await prisma.websiteHandoff.updateMany({ where: { requestId, leaseUntil: new Date(input.attempt) }, data: { leaseUntil: null } });
+  const after = await prisma.websiteHandoff.findUnique({ where: { requestId }, select: { state: true } });
+  return after ? { state: after.state as 'received' | 'refused' | 'pending' } : { state: 'gone' as const };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -826,6 +878,8 @@ export async function reportDelivery(requestId: string, input: z.infer<typeof de
 
 export interface MoreAdded {
   botId: string;
+  /** Which ask this answers: said back once the owner is told, so news of an earlier one never clears a later one. */
+  requestId: string;
   matrixUserId: string;
   text: string;
   transactionId: string;
@@ -841,38 +895,40 @@ export async function outbox(now: Date = new Date()): Promise<{ handoffs: Delive
   });
   const handoffs: Delivery[] = [];
   for (const { requestId } of waiting) {
-    if (!(await lease(requestId, now))) continue;
-    const delivery = await deliveryFor(requestId);
+    const attempt = await lease(requestId, now);
+    if (!attempt) continue;
+    const delivery = await deliveryFor(requestId, attempt);
     if (delivery) handoffs.push(delivery);
-    else await refuse(requestId);
+    else await refuse(requestId, attempt);
   }
 
-  const asked = await prisma.websiteBrick.findMany({
-    where: { askedRequestId: { not: null } },
-    include: { bot: { select: { name: true, deletedAt: true, owner: { select: { matrixChatId: true } } } } },
-    take: 200,
-  });
-  const told: MoreAdded[] = [];
-  for (const website of asked) {
-    const request = await prisma.meterRequest.findUnique({ where: { id: website.askedRequestId! }, select: { answeredAt: true } });
-    const chat = website.bot.owner?.matrixChatId;
-    if (!request || website.bot.deletedAt) {
-      await prisma.websiteBrick.update({ where: { botId: website.botId }, data: { askedRequestId: null } });
-      continue;
-    }
-    if (!request.answeredAt || !chat) continue;
-    told.push({
-      botId: website.botId,
-      matrixUserId: chat,
-      text: website.askedLang === 'ar' ? `أُضيف المزيد من ردود Universe AI. يعود ${website.bot.name} للرد على زوار موقعك.` : `More Universe AI replies were added. ${website.bot.name} answers visitors on your sites again.`,
-      transactionId: `website-more:${website.askedRequestId}`,
-    });
-  }
+  // News that can never be said is dropped: its ask is gone, or its Brick is
+  await prisma.$executeRaw(Prisma.sql`
+    UPDATE "website_bricks" w SET "asked_request_id" = NULL
+    WHERE w."asked_request_id" IS NOT NULL AND (
+      NOT EXISTS (SELECT 1 FROM "meter_requests" r WHERE r."id" = w."asked_request_id")
+      OR EXISTS (SELECT 1 FROM "bots" b WHERE b."id" = w."bot_id" AND b."deleted_at" IS NOT NULL))`);
+  // Only what can be said now takes a place in the round, so those still waiting never hold up the ones behind them
+  const answered = await prisma.$queryRaw<{ bot_id: string; asked_request_id: string; asked_lang: string | null; name: string; matrix_chat_id: string }[]>(Prisma.sql`
+    SELECT w."bot_id", w."asked_request_id", w."asked_lang", b."name", u."matrix_chat_id"
+    FROM "website_bricks" w
+    JOIN "meter_requests" r ON r."id" = w."asked_request_id" AND r."answered_at" IS NOT NULL
+    JOIN "bots" b ON b."id" = w."bot_id" AND b."deleted_at" IS NULL
+    JOIN "users" u ON u."id" = b."owner_id" AND u."matrix_chat_id" <> ''
+    ORDER BY r."answered_at"
+    LIMIT 200`);
+  const told: MoreAdded[] = answered.map((one) => ({
+    botId: one.bot_id,
+    requestId: one.asked_request_id,
+    matrixUserId: one.matrix_chat_id,
+    text: one.asked_lang === 'ar' ? `أُضيف المزيد من ردود Universe AI. يعود ${one.name} للرد على زوار موقعك.` : `More Universe AI replies were added. ${one.name} answers visitors on your sites again.`,
+    transactionId: `website-more:${one.asked_request_id}`,
+  }));
   return { handoffs, told };
 }
 
-export async function toldMore(botId: string) {
-  await prisma.websiteBrick.updateMany({ where: { botId }, data: { askedRequestId: null } });
+export async function toldMore(botId: string, requestId: string) {
+  await prisma.websiteBrick.updateMany({ where: { botId, askedRequestId: requestId }, data: { askedRequestId: null } });
   return { ok: true };
 }
 

@@ -10,7 +10,10 @@ export async function GET(request: NextRequest) {
   return asWebsiteBotServer(request, () => outbox());
 }
 
-/** POST { botId } - the owner was told that the replies they asked for were added. */
+/** POST { botId, requestId } - the owner was told that the replies this ask was for were added. */
 export async function POST(request: NextRequest) {
-  return asWebsiteBotServer(request, async () => toldMore((await parsed(request, z.object({ botId: z.string().max(100) }).strict())).botId));
+  return asWebsiteBotServer(request, async () => {
+    const { botId, requestId } = await parsed(request, z.object({ botId: z.string().max(100), requestId: z.string().max(100) }).strict());
+    return toldMore(botId, requestId);
+  });
 }

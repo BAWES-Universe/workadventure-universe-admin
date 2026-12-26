@@ -31,7 +31,9 @@ import { getSessionUser } from '@/lib/auth-session';
 import { createBrick } from '@/lib/brick-create';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { checkReplyAllowance } from '@/lib/reply-limits';
-import { askForReplies, carryOn, checkSite, listChats, readChat, saveWebsite, websiteView } from '@/lib/website-brick';
+import { compareReplyWindow } from '@/lib/meter-shadow';
+import { POST as giveUsage, PATCH as changeUsage } from '@/app/api/admin/users/[id]/extra-usage/route';
+import { askForReplies, carryOn, checkSite, listChats, pageText, readChat, saveWebsite, websiteView } from '@/lib/website-brick';
 import {
   addVisitorFile,
   allowedSites,
@@ -53,6 +55,7 @@ import {
   teamMessage,
   toldMore,
   visitorChat,
+  visitorFileBytes,
   type VisitorFiles,
 } from '@/lib/website-visitors';
 import { GET as getOwner, PUT as putOwner } from '@/app/api/bricks/[id]/website/route';
@@ -344,6 +347,9 @@ run('a Brick on its owner’s website, in a real database', () => {
       );
     const before = await prisma.botsAiUsage.count({ where: { botId: brickId } });
     // The books are written after the answer: wait for them to say this
+    // And it stands at the time the usage row has
+    const sameTime = async (event: { occurredAt: Date } | null) =>
+      expect(event!.occurredAt).toEqual((await prisma.botsAiUsage.findFirstOrThrow({ where: { botId: brickId }, orderBy: { id: 'desc' } })).timestamp);
     const booked = async (tokensUsed: number) => {
       for (let tries = 0; tries < 100; tries++) {
         const event = await prisma.meterEvent.findUnique({ where: { eventId: `model:${brickId}:web:${tag}-noted` } });
@@ -356,6 +362,7 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect(await booked(0)).not.toBeNull();
     expect((await send(9, false)).status).toBe(200);
     expect((await booked(9))?.detail).toMatchObject({ error: false });
+    await sameTime(await booked(9));
     // And never the other way round
     expect((await send(0, true)).status).toBe(200);
     expect(await booked(9)).not.toBeNull();
@@ -423,7 +430,7 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect(plain.delivery.text).not.toContain('year 11');
     expect(plain.delivery.files).toEqual([]);
     expect(plain.delivery.matrixUserId).toBe(`@sara-${tag}:example.test`);
-    expect(await reportDelivery(plain.delivery.requestId, { outcome: 'sent', eventId: '$1' })).toEqual({ state: 'received' });
+    expect(await reportDelivery(plain.delivery.requestId, { outcome: 'sent', attempt: plain.delivery.attempt, eventId: '$1' })).toEqual({ state: 'received' });
 
     const ticked = handoff(token, { includeChat: true, email: 'parent@mail.example' });
     const first = await askForPerson(ticked);
@@ -432,10 +439,10 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect(first.delivery.text).toContain('parent@mail.example');
     // The same request again while it is being sent: nothing goes twice
     expect(await askForPerson(ticked)).toEqual({ state: 'pending' });
-    expect(await reportDelivery(ticked.requestId, { outcome: 'unsure' })).toEqual({ state: 'pending' });
+    expect(await reportDelivery(ticked.requestId, { outcome: 'unsure', attempt: first.delivery.attempt })).toEqual({ state: 'pending' });
     const again = await askForPerson(ticked);
     expect(again.state === 'deliver' && again.delivery.transactionId).toBe(`website-handoff:${ticked.requestId}`);
-    await reportDelivery(ticked.requestId, { outcome: 'sent' });
+    await reportDelivery(ticked.requestId, { outcome: 'sent', attempt: first.delivery.attempt });
     expect(await askForPerson(ticked)).toEqual({ state: 'received' });
 
     const { chats } = await listChats(brickId, sara.id);
@@ -449,7 +456,7 @@ run('a Brick on its owner’s website, in a real database', () => {
     // A question sent to the team before the Brick answered anything is not listed as answered
     const unanswered = await askForPerson(handoff(await visitor('203.0.113.9')));
     if (unanswered.state !== 'deliver') throw new Error('not handed over');
-    await reportDelivery(unanswered.delivery.requestId, { outcome: 'sent' });
+    await reportDelivery(unanswered.delivery.requestId, { outcome: 'sent', attempt: unanswered.delivery.attempt });
     expect((await listChats(brickId, sara.id)).chats.map((chat) => chat.answered).sort()).toEqual([false, true]);
   });
 
@@ -507,7 +514,10 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect(told).toHaveLength(1);
     expect(told[0]).toMatchObject({ botId: brickId, matrixUserId: `@sara-${tag}:example.test` });
     expect(told[0].text).toContain('Lumen');
-    await toldMore(brickId);
+    // News of an earlier ask, said again late, clears nothing
+    await toldMore(brickId, 'an-earlier-ask');
+    expect((await outbox()).told).toHaveLength(1);
+    await toldMore(brickId, told[0].requestId);
     expect((await outbox()).told).toEqual([]);
   });
 
@@ -671,6 +681,13 @@ run('a Brick on its owner’s website, in a real database', () => {
     };
     await expect(addVisitorFile(report(token, '203.0.113.40'), racing)).rejects.toMatchObject({ code: 'chat_gone' });
     expect(files.size).toBe(0);
+    // The record stays for one more removal: a server that stopped right after the object landed could not have asked for it
+    const [kept] = await prisma.websiteFileRemoval.findMany();
+    expect(kept.againAt!.getTime() - Date.now()).toBeGreaterThan(50 * 60_000);
+    files.set(kept.fileId, Buffer.from('landed late'));
+    await prisma.websiteFileRemoval.updateMany({ data: { queuedAt: new Date(Date.now() - 1000), againAt: new Date(Date.now() - 1000) } });
+    await removeQueuedFiles(store);
+    expect(files.size).toBe(0);
     expect(await prisma.websiteFileRemoval.count()).toBe(0);
   });
 
@@ -826,7 +843,8 @@ run('a Brick on its owner’s website, in a real database', () => {
     };
     await expect(addVisitorFile(report(token, '203.0.113.57'), failing)).rejects.toThrow('the answer was lost');
     expect(files.size).toBe(0);
-    expect(await prisma.websiteFileRemoval.count()).toBe(0);
+    // Its upload never finished, so it is removed once more later, and not before
+    expect(await prisma.websiteFileRemoval.findMany()).toMatchObject([{ againAt: expect.any(Date) }]);
   });
 
   it('puts what a visitor wrote in the owner’s chat as quoted words, with every address in full', () => {
@@ -888,5 +906,140 @@ run('a Brick on its owner’s website, in a real database', () => {
 
   it('takes the visitor’s address from what the nearest proxy added', () => {
     expect(visitorAddress(request('GET', '/', undefined, { 'x-forwarded-for': '9.9.9.9, 203.0.113.7' }))).toBe('203.0.113.7');
+  });
+
+  it('answers an ask for more replies only once the replies are back', async () => {
+    const boss = `boss-${tag}@example.test`;
+    const before = process.env.SUPER_ADMINS;
+    process.env.SUPER_ADMINS = boss;
+    session.mockResolvedValue({ id: omar.id, email: boss, name: 'x', isSuperAdmin: true });
+    const give = (method: 'POST' | 'PATCH', body: object) =>
+      (method === 'POST' ? giveUsage : changeUsage)(request(method, `/api/admin/users/${sara.id}/extra-usage`, body), params({ id: sara.id }));
+    const open = () => prisma.meterRequest.count({ where: { personId: sara.id, what: 'replies', answeredAt: null } });
+    const grantKey = `more-${tag}`;
+    const stored = `${sara.id}:${grantKey}`;
+    try {
+      expect((await give('POST', { grantKey, amount: 'double', settlement: 'gift', endsAt: new Date(Date.now() + 86_400_000).toISOString() })).status).toBe(201);
+      await useUpAllowance();
+      await useUpAllowance();
+      expect(await askForReplies(brickId, sara.id, 'en')).toMatchObject({ asked: true });
+      // A new end, or the same amount again, brings nothing back
+      expect((await give('PATCH', { grantKey: stored, action: 'change', endsAt: new Date(Date.now() + 2 * 86_400_000).toISOString() })).status).toBe(200);
+      expect((await give('PATCH', { grantKey: stored, action: 'change', amount: 'double' })).status).toBe(200);
+      expect(await open()).toBe(1);
+      expect((await outbox()).told).toEqual([]);
+      expect((await give('PATCH', { grantKey: stored, action: 'change', amount: 'none' })).status).toBe(200);
+      expect(await open()).toBe(0);
+      expect((await outbox()).told).toHaveLength(1);
+    } finally {
+      await prisma.meterGrant.deleteMany({ where: { personId: sara.id } });
+      process.env.SUPER_ADMINS = before;
+    }
+  });
+
+  it('counts a reply that is closed and not yet reported in the owner’s allowance', async () => {
+    const { signedIn } = await getUniverseAiReplyLimits();
+    await prisma.botsAiUsage.createMany({
+      data: Array.from({ length: signedIn - 2 }, () => ({ botId: brickId, providerId: serverProviderId, talkedPersonId: sara.id, talkedUserId: sara.uuid, tokensUsed: 1 })),
+    });
+    const token = await visitor('203.0.113.60');
+    const reported = await answer(token, '203.0.113.60', 'one');
+    if (!reported.allowed) throw new Error('not allowed');
+    const sent = await reportUsage(
+      request('POST', '/api/bots/ai-usage', { botId: brickId, userId: sara.uuid, isGuest: false, channel: 'website', providerId: serverProviderId, tokensUsed: 3, eventId: `web:${reported.attempt}` }, { Authorization: `Bearer ${SERVICE_TOKEN}` }),
+    );
+    expect(sent.status).toBe(200);
+    // Reported once, so counted once: there is room for exactly one more
+    expect(await answer(token, '203.0.113.60', 'two')).toMatchObject({ allowed: true });
+    expect(await answer(token, '203.0.113.60', 'three')).toMatchObject({ allowed: false, limit: { kind: 'owner' } });
+  });
+
+  it('counts a failed visitor call on both sides of the books’ comparison', async () => {
+    const token = await visitor('203.0.113.61');
+    await answer(token, '203.0.113.61');
+    await prisma.botsAiUsage.deleteMany({ where: { botId: brickId } });
+    await prisma.meterEvent.deleteMany({ where: { personKey: `person:${sara.id}` } });
+    await checkReplyAllowance(brickId, { userId: sara.uuid, isGuest: false, source: 'universe-ai' });
+    await reportFailedCall(sara.uuid);
+    for (let tries = 0; tries < 100 && !(await prisma.meterEvent.count({ where: { personKey: `person:${sara.id}` } })); tries++) await new Promise((done) => setTimeout(done, 20));
+    expect(await compareReplyWindow(sara.id)).toMatchObject({ today: 1, books: 1, replies: { state: 'same' } });
+  });
+
+  it('lets only the sender that holds a request say it did not go', async () => {
+    const token = await visitor('203.0.113.62');
+    const asked = handoff(token, { ip: '203.0.113.62' });
+    const now = Date.now();
+    const first = await askForPerson(asked, new Date(now));
+    const second = await askForPerson(asked, new Date(now + 61_000));
+    if (first.state !== 'deliver' || second.state !== 'deliver') throw new Error('not handed over');
+    expect(await reportDelivery(asked.requestId, { outcome: 'refused', attempt: first.delivery.attempt })).toEqual({ state: 'pending' });
+    expect(await reportDelivery(asked.requestId, { outcome: 'unsure', attempt: first.delivery.attempt })).toEqual({ state: 'pending' });
+    expect((await prisma.websiteHandoff.findUnique({ where: { requestId: asked.requestId } }))!.leaseUntil!.toISOString()).toBe(second.delivery.attempt);
+    expect(await reportDelivery(asked.requestId, { outcome: 'refused', attempt: second.delivery.attempt })).toEqual({ state: 'refused' });
+    expect(await prisma.websiteCount.count({ where: { id: `person:${asked.requestId}` } })).toBe(0);
+  });
+
+  it('opens a visitor’s file only while there is work that needs it, and takes a file named twice as one', async () => {
+    await saveWebsite(brickId, sara.id, { filesOn: true, fileMbPerVisitor: 100, fileMbTotal: 500 });
+    const token = await visitor('203.0.113.63');
+    const added = await addVisitorFile(report(token, '203.0.113.63'), store);
+    await expect(visitorFileBytes(added.id, store)).rejects.toMatchObject({ status: 404 });
+    const claim = await claimTurn(turn(token, '203.0.113.63', 'Look', randomUUID(), [added.id, added.id]));
+    if (!claim.allowed) throw new Error('not allowed');
+    expect(claim.files).toHaveLength(1);
+    expect((await visitorFileBytes(added.id, store)).name).toBe('report.pdf');
+    await finishTurn(claim.turnId, { failed: false, text: 'Seen.', attempt: claim.attempt });
+    await expect(visitorFileBytes(added.id, store)).rejects.toMatchObject({ status: 404 });
+    const asked = await askForPerson(handoff(token, { ip: '203.0.113.63', files: [added.id, added.id] }));
+    if (asked.state !== 'deliver') throw new Error('not handed over');
+    expect(asked.delivery.files).toHaveLength(1);
+    expect((await visitorFileBytes(added.id, store)).bytes.length).toBeGreaterThan(0);
+    await reportDelivery(asked.delivery.requestId, { outcome: 'sent', attempt: asked.delivery.attempt });
+    await expect(visitorFileBytes(added.id, store)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('keeps nothing of a file when the last write of its upload fails', async () => {
+    await saveWebsite(brickId, sara.id, { filesOn: true, fileMbPerVisitor: 100, fileMbTotal: 500 });
+    const token = await visitor('203.0.113.64');
+    const failing = jest.spyOn(prisma.websiteFile, 'updateMany').mockRejectedValueOnce(new Error('database is away') as never);
+    await expect(addVisitorFile(report(token, '203.0.113.64'), store)).rejects.toThrow('database is away');
+    failing.mockRestore();
+    expect(files.size).toBe(0);
+    expect(await prisma.websiteFile.count({ where: { visitor: { botId: brickId } } })).toBe(0);
+    expect(await prisma.websiteCount.count({ where: { botId: brickId, kind: 'file' } })).toBe(0);
+  });
+
+  it('gives a try back when its answer cannot be prepared', async () => {
+    const token = await visitor('203.0.113.65');
+    const asked = turn(token, '203.0.113.65');
+    const failing = jest.spyOn(prisma.websiteMessage, 'findMany').mockRejectedValueOnce(new Error('database is away') as never);
+    await expect(claimTurn(asked)).rejects.toThrow('database is away');
+    failing.mockRestore();
+    expect(await prisma.websiteReply.findMany({ where: { botId: brickId } })).toMatchObject([{ givenBack: true, failed: true }]);
+    expect(await claimTurn(asked)).toMatchObject({ allowed: true });
+  });
+
+  it('pages through chats that share a moment without losing one', async () => {
+    const at = new Date();
+    for (let index = 0; index < 51; index++) {
+      await prisma.websiteVisitor.create({ data: { botId: brickId, tokenHash: `${tag}-page-${index}`, site: SITE, ipHash: 'x', lang: 'en', createdAt: at, lastAt: at, messages: { create: { sender: 'visitor', text: 'Hi', createdAt: at } } } });
+    }
+    const first = await listChats(brickId, sara.id);
+    expect(first.chats).toHaveLength(50);
+    const second = await listChats(brickId, sara.id, first.next!);
+    expect(second.chats).toHaveLength(1);
+    expect(first.chats.map((chat) => chat.id)).not.toContain(second.chats[0].id);
+    expect(second.next).toBeNull();
+  });
+
+  it('reads a page in time that grows with its length, whatever the page holds', () => {
+    expect(pageText('<html><head><title>Lumen &amp; co</title><style>p{}</style></head><body><p>One</p><SCRIPT>bad()</SCRIPT ><!-- a <b> --><div>Two<br/>Three <b>four</b></div>a <> b</body></html>')).toEqual({ title: 'Lumen & co', text: 'One\nTwo\nThree four\na <> b' });
+    for (const piece of ['<', '<!--', '<script>', '<title', '<title>', '</script', '<a ', '&#1', '<br ']) {
+      const page = piece.repeat(Math.ceil(2_000_000 / piece.length));
+      const from = Date.now();
+      pageText(page);
+      // A pattern that looks through the rest of the page from every mark takes minutes on these
+      expect(Date.now() - from).toBeLessThan(5000);
+    }
   });
 });

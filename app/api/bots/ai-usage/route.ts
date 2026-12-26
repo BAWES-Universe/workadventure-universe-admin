@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
@@ -8,6 +8,7 @@ import { readUsageChannel, resolveUsagePerson } from '@/lib/usage-person';
 import { recordModelCall } from '@/lib/meter';
 import { runOfBrick } from '@/lib/brick-items';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
+import { websiteReportKey } from '@/lib/counted-replies';
 
 /**
  * POST /api/bots/ai-usage
@@ -91,7 +92,7 @@ export async function POST(request: NextRequest) {
     // This report's own id: every write of this report carries it, so a write that meets the row an earlier write of the same report left (its
     // commit went through and only the answer was lost) is told so by the database, exactly. A website report sent again is the same report, so
     // its id is made from the Brick and the bot server's own id for it; every other report's is made here and never taken from the request
-    const reportKey = acknowledged ? createHash('sha256').update(`${botId}:${ownId}`).digest('hex').slice(0, 36) : randomUUID();
+    const reportKey = acknowledged ? websiteReportKey(botId, ownId!) : randomUUID();
     const writeOnce = async (row: Parameters<typeof prisma.botsAiUsage.create>[0]['data']) => {
       try {
         return await prisma.botsAiUsage.create({ data: row });

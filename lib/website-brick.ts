@@ -130,6 +130,73 @@ export function botServerUrl(env: NodeJS.ProcessEnv = process.env): string {
   return `${play.protocol}//${labels.join('.')}${play.port ? `:${play.port}` : ''}`;
 }
 
+const RAW_BLOCKS = new Set(['script', 'style', 'noscript', 'template', 'svg', 'head']);
+// Each is anchored to one whole tag, so it looks at that tag once
+const LINE_END_TAG = /^(?:<\/(?:p|div|li|h[1-6]|tr|section|article|br)\s*>|<br\s*\/?>)$/i;
+const TAG_NAME = /<([a-z][a-z0-9]*)/y;
+
+/**
+ * The page without its tags, comments and script or style blocks. One pass from start to end, so the time taken grows with the
+ * page's length and no more, whatever the page holds: a pattern run over the whole page can look through the rest of it again
+ * from every `<`, and one page would then hold the whole server.
+ */
+function withoutMarkup(html: string, lower: string): string {
+  const out: string[] = [];
+  // A closing mark that is nowhere ahead is nowhere ahead of any later place either, so it is looked for once
+  const absent = new Set<string>();
+  const after = (mark: string, from: number): number => {
+    if (absent.has(mark)) return -1;
+    const at = lower.indexOf(mark, from);
+    if (at < 0) absent.add(mark);
+    return at;
+  };
+  /** Just past `</name >`, or -1. */
+  const closeOf = (name: string, from: number): number => {
+    for (let at = after(`</${name}`, from); at >= 0; at = after(`</${name}`, at + 2)) {
+      let end = at + name.length + 2;
+      while (end < lower.length && /\s/.test(lower[end])) end++;
+      if (lower[end] === '>') return end + 1;
+    }
+    return -1;
+  };
+  let from = 0;
+  for (let at = lower.indexOf('<'); at >= 0; at = lower.indexOf('<', from)) {
+    out.push(html.slice(from, at));
+    if (lower.startsWith('<!--', at)) {
+      const close = after('-->', at + 4);
+      if (close >= 0) {
+        out.push(' ');
+        from = close + 3;
+        continue;
+      }
+    }
+    const end = lower.indexOf('>', at + 1);
+    if (end < 0) {
+      from = at;
+      break;
+    }
+    if (end === at + 1) {
+      out.push('<>');
+      from = end + 1;
+      continue;
+    }
+    TAG_NAME.lastIndex = at;
+    const name = TAG_NAME.exec(lower)?.[1];
+    if (name && RAW_BLOCKS.has(name)) {
+      const past = closeOf(name, at + name.length + 1);
+      if (past >= 0) {
+        out.push(' ');
+        from = past;
+        continue;
+      }
+    }
+    out.push(LINE_END_TAG.test(html.slice(at, end + 1)) ? '\n' : ' ');
+    from = end + 1;
+  }
+  out.push(html.slice(from));
+  return out.join('');
+}
+
 /** Plain words of a public page: scripts, styles and tags left out. Never run, only read. */
 export function pageText(html: string): { title: string; text: string } {
   const decode = (value: string) =>
@@ -141,14 +208,13 @@ export function pageText(html: string): { title: string; text: string } {
       .replace(/&#39;|&apos;/g, "'")
       .replace(/&#(\d+);/g, (_, code) => (Number(code) <= 0x10ffff ? String.fromCodePoint(Number(code)) : ''))
       .replace(/&amp;/g, '&');
-  const title = decode(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
-  const text = decode(
-    html
-      .replace(/<(script|style|noscript|template|svg|head)\b[\s\S]*?<\/\1\s*>/gi, ' ')
-      .replace(/<!--[\s\S]*?-->/g, ' ')
-      .replace(/<\/(p|div|li|h[1-6]|tr|section|article|br)\s*>|<br\s*\/?>/gi, '\n')
-      .replace(/<[^>]+>/g, ' '),
-  )
+  // Only A to Z are lowered, so every place in this copy is the same place in the page
+  const lower = html.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+  const open = lower.indexOf('<title');
+  const start = open < 0 ? -1 : lower.indexOf('>', open + 6);
+  const close = start < 0 ? -1 : lower.indexOf('</title>', start + 1);
+  const title = decode(close < 0 ? '' : html.slice(start + 1, close)).replace(/\s+/g, ' ').trim().slice(0, 200);
+  const text = decode(withoutMarkup(html, lower))
     .replace(/[^\S\n]+/g, ' ')
     .replace(/ ?\n[ \n]*/g, '\n')
     .trim();
@@ -356,12 +422,20 @@ export const visitorLabel = (id: string) => `Visitor ${id.replace(/-/g, '').slic
 
 const isAsking = (handledAt: Date | null, deliveredAt: Date | null | undefined) => !!deliveredAt && (!handledAt || deliveredAt > handledAt);
 
-/** The visitors' chats, newest first. */
-export async function listChats(botId: string, ownerId: string, before?: Date) {
+/** Where the next page of chats begins: past the last one shown. Several chats can share a moment, so the chat is named too. */
+function olderThan(cursor: string | undefined): Prisma.WebsiteVisitorWhereInput {
+  const [when, id] = (cursor ?? '').split('~');
+  const at = new Date(when);
+  if (Number.isNaN(at.getTime())) return {};
+  return id ? { OR: [{ lastAt: { lt: at } }, { lastAt: at, id: { lt: id } }] } : { lastAt: { lt: at } };
+}
+
+/** The visitors' chats, newest first. `before` is the `next` of the page before. */
+export async function listChats(botId: string, ownerId: string, before?: string) {
   if (!(await ownedBrick(botId, ownerId))) throw new WebsiteError('Bot not found', 404);
   const rows = await prisma.websiteVisitor.findMany({
-    where: { botId, ...WITH_WORDS, ...(before ? { lastAt: { lt: before } } : {}) },
-    orderBy: { lastAt: 'desc' },
+    where: { botId, AND: [WITH_WORDS, olderThan(before)] },
+    orderBy: [{ lastAt: 'desc' }, { id: 'desc' }],
     take: 50,
     include: {
       messages: { where: { sender: 'visitor' }, orderBy: { createdAt: 'asc' }, take: 1 },
@@ -380,7 +454,7 @@ export async function listChats(botId: string, ownerId: string, before?: Date) {
       // A chat can hold a question the Brick never answered (a limit, a failed call): the list must not say it did
       answered: row._count.messages > 0,
     })),
-    next: rows.length === 50 ? rows[rows.length - 1].lastAt.toISOString() : null,
+    next: rows.length === 50 ? `${rows[rows.length - 1].lastAt.toISOString()}~${rows[rows.length - 1].id}` : null,
   };
 }
 
@@ -425,10 +499,11 @@ export async function carryOn(botId: string, ownerId: string, visitorId: string,
 export async function askForReplies(botId: string, ownerId: string, lang: string) {
   if (!(await ownedBrick(botId, ownerId))) throw new WebsiteError('Bot not found', 404);
   if (!(await prisma.websiteBrick.findUnique({ where: { botId }, select: { botId: true } }))) throw new WebsiteError('Set up the website first.', 409);
-  const result = await requestExtraUsage(ownerId, 'replies', botId);
+  // Where the news goes once it is answered is kept in the same write as the ask, so an admin who answers at once is not missed
+  const result = await requestExtraUsage(ownerId, 'replies', botId, (tx, requestId) =>
+    tx.websiteBrick.update({ where: { botId }, data: { askedRequestId: requestId, askedLang: lang === 'ar' ? 'ar' : 'en' } }),
+  );
   if (result.status === 'unreadable') throw new WebsiteError('Your usage cannot be read right now, try again in a moment.', 503);
   if (result.status !== 'asked') throw new WebsiteError('Your Universe AI replies are not used up.', 409, 'not_used_up');
-  const open = await openRequestFor(ownerId, 'replies');
-  if (open) await prisma.websiteBrick.update({ where: { botId }, data: { askedRequestId: open.id, askedLang: lang === 'ar' ? 'ar' : 'en' } });
   return { asked: true, askedAt: result.askedAt };
 }

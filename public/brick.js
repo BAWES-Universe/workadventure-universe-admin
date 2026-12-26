@@ -95,23 +95,30 @@
         tell('open');
       }
       button.setAttribute('aria-expanded', 'true');
-      // A full-screen sheet: the page behind it does not scroll, and the bubble is out of the way
-      if (phone.matches) {
+      fit();
+      frame.focus();
+    }
+
+    // Open as a full-screen sheet, the page behind it does not scroll and the bubble is out of the way. Said again whenever the
+    // window crosses the width where that changes, and undone when the chat is closed
+    function fit() {
+      var sheet = phone.matches && !!frame && !frame.hidden;
+      if (sheet === (button.style.visibility === 'hidden')) return;
+      if (sheet) {
         overflowBefore = document.documentElement.style.overflow;
         document.documentElement.style.overflow = 'hidden';
         button.style.visibility = 'hidden';
+      } else {
+        document.documentElement.style.overflow = overflowBefore;
+        button.style.visibility = '';
       }
-      frame.focus();
     }
 
     function close() {
       if (!frame || frame.hidden) return;
       frame.hidden = true;
       button.setAttribute('aria-expanded', 'false');
-      if (button.style.visibility === 'hidden') {
-        document.documentElement.style.overflow = overflowBefore;
-        button.style.visibility = '';
-      }
+      fit();
       button.focus();
     }
 
@@ -129,6 +136,7 @@
       if (data && data.universeBrick === key && data.type === 'close') close();
     });
     var resized = function () {
+      fit();
       tell('layout');
     };
     if (phone.addEventListener) phone.addEventListener('change', resized);

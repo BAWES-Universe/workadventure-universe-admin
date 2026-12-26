@@ -169,8 +169,8 @@ export interface GrantChange {
  * "Change": a running extra usage's amount, end or note. What was agreed and billed is not rewritten: extra usage already marked
  * billed, one that ended, and the choice between a gift and extra usage to bill all stay as they were. Give a new one instead.
  */
-export async function changeGrant(grantKey: string, change: GrantChange, now: Date = new Date()): Promise<Grant> {
-  const row = await prisma.meterGrant.findUnique({ where: { grantKey } });
+export async function changeGrant(grantKey: string, change: GrantChange, now: Date = new Date(), db: Pick<typeof prisma, 'meterGrant'> = prisma): Promise<Grant> {
+  const row = await db.meterGrant.findUnique({ where: { grantKey } });
   if (!row) throw new GrantRefused('That extra usage does not exist');
   if (row.endsAt <= now || row.cancelledAt) throw new GrantRefused('That extra usage has ended. Give a new one instead.');
   if (row.billedAt) throw new GrantRefused('That extra usage is marked billed. Give a new one instead.');
@@ -188,15 +188,15 @@ export async function changeGrant(grantKey: string, change: GrantChange, now: Da
   if (change.endsAt !== undefined) data.endsAt = endsAt;
   if (change.note !== undefined) data.note = note;
   // Written only against the end that was read: an admin who ended it (or moved its end) while this one waited has it as they left it
-  const { count } = await prisma.meterGrant.updateMany({ where: { grantKey, billedAt: null, cancelledAt: null, endsAt: { gt: now, equals: row.endsAt } }, data });
+  const { count } = await db.meterGrant.updateMany({ where: { grantKey, billedAt: null, cancelledAt: null, endsAt: { gt: now, equals: row.endsAt } }, data });
   if (count === 0) {
-    const now2 = await prisma.meterGrant.findUnique({ where: { grantKey } });
+    const now2 = await db.meterGrant.findUnique({ where: { grantKey } });
     if (!now2) throw new GrantRefused('That extra usage does not exist');
     if (now2.billedAt) throw new GrantRefused('That extra usage is marked billed. Give a new one instead.');
     if (now2.endsAt <= now || now2.cancelledAt) throw new GrantRefused('That extra usage has ended. Give a new one instead.');
     throw new GrantRefused('That extra usage was changed by someone else a moment ago. Open it again and look before changing it.');
   }
-  const updated = await prisma.meterGrant.findUniqueOrThrow({ where: { grantKey } });
+  const updated = await db.meterGrant.findUniqueOrThrow({ where: { grantKey } });
   return view(updated);
 }
 

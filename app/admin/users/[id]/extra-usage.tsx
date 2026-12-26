@@ -214,6 +214,9 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
               {new Date(ask.at).toDateString() === new Date().toDateString() ? 'Today' : day(ask.at)} at{' '}
               {new Date(ask.at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })} · {askedForLine(category, ask.askedByBrick)}
             </span>
+            {category === 'replies' && usage.repliesAsked?.noAllowance && (
+              <span className="text-xs text-muted-foreground">Their allowance is no replies, so Double or 5 times adds none. No limit does.</span>
+            )}
             {category === 'apps' && (
               <div className="pt-2">
                 <Button variant="outline" className="h-11 px-5" onClick={() => setGiving(true)} data-testid="extra-usage-apps-credit">

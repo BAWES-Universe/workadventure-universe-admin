@@ -213,6 +213,8 @@ async function replaceNote(event: MeterEventInput, db: Pick<typeof prisma, 'mete
       personId: event.personId,
       payerKind: event.payerKind,
       payerPersonId: event.payerPersonId,
+      // The usage row takes the outcome's time too, so both stand in the same day
+      occurredAt: event.occurredAt,
       route: event.route,
       quantity: BigInt(event.quantity),
       costMicros: event.costMicros === null ? null : BigInt(event.costMicros),

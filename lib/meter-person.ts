@@ -3,6 +3,8 @@ import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra } from '@/lib/meter-grants';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { askingBricks, openRequestFor } from '@/lib/meter-requests';
 import { monthOf } from '@/lib/meter-values';
 
@@ -42,7 +44,7 @@ export interface PersonUsage {
   asked: { at: string; askedByBrick?: string } | null;
   appsAsked?: { at: string; askedByBrick?: string };
   /** Their website Brick ran out of Universe AI replies and they asked for more (item 73). */
-  repliesAsked?: { at: string; askedByBrick?: string };
+  repliesAsked?: { at: string; askedByBrick?: string; noAllowance?: true };
   extra: PersonGrant | null;
 }
 
@@ -113,7 +115,10 @@ export async function personUsage(personId: string, now: Date = new Date(), view
     keptBytes: Number(kept[0]?.bytes ?? 0),
     asked: open ? { at: open.createdAt.toISOString(), ...attribution(open) } : null,
     ...(apps ? { appsAsked: { at: apps.createdAt.toISOString(), ...attribution(apps) } } : {}),
-    ...(replies ? { repliesAsked: { at: replies.createdAt.toISOString(), ...attribution(replies) } } : {}),
+    // An allowance of no replies stays none however it is multiplied, so the ask stays open and the panel says why
+    ...(replies
+      ? { repliesAsked: { at: replies.createdAt.toISOString(), ...attribution(replies), ...((await repliesPerWindowFor(personId, (await getUniverseAiReplyLimits()).signedIn, now)) === 0 ? { noAllowance: true as const } : {}) } }
+      : {}),
     extra: grant,
   };
 }
