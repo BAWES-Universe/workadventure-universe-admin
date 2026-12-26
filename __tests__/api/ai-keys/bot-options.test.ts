@@ -187,6 +187,18 @@ describe('GET /api/me/bot-ai', () => {
     expect(other.keys[0].refusedReplies).toBe(0);
   });
 
+  it('does not say a Brick’s key is refusing once its own model is marked Not working: it is served another', async () => {
+    const marked = { providerId: 'key-1', name: 'My DeepSeek', ownerId: 'mishari', owner: { name: 'Mishari' }, endpoint: 'https://api.deepseek.com', settings: { kind: 'deepseek', refusedModels: { 'deepseek-v4-flash': '2026-12-25T00:00:00.000Z' } }, model: 'deepseek-v4-flash', supportsVision: false, lends: [], downSince: null, refusedBricks: { guide: 3 } };
+    db.bot.findUnique.mockResolvedValue({ id: 'guide', roomId: 'room-1', aiProviderRef: 'key-1', aiModel: null, createdBy: { id: 'mishari', name: 'Mishari' } });
+    db.botsAiProvider.findUnique.mockResolvedValue(marked);
+    db.botsAiProvider.findMany.mockResolvedValueOnce([{ ...myKey, settings: marked.settings, refusedBricks: marked.refusedBricks }]);
+    const body = await (await get('botId=guide')).json();
+    expect(body.currentKey.refusedReplies).toBe(0);
+    expect(body.keys[0].refusedReplies).toBe(0);
+    // Its only model is marked: it replies on none of this key's, so none is named
+    expect(body.currentKey).toMatchObject({ model: null, output: null, supportsVision: null });
+  });
+
   it('lists the key’s check model among its Vision models for a bot on another model, as the server uses it for images (#575)', async () => {
     // The check model sees; the bot runs on one that doesn't, so images go to the check model on the same key
     db.bot.findUnique.mockResolvedValue({ id: 'guide', roomId: 'room-1', aiProviderRef: 'key-1', aiModel: 'text-only', createdBy: { id: 'mishari', name: 'Mishari' } });
