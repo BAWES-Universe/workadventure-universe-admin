@@ -1,8 +1,9 @@
 import { NextRequest } from 'next/server';
-import { FRIEND_ACTIONS, FriendsError, applyFriendAction, findAccount, requireAccount, type FriendAction } from '@/lib/friends';
+import { FRIEND_ACTIONS, FriendsError, applyFriendAction, findAccount, findAccountsByChatId, requireAccount, type Account, type FriendAction, type Relationship } from '@/lib/friends';
 import { friendsRoute, readJsonObject, stringField } from '@/lib/friends-http';
 
-// POST /api/friends/action { userUuid, targetUuid, action } - request, accept, ignore, cancel, remove, block, unblock
+// POST /api/friends/action { userUuid, targetUuid, action } - request, accept, ignore, cancel, remove, block, unblock.
+// The everyday Block and its undo may name the person by chat address ("@...") in targetUuid.
 export const POST = friendsRoute('/api/friends/action', async (request: NextRequest) => {
   const body = await readJsonObject(request);
   const action = body.action;
@@ -12,7 +13,18 @@ export const POST = friendsRoute('/api/friends/action', async (request: NextRequ
   const me = await requireAccount(stringField(body.userUuid));
   const targetUuid = stringField(body.targetUuid);
   if (!targetUuid) throw new FriendsError('targetUuid is required', 400);
-  const target = await findAccount(targetUuid);
-  if (!target) throw new FriendsError('player_not_found', 404);
-  return { relationship: await applyFriendAction(me, target, action as FriendAction) };
+  const everyday = action === 'block_requests' || action === 'unblock_requests';
+  let targets: Account[];
+  if (everyday && targetUuid.startsWith('@')) targets = await findAccountsByChatId(targetUuid);
+  else targets = [await findAccount(targetUuid)].filter((one): one is Account => !!one);
+  // Your own account can hold the address too: it is not one to block
+  const others = targets.filter((one) => one.id !== me.id);
+  if (others.length > 0) targets = others;
+  if (targets.length === 0) throw new FriendsError('player_not_found', 404);
+  let relationship: Relationship | undefined;
+  for (const target of targets) {
+    const after = await applyFriendAction(me, target, action as FriendAction);
+    relationship ??= after;
+  }
+  return { relationship };
 });
