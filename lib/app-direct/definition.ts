@@ -314,6 +314,13 @@ export function canonicalJson(value: unknown): string {
 
 export const hashDefinition = (definition: Definition): string => createHash('sha256').update(canonicalJson(definition)).digest('hex');
 
+/**
+ * The hash a key form of a setup a Brick wrote carries. It is not the setup's own hash (`hashDefinition`, which the stored app keeps), so a version of Orbit that
+ * still runs a check on Save, reading such a form, finds it no longer valid and sends nothing: Save never does more than the form this version showed.
+ */
+export const hashFormDefinition = (definition: Definition): string =>
+  definition.service === 'custom' ? createHash('sha256').update(`${canonicalJson(definition)}|key-form:check-on-tap:v1`).digest('hex') : hashDefinition(definition);
+
 /** The mode a key is in (`test` or `live`), when the definition can tell. */
 export function keyMode(definition: Definition, key: string): 'test' | 'live' | null {
   if (!definition.modes) return null;
@@ -328,4 +335,18 @@ export function siteOf(host: string): string {
   if (labels.length <= 2) return host.toLowerCase();
   const tail = labels.slice(-2).join('.');
   return /^(co|com|org|net|gov|edu|ac)\.[a-z]{2}$/.test(tail) ? labels.slice(-3).join('.') : tail;
+}
+
+/**
+ * Whether an answer to `operationId` is one a setup a Brick wrote declared as "not this key" (its `check.rejected`). Only for that setup's one check operation,
+ * and only a client refusal: a 4xx that is not "not found", "gone", "request timeout" or "too many requests", which say nothing about the key (a lookup's own
+ * missing thing answers 404). A setup cannot make a server's trouble, a busy answer or a missing record stop its owner's good key.
+ */
+export function isDeclaredRefusal(definition: Definition, operationId: string, status: number): boolean {
+  return (
+    definition.service === 'custom' &&
+    definition.check?.operation === operationId &&
+    status >= 400 && status < 500 && ![404, 408, 410, 429].includes(status) &&
+    definition.check.rejected.includes(status)
+  );
 }
