@@ -345,3 +345,18 @@ export function keepVisionPick(
     stored && typeof stored === 'object' ? (stored as Record<string, unknown>).vision : undefined;
   return storedValue && typeof storedValue === 'object' ? { ...incoming, vision: storedValue } : incoming;
 }
+
+/**
+ * The same for how much it says (lib/bot-answer-length.ts): a save that replaces the whole behavior config without those
+ * keys must not forget what its owner picked or asked for. An explicit value from the caller wins.
+ */
+export function keepAnswerLength(
+  stored: unknown,
+  incoming: Record<string, unknown>
+): Record<string, unknown> {
+  const saved = stored && typeof stored === 'object' ? (stored as Record<string, unknown>) : {};
+  const kept: Record<string, unknown> = { ...incoming };
+  if (!('answerLength' in incoming) && typeof saved.answerLength === 'string') kept.answerLength = saved.answerLength;
+  if (!('answerTopics' in incoming) && Array.isArray(saved.answerTopics)) kept.answerTopics = saved.answerTopics;
+  return kept;
+}

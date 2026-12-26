@@ -567,7 +567,8 @@ export async function leaseVoiceNoteStage(id: string, input: { stage?: unknown; 
  * What the bot server holding a stage says happened, with the generation it was given (a late one is refused, 409):
  * - submitted { refs }: the provider took the note; its ids, so a lost hearing is looked up instead of sent again;
  * - heard { transcript, seconds?, costMicros? }: the words, kept encrypted for the answer stage;
- * - hearing-failed { charged: "no" | "yes" | "unknown" }: only "no" gives the reservation back. A timeout is "unknown", never "no";
+ * - hearing-failed { charged: "no" | "yes" | "unknown" }: only "no" gives the reservation back. A timeout is "unknown", never "no".
+ *   "yes" goes into the books with the note's seconds, as a heard note does;
  * - answered { answer }: kept encrypted until the device has it, 15 minutes at most;
  * - answer-failed: the words stay, so the answer can be tried again without hearing the note again;
  * - delivered (no generation): the device has the answer; it is deleted.
@@ -638,6 +639,15 @@ export async function recordVoiceNote(id: string, input: Record<string, unknown>
           fenced(done.count);
           await release(turn, tx);
         });
+      } else if (charged === 'yes') {
+        // The provider did the work, words or not: the note's seconds move from waiting into the books in one step under the speech
+        // lock, as when it is heard (lib/speech-reserved.ts)
+        await prisma.$transaction(async (tx) => {
+          await lockSpeech(tx);
+          const done = await tx.voiceNoteTurn.updateMany({ where: { id: turn.id, state: 'hearing', generation }, data: { state: 'failed', heardSeconds: turn.seconds, leaseUntil: null } });
+          fenced(done.count);
+          await recordSpeechHeard(turn, turn.seconds, null, now, tx);
+        }, SPEECH_LOCK);
       } else {
         fenced((await moveOn(turn, { state: 'failed', leaseUntil: null })).count);
       }

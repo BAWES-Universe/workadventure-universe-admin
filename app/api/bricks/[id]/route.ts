@@ -13,6 +13,7 @@ import { keepToolCallSetting } from '@/lib/bot-config-helpers';
 import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { corsHeaders } from '@/lib/cors';
+import { answerLengthSchema } from '@/lib/bot-answer-length';
 
 export const runtime = 'nodejs';
 
@@ -24,7 +25,8 @@ export async function OPTIONS(request: NextRequest) {
  * How a Brick moves and what it does when it sees someone (the Behavior row on its page): only these keys of a bot's
  * behavior config can be sent, and each is merged into what is saved, so the rest of the config (what Apps and the other
  * parts keep there) is never replaced by a save from this page. `vision` is where its images go (the Mind row);
- * `showToolCalls` is "Show app use" (the Apps screen): whether chat shows which app it used.
+ * `showToolCalls` is "Show app use" (the Apps screen): whether chat shows which app it used. `answerLength` is how much
+ * it says (the Personality row, lib/bot-answer-length.ts); the subjects asked for in chat (`answerTopics`) stay as saved.
  */
 const brickBehaviorConfigSchema = z
   .object({
@@ -39,6 +41,7 @@ const brickBehaviorConfigSchema = z
     pauseAtWaypoints: z.number().min(0).max(86_400),
     vision: z.unknown(),
     showToolCalls: z.boolean(),
+    answerLength: answerLengthSchema,
   })
   .partial()
   .strict();

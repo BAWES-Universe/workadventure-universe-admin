@@ -4,7 +4,7 @@ import { recordMeterEvent } from '@/lib/meter';
 type Db = Pick<typeof prisma, 'meterEvent' | 'bot'>;
 
 /**
- * A voice note that was heard goes into the books (audit F4): the `speech` kind had no writer, so the Voice row of the Costs page was
+ * A voice note that was heard, or that the provider charged for without it being used, goes into the books (audit F4): the `speech` kind had no writer, so the Voice row of the Costs page was
  * always empty. Written once for each note (its id is the turn's), with the seconds that were heard. Whoever's key heard it pays: a note
  * the owner's own key heard is theirs to pay (never a cost to Universe), one Universe AI heard is ours. A cost the provider did not give is
  * written as not known, never as 0. It throws when the books can't be written, and the caller writes it in the same transaction that

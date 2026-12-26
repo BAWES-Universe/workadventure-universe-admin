@@ -1052,6 +1052,21 @@ run('voice notes for every bot, in a real database', () => {
       expect(await prisma.voiceNoteTurn.findUniqueOrThrow({ where: { id: timedOut.id } })).toMatchObject({ state: 'failed', released: false });
     });
 
+    it('writes a charged hearing that gave no words into the books once, with the note\'s seconds, and nothing for one that only may have been charged', async () => {
+      const event = (id: string) => prisma.meterEvent.findUnique({ where: { eventId: `speech:note:${id}` } });
+      const charged = await fresh();
+      await leaseVoiceNoteStage(charged.id, { stage: 'hearing', adapters: ADAPTERS });
+      await recordVoiceNote(charged.id, { event: 'hearing-failed', generation: 1, charged: 'yes' });
+      expect(await event(charged.id)).toMatchObject({ kind: 'speech', quantity: BigInt(charged.seconds), payerKind: 'universe', costMicros: null, basis: 'unknown' });
+      // In the books, so no longer also held as waiting
+      expect(await prisma.voiceNoteTurn.findUniqueOrThrow({ where: { id: charged.id } })).toMatchObject({ state: 'failed', released: false, heardSeconds: charged.seconds });
+
+      const unsure = await fresh();
+      await leaseVoiceNoteStage(unsure.id, { stage: 'hearing', adapters: ADAPTERS });
+      await recordVoiceNote(unsure.id, { event: 'hearing-failed', generation: 1, charged: 'unknown' });
+      expect(await event(unsure.id)).toBeNull();
+    });
+
     it('tries the answer again from the words heard, never hearing the note again, and keeps the hearing counted', async () => {
       const turn = await fresh();
       await leaseVoiceNoteStage(turn.id, { stage: 'hearing', adapters: ADAPTERS });
