@@ -3200,6 +3200,8 @@ model BotFile {
   bucket    String?   @db.VarChar(255)
   fileId    String?   @map("file_id") @db.VarChar(255)
   url       String?   @db.VarChar(2048)
+  // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
+  uploadProven Boolean @default(false) @map("upload_proven")
   // One line about it, for the bot's notes and for search
   line      String?   @db.VarChar(300)
   // For a file a bot made: the tool it used and what it asked that tool for, so it can make one like it again
@@ -3249,6 +3251,23 @@ model BrickRemoval {
 }
 
 model BotFileRemoval {
+  id        String   @id @default(uuid())
+  botId     String   @map("bot_id") @db.VarChar(255)
+  bucket    String   @db.VarChar(255)
+  fileId    String   @map("file_id") @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at")
+  // Listed by itself (a Forget, days up, a refused add) rather than asked for: it also waits while a list of what was
+  // shared nearby names it
+  waitsForLists Boolean @default(false) @map("waits_for_lists")
+
+  @@unique([bucket, fileId])
+  @@index([createdAt])
+  @@map("bot_file_removal_queue")
+}
+
+// The removals the release before the table above listed. That release hands out every row of this table, also while an
+// old and a new server run side by side or after going back, so a row that may have to wait is never added here.
+model BotFileRemovalEarlier {
   id        String   @id @default(uuid())
   botId     String   @map("bot_id") @db.VarChar(255)
   bucket    String   @db.VarChar(255)
