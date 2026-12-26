@@ -3206,6 +3206,8 @@ model BotFile {
   bucket    String?   @db.VarChar(255)
   fileId    String?   @map("file_id") @db.VarChar(255)
   url       String?   @db.VarChar(2048)
+  // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
+  uploadProven Boolean @default(false) @map("upload_proven")
   // One line about it, for the bot's notes and for search
   line      String?   @db.VarChar(300)
   // For a file a bot made: the tool it used and what it asked that tool for, so it can make one like it again
