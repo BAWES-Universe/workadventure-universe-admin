@@ -1866,6 +1866,29 @@ run('what a bot remembers about a person (real database)', () => {
     }
   });
 
+  it('gives a late chat its account, and leaves one under an id the routes do not take for an email', async () => {
+    const botId = `late-account-${tag}`;
+    const email = `late-account-${tag}@example.test`;
+    // A space Postgres does not count: the routes keep such an id as it is, so what is under it must stay there
+    const odd = `late\uFEFF-${tag}@example.test`;
+    const user = await prisma.user.create({ data: { uuid: `late-account-${tag}`, email, name: 'Late' } });
+    for (const userUuid of [email, odd]) {
+      await prisma.botsConversation.create({ data: { botId, userUuid, isGuest: true, messages: [], messageCount: 0, startedAt: new Date('2026-12-01'), endedAt: new Date('2026-12-02') } });
+    }
+    try {
+      await sweepForgetNotes();
+      const chats = await prisma.botsConversation.findMany({ where: { botId }, select: { userUuid: true, userId: true } });
+      expect(chats).toEqual(expect.arrayContaining([{ userUuid: storedPlayerId(email), userId: user.id }, { userUuid: odd, userId: null }]));
+      await prisma.botMemoryForget.create({ data: { botId, userUuid: odd } });
+      await prisma.botMemoryForget.deleteMany({ where: { botId } });
+      expect(await prisma.botMemoryForgetDone.findMany({ where: { botId }, select: { userUuid: true } })).toEqual([{ userUuid: odd }]);
+    } finally {
+      await prisma.botsConversation.deleteMany({ where: { botId } });
+      await prisma.botMemoryForgetDone.deleteMany({ where: { botId } });
+      await prisma.user.delete({ where: { id: user.id } });
+    }
+  });
+
   it('notes nothing for a Brick that has been purged', async () => {
     const botId = `purged-${tag}`;
     const forget = await prisma.botMemoryForget.create({ data: { botId, userUuid: people.sara.uuid } });

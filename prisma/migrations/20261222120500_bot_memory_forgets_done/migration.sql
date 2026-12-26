@@ -48,7 +48,8 @@ BEGIN
   VALUES (
     OLD."id",
     OLD."bot_id",
-    CASE WHEN OLD."user_uuid" ~ '^[^@[:space:]]+@[^@[:space:]]+$'
+    -- An id with a space Postgres may not count is no email to the routes (as in 20261222120000): it is noted as it is
+    CASE WHEN OLD."user_uuid" ~ '^[^@[:space:]]+@[^@[:space:]]+$' AND OLD."user_uuid" !~ U&'[\00A0\1680\2000-\200A\2028\2029\202F\205F\3000\FEFF]'
       THEN 'unverified-' || left(encode(sha256(convert_to(OLD."user_uuid", 'UTF8')), 'hex'), 32)
       ELSE OLD."user_uuid" END,
     clock_timestamp() AT TIME ZONE 'UTC',

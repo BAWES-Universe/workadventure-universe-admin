@@ -154,12 +154,16 @@ export async function sweepForgetNotes(asOf: number = performance.now()): Promis
 /**
  * A chat an Orbit from before the saved ids wrote under an email while this one was coming up moves to the saved id
  * (#505), closed where it started if still open. A later save by that person does the same; this is for one who never returns.
+ * It moves what the move itself did: an id with a space the database does not count is no email to the routes, so it stays,
+ * and a chat that names no account gets the one with that address.
  */
 async function moveLateEmailChats(): Promise<void> {
-  await prisma.$executeRaw`UPDATE "bots_conversations_recent"
-    SET "user_uuid" = 'unverified-' || left(encode(sha256(convert_to("user_uuid", 'UTF8')), 'hex'), 32),
-        "ended_at" = CASE WHEN "ended_at" = "started_at" THEN "started_at" + interval '1 millisecond' ELSE "ended_at" END
-    WHERE "user_uuid" ~ '^[^@[:space:]]+@[^@[:space:]]+$'`;
+  await prisma.$executeRaw`UPDATE "bots_conversations_recent" c
+    SET "user_uuid" = 'unverified-' || left(encode(sha256(convert_to(c."user_uuid", 'UTF8')), 'hex'), 32),
+        "user_id" = COALESCE(c."user_id", (SELECT u."id" FROM "users" u WHERE u."email" = c."user_uuid" OR u."uuid" = c."user_uuid" ORDER BY (u."email" = c."user_uuid") DESC NULLS LAST LIMIT 1)),
+        "ended_at" = CASE WHEN c."ended_at" = c."started_at" THEN c."started_at" + interval '1 millisecond' ELSE c."ended_at" END
+    WHERE c."user_uuid" ~ '^[^@[:space:]]+@[^@[:space:]]+$'
+      AND c."user_uuid" !~ U&'[\\00A0\\1680\\2000-\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF]'`;
 }
 
 /** A row stamped by an older Orbit whose minute is over. Rows without a stamp are never old. */
