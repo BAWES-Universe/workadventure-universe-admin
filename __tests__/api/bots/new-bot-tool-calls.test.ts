@@ -3,14 +3,18 @@ import { POST } from '@/app/api/bots/configuration/route';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
 import { prisma } from '@/lib/db';
 
-jest.mock('@/lib/db', () => ({
-  prisma: {
+jest.mock('@/lib/db', () => {
+  const prisma: Record<string, unknown> = {
     bot: { create: jest.fn(), update: jest.fn(), findUnique: jest.fn() },
     room: { findUnique: jest.fn() },
     user: { findFirst: jest.fn(), create: jest.fn() },
     botsAiProvider: { findUnique: jest.fn() },
-  },
-}));
+    // A save that names a room holds the Brick while it is written
+    $queryRaw: jest.fn(async () => []),
+    $transaction: jest.fn(async (run: (tx: unknown) => unknown): Promise<unknown> => run(prisma)),
+  };
+  return { prisma };
+});
 jest.mock('@/lib/notices', () => ({ clearBotRunsOnNotices: jest.fn(async () => undefined) }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));

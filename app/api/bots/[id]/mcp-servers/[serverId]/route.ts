@@ -1,3 +1,4 @@
+import { WITH_CONNECTION, effectiveServer, markConnectionReconnected } from '@/lib/app-connections';
 import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
@@ -10,6 +11,8 @@ import { corsHeaders } from '@/lib/cors';
 import { isAllowedServerUrl } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { endApprovalsForServers } from '@/lib/bot-actions';
+import { assertOwnShare } from '@/lib/map-share';
+import { BotSettingsError } from '@/lib/bot-access-settings';
 
 export const runtime = 'nodejs';
 
@@ -191,9 +194,11 @@ export async function PATCH(
     }
 
     // Fetch existing server
-    const existing = await prisma.botMcpServer.findUnique({
-      where: { id: serverId },
+    const row = await prisma.botMcpServer.findUnique({
+      where: { id: serverId }, include: WITH_CONNECTION,
     });
+    const mapConnection = row?.connection?.mapBotId === botId ? row.connection : null;
+    const existing = row && mapConnection ? effectiveServer(row) : row;
 
     if (!existing || existing.botId !== botId) {
       return NextResponse.json({ error: 'App not found' }, { status: 404, headers: corsHeaders(request) });
@@ -212,9 +217,12 @@ export async function PATCH(
       return NextResponse.json({ error: unsendable }, { status: 400, headers: corsHeaders(request) });
     }
 
+    // A shared App switched off stays off until its owner switches it on again
+    if (validatedData.enabled === true && userId) await assertOwnShare(botId, serverId, userId);
+
     // A Brick's grant on a person's connection (game #2001) keeps only what is the Brick's own: its switch. The app's name,
     // link, sign-in, key and headers are changed on the app's own page, for every Brick at once.
-    if (existing.connectionId) {
+    if (existing.connectionId && !mapConnection) {
       const own = Object.keys(validatedData).filter((key) => (validatedData as Record<string, unknown>)[key] !== undefined);
       if (own.some((key) => key !== 'enabled')) {
         return NextResponse.json(
@@ -418,7 +426,34 @@ export async function PATCH(
     }
 
     let updated;
-    if (mergedFrom !== null) {
+    if (mapConnection) {
+      // Never send the existing account or its extra headers to a changed destination.
+      if (validatedData.serverUrl !== undefined && validatedData.serverUrl !== existing.serverUrl &&
+          ((existing.authConfig && (!validatedData.authConfig || mergedFrom !== null)) ||
+           (existing.headers && validatedData.headers === undefined))) {
+        return NextResponse.json({ error: 'Add a new App for this address.' }, { status: 409, headers: corsHeaders(request) });
+      }
+      delete updateData.enabled;
+      if ((validatedData.authType !== undefined && validatedData.authType !== existing.authType) ||
+          (effectiveAuthType !== 'oauth' && validatedData.authConfig)) {
+        updateData.connectedById = userId;
+      }
+      const saved = await prisma.$transaction(async (tx) => {
+        if (Object.keys(updateData).length > 0) {
+          const result = await tx.appConnection.updateMany({
+            where: { id: mapConnection.id, mapBotId: botId, authConfig: existing.authConfig, updatedAt: mapConnection.updatedAt },
+            data: updateData,
+          });
+          if (result.count !== 1) return null;
+        }
+        return tx.botMcpServer.update({
+          where: { id: serverId, botId, connectionId: mapConnection.id },
+          data: { enabled: validatedData.enabled, name: validatedData.name }, include: WITH_CONNECTION,
+        });
+      });
+      if (!saved) return NextResponse.json({ error: 'The App changed. Reload and try again.' }, { status: 409, headers: corsHeaders(request) });
+      updated = effectiveServer(saved);
+    } else if (mergedFrom !== null) {
       // The merge started from the stored config as it was read, tokens included. A token
       // refresh can store a new pair in the meantime (the bots poll this connection), and an
       // unguarded write would put the old, possibly already spent, tokens back. So the write
@@ -468,7 +503,8 @@ export async function PATCH(
       (validatedData.serverUrl !== undefined && validatedData.serverUrl !== existing.serverUrl) ||
       (validatedData.authType !== undefined && validatedData.authType !== existing.authType);
     if (newKeyOrToken || movedOrSignInChanged) {
-      await markToolReconnected(serverId, userId);
+      if (mapConnection) await markConnectionReconnected(mapConnection.id, userId);
+      else await markToolReconnected(serverId, userId);
     }
 
     return NextResponse.json({
@@ -499,6 +535,9 @@ export async function PATCH(
         { error: 'Invalid input data', details: error.issues },
         { status: 400, headers: corsHeaders(request) }
       );
+    }
+    if (error instanceof BotSettingsError) {
+      return NextResponse.json({ error: error.message }, { status: error.status, headers: corsHeaders(request) });
     }
     console.error('Error updating MCP server:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });
@@ -557,6 +596,9 @@ export async function DELETE(
       await clearAppCheckReferences(tx, [{ id: serverId, botId }]);
       if (existing.connectionId) await endApprovalsForServers(tx, [serverId]);
       await tx.botMcpServer.delete({ where: { id: serverId } });
+      if (existing.connectionId) {
+        await tx.appConnection.deleteMany({ where: { id: existing.connectionId, mapBotId: botId } });
+      }
     });
 
     // A card about a connection that is gone has nothing left to reconnect (game #1819)

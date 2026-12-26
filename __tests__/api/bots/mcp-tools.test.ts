@@ -21,6 +21,8 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: { bot: { findUnique: jest.fn() } } }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/bot-permissions', () => ({ canManageBotMcpServers: jest.fn() }));
+// Whose a shared App's settings are is read from the database: map-share-db.test.ts covers it on a real one
+jest.mock('@/lib/map-share', () => ({ assertOwnShare: jest.fn() }));
 jest.mock('@/lib/bot-actions', () => ({
   ...jest.requireActual('@/lib/bot-actions'),
   listActiveGrants: jest.fn(),

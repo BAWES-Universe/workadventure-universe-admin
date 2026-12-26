@@ -18,21 +18,23 @@ describe('one name: Apps (#2001, I1)', () => {
   const pages = ['app/admin/bots/[id]/mcp-servers/page.tsx', 'app/admin/bots/mcp-servers/page.tsx'];
 
   it.each(pages)('%s never says MCP server, tool server or connector to a person', (page) => {
-    const words = visibleWords(read(page));
+    const words = visibleWords(read(page)).replaceAll('MCP server URL', '');
     expect(words).not.toMatch(/MCP servers?\b/);
     expect(words).not.toMatch(/tool servers?/i);
     expect(words).not.toMatch(/connectors?\b/i);
   });
 
-  it('says MCP in one place only, the hint under "Add your own app"', () => {
-    const words = visibleWords(read(pages[0])) + visibleWords(read(pages[1]));
+  it('reserves MCP for the custom App URL field', () => {
+    const words = visibleWords(read('app/admin/bots/[id]/mcp-servers/words.ts')) + visibleWords(read(pages[0])) + visibleWords(read(pages[1]));
     const marks = words.match(/\bMCP\b/g) ?? [];
-    expect(marks).toHaveLength(1);
-    expect(words).toContain('Paste its MCP link, like Firecrawl');
+    expect(marks).toHaveLength(2);
+    expect(words).toContain('MCP server URL');
+    expect(words).toContain('عنوان خادم MCP');
+    expect(words).not.toMatch(/Firecrawl|Composio|Tavily|Soniox/);
   });
 
   it('titles the pages Apps and links to them as Apps', () => {
-    expect(read(pages[0])).toContain('title="Apps"');
+    expect(read('app/admin/bots/[id]/mcp-servers/words.ts')).toContain("title: 'Apps'");
     expect(read(pages[1])).toContain('title="Apps"');
     expect(read('app/admin/config/navigation.ts')).toContain("label: 'Apps'");
     expect(read('app/admin/config/routes.ts')).not.toMatch(/MCP servers/);

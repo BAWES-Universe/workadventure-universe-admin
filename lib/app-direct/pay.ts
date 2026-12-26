@@ -232,6 +232,8 @@ export async function createPageJob(input: CreateJob): Promise<CreateJobOutcome>
   const verdict = await checkAppUse(input.botId, input.serverId, { requesterKey: input.requesterKey, forOwner: input.forOwner, callId: `page-job:${input.artifactId}` });
   if (!verdict) return { status: 'refused', reason: 'gone' };
   if (!verdict.allowed) return { status: 'refused', reason: verdict.reason === 'not_owner' || verdict.reason === 'off' || verdict.reason === 'incomplete' ? verdict.reason : 'gone' };
+  // A shared App whose owner has to be asked: the person asking is not its owner, and only the owner's own page takes money
+  if (verdict.askOwner) return { status: 'refused', reason: 'not_owner' };
   const row = await prisma.botMcpServer.findFirst({ where: { id: input.serverId, botId: input.botId }, include: { connection: true, bot: { select: { name: true } } } });
   const connection = row?.connection;
   if (!row || !connection || !connection.ownerId) return { status: 'refused', reason: 'gone' };
