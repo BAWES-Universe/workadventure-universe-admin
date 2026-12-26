@@ -321,7 +321,7 @@ export async function PATCH(
       },
     });
     const universe = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
-      const leave = await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug }, async () =>
+      const leave = await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug, next: updateData.slug as string }, async () =>
         (await tx.room.findMany({
           where: { world: { universeId: id } },
           select: { slug: true, wamUrl: true, world: { select: { slug: true } } },
@@ -329,7 +329,7 @@ export async function PATCH(
       const saved = await save(tx);
       await leave();
       return saved;
-    }, { timeout: 90_000 });
+    }, { timeout: 120_000 });
     
     return NextResponse.json(universe);
   } catch (error) {
@@ -415,7 +415,12 @@ export async function DELETE(
     // version in it). Super admins and the admin token may delete any.
     const mustStillOwn = userId !== null && !isAdminToken && !isSuperAdminSession;
     try {
-      await deleteWithHiddenBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }));
+      // Rooms, then worlds, then the universe, as a rename takes them, so neither waits for the other.
+      await deleteWithHiddenBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }), [
+        prisma.$queryRaw`SELECT r.id FROM rooms r JOIN worlds w ON w.id = r.world_id
+          WHERE w.universe_id = ${id} ORDER BY r.id FOR UPDATE OF r`,
+        prisma.$queryRaw`SELECT id FROM worlds WHERE universe_id = ${id} ORDER BY id FOR UPDATE`,
+      ]);
     } catch (error) {
       if (mustStillOwn && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
         return NextResponse.json({ error: 'Forbidden' }, { status: 403 });

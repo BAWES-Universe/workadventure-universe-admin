@@ -3,8 +3,8 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '@prisma/client';
 import { NextRequest } from 'next/server';
 import { PATCH as switchMap } from '@/app/api/admin/rooms/[id]/route';
-import { PATCH as patchUniverse } from '@/app/api/admin/universes/[id]/route';
-import { PATCH as patchWorld } from '@/app/api/admin/worlds/[id]/route';
+import { DELETE as deleteUniverse, PATCH as patchUniverse } from '@/app/api/admin/universes/[id]/route';
+import { DELETE as deleteWorld, PATCH as patchWorld } from '@/app/api/admin/worlds/[id]/route';
 import { GET as visit } from '@/app/api/map/route';
 import { discoveryBinding, reserveRoomAddress, retireRoomWams } from '@/lib/room-wam';
 
@@ -360,4 +360,100 @@ run('room address reservations on PostgreSQL', () => {
       await prisma.user.delete({ where: { id: owner.id } });
     }
   }, 30_000);
+
+  // A world with one room that was opened and left empty, and a storage that can hold one request of the rename.
+  async function emptyRoomWorld(run: (at: {
+    universe: { id: string }; world: { id: string }; room: { id: string }; url: string; files: Map<string, string>;
+    rename: () => Promise<Response>; visitRoom: () => Promise<Response>;
+    hold: (matches: (url: string, method: string) => boolean) => { inside: Promise<void>; release: () => void };
+  }) => Promise<void>) {
+    const storage = 'https://storage.example.test';
+    const play = 'https://play.example.test';
+    jest.replaceProperty(process, 'env', {
+      ...process.env, PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: 'test',
+      PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
+    });
+    const owner = await prisma.user.create({ data: { uuid: randomUUID(), name: 'Race test' } });
+    try {
+      const universe = await prisma.universe.create({ data: { name: 'Test', slug: randomUUID(), ownerId: owner.id } });
+      const world = await prisma.world.create({ data: { name: 'Office', slug: 'office', universeId: universe.id } });
+      const room = await prisma.room.create({ data: {
+        name: 'Lounge', slug: 'lounge', worldId: world.id, mapUrl: play + '/office.tmj',
+      } });
+      const address = `${universe.slug}/office/lounge`;
+      const url = `${storage}/play.example.test/${address}/map.wam`;
+      const files = new Map([[url, JSON.stringify({ areas: [], entities: {} })]]);
+      const headers = { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN };
+      const hold = (matches: (url: string, method: string) => boolean) => {
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        let reached!: () => void;
+        const inside = new Promise<void>(resolve => { reached = resolve; });
+        let waiting = true;
+        jest.spyOn(global, 'fetch').mockImplementation(async (input, request) => {
+          const method = request?.method ?? 'GET';
+          const key = String(input).split('?')[0];
+          if (waiting && matches(key, method)) {
+            waiting = false;
+            reached();
+            await held;
+          }
+          const missing = () => new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+          if (key === `${storage}/maps`) return Response.json({ maps: {} });
+          if (key === `${storage}/move`) {
+            const { source, destination } = JSON.parse(String(request!.body));
+            const moved = files.get(`${storage}/${source}`);
+            if (moved === undefined) return missing();
+            files.delete(`${storage}/${source}`);
+            files.set(`${storage}/${destination}`, moved);
+            return new Response(null);
+          }
+          const found = files.get(key);
+          return found === undefined ? missing() : new Response(method === 'GET' ? found : null);
+        });
+        return { inside, release };
+      };
+      await run({
+        universe, world, room, url, files, hold,
+        rename: () => patchWorld(new NextRequest(`${play}/api/admin/worlds/${world.id}`, {
+          method: 'PATCH', headers, body: JSON.stringify({ slug: randomUUID() }),
+        }), { params: Promise.resolve({ id: world.id }) }),
+        visitRoom: () => visit(new NextRequest(`${play}/api/map?playUri=${play}/@/${address}`, { headers })),
+      });
+    } finally {
+      await prisma.user.delete({ where: { id: owner.id } });
+    }
+  }
+
+  it('does not store the old map link for a visit that found the file while the address changed', async () => {
+    await emptyRoomWorld(async ({ room, url, rename, visitRoom, hold }) => {
+      const checking = hold((key, method) => method === 'HEAD' && key === url);
+      const renaming = rename();
+      await checking.inside;
+      const visiting = visitRoom();
+      await new Promise(resolve => setTimeout(resolve, 500));
+      checking.release();
+      expect((await renaming).status).toBe(200);
+      expect((await (await visiting).json()).code).toBe('ROOM_CHANGED');
+      expect((await prisma.room.findUniqueOrThrow({ where: { id: room.id } })).wamUrl).toBeNull();
+    });
+  }, 30_000);
+
+  it.each(['world', 'universe'] as const)(
+    'deletes a %s while a world in it changes address, without either request failing', async (kind) => {
+      await emptyRoomWorld(async (at) => {
+        const checking = at.hold((key, method) => method === 'HEAD' && key === at.url);
+        const renaming = at.rename();
+        await checking.inside;
+        const id = at[kind].id;
+        const deleting = { world: deleteWorld, universe: deleteUniverse }[kind](
+          new NextRequest(`https://play.example.test/api/admin/${kind}s/${id}`, {
+            method: 'DELETE', headers: { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN },
+          }), { params: Promise.resolve({ id }) });
+        await new Promise(resolve => setTimeout(resolve, 500));
+        checking.release();
+        expect((await renaming).status).toBe(200);
+        expect((await deleting).status).toBe(200);
+      });
+    }, 30_000);
 });

@@ -247,6 +247,8 @@ async function setAside(files: RoomWamAddress[], kind: PlaceKind) {
       // Noted before the call: a move can happen although its reply is lost.
       moved.push({ path, aside: path + suffix });
       await moveWam(storage!, path, path + suffix, token!);
+      // If the save fails after this, these names are how the files are found.
+      console.info(`Moved an empty room map aside: ${path} -> ${path + suffix}`);
       const built = builtIn(await readStoredWam(asStored(url + suffix), token!, end));
       if (built) throw new RoomAddressError(409, addressBuiltMessage(kind, built), ADDRESS_BUILT);
     }
@@ -265,11 +267,12 @@ async function setAside(files: RoomWamAddress[], kind: PlaceKind) {
  * Keeps a new address from leaving anything built behind. Run it in the transaction that writes the new address: it
  * first locks what is being renamed, which a first visit waits for before it creates a file, and it refuses a page
  * whose old address (or, for a world, universe address) was renamed meanwhile. It throws 409 while something is
- * built, and returns what must still run once every other check has passed, to take the empty files off the address.
+ * built, and returns what must still run after the new address is written, when nobody else can take it: a world or
+ * universe is refused if a room would find a saved map there, and the empty files leave the old address.
  */
 export async function keepBuiltAddress(
   tx: Prisma.TransactionClient,
-  place: { kind: PlaceKind; id: string; slug: string; universe?: { id: string; slug: string } },
+  place: { kind: PlaceKind; id: string; slug: string; next: string; universe?: { id: string; slug: string } },
   rooms: () => Promise<AddressedRoom[]>
 ): Promise<() => Promise<void>> {
   // Rooms first, then their parents, as a first visit takes them. The other way round, each can wait for the other.
@@ -279,14 +282,47 @@ export async function keepBuiltAddress(
   if (place.universe && !await holdUniverse(tx, place.universe)) {
     throw new RoomAddressError(409, 'The universe address changed. Reload before saving.');
   }
-  const { built, empty } = await surveyRooms(await rooms());
+  const addressed = await rooms();
+  const { built, empty } = await surveyRooms(addressed);
   if (built) throw new RoomAddressError(409, addressBuiltMessage(place.kind, built), ADDRESS_BUILT);
   return async () => {
+    // A room's new address is checked where it is reserved.
+    if (place.kind !== 'room') {
+      await refuseSavedMaps(addressed.map(room => ({ ...room, [place.kind]: place.next })));
+    }
     if (!empty.length) return;
     await setAside(empty, place.kind);
     // A stored link to a file that is no longer there would be handed to whatever reads it before the next visit.
     await tx.room.updateMany({ where: { wamUrl: { in: empty.map(file => file.url) } }, data: { wamUrl: null } });
   };
+}
+
+/**
+ * A deleted world leaves its map files, and a visit opens whatever map is at a room's address. So a room is never
+ * renamed onto one: it would serve what someone else built.
+ */
+async function refuseSavedMaps(rooms: AddressedRoom[]) {
+  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
+  const play = configuredPlayUrl();
+  if (!storage || !token || !play) return;
+  const host = new URL(play).hostname;
+  const addresses = rooms.flatMap(room =>
+    roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl));
+  const end = Date.now() + 30_000;
+  let saved: boolean[] = [];
+  try {
+    for (let from = 0; from < addresses.length && !saved.includes(true); from += 8) {
+      if (Date.now() >= end) throw new DOMException('Checking the new address took too long', 'TimeoutError');
+      saved = await Promise.all(addresses.slice(from, from + 8)
+        .map(({ path }) => checkWamExistsDirect(storage, path, token, end)));
+    }
+  } catch (error) {
+    console.warn('Could not check the new address for saved maps:', error);
+    throw new RoomAddressError(503, 'Could not check this room address. Please try again.');
+  }
+  if (saved.includes(true)) {
+    throw new RoomAddressError(409, 'This address already has a saved map. Choose another address.');
+  }
 }
 
 async function lockRoomsUnder(tx: Prisma.TransactionClient, { kind, id }: { kind: PlaceKind; id: string }) {

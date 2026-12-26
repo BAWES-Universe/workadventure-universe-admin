@@ -100,6 +100,16 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
       ['play.example.test/u/w/empty/map.wam', 'play.example.test/u/w/office/map.wam']);
   });
 
+  it('is not renamed onto maps a deleted one left behind, and nothing is moved', async () => {
+    const left = place === 'universe' ? 'play.example.test/new/w/office/map.wam' : 'play.example.test/u/new/office/map.wam';
+    files[left] = file([{ name: 'Theirs' }]);
+    files['play.example.test/u/w/office/map.wam'] = file([]);
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe('This address already has a saved map. Choose another address.');
+    expect(Object.keys(files).sort()).toEqual([left, 'play.example.test/u/w/office/map.wam'].sort());
+  });
+
   it('stays when what is built cannot be checked, and says which room', async () => {
     jest.mocked(fetch).mockRejectedValue(new Error('down'));
     const response = await save(place, { slug: 'new' });

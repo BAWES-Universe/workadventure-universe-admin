@@ -227,6 +227,19 @@ export async function lockRoomParents(tx: Prisma.TransactionClient, worldId: str
   return parents.length > 0;
 }
 
+/** Stores a room's map link only while the address the file was found under still holds. */
+export async function bindWam(
+  db: PrismaClient, link: Parameters<PrismaClient['room']['update']>[0],
+  worldId: string, universe: string, world: string
+) {
+  return db.$transaction(async tx => {
+    // The room first, then its parents: the order a rename takes them in.
+    const room = await tx.room.update(link);
+    if (!await lockRoomParents(tx, worldId, universe, world)) throw new WamAddressChanged();
+    return room;
+  });
+}
+
 // Called only after a direct 404. First visits and seed must both use the current
 // selection, including a switch committed while the check was in flight.
 export async function createWamFile(
@@ -270,7 +283,7 @@ export async function createWamFile(
     }
     if (!confirmed) throw error;
     // The database rolled back, but the file exists. Repair the same room without another PUT.
-    isPublic = (await db.room.update(link)).isPublic;
+    isPublic = (await bindWam(db, link, room.worldId, universe, world)).isPublic;
   }
   return { isPublic };
 }

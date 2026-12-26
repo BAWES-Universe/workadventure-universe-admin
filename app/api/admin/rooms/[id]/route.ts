@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
+import { bindWam, lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
 import {
   configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, keepBuiltAddress, reserveRoomAddress, retireRoomWams, RoomAddressError,
   roomBinding, roomWamAddresses,
@@ -130,10 +130,10 @@ export async function GET(
         const addresses = roomWamAddresses(storage, domain, world.universe.slug, world.slug, slug, room.wamUrl);
         const file = await findRoomWam(storage, token, addresses);
         if (file && file.url !== room.wamUrl) {
-          await prisma.room.update({
+          await bindWam(prisma, {
             where: discoveryBinding(room, file.url, world.universe.slug, world.slug, file.url !== addresses[0].url),
             data: { wamUrl: file.url },
-          });
+          }, room.worldId, world.universe.slug, world.slug);
           room = { ...room, wamUrl: file.url };
         }
       } catch (error) {
@@ -421,7 +421,7 @@ export async function PATCH(
       const { world, slug } = existing;
       let leave: (() => Promise<void>) | undefined;
       const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug, async tx => {
-        leave = await keepBuiltAddress(tx, { kind: 'room', id, slug }, async () => {
+        leave = await keepBuiltAddress(tx, { kind: 'room', id, slug, next: updateData.slug! }, async () => {
           // Read under the lock: a visit may just have bound the room to a file under another host name.
           const bound = await tx.room.findUnique({ where: { id }, select: { wamUrl: true } });
           return [{ universe: world.universe.slug, world: world.slug, slug, wamUrl: bound?.wamUrl }];

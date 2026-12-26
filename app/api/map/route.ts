@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
+import { bindWam, createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
@@ -233,10 +233,10 @@ export async function GET(request: NextRequest) {
             wamUrl = existing.url;
           }
           if (existing && roomData.wamUrl !== wamUrl) {
-            await prisma.room.update({
+            await bindWam(prisma, {
               where: discoveryBinding(roomData, existing.url, universeSlug, worldSlug, existing.url !== addresses[0].url),
               data: { wamUrl },
-            });
+            }, roomData.worldId, universeSlug, worldSlug);
           }
         } catch (error) {
           // These two answer 200: the game shows the message only from a successful answer, and on any other

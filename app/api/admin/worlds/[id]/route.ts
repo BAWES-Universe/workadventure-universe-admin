@@ -265,13 +265,13 @@ export async function PATCH(
     });
     const world = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
       const universe = { id: existing.universeId, slug: existing.universe.slug };
-      const leave = await keepBuiltAddress(tx, { kind: 'world', id, slug: existing.slug, universe }, async () =>
+      const leave = await keepBuiltAddress(tx, { kind: 'world', id, slug: existing.slug, next: updateData.slug as string, universe }, async () =>
         (await tx.room.findMany({ where: { worldId: id }, select: { slug: true, wamUrl: true } }))
           .map(room => ({ ...room, universe: existing.universe.slug, world: existing.slug })));
       const saved = await save(tx);
       await leave();
       return saved;
-    }, { timeout: 90_000 });
+    }, { timeout: 120_000 });
     
     return NextResponse.json(world);
   } catch (error) {
@@ -357,7 +357,10 @@ export async function DELETE(
       );
     }
     
-    await deleteWithHiddenBotData({ room: { worldId: id } }, () => prisma.world.delete({ where: { id } }));
+    // Rooms before their world, as a rename takes them, so neither waits for the other.
+    await deleteWithHiddenBotData({ room: { worldId: id } }, () => prisma.world.delete({ where: { id } }), [
+      prisma.$queryRaw`SELECT id FROM rooms WHERE world_id = ${id} ORDER BY id FOR UPDATE`,
+    ]);
     
     return NextResponse.json({ success: true });
   } catch (error) {
