@@ -78,7 +78,11 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       // while it is read: a machine asked for at this moment either has its mark written before it (and is looked for) or finds the row gone and makes none
       await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${id} FOR UPDATE`;
       const computer = await tx.brickComputer.findUnique({ where: { botId: id }, select: { provider: true, providerRef: true, machine: true, makeTriedAt: true } });
-      const sent = await tx.botFile.findMany({ where: { botId: id, source: 'person', bucket: { not: null }, fileId: { not: null } }, select: { bucket: true, fileId: true } });
+      const sent = [
+        ...(await tx.botFile.findMany({ where: { botId: id, source: 'person', bucket: { not: null }, fileId: { not: null } }, select: { bucket: true, fileId: true } })),
+        // Ones they deleted and that still wait in their Deleted files: those entries go with the Brick
+        ...(await tx.driveTrash.findMany({ where: { botId: id, bucket: { not: null }, fileId: { not: null } }, select: { bucket: true, fileId: true } })),
+      ];
       // The delete itself decides: a Brick Undo took back at this moment is not touched (nothing below runs for it)
       const { count } = await tx.bot.deleteMany({ where });
       if (count === 0) return false;
