@@ -11,7 +11,7 @@ import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
-import { claimAppUsePauses, markAppUsePauseTold, owedAgain, takeWake, type RunWake } from '@/lib/brick-wake-run';
+import { claimAppUsePauses, markAppUsePauseTold, owedAgain, owedMore, takeWake, type RunWake } from '@/lib/brick-wake-run';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
@@ -1258,6 +1258,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         }
         // It is the person's run now. The item's own time, held wait and state are not touched: it was extra.
         const { wake } = await takeWake(tx, itemId, now, true);
+        // It reads what was waiting, so the look that was due for that is not made a second time
+        if (wake?.arrivedAt || wake?.catchUpAt) await tx.brickItem.updateMany({ where: { id: itemId, state: 'on' }, data: { nextDueAt: null } });
         const handed = await tx.brickItemRun.update({ where: { id }, data: { state: 'claimed', claimedAt: now, leaseUntil: lease, attempts: 1, late: false, fresh: false, universeAi: onUniverse, universeAttempt: onUniverse ? 1 : null, ...(wake ? { wake: wake as unknown as Prisma.InputJsonValue } : {}) }, include: RUN_INCLUDE });
         if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
         return handed;
@@ -1812,6 +1814,8 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       await endTaskCards(tx, item.botId, item.id, now);
     }
     const updated = await tx.brickItem.update({ where: { id: item.id }, data });
+    // Only after it got somewhere (it raised something), so the next look starts past that and can't go round on the same ones
+    if (onApp && report.state === 'done' && report.more && report.raised?.length) await owedMore(tx, item.id, now);
     // A reminder or a briefing tells the person on the first failure; a watch or a goal after a number of failures in a row that a
     // super admin sets. Told once as it reaches that number, never again for each failure after it.
     return { ok: true as const, item: viewOf(updated), applied: true, failuresInRow, tellPerson, askPerson };

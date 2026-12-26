@@ -26,7 +26,7 @@ import * as Sentry from '@sentry/nextjs';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { createConnection, grantToBrick } from '@/lib/app-connections';
 import { monthOf } from '@/lib/meter-values';
-import { changeItem, claimDueRuns, claimWork, finishRun, markHeldTold, runReportSchema, listItems } from '@/lib/brick-items';
+import { changeItem, claimDueRuns, claimWork, finishRun, itemActionSchema, markHeldTold, runReportSchema, listItems } from '@/lib/brick-items';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
@@ -338,6 +338,47 @@ run('an App wakes a Brick, in a real database', () => {
     const [again] = await claim(itemId);
     expect(again.wake!.more).toBeUndefined();
     expect((await itemOf(itemId)).wake!.windowStep).toBe(0);
+  });
+
+  it('looks again after a look that stopped with messages unread, once, and only when it got somewhere', async () => {
+    const maha = await person('mahaunread');
+    const itemId = (await watch(maha)).body.item.id;
+    await send(message(maha));
+    let now = later(1000);
+    const [first] = await claim(itemId, now);
+    const stopped = (claimed: { runId: string; attempt: number }, raised: unknown[], at: Date) =>
+      finishRun(claimed.runId, runReportSchema.parse({ attempt: claimed.attempt, state: 'done', outcome: 'quiet', result: 'Drafted', more: true, raised }), at);
+    await stopped(first, [{ source: 'gmail', ref: 'msg_1', state: 'new' }], now);
+    // Once the time in which what arrives is read together is over, with nothing new having come
+    expect(await claim(itemId, new Date(now.getTime() + 4 * MIN))).toEqual([]);
+    now = new Date(now.getTime() + 5 * MIN);
+    const [second] = await claim(itemId, now);
+    expect(second.wake).toMatchObject({ more: true });
+    // It raised nothing: looking again would read the same ones, so the next arrival is waited for
+    await stopped(second, [], now);
+    expect(await claim(itemId, new Date(now.getTime() + 60 * MIN))).toEqual([]);
+  });
+
+  it('calls a look after a long wait a first one, and Run now leaves no second look due for what it read', async () => {
+    const dalia = await person('dalialate');
+    const itemId = (await watch(dalia)).body.item.id;
+    await send(message(dalia));
+    const [first] = await claim(itemId);
+    await send(message(dalia));
+    await finish(first);
+    const [late] = await claim(itemId, later(60 * MIN));
+    expect(late.wake!.more).toBeUndefined();
+    await finish(late, later(60 * MIN));
+    await quiet(itemId);
+    await send(message(dalia));
+    expect((await itemOf(itemId)).nextDueAt).not.toBeNull();
+    const asked = await changeItem(dalia.brickId, itemId, itemActionSchema.parse({ userId: dalia.uuid, action: 'run' }));
+    expect(asked.ok).toBe(true);
+    const [now] = await claim(itemId);
+    expect(now.manual).toBe(true);
+    expect((await itemOf(itemId)).nextDueAt).toBeNull();
+    await finish(now);
+    expect(await claim(itemId, later(10 * MIN))).toEqual([]);
   });
 
   it('stops at the owner’s most a day, and looks once after a rest in which it could not hear', async () => {

@@ -13,6 +13,8 @@ const DAY = 24 * 60 * 60 * 1000;
  * looked at together, then 10, 20 and up to 30 while more keeps coming. After a quiet spell, at once again.
  */
 export const GROUP_MINUTES = [5, 10, 20, 30];
+/** How long after its time a look may start and still be "a few minutes after the one before". */
+const LATE_LOOK = 10 * 60 * 1000;
 
 /** What a run is told about its wake. Never anything the App sent: the Brick reads the App itself, as it may. */
 export interface RunWake {
@@ -62,7 +64,8 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
   }
   let more = false;
   if (!manual && wake.event) {
-    more = !wake.catchUp && wake.arrivedAt !== null && wake.windowUntil !== null && wake.arrivedAt <= wake.windowUntil;
+    // Only while the look before was minutes ago: after a long wait (usage used up) this one is a first look again
+    more = !wake.catchUp && wake.arrivedAt !== null && wake.windowUntil !== null && wake.arrivedAt <= wake.windowUntil && now.getTime() - wake.windowUntil.getTime() <= LATE_LOOK;
     const step = more ? Math.min(wake.windowStep + 1, GROUP_MINUTES.length - 1) : 0;
     rest.windowStep = step;
     rest.windowUntil = new Date(now.getTime() + GROUP_MINUTES[step] * 60 * 1000);
@@ -109,6 +112,18 @@ export async function owedAgain(tx: Prisma.TransactionClient, itemId: string, ru
     },
   });
   if (retryAt) await tx.brickItem.updateMany({ where: { id: itemId, state: 'on' }, data: { nextDueAt: retryAt } });
+}
+
+/**
+ * A look that ran to its last step with drafts written may have left messages unread: the watch looks again once the time in
+ * which what arrives is read together is over, as if they had just arrived.
+ */
+export async function owedMore(tx: Prisma.TransactionClient, itemId: string, now: Date): Promise<void> {
+  const wake = await tx.brickWake.findUnique({ where: { itemId }, select: { event: true, windowUntil: true, arrivedAt: true } });
+  if (!wake?.event) return;
+  if (!wake.arrivedAt) await tx.brickWake.update({ where: { itemId }, data: { arrivedAt: now, catchUp: false } });
+  const until = wake.windowUntil && wake.windowUntil > now ? wake.windowUntil : now;
+  await tx.brickItem.updateMany({ where: { id: itemId, state: 'on', nextDueAt: null }, data: { nextDueAt: until } });
 }
 
 /** One owner's watches that wait because App use is used up: which Apps, and when App use is there again. */
