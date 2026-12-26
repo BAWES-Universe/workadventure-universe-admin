@@ -52,6 +52,10 @@ Three migrations build an index and say so in their own header: `20261119090001`
 Prisma runs them outside a transaction and checkouts in flight are never blocked), and `20261119230000_ai_usage_report_key` builds a **non-concurrent** unique
 index on `bots_ai_usage`, which blocks writes to that table while it builds: check the table's size on production first (the release checklist has it).
 
+`20261227090200_page_sales_number_index` builds its unique index with `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS`. A build that fails leaves an invalid index behind, and running the statement again
+would skip it. After deploying, `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` must not name `app_page_orders_owner_id_number_key`; if it does, `DROP INDEX CONCURRENTLY` it and run the
+migration's statement again.
+
 `20261211100000_discover_listing_core` builds two **non-concurrent** indexes on `artifacts` (`copied_from_id`, and a GIN on `copy_ancestors`) in the same transaction as the backfill above, so it holds an
 exclusive lock on `artifacts` (reads wait too) for the whole migration: about 1.5 s for 300k rows plus about 4-5 s per 100,000 copies (measured on main 232 with 300k artifacts, 100k of them copies: 4.47 s in all, 4.35 s of it blocking `artifacts`). Run
 `SELECT count(*), count(copied_from_id) FROM artifacts;` first and deploy in a quiet window; on a timeout, `prisma migrate resolve --rolled-back 20261211100000_discover_listing_core` and deploy again.
