@@ -761,7 +761,7 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
  * names the run on the call); a bot server that does not name the run leaves it holding its place, which can only hold too early, never too late.
  */
 function countedUsage(ownerId: string, since: Date): Prisma.Sql {
-  return Prisma.sql`a."talked_person_id" = ${ownerId} AND a."key_owner_id" IS NULL AND a."error" = false AND a."greeting" = false AND a."image_read" = false AND a."timestamp" >= ${since}`;
+  return Prisma.sql`a."talked_person_id" = ${ownerId} AND a."key_owner_id" IS NULL AND (a."error" = false OR a."channel" = 'website') AND a."greeting" = false AND a."image_read" = false AND a."timestamp" >= ${since}`;
 }
 
 /** Something Brick must tell a person once: their goal or task is waiting for their usage to be back, and when it carries on. */

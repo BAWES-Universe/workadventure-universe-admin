@@ -1108,6 +1108,7 @@ model Bot {
   mcpServers BotMcpServer[]
   accessRules BotAccessRule[]
   replyLimitHits BotReplyLimitHit[]
+  website        WebsiteBrick?
   files          BotFile[]
   fileReviews    FileReview[]
   fileCounter    BotFileCounter?
@@ -5440,4 +5441,191 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// A Brick on its owner's own website (item 73, "website Brick"). One row per Brick once its owner opens the Website part and saves
+// something. Visitors have no account: what they write is kept here (unlike the Brick for guests, which keeps totals only), for the
+// months the owner set, and they can delete it. Nothing of the owner's own chats, memory, files, Apps, computer or instructions is
+// ever part of what a visitor is answered from: only what is written in this row.
+model WebsiteBrick {
+  botId              String   @id @map("bot_id") @db.VarChar(255)
+  // The public key in the snippet. It holds no secret.
+  siteKey            String   @unique @map("site_key") @db.VarChar(40)
+  // The addresses allowed to show the bubble, each an https origin
+  sites              String[] @default([])
+  // origin -> { found: boolean, at: ISO date }: what the last look at the site found
+  siteChecks         Json     @default("{}") @map("site_checks")
+  // "Run by <name> on Universe"
+  companyName        String?  @map("company_name") @db.VarChar(100)
+  hello              String?  @db.VarChar(300)
+  questions          String[] @default([])
+  linkLabel          String?  @map("link_label") @db.VarChar(60)
+  linkUrl            String?  @map("link_url") @db.VarChar(500)
+  // What the Brick may use for visitors, apart from the owner's own instructions
+  instructions       String?
+  notes              String[] @default([])
+  // [{ url, title, text, readAt, failed }]: public pages of the owner's sites, read when added
+  pages              Json     @default("[]")
+  privacyUrl         String?  @map("privacy_url") @db.VarChar(500)
+  filesOn            Boolean  @default(false) @map("files_on")
+  // universe-ai | own-key. Empty until the owner picks: nothing is answered, and nothing is spent, before that.
+  payer              String?  @db.VarChar(20)
+  keyId              String?  @map("key_id") @db.VarChar(100)
+  // Replies one visitor gets in a window. Starts at 20 in 240 seconds (Chatbase's default per visitor address); the owner changes it.
+  perVisitorReplies  Int      @default(20) @map("per_visitor_replies")
+  perVisitorSeconds  Int      @default(240) @map("per_visitor_seconds")
+  // Replies all visitors get together in a window, and apart from them requests for a person. The owner types it when they
+  // pick who pays: without it visitors are not answered.
+  totalReplies       Int?     @map("total_replies")
+  totalHours         Int?     @map("total_hours")
+  // The space visitors' files may take, in MB: for one visitor and for all of them. Typed by the owner when they turn files on.
+  fileMbPerVisitor   Int?     @map("file_mb_per_visitor")
+  fileMbTotal        Int?     @map("file_mb_total")
+  // Months a visitor's chat is kept (CustomGPT's default for new agents is 12)
+  keepMonths         Int      @default(12) @map("keep_months")
+  // The "Ask for more" the owner has open for Universe AI replies, so they are told in chat when it is answered
+  askedRequestId     String?  @map("asked_request_id") @db.VarChar(36)
+  // The language they asked in, so the word that more was added is in it
+  askedLang          String?  @map("asked_lang") @db.VarChar(5)
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  bot      Bot              @relation(fields: [botId], references: [id], onDelete: Cascade)
+  visitors WebsiteVisitor[]
+
+  @@map("website_bricks")
+}
+
+// One visitor of one site. Made only when they tap "Start chatting": nothing is kept before that.
+model WebsiteVisitor {
+  id        String    @id @default(uuid())
+  botId     String    @map("bot_id") @db.VarChar(255)
+  // The hash of the token the visitor's browser holds. The token itself is never kept.
+  tokenHash String    @unique @map("token_hash") @db.VarChar(64)
+  site      String    @db.VarChar(255)
+  // A keyed hash of the address they came from, only to limit abuse
+  ipHash    String    @map("ip_hash") @db.VarChar(64)
+  lang      String    @default("en") @db.VarChar(5)
+  // When the owner tapped "Let <Brick> carry on" on a request for a person
+  handledAt DateTime? @map("handled_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  lastAt    DateTime  @default(now()) @map("last_at")
+
+  website  WebsiteBrick     @relation(fields: [botId], references: [botId], onDelete: Cascade)
+  messages WebsiteMessage[]
+  handoffs WebsiteHandoff[]
+  files    WebsiteFile[]
+
+  @@index([botId, lastAt])
+  @@index([ipHash, createdAt])
+  @@map("website_visitors")
+}
+
+model WebsiteMessage {
+  id        String   @id @default(uuid())
+  visitorId String   @map("visitor_id")
+  turnId    String?  @map("turn_id") @db.VarChar(80)
+  // visitor | brick
+  sender    String   @db.VarChar(10)
+  text      String
+  // [{ id, name, type }] of what the visitor sent with it
+  files     Json?
+  createdAt DateTime @default(now()) @map("created_at")
+
+  visitor WebsiteVisitor @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+
+  @@index([visitorId, createdAt])
+  @@map("website_messages")
+}
+
+// One call for a visitor's reply: what the reply limits count. No words. It outlives a deleted chat, so deleting never resets a
+// limit. A try whose call was never made is given back and stops counting.
+model WebsiteReply {
+  id         String    @id @default(uuid())
+  turnId     String    @map("turn_id") @db.VarChar(80)
+  botId      String    @map("bot_id") @db.VarChar(255)
+  visitorId  String    @map("visitor_id") @db.VarChar(36)
+  ipHash     String    @map("ip_hash") @db.VarChar(64)
+  ownerId    String    @map("owner_id")
+  payer      String    @db.VarChar(20)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  finishedAt DateTime? @map("finished_at")
+  failed     Boolean   @default(false)
+  givenBack  Boolean   @default(false) @map("given_back")
+
+  @@index([turnId])
+  @@index([botId, createdAt])
+  @@index([visitorId, createdAt])
+  @@index([ipHash, createdAt])
+  @@index([ownerId, finishedAt])
+  @@map("website_replies")
+}
+
+// The other things the limits count: a chat started, a request for a person, a file added. No words; kept like WebsiteReply.
+model WebsiteCount {
+  id        String   @id @db.VarChar(100)
+  botId     String   @map("bot_id") @db.VarChar(255)
+  // chat | person | file
+  kind      String   @db.VarChar(10)
+  visitorId String   @map("visitor_id") @db.VarChar(36)
+  ipHash    String   @map("ip_hash") @db.VarChar(64)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([botId, kind, createdAt])
+  @@index([createdAt])
+  @@map("website_counts")
+}
+
+// Stored objects of visitor files whose row is gone, waiting to leave the bucket. A database trigger on website_files fills it.
+model WebsiteFileRemoval {
+  fileId   String   @id @map("file_id")
+  queuedAt DateTime @default(now()) @map("queued_at")
+
+  @@index([queuedAt])
+  @@map("website_file_removals")
+}
+
+// "Talk to a person": what the visitor checked and sent to the team's chat in Universe
+model WebsiteHandoff {
+  // Made by the visitor's browser: the same request sent again is checked, never sent twice
+  requestId   String    @id @map("request_id") @db.VarChar(80)
+  visitorId   String    @map("visitor_id")
+  question    String
+  email       String?   @db.VarChar(254)
+  includeChat Boolean   @default(false) @map("include_chat")
+  // Ids of the files the visitor ticked
+  fileIds     String[]  @default([]) @map("file_ids")
+  // pending | received | refused
+  state       String    @default("pending") @db.VarChar(10)
+  // Held by the sender until then, so two tries never send at once
+  leaseUntil  DateTime? @map("lease_until")
+  eventId     String?   @map("event_id") @db.VarChar(255)
+  createdAt   DateTime  @default(now()) @map("created_at")
+  deliveredAt DateTime? @map("delivered_at")
+
+  visitor WebsiteVisitor @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+
+  @@index([visitorId, createdAt])
+  @@index([state, createdAt])
+  @@map("website_handoffs")
+}
+
+// A file a visitor sent (only where the owner turned files on). Kept encrypted in the bucket, removed with the chat.
+model WebsiteFile {
+  id        String   @id @default(uuid())
+  visitorId String   @map("visitor_id")
+  name      String   @db.VarChar(255)
+  type      String   @db.VarChar(255)
+  size      Int
+  // Set once the bytes are in the bucket. Until then the row only holds the space of an upload that is running.
+  stored    Boolean  @default(false)
+  // A keyed hash of the address it was sent from, only to limit abuse
+  ipHash    String   @map("ip_hash") @db.VarChar(64)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  visitor WebsiteVisitor @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+
+  @@index([visitorId])
+  @@index([ipHash])
+  @@map("website_files")
 }

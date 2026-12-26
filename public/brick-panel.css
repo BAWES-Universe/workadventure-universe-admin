@@ -1,0 +1,81 @@
+/* The chat in a Brick's website bubble (item 73): the Universe look, as drawn in the approved mock. */
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font-family:Inter,"Segoe UI","Noto Sans Arabic",system-ui,sans-serif;background:linear-gradient(180deg,#1f1e26,#17161c);color:#fff;overflow:hidden}
+#panel{display:flex;flex-direction:column;height:100%;padding-bottom:env(safe-area-inset-bottom,0px)}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none;padding:0}
+button:disabled{cursor:default;opacity:.55}
+:focus-visible{outline:2px solid #a9b8ff;outline-offset:2px}
+a{color:#a9b8ff;text-decoration:none}
+.link{color:#a9b8ff}
+
+.top{display:flex;align-items:center;gap:12px;padding:16px 16px 12px;border-bottom:1px solid #2a2932;position:relative}
+.av{width:40px;height:40px;border-radius:50%;flex:none;background:radial-gradient(circle at 35% 30%,#a78bfa,#6d4aff 55%,#3b82f6)}
+.who{flex:1;min-width:0}
+.who b{display:block;font-size:16px}
+.who small{display:block;color:#a1a1aa;font-size:12.5px;margin-top:1px}
+.tag{display:inline-block;font-size:10.5px;font-weight:800;letter-spacing:.05em;padding:2px 6px;border-radius:6px;background:#2d2547;color:#c4b5fd;vertical-align:2px;margin-inline-start:6px}
+.ib{width:34px;height:34px;border-radius:50%;background:#2a2932;display:grid;place-items:center;color:#c4c4cc;font-size:16px;flex:none}
+.menu{position:absolute;top:56px;inset-inline-end:16px;z-index:5;background:#24232b;border:1px solid #34333c;border-radius:14px;padding:6px;min-width:200px;box-shadow:0 12px 30px #0007;display:flex;flex-direction:column}
+.menu>*{display:block;text-align:start;padding:11px 12px;border-radius:10px;font-size:14px;color:#e4e4e7;width:100%}
+.menu>*:hover{background:#2f2e37}
+
+.body{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:10px;overscroll-behavior:contain}
+.body>*{flex:none}
+.body.end{justify-content:flex-end}
+.msg{max-width:86%;align-self:flex-start;background:#2a2932;border-radius:16px;border-end-start-radius:4px;padding:10px 13px;font-size:14px;line-height:1.42;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.me{align-self:flex-end;background:#5b3fd6;border-radius:16px;border-end-end-radius:4px}
+.msg.typing{color:#a1a1aa}
+.sys{align-self:center;font-size:12px;color:#8b8b96;text-align:center;max-width:90%}
+.sys button{font-size:12px;color:#a9b8ff;min-height:24px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{border:1px solid #3a3942;border-radius:16px;padding:7px 12px;font-size:13px;color:#e4e4e7;min-height:32px;line-height:1.3}
+.file{display:flex;align-items:center;gap:10px;align-self:flex-end;background:#5b3fd6;border-radius:14px;padding:9px 12px;font-size:13px;max-width:80%;overflow-wrap:anywhere}
+.file i{width:30px;height:36px;border-radius:6px;background:#ffffff2e;flex:none}
+.file small{display:block;color:#ddd6fe;font-size:11.5px}
+.file button{width:28px;height:28px;flex:none;color:#ddd6fe}
+
+.card{background:#24232b;border:1px solid #34333c;border-radius:16px;padding:14px}
+.card.consent{margin-top:auto}
+.card h2{margin:0 0 6px;font-size:15px}
+.card p{margin:0;font-size:13.5px;color:#c4c4cc;line-height:1.45}
+.card p+p{margin-top:8px}
+.list{margin:8px 0 0;padding:0;list-style:none;font-size:13.5px;color:#d4d4da}
+.list li{display:flex;gap:8px;padding:5px 0;line-height:1.4}
+.list li span{color:#a78bfa;flex:none}
+[dir=rtl] .list li span{transform:scaleX(-1)}
+.row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.body>.row{margin-top:0}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:38px;padding:4px 16px;border-radius:19px;background:#33323b;color:#fff;font-weight:600;font-size:13.5px}
+.btn.primary{background:linear-gradient(90deg,#7c3aed,#3b82f6)}
+.btn.danger{background:#7f1d1d}
+.btn.wide{width:100%}
+.to{display:flex;gap:10px;font-size:13px;margin-top:8px;color:#a1a1aa}
+.to b{color:#fff;font-weight:600}
+.lab{display:block;font-size:13px;color:#a1a1aa;margin-top:10px}
+.field{width:100%;background:#16151b;border:1px solid #34333c;border-radius:12px;padding:10px 12px;font-size:13.5px;margin-top:4px;resize:vertical}
+.field::placeholder{color:#7d7d88}
+.tick{display:flex;align-items:center;gap:8px;font-size:13.5px;margin-top:8px;color:#e4e4e7;min-height:24px;overflow-wrap:anywhere}
+.tick input{width:18px;height:18px;margin:0;flex:none;accent-color:#6d4aff}
+.card p.error,.error{color:#fecaca;font-size:13px;margin-top:8px}
+.card .field+.tick,.card .field~p{margin-top:10px}
+
+.note{border-radius:14px;padding:12px 14px;font-size:13.5px;line-height:1.45}
+.note b{display:block;color:#fff;margin-bottom:2px}
+.note.warn{background:#2b2210;border:1px solid #6b4c16;color:#f3e3c3}
+.note.good{background:#11271c;border:1px solid #1f6b43;color:#c9f0da}
+.note.bad{background:#2a1114;border:1px solid #7f1d1d;color:#fecaca}
+
+.pending{display:flex;flex-direction:column;gap:6px;padding:8px 12px 0}
+.comp{display:flex;align-items:center;gap:8px;padding:10px 12px 12px;border-top:1px solid #2a2932}
+.comp textarea{flex:1;min-width:0;background:#16151b;border:1px solid #34333c;border-radius:20px;height:42px;max-height:112px;padding:10px 14px;font-size:14px;line-height:20px;resize:none}
+.comp textarea::placeholder{color:#7d7d88}
+.send{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#7c3aed,#3b82f6);display:grid;place-items:center;font-size:18px;flex:none}
+[dir=rtl] .send span{display:inline-block;transform:scaleX(-1)}
+.comp .ib{width:40px;height:40px}
+.fine{padding:0 16px 12px;font-size:11.5px;color:#8b8b96;text-align:center;line-height:1.4}
+.fine button{font-size:11.5px;color:#a9b8ff;min-height:24px}
+.fine.note-universe{font-size:12px;color:#b4b4bd}
+.fine.note-universe b{color:#fff}
+.hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}

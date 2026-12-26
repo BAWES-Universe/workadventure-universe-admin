@@ -201,6 +201,27 @@ async function addRunTo(eventId: string, runId: string, db: Pick<typeof prisma, 
   await db.meterEvent.updateMany({ where: { eventId }, data: { detail: { ...(detail as Record<string, Prisma.InputJsonValue>), runId } } });
 }
 
+/** Puts a call's figures where only the note of its start is booked. An event that already says what came of it is left alone. */
+async function replaceNote(event: MeterEventInput, db: Pick<typeof prisma, 'meterEvent'>): Promise<void> {
+  const first = await db.meterEvent.findUnique({ where: { eventId: event.eventId }, select: { detail: true } });
+  const detail = first?.detail as Record<string, unknown> | null | undefined;
+  if (detail?.error !== true || detail.tokensUsed !== 0) return;
+  await db.meterEvent.updateMany({
+    where: { eventId: event.eventId },
+    data: {
+      personKey: event.personKey,
+      personId: event.personId,
+      payerKind: event.payerKind,
+      payerPersonId: event.payerPersonId,
+      route: event.route,
+      quantity: BigInt(event.quantity),
+      costMicros: event.costMicros === null ? null : BigInt(event.costMicros),
+      basis: event.basis,
+      detail: event.detail as Prisma.InputJsonValue,
+    },
+  });
+}
+
 /**
  * Writes a model call from the place it is already counted (the usage row of POST /api/bots/ai-usage). The person is who talked
  * (a Brick's own person when nobody did), the payer is whoever's key ran it or us, and the figure says how sure its cost is.
@@ -214,45 +235,45 @@ export async function recordModelCall(facts: ModelCallFacts, db: Db & Pick<typeo
     const guestId = !personId && facts.talkedGuest !== false ? facts.talkedUserId : null;
     const paidByOther = facts.keyOwnerId !== null;
     const route = facts.sentProviderId === UNIVERSE_AI_REF ? 'universe-ai' : paidByOther ? 'own-key' : 'provider';
-    const recorded = await recordMeterEvent(
-      {
-        // A call a run made is under the run's own id as the bot server sent it (never as a lookup answered it), so a retried report is still one event
-        eventId: eventIdOf(facts),
-        kind: 'model_call',
-        pool: 'chat',
-        occurredAt: facts.occurredAt,
-        personKey: personKeyOf({ personId, guestId }),
-        personId,
-        botId: facts.botId,
-        brick: bot ? bot.brick : null,
-        payerKind: paidByOther ? 'person' : 'universe',
-        payerPersonId: facts.keyOwnerId,
-        route,
-        jobId: null,
-        quantity: Math.max(0, Math.trunc(facts.apiCalls)),
-        unit: 'call',
-        costMicros: facts.costMicros,
-        basis: basisOfCall(facts.costBasis, paidByOther, facts.costMicros),
-        sourceRef: `bots_ai_usage:${facts.usageRowId}`,
-        // Enough to compare with today's counts and the provider's own figures; never anything anybody said
-        detail: {
-          providerId: facts.providerId,
-          channel: facts.channel,
-          error: facts.error,
-          greeting: facts.greeting,
-          imageRead: facts.imageRead === true,
-          ...(facts.runId ? { runId: facts.runId } : {}),
-          // Attributed to a Brick's owner because nobody talked to it: today's reply counts have no person for these, so shadow checks leave them out
-          byOwner: !facts.talkedPersonId && personId !== null,
-          tokensUsed: facts.tokensUsed,
-          ...(facts.tokens ? { tokens: facts.tokens } : {}),
-        },
+    const event: MeterEventInput = {
+      // A call a run made is under the run's own id as the bot server sent it (never as a lookup answered it), so a retried report is still one event
+      eventId: eventIdOf(facts),
+      kind: 'model_call',
+      pool: 'chat',
+      occurredAt: facts.occurredAt,
+      personKey: personKeyOf({ personId, guestId }),
+      personId,
+      botId: facts.botId,
+      brick: bot ? bot.brick : null,
+      payerKind: paidByOther ? 'person' : 'universe',
+      payerPersonId: facts.keyOwnerId,
+      route,
+      jobId: null,
+      quantity: Math.max(0, Math.trunc(facts.apiCalls)),
+      unit: 'call',
+      costMicros: facts.costMicros,
+      basis: basisOfCall(facts.costBasis, paidByOther, facts.costMicros),
+      sourceRef: `bots_ai_usage:${facts.usageRowId}`,
+      // Enough to compare with today's counts and the provider's own figures; never anything anybody said
+      detail: {
+        providerId: facts.providerId,
+        channel: facts.channel,
+        error: facts.error,
+        greeting: facts.greeting,
+        imageRead: facts.imageRead === true,
+        ...(facts.runId ? { runId: facts.runId } : {}),
+        // Attributed to a Brick's owner because nobody talked to it: today's reply counts have no person for these, so shadow checks leave them out
+        byOwner: !facts.talkedPersonId && personId !== null,
+        tokensUsed: facts.tokensUsed,
+        ...(facts.tokens ? { tokens: facts.tokens } : {}),
       },
-      db,
-    );
+    };
+    const recorded = await recordMeterEvent(event, db);
     // A retried report that carries the run the first one could not name: the stored event keeps its identity and figures and only
     // gains the run, so the task's receipt finds it (receipts attach a run's events by the run id in the detail)
     if (!recorded.recorded && !recorded.conflict && facts.runId) await addRunTo(eventIdOf(facts), facts.runId, db);
+    // A website call is first booked from the note that it started (an error, nothing used): what came of it takes that place
+    if (!recorded.recorded && facts.channel === 'website' && (facts.tokensUsed > 0 || !facts.error)) await replaceNote(event, db);
     return recorded;
   } catch (error) {
     console.error('[Meter] Could not record a model call:', error instanceof Error ? error.message : 'unknown');

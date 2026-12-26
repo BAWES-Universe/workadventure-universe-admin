@@ -110,6 +110,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // answers only what was asked before that grant began, never a newer ask.
         const answeredAt = new Date();
         await answerRequests(id, key, answeredAt, result.recorded ? answeredAt : result.grant.startsAt, 'computer', tx);
+        // Extra usage raises the Universe AI window too, so it answers an ask for more replies (item 73)
+        await answerRequests(id, key, answeredAt, result.recorded ? answeredAt : result.grant.startsAt, 'replies', tx);
         return result;
       },
       { timeout: 30_000, maxWait: 10_000 },

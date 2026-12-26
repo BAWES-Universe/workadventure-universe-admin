@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { COUNTS_AS_REPLY } from '@/lib/counted-replies';
 import { getMeterSettings, getMeterSettingsStrict } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
@@ -89,7 +90,7 @@ export async function chatBar(personId: string, now: Date, extra: RunningExtra |
   if (extra?.noLimit) return { left: 1, words: 'plenty', fullAgainAt: null, extra: extraWords };
   if (!row || !endsAt || endsAt <= now) return { left: perWindow > 0 ? 1 : 0, words: perWindow > 0 ? 'plenty' : 'out', fullAgainAt: null, replies: { available: total, total, running: false, windowHours: limits.windowHours }, ...(extraWords ? { extra: extraWords } : {}) };
   // Replies Universe AI paid for, from every Brick and bot: a reply a person's own key paid for is nobody's here
-  const used = await prisma.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: row.startedAt } } });
+  const used = await prisma.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, AND: [COUNTS_AS_REPLY], greeting: false, imageRead: false, timestamp: { gte: row.startedAt } } });
   const left = total > 0 ? Math.min(1, Math.max(0, 1 - used / total)) : 0;
   return {
     left,

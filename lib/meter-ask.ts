@@ -5,6 +5,8 @@ import { memberUsage } from '@/lib/meter-usage';
 type Standing = 'ask' | 'not_used_up' | 'unreadable';
 
 function standing(usage: Awaited<ReturnType<typeof memberUsage>>, category: AskedFor): Standing {
+  // Universe AI replies (item 73) are the chat bar: it has no ask flag of its own, so "used up" is the bar with nothing left
+  if (category === 'replies') return usage.chat.unavailable ? 'unreadable' : usage.chat.left === 0 ? 'ask' : 'not_used_up';
   const part = usage[category];
   if (part?.unavailable) return 'unreadable';
   return part?.canAskForMore === true ? 'ask' : 'not_used_up';
