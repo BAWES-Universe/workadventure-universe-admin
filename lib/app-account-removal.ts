@@ -21,7 +21,8 @@ import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
  * they disconnected, and removes those no row names that this server made: one made at a moment it passed a chat's sign-in step on,
  * or older than `recordedSince`. A sign-in step that no account was made near, with an account nobody can explain made after it, is
  * not guessed at: nothing more is removed for it, the step stays written down, the search stops for a person to look, and it is
- * reported once.
+ * reported once. An account near a step of this server and one of another is left for a person too. A step no account answered for is
+ * kept for a day: the company may make its account after the look, and the next disconnect then removes it or reports it.
  *
  * What was made under another address stays written down, stopped as `other_server`, and is reported once.
  *
@@ -43,6 +44,8 @@ const counts = globalThis as unknown as Record<symbol, number | undefined>;
 const NOW_WAIT_MS = 5_000;
 /** How far the company's clock and ours may differ: Kerberos' default allowed clock skew (RFC 4120, section 8.2). */
 const CLOCK_SKEW = 5 * MINUTE;
+/** How long before a disconnect a chat's sign-in step may still get its account after the look: the longest wait used here. */
+const LATE_ACCOUNT = LONGEST_WAIT;
 const SINCE_KEY = 'apps:accounts-recorded-since';
 /** The public address of Universe's own Orbit (.env.example). */
 const PRODUCTION = 'https://orbit.bawes.net';
@@ -191,8 +194,12 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
     // There when they disconnected, and named by no connection and no removal
     const loose = accounts.filter(({ id, createdAt }) => id !== besides && !named.has(id) && !known.has(id) && (createdAt === null || createdAt <= upTo.getTime()));
     const mine = chats.filter((chat) => chat.madeBy === self);
+    const theirs = chats.filter((chat) => chat.madeBy !== self);
+    const nearAny = (steps: typeof chats, createdAt: number | null) => createdAt !== null && steps.some((chat) => near(createdAt, chat.at));
+    // Near a step of this server and one of another: which of the two made it is not known
+    const contested = new Set(loose.filter(({ createdAt }) => nearAny(mine, createdAt) && nearAny(theirs, createdAt)).map((account) => account.id));
     found = loose
-      .filter(({ createdAt }) => createdAt !== null && ((since && createdAt < since.getTime()) || mine.some((chat) => near(createdAt, chat.at))))
+      .filter(({ createdAt }) => createdAt !== null && !nearAny(theirs, createdAt) && ((since && createdAt < since.getTime()) || nearAny(mine, createdAt)))
       .map((account) => account.id);
     // Each account answers for one step at most: two steps close together must not both be settled by one account while the other's is
     // made late. The newest step is given its account first (the latest one near it), so what is left over is judged from the earliest
@@ -208,12 +215,14 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
     // Steps left without one, and accounts left over that could be theirs (made after, or at an unknown time): the company may have
     // made one late. An account a connection or a removal already names is not a step's match. Nothing more is removed on a guess
     const uncertain = loose.filter(
-      ({ id, createdAt }) => !found.includes(id) && unmatched.some((chat) => createdAt === null || createdAt >= chat.at.getTime() - CLOCK_SKEW),
+      ({ id, createdAt }) => contested.has(id) || (!found.includes(id) && unmatched.some((chat) => createdAt === null || createdAt >= chat.at.getTime() - CLOCK_SKEW)),
     );
-    // Every step stays written down for whoever looks: which account answers which step is not known
-    const kept = new Set(uncertain.length > 0 ? mine.map((chat) => chat.id) : []);
+    // Every step stays written down for whoever looks: which account answers which step is not known. Otherwise a recent step that
+    // got no account stays, so one made after this look is not forgotten
+    const awaited = unmatched.filter((chat) => upTo.getTime() - chat.at.getTime() <= LATE_ACCOUNT);
+    const kept = new Set((uncertain.length > 0 ? mine : awaited).map((chat) => chat.id));
     const unsure = uncertain.length > 0 ? `${UNMATCHED}: ${uncertain.map((account) => account.id).join(' ')}` : null;
-    const elsewhere = chats.some((chat) => chat.madeBy !== self);
+    const elsewhere = theirs.length > 0;
     // All or nothing: a stop part way leaves the search as it was, so the next look does not take its own queued accounts for named ones
     await prisma.$transaction([
       prisma.appAccountRemoval.createMany({ data: found.map((providerAccountId) => ({ providerAccountId, madeBy: self, ownerId, toolkit })), skipDuplicates: true }),
@@ -242,8 +251,11 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
  */
 export async function noteChatSignIn(ownerId: string, toolkit: string, tools: readonly string[]): Promise<void> {
   const self = thisServer();
-  if (!self || !tools.some((tool) => tool.trim().toUpperCase() === CHAT_SIGN_IN_TOOL)) return;
-  await prisma.appChatSignIn.create({ data: { ownerId, toolkit, madeBy: self, at: new Date() } });
+  if (!self) return;
+  // One for each such call, also inside one batch: each may make its own account
+  const at = new Date();
+  const steps = tools.filter((tool) => tool.trim().toUpperCase() === CHAT_SIGN_IN_TOOL).map(() => ({ ownerId, toolkit, madeBy: self, at }));
+  if (steps.length > 0) await prisma.appChatSignIn.createMany({ data: steps });
 }
 
 /** For an account no connection row ever named (a key connection that was not saved), which the database therefore did not write down. */
