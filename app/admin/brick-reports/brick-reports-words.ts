@@ -16,7 +16,7 @@ export const AREA_WORDS: Record<ReportArea, string> = {
   other: 'Other',
 };
 export const LEVEL_WORDS: Record<Level, string> = { high: 'High', medium: 'Medium', low: 'Low' };
-export const STATE_WORDS: Record<ReportState, string> = { new: 'New', working: 'Working on', fixed: 'Fixed' };
+export const STATE_WORDS: Record<ReportState, string> = { new: 'New', working: 'Working on', fixed: 'Fixed', not_a_problem: 'Not a problem' };
 
 const plural = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
