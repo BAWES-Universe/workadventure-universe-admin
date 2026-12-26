@@ -160,6 +160,37 @@ run('what a bot remembers about a person (real database)', () => {
       expect(await lines()).toEqual(['after it was set right']);
     });
 
+    const numbered = (revision: number, line: string, lastUpdated = 9000) =>
+      save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: people.sara.uuid, isGuest: false, memories: { ...at(lastUpdated, line), revision } }] }), params(melodyId));
+
+    it('keeps the higher numbered save, whatever the times say, and reports what became of each', async () => {
+      const first = await numbered(2000, 'second', 9000);
+      expect((await first.json()).rows).toEqual([{ userUuid: people.sara.uuid, revision: 2000, committed: true }]);
+      // Made earlier, arriving late, with the same time of change
+      const late = await numbered(1999, 'first', 9000);
+      expect((await late.json()).rows).toEqual([{ userUuid: people.sara.uuid, revision: 1999, committed: false, stored: 2000 }]);
+      expect(await lines()).toEqual(['second']);
+      // The same save sent again is written
+      const again = await numbered(2000, 'second', 9000);
+      expect((await again.json()).rows[0]).toEqual(expect.objectContaining({ committed: true }));
+    });
+
+    it('keeps the higher number of two saves that arrive at once', async () => {
+      for (let round = 0; round < 5; round++) {
+        const low = 3000 + round * 10;
+        await Promise.all([numbered(low + 1, `newer ${round}`), numbered(low, `older ${round}`)]);
+        expect(await lines()).toEqual([`newer ${round}`]);
+      }
+    });
+
+    it('takes a save from a bot server that gives no number by when it changed', async () => {
+      await numbered(2000, 'numbered');
+      await send(1000, 'older than the numbered one');
+      expect(await lines()).toEqual(['numbered']);
+      await send(3000, 'said after it');
+      expect(await lines()).toEqual(['said after it']);
+    });
+
     it('answers an error, not "saved", when the write fails', async () => {
       const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
       const failing = jest.spyOn(prisma, '$transaction').mockRejectedValue(new Error('the database is away'));

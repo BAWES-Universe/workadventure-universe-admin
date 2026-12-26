@@ -132,22 +132,31 @@ export async function onDatabaseClock(tx: MemoryTx, moment: number): Promise<Dat
 /** A save that has waited half as long as reports are noted: the note that would stop it may be gone, so nothing is written from it. */
 const waitedTooLong = (since: number): boolean => performance.now() - since >= FORGET_DONE_KEPT_MS / 2;
 
-/** When a bot server last changed what it holds of a person, as it says in what it sends. */
-const changedAt = (memories: unknown): number | undefined => {
-  const at = (memories as { lastUpdated?: unknown } | null | undefined)?.lastUpdated;
-  return typeof at === 'number' && Number.isFinite(at) ? at : undefined;
+/**
+ * Where a copy of what is remembered of a person stands among the others: the number the bot server gave the save (`revision`, never
+ * the same twice and only rising), or, from a bot server that gives none, when it last changed what it holds.
+ */
+const orderOf = (memories: unknown): number | undefined => {
+  const { revision, lastUpdated } = (memories ?? {}) as { revision?: unknown; lastUpdated?: unknown };
+  for (const at of [revision, lastUpdated]) if (typeof at === 'number' && Number.isFinite(at)) return at;
+  return undefined;
 };
 
 /** A time this far past Orbit's own clock is a bot server's clock gone wrong: it must not hold every save after it. */
 const CLOCK_AHEAD_MS = 10 * 60 * 1000;
 
-/** Whether what is stored changed after what is being sent: an older copy that arrives late is not written over a newer one. */
-async function newerIsStored(tx: MemoryTx, botId: string, userUuid: string, memories: unknown): Promise<boolean> {
-  const sent = changedAt(memories);
-  if (sent === undefined) return false;
+/**
+ * The number of what is stored, when that is newer than what is being sent: an older copy that arrives late is not written
+ * over a newer one. One with nothing to place it by does not replace a numbered one. The same number is the same save.
+ */
+async function newerStored(tx: MemoryTx, botId: string, userUuid: string, memories: unknown): Promise<number | undefined> {
+  if (!memories) return undefined;
+  const sent = orderOf(memories);
   const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { memories: true } });
-  const stored = changedAt(row?.memories);
-  return stored !== undefined && stored > sent && stored <= Date.now() + CLOCK_AHEAD_MS;
+  const stored = orderOf(row?.memories);
+  if (stored === undefined || stored > Date.now() + CLOCK_AHEAD_MS) return undefined;
+  if (sent === undefined) return (row?.memories as { revision?: unknown }).revision === undefined ? undefined : stored;
+  return stored > sent ? stored : undefined;
 }
 
 /**
@@ -156,9 +165,16 @@ async function newerIsStored(tx: MemoryTx, botId: string, userUuid: string, memo
  * the lock was given is read here; whatever comes after waits until the save is written, and then takes it out.
  * `since` is when the save arrived (performance.now()): a whole Forget the bot server has reported since then holds too, as the save was made
  * from what it held before it dropped the person. Nor is one written that has waited so long that the note of such a report
- * may be gone, or one older than what is stored.
+ * may be gone, or one older than what is stored (`onNewer` is then given the stored one's number).
  */
-export async function saveMemoryRow<T>(botId: string, userUuid: string, memories: unknown, write: (tx: MemoryTx, memories: unknown) => Promise<T>, since?: number): Promise<T | null | false> {
+export async function saveMemoryRow<T>(
+  botId: string,
+  userUuid: string,
+  memories: unknown,
+  write: (tx: MemoryTx, memories: unknown) => Promise<T>,
+  since?: number,
+  onNewer?: (stored: number) => void,
+): Promise<T | null | false> {
   return prisma.$transaction(async (tx) => {
     // Under the lock a purge takes, after looking for its marker again: nothing is written for a Brick that was purged while this save ran, and a
     // purge that begins now waits for this write and deletes it. null: purged, nothing was written.
@@ -171,7 +187,12 @@ export async function saveMemoryRow<T>(botId: string, userUuid: string, memories
     if (since !== undefined && (await reportedSince(tx, botId, userUuid, since))) return false;
     // Its age is looked at after the notes were read, so none of this save's could have been dropped before that read
     if (since !== undefined && waitedTooLong(since)) return false;
-    if (await newerIsStored(tx, botId, userUuid, memories)) return false;
+    // Compared and written under the one lock, so of two saves at once the newer one is what stays
+    const newer = await newerStored(tx, botId, userUuid, memories);
+    if (newer !== undefined) {
+      onNewer?.(newer);
+      return false;
+    }
     const rows = memories ? await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } }) : [];
     const keys: ForgottenKey[] = rows.map(({ itemKey, createdAt }) => ({ itemKey, createdAt }));
     return write(tx, keys.length > 0 ? withoutForgotten(memories, keys) : memories);

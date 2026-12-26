@@ -234,6 +234,12 @@ export async function POST(
     // Awaited: "saved" is answered only once it is written, so the bot server keeps what failed and sends it again, and its
     // next save cannot be overtaken by this one. A failure answers as an error, which the bot server retries.
     const written: string[] = [];
+    // What became of each numbered save, under the id the bot server sent: `stored` is the newer number it lost to
+    const rows: Array<{ userUuid: string; revision: number; committed: boolean; stored?: number }> = [];
+    const report = (userUuid: unknown, data: unknown, committed: boolean, stored?: number) => {
+      const revision = (data as { revision?: unknown } | null | undefined)?.revision;
+      if (typeof revision === 'number') rows.push({ userUuid: String(userUuid), revision, committed, ...(stored !== undefined ? { stored } : {}) });
+    };
     try {
       for (const memory of memoryEntries) {
         const {
@@ -326,6 +332,7 @@ export async function POST(
         // Always store userUuid (even for guests with no match)
         // This allows us to track ephemeral guest sessions
         // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
+        let newer: number | undefined;
         const saved = await saveMemoryRow(botId, userUuid, memoryData, async (tx, clean) => {
           const account = await accountForSave(tx, botId, userUuid, finalUserId);
           const row = await tx.botsMemory.upsert({
@@ -356,10 +363,11 @@ export async function POST(
             },
           });
           return row;
-        }, arrived);
+        }, arrived, (stored) => (newer = stored));
         // Purged while this save was running: nothing was written, and nothing more is
         if (saved === null) break;
         if (saved !== false) written.push(userUuid);
+        report(sentAs, memoryData, saved !== false, newer);
       }
 
       // Handle immediate emotion updates (if emotions provided directly)
@@ -453,6 +461,7 @@ export async function POST(
         fullMemoryData = (await withoutForgottenOne(botId, storedUuid, fullMemoryData)) as typeof fullMemoryData;
 
         // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
+        let newer: number | undefined;
         const savedNow = await saveMemoryRow(botId, storedUuid, fullMemoryData, async (tx, clean) => {
           const account = await accountForSave(tx, botId, storedUuid, finalUserId);
           const row = await tx.botsMemory.upsert({
@@ -486,8 +495,9 @@ export async function POST(
             },
           });
           return row;
-        }, arrived);
+        }, arrived, (stored) => (newer = stored));
         if (savedNow !== null && savedNow !== false) written.push(storedUuid);
+        if (savedNow !== null) report(body.userUuid, fullMemoryData, savedNow !== false, newer);
       }
     } finally {
       // A Forget pressed while this save was running (#495): the check above was made before the first person was
@@ -512,6 +522,7 @@ export async function POST(
       {
         status: 'saved',
         saveType,
+        ...(rows.length > 0 ? { rows } : {}),
         ...(forget ? { forget } : {}),
         ...(forgetItems.length > 0 ? { forgetItems } : {}),
       },
