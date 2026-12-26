@@ -8,6 +8,7 @@ import { getOutputStore } from '@/lib/workbench/store';
 import { ACCOUNT_DATA, SECRETS, type Entry } from '@/lib/account/registry';
 import { personOf, type Person } from '@/lib/account/ids';
 import { accountStore } from '@/lib/account/file-store';
+import { friendsAsTheySeeThem } from '@/lib/account/friend-rows';
 import { STORED } from '@/lib/brick-files';
 import { brickFileBytes } from '@/lib/account/brick-file';
 import { chatFile, chatFiles, chatMessages, ChatNotTheirs, type ChatPerson, type SentChat, type SentFile } from '@/lib/account/chat';
@@ -43,14 +44,14 @@ export async function personRows(person: Person): Promise<Record<string, Row[]>>
     const rows = await rowsOf(model, entry, person);
     if (rows.length > 0) tables[model] = rows;
   }
-  return tables;
+  return friendsAsTheySeeThem(tables, person.userId);
 }
 
 /** Friends and follows are kept by Orbit id: the names that go with them, and nothing else about those people. */
 async function namesOfFriends(tables: Record<string, Row[]>, userId: string): Promise<Record<string, string>> {
   const ids = new Set<string>();
-  for (const row of [...(tables.Friendship ?? []), ...(tables.Follow ?? [])]) {
-    for (const column of ['user1Id', 'user2Id', 'followerId', 'followingId']) if (typeof row[column] === 'string' && row[column] !== userId) ids.add(row[column] as string);
+  for (const row of [...(tables.Friendship ?? []), ...(tables.Follow ?? []), ...(tables.PlayerBlock ?? [])]) {
+    for (const column of ['user1Id', 'user2Id', 'followerId', 'followingId', 'blockedId']) if (typeof row[column] === 'string' && row[column] !== userId) ids.add(row[column] as string);
   }
   const people = await prisma.user.findMany({ where: { id: { in: [...ids] } }, select: { id: true, name: true } });
   return Object.fromEntries(people.map((person) => [person.id, person.name ?? '']));

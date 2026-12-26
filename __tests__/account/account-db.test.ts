@@ -35,11 +35,12 @@ jest.mock('@/lib/artifact-storage', () => {
 
 import { prisma } from '@/lib/db';
 import { storedPlayerId } from '@/lib/player-id';
-import { accountCode, signInCode } from '@/lib/account/ids';
+import { accountCode, personOf, signInCode } from '@/lib/account/ids';
 import { eraseAccount } from '@/lib/account/erase';
 import { pendingFileRemovals } from '@/lib/brick-files';
 import { keepAccount, requestDeletion, sharedThings } from '@/lib/account/leaving';
-import { fileState, makeFile, openFile, requestFile } from '@/lib/account/file';
+import { fileState, makeFile, openFile, personRows, requestFile } from '@/lib/account/file';
+import { orderedPair } from '@/lib/friends';
 import { useAccountStore, type AccountStore } from '@/lib/account/file-store';
 import { runCleanups } from '@/lib/account/cleanup';
 import { reapplyErasures } from '@/lib/account/reapply';
@@ -223,10 +224,38 @@ run('a person’s data file and account deletion', () => {
     }) as unknown as typeof fetch;
   });
   beforeEach(() => files.clear());
+  const startedAt = new Date();
   afterAll(async () => {
     useAccountStore(null);
     global.fetch = realFetch;
+    // Files asked for here are never confirmed, and enough of them would fill the batch a later suite reads
+    await prisma.botFileRemoval.deleteMany({ where: { createdAt: { gte: new Date(startedAt.getTime() - 60_000) } } });
     await prisma.$disconnect();
+  });
+
+  it('says of friends and Blocks only what the app shows its owner', async () => {
+    const s = await seed();
+    const more = async (n: string) => (await prisma.user.create({ data: { uuid: `${n}-${s.tag}`, email: `${n}-${s.tag}@example.com`, name: `${n} ${s.tag}` } })).id;
+    const [blockedMe, saidNotNow, iBlocked, held, lifted] = [await more('blockedme'), await more('notnow'), await more('iblocked'), await more('held'), await more('lifted')];
+    const me = s.leaver.id;
+    await prisma.friendship.create({ data: { ...orderedPair(me, blockedMe), status: 'blocked', requestedById: blockedMe } });
+    await prisma.friendship.create({ data: { ...orderedPair(me, saidNotNow), status: 'ignored', requestedById: me } });
+    await prisma.playerBlock.create({ data: { blockerId: me, blockedId: iBlocked } });
+    await prisma.playerBlock.create({ data: { blockerId: blockedMe, blockedId: me } });
+    await prisma.playerBlock.create({ data: { blockerId: me, blockedId: lifted, kind: 'requests_lifted' } });
+    await prisma.heldFriendRequest.create({ data: { fromId: me, toId: held, reason: 'hello' } });
+    await prisma.heldFriendRequest.create({ data: { fromId: blockedMe, toId: me, reason: 'never delivered' } });
+
+    const tables = await personRows((await personOf(me))!);
+    const rows = tables.Friendship.map((row) => [row.user1Id === me ? row.user2Id : row.user1Id, row.status, row.requestedById === me]);
+    expect(rows).toEqual(expect.arrayContaining([[saidNotNow, 'pending', true], [held, 'pending', true]]));
+    expect(rows.map(([other]) => other)).not.toContain(blockedMe);
+    expect(tables.PlayerBlock.map((row) => [row.blockerId, row.blockedId])).toEqual([[me, iBlocked]]);
+    expect(tables.HeldFriendRequest).toBeUndefined();
+    // A held request has the same columns as any sent one, so nothing sets it apart
+    const columns = (other: string) => Object.keys(tables.Friendship.find((row) => row.user1Id === other || row.user2Id === other)!).sort();
+    expect(columns(held)).toEqual(columns(saidNotNow));
+    expect(JSON.stringify(tables, (_key, value) => (typeof value === 'bigint' ? value.toString() : value))).not.toContain('never delivered');
   });
 
   it('puts everything of theirs in the file, and no key, other person’s email or report about them', async () => {

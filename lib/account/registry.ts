@@ -93,6 +93,16 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   // ---------------------------------------------------------------- friends, places and memberships
   Follow: { parts: [{ mine: (p) => ({ OR: [{ followerId: p.userId }, { followingId: p.userId }] }), erase: 'cascade' }], names_nobody: ['followerId', 'followingId'] },
   Friendship: { parts: [{ mine: (p) => ({ OR: [{ user1Id: p.userId }, { user2Id: p.userId }, { requestedById: p.userId }] }), erase: 'delete' }] },
+  // Only the Blocks they made are in their file: who blocked them is never said
+  PlayerBlock: {
+    parts: [
+      { mine: id('blockerId'), erase: 'cascade' },
+      { mine: id('blockedId'), erase: 'cascade', file: false },
+    ],
+    names_nobody: ['blockerId'],
+  },
+  // A request held back by a Block reads to its sender like any other sent one (lib/account/friend-rows.ts), never as what it is
+  HeldFriendRequest: { parts: [{ mine: id('fromId'), erase: 'cascade', file: false }, { mine: id('toId'), erase: 'cascade', file: false }] },
   Favorite: own('userId'),
   WorldMember: own('userId'),
   UniverseMember: own('userId'),
