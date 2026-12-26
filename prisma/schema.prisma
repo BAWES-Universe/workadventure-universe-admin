@@ -1100,6 +1100,7 @@ model Bot {
   // The Brick of the same owner that made this Brick when its owner asked for it in their chat with it ("made by" in its hello). Written only by makeBrickFromChat, from the Brick that asked, never from a request body. Null for every
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
+  brickSkills         BrickSkill[]
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
   madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
@@ -3789,6 +3790,8 @@ model BrickComputer {
   id            String    @id @default(uuid())
   botId         String    @unique @map("bot_id")
   enabled       Boolean   @default(true)
+  // Whether any skill was ever written onto the machine, so it is kept up to date there
+  skillsOnComputer Boolean @default(false) @map("skills_on_computer")
   // none (not made yet), waking, resting, working, cold (resting a long while), broken, restoring, stopped (stopped by us)
   machine       String    @default("none") @db.VarChar(10)
   // Which provider holds the machine: "fake" (the pretend one, for tests and the dev server) or "real" (Agent37, on wherever the Agent37 key is set)
@@ -5442,4 +5445,30 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// A skill of one Brick (approved item 21): a SKILL.md folder, checked before it is added. Written by lib/brick-skills.ts.
+model BrickSkill {
+  id           String    @id @default(uuid())
+  botId        String    @map("bot_id")
+  name         String    @db.VarChar(64)
+  title        String    @db.VarChar(80)
+  description  String    @db.VarChar(1024)
+  source       String    @db.VarChar(8)
+  origin       String?   @db.VarChar(300)
+  files        Json      @default("[]")
+  programs     Int       @default(0)
+  status       String    @db.VarChar(8)
+  on           Boolean   @default(true) @map("is_on")
+  reason       String?   @db.VarChar(300)
+  lease        String?   @db.VarChar(36)
+  claimedUntil DateTime? @map("claimed_until")
+  attempts     Int       @default(0)
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+  bot          Bot       @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@index([botId, status])
+  @@index([status, claimedUntil])
+  @@map("brick_skills")
 }
