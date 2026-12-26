@@ -376,7 +376,7 @@ export async function POST(request: NextRequest) {
       const staysInItsRoom = existingBot !== null && existingBot.roomId === roomId;
       if (!staysInItsRoom && !(await canManageBots(userId, roomId))) {
         const response = NextResponse.json(
-          { error: 'You do not have permission to manage bots in this room' },
+          { error: 'You do not have permission to manage Bricks in this room' },
           { status: 403 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -393,7 +393,7 @@ export async function POST(request: NextRequest) {
       if (validatedData.botId) {
         if (!existingBot) {
           const response = NextResponse.json(
-            { error: 'Bot not found' },
+            { error: 'Brick not found' },
             { status: 404 }
           );
           Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -404,7 +404,7 @@ export async function POST(request: NextRequest) {
         const hasExistingRoomPermission = await canManageThisBot(userId, null, existingBot, { creatorPasses: false });
         if (!hasExistingRoomPermission) {
           const response = NextResponse.json(
-            { error: 'You do not have permission to manage this bot' },
+            { error: 'You do not have permission to manage this Brick' },
             { status: 403 }
           );
           Object.entries(corsHeaders(request)).forEach(([key, value]) => {

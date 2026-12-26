@@ -524,7 +524,7 @@ export async function lendVoiceKey(ownerId: string, id: string, universeId: stri
   if (!parsed.ok) throw new VoiceKeyRefused(parsed.message);
   const key = await owned(id, ownerId);
   if (!key) throw new VoiceKeyRefused('Key not found', 404);
-  if (!(await lendAccess(ownerId, universeId))) throw new VoiceKeyRefused('You need Manage bots in that universe to lend a key to it.', 403);
+  if (!(await lendAccess(ownerId, universeId))) throw new VoiceKeyRefused('You need Manage Bricks in that universe to lend a key to it.', 403);
   let models = parsed.models;
   if (models) {
     const listed = new Set(readModels(key.models).map(lendModelId));

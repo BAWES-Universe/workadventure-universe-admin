@@ -119,7 +119,7 @@ describe('a Brick’s figures (GET /api/bots/:id/metrics, /metrics/stats, /conve
     expect((await route(request(`/api/bots/${BRICK_ID}${path}`, null), params())).status).toBe(401);
   });
 
-  it.each(routes)('lets its owner and the bot server through: %s', async (_name, route, path) => {
+  it.each(routes)('lets its owner and the Brick server through: %s', async (_name, route, path) => {
     expect((await route(request(`/api/bots/${BRICK_ID}${path}`, SARA), params())).status).toBe(200);
     expect((await route(request(`/api/bots/${BRICK_ID}${path}`, 'token'), params())).status).toBe(200);
   });
@@ -213,7 +213,7 @@ describe('what a Brick may run on (GET /api/me/bot-ai)', () => {
     db.bot.findUnique.mockResolvedValueOnce(null);
     const missing = await getBotAi(request('/api/me/bot-ai?botId=no-such-bot', OMAR));
     const gone = { status: missing.status, body: await missing.json() };
-    expect(gone).toEqual({ status: 404, body: { error: 'Bot not found' } });
+    expect(gone).toEqual({ status: 404, body: { error: 'Brick not found' } });
     expect(await ask(OMAR)).toEqual(gone);
     expect(await ask(ROOT)).toEqual(gone);
   });
@@ -224,7 +224,7 @@ describe('a Brick’s voice (PUT /api/bots/:id/voice, PUT /api/bots/:id/voice/dr
   it.each([OMAR, ROOT])('answers "not found" to someone who is not its owner, a super admin included, and writes nothing (%#)', async (who) => {
     const turnedOn = await putVoice(request(`/api/bots/${BRICK_ID}/voice`, who, { method: 'PUT', body: { enabled: true } }), params());
     expect(turnedOn.status).toBe(404);
-    expect(await turnedOn.json()).toEqual({ error: 'Bot not found' });
+    expect(await turnedOn.json()).toEqual({ error: 'Brick not found' });
     const drafted = await putVoiceDraft(request(`/api/bots/${BRICK_ID}/voice/draft`, who, { method: 'PUT', body: { expression: 'restrained' } }), params());
     expect(drafted.status).toBe(404);
     expect(db.bot.update).not.toHaveBeenCalled();

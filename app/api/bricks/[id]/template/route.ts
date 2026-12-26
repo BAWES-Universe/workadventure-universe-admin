@@ -33,7 +33,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 }
 
 /**
- * PUT /api/bricks/:id/template  { token, leaveOutLook?, firstThing?, optionalNeeds?, routines?, audience? }
+ * PUT /api/bricks/:id/template  { token, leaveOutLook?, firstThing?, optionalNeeds?, examples?, routines?, audience? }
  * "Share as a template" and "Share your latest changes": shares exactly what the maker read in the look. `token` is the
  * look's own; if the Brick changed since, nothing is shared and the answer is 409 with the look to read again. A secret in
  * it is 422. Sharing what is already shared makes no new version. Answers with the template group.

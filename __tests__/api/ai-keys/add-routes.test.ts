@@ -134,7 +134,7 @@ describe('POST /api/me/ai-keys/models', () => {
   it('says why when none of the models can call tools (#706)', async () => {
     models.mockResolvedValue({ ok: true, models: ['tiny-chat'], facts: { 'tiny-chat': { tools: false } } });
     const response = await post({ kind: 'lmstudio', address: 'https://lm.example.com' }, loadModelsRoute);
-    expect(await response.json()).toEqual({ ok: false, message: 'None of LM Studio’s models can use tools, which bots need.' });
+    expect(await response.json()).toEqual({ ok: false, message: 'None of LM Studio’s models can use tools, which Bricks need.' });
   });
 
   it('refuses a body that is not an object', async () => {
@@ -291,9 +291,20 @@ describe('POST /api/me/ai-keys with no model picked (#575)', () => {
     provider.create.mockClear();
     chat.mockResolvedValue({ ok: false, reason: 'request', message: 'a chat call failed (400).' });
     expect((await post({ kind: 'lmstudio', address: 'https://lm.example.com' })).status).toBe(201);
-    // Each model is asked with the tool, then without it
-    expect(chat).toHaveBeenCalledTimes(6);
-    expect(provider.create.mock.calls[0][0].data.model).toBe('a-embed');
+    // Each model is asked with the tool, then without it, and the one kept once more at a normal size
+    expect(chat).toHaveBeenCalledTimes(7);
+    expect(chat.mock.calls[6][0]).toMatchObject({ model: 'a-embed', withTool: true, maxTokens: 500 });
+    // It never gave a real reply: saved, and not marked tested
+    expect(provider.create.mock.calls[0][0].data).toMatchObject({ model: 'a-embed', tested: false, testedAt: null });
+  });
+
+  it('marks a model tested when it refused the tiny request and answered at a normal size', async () => {
+    models.mockResolvedValue({ ok: true, models: ['o4-mini'], facts: {} });
+    const refused = { ok: false, reason: 'request', message: 'max_tokens is too small (400).' };
+    chat.mockReset();
+    chat.mockResolvedValueOnce(refused).mockResolvedValueOnce(refused).mockResolvedValueOnce({ ok: true });
+    expect((await post({ kind: 'lmstudio', address: 'https://lm.example.com' })).status).toBe(201);
+    expect(provider.create.mock.calls[0][0].data).toMatchObject({ model: 'o4-mini', tested: true, testedAt: expect.any(Date) });
   });
 
   it('tries models the provider says call tools first, ahead of a name-sorted list’s first ones', async () => {
@@ -320,7 +331,7 @@ describe('POST /api/me/ai-keys with no model picked (#575)', () => {
     chat.mockResolvedValueOnce({ ok: false, reason: 'request', message: 'does not support tools (400).' }).mockResolvedValueOnce({ ok: true });
     const response = await post({ kind: 'lmstudio', address: 'https://lm.example.com' });
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'LM Studio answered, but llama-no-tools can’t use tools, which bots need.' });
+    expect(await response.json()).toEqual({ error: 'LM Studio answered, but llama-no-tools can’t use tools, which Bricks need.' });
     expect(provider.create).not.toHaveBeenCalled();
   });
 
@@ -328,7 +339,7 @@ describe('POST /api/me/ai-keys with no model picked (#575)', () => {
     models.mockResolvedValue({ ok: true, models: ['qwen3-8b', 'tiny-chat'], facts: { 'tiny-chat': { tools: false } } });
     const response = await post({ kind: 'lmstudio', address: 'https://lm.example.com', model: 'tiny-chat' });
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'tiny-chat can’t use tools, which bots need.' });
+    expect(await response.json()).toEqual({ error: 'tiny-chat can’t use tools, which Bricks need.' });
     expect(chat).not.toHaveBeenCalled();
     expect(provider.create).not.toHaveBeenCalled();
   });
@@ -337,7 +348,7 @@ describe('POST /api/me/ai-keys with no model picked (#575)', () => {
     models.mockResolvedValue({ ok: true, models: ['tiny-chat', 'tiny-chat-2'], facts: { 'tiny-chat': { tools: false }, 'tiny-chat-2': { tools: false } } });
     const response = await post({ kind: 'lmstudio', address: 'https://lm.example.com' });
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'None of LM Studio’s models can use tools, which bots need.' });
+    expect(await response.json()).toEqual({ error: 'None of LM Studio’s models can use tools, which Bricks need.' });
     expect(chat).not.toHaveBeenCalled();
   });
 
@@ -346,7 +357,7 @@ describe('POST /api/me/ai-keys with no model picked (#575)', () => {
     chat.mockResolvedValueOnce({ ok: false, reason: 'request', message: 'llama-no-tools does not support tools (400).' }).mockResolvedValueOnce({ ok: true });
     const response = await post({ kind: 'lmstudio', address: 'https://lm.example.com', model: 'llama-no-tools' });
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'LM Studio answered, but llama-no-tools can’t use tools, which bots need.' });
+    expect(await response.json()).toEqual({ error: 'LM Studio answered, but llama-no-tools can’t use tools, which Bricks need.' });
     expect(provider.create).not.toHaveBeenCalled();
   });
 
@@ -368,7 +379,7 @@ describe('POST /api/me/ai-keys with no model picked (#575)', () => {
       .mockResolvedValueOnce({ ok: true });
     const response = await post({ kind: 'lmstudio', address: 'https://lm.example.com' });
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'LM Studio answered, but llama-no-tools can’t use tools, which bots need.' });
+    expect(await response.json()).toEqual({ error: 'LM Studio answered, but llama-no-tools can’t use tools, which Bricks need.' });
     expect(provider.create).not.toHaveBeenCalled();
   });
 
@@ -630,7 +641,7 @@ describe('POST /api/me/ai-keys: Claude (#975)', () => {
       expect(chat.mock.calls[0][0]).toMatchObject({ model: 'plain-model', withTool: true, noList: true });
       expect(chat.mock.calls[1][0]).not.toHaveProperty('withTool');
       expect(response.status).toBe(400);
-      expect(await response.json()).toEqual({ error: 'Groq answered, but plain-model can’t use tools, which bots need.' });
+      expect(await response.json()).toEqual({ error: 'Groq answered, but plain-model can’t use tools, which Bricks need.' });
       expect(provider.create).not.toHaveBeenCalled();
     });
 

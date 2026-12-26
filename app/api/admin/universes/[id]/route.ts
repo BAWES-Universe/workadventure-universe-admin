@@ -6,6 +6,7 @@ import { clearOffered } from '@/lib/ownership-offer-ends';
 import { retireLibraryFiles } from '@/lib/library-service';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
+import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
@@ -242,6 +243,9 @@ export async function PATCH(
     
     // Check if slug is being changed and already exists
     if (data.slug && data.slug !== existing.slug) {
+      if (!validWamSegment(data.slug)) {
+        return NextResponse.json({ error: 'Invalid address.' }, { status: 400 });
+      }
       const slugExists = await prisma.universe.findUnique({
         where: { slug: data.slug },
       });

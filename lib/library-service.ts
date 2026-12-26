@@ -208,17 +208,20 @@ export function libraryPassLifeMs(): number {
  * joining the Universe) and visitors. Out again at once when there is an active ban from the whole Universe or from everywhere
  * that has not run out. A ban from one world does not reach the Library, as it does not reach the Universe's other worlds.
  */
-export async function libraryAccess(universeId: string, userId: string | null | undefined, now: Date = new Date()): Promise<LibraryAccess | null> {
+export async function libraryAccess(
+  universeId: string,
+  userId: string | null | undefined,
+  now: Date = new Date(),
+  db: Prisma.TransactionClient | typeof prisma = prisma,
+): Promise<LibraryAccess | null> {
   if (!userId) return null;
-  const [universe, user] = await Promise.all([
-    prisma.universe.findUnique({ where: { id: universeId }, select: { ownerId: true } }),
-    prisma.user.findUnique({ where: { id: userId }, select: { isGuest: true } }),
-  ]);
+  const universe = await db.universe.findUnique({ where: { id: universeId }, select: { ownerId: true } });
+  const user = await db.user.findUnique({ where: { id: userId }, select: { isGuest: true } });
   if (!universe || !user || user.isGuest) return null;
   // Fail closed: ANY active ban that has not run out keeps someone out, whether it is from this Universe, from one of its worlds, or
   // from everywhere. Bans are made per world (/api/ban, world safety) and do not take the membership away, so a world ban is the
   // ban that actually happens; waiting for a Universe-wide one would let a banned member keep the Library.
-  const banned = await prisma.ban.findFirst({
+  const banned = await db.ban.findFirst({
     where: {
       userId,
       isActive: true,
@@ -229,7 +232,7 @@ export async function libraryAccess(universeId: string, userId: string | null | 
   });
   if (banned) return null;
   const owner = universe.ownerId === userId;
-  const member = await prisma.universeMember.findUnique({
+  const member = await db.universeMember.findUnique({
     where: { universeId_userId: { universeId, userId } },
     select: { roles: { select: { allWorlds: true, role: { select: { key: true, permissions: true } } } } },
   });
@@ -265,6 +268,20 @@ function requireOrganize(access: LibraryAccess): void {
 
 function requireManage(access: LibraryAccess): void {
   if (!access.manage) throw new ArtifactError('manage_required', 403, 'Only the owner and Administrators can withdraw, restore or delete a team copy.');
+}
+
+/**
+ * Asked again inside a write, under the Library's lock, once the slow part (a person's own upload, which can take seconds) is over:
+ * someone removed or banned in the meantime must not add, update or organize anything. Whoever asks is told "not found", as for
+ * anyone outside the Library. Membership changes do not take the Library's lock, so a removal committing at the very same instant
+ * as this check can still be too late for it; that remainder is accepted (the person gains no reading access, and an Administrator
+ * can withdraw what they added).
+ */
+async function requireStillIn(tx: Prisma.TransactionClient, universeId: string, userId: string, now: Date, need: 'organize' | 'manage' | null = null): Promise<void> {
+  const access = await libraryAccess(universeId, userId, now, tx);
+  if (!access) throw notFound();
+  if (need === 'organize') requireOrganize(access);
+  if (need === 'manage') requireManage(access);
 }
 
 type ItemRow = Prisma.LibraryItemGetPayload<{ include: { shelfItems: { select: { shelfId: true } } } }>;
@@ -471,6 +488,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     created = await storing(files, fileKey, kind, content, media, () =>
       // The Library's size and its shelf are looked at and written under one lock, so a crowd adding at once cannot pass the limits
       inLibrary(input.universeId, async (tx) => {
+        await requireStillIn(tx, input.universeId, who.id, now, input.shelfId ? 'organize' : null);
         if ((await tx.libraryItem.count({ where: { universeId: input.universeId } })) >= MAX_LIBRARY_ITEMS) {
           throw new ArtifactError('library_full', 409, `A Library keeps up to ${MAX_LIBRARY_ITEMS.toLocaleString('en-US')} items. Delete some to add more.`);
         }
@@ -571,6 +589,10 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const made = await storing(files, fileKey, kind, content, media, () =>
     // Under the Library's lock like every other write, so that "did it land?" (namesFile) can wait for this transaction to end
     inLibrary(item.universeId, async (tx) => {
+      await requireStillIn(tx, item.universeId, who.id, now);
+      // The limit as it is now, not as it was before the upload: an administrator may have lowered it in between (read on this
+      // transaction's own connection, never through the pool while the Library's lock is held)
+      checkVersionRoom(item.latestVersion, (await getServerLimits(tx)).artifacts.versions);
       // The one who gets here first moves it on; a second update from the same version fails here, and so does one that lands
       // after the item was withdrawn
       const moved = await tx.libraryItem.updateMany({ where: { id: item.id, latestVersion: item.latestVersion, withdrawnAt: null }, data: { latestVersion: next, title } });
@@ -863,9 +885,11 @@ export async function readTeamCopyForBrick(input: { itemId: string; person: Pers
 export async function withdrawTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView }> {
   const { item, who, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
+  // Under the Library's lock, asking again who may do this just before it is done (a manager removed a moment ago must not finish it).
   // The answer is read in the transaction that wrote it: a restore, or a delete, that comes a moment later changes what the item is,
   // not what this withdrawal did
-  const left = await prisma.$transaction(async (tx) => {
+  const left = await inLibrary(item.universeId, async (tx) => {
+    await requireStillIn(tx, item.universeId, who.id, ctx.now, 'manage');
     await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { withdrawnAt: ctx.now, withdrawnById: who.id } });
     await tx.libraryPass.deleteMany({ where: { itemId: item.id } });
     return tx.libraryItem.findUnique({ where: { id: item.id }, include: ITEM_INCLUDE });
@@ -876,9 +900,10 @@ export async function withdrawTeamCopy(itemId: string, person: Person, ctx: Cont
 }
 
 export async function restoreTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView }> {
-  const { item, access } = await loadForMember(itemId, person, ctx.now);
+  const { item, who, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
-  const left = await prisma.$transaction(async (tx) => {
+  const left = await inLibrary(item.universeId, async (tx) => {
+    await requireStillIn(tx, item.universeId, who.id, ctx.now, 'manage');
     await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: { not: null } }, data: { withdrawnAt: null, withdrawnById: null } });
     return tx.libraryItem.findUnique({ where: { id: item.id }, include: ITEM_INCLUDE });
   });
@@ -888,11 +913,15 @@ export async function restoreTeamCopy(itemId: string, person: Person, ctx: Conte
 
 /** Removes a team copy for good, with all its versions and files. The personal artifact it was copied from is not touched. */
 export async function deleteTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ deleted: true }> {
-  const { item, access } = await loadForMember(itemId, person, ctx.now);
+  const { item, who, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
   // The files are listed for removal by the database in the same statement that removes the versions (whichever versions exist at
-  // that moment, however a race went), then the bucket is asked; a bucket that is down leaves them listed for the next pass
-  await prisma.libraryItem.deleteMany({ where: { id: item.id } });
+  // that moment, however a race went), then the bucket is asked; a bucket that is down leaves them listed for the next pass.
+  // Done under the Library's lock after asking again who may do it
+  await inLibrary(item.universeId, async (tx) => {
+    await requireStillIn(tx, item.universeId, who.id, ctx.now, 'manage');
+    await tx.libraryItem.deleteMany({ where: { id: item.id } });
+  });
   await retireLibraryFiles(ctx);
   return { deleted: true };
 }
@@ -969,6 +998,7 @@ export async function createShelf(input: { universeId: string; person: Person; n
   await ensureStartShelf(input.universeId);
   try {
     const shelf = await inLibrary(input.universeId, async (tx) => {
+      await requireStillIn(tx, input.universeId, access.userId, ctx.now, 'organize');
       const count = await tx.libraryShelf.count({ where: { universeId: input.universeId, kind: SHELF_COLLECTION } });
       if (count >= MAX_SHELVES) throw new ArtifactError('too_many_shelves', 409, `A Library keeps up to ${MAX_SHELVES} collections.`);
       await requireFreeShelfName(input.universeId, name, undefined, tx);
@@ -996,12 +1026,17 @@ async function organizableShelf(shelfId: string, person: Person, now: Date) {
 }
 
 export async function renameShelf(input: { shelfId: string; person: Person; name: string }, ctx: Context = defaultContext()): Promise<{ shelf: ShelfView }> {
-  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   if (shelf.kind === SHELF_START) throw new ArtifactError('shelf_fixed', 403, '"Start here" keeps its name.');
   const name = shelfNameOf(input.name);
   await requireFreeShelfName(shelf.universeId, name, shelf.id);
   try {
-    const renamed = await prisma.libraryShelf.update({ where: { id: shelf.id }, data: { name, nameKey: nameKeyOf(name) }, include: { _count: { select: { items: { where: { item: { withdrawnAt: null } } } } } } });
+    // Under the Library's lock, asking again who may do it just before it is done; the name is checked again there too
+    const renamed = await inLibrary(shelf.universeId, async (tx) => {
+      await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
+      await requireFreeShelfName(shelf.universeId, name, shelf.id, tx);
+      return tx.libraryShelf.update({ where: { id: shelf.id }, data: { name, nameKey: nameKeyOf(name) }, include: { _count: { select: { items: { where: { item: { withdrawnAt: null } } } } } } });
+    });
     return { shelf: { id: renamed.id, kind: renamed.kind, name: renamed.name, position: renamed.position, itemCount: renamed._count.items } };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ArtifactError('shelf_name_taken', 409, 'A collection with that name is already there.');
@@ -1013,21 +1048,25 @@ export async function renameShelf(input: { shelfId: string; person: Person; name
 
 /** Removes a collection. What was on it stays in the Library, and stays open to every member: a shelf is only where it is shown. */
 export async function deleteShelf(input: { shelfId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ deleted: true }> {
-  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   if (shelf.kind === SHELF_START) throw new ArtifactError('shelf_fixed', 403, '"Start here" stays.');
-  // Two deletes at the same moment: the second finds it gone, which is what it asked for
-  await prisma.libraryShelf.deleteMany({ where: { id: shelf.id, kind: SHELF_COLLECTION } });
+  // Two deletes at the same moment: the second finds it gone, which is what it asked for. Under the Library's lock, after asking again
+  await inLibrary(shelf.universeId, async (tx) => {
+    await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
+    await tx.libraryShelf.deleteMany({ where: { id: shelf.id, kind: SHELF_COLLECTION } });
+  });
   return { deleted: true };
 }
 
 /** Shows a copy on a shelf (last place). Only where it is shown: who may open it does not change. */
 export async function placeOnShelf(input: { shelfId: string; itemId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ placed: true }> {
-  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   const item = await prisma.libraryItem.findUnique({ where: { id: input.itemId }, select: { universeId: true } });
   // An item of another Universe is "not there", whoever asks
   if (!item || item.universeId !== shelf.universeId) throw notFound();
   try {
     await inLibrary(shelf.universeId, async (tx) => {
+      await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
       const already = await tx.libraryShelfItem.findUnique({ where: { shelfId_itemId: { shelfId: shelf.id, itemId: input.itemId } }, select: { itemId: true } });
       if (already) return;
       const placed = await tx.libraryShelfItem.aggregate({ where: { shelfId: shelf.id }, _count: { _all: true }, _max: { position: true } });
@@ -1044,8 +1083,9 @@ export async function placeOnShelf(input: { shelfId: string; itemId: string; per
 
 /** Takes a copy off a shelf. Placement only: members can still open it, and it stays in the Library. */
 export async function removeFromShelf(input: { shelfId: string; itemId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ removed: true }> {
-  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   await inLibrary(shelf.universeId, async (tx) => {
+    await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
     await tx.libraryShelfItem.deleteMany({ where: { shelfId: shelf.id, itemId: input.itemId } });
   });
   return { removed: true };
@@ -1056,6 +1096,7 @@ export async function reorderShelf(input: { shelfId: string; itemIds: string[]; 
   const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   try {
     await inLibrary(shelf.universeId, async (tx) => {
+      await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
       const current = await tx.libraryShelfItem.findMany({ where: { shelfId: shelf.id }, orderBy: [{ position: 'asc' }, { addedAt: 'asc' }, { itemId: 'asc' }], select: { itemId: true, item: { select: { withdrawnAt: true } } } });
       // What the person was shown is what they put in order: an item that was withdrawn is not shown to an organizer (only to the owner and
       // Administrators, when they ask for it), so it is not asked for and keeps its place after the rest
