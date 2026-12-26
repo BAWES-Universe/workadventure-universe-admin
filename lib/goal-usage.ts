@@ -81,7 +81,8 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
       }
       return { standing, since, split, runs: since ? await windowRuns(tx, personId, since, now) : [] };
     },
-    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    // Room for a heavy account: the default 5 s would fail the page where separate reads only took longer
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 10_000, timeout: 30_000 },
   );
   const [today, ownKeyBricks, held, extra] = await Promise.all([
     prisma.brickItemRun.count({ where: countedDayRuns(personId, now) }),
