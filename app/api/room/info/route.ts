@@ -2,13 +2,15 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { universeColour } from '@/lib/universe-colour';
 import { isRestricted } from '@/lib/room-visibility';
+import { hasAdminToken } from '@/lib/access-scope';
 
 /**
  * GET /api/room/info
  * 
- * Public endpoint (no authentication required).
- * Returns room, world, and universe names for a given slug.
- * 
+ * Public rooms are named to anyone. A room that is not public (the room, its world or its universe is private)
+ * is named only to a caller that holds ADMIN_API_TOKEN (`Authorization: Bearer ...`, the game's servers); everyone
+ * else gets the same 404 as for a room that does not exist.
+ *
  * Query Parameters:
  * - slug (required): Format "universe/world/room"
  * 
@@ -64,10 +66,12 @@ export async function GET(request: NextRequest) {
         world: {
           select: {
             name: true,
+            isPublic: true,
             universe: {
               select: {
                 id: true,
                 name: true,
+                isPublic: true,
               },
             },
           },
@@ -75,15 +79,18 @@ export async function GET(request: NextRequest) {
       },
     });
     
-    if (!roomData) {
+    const isPublic =
+      !!roomData && roomData.isPublic && roomData.world.isPublic && roomData.world.universe.isPublic;
+    // One answer for both, so asking does not tell a private room from a missing one
+    if (!roomData || (!isPublic && !hasAdminToken(request))) {
       return NextResponse.json(
         { error: 'Room not found' },
         { status: 404 }
       );
     }
     
-    // Anyone may ask this, so a room open to chosen roles only is not named. `restricted` tells the caller to say
-    // nothing of who is in it either.
+    // A room open to chosen roles only is not named even to the game, which posts these names where others read them.
+    // `restricted` tells the caller to say nothing of who is in it either.
     const restricted = isRestricted(roomData);
     return NextResponse.json({
       ...(restricted ? { restricted: true } : {}),
