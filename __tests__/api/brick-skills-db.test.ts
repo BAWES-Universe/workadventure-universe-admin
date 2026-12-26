@@ -242,9 +242,9 @@ run('a Brick’s skills', () => {
         commands.push(command);
         const hash = /printf %s '([a-f0-9]{64})' > '\.universe\/skills\/([^/]+)\//.exec(command);
         if (hash) machine.set(hash[2], hash[1]);
-        if (command.includes('for d in')) return { exitCode: 0, stdout: [...machine].map(([name, mark]) => `${name} ${mark}\n`).join(''), stderr: '' };
+        if (command.includes('for d in')) return { exitCode: 0, stdout: [...machine].map(([name, mark]) => `${name} ${mark}\n`).join(''), stderr: '', truncated: false };
         for (const removed of command.matchAll(/rm -rf -- '\.universe\/skills\/([^'/]+)'$/gm)) if (!command.includes('mkdir')) machine.delete(removed[1]);
-        return { exitCode: 0, stdout: '', stderr: '' };
+        return { exitCode: 0, stdout: '', stderr: '', truncated: false };
       },
     };
     expect(await skillsOnMachine(brick, provider, 'm1')).toBe('');
