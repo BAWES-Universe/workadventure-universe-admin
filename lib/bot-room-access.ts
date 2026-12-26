@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { withoutBanned } from '@/lib/banned';
 import { canSeeRoom, type VisibleRoomRecord } from '@/lib/room-visibility';
 import { roomsOpenByRole, roomsOpenByRoleFor } from '@/lib/room-entry';
 import { isSuperAdmin } from '@/lib/super-admin';
@@ -11,10 +12,12 @@ import { isSuperAdmin } from '@/lib/super-admin';
 export async function mayReadRoomBots(room: VisibleRoomRecord, userId: string): Promise<boolean> {
   const [viewer, membership] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { id: true, email: true } }),
-    prisma.worldMember.findUnique({
-      where: { userId_worldId: { userId, worldId: room.world.id } },
-      select: { worldId: true },
-    }),
+    prisma.worldMember
+      .findUnique({
+        where: { userId_worldId: { userId, worldId: room.world.id } },
+        select: { worldId: true, world: { select: { universeId: true } } },
+      })
+      .then(async (row) => (row ? (await withoutBanned([{ ...row, userId }]))[0] : undefined)),
   ]);
   return canSeeRoom(
     room,
@@ -33,7 +36,9 @@ export async function whoMayReadRoomBots(room: VisibleRoomRecord, userIds: strin
   if (ids.length === 0) return new Set();
   const [viewers, memberships] = await Promise.all([
     prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, email: true } }),
-    prisma.worldMember.findMany({ where: { worldId: room.world.id, userId: { in: ids } }, select: { userId: true } }),
+    prisma.worldMember
+      .findMany({ where: { worldId: room.world.id, userId: { in: ids } }, select: { userId: true, world: { select: { universeId: true } } } })
+      .then((rows) => withoutBanned(rows.map((row) => ({ ...row, worldId: room.world.id })))),
   ]);
   const members = new Set(memberships.map((membership) => membership.userId));
   const openByRole = await roomsOpenByRoleFor(ids, [room]);

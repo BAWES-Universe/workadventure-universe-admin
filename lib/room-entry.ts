@@ -11,6 +11,7 @@ import { prisma } from '@/lib/db';
 import { flag, parsePermissions } from '@/lib/permissions';
 import { accessFor } from '@/lib/role-access';
 import { isRestricted } from '@/lib/room-visibility';
+import { withoutBanned } from '@/lib/banned';
 import { ADMIN_KEY, EDITOR_KEY, EVERYONE_KEY, MEMBER_KEY } from '@/lib/roles';
 import { isSuperAdmin, superAdminEmails } from '@/lib/super-admin';
 import { seesHiddenRoles } from '@/lib/universe-route';
@@ -36,10 +37,12 @@ export async function roomsOpenByRoleFor(
   const gated = rooms.filter(isRestricted);
   if (gated.length === 0 || open.size === 0) return open;
 
-  const memberships = await prisma.worldMember.findMany({
-    where: { userId: { in: [...open.keys()] }, worldId: { in: [...new Set(gated.map((room) => room.world.id))] } },
-    select: { userId: true, worldId: true, tags: true, world: { select: { universeId: true } } },
-  });
+  const memberships = await withoutBanned(
+    await prisma.worldMember.findMany({
+      where: { userId: { in: [...open.keys()] }, worldId: { in: [...new Set(gated.map((room) => room.world.id))] } },
+      select: { userId: true, worldId: true, tags: true, world: { select: { universeId: true } } },
+    }),
+  );
   if (memberships.length === 0) return open;
   const roles = await prisma.role.findMany({
     where: { universeId: { in: [...new Set(memberships.map((membership) => membership.world.universeId))] } },
@@ -103,7 +106,7 @@ export async function unseenRooms(
     lockedRooms(viewer, where, options),
     prisma.room.findMany({
       where: { AND: [where, NOT_PUBLIC_ROOMS] },
-      select: { id: true, world: { select: { id: true, universeId: true, universe: { select: { ownerId: true } } } } },
+      select: { id: true, world: { select: { id: true, universe: { select: { ownerId: true } } } } },
     }),
   ]);
   const others = closed.filter((room) => !unseen.has(room.id) && (!viewer || room.world.universe.ownerId !== viewer.id));
@@ -112,21 +115,12 @@ export async function unseenRooms(
     return unseen;
   }
   if (others.length === 0) return unseen;
-  const [memberships, bans] = await Promise.all([
-    prisma.worldMember.findMany({
-      where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] } },
-      select: { worldId: true },
-    }),
-    prisma.ban.findMany({
-      where: { userId: viewer.id, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
-      select: { worldId: true, universeId: true },
-    }),
-  ]);
-  const mine = new Set(memberships.map((membership) => membership.worldId));
-  for (const room of others) {
-    const banned = bans.some((ban) => (ban.worldId ? ban.worldId === room.world.id : !ban.universeId || ban.universeId === room.world.universeId));
-    if (!mine.has(room.world.id) || banned) unseen.add(room.id);
-  }
+  const memberships = await prisma.worldMember.findMany({
+    where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] } },
+    select: { worldId: true, world: { select: { universeId: true } } },
+  });
+  const mine = new Set((await withoutBanned(memberships.map((row) => ({ ...row, userId: viewer.id })))).map((row) => row.worldId));
+  for (const room of others) if (!mine.has(room.world.id)) unseen.add(room.id);
   return unseen;
 }
 
@@ -174,10 +168,12 @@ async function lockedRows(
   const [open, edited] = await Promise.all([
     roomsOpenByRole(viewer.id, others),
     editorsPass
-      ? prisma.worldMember.findMany({
-          where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] }, tags: { hasSome: [ADMIN_KEY, EDITOR_KEY] } },
-          select: { worldId: true },
-        })
+      ? prisma.worldMember
+          .findMany({
+            where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] }, tags: { hasSome: [ADMIN_KEY, EDITOR_KEY] } },
+            select: { worldId: true, world: { select: { universeId: true } } },
+          })
+          .then((rows) => withoutBanned(rows.map((row) => ({ ...row, userId: viewer.id }))))
       : [],
   ]);
   const edits = new Set(edited.map((membership) => membership.worldId));
@@ -247,10 +243,11 @@ export async function openToKeys(room: {
 
 /** Whether their tags there let them edit the world's rooms: the same check the room's own save makes. */
 export async function editsRoomsIn(userId: string, worldId: string): Promise<boolean> {
-  return !!(await prisma.worldMember.findFirst({
+  const membership = await prisma.worldMember.findFirst({
     where: { worldId, userId, tags: { hasSome: [ADMIN_KEY, EDITOR_KEY] } },
-    select: { id: true },
-  }));
+    select: { world: { select: { universeId: true } } },
+  });
+  return !!membership && (await withoutBanned([{ ...membership, userId, worldId }])).length > 0;
 }
 
 /** A role as "Who can enter" offers it. */

@@ -4,7 +4,7 @@
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findMany: jest.fn() },
-    worldMember: { findMany: jest.fn() },
+    ban: { findMany: jest.fn(async () => []) }, worldMember: { findMany: jest.fn() },
     user: { findMany: jest.fn() },
     friendship: { findMany: jest.fn() },
   },

@@ -26,6 +26,9 @@ import { POST as toggleStar } from '@/app/api/admin/rooms/[id]/favorite/route';
 import { GET as starredRooms } from '@/app/api/admin/stars/rooms/route';
 import { GET as roomAnalytics } from '@/app/api/admin/analytics/rooms/[id]/route';
 import { GET as previousRoom } from '@/app/api/admin/rooms/previous/route';
+import { GET as roomById } from '@/app/api/admin/rooms/[id]/route';
+import { GET as worldById } from '@/app/api/admin/worlds/[id]/route';
+import { GET as recentRooms } from '@/app/api/admin/rooms/recent/route';
 import { placeNames } from '@/lib/friends';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -230,5 +233,36 @@ run('room lookups on PostgreSQL', () => {
     expect((await roomAnalytics(request('/x'), params(rooms.inClosedWorld.id))).status).toBe(200);
     await prisma.ban.delete({ where: { id: ban.id } });
     expect((await roomAnalytics(request('/x'), params(rooms.closed.id))).status).toBe(200);
+  });
+
+  it.each(['world', 'universe'] as const)('shows somebody banned from the %s nothing private there, though still a member', async (scope) => {
+    const visits = await Promise.all(
+      (['open', 'closed'] as const).map(async (key) => {
+        const { worldId } = await prisma.room.findUniqueOrThrow({ where: { id: rooms[key].id }, select: { worldId: true } });
+        return prisma.roomAccess.create({
+          data: {
+            userId: users.member, userUuid: `uuid-member-${tag}`, ipAddress: '203.0.113.3', universeId, worldId,
+            roomId: rooms[key].id, universeSlug: 'u', worldSlug: 'w', roomSlug: key, playUri: 'https://play.test',
+          },
+        });
+      }),
+    );
+    const recent = async () => names((await (await recentRooms(request('/x?limit=10'))).json()).rooms.map((row: { roomName: string }) => ({ name: row.roomName })));
+    const inWorld = async () => names((await (await worldById(request('/x'), params(openWorldId))).json()).rooms);
+    const byId = async () => (await roomById(request('/x'), params(rooms.closed.id))).status;
+
+    as('member');
+    expect([await byId(), await inWorld(), await recent()]).toEqual([200, ['closed', 'open'], ['closed', 'open']]);
+
+    const ban = await prisma.ban.create({
+      data: { userId: users.member, ...(scope === 'world' ? { worldId: openWorldId } : { universeId }) },
+    });
+    expect([await byId(), await inWorld(), await recent()]).toEqual([404, ['open'], ['open']]);
+
+    await prisma.ban.update({ where: { id: ban.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+    expect([await byId(), await inWorld(), await recent()]).toEqual([200, ['closed', 'open'], ['closed', 'open']]);
+
+    await prisma.ban.delete({ where: { id: ban.id } });
+    await prisma.roomAccess.deleteMany({ where: { id: { in: visits.map((visit) => visit.id) } } });
   });
 });

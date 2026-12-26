@@ -9,7 +9,7 @@ jest.mock('@/lib/db', () => ({
     universe: { findUnique: jest.fn() },
     world: { findUnique: jest.fn() },
     room: { findUnique: jest.fn(), update: jest.fn(), findMany: jest.fn(async () => []) },
-    worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
+    ban: { findMany: jest.fn(async () => []) }, worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
     favorite: { groupBy: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), findFirst: jest.fn() },
     userAvatar: { count: jest.fn() },
     avatarSet: { findUnique: jest.fn() },

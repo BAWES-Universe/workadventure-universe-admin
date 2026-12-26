@@ -3,8 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { isLockedOut } from '@/lib/room-entry';
-import { isRestricted } from '@/lib/room-visibility';
+import { unseenRoomsOfAccount } from '@/lib/room-entry';
 import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
@@ -198,14 +197,15 @@ export async function GET(request: NextRequest) {
       if (!isPublicRoom && !signedIn) {
         return NextResponse.json(getSignInBootstrap(request));
       }
-      // Somebody signed in whom a room's chosen roles keep out is told no more than that either: the door then refuses them
-      if (signedIn && isRestricted(roomData)) {
+      // Somebody signed in whom the door would refuse (not a member, without the room's roles, or banned) is told no
+      // more than that either
+      if (signedIn) {
         const account = await prisma.user.findFirst({
           where: { OR: [{ uuid: signedIn.sub }, ...(typeof signedIn.email === 'string' ? [{ email: signedIn.email }] : [])] },
           select: { id: true },
         });
-        // Somebody with no account yet holds none of the roles either
-        if (!account || (await isLockedOut(account.id, roomData.id))) {
+        // Somebody with no account yet is a member of nothing
+        if (!account || (await unseenRoomsOfAccount(account.id, { id: roomData.id }, { editorsPass: false })).size > 0) {
           return NextResponse.json(getSignInBootstrap(request));
         }
       }

@@ -4,7 +4,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     universeMember: { findMany: jest.fn() },
     universe: { findMany: jest.fn() },
-    worldMember: { findMany: jest.fn() },
+    ban: { findMany: jest.fn(async () => []) }, worldMember: { findMany: jest.fn() },
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));

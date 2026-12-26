@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server';
 jest.mock('@/lib/db', () => ({
   prisma: {
     membershipInvitation: { findUnique: jest.fn() },
-    worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
+    ban: { findMany: jest.fn(async () => []) }, room: { findMany: jest.fn(async () => []) }, worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -54,7 +54,7 @@ const record = {
     thumbnailUrl: null,
     universe: { id: 'un-1', name: 'Plugn', slug: 'plugn', ownerId: 'u-boss' },
     _count: { rooms: 3, members: 9 },
-    rooms: [{ slug: 'lobby', name: 'Lobby' }],
+    rooms: [{ id: 'r-1', slug: 'lobby', name: 'Lobby' }],
   },
 };
 
@@ -159,6 +159,20 @@ describe('GET /api/memberships/invitations/[id]', () => {
     expect(forbidden.status).toBe(404);
     expect(missing.status).toBe(404);
     expect(await forbidden.json()).toEqual(await missing.json());
+  });
+
+  it('names a private first room to members only, not to somebody only invited', async () => {
+    session.mockResolvedValue(invitee);
+    const closed = { id: 'r-1', world: { id: 'w-1', universe: { ownerId: 'u-boss' } } };
+    // The second question is which of the rooms are not public; the first, which are kept to chosen roles
+    const rooms = (prisma as unknown as { room: { findMany: jest.Mock } }).room.findMany;
+    rooms.mockImplementation(async ({ where }: { where: { AND: [unknown, { OR?: unknown }] } }) => (where.AND[1].OR ? [closed] : []));
+    expect((await (await call()).json()).invitation.world.firstRoom).toBeNull();
+
+    db.worldMember.findMany.mockImplementation(async ({ where }: { where: { userId?: string } }) =>
+      where.userId ? [{ worldId: 'w-1' }] : worldMembers);
+    expect((await (await call()).json()).invitation.world.firstRoom).toEqual({ slug: 'lobby', name: 'Lobby' });
+    rooms.mockImplementation(async () => []);
   });
 
   it('has no first room when the world has none', async () => {

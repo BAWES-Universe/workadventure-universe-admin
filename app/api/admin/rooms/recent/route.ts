@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { memberWorldIdsOf } from '@/lib/access-scope';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { roomsOpenByRole } from '@/lib/room-entry';
@@ -74,11 +75,7 @@ export async function GET(request: NextRequest) {
     const limit = Math.min(20, Math.max(1, parseInt(searchParams.get('limit') || '2', 10) || 2));
     const excludeRoomId = searchParams.get('excludeRoomId');
 
-    const memberWorldIds = new Set(
-      (viewer ? await prisma.worldMember.findMany({ where: { userId: viewer.id }, select: { worldId: true } }) : []).map(
-        (membership) => membership.worldId,
-      ),
-    );
+    const memberWorldIds = viewer ? await memberWorldIdsOf(viewer.id) : new Set<string>();
 
     const recent: {
       roomId: string;
@@ -104,7 +101,15 @@ export async function GET(request: NextRequest) {
     const whose = viewer
       ? Prisma.sql`AND (ra.user_id = ${viewer.id}${viewer.uuid ? Prisma.sql` OR ra.user_uuid = ${viewer.uuid}` : Prisma.empty})`
       : Prisma.empty;
-    // A private room open to chosen roles only asks for one of them (or Admin, or Administrator), as in lib/room-entry.ts
+    // A private room open to chosen roles only asks for one of them (or Admin, or Administrator), as in lib/room-entry.ts.
+    // A banned member counts as no member, as in lib/banned.ts
+    const notBanned = viewer
+      ? Prisma.sql`NOT EXISTS (
+          SELECT 1 FROM bans b
+          WHERE b.user_id = ${viewer.id} AND b.is_active AND (b.expires_at IS NULL OR b.expires_at > (now() AT TIME ZONE 'utc'))
+            AND (b.world_id = w.id OR (b.world_id IS NULL AND (b.universe_id IS NULL OR b.universe_id = u.id)))
+        )`
+      : Prisma.empty;
     const visible =
       viewer && !viewer.isSuperAdmin
         ? Prisma.sql`AND (
@@ -116,9 +121,10 @@ export async function GET(request: NextRequest) {
                 WHERE wm.world_id = w.id AND wm.user_id = ${viewer.id}
                   AND ('admin' = ANY(wm.tags) OR ro.id = ANY(r.enter_role_ids) OR (ro.permissions & ${flag('ADMINISTRATOR')}::bigint) <> 0)
               )
+              AND ${notBanned}
             ELSE
               (r.is_public AND w.is_public AND u.is_public)
-              OR EXISTS (SELECT 1 FROM world_members wm WHERE wm.world_id = w.id AND wm.user_id = ${viewer.id})
+              OR (EXISTS (SELECT 1 FROM world_members wm WHERE wm.world_id = w.id AND wm.user_id = ${viewer.id}) AND ${notBanned})
             END
           )`
         : Prisma.empty;
